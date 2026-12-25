@@ -4,6 +4,7 @@ import hashlib
 import importlib
 import logging
 import re
+import sqlite3
 import threading
 
 import pytest
@@ -490,7 +491,7 @@ def test_a_store_in_the_persons_own_days_asks_the_day_first(plugin, monkeypatch,
 
 
 @pytest.mark.parametrize("guidance", ["v1", "look"])
-@pytest.mark.parametrize("why", ["UTC", "older store", "lcm_recent off", "unreadable", "rollups off", "switch off",
+@pytest.mark.parametrize("why", ["UTC", "older store", "lcm_recent off", "rollups off", "switch off",
                                  "switch on, UTC"])
 def test_everywhere_else_the_section_stays_as_it_was(plugin, monkeypatch, tmp_path, host_zone, guidance, why):
     env = {"lcm_recent off": {"LCM_DISABLED_TOOLS": "lcm_recent"}, "rollups off": {"LCM_TEMPORAL_ROLLUPS_ENABLED": "false"},
@@ -499,15 +500,36 @@ def test_everywhere_else_the_section_stays_as_it_was(plugin, monkeypatch, tmp_pa
         host_zone("UTC")
     elif why == "older store":
         _older_store(tmp_path / "home")
-    elif why == "unreadable":
-        (tmp_path / "home").mkdir(exist_ok=True)
-        (tmp_path / "home" / "lcm.db").write_bytes(b"not a database" * 100)
     module, ctx, text = _section(plugin, monkeypatch, guidance, **env)
     expected = module.LCM_SYSTEM_PROMPT_NOTE + (f"\n\n{module.LCM_WHEN_TO_LOOK_NOTE}" if guidance == "look" else "")
     assert text == expected
-    if why != "unreadable":
-        ctx.engine._ensure_storage()
-        assert ctx.sections[0][1]({"session_id": "ordinary"}) == expected
+    ctx.engine._ensure_storage()
+    assert ctx.sections[0][1]({"session_id": "ordinary"}) == expected
+
+
+def test_a_file_that_is_no_store_gets_no_section_as_before(plugin, tmp_path, host_zone):
+    (tmp_path / "home").mkdir(exist_ok=True)
+    (tmp_path / "home" / "lcm.db").write_bytes(b"not a database" * 100)
+    ctx = plugin[1](SectionContext())
+    with pytest.raises(sqlite3.DatabaseError):  # Hermes logs it and goes on without LCM-X
+        ctx.engine.on_session_start("ordinary", platform="cli")
+    assert ctx.sections[0][1]({"session_id": "ordinary"}) == ""
+
+
+@pytest.mark.parametrize("older", [True, False])
+def test_a_zone_that_cannot_be_read_leaves_the_section_as_it_was(plugin, monkeypatch, tmp_path, host_zone, older):
+    if older:
+        _older_store(tmp_path / "home")
+    module, ctx, text = _section(plugin, monkeypatch, "v1")
+    periods, reads = importlib.import_module(f"{module.__name__}.rollup_periods"), []
+
+    def unreadable(connection):
+        reads.append(connection)
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(periods, "stored_day_zone", unreadable)
+    assert ctx.sections[0][1]({"session_id": "ordinary"}) == text and reads
+    assert (text == module.LCM_SYSTEM_PROMPT_NOTE) is older
 
 
 def test_the_switch_for_local_days_brings_the_sentence_to_an_older_store(plugin, monkeypatch, tmp_path):
