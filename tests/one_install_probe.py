@@ -233,11 +233,13 @@ class Life:
         for number in range(next(turns for _, name, turns in SMALL_TALK if name == tag)):
             self.say(*talk(tag, number))
 
-    def talk_until(self, tag: str, done: Callable[[], bool], most: int = 45) -> None:
+    def talk_until(self, tag: str, done: Callable[[], bool], most: int = 45) -> int:
+        """Returns how many turns were said."""
         for number in range(most):
             self.say(*talk(tag, number))
             if done():
-                return
+                return number + 1
+        return most
 
     def ask(self, text: str, name: str, **args: Any) -> Any:
         given = self.say(text, {"name": name, "args": args})
@@ -270,6 +272,10 @@ class Life:
                     return True
             time.sleep(0.25)
         return False
+
+    def stored(self) -> list[tuple[str, str, str]]:
+        with contextlib.closing(sqlite3.connect(self.home / "lcm.db")) as db:
+            return db.execute("SELECT session_id, role, content FROM messages ORDER BY store_id").fetchall()
 
 
 def first_day(life: Life) -> dict[str, Any]:
@@ -324,9 +330,7 @@ def last_day(life: Life) -> dict[str, Any]:
                                         query="What food is allowed for our dog?")
     life.say("When does the plumber come?", PLUMBER)
     life.leave()
-    with sqlite3.connect(life.home / "lcm.db") as db:
-        rows = db.execute("SELECT session_id, role, content FROM messages ORDER BY store_id").fetchall()
-    return {"answers": answers, "rows": rows, "vectors": ready}
+    return {"answers": answers, "rows": life.stored(), "vectors": ready}
 
 
 def branch_day(life: Life) -> dict[str, Any]:
@@ -339,16 +343,16 @@ def branch_day(life: Life) -> dict[str, Any]:
     side = life.agent, life.history
     life.open(CHAT)  # /resume
     first = talk("E", 0)[0]
-    life.talk_until("E", lambda: not any(first in str(m.get("content")) and SUMMARY not in str(m.get("content")) for m in life.history))
+    said = {"E": life.talk_until("E", lambda: not any(first in str(m.get("content")) and SUMMARY not in str(m.get("content")) for m in life.history))}
     copied = life.branch(CHAT, BRANCH)
     life.switch()
     life.open(BRANCH)
-    life.talk_until("F", lambda: any(chat == BRANCH and status == "compacted" for chat, status, *_ in life.compactions))
+    said["F"] = life.talk_until("F", lambda: any(chat == BRANCH and status == "compacted" for chat, status, *_ in life.compactions))
     knows = talk_in("".join(str(m.get("content")) for m in life.history))
     life.leave()
     life.agent, life.history = side
     life.leave()
-    return {"copied": copied, "knows": knows}
+    return {"copied": copied, "knows": knows, "said": said}
 
 
 def day_after(life: Life) -> dict[str, Any]:
@@ -360,7 +364,7 @@ def day_after(life: Life) -> dict[str, Any]:
         "plumber": life.ask("Which Tuesday was that?", "lcm_recall", query="plumber Tuesday"),
     }
     life.leave()
-    return {"answers": answers, "day ready": ready}
+    return {"answers": answers, "day ready": ready, "rows": life.stored()}
 
 
 def main() -> None:

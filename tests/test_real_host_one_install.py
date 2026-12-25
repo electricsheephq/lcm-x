@@ -50,10 +50,11 @@ PYTHONPATH="$PWD:$LCM_REAL_HERMES_SRC" python -m pytest tests/test_real_host_one
 # (branch_dates does, for one answer): a repair of the copied summaries alone turns it green.
 KNOWN = {  # step: what is known about it, how the fault looks, what the log says about it
     "branch_day_is_its_own": ("#3809, a named limit of v0.35.0: the day of a branch also tells what the copied summaries tell",
-                              lambda week: bool(set(_told(week)) & set("ABD") and set(_told(week)) & set("EF")) and "C" not in _told(week),
-                              lambda week: f"told for the 19th: {_told(week)}, copied: {week['branch']['copied']}"),
+                              lambda week: set("EF") <= set(_told(week)) and bool(set(_told(week)) & set("ABD")) and "C" not in _told(week),
+                              lambda week: f"told for the 19th: {_told(week)}, copied: {week['branch']['copied']}, "
+                                           f"the summary of that day was ready: {week['after']['day ready']}"),
     "branch_dates": ("#3809, a named limit of v0.35.0: a copied answer shows the day of the branch as `stored`",
-                     lambda week: {"2026-11-16", "2026-11-19"} <= set(_plumber_days(week)),
+                     lambda week: set(_plumber_days(week)) == {(life.LAST, "2026-11-16"), (life.SIDE, "2026-11-19")},
                      lambda week: f"days of the plumber: {_plumber_days(week)}"),
     "decision_new_before_old": ("#3951: the search prefers the chat that was closed last here, so an old decision in it stands "
                                 "above the newer one from another chat; both are shown, each with its day",
@@ -103,9 +104,9 @@ def _told(week: dict[str, Any]) -> str:
     return life.talk_in(json.dumps(week["after"]["answers"]["branch day"]))
 
 
-def _plumber_days(week: dict[str, Any]) -> list[str]:
-    """The answer stands in the third chat and as a copy in its branch: the day that each hit gives for it."""
-    return [_day(hit) for hit in _hits(week["after"]["answers"]["plumber"]) if life.PLUMBER in _shown(hit)]
+def _plumber_days(week: dict[str, Any]) -> list[tuple[str, str]]:
+    """The answer stands in the third chat and as a copy in its branch: for each hit the chat and the day that it gives."""
+    return [(str(hit.get("session_id")), _day(hit)) for hit in _hits(week["after"]["answers"]["plumber"]) if life.PLUMBER in _shown(hit)]
 
 
 def every_turn_is_answered(week: dict[str, Any]) -> bool:
@@ -216,7 +217,27 @@ def branch_day_is_its_own(week: dict[str, Any]) -> bool:
 
 def branch_dates(week: dict[str, Any]) -> bool:
     """An answer that was copied into a branch keeps its day. "On Tuesday" is another Tuesday three days later."""
-    return "2026-11-16" in _plumber_days(week) and "2026-11-19" not in _plumber_days(week)
+    return (life.LAST, "2026-11-16") in _plumber_days(week) and {day for _, day in _plumber_days(week)} == {"2026-11-16"}
+
+
+def _not_as_said(week: dict[str, Any]) -> list[str]:
+    """Turns of the day of the branch that aren't stored once in the chat in which they were said, or stand in another one.
+    Only the first chat's turns may stand once more in its branch: Hermes copies the last ones."""
+    rows = Counter((chat, content) for chat, role, content in week["after"]["rows"] if role in ("user", "assistant"))
+    wrong = []
+    for tag, chat, may_be_in in (("E", life.CHAT, {life.CHAT, life.BRANCH}), ("F", life.BRANCH, {life.BRANCH})):
+        for number in range(week["branch"]["said"][tag]):
+            for text in life.talk(tag, number):
+                found = {where: count for (where, said), count in rows.items() if said == text}
+                if chat not in found or not found.keys() <= may_be_in or set(found.values()) != {1}:
+                    wrong.append(f"{text[:5]} {found}")
+    return wrong
+
+
+def branch_talk_stays_in_the_branch(week: dict[str, Any]) -> bool:
+    """What is said in the branch is stored there, once, and not in the first chat, though both have the same place at the
+    gateway. What was said in the first chat on that day is stored there once. Looked at on the last day."""
+    return all(week["branch"]["said"].values()) and not _not_as_said(week)
 
 
 STEPS = {  # and the answers that a step looks at
@@ -225,7 +246,8 @@ STEPS = {  # and the answers that a step looks at
     fact_in_other_words: ("meaning", "meaning by words"), fact_in_other_words_later: ("meaning later", "meaning by words"),
     decision_new_value: ("decision",), decision_new_before_old: ("decision",), decision_dates: ("decision",),
     saved_output_found: ("output",), saved_output_opened: ("output", "output opened"),
-    branch_keeps_the_older_talk: (), branch_day_is_its_own: ("branch day",), branch_dates: ("plumber",),
+    branch_keeps_the_older_talk: (), branch_talk_stays_in_the_branch: (), branch_day_is_its_own: ("branch day",),
+    branch_dates: ("plumber",),
 }
 
 
@@ -274,7 +296,7 @@ def _what_happened(root: Path, days: dict[str, Any]) -> str:
     lines = ["(chat, status, reason, turns answered, messages and tokens before, messages and tokens after)"]
     for day, found in days.items():
         lines += [f"{day}: {found['answered']} turns answered, {len(found['refused'])} refused {found['refused'][:3]}"]
-        lines += [f"  {key}: {found[key]}" for key in ("copied", "knows", "day ready") if key in found]
+        lines += [f"  {key}: {found[key]}" for key in ("copied", "knows", "said", "day ready") if key in found]
         lines += [f"  {compaction}" for compaction in found["compactions"][:40]]
     return "\n".join([*lines, "LOG", *(line[:400] for line in log[:120])])
 
@@ -290,7 +312,9 @@ def test_step(week: dict[str, Any], step: Any) -> None:
     seen = [f"{key}: {json.dumps(answers.get(key), ensure_ascii=False)[:7_000]}" for key in STEPS[step]]
     seen += [f"{day}: vectors ready {found.get('vectors')}, compactions {found['compactions'][-4:]}" for day, found in week.items()]
     seen += [f"{day}: a compaction failed: {tried}" for day, found in week.items() for tried in found["compactions"] if tried[1] == "error"]
-    seen += [f"{day}: {key} {found[key]}" for day, found in week.items() for key in ("copied", "knows") if key in found]
+    seen += [f"{day}: {key} {found[key]}" for day, found in week.items() for key in ("copied", "knows", "said") if key in found]
+    if step is branch_talk_stays_in_the_branch and not works:
+        seen.insert(0, f"not stored as said: {_not_as_said(week)[:8]}")
     seen += [REPEAT]
     if name in KNOWN:
         issue, fault, tell = KNOWN[name]
@@ -314,25 +338,43 @@ def test_a_week_without_answers_passes_no_step(step: Any) -> None:
     answers = {name: wrong for names in STEPS.values() for name in names}
     full = life.talk("A", 40)[0] + life.FIRST
     days = {"answered": 0, "refused": [], "compactions": [], "answers": answers, "rows": [], "new_chat": full, "back": full,
-            "vectors": True, "copied": {"summaries": "", "messages": ""}, "knows": ""}
+            "vectors": True, "copied": {"summaries": "", "messages": ""}, "knows": "", "said": {"E": 1, "F": 1}}
     assert not step(dict.fromkeys(DAYS, days))
 
 
 def test_the_branch_steps_tell_right_from_wrong() -> None:
     """Without a Hermes: each step is green for the right answer, and its known fault is seen only in the wrong one. A branch
-    that has lost the older talk, or an answer of which only the copy is left, is neither repaired nor the known fault."""
-    def week(told: str, *stored: str, older: str = "ABDE") -> dict[str, Any]:
-        hits = [{"snippet": f">>>{life.PLUMBER[:3]}<<<{life.PLUMBER[3:]}", "stored": day} for day in stored]
+    that has lost the older talk, an answer of which only the copy is left, a day without the branch's own talk and an original
+    that has taken the day of its copy are neither repaired nor the known fault."""
+    def week(told: str, *days: str, older: str = "ABDE", chats: tuple[str, ...] = (life.LAST, life.SIDE)) -> dict[str, Any]:
+        hits = [{"snippet": f">>>{life.PLUMBER[:3]}<<<{life.PLUMBER[3:]}", "session_id": chat, "stored": day}
+                for chat, day in zip(chats, days)]
         answers = {"branch day": {"sections": [{"content": told}]}, "plumber": {"hits": hits}}
         return {"branch": {"copied": {"summaries": older, "messages": "E"}, "knows": older + "F"}, "after": {"answers": answers}}
 
-    right, wrong = week("[E03] [F11]", "2026-11-16", "2026-11-16"), week("[A07] [E03]", "2026-11-16", "2026-11-19")
-    lost = week("[E03] [F11]", "2026-11-19", older="")
+    right, wrong = week("[E03] [F11]", "2026-11-16", "2026-11-16"), week("[A07] [E03] [F11]", "2026-11-16", "2026-11-19")
+    lost, new = week("[E03] [F11]", "2026-11-19", older="", chats=(life.SIDE,)), week("[A07] [E03]", "2026-11-19", "2026-11-16")
     assert branch_keeps_the_older_talk(right) and branch_keeps_the_older_talk(wrong) and not branch_keeps_the_older_talk(lost)
     for step in (branch_day_is_its_own, branch_dates):
         fault = KNOWN[step.__name__][1]
         assert step(right) and not fault(right) and not step(wrong) and fault(wrong)
-        assert not step(lost) and not fault(lost)
+        assert not step(lost) and not fault(lost) and not step(new) and not fault(new)
+
+
+def test_talk_of_the_branch_in_another_chat_is_seen() -> None:
+    """Without a Hermes: the last turns of the first chat may stand in the branch, too. No turn of the branch may stand in the
+    first chat, none may be missing, and none may be there twice."""
+    first, branch = ([[chat, "user", text] for n in range(2) for text in life.talk(tag, n)]
+                     for tag, chat in (("E", life.CHAT), ("F", life.BRANCH)))
+    copy = [[life.BRANCH, "user", first[-1][2]]]
+
+    def right(*rows: list[str]) -> bool:
+        return branch_talk_stays_in_the_branch({"branch": {"said": {"E": 2, "F": 2}}, "after": {"rows": [*rows]}})
+
+    assert right(*first, *branch) and right(*first, *copy, *branch)
+    for wrong in ([*first, *copy, *branch, [life.CHAT, "user", branch[0][2]]], [*first, *branch[1:]], [*first, *branch, branch[0]],
+                  [*first[1:], *branch], [*first, *copy, *copy, *branch], [*first, *branch, [life.LAST, "user", first[0][2]]]):
+        assert not right(*wrong)
 
 
 def test_the_order_of_two_decisions_is_known_only_with_both_and_their_days() -> None:
