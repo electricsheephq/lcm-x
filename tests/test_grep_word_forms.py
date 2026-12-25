@@ -91,10 +91,21 @@ def test_an_index_that_is_not_ready_leaves_the_plain_answer(engine, monkeypatch)
     assert engine.handle_tool_call("lcm_grep", {"query": "zzqx"}) == before
 
 
-def test_an_order_by_date_stays_with_the_words_as_typed(engine):
-    page = grep(engine, "Which invoices did we pay in March?", sort="recency")
-    assert (page["sort"], "fts_index" in page) == ("recency", False)
-    assert grep(engine, "invoices", sort="recency")["sort"] == "recency"
+def test_a_page_with_room_for_one_hit_is_not_marked(engine):
+    page = grep(engine, "Which invoices did we pay in March?", limit=1)
+    assert len(page["results"]) == 1 and "fts_index" not in page
+    assert grep(engine, "invoices", limit=1)["fts_index"] == "stem"
+
+
+@pytest.mark.parametrize("sort", ["recency", "hybrid"])
+def test_another_order_stays_with_the_words_as_typed(engine, sort):
+    page = grep(engine, "Which invoices did we pay in March?", sort=sort)
+    assert (page["sort"], "fts_index" in page) == (sort, False)
+
+
+def test_an_order_by_date_still_widens_a_single_word(engine):
+    page = grep(engine, "invoices", sort="recency")
+    assert (page["sort"], page["fts_index"]) == ("recency", "stem")
 
 
 def test_the_switch_that_stems_everything_adds_no_second_search(engine, monkeypatch):

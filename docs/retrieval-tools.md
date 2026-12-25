@@ -325,8 +325,8 @@ The existing `sort` argument still controls ordering inside that full-text arm;
 it is separate from the retrieval `mode`.
 
 A full-text query first looks for messages that hold all its words as typed. Only when it finds nothing does it try
-again with any of the words (`retried: "any_term"`). Unless `sort` asks for an order by date, hits on other forms of the
-words then follow between the hits as typed: `invoices` finds `invoice`. They come from the stemmed index `lcm_recall`
+again with any of the words (`retried: "any_term"`). Hits on other forms of the words then stand between the hits as
+typed: `invoices` finds `invoice`. For several words this needs `sort` left out or `relevance`. They come from the stemmed index `lcm_recall`
 uses, and `fts_index: "stem"` says that the page holds some. A query with a quoted phrase or a `term*` prefix, and one
 token that is no plain word (`config_loader.py`, `ERR_4471`, `iOS`), keep their exact meaning.
 

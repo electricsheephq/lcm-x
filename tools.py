@@ -2935,9 +2935,10 @@ def _add_word_forms(payload: dict[str, Any], forms: dict[str, Any]) -> bool:
     for pair in zip_longest(payload["results"], forms.get("results") or []):
         for hit in filter(None, pair):
             merged.setdefault(tuple(hit.get(key) for key in ("type", "store_id", "node_id", "ref")), hit)
-    if len(merged) == len(payload["results"]):
+    page = list(merged.values())[:payload["limit"]]
+    if all(hit in payload["results"] for hit in page):
         return False
-    payload["results"] = list(merged.values())[:payload["limit"]]
+    payload["results"] = page
     payload["total_results"] = max(payload["total_results"], len(merged))
     payload["fts_index"] = "stem"
     return True
