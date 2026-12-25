@@ -200,7 +200,7 @@ The checks, in the order the pass makes them:
   covers their row. When no prepared leaf is stored, the list and its row map
   are put back as they were. A tool call and its result only move together, and
   not at all when their id stands on more than one call or result in the list.
-  Nothing is moved when the slice would end between a call and its result.
+  Nothing is moved when a call of the slice has its result anywhere behind it.
 - **Tool calls keep their results:** no call is separated from its result by
   the cut (see the last paragraph of this section).
 - **Every removed row covered:** each host row the publication removes is

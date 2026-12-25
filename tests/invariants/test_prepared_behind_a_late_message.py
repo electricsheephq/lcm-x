@@ -233,18 +233,24 @@ def test_one_id_for_two_tool_calls(tmp_path, monkeypatch, provider, _isolated, c
 
 @pytest.mark.parametrize("sweep", [True, False])
 @pytest.mark.parametrize("mode", MODES)
-def test_the_slice_ends_between_a_call_and_its_result(tmp_path, monkeypatch, provider, _isolated, caplog, mode, sweep):  # noqa: F811
+@pytest.mark.parametrize("between", ["nothing", "api-only", "another-result"])
+def test_the_slice_ends_between_a_call_and_its_result(  # noqa: F811
+        tmp_path, monkeypatch, provider, _isolated, caplog, between, mode, sweep):
     """The result is stored behind the next user message. A late message is not put between the two, or the result would
-    stand alone and leave the list although no summary holds it. The pass ends after the slice: the model does not answer."""
+    stand alone and leave the list although no summary holds it. The pass ends after the slice: the model does not answer.
+    The result does not always stand right behind its call."""
     monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
     late, waiting = _message("user", "late", 20), _messages("w", 420)[1:]
     call = {**_message("assistant", "call", 95), "tool_calls": [
         {"id": "call_7", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]}
     answer = {**_message("tool", "answer", 20), "tool_call_id": "call_7", "tool_name": "read_file"}
+    behind = {"nothing": [], "api-only": [{**_message("assistant", "sent", 0), "content": "", "api_content": "sent"}],
+              "another-result": [{**_message("tool", "other", 5), "tool_call_id": "call_8", "tool_name": "read_file"}]}[between]
     count = next(n for n in range(120, 420, 2) if tokens.count_messages_tokens([late, *waiting[:n]]) >= 45_000)
     waiting = waiting[:count]
-    engine, view, _late = _chat(tmp_path, "front", stored=[*waiting[:46], call, *waiting[47:110], late, answer, *waiting[110:]],
-                                view=[late, *waiting[:46], call, answer, *waiting[47:]])
+    engine, view, _late = _chat(tmp_path, "front", stored=[
+        *waiting[:46], call, *waiting[47:110], late, *behind, answer, *waiting[110:]],
+                                view=[late, *waiting[:46], call, *behind, answer, *waiting[47:]])
     engine._config.threshold_full_sweep_enabled, engine._config.survival_fit = sweep, True  # as shipped, this chat then ends
     try:
         chain = _turn_end(engine, view)
@@ -252,6 +258,31 @@ def test_the_slice_ends_between_a_call_and_its_result(tmp_path, monkeypatch, pro
         assert rows[chain[0].covered_store_ids[-1]] == call["content"]
         provider.result = TimeoutError("the summary model does not answer")
         result, _refused = _compact(engine, view, caplog)
+        row = next(i for i, text in rows.items() if text == answer["content"])
+        assert row in _covered(engine) or answer["content"] in [m["content"] for m in result]
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("ids", ["one-id-each", "same-id-every-turn"])
+@pytest.mark.parametrize("mode", MODES)
+def test_a_chat_with_tool_calls(tmp_path, monkeypatch, provider, _isolated, caplog, mode, ids):  # noqa: F811
+    """Every result stands behind its call, but for one tool that was stopped: the summary is used."""
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+    waiting = _messages("w", 411)
+    for i in range(1, 400, 10):
+        name = f"call_{i}" if ids == "one-id-each" else "call_0"
+        waiting[i]["tool_calls"] = [
+            {"id": name, "type": "function", "function": {"name": "read_file", "arguments": f'{{"path": "{i}"}}'}}]
+        waiting[i + 1] = {**_message("tool", f"result{i}"), "tool_call_id": name, "tool_name": "read_file"}
+    waiting[15]["tool_calls"] = [
+        {"id": "stopped", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]
+    late = _message("user", "late", 20)
+    engine, view, _late = _chat(tmp_path, "front", stored=[*waiting[:102], late, *waiting[102:]], view=[late, *waiting])
+    try:
+        _turn_end(engine, view)
+        result, refused = _compact(engine, view, caplog)
+        assert not refused and _isolated.counters["promoted"] >= 1
         _nothing_lost_or_doubled(engine, result)
     finally:
         engine.shutdown()
