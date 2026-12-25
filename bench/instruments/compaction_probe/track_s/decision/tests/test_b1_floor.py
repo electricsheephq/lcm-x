@@ -41,6 +41,7 @@ def run_dir(tmp_path, *events, ratio=0.33, missing=()):
     (dict(stop_reason="summary_result_rejected"), "summariser_route_failed"),
     (dict(stop_reason="condensation_error"), "summariser_route_failed"),
     (dict(summariser_calls=dict(total=1, errored=1)), "summariser_route_failed"),
+    (dict(stop_reason="prepared_leaves_promoted"), "ended_on_prepared_summaries"),
     (dict(stop_reason="foreground deadline crossed"), "engine_stopped_short"),
     ({}, "engine_stopped_short"),
 ])
