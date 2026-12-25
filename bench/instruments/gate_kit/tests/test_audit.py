@@ -85,8 +85,8 @@ class Home:
         store.close()
         if nodes:
             dag = SummaryDAG(self.lcm)
-            for sid, ids in nodes:
-                dag.add_node(SummaryNode(session_id=sid, summary=f"{S} leaf", source_ids=ids, created_at=1.0))
+            for sid, ids, *summary in nodes:
+                dag.add_node(SummaryNode(session_id=sid, summary=(summary or [f"{S} leaf"])[0], source_ids=ids, created_at=1.0))
             dag.close()
 
     def run(self, logs=(), events=None, since=None, log_tz=None):
@@ -817,6 +817,20 @@ def test_a_user_request_merged_behind_a_summary_carrier_is_expected(tmp_path, se
     (tmp_path / "kept").mkdir()
     kept = Home(tmp_path / "kept", ONE, host, stored=[("S1", u("the unique request")), ("S1", a("answer"))], nodes=NODE).run()
     assert outcome(kept) == "PASS" and kept["parity"]["lineages"]["S1"]["host_carrier_rows_excluded"] == 0
+
+
+@pytest.mark.parametrize("quote", ["Confirm Shutdown", "確認重啟", "<memory-context>"])
+@pytest.mark.parametrize("form", ["stored", "shown", "other"])
+def test_a_request_behind_a_summary_with_a_text_hermes_acts_on_is_expected(tmp_path, quote, form):
+    """LCM-X shows "Confirm-Shutdown (expired: ask again)" for "Confirm Shutdown". Lists hold either form; no third one."""
+    text = {"stored": quote, "shown": audit.SHOWN_PART(quote), "other": quote.replace("o", "0").replace("確", "碓")}[form]
+    assert len({quote, audit.SHOWN_PART(quote)}) == 2
+    carrier = f"[Recent Summary (d0, node 1)]\n{S} {text} leaf\n[Expand for details: ]"
+    host = [("S1", {"role": "user", "content": f"{carrier}\n\n{S} the unique request"}), ("S1", a("answer"))]
+    out = Home(tmp_path, ONE, host, stored=[("S1", u("the unique request")), ("S1", a("answer"))],
+               nodes=[("S1", [1], f"{S} {quote} leaf")]).run()
+    assert outcome(out) == ("FAIL" if form == "other" else "PASS")
+    assert out["parity"]["totals"]["missing_rows"] == int(form == "other")
 
 
 @pytest.mark.parametrize("later", [0.0, 100.0], ids=["same-time", "later"])
