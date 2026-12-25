@@ -1004,7 +1004,7 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                 )
                 family_errors = [err for err in (rollup_family_error, leaf_family_error) if err is not None]
                 if rollups is None or any(not _missing_recent_schema(err) for err in family_errors):
-                    return legacy_bytes
+                    return _unproven_legacy(legacy_bytes)
                 family_known = not family_errors
                 legacy = json.loads(legacy_bytes)
                 legacy_sections = legacy["sections"]
@@ -1086,7 +1086,7 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
     except Exception as exc:
         logger.debug("LCM recent snapshot or composition failed", exc_info=True)
         if legacy_bytes is not None:
-            return legacy_bytes
+            return _unproven_legacy(legacy_bytes)
         code = (getattr(exc, "sqlite_errorcode", 0) or 0) & 255
         failure = "contention" if code in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED} else "read_error"
         return _unread_recent(window, now, newest, count, requested_limit, limit, failure)
@@ -1141,6 +1141,13 @@ def _lead_legacy(payload, sentence):
         section.update(content=section["content"][:-excess], content_truncated=True)
         result["truncated"] = True
     return _encode_recent(result)
+
+
+def _unproven_legacy(payload):
+    """The stored-section answer after a failed read: an empty one proves nothing, so it says so (#3165)."""
+    if json.loads(payload)["sections"]:
+        return payload
+    return _lead_legacy(payload, incomplete_sentence([], ["the read of the days"]))
 
 
 def _composed_response(window, now, days, newest, count, requested_limit, limit, failure, *, other_days=(), others_cut=False):
