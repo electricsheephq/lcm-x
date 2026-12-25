@@ -32,6 +32,7 @@ def reader(tmp_path, monkeypatch):
 
     monkeypatch.setattr(recent, "datetime", FrozenDateTime)
     monkeypatch.setattr(recent, "monotonic", lambda: 0.0)
+    monkeypatch.setattr(recent, "_recent_read_messages", lambda *_: None)  # As before the words of #3280.
     path = tmp_path / "recent.db"
     with ExitStack() as stack:
         engine = SimpleNamespace(
