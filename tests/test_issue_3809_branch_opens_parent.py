@@ -84,6 +84,10 @@ def chats(tmp_path):
     return host, first, branch, [ids[f"first says {n}"] for n in range(1, 9)]
 
 
+def _point(engine, session="first"):
+    return json.loads(lcm_load_session({"session_id": session}, engine=engine)).get("branch_point_store_id", "no point")
+
+
 def _expand(engine, **args):
     return json.loads(lcm_expand(args, engine=engine))
 
@@ -146,6 +150,59 @@ def test_messages_that_share_a_time_do_not_move_the_point(tmp_path):
     assert json.loads(lcm_load_session({"session_id": "first"}, engine=branch))["branch_point_store_id"] == ids["first says 4"]
 
 
+def _made_after_six(tmp_path, *stored):
+    """The first chat's messages as LCM-X stored them, in this order; ``None`` before a number: stored without its time."""
+    host = Host(tmp_path)
+    rows = _rows("first", 1, 12)
+    host.session("first")
+    host.say("first", rows)
+    first = _engine(tmp_path, "first")
+    ids = [first._store.append("first", rows[n - 1] if n > 0 else {**rows[-n - 1], "timestamp": None}) for n in stored]
+    host.session("branch", "first")
+    host.say("branch", rows[:6] + _rows("branch", 107, 2))
+    return first, _engine(tmp_path, "branch"), dict(zip(stored, ids))
+
+
+@pytest.mark.parametrize("stored, point", [
+    ((1, 2, 3, 4, 9, 10, 11, 12, 5, 6, 7, 8), 4),  # some messages were missed and came later
+    ((1, -2, 3, -4, 5, -6, 7, -8, 2, 4, 6, 8, 9), 5),  # replies came again with their times after a restart
+    ((9, 1, 2, 3, 4, 5, 6), None),
+])
+def test_messages_that_were_stored_late_do_not_open_later_ones(tmp_path, stored, point):
+    first, branch, ids = _made_after_six(tmp_path, *stored)
+    assert _point(branch) == ids.get(point)
+    for number in stored:
+        opens = "expanded" in _expand(branch, node_id=_node(first, "first", [ids[number]]))
+        assert opens == (point is not None and ids[number] <= ids[point]), number
+        assert not (opens and abs(number) > 6)
+
+
+def test_a_later_message_of_the_same_second_stays_shut(tmp_path):
+    host = Host(tmp_path)
+    rows = _rows("first", 1, 8)
+    rows[4]["timestamp"] = rows[2]["timestamp"]  # two of a person's messages, and Telegram counts whole seconds
+    host.session("first")
+    host.say("first", rows)
+    first = _engine(tmp_path, "first")
+    first.ingest(rows)
+    host.session("branch", "first")
+    host.say("branch", rows[:4] + _rows("branch", 107, 2))
+    assert _point(_engine(tmp_path, "branch")) == _store_ids(first, "first")["first says 4"]
+
+
+@pytest.mark.parametrize("other", [{"role": "assistant"}, {"tool_call_id": "b"}])
+def test_the_copies_end_at_a_message_of_another_kind(tmp_path, other):
+    host = Host(tmp_path)
+    rows = [{"role": "tool", "content": f"first says {n}", "tool_call_id": "a", "timestamp": 1000.0 + n} for n in range(1, 7)]
+    host.session("first")
+    host.say("first", rows)
+    first = _engine(tmp_path, "first")
+    ids = [first._store.append("first", row) for row in rows]
+    host.session("branch", "first")
+    host.say("branch", [*rows[:3], {**rows[3], **other}, *rows[4:]])
+    assert _point(_engine(tmp_path, "branch")) == ids[2]
+
+
 @pytest.mark.parametrize("point, opens", [("own part", (True, True)), ("copied part", (True, False))])
 def test_a_branch_of_a_branch_has_a_point_in_each_chat(chats, tmp_path, point, opens):
     host, first, branch, ids = chats
@@ -168,7 +225,9 @@ def test_summaries_that_moved_with_a_later_session_open(chats):
     _host, first, branch, ids = chats
     node = _node(first, "first", ids[:3])
     first._dag.reassign_session_nodes("first", "elsewhere")
-    assert _opened(_expand(branch, node_id=node)) == [f"first says {n}" for n in (1, 2, 3)]
+    answer = _expand(branch, node_id=node)
+    assert _opened(answer) == [f"first says {n}" for n in (1, 2, 3)]
+    assert answer["branch_point_store_id"] == ids[5]
 
 
 def test_a_branch_that_goes_on_in_a_new_session(chats, tmp_path):
@@ -198,10 +257,28 @@ def test_messages_from_before_the_first_chat_changed_its_session(chats, tmp_path
     assert "error" in _expand(late, node_id=_node(first, "next", [own["next says 22"]]))
 
 
+def test_desktop_copies_the_messages_of_all_the_first_chats_sessions(chats, tmp_path):
+    host, first, _branch, ids = chats
+    first._record_rotation_predecessor("next", "first")
+    old, new = _rows("first", 1, 8), _rows("next", 21, 4)
+    host.session("next", "first", marker="_other")
+    host.say("next", new)
+    following = _engine(tmp_path, "next")
+    following.ingest(new)
+    host.session("late", "next")
+    host.say("late", old + new[:2])
+    late = _engine(tmp_path, "late")
+    own = _store_ids(following, "next")
+    assert _point(late) == _point(late, "next") == own["next says 22"]
+    assert "expanded" in _expand(late, node_id=_node(first, "next", [*ids, own["next says 22"]]))
+    assert "error" in _expand(late, node_id=_node(first, "next", [own["next says 23"]]))
+
+
 def test_an_excluded_chat_is_never_opened(chats, tmp_path):
     _host, first, _branch, ids = chats
     node = _node(first, "first", ids[:3])
-    for pattern in ("first", "telegram:fir*"):
+    first._record_rotation_predecessor("first", "oldest")
+    for pattern in ("first", "telegram:fir*", "oldest"):
         engine = _engine(tmp_path, "branch", ignore_session_patterns=[pattern])
         assert _expand(engine, node_id=node) == {"error": NOT_FOUND.format(node)}
         assert "branch_point_store_id" not in json.loads(lcm_load_session({"session_id": "first"}, engine=engine))
@@ -245,6 +322,23 @@ def test_the_file_of_a_large_tool_result_opens_up_to_the_point(tmp_path, stored_
     assert _expand(first, externalized_ref=refs[1])["content"] == texts[1]
 
 
+@pytest.mark.parametrize("where", ["another chat", "outside this profile"])
+def test_a_file_from_elsewhere_stays_shut(chats, tmp_path, where):
+    """Its name in the first chat is not enough."""
+    host, first, branch, ids = chats
+    ref, note = _payload(first, "first", "result " * 40)
+    first._store._conn.execute("UPDATE messages SET content = ? WHERE store_id = ?", (note, ids[0]))
+    first._store._conn.commit()
+    assert "content" in _expand(branch, externalized_ref=ref)
+    path = next(tmp_path.rglob(ref))
+    if where == "another chat":
+        path.write_text(json.dumps({**json.loads(path.read_text()), "session_id": "someone else"}))
+    else:
+        (tmp_path / "elsewhere").mkdir()
+        path.symlink_to(path.rename(tmp_path / "elsewhere" / ref))
+    assert "error" in _expand(branch, externalized_ref=ref)
+
+
 @pytest.mark.parametrize("lost", ["times", "chat"])
 def test_where_the_point_is_unknown_the_answer_names_the_chat(chats, lost):
     """Messages stored by a version that kept no times, or a first chat that was deleted in Hermes."""
@@ -276,13 +370,55 @@ def test_an_ordinary_chat_gets_the_same_answers(chats, tmp_path):
     for ref in ({"node_id": foreign}, {"node_id": 987}, {"externalized_ref": "none.json"}):
         kind = f"Node {ref['node_id']}" if "node_id" in ref else "Externalized payload none.json"
         assert _expand(first, **ref) == {"error": f"{kind} not found in current session"}
-    host.path.write_bytes(b"not a database, and longer than its header " * 9)
-    assert named() == before
-    assert _expand(first, node_id=foreign)["error"] == NOT_FOUND.format(foreign) + (
-        "; could not check whether this chat is a branch of another one, try again")
-    host.path.unlink()
-    assert named() == before
-    assert _expand(first, node_id=foreign) == {"error": NOT_FOUND.format(foreign)}
+    assert _point(first, "branch") == "no point"
+
+
+@pytest.mark.parametrize("missing", ["file", "table", "column", "readable marker", "way to ask", "store file"])
+def test_nothing_to_ask_is_an_ordinary_not_found(chats, missing, monkeypatch):
+    """Nothing in Hermes' database can ever answer here: the sentences of before, and no "try again"."""
+    host, first, branch, ids = chats
+    if missing == "file":
+        host.path.unlink()
+    elif missing == "table":
+        host.run("DROP TABLE sessions")
+    elif missing == "column":
+        host.run("ALTER TABLE sessions RENAME COLUMN model_config TO other")
+    elif missing == "readable marker":
+        host.run("UPDATE sessions SET model_config = '{'")
+    elif missing == "way to ask":
+        monkeypatch.setattr(branch, "_state_db_path", None)
+    else:
+        monkeypatch.setattr(branch._store, "db_path", "nowhere.db")
+    assert _expand(branch, node_id=987) == {"error": NOT_FOUND.format(987)}
+    assert _expand(branch, externalized_ref="none.json") == {
+        "error": "Externalized payload none.json not found in current session"}
+    assert _point(branch) == "no point"
+
+
+@pytest.mark.parametrize("trouble", ["locked", "damaged"])
+def test_a_failed_look_says_so(chats, trouble, monkeypatch):
+    host, first, branch, ids = chats
+    said = "could not check whether this chat is a branch of another one, try again"
+    monkeypatch.setattr(expand_tools, "_BRANCH_LOOK_S", 0.05)
+    lock = sqlite3.connect(host.path, isolation_level=None)
+    if trouble == "locked":
+        lock.execute("BEGIN EXCLUSIVE")
+    else:
+        host.path.write_bytes(b"not a database, and longer than its header " * 9)
+    assert _expand(branch, node_id=987) == {"error": f"{NOT_FOUND.format(987)}; {said}"}
+    page = json.loads(lcm_load_session({"session_id": "first"}, engine=branch))
+    assert page["branch_point_error"] == said and page["messages"] and "branch_point_store_id" not in page
+    assert "branch_point_error" not in json.loads(lcm_load_session({"session_id": "branch"}, engine=branch))
+    lock.close()
+
+
+def test_the_look_only_reads_and_waits_one_second(chats, monkeypatch):
+    _host, _first, branch, _ids = chats
+    calls, connect = [], sqlite3.connect
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **k: calls.append((a, k)) or connect(*a, **k))
+    assert len(expand_tools._branch_origins(branch)) == 1
+    [((address,), options)] = [call for call in calls if "state.db" in str(call[0][0])]  # LCM-X's own threads connect too
+    assert address.endswith("state.db?mode=ro") and options == {"uri": True, "timeout": 1.0}
 
 
 def test_a_slow_look_ends_after_its_time(chats, monkeypatch):

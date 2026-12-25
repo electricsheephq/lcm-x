@@ -6,6 +6,7 @@ import logging
 import sqlite3
 import time
 from contextlib import closing
+from pathlib import Path
 from typing import Any, Dict
 
 from . import tools as _tools
@@ -13,7 +14,8 @@ from .store import get_recall_message
 
 logger = logging.getLogger(__name__)
 
-_BRANCH_LOOK_S = 1.0  # one look into Hermes' database, waiting for a lock and reading
+_BRANCH_LOOK_FAILED = "could not check whether this chat is a branch of another one, try again"
+_BRANCH_LOOK_S = 1.0  # one look into Hermes' database and ours, waiting for a lock and reading
 
 
 def _branch_origins(engine: Any) -> list[tuple[list[str], int | None]] | None:
@@ -21,36 +23,38 @@ def _branch_origins(engine: Any) -> list[tuple[list[str], int | None]] | None:
 
     Each is ``(its session ids, the last stored message that the branch has from it)``; None in the second place if that
     point can't be told. Nothing is recorded for this: Hermes keeps the marker and the time of every copied message.
-    An empty list for any other chat, None if Hermes' database could not be read."""
-    current = engine.current_session_id
-    if not isinstance(current, str) or not current or _tools._reader_any_session(engine):
+    An empty list for any other chat, and where Hermes' database isn't there or never had this; None if a look at it failed."""
+    current, state_db_path = engine.current_session_id, getattr(engine, "_state_db_path", None)
+    if not isinstance(current, str) or not current or not callable(state_db_path) or _tools._reader_any_session(engine):
         return []
     try:
-        path = engine._state_db_path()
-        if not path.exists():
+        path, store_path = state_db_path(), Path(engine._store.db_path)
+    except Exception:  # a folder that LCM-X may not read
+        return []
+    try:
+        if not path.exists() or not store_path.exists():
             return []
         origins: list[tuple[list[str], int | None]] = []
         copied: list[tuple[float, str]] | None = None
         with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=_BRANCH_LOOK_S)) as host:
             deadline = time.monotonic() + _BRANCH_LOOK_S
             host.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+            host.execute("ATTACH DATABASE ? AS lcm", (store_path.resolve().as_uri() + "?mode=ro",))
             ids, seen = [current, *engine._rotation_predecessor_session_ids(current)], {current}
             while (step := _branch_step(host, ids)) is not None and step[1] not in seen:
                 child, parent, platform = step
                 seen.add(parent)
-                rows = _copied_rows(host, child, parent)
+                ids = [parent, *engine._rotation_predecessor_session_ids(parent)]
+                rows = _copied_rows(host, child, ids)
                 if copied is not None and (not copied or copied[-1] in rows):  # the branch was made within these rows
                     rows = rows[:rows.index(copied[-1]) + 1] if copied else []
-                copied, ids = rows, [parent, *engine._rotation_predecessor_session_ids(parent)]
-                if any(engine._session_id_matches_lcm_bypass_filters(sid, platform=platform) for sid in ids):
-                    continue
-                last = engine._store.connection.execute(
-                    "SELECT MAX(m.store_id) FROM json_each(?) c JOIN messages m ON m.observed_at = json_extract(c.value, '$[0]') "
-                    "AND m.role = json_extract(c.value, '$[1]') WHERE m.session_id IN (SELECT value FROM json_each(?))",
-                    (json.dumps(copied), json.dumps(ids))).fetchone()[0]
-                origins.append((ids, last))
+                copied = rows
+                if not any(engine._session_id_matches_lcm_bypass_filters(sid, platform=platform) for sid in ids):
+                    origins.append((ids, _last_stored(host, ids, copied)))
         return origins
-    except Exception:
+    except Exception as exc:
+        if isinstance(exc, sqlite3.OperationalError) and str(exc).startswith("no such"):
+            return []  # a database without these tables or columns: asking again changes nothing
         logger.debug("LCM could not read which chat session %s was branched from", current, exc_info=True)
         return None
 
@@ -59,7 +63,10 @@ def _branch_step(host: sqlite3.Connection, ids: list[str]) -> tuple[str, str, st
     """The branch among ``ids`` (one chat, newest session first), the session it was copied from and that one's platform."""
     for sid in ids:
         row = host.execute("SELECT parent_session_id, model_config FROM sessions WHERE id = ?", (sid,)).fetchone()
-        config = json.loads(row[1] or "{}") if row else {}
+        try:
+            config = json.loads(row[1] or "{}") if row else {}
+        except ValueError:
+            continue
         parent = config.get("_branched_from") if isinstance(config, dict) else None
         # A session that goes on after a compaction can carry the marker of the one before it.
         if parent and isinstance(parent, str) and row[0] in (None, "", parent):
@@ -68,14 +75,31 @@ def _branch_step(host: sqlite3.Connection, ids: list[str]) -> tuple[str, str, st
     return None
 
 
-def _copied_rows(host: sqlite3.Connection, child: str, parent: str) -> list[tuple[float, str]]:
-    """Time and role of the unbroken run of the parent's messages at the start of the branch."""
+def _copied_rows(host: sqlite3.Connection, child: str, parents: list[str]) -> list[tuple[float, str]]:
+    """Time and role of the unbroken run of the first chat's messages at the start of the branch."""
     own = host.execute(
-        "SELECT c.id FROM messages c WHERE c.session_id = ? AND NOT EXISTS (SELECT 1 FROM messages p WHERE p.session_id = ? "
-        "AND p.timestamp = c.timestamp AND p.role = c.role AND p.tool_call_id IS c.tool_call_id) ORDER BY c.id LIMIT 1",
-        (child, parent)).fetchone()
-    return host.execute("SELECT timestamp, role FROM messages WHERE session_id = ? AND id < ? ORDER BY id",
+        "SELECT c.id FROM main.messages c WHERE c.session_id = ? AND NOT EXISTS (SELECT 1 FROM main.messages p "
+        "WHERE p.session_id IN (SELECT value FROM json_each(?)) AND p.timestamp = c.timestamp AND p.role = c.role "
+        "AND p.tool_call_id IS c.tool_call_id) ORDER BY c.id LIMIT 1", (child, json.dumps(parents))).fetchone()
+    return host.execute("SELECT timestamp, role FROM main.messages WHERE session_id = ? AND id < ? ORDER BY id",
                         (child, own[0] if own else 1 << 62)).fetchall()
+
+
+def _last_stored(host: sqlite3.Connection, ids: list[str], copied: list[tuple[float, str]]) -> int | None:
+    """The newest of these messages that LCM-X holds. If it was stored late, behind messages that the branch doesn't have:
+    the newest one stored before those, so that the point is too early rather than too late."""
+    stored = host.execute("SELECT store_id, observed_at, role FROM lcm.messages WHERE session_id IN (SELECT value FROM json_each(?)) "
+                          "ORDER BY store_id", (json.dumps(ids),)).fetchall()
+    place = {row: n for n, row in enumerate(copied)}
+    held = [(place[row[1:]], row[0], row[1]) for row in stored if row[1:] in place]
+    if not held:
+        return None
+    end, last = max(when for _, _, when in held), max(held)[0]
+    later = next((store_id for store_id, when, _ in stored if when is not None and when > end), None)
+    newest = min(store_id for n, store_id, _ in held if n == last)
+    if later is None or newest < later:
+        return int(newest)
+    return max((store_id for _, store_id, _ in held if store_id < later), default=None)
 
 
 def _origin_rows(origins: list[tuple[list[str], int | None]]) -> str:
@@ -84,15 +108,19 @@ def _origin_rows(origins: list[tuple[list[str], int | None]]) -> str:
 
 def _branch_point(engine: Any, session_id: str) -> dict[str, Any]:
     """For an answer from a named chat: the last message the current chat has from it, if it was branched from it."""
-    if not session_id or session_id in _tools._session_and_lineage(engine, engine.current_session_id):
+    current = engine.current_session_id
+    if not session_id or session_id == current or session_id in _tools._session_and_lineage(engine, current):
         return {}  # found in its own chat: no look
-    return next(({"branch_point_store_id": last} for ids, last in _branch_origins(engine) or () if session_id in ids), {})
+    origins = _branch_origins(engine)
+    if origins is None:
+        return {"branch_point_error": _BRANCH_LOOK_FAILED}
+    return next(({"branch_point_store_id": last} for ids, last in origins if session_id in ids), {})
 
 
 def _branch_note(origins: list[tuple[list[str], int | None]] | None) -> str:
     """What a "not found in current session" adds in a branch; nothing in any other chat."""
     if origins is None:
-        return "; could not check whether this chat is a branch of another one, try again"
+        return f"; {_BRANCH_LOOK_FAILED}"
     if not origins:
         return ""
     ids, last = origins[0]
@@ -100,18 +128,18 @@ def _branch_note(origins: list[tuple[list[str], int | None]] | None) -> str:
     return f"; this chat was branched from session {ids[0]}: read its messages{point} with lcm_load_session(session_id={ids[0]!r})"
 
 
-def _branch_origin_node(engine: Any, node_id: Any, origins: list[tuple[list[str], int | None]]) -> Any:
-    """A summary of these chats whose messages all lie at or before the branching point, else None."""
+def _branch_origin_node(engine: Any, node_id: Any, origins: list[tuple[list[str], int | None]]) -> int | None:
+    """The branching point, if this summary's messages are all of these chats and lie at or before it, else None."""
     row = engine._dag.connection.execute(
         """WITH RECURSIVE walk(source_type, source_id) AS (
                SELECT n.source_type, CAST(j.value AS INTEGER) FROM summary_nodes n, json_each(n.source_ids) j WHERE n.node_id = ?
                UNION SELECT child.source_type, CAST(j.value AS INTEGER) FROM summary_nodes child
                JOIN walk ON walk.source_type = 'nodes' AND child.node_id = walk.source_id JOIN json_each(child.source_ids) j
-           ) SELECT COUNT(*), SUM(EXISTS (
-               SELECT 1 FROM messages m JOIN json_each(?) o ON m.session_id = json_extract(o.value, '$[0]')
-               AND m.store_id <= json_extract(o.value, '$[1]') WHERE m.store_id = walk.source_id))
-           FROM walk WHERE source_type = 'messages'""", (node_id, _origin_rows(origins))).fetchone()
-    return engine._dag.get_node(node_id) if row[0] and row[0] == row[1] else None
+           ) SELECT COUNT(DISTINCT walk.source_id), COUNT(DISTINCT m.store_id), MAX(json_extract(o.value, '$[1]')) FROM walk
+           LEFT JOIN (messages m JOIN json_each(?) o ON m.session_id = json_extract(o.value, '$[0]')
+                      AND m.store_id <= json_extract(o.value, '$[1]')) ON m.store_id = walk.source_id
+           WHERE walk.source_type = 'messages'""", (node_id, _origin_rows(origins))).fetchone()
+    return row[2] if row[0] == row[1] else None
 
 
 def _branch_origin_payload(engine: Any, ref: str, origins: list[tuple[list[str], int | None]]) -> dict[str, Any] | None:
@@ -448,13 +476,17 @@ def lcm_expand(args: Dict[str, Any], **kwargs: Any) -> str:
 
     assert raw_node_id_arg is not None
     node_id = raw_node_id_arg
+    answer_from: dict[str, Any] = {}  # which chat, for an answer from a named one or from the one this was branched from
     node = _tools._get_session_node(engine, node_id, session_id=session_id)
     if node is None and not session_id_explicit:
         origins = _branch_origins(engine)
-        node = _branch_origin_node(engine, node_id, origins) if origins else None
-        if node is None:
+        point = _branch_origin_node(engine, node_id, origins) if origins else None
+        if point is None:
             return _tools.json.dumps({"error": f"Node {node_id} not found in current session{_branch_note(origins)}"})  # type: ignore[attr-defined, no-any-return]
-        session_id_explicit = True  # the answer names the first chat, as for a call that does
+        node = engine._dag.get_node(node_id)
+        answer_from = {"session_id": node.session_id, "branch_point_store_id": point}
+    elif node is not None and session_id_explicit:
+        answer_from = {"session_id": node.session_id, **_branch_point(engine, node.session_id)}
     if node is None:
         return _tools.json.dumps({"error": f"Node {node_id} not found in session {session_id}"})  # type: ignore[attr-defined, no-any-return]
 
@@ -474,8 +506,7 @@ def lcm_expand(args: Dict[str, Any], **kwargs: Any) -> str:
             "expanded": messages,
             "pagination": pagination,
         }
-        if session_id_explicit:
-            result.update(session_id=node.session_id, **_branch_point(engine, node.session_id))
+        result.update(answer_from)
         return _tools.json.dumps(result)  # type: ignore[attr-defined, no-any-return]
 
     if node.source_type == "nodes":
@@ -494,8 +525,8 @@ def lcm_expand(args: Dict[str, Any], **kwargs: Any) -> str:
             "expanded": children,
             "pagination": pagination,
         }
-        if session_id_explicit:
-            result.update(session_id=node.session_id, **_branch_point(engine, node.session_id))
+        if answer_from:
+            result.update(answer_from)
             for child in result["expanded"]:
                 child["expand_hint"] = _tools._session_expand_hint(
                     child["node_id"], node.session_id
