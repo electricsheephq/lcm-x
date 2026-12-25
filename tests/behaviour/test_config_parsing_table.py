@@ -280,31 +280,26 @@ def isolated_environment(monkeypatch):
 
 
 @pytest.mark.parametrize("env", [False, True])
-def test_recall_guidance_and_hints_yaml(monkeypatch, tmp_path, env):
+def test_recall_guidance_yaml(monkeypatch, tmp_path, env):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(config, "_load_hermes_config_yaml", lambda *a: {
-        "lcm": {"recall_guidance": "v2", "recall_session_hints": True}})
+        "lcm": {"recall_guidance": "v2"}})
     if env:
         monkeypatch.setenv("LCM_RECALL_GUIDANCE", "v1")
-        monkeypatch.setenv("LCM_RECALL_SESSION_HINTS", "false")
     cfg = config.LCMConfig.from_env()
     assert cfg.recall_guidance == ("v1" if env else "v2")
-    assert cfg.recall_session_hints is (not env)
-    assert not {"recall_guidance", "recall_session_hints"} & set(cfg.ignored_config_yaml_lcm_keys)
-    for name in ("recall_guidance", "recall_session_hints"):
-        assert cfg.config_sources[name] == (f"env:LCM_{name.upper()}" if env else f"config_yaml:lcm.{name}")
+    assert "recall_guidance" not in cfg.ignored_config_yaml_lcm_keys
+    assert cfg.config_sources["recall_guidance"] == ("env:LCM_RECALL_GUIDANCE" if env else "config_yaml:lcm.recall_guidance")
 
 
-@pytest.mark.parametrize("guidance,hints", [(2, "true"), ("unknown", 1), (None, None)])
-def test_invalid_recall_guidance_and_hints_yaml(monkeypatch, guidance, hints):
-    monkeypatch.setattr(config, "_load_hermes_config_yaml", lambda *a: {
-        "lcm": {"recall_guidance": guidance, "recall_session_hints": hints}})
+@pytest.mark.parametrize("guidance", [2, "unknown", None])
+def test_invalid_recall_guidance_yaml(monkeypatch, guidance):
+    monkeypatch.setattr(config, "_load_hermes_config_yaml", lambda *a: {"lcm": {"recall_guidance": guidance}})
     cfg = config.LCMConfig.from_env()
-    assert cfg.recall_guidance == "v1" and cfg.recall_session_hints is False
-    for name in ("recall_guidance", "recall_session_hints"):
-        assert any(f"invalid config.yaml lcm.{name}" in w for w in cfg.config_source_warnings)
-        assert cfg.config_sources[name] == "default"
-        assert name not in cfg.ignored_config_yaml_lcm_keys
+    assert cfg.recall_guidance == "v1"
+    assert any("invalid config.yaml lcm.recall_guidance" in w for w in cfg.config_source_warnings)
+    assert cfg.config_sources["recall_guidance"] == "default"
+    assert "recall_guidance" not in cfg.ignored_config_yaml_lcm_keys
 
 
 @pytest.mark.parametrize("raw", ["V2", " v2 ", "look", " LOOK "])
@@ -318,11 +313,11 @@ def test_recall_guidance_normalizes_case_and_spaces(monkeypatch, raw, yaml):
 
 
 @pytest.mark.parametrize("name,yaml_value,default", [
-    ("recall_guidance", "v2", "v1"), ("recall_session_hints", True, False),
+    ("recall_guidance", "v2", "v1"),
 ])
 @pytest.mark.parametrize("raw", ["", " \t", "invalid"])
 @pytest.mark.parametrize("yaml", [False, True])
-def test_recall_guidance_and_hints_empty_invalid_env(monkeypatch, name, yaml_value, default, raw, yaml):
+def test_recall_guidance_empty_invalid_env(monkeypatch, name, yaml_value, default, raw, yaml):
     monkeypatch.setattr(config, "_load_hermes_config_yaml", lambda *a: {
         "lcm": {name: yaml_value} if yaml else {}})
     key = "LCM_" + name.upper()
@@ -335,7 +330,7 @@ def test_recall_guidance_and_hints_empty_invalid_env(monkeypatch, name, yaml_val
     assert bool(warnings) is invalid
     if invalid:
         assert "invalid env " + key in warnings[0]
-        assert warnings[0].endswith("expected v1, v2 or look" if name == "recall_guidance" else "expected bool")
+        assert warnings[0].endswith("expected v1, v2 or look")
 
 
 @pytest.fixture(scope="module")

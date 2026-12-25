@@ -161,7 +161,6 @@ def deliver_recall(
     event_time_fields: Callable[[dict[str, Any] | None], dict[str, str]],
     read_occurrence_source: Callable[[int], tuple[dict, dict | None]],
     rerank_enabled: Callable[[], bool],
-    session_hint: Callable[[dict[str, Any]], str | None] | None = None,
     guidance_v2: bool = False,
     session_floor_info: dict[str, Any] | None = None,
     session_delivery: Callable[..., str] | None = None,
@@ -392,8 +391,6 @@ def deliver_recall(
             if _hit_identity(hit) not in answer_ready_content and hit.get("store_id") is not None:
                 item.update(event_time_fields(event_time_rows.get(int(hit.get("store_id") or 0))))
         if detail == "answer_ready":
-            if session_hint and (hint := session_hint(hit)):
-                item["session_hint"] = hint
             item["role"] = hit.get("role")
             item["source"] = hit.get("source") or (
                 "summary" if hit.get("kind") == "summary" else ""
@@ -651,10 +648,6 @@ def deliver_recall(
                 strict_selector.unreferenced_dropped
             )
             expansion["unreferenced_omitted_count"] = unreferenced_omitted
-            if session_hint:
-                for lead in summary_leads:
-                    if hint := session_hint(lead):
-                        lead["session_hint"] = hint
             expansion["summary_leads"] = summary_leads
             expansion["reference_policy"] = (
                 "every delivered hit publishes the (store_id, content_offset, "

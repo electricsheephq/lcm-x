@@ -160,7 +160,6 @@ def test_delivery_neighbors_stay_in_window(recall_engine, monkeypatch, feature):
 @pytest.mark.parametrize("has_source", [True, False], ids=["overlap", "creation-fallback"])
 def test_summary_source_pointers_stay_in_window(recall_engine, monkeypatch, detail, has_source):
     engine = recall_engine
-    engine._config.recall_session_hints = True
     monkeypatch.setattr(tools, "resolve_provider", lambda _config: MockProvider())
     earlier = _message(engine, monkeypatch, CURRENT, "Ceramic records", START - 1)
     inside = _message(engine, monkeypatch, CURRENT, "Ceramic temperature", MID)
@@ -184,10 +183,8 @@ def test_summary_source_pointers_stay_in_window(recall_engine, monkeypatch, deta
             lead, = result["provenance"]["answer_ready"]["summary_leads"]
             assert lead["node_id"] == node
             if has_source:
-                assert lead["session_hint"].endswith(f"anchor_store_id={inside})")
                 assert lead["store_id"] == inside
             else:
-                assert "session_hint" not in lead
                 assert "store_id" not in lead
         elif not has_source:
             lead, = result["provenance"]["delivery"]["summary_leads"]
