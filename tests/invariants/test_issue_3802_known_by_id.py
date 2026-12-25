@@ -128,7 +128,8 @@ FORMS = {"order": [sent_into_a_turn], "stopped tool": [stopped_tool], "order and
          "joined questions": [deliveries_and_a_question], "order and joined questions": [sent_into_a_turn, deliveries_and_a_question],
          "reply under the summary": [reply_the_summary_holds],
          "stopped call stored again": [stopped_call_stored_again],
-         "order and stopped call stored again": [stopped_call_stored_again, sent_into_a_turn]}
+         "order and stopped call stored again": [stopped_call_stored_again, sent_into_a_turn],
+         "two stopped calls stored again": [stopped_call_stored_again, stopped_call_stored_again]}
 
 
 def compacted(chat):
@@ -198,6 +199,34 @@ def test_words_that_are_not_a_notice_stay_in_the_list(chat, stored, words):
     chat.go_on()
     assert not chat.missing()
     assert any(row["content"] == words for row in chat.rows) or any(row["content"] == words for row in chat.stored)
+
+
+@pytest.mark.parametrize("turns", [10, 25], ids=["right behind the summaries", "the last turn"])
+def test_a_copy_among_the_newest_messages_does_not_stop_it(chat, turns):
+    chat = chat(turns)
+    load = stopped_call_stored_again(chat)
+    chat.dropped_compaction("stop")
+    _call, copy = (row["store_id"] for row in chat.stored if row.get("tool_calls"))
+    assert copy > max(store_id for node in chat.leaves for store_id in node.source_ids)
+    load()
+    chat.engine.shutdown()
+    chat.open()
+    _goes_on(chat)
+
+
+def test_a_listed_message_that_says_something_else_now_stays(chat):
+    """The id names the row of the tool result, but the words are new. No restart, so the new words are not stored either."""
+    chat = chat(2)
+    stopped_tool(chat)
+    chat.turn()
+    chat.dropped_compaction("stop")
+    at = next(at for at, row in enumerate(chat.rows) if row["role"] == "tool")
+    result, chat.rows[at] = chat.rows[at], {**chat.rows[at], "content": "[m907] The build is done."}
+    chat.sent[chat.sent.index(result)] = chat.rows[at]
+    before, after, _reason = chat.go_on()
+    assert after == before
+    assert chat.rows[at]["content"] == "[m907] The build is done."
+    assert not chat.missing()
 
 
 def test_a_second_row_with_other_words_stops_it(chat):
