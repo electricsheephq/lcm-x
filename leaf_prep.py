@@ -908,7 +908,7 @@ class _LeafPrep:
                     skipped = self._level_three_merges.setdefault(job.key, {})
                     skipped.pop(ids, None)
                     skipped[ids] = signature
-                    if len(skipped) > _MERGES_PER_CONVERSATION:
+                    if len(skipped) > _merges_kept(config):
                         del skipped[next(iter(skipped))]
                     if job.key not in self._merge_recency:
                         self._touch_merge_state_locked(job.key)
