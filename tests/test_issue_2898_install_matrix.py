@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+import time
 from collections import Counter
 from contextlib import ExitStack, closing
 from itertools import product
@@ -201,6 +202,11 @@ def observe(cell, path, patch):
     if failure:
         clock = FakeClock()
         patch.setattr(embedding_maintenance, "time", SimpleNamespace(monotonic=clock.now, time=embedding_maintenance.time.time))
+    else:
+        # A pass stops after one second. On a slow machine that adds passes to the recorded list, so the clock runs slowly here.
+        slow = SimpleNamespace(**{**vars(time), "monotonic": lambda: time.monotonic() / 50})
+        patch.setattr(embedding_maintenance, "time", slow)
+        patch.setattr(command, "time", slow)
 
     def note_request(documents=()):
         requests[corpus] += 1

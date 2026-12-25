@@ -56,6 +56,8 @@ def parse_recall_options(raw):
     if config.config_source_warnings:
         raise RecallOptionError("invalid --recall-option value")
     parsed = {key: getattr(config, key) for key in sorted(options)}
+    if parsed.get("recall_guidance") == "look":
+        raise RecallOptionError("--recall-option recall_guidance=look changes only the host's system prompt, not FMP's")
     # NaN or infinity cannot round-trip a manifest identity check (nan != nan).
     if any(isinstance(v, float) and not math.isfinite(v) for v in parsed.values()):
         raise RecallOptionError("invalid --recall-option value")
