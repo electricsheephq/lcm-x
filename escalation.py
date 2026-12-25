@@ -901,6 +901,11 @@ def _log_summary_error(error: Exception, *, text: str | None = None) -> None:
     log("LLM summarization failed: %s", error if text is None else text)
 
 
+def _named_route(name: str, route: dict | None) -> str:
+    """#3390: ``name`` as configured, plus the provider and model the host reported for the call, if it did."""
+    return f"{name}, route={route.get('provider')}/{route.get('model')}" if route else name
+
+
 def _call_llm_for_summary(prompt: str, max_tokens: int,
                            model: str = "", timeout: float | None = None,
                            reasoning_effort: str = "") -> Optional[str]:
@@ -939,13 +944,14 @@ def _call_llm_for_summary(prompt: str, max_tokens: int,
             content = str(content) if content else ""
         if not content.strip():
             _summary_call.fault = "empty_reply"
-            logger.warning("LCM summary discarded empty output (model=%s); escalating", model or "<default>")
+            logger.warning("LCM summary discarded empty output (model=%s); escalating",
+                           _named_route(model or "<default>", route_info))
         sanitized = _sanitize_reasoning_summary(content)
         if content.strip() and not sanitized:
             _summary_call.fault = "reasoning_only"
             logger.warning(
                 "LCM summary discarded reasoning-only output (model=%s); escalating",
-                model or "<default>",
+                _named_route(model or "<default>", route_info),
             )
         removed_codes = 0
         if stamp_code:
@@ -960,7 +966,8 @@ def _call_llm_for_summary(prompt: str, max_tokens: int,
             logger.warning(
                 "LCM summary discarded output that violated the integrity contract "
                 "(model=%s, check=%s, fault=%s%s, reply_tokens=%d%s); escalating",
-                model or "<default>", failed_check, _summary_call.fault, f", parser={faults[0]}" if cut else "",
+                _named_route(model or "<default>", route_info), failed_check, _summary_call.fault,
+                f", parser={faults[0]}" if cut else "",
                 count_tokens(sanitized), ", finish=length" if cut else "",
             )
             logger.info("LCM summary contract shape: check=%s last_line=%s", failed_check, _summary_contract_shape(sanitized))
@@ -1491,7 +1498,7 @@ def _invoke_summary_llm_routes(
                     f" fault={attempt.fault}" if attempt.fault else ""),
                 "unknown" if source_tokens is None else source_tokens,
                 count_tokens(result) if result else 0,
-                candidate_model or _DEFAULT_ROUTE_KEY,
+                _named_route(candidate_model or _DEFAULT_ROUTE_KEY, route),
             )
         if outcome.kind is SummaryOutcomeKind.CONFIG_ERROR:
             log_error = error if attempt.error_log_text is None else RuntimeError(attempt.error_log_text)

@@ -68,6 +68,7 @@ from .ingest_protection import (
     recover_hermes_persisted_output_with_file_stat,
     redact_sensitive_value,
 )
+from .db_bootstrap import session_route_names
 from .lifecycle_state import (
     COMPACTION_COMMIT_PROOF_METADATA_PREFIX as _COMPACTION_COMMIT_PROOF_METADATA_PREFIX,
 )
@@ -3492,6 +3493,8 @@ class ReconcileMixin:
                     # regular proof walk continues to account for all stored rows.
                     if row["conversation_id"] in provisional_owners and row["source"] == _DELEGATE_SOURCE:
                         continue
+                    while provisional_owners and index < n and self._is_ignored_without_row(messages[index], row):
+                        index += 1
                     if index >= n:
                         return None
                     identity = proof_identity(
@@ -4316,7 +4319,7 @@ class ReconcileMixin:
 
         return self._reconcile_unmatched_store_history(run)
 
-    def _provisional_rebind_proof(self, provisional_owners):
+    def _provisional_rebind_proof(self, provisional_owners, names=()):
         session_id = self._session_id
         current_binding = self._emission_binding()
         for owner in provisional_owners:
@@ -4324,6 +4327,7 @@ class ReconcileMixin:
             if previous is None or not (
                 previous.current_session_id == session_id
                 or previous.current_session_id is None and previous.last_finalized_session_id == session_id
+                or owner in names  # #1250: after a crash the old route names the next chat; the proof is this session's
             ):
                 continue
             proof = self._durable_commit_proof_payload(binding={
@@ -4335,6 +4339,15 @@ class ReconcileMixin:
             ):
                 return proof
         return None
+
+    def _is_ignored_without_row(self, message, row) -> bool:
+        """#1250: whether ``message`` is ignored, or our placeholder for an ignored one, and ``row`` is not a copy of it.
+        The ordered walks pass over it, because an ignored message is never stored."""
+        text = text_content_for_pattern_matching(message.get("content")) or ""
+        return bool(_IGNORED_REPLAY_PLACEHOLDER_RE.fullmatch(text.strip())
+                    or self._matches_ignore_message_patterns(message)) and (
+            not row or self._message_replay_identity(message, strip_carrier=False)
+            != self._message_replay_identity(row, stored_row=True, allow_pruned_tool_alias=False))
 
     def _cursor_from_provisional_rebind(
         self, messages, stored_rows, *, original_messages=None, tool_rewind=None,
@@ -4348,13 +4361,18 @@ class ReconcileMixin:
             owners = {session_id, *predecessors}
             if self._conversation_id in owners:
                 return None
+            # #1250: after /handoff the previous binding is another proven name of this session.
+            names = []
+            if any(row["conversation_id"] not in {"", self._conversation_id, *owners} for row in stored_rows):
+                names = session_route_names(self._store.connection, self._conversation_id, session_id)
+            owners.update(names)
             stored_rows = [
                 row for row in stored_rows
                 if not (row["conversation_id"] in owners and row["source"] == _DELEGATE_SOURCE)
             ]
-            if not predecessors and not any(row["conversation_id"] == session_id for row in stored_rows):
+            if not predecessors and not any(row["conversation_id"] in owners for row in stored_rows):
                 return None
-            proof = self._provisional_rebind_proof([session_id, *predecessors])
+            proof = self._provisional_rebind_proof([session_id, *predecessors, *names], names)
             if not proof:
                 return None
             cursor = self._cursor_from_durable_commit_proof(messages, payload=proof, provisional_owners=owners)
@@ -4365,11 +4383,15 @@ class ReconcileMixin:
             # Every projected raw occurrence must still match its row in the ordered tail.
             projection, identities = self._occurrence_replay_identities(messages, proof)
             matched = [(index, identity) for index, identity in enumerate(identities[:cursor]) if identity is not None]
+            # What stands in the list without our own text: behind a carrier's summary only the host's message.
+            own = [message if entry.generated_span is None else {**message, "content": entry.effective_identity[1].strip()}
+                   for message, entry in zip(messages, projection.entries[:cursor])]
             if not matched or not any(
                 entry.generated_span is not None and (
-                    identity is None or entry.kind == "carrier" and (entry.retained_source or {}).get("store_id")
+                    identity is None or entry.kind == "carrier" and (
+                        (entry.retained_source or {}).get("store_id") or self._is_ignored_without_row(message, None))
                 )
-                for entry, identity in zip(projection.entries[:cursor], identities[:cursor])
+                for message, entry, identity in zip(own, projection.entries, identities)
             ):
                 return None
             if proof["conversation_id"] in predecessors:
@@ -4385,9 +4407,14 @@ class ReconcileMixin:
                         if row["conversation_id"] in owners and row["source"] != _DELEGATE_SOURCE
                     )
                 stored_rows = sorted([*stored_rows, *carried.values()], key=lambda row: row["store_id"])
-            if len(matched) > len(stored_rows):
-                return None
-            suffix = stored_rows[-len(matched):]
+            shown, left = [], list(stored_rows)
+            for index, identity in reversed(matched):
+                if self._is_ignored_without_row(own[index], left[-1] if left else None):
+                    continue
+                if not left:
+                    return None
+                shown.append((index, identity, left.pop()))
+            matched, suffix = [(index, identity) for index, identity, _ in shown[::-1]], [row for *_, row in shown[::-1]]
             if not any(row["conversation_id"] in owners for row in suffix):
                 return None
             metadata = self._remapped_output_metadata(messages, proof, cursor)
@@ -4436,7 +4463,9 @@ class ReconcileMixin:
                         or durable_uids and uid not in durable_uids
                     )
                     uid_row = resolved_uids.get(index)
-                    same_uid = uid_row is not None and uid_row["store_id"] == store_id
+                    # #1250: after a move the id bound to this very row is a witness too, next to bytes and order.
+                    same_uid = (uid_row is not None and uid_row["store_id"] == store_id
+                                or names and uid is not None and uid in durable_uids)
                     same_stamp = stamp is not None and stamp == observed
                     if (uid_conflict or (stamp is not None and observed is not None and not same_stamp)
                             or not (same_stamp or same_uid)):

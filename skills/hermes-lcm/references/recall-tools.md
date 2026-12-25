@@ -36,12 +36,12 @@ Use for discovery across current-session raw messages and summary nodes.
 
 - `query` is FTS5 text by default; it is not a regex.
 - Indexed history full-text queries AND terms by default; uppercase OR/NOT, quoted phrases, and term* prefixes (2+ alphanumeric characters) are honoured.
-- Indexed history zero hits with multiple terms retry once with any-term matching; `retried='any_term'` reports this. The retry ranks by relevance unless a `sort` was given. Top-level OR/NOT queries and CJK/emoji substring searches do not retry.
+- In `mode='full_text'`, indexed history zero hits with multiple terms retry once with any-term matching; `retried='any_term'` reports this. The retry ranks by relevance unless a `sort` was given. Top-level OR/NOT queries and CJK/emoji substring searches do not retry.
 - With `session_scope='all'` or `'session'` and no `content_scope`, a full-text search also searches saved tool outputs, newest first, for about half a second, unless a message of another chat holds all the words (the current chat and earlier answers of these tools do not count). `partial` says how many were searched and why it stopped; name one session to search older ones.
 - `content_scope='externalized'` matches the query as typed or all its terms in any order (quoted phrases kept, uppercase OR honoured); a NOT query matches only as typed.
 - Keep `sort='recency'` for recent events, use `sort='relevance'` for the strongest older match, and use `sort='hybrid'` when both matter.
 - With `LCM_RECALL_GREP_STEMMED=true` (default false), full-text history search uses the ready Porter index (for example, `cake` matches `cakes`) and falls back to the plain index if unavailable or failing. A top-level uppercase OR query defaults to relevance unless you pass `sort`; other queries retain recency ordering.
-- `mode='semantic'` or `'hybrid'` is useful when embeddings are configured; degraded coverage is reported.
+- `mode='semantic'` or `'hybrid'` is useful when embeddings are configured; degraded coverage is reported. In a session without summaries the hits are full-text matches and a `note` says so.
 - Broader `session_scope='all'|'session'` is explicit, bounded, raw-message-only archive recovery inside `lcm.db`.
 - Delegated subagents are stored under their own session ids: `session_scope='current'` also searches the current session's subagents, `session_scope='session'` takes a subagent's id, and a subagent's hit carries `lineage: "subagent of <parent id>"` (also in `lcm_recall`).
 - Exact role/time/source/conversation filters apply before limiting where supported.

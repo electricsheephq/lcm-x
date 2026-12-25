@@ -2764,10 +2764,13 @@ def _lcm_grep_semantic(
         empty_reason = getattr(knn_results, "reason", None)
         if empty_reason == "no_summaries_in_scope":
             verb = "has" if len(knn_conversation_ids) == 1 else "have"
-            return degraded(
+            payload = degraded(
                 f"{scope} {verb} no summaries yet, so search by meaning has nothing "
                 "to look at here; these are full-text matches"
             )
+            if "error" not in payload:  # an empty scope is no fault (#3430)
+                payload.update(degraded_to_fts=False, coverage=coverage, note=payload.pop("degraded_reason"))
+            return payload
         if empty_reason == "vectors_missing_in_scope":
             return degraded(
                 f"summaries in {scope} have no vectors yet (run /lcm embed backfill --apply); "
@@ -2930,12 +2933,16 @@ def _lcm_grep_hybrid(
                 coverage=str(semantic.get("coverage", "none")),
             )
         return semantic
-    if semantic.get("degraded_to_fts"):
-        return degraded_to_fts(
+    if semantic.get("degraded_to_fts") or "note" in semantic:
+        response = degraded_to_fts(
             str(semantic.get("degraded_reason", "semantic arm unavailable")),
             coverage=str(semantic.get("coverage", "none")),
             cut=semantic.get("_meaning_cut", False),
         )
+        if "note" in semantic:  # the same answer, without the fault
+            response.update(degraded_to_fts=False, note=semantic["note"])
+            del response["degraded_reason"]
+        return response
 
     if time.monotonic() >= deadline:
         return _lcm_grep_deadline_error("hybrid", "fusion")
@@ -3000,7 +3007,7 @@ def _lcm_grep_timed_answer(payload: dict[str, Any]) -> str:
     if payload.get("timeout"):
         cut = ["fts", "summary"]
     elif "error" not in payload:
-        if payload.get("mode") == "hybrid" or payload.get("degraded_to_fts"):
+        if payload.get("mode") == "hybrid" or payload.get("degraded_to_fts") or "note" in payload:
             failed = "message_search_error" in payload or "summary_search_error" in payload
             (cut if failed else finished).append("fts")
         if meaning_cut:

@@ -932,6 +932,8 @@ reply checked against the contract. If the host reports that the reply reached i
 `finish=length`, the fault is `cut_at_limit`, and `parser=<code>` beside it holds the fault found in the text.
 The INFO line remains `LCM summary contract shape: check=<check> last_line=<list|heading|bold|trailing|missing|other>`.
 For empty and reasoning-only replies, the result line adds only `fault=<code>` after `reason=no_content`.
+Where Hermes reports the provider and model of the call, each of these warnings adds `route=<provider>/<model>`
+after `model=...`; `model=<default>` or `<task-default>` means that LCM-X itself names no model.
 These diagnostics omit reply text and tag names.
 
 If `cut_at_limit` returns often for one model, that model needs more room than the limit allows (with some
@@ -1660,6 +1662,11 @@ After `/branch` in a messaging chat, older messages that had already left the
 chat without a summary stay out of the branch's view, and a search in the
 branch does not find them unless it covers other sessions too
 ([#3809](https://github.com/electricsheephq/lcm-x/issues/3809)).
+
+The summary a branch starts with stays in view and goes into the branch's own
+next summary, unless one of your `ignore_message_patterns` matches its text. It
+still belongs to the first chat: `lcm_expand` cannot open its number from the
+branch.
 
 With Hermes' `compression.in_place: false` (the default is `true`), every
 compaction starts a new session, and the same happens there: messages that
