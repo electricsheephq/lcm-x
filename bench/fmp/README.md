@@ -140,7 +140,7 @@ Both options are recorded in run manifests and checked for judging; the label is
 `n/a` for agentic and full-context delivery. Score keys distinguish these arm axes.
 
 Repeat `--recall-option KEY=VALUE` on `canary`, `answer`, and `judge`, for example
-`--recall-option recall_later_statements=2`, to override a selected checkout's
+`--recall-option recall_scan_max_rows=2000`, to override a selected checkout's
 `recall_` config fields using its environment parsers. Invalid keys and values
 are refused before stores or backends are built. Options affect frozen engine
 opens and MCP schemas/results; store building keeps defaults. Repeat the answer's

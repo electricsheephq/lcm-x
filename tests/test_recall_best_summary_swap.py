@@ -144,7 +144,6 @@ def test_messages_the_model_still_reads_stay_last(recall):
     ({"recall_reference_strict": False}, {"detail": "answer_ready"}),
     ({}, {"min_sessions": 3}),
     ({"recall_min_sessions": 8}, {}),
-    ({"recall_later_statements": 1}, {}),
     ({"recall_extra_entries": 4}, {}),
 ])
 def test_modes_that_choose_messages_by_what_is_shown_stay_as_they_were(recall, settings, args):

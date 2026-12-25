@@ -12,7 +12,7 @@ from hermes_lcm import cloud_reader, tools
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.readonly_store import ReadOnlySummaryDAG
 from hermes_lcm.vector_store import VectorStore
-from tests import test_lcm_recall, test_recall_later_statements
+from tests import test_lcm_recall
 from tests.test_adaptive_retrieval import _call, _engine, _start
 from tests.test_lcm_recall import (
     CURRENT,
@@ -22,7 +22,6 @@ from tests.test_lcm_recall import (
 )
 
 recall_engine = test_lcm_recall.recall_engine
-statements = test_recall_later_statements.statements
 
 START = 1_700_000_000
 END = START + 10
@@ -135,12 +134,11 @@ def test_answer_ready_summary_sources_honor_bounds(recall_engine, monkeypatch):
     assert [lead["node_id"] for lead in result["provenance"]["answer_ready"]["summary_leads"]] == [node]
 
 
-@pytest.mark.parametrize("feature", ["adjacent", "later", "session"])
+@pytest.mark.parametrize("feature", ["adjacent", "session"])
 def test_delivery_neighbors_stay_in_window(recall_engine, monkeypatch, feature):
     engine = recall_engine
     engine._config.embeddings_enabled = False
     engine._config.recall_adjacent_reply = feature == "adjacent"
-    engine._config.recall_later_statements = int(feature == "later")
     engine._config.recall_delivery_unit = "session" if feature == "session" else "hits"
     before = _message(engine, monkeypatch, CURRENT, "Ceramic records", START - 1)
     inside = _message(engine, monkeypatch, CURRENT, "Kiln calibration?", MID)
@@ -430,11 +428,16 @@ def test_adaptive_recall_passes_bounds(tmp_path, monkeypatch):
         engine.shutdown()
 
 
-def test_no_window_preserves_unbounded_response_bytes(statements):
-    engine, _, _ = statements
-    golden = json.loads((Path(__file__).parent / "fixtures/recall_later_statements_golden.json").read_text())
+def test_no_window_preserves_unbounded_response_bytes(recall_engine, monkeypatch):
+    engine = recall_engine
+    engine._config.embeddings_enabled = False
+    monkeypatch.setattr(tools.time, "time", lambda: 1700000200)
+    for session, text, stamp in (("old", "orchidpassport My favorite hobby is pottery.", 1700000000),
+                                 ("new", "My favorite hobby is now watercolor painting.", 1700000100)):
+        engine._store.append(session, {"role": "user", "content": text, "timestamp": stamp})
+    golden = json.loads((Path(__file__).parent / "fixtures/recall_default_golden.json").read_text())
     for detail, expected in golden.items():
-        response = test_recall_later_statements.invoke(engine, detail)
+        response = tools.lcm_recall({"query": "orchidpassport", "limit": 4, "detail": detail}, engine=engine)
         assert "time_window" not in json.loads(response)
         assert response == tools.lcm_recall({
             "query": "orchidpassport", "limit": 4, "detail": detail,

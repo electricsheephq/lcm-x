@@ -213,7 +213,6 @@ def _parse_int_env(key: str, default: int, *, warnings: list[str] | None = None)
 def _recall_snippet_window_hits(
     value: Any, *, warnings: list[str] | None = None, allow_string: bool = True,
     source: str = "recall_snippet_window_hits", name: str = "recall_snippet_window_hits",
-    max_count: int = 25,
 ) -> int:
     """Validate the opt-in window count; match tools._LCM_RECALL_LIMIT_CAP."""
     try:
@@ -227,19 +226,12 @@ def _recall_snippet_window_hits(
             warnings.append(f"invalid {source}={value!r} ignored; using {name}=0")
         return 0
     # Mirrors tools._LCM_RECALL_LIMIT_CAP (25).
-    return min(count, max_count)
+    return min(count, 25)
 
 
 def _recall_extra_entries(value: Any, **kwargs) -> int:
     return _recall_snippet_window_hits(value, **{
         "source": "recall_extra_entries", "name": "recall_extra_entries", **kwargs,
-    })
-
-
-def _recall_later_statements(value: Any, **kwargs) -> int:
-    return _recall_snippet_window_hits(value, **{
-        "source": "recall_later_statements", "name": "recall_later_statements",
-        "max_count": 5, **kwargs,
     })
 
 
@@ -1255,7 +1247,7 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("recall_adjacent_reply", "LCM_RECALL_ADJACENT_REPLY", bool),
     _EnvFieldSpec("recall_snippet_window_hits", "LCM_RECALL_SNIPPET_WINDOW_HITS", int),
     _EnvFieldSpec("recall_extra_entries", "LCM_RECALL_EXTRA_ENTRIES", int),
-    _EnvFieldSpec("recall_later_statements", "LCM_RECALL_LATER_STATEMENTS", int),
+    _EnvFieldSpec("recall_later_statements", "LCM_RECALL_LATER_STATEMENTS", int, "v0.36.0"),
     _EnvFieldSpec("recall_min_sessions", "LCM_RECALL_MIN_SESSIONS", int),
     _EnvFieldSpec("recall_session_hints", "LCM_RECALL_SESSION_HINTS", bool),
     _EnvFieldSpec("recall_guidance", "LCM_RECALL_GUIDANCE", str),
@@ -1668,7 +1660,7 @@ class LCMConfig:
     recall_adjacent_reply: bool = False
     recall_snippet_window_hits: int = 0
     recall_extra_entries: int = 0
-    recall_later_statements: int = 0
+    recall_later_statements: int = 0  # Removed in v0.36.0; read and ignored.
     # Preserve today's recency prior; 1.0 disables decay, including undated hits.
     recall_recency_floor: float = 0.5
     # Opt-in Porter-index grep and relevance ordering for an implicit-sort OR query.
@@ -2020,23 +2012,6 @@ class LCMConfig:
             else "config.yaml lcm.recall_extra_entries",
         )
         _record("recall_extra_entries", window_source
-                if len(config_source_warnings) == warning_count else "default")
-
-        window_hits = prefix_yaml.get("recall_later_statements", 0) if isinstance(prefix_yaml, dict) else 0
-        window_env = env.get("LCM_RECALL_LATER_STATEMENTS", "")
-        window_source = (
-            "env:LCM_RECALL_LATER_STATEMENTS" if window_env.strip()
-            else "config_yaml:lcm.recall_later_statements"
-            if isinstance(prefix_yaml, dict) and "recall_later_statements" in prefix_yaml else "default"
-        )
-        warning_count = len(config_source_warnings)
-        c.recall_later_statements = _recall_later_statements(
-            window_env if window_env.strip() else window_hits, warnings=config_source_warnings,
-            allow_string=bool(window_env.strip()),
-            source="env LCM_RECALL_LATER_STATEMENTS" if window_env.strip()
-            else "config.yaml lcm.recall_later_statements",
-        )
-        _record("recall_later_statements", window_source
                 if len(config_source_warnings) == warning_count else "default")
 
         raw_floor = env.get("LCM_RECALL_MIN_SESSIONS", "").strip()
