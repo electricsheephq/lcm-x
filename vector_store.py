@@ -2660,14 +2660,14 @@ class VectorStore:
                 else:
                     rows = len(ids)
                 piece_bytes, reader_count = _reading_plan(rows * dim * 4, effective_cpus())
-                if far_apart:  # Many small reads: as many readers as for the whole stretch.
-                    reader_count = _reading_plan(far_apart * dim * 4, effective_cpus())[1]
                 piece_rows = max(1, piece_bytes // (dim * 4))
-                if far_apart:
+                if far_apart:  # Many small reads: as many readers as for the whole stretch, and each gets a share.
+                    reader_count = _reading_plan(far_apart * dim * 4, effective_cpus())[1]
+                    piece_rows = min(piece_rows, -(-rows // reader_count))
                     newest_first = sorted(written or [], reverse=True)
                     pending.extend(
-                        (f"json_each(?) t CROSS JOIN {table} v ON v.rowid = t.value AND v.identity_hash = ?",
-                         (json.dumps(newest_first[start:start + piece_rows]), identity))
+                        (f"json_each(?) t CROSS JOIN {table} v ON v.rowid = t.value",
+                         (json.dumps(newest_first[start:start + piece_rows]),))
                         for start in range(0, rows, piece_rows)
                     )
                 elif ids is None:
@@ -3277,8 +3277,7 @@ class VectorStore:
         chunk_source = """lcm_chunk_meta cm
                 JOIN messages m ON m.store_id = cm.store_id"""
         recent = None
-        dated = since is not None or until is not None
-        if one_row and dated and conversation_ids is None and source is None and not hide_copies:
+        if one_row and conversation_ids is None and source is None and not hide_copies:  # So there is a date.
             recent = self._few_messages_sql(self._conn, since, until)
         if one_row and recent is None:
             recent = self._recent_messages_sql(self._conn, since)

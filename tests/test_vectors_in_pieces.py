@@ -830,6 +830,38 @@ def test_more_than_every_sixteenth_vector_is_read_as_before(tmp_path, monkeypatc
             with monkeypatch.context() as patch:
                 patch.setattr(VectorStore, "_few_messages_sql", None)
                 _search(store, "knn_chunks", np.eye(DIM)[0], 5, deadline=time.monotonic() + 60, **options, **dates)
+                _row_by_row(store, "knn_chunks", np.eye(DIM)[0], 5, **dates)
+    store.close()
+
+
+def test_far_apart_vectors_are_shared_by_the_readers(tmp_path, monkeypatch):
+    store = _sent_and_written(tmp_path / "lcm.db", np.random.default_rng(29), "mixed", imported=True)
+    read, sizes = VectorStore._read_piece, []
+
+    def noted(numpy, conn, head, source, args, dim):
+        found = read(numpy, conn, head, source, args, dim)
+        if head == "v.rowid":
+            sizes.append(len(found[0]))
+        return found
+
+    monkeypatch.setattr(VectorStore, "_read_piece", staticmethod(noted))
+    # Four readers for the whole stretch, one for so few rows.
+    monkeypatch.setattr(vsm, "_reading_plan", lambda total, _cpus: (2**20, 4 if total > 1_000 * DIM * 4 else 1))
+    with _dated(monkeypatch), _no_leftovers(monkeypatch) as opened:
+        assert _search(store, "knn_chunks", np.eye(DIM)[0], 5, since=T0 + 100_000, until=T0 + 104_100, deadline=time.monotonic() + 60)
+    assert len(opened) == 4 and sorted(sizes) == [9, 11, 11, 11]
+    store.close()
+
+
+def test_the_written_time_alone_leads_when_sent_times_do_not_count(tmp_path, monkeypatch):
+    """An import with event times switched off: no message was sent on that day, but all were written then."""
+    store = _sent_and_written(tmp_path / "lcm.db", np.random.default_rng(30), "mixed", imported=True, event_time_dates=False)
+    dates = {"since": T0 + 1e7 + 10, "until": T0 + 1e7 + 11}
+    for small_bytes in (0, 10**12):
+        with _dated(monkeypatch, small_bytes=small_bytes):
+            result = _search(store, "knn_chunks", np.eye(DIM)[0], 500, deadline=time.monotonic() + 60, **dates)
+            _assert_same(result, store, "knn_chunks", np.eye(DIM)[0], 500, **dates)
+        assert len(result) == 101
     store.close()
 
 
