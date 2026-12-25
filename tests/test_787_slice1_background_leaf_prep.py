@@ -27,6 +27,7 @@ from hermes_lcm.engine import LCMEngine
 from hermes_lcm.escalation import SummarySpendGuard
 from tests.test_issue_622_slow_load import _Ctx, _Manager, _install_host, _load_plugin
 from tests.test_prepared_merges_pass_side import _seed
+from tests.old_joined_row import old_joined_rows  # noqa: F401  (a fixture, asked for by name)
 
 WINDOW = 60_000  # T = 45,000; P = 36,000; L = 45,000 - max(2 x 2,000, 6,000) = 39,000
 CHUNK = 2_000
@@ -305,6 +306,7 @@ def _second_crossing_view(engine, provider):
     pytest.fail("second crossing was never reached")
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 def test_replayed_carrier_first_promotes_without_a_system_row(engine, provider, _isolated):
     view = _second_crossing_view(engine, provider)
     chain = leaf_prep.ready_chain(engine._store.db_path, "conv", _frontier(engine))
@@ -316,6 +318,7 @@ def test_replayed_carrier_first_promotes_without_a_system_row(engine, provider, 
     assert list(chain[0].covered_store_ids) in _leaf_sources(engine)
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 def test_summary_carrier_with_unmapped_glued_row_rejects_prepared_chain(
     engine, provider, _isolated
 ):

@@ -32,6 +32,7 @@ from tests.harness import engine_context
 import tests.test_compression_boundary as compression_boundary
 from tests.test_issue_10_persisted_output_spillover import _write_output
 from tests.test_reconcile_oob_message_block import OOB_BLOCK
+from tests.old_joined_row import old_joined_rows  # noqa: F401  (a fixture, asked for by name)
 
 FLAGS = [dict(strip_carrier=s, allow_pruned_tool_alias=a) for s in (True, False) for a in (True, False)]
 WORD = " lorem ipsum dolor"
@@ -330,6 +331,7 @@ def _raising_io(monkeypatch, log, owner):
                 monkeypatch.setattr(module, name, make(f"{module.__name__}.{name}", value))
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 def test_a2_admitted_rows_read_no_state(tmp_path, monkeypatch):
     rng = random.Random(246)
     with _engine(tmp_path) as engine:
@@ -405,6 +407,7 @@ def real_artifacts(tmp_path):
     return out
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 def test_a3_real_artifacts_are_rejected_and_never_remembered(tmp_path):
     artifacts = real_artifacts(tmp_path)
     assert {kind for kind, _ in artifacts} == {"summary", "projection", "ingest_placeholder", "externalized",
