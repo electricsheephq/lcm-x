@@ -20,6 +20,7 @@ The prepared case also requires a `prepared_leaves_promoted` stop on each side.
 A3 requires the settled estimate to be at least the sent prompt size minus 200 tokens, including host overhead.
 A4 requires a pass stopped by `prepared_leaves_promoted` to send at most its low water plus 200 tokens.
 A4 also requires the candidate's highest low water to be at most the previous GA's highest, with no tolerance.
+A5 requires the candidate's passes to use at least as many prepared leaves in all as the previous GA's, with no tolerance.
 The estimate runs about 15 tokens per leaf below the sent size. A pass with 13 or more leaves needs a wider estimate tolerance.
 At each stable release, move `PREVIOUS_GA`, add its pin and configuration in `trees.py`, fetch the pin in CI, and update `test_previous_ga_pin`.
 Keep the v0.31.5 pin for the regression test. The default sample keeps its own baseline.

@@ -30,6 +30,7 @@ from .db_bootstrap import (
     refuse_schema_version_too_new,
     rotation_predecessor_session_ids,
     run_versioned_migrations,
+    session_route_names,
 )
 from .sqlite_session import ConnectionPolicy, open_connection
 from .head_copy import known_head_copy_ids
@@ -57,7 +58,7 @@ def provisional_publication_owners(
     *,
     store_complete: bool = True,
 ) -> dict[str, list[str]]:
-    """Session-id owners whose skipped rows a store-complete leaf can cover."""
+    """Session-id owners, and this session's proven route names (#1250), whose skipped rows a store-complete leaf can cover."""
     if not store_complete or not identity_anchor_enabled():
         return {}
     if not conversation_id or not session_id or conversation_id == session_id:
@@ -73,7 +74,9 @@ def provisional_publication_owners(
     ).fetchone()
     if binding is None or binding[0] != session_id:
         return {}
-    return {source: chain[index:] for index, source in enumerate(chain)}
+    owners = {source: chain[index:] for index, source in enumerate(chain)}
+    owners[session_id] = chain + session_route_names(conn, conversation_id, session_id)
+    return owners
 
 
 def select_unpublished_provisional_rows(
@@ -446,6 +449,52 @@ class LifecycleStateStore:
         )
         self._conn.commit()
         return self.get_by_conversation(conversation_id) if cursor.rowcount == 1 else None
+
+    @_synchronized
+    def resume_behind_own_summary(self, state: LifecycleState, session_id: str) -> LifecycleState:
+        """#1250: a session that comes back starts behind the newest message that its newest summary covers. A summary of
+        messages that were all left out on purpose covers none, and says nothing.
+
+        The row of the conversation cannot tell where that is after another session used the conversation (``/new``,
+        then back to the old chat) or when this session goes on under another of its names (``/handoff``). Started
+        too low, a leaf covers those messages a second time, and the publication refuses the paid summary."""
+        if not identity_anchor_enabled():
+            return state
+        names = provisional_publication_owners(self._conn, state.conversation_id, session_id, []).get(session_id, [])
+        reached, = self._conn.execute(
+            """
+            SELECT MAX(m.store_id) FROM json_each((
+                SELECT source_ids FROM summary_nodes WHERE session_id = :session AND source_type = 'messages'
+                AND source_ids != '[]' ORDER BY node_id DESC LIMIT 1
+            )) AS source CROSS JOIN messages AS m ON m.store_id = source.value
+            WHERE m.session_id = :session AND (TRIM(COALESCE(m.conversation_id, '')) IN ('', :conversation)
+                OR m.conversation_id IN (SELECT value FROM json_each(:names)))
+            """,
+            {"session": session_id, "conversation": state.conversation_id, "names": json.dumps(names)},
+        ).fetchone()
+        if (reached or 0) <= state.current_frontier_store_id:
+            return state
+        # In a chat of two windows, this conversation's messages above its own newest summarised one are in no summary yet
+        # and stay above the position. One missing further down was left out on purpose, as an ignored message or a second
+        # copy is: a publication accounts for every message of its conversation up to its end.
+        waiting = self._conn.execute(
+            """
+            SELECT 1 FROM messages WHERE session_id = :session AND conversation_id = :conversation
+                AND store_id <= :reached AND COALESCE(source, '') != :delegate AND store_id > (
+                    SELECT MAX(:position, COALESCE(MAX(m.store_id), 0))
+                    FROM summary_nodes AS node, json_each(node.source_ids) AS source
+                    CROSS JOIN messages AS m ON m.store_id = source.value
+                    WHERE node.session_id = :session AND node.source_type = 'messages'
+                        AND m.session_id = :session AND m.conversation_id = :conversation
+                )
+            LIMIT 1
+            """,
+            {"session": session_id, "conversation": state.conversation_id, "reached": reached,
+             "position": state.current_frontier_store_id, "delegate": _DELEGATE_SOURCE},
+        ).fetchone()
+        if waiting:
+            return state
+        return self.advance_frontier(state.conversation_id, session_id, reached) or state
 
     @_synchronized
     def finalize_session(
@@ -1181,10 +1230,12 @@ class LifecycleStateStore:
                 predecessors = rotation_predecessor_session_ids(conn, session_id)
                 chain = [session_id, *predecessors]
                 position = {source: index for index, source in enumerate(chain)}
+                names = session_route_names(conn, conversation_id, session_id)
                 provisional_ids = [
                     int(row[0]) for row in snapshot_rows
                     if row[1] in position and row[2] in position
                     and position[row[1]] <= position[row[2]]
+                    or row[1] == session_id and row[2] in names
                 ] if conversation_id not in position else []
             else:
                 provisional_ids = []

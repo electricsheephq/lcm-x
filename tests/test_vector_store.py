@@ -132,6 +132,37 @@ def test_store_dim_query_matches_caller_truncation(tmp_path, task, dtype, prescr
 
 
 @pytest.mark.parametrize("prescreen", [False, True])
+@pytest.mark.parametrize("profile", [False, True])
+def test_a_store_without_summaries_or_messages_is_empty_not_broken(tmp_path, prescreen, profile):
+    """#3430: nothing to search is not the same as missing vectors, also without a session filter."""
+    pytest.importorskip("numpy")
+    db_path = tmp_path / "new.db"
+    dag, messages = SummaryDAG(db_path), MessageStore(db_path)
+    store = VectorStore(db_path, config=LCMConfig(embedding_binary_prescreen=prescreen))
+    try:
+        if profile:  # warmup and the background pass register them before the first summary
+            store.register_profile("scope", "mock", 2)
+            store.register_profile("scope", "mock", 2, task="chunk")
+            store.ensure_chunk_schema()
+
+        def search():
+            return [(found.coverage, found.reason) for found in (
+                store.knn([1.0, 0.0], model="scope"), store.knn([1.0, 0.0], model="scope", since=1.0),
+                store.knn_chunks([1.0, 0.0], model="scope"), store.knn_chunks([1.0, 0.0], model="scope", since=1.0))]
+
+        # Without the chunk tables the chunk search asks nothing more.
+        assert search() == [("full", "no_summaries_in_scope")] * 2 + [
+            ("full", "no_messages_in_scope") if profile else ("none", None)] * 2
+        messages.append("s", {"role": "user", "content": "A message without a chunk vector."})
+        _add_summary(dag, session_id="s", created_at=2.0)
+        assert search() == [("none", None)] * 4
+    finally:
+        store.close()
+        messages.close()
+        dag.close()
+
+
+@pytest.mark.parametrize("prescreen", [False, True])
 def test_knn_scope_distinguishes_empty_sessions_and_missing_vectors(tmp_path, prescreen):
     pytest.importorskip("numpy")
     db_path = tmp_path / "summary-scope.db"
@@ -166,6 +197,9 @@ def test_knn_scope_distinguishes_empty_sessions_and_missing_vectors(tmp_path, pr
             dag.add_node(SummaryNode(session_id=session, depth=depth, summary=text, created_at=1.0))
             not_embeddable = search([session])
             assert (not_embeddable, not_embeddable.coverage, not_embeddable.reason) == ([], "none", None)
+        # Without a session filter an unembedded store still lacks vectors.
+        whole = store.knn([1.0, 0.0], model="other")
+        assert (whole, whole.coverage, whole.reason) == ([], "none", None)
         with_no_profile = search(["empty"], provider="unknown")
         assert (with_no_profile.coverage, with_no_profile.reason) == ("full", "no_summaries_in_scope")
     finally:

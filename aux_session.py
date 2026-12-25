@@ -98,9 +98,7 @@ class AuxiliarySessionMixin:
             auxiliary = agent is not None and _is_auxiliary_agent(agent)
             record = explicit_subagent_lineage(session_id)
             decision = "delegate_child" if not auxiliary and agent is not None and _is_delegate_agent(agent) else "auxiliary"
-            reason = ("background_review" if "background_review" in (
-                getattr(agent, "_memory_write_origin", ""), getattr(agent, "_memory_write_context", "")
-            ) else "toolsets_memory_only") if auxiliary else "subagent_start" if record else (
+            reason = "background_review" if auxiliary else "subagent_start" if record else (
                 "frame_marker" if agent is not None else reason
             )
             parent = parent or record.get("parent_session_id", "") or str(getattr(agent, "_parent_session_id", "") or "")
@@ -538,14 +536,6 @@ class AuxiliarySessionMixin:
         log_prefix = str(getattr(caller_self, "log_prefix", "") or "").strip()
         if log_prefix.startswith("[subagent-"):
             return True
-        enabled_toolsets = getattr(caller_self, "enabled_toolsets", None)
-        if enabled_toolsets is not None:
-            try:
-                toolsets = {str(toolset) for toolset in enabled_toolsets}
-            except TypeError:
-                toolsets = set()
-            if toolsets and toolsets <= {"memory", "skills"}:
-                return True
         if getattr(caller_self, "ephemeral_system_prompt", None) and log_prefix.startswith("[subagent-"):
             return True
         return False
@@ -824,13 +814,15 @@ class AuxiliarySessionMixin:
 #
 # A session the host's delegate tool started (a DELEGATE child) stays bypassed for context management, but
 # its rows are stored under the child's own session id and conversation id, with a ``session_lineage`` link
-# to its parent. AUXILIARY sessions (background review, memory/skills-only toolsets, auxiliary model calls)
+# to its parent. AUXILIARY sessions (background review, curator, auxiliary model calls)
 # are never stored; when both classes match, AUXILIARY wins. Rows reach the store only through the
 # non-current-session route (a stored-prefix match, or a unique tail anchor, plus
 # ``_append_off_current_session_end_suffix``), so an engine bound to another session keeps its binding,
 # cursor, frontier, lifecycle state and DAG. Classification and resume boundaries are shared by clones.
 
 _DELEGATE_SOURCE = "subagent"  # the host's platform (and state.db ``sessions.source``) for a delegate child
+_HOST_SURFACES = {"gui": "desktop", "tool": "cli", "oneshot": "cli", "kanban": "cli"}  # stored label -> an agent's platform
+_CLEANUP_HELPER_PLATFORM = "gateway_hygiene"  # what the host's gateway stamps on the helper of /compress and of its clean-up
 _ANCHOR_ROWS = 3
 _FRAME_DEPTH = 48
 _COUNTS_LOCK = threading.Lock()
@@ -997,14 +989,7 @@ def _count(key: str, amount: int = 1) -> None:
 def _is_auxiliary_agent(agent: Any) -> bool:
     origin = str(getattr(agent, "_memory_write_origin", "") or "")
     context = str(getattr(agent, "_memory_write_context", "") or "")
-    if "background_review" in (origin, context):
-        return True
-    toolsets = getattr(agent, "enabled_toolsets", None)
-    try:
-        names = {str(toolset) for toolset in toolsets} if toolsets is not None else set()
-    except TypeError:
-        names = set()
-    return bool(names) and names <= {"memory", "skills"}
+    return "background_review" in (origin, context)
 
 
 def _is_delegate_agent(agent: Any) -> bool:
@@ -1221,6 +1206,48 @@ class DelegateChildMixin:
             logger.debug("LCM delegated-child state.db probe failed: %s", exc)
             return "", ""
         return (str(row[0] or ""), str(row[1] or "")) if row else ("", "")
+
+    def _bind_cleanup_helper_to_chat(self, session_id: str) -> None:
+        """#3550: the helper of Hermes' clean-up before a turn names neither the chat's platform nor its key.
+
+        It binds as "cli" under the session id. Read both from the host's session row before the first store, so an
+        ignore or stateless pattern still holds, and the chat's own agent finds the rows in its own conversation.
+        While they are not known, LCM-X stores nothing: Hermes' own compressor takes the call, and the next one tries
+        again. A missing row counts as not known, since the host has just read the chat's messages through it."""
+        if self._session_platform != "cli" or \
+                getattr(self._delegate_child_agent(session_id), "platform", "") != _CLEANUP_HELPER_PLATFORM:
+            return
+        conversation_id = self._conversation_id
+        try:
+            conn = sqlite3.connect(self._state_db_path({}).resolve().as_uri() + "?mode=ro", uri=True)
+            try:
+                conn.row_factory = sqlite3.Row
+                row = conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
+            finally:
+                conn.close()
+            if row is None:
+                raise LookupError("the host has no row of this session")
+            source, created, key = (str(row[name] or "") if name in row.keys() else ""  # an older host lacks a column
+                                    for name in ("source", "created_source", "session_key"))
+            platforms = [source or "cli"]
+            if source in ("local", "gui"):  # a chat of the person's own surfaces, named in created_source
+                # An old row lacks it: then any of them may be the excluded one.
+                platforms = [created] if created not in ("", "local", "unknown") else ["cli", "desktop", "tui", "acp"]
+            platforms = [_HOST_SURFACES.get(name, name) for name in platforms]
+            self._session_platform = next((name for name in platforms if self._session_id_matches_lcm_bypass_filters(
+                session_id, platform=name)), platforms[0])
+            self._refresh_session_filters()
+            if key and key != conversation_id:
+                if conversation_id == session_id:  # the helper's own bind; left open, it hides the chat's position
+                    state = self._lifecycle.get_by_conversation(session_id)
+                    self._lifecycle.finalize_session(
+                        session_id, session_id, state.current_frontier_store_id if state else 0)
+                self._bind_lifecycle_state(session_id, conversation_id=key)
+                self._schedule_ingest_cursor_reconciliation()
+        except Exception:
+            self._session_platform, self._conversation_id, self._session_stateless = "cli", conversation_id, True
+            logger.warning("LCM could not tell which chat Hermes' clean-up works on, so it stores nothing in this call",
+                           exc_info=True)
 
     def _delegate_child_link(self, session_id: str, *, platform: str = "",
                              require_agent: bool = False) -> Optional[Dict[str, str]]:

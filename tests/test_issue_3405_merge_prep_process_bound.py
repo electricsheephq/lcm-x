@@ -165,7 +165,8 @@ def backlog(prep, make_engine, worker, monkeypatch):
     prep.discard(original.db_path)
 
 
-def test_queued_plans_are_evicted_without_dropping_jobs(prep, backlog):
+def test_queued_plans_are_evicted_without_dropping_jobs(prep, backlog, monkeypatch):
+    monkeypatch.setattr(leaf_prep, "_PER_PROCESS", 2 * CAP)  # apart from the queue's own bound (#1145)
     original, plan = backlog
     jobs = [original]
     assert leaf_prep._LeafPrep.enqueue(prep, original)
