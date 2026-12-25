@@ -1970,7 +1970,7 @@ class LCMConfig:
             else:
                 config_source_warnings.append("invalid config.yaml lcm.recall_adjacent_reply ignored; expected bool")
 
-        for name, expected in (("recall_guidance", "v1 or v2"), ("recall_session_hints", "bool"),
+        for name, expected in (("recall_guidance", "v1, v2 or look"), ("recall_session_hints", "bool"),
                                ("recall_grep_stemmed", "bool")):
             key = "LCM_" + name.upper()
             raw = env.get(key, "").strip()
@@ -1981,7 +1981,7 @@ class LCMConfig:
                 value = _PARSER_BY_TYPE[bool](key, None)
             if name == "recall_guidance" and isinstance(value, str):
                 value = value.strip().lower()
-            valid = isinstance(value, bool) if expected == "bool" else value in ("v1", "v2")
+            valid = isinstance(value, bool) if expected == "bool" else value in ("v1", "v2", "look")
             setattr(c, name, value if valid else getattr(cls, name))
             if raw or source != "default":
                 _record(name, source if valid else "default", None if valid else
