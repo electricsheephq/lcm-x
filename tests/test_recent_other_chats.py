@@ -1,6 +1,7 @@
 """lcm_recent and the other chats of the same person (issue 3280): made-up stores, the real engine."""
 
 import json
+import re
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -70,7 +71,7 @@ def test_a_day_with_other_chats_is_never_called_empty(chats, period):
     if period == "month" and NOON.month != datetime.now(timezone.utc).month:
         pytest.skip("yesterday was another month")
     answer = chats.ask(period)
-    assert answer["other_chats_note"].startswith("This window also has 1 other chat (2 messages) of this person")
+    assert answer["other_chats_note"].startswith("This window also has 1 other chat (2 messages) on this computer")
     day = NOON.date().isoformat()
     ranges = answer.get("empty_ranges", [])
     assert not any(item["start"] <= day <= item["end"] for item in ranges)
@@ -148,18 +149,83 @@ def test_a_group_does_not_see_a_session_that_was_a_direct_chat_before(chats):
     _never(chats, "secretword", "groupword")
 
 
-def test_a_direct_chat_sees_what_its_person_wrote_and_nobody_else(chats):
+def test_a_direct_chat_sees_the_direct_chats_of_the_same_sender_only(chats):
     chats.say("mine", "myword", key=DM, platform="telegram", sender=ONE)
+    chats.say("topic", "topicword", key=DM + ":55", platform="telegram", sender=ONE)
     chats.say("shared", "groupword", key=GROUP, platform="telegram", sender=ONE)
     chats.say("theirs", "theirword", key=DM_TWO, platform="telegram", sender=TWO)
     chats.say("theirgroup", "theirgroupword", key=GROUP + "8", platform="telegram", sender=TWO)
     chats.say("desk", "deskword")
     chats.start(key=DM, platform="telegram", sender=ONE)
-    _never(chats, "their", "deskword", "\"desk\"")
+    _never(chats, "their", "deskword", "\"desk\"", "groupword", "shared")
+    assert sorted(_sessions(chats.ask())) == ["mine", "topic"]
+
+
+def test_what_others_wrote_in_a_shared_thread_stays_there(chats):
+    key = "agent:main:slack:group:T0AAA:C0BBB:1700000000.000100"
+    chats.say("thread", "hello", key=key, platform="slack", sender="slack:U1")
+    chats.say("thread", "afterwardssecret", key=key, platform="slack", sender="slack:U2", at=NOON + timedelta(hours=3))
+    chats.start(key="agent:main:slack:dm:T0AAA:D0CCC", platform="slack", sender="slack:U1")
+    _never(chats, "afterwardssecret", "hello")
+
+
+def test_a_direct_chat_that_was_a_group_before_is_not_shown(chats):
+    chats.say("moved", "groupsecret", key=GROUP, platform="telegram", sender=ONE, at=NOON - timedelta(days=30))
+    chats.say("moved", "myword", key=DM + ":55", platform="telegram", sender=ONE)
+    chats.start(key=DM, platform="telegram", sender=ONE)
+    _never(chats, "groupsecret", "myword")
+
+
+def test_a_direct_chat_in_which_somebody_else_wrote_is_not_shown(chats):
+    chats.say("both", "othersecret", key=DM + ":55", platform="telegram", sender=TWO, at=NOON - timedelta(days=30))
+    chats.say("both", "myword", key=DM + ":55", platform="telegram", sender=ONE)
+    chats.start(key=DM, platform="telegram", sender=ONE)
+    _never(chats, "othersecret", "myword")
+
+
+VIEWERS = {
+    "direct": dict(key=DM, platform="telegram", sender=ONE), "direct without a sender": dict(key=DM, platform="telegram"),
+    "group": dict(key=GROUP, platform="telegram", sender=ONE), "thread": dict(key=GROUP + ":5", platform="telegram", sender=ONE),
+    "a2a": dict(key="agent:main:local:dm:local-2", platform="a2a"), "room": dict(key="agent:main:local:dm:local-2", platform="bot_room"),
+    "unknown": dict(platform="webui"),
+}
+
+
+@pytest.mark.parametrize("viewer", VIEWERS.values(), ids=VIEWERS)
+@pytest.mark.parametrize("own", [False, True])
+def test_the_answer_is_the_same_byte_for_byte_with_and_without_somebody_elses_chats(chats, viewer, own):
+    chats.start(**viewer)
+    if own and viewer.get("key"):
+        chats.say("own", "ownword", at=NOON - timedelta(hours=2), **viewer)
+    periods = ("yesterday", "7d", "month", f"date:{NOON.date()}", f"date:{(NOON - timedelta(days=3)).date()}")
+    before = [tools.lcm_recent({"period": period}, engine=chats.engine) for period in periods]
+    for n, other in enumerate((dict(), dict(platform="desktop"), dict(key=DM_TWO, platform="telegram", sender=TWO), dict(key=DM_TWO, platform="telegram"),
+                               dict(key=GROUP + "8", platform="telegram", sender=TWO), dict(key="agent:main:discord:dm:5", platform="discord", sender="discord:5"),
+                               dict(platform="api_server"), dict(platform=""), dict(key="agent:main:local:dm:local-9", platform="desktop"))):
+        for days in (0, 1, 3):
+            chats.say(f"other{n}", "othersecret", "x" * 3000, at=NOON - timedelta(days=days), **other)
+    after = [tools.lcm_recent({"period": period}, engine=chats.engine) for period in periods]
+    window = re.compile(r'"end": "[^"]*"')  # A running day ends now.
+    assert [window.sub("", text) for text in after] == [window.sub("", text) for text in before]
+    assert all("This covers this" in json.loads(text)["other_chats_note"] for text in after)
+
+
+@pytest.mark.parametrize("platform", ["a2a", "bot_room"])
+def test_a_peer_or_a_room_hosted_as_local_is_not_the_local_user(chats, platform):
+    chats.say("desk", "ownersecret", key="agent:main:local:dm:local-1", platform="desktop")
+    chats.say("peer", "peerword", key="agent:main:local:dm:local-3", platform=platform)
+    chats.start(key="agent:main:local:dm:local-2", platform=platform)
+    _never(chats, "ownersecret", "\"desk\"", "peerword")
+    chats.start("mydesk", key="agent:main:local:dm:local-4", platform="desktop")
     answer = chats.ask()
-    assert sorted(_sessions(answer)) == ["mine", "shared"]
-    assert "Not listed: 1 other chat (1 message)" in answer["other_chats_note"]
-    assert "whose it is." in answer["other_chats_note"] and "lcm_grep" not in answer["other_chats_note"]
+    assert _sessions(answer) == ["desk"] and "peerword" not in json.dumps(answer)
+
+
+def test_many_tool_rows_do_not_hide_who_asks(chats):
+    chats.say("mine", "myword", key=DM + ":55", platform="telegram", sender=ONE)
+    chats.start(key=DM, platform="telegram", sender=ONE)
+    chats.say("new", *["tool output"] * 220, key=DM, platform="telegram", roles=("tool",), at=datetime.now(timezone.utc) - timedelta(hours=4))
+    assert "mine" in _sessions(chats.ask())
 
 
 def test_a_direct_chat_without_a_recorded_sender_sees_its_own_conversation_only(chats):
@@ -173,6 +239,7 @@ def test_a_direct_chat_without_a_recorded_sender_sees_its_own_conversation_only(
 
 @pytest.mark.parametrize("key, platform", [
     ("agent:main:local:room:7", "local"), ("agent:main:slack:dm:T0AAA:G0BBB", "slack"), ("agent:main:matrix:dm:!room:host", "matrix"), ("agent:main:telegram:dm", "telegram"),
+    ("agent:main:ntfy:dm:7", "ntfy"), ("agent:main:raft:dm:7", "raft"), ("agent:main:a2a:dm:7", "a2a"),
 ])
 def test_a_direct_key_that_can_hold_more_people_is_treated_as_a_group(chats, key, platform):
     chats.say("private", "secretword", key=f"agent:main:{platform}:dm:D0123", platform=platform, sender=ONE)
@@ -181,31 +248,32 @@ def test_a_direct_key_that_can_hold_more_people_is_treated_as_a_group(chats, key
 
 
 def test_two_senders_in_one_direct_chat_make_it_a_group(chats):
-    chats.say("private", "secretword", key=GROUP, platform="telegram", sender=ONE)
+    chats.say("private", "secretword", key=DM + ":55", platform="telegram", sender=ONE)
     chats.say("both", "hello", key=DM, platform="telegram", sender=TWO, at=NOON - timedelta(days=40))
     chats.start(key=DM, platform="telegram", sender=ONE)
     _never(chats, "secretword", "private")
 
 
-def test_local_and_messenger_chats_mix_only_for_one_person(chats):
-    chats.say("phone", "phoneword", key=DM, platform="telegram", sender=ONE)
-    chats.start()
-    assert _sessions(chats.ask()) == ["phone"]
-    chats.say("theirs", "theirword", key=DM_TWO, platform="telegram", sender=TWO, at=NOON - timedelta(days=50))
-    answer = chats.ask()
-    assert _sessions(answer) == [] and "phone" not in json.dumps(answer)
-    assert "Not listed: 1 other chat (1 message)" in answer["other_chats_note"]
-    assert "If the person agrees, search them with lcm_grep" in answer["other_chats_note"]
-
-
 @pytest.mark.parametrize("other", [
-    dict(key=GROUP, platform="telegram", sender=ONE), dict(key=DM_TWO, platform="telegram"), dict(platform="telegram"), dict(platform=""),
+    dict(key=DM_TWO, platform="telegram", sender=TWO), dict(key=DM_TWO, platform="telegram"), dict(key=GROUP, platform="telegram", sender=TWO),
+    dict(platform="telegram"), dict(platform=""),
 ])
-def test_a_group_or_an_unknown_chat_anywhere_in_the_store_stops_the_mix(chats, other):
-    chats.say("phone", "phoneword", key=DM, platform="telegram", sender=ONE)
-    chats.say("long ago", "hello", at=NOON - timedelta(days=50), **other)
+def test_the_only_messenger_person_is_not_taken_for_the_local_user(chats, other):
+    chats.say("phone", "phonesecret", **other)
     chats.start()
-    _never(chats, "phoneword", "phone\"")
+    _never(chats, "phonesecret", "phone\"")
+    answer, day = chats.ask("7d"), NOON.date().isoformat()
+    assert "Not listed: 1 other chat (1 message) from messengers or other apps." in answer["other_chats_note"]
+    assert "If the person agrees, search them with lcm_grep" in answer["other_chats_note"]
+    assert answer["coverage"] == "incomplete" and not any(r["start"] <= day <= r["end"] for r in answer["empty_ranges"])
+
+
+@pytest.mark.parametrize("platform", ["cli", "desktop", "tui", "acp", "gui", "local"])
+def test_every_local_surface_is_a_local_chat(chats, platform):
+    chats.say("old", "heron", platform=platform)
+    chats.say("keyed", "otter", key="agent:main:local:dm:local-1", platform=platform)
+    chats.start(platform=platform)
+    assert sorted(_sessions(chats.ask())) == ["keyed", "old"]
 
 
 def test_the_search_named_for_unlisted_chats_works_as_printed(chats):

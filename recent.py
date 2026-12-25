@@ -1632,12 +1632,16 @@ _HELPER_IDS = ("cron_", "bg_", "lcm-sidecar:")
 _SHARED_DIRECT_PLATFORMS = frozenset({"matrix", "ntfy", "raft", "a2a"})  # Their "dm" key can hold more people.
 _SENDER = "CASE sender_source WHEN 'gateway_principal' THEN sender_id END"
 _NAMED_CHATS, _TEXT_CHATS, _TEXT_MESSAGES, _MESSAGE_CHARS, _SHORTEST_TEXT = 10, 24, 400, 1200, 80
+# These stand in every answer to such a chat, so that nothing tells it whether others have chats here.
+_DIRECT_ONLY = (" This covers this person's direct chats in this messenger, not chats on the computer, in groups or in other apps. "
+                "A day without messages means only that these chats have none.")
+_THIS_ONLY = " This covers this conversation only, no other chats. A day without messages means only that this conversation has none."
 _NOTE_ROOM, _OTHER_ROOM, _CHAT_ROOM = 800, 2000, 800  # Characters. A full answer gives up _OTHER_ROOM of its own text.
 
 
 class _OtherChats:
     def __init__(self):
-        self.owner, self.search, self.cut = "of this person", "", False
+        self.owner, self.search, self.about, self.cut = "on this computer", "", "", False
         self.chats, self.texts, self.unclear, self.days = [], [], [], set()
 
 
@@ -1646,17 +1650,23 @@ def _chat_kind(conversation, platform):
     key = str(conversation or "").split(":")
     if key[0] != "agent" or len(key) < 4:
         return "local" if platform in _LOCAL_PLATFORMS else ""
-    if key[2] in _LOCAL_PLATFORMS:
-        return "local" if key[3] == "dm" else "group"
+    if key[2] in _LOCAL_PLATFORMS:  # Another agent's question and a hosted room get a local key too, not a local platform.
+        return "local" if key[3] == "dm" and platform in _LOCAL_PLATFORMS else "group"
     # A Slack group message is keyed "dm" too, but only the channel id of a direct chat starts with D.
     alone = any(part[:1] == "D" for part in key[4:6]) if key[2] == "slack" else key[2] not in _SHARED_DIRECT_PLATFORMS
     return "direct" if key[3] == "dm" and len(key) > 4 and alone else "group"
 
 
-def _recorded_senders(conn, conversation):
-    return {row[0] for row in conn.execute(
-        f"SELECT DISTINCT {_SENDER} FROM (SELECT sender_id, sender_source FROM messages WHERE conversation_id = ? "
-        "ORDER BY session_id DESC, store_id DESC LIMIT 200)", (conversation,))} - {None}
+def _asking_sender(conn, conversation):
+    """The person of a direct chat: its newest recorded sender. None when it has none, or when a second one wrote lately."""
+    senders = set()
+    for place, (sender,) in enumerate(conn.execute(
+            f"SELECT {_SENDER} FROM messages WHERE conversation_id = ? ORDER BY session_id DESC, store_id DESC LIMIT 20000",
+            (conversation,))):
+        if senders and place >= 200:
+            break
+        senders |= {sender} - {None}
+    return senders.pop() if len(senders) == 1 else None
 
 
 def _every(column, index):
@@ -1666,41 +1676,22 @@ def _every(column, index):
         FROM every WHERE every.id IS NOT NULL) """
 
 
-def _one_person_store(conn):
-    """Whether every messenger chat in the store is a direct chat with the same recorded sender."""
-    senders = set()
-    for conversation, session, platform in conn.execute(
-        _every("conversation_id", "idx_msg_conversation_session") + "SELECT every.id, session_id, source FROM every JOIN "
-        "messages ON store_id = (SELECT store_id FROM messages WHERE conversation_id IS every.id LIMIT 1)",
-    ).fetchall():
-        kind = _chat_kind(conversation, platform) if conversation else ""
-        if kind == "local" or platform in _HELPER_PLATFORMS or session.startswith(_HELPER_IDS):
-            continue
-        found = _recorded_senders(conn, conversation) if kind == "direct" else ()
-        senders.update(found)
-        if not found or len(senders) > 1:
-            return False
-    return True
-
-
-def _may_see(conn, viewer, session, rows, one_person):
-    """True, False, or None when the store does not say whose chat it is. When in doubt, a chat is not shown."""
+def _may_see(conn, viewer, session, rows):
+    """True, False, or None for a messenger chat of a local viewer: the store does not say whose it is."""
     conversation, kind, sender = viewer
-    kinds = {_chat_kind(*row[:2]) for row in rows}
     own = conversation.split(":")
-    if own[0] == "agent" and any(key[0] == "agent" and key[1] != own[1] for key in (str(row[0]).split(":") for row in rows)):
-        return False  # Another Hermes profile in the same store.
-    if kind == "local" and kinds == {"local"}:
-        return True
-    if sender and conn.execute(f"SELECT 1 FROM messages WHERE session_id = ? AND {_SENDER} = ? LIMIT 1",
-                               (session, sender)).fetchone():
-        return True
-    if not conn.execute("SELECT 1 FROM messages WHERE session_id = ? AND conversation_id IS NOT ? LIMIT 1",
-                        (session, conversation)).fetchone():
-        return True
-    if kind == "local" or (sender and kinds <= {"local", ""}):
-        return True if "" not in kinds and one_person() else None
-    return False
+    if kind == "local":
+        if own[0] == "agent" and any(key[0] == "agent" and key[1] != own[1] for key in (str(row[0]).split(":") for row in rows)):
+            return False  # Another Hermes profile in the same store.
+        return True if all(_chat_kind(*row[:2]) == "local" for row in rows) else None
+    # Every message of the session counts, not only those of the window: a summary can hold words from before it.
+    same, senders = bool(conversation), set()
+    for key, who in conn.execute(f"SELECT conversation_id, {_SENDER} FROM messages WHERE session_id = ?", (session,)):
+        same = same and key == conversation
+        senders |= {who} - {None}
+        if not same and not (sender and senders <= {sender} and _chat_kind(key, "") == "direct" and key.split(":")[1] == own[1]):
+            return False
+    return same or senders == {sender}
 
 
 def _other_sessions(conn, lo, hi, late):
@@ -1722,22 +1713,25 @@ def _read_other_chats(conn, engine, window, now, family, enabled, event_time_dat
     conn = _RecentDayQueries(conn, monotonic() + _READ_SECONDS)
     others, calendar, reads = _OtherChats(), window.calendar, []
     scope, conversation = str(engine.current_session_id or ""), str(getattr(engine, "current_conversation_id", None) or "")
-    kind = "" if scope.startswith(_HELPER_IDS) else _chat_kind(conversation, getattr(engine, "current_session_platform", ""))
+    kind = _chat_kind(conversation, getattr(engine, "current_session_platform", ""))
     lo, hi = window.start.timestamp(), min(window.end, now).timestamp()
-    if not kind or lo >= hi:
+    if scope.startswith(_HELPER_IDS) or getattr(engine, "current_session_platform", "") in _HELPER_PLATFORMS:
         return None
     event = _message_event_time_sql(enabled=event_time_dates)
     where = ("FROM messages INDEXED BY idx_msg_session_ts WHERE session_id = ? AND timestamp >= ? AND timestamp < ? "
              f"AND {event} >= ? AND {event} < ?")
+    others.about = "" if kind == "local" else _THIS_ONLY
     try:
-        senders = _recorded_senders(conn, conversation) if kind == "direct" else ()
-        viewer = conversation, kind, next(iter(senders)) if len(senders) == 1 else None
-        one_person = lru_cache(None)(lambda: _one_person_store(conn))
+        viewer = conversation, kind, _asking_sender(conn, conversation) if kind == "direct" else None
         if kind == "local":
             others.search = (" If the person agrees, search them with lcm_grep: query=words to look for, session_scope='all', "
                              f"time_from='{_recent_iso(window.start)}', time_to='{_recent_iso(window.end)}'.")
-        elif not viewer[2]:
+        elif viewer[2]:
+            others.owner, others.about = "of this person", _DIRECT_ONLY
+        else:
             others.owner = "of this same conversation"
+        if lo >= hi:
+            return others
         running = {scope, *_snapshot_raw_sessions(conn, family[:1], engine)[0]}
         for session, end in _other_sessions(conn, lo, hi, event_time_dates and window.end <= now):
             params = (session, lo - _EVENT_TIME_LATE_TOLERANCE_S, end, lo, hi)
@@ -1750,7 +1744,7 @@ def _read_other_chats(conn, engine, window, now, family, enabled, event_time_dat
                 conn, "SELECT 1 FROM session_lineage WHERE child_session_id = ? AND child_role IS NOT 'fork'", (session,),
             ) or any(engine._session_id_matches_lcm_bypass_filters(session, platform=platform) for platform in platforms):
                 continue
-            seen = _may_see(conn, viewer, session, rows, one_person)
+            seen = _may_see(conn, viewer, session, rows)
             if seen is False:
                 continue
             days, count = {calendar.day(row[3]) for row in rows}, sum(row[2] for row in rows)
@@ -1824,18 +1818,18 @@ def _other_chats_note(others, named, unlisted):
     if unlisted:
         note += f" {unlisted} more did not fit" + (": ask for fewer days." if len(others.days) > 1 else ".")
     if others.unclear:
-        note += (f" Not listed: {chats(others.unclear)}, because the store does not say whose {'it is' if len(others.unclear) == 1 else 'they are'}."
-                 + others.search)
+        note += (f" Not listed: {chats(others.unclear)} from messengers or other apps. The store does not say whose "
+                 f"{'it is' if len(others.unclear) == 1 else 'they are'}." + others.search)
     if others.cut:
         note += " Not every other chat was read: ask once more, or for fewer days."
-    return note.strip()
+    return (note + others.about).strip()
 
 
 def _add_other_chats(payload, others):
-    if others is None or not (others.chats or others.unclear or others.cut):
+    if others is None or not (others.chats or others.unclear or others.cut or others.about):
         return payload
     result = json.loads(payload)
-    wanted = min(_OTHER_ROOM, _NOTE_ROOM + _CHAT_ROOM * len(others.chats))
+    wanted = min(_OTHER_ROOM, _NOTE_ROOM + _CHAT_ROOM * len(others.chats))  # Also for the fixed sentence.
     for section in reversed(result["sections"]):
         excess = len(_encode_recent(result)) + wanted - result["char_limit"]
         if excess > 0 and section["content"]:
