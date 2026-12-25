@@ -283,10 +283,11 @@ def test_g4_busy_live_month_uses_one_observed_index_read_per_day(reader):
     assert all(0 <= old - new <= 2 for pair, base_pair in zip(bounds, base_bounds)
                for new, old in zip(pair, base_pair))
     assert bounds != base_bounds
-    # One lookup for the whole answer, on either side.
+    # Two lookups for the whole answer, on either side: stored head copies, and what load_rest needs.
     rest, base_rest = ([sql for sql in queries if "json_each" in sql and "session_id" in sql.split("FROM")[0]]
                        for queries in (message_queries, base_message_queries))
-    assert len(rest) == len(base_rest) == 1
+    assert len(rest) == len(base_rest) == 2
+    assert sum("message_relations" in sql for sql in rest) == 1
     message_queries = [sql for sql in message_queries if sql not in rest]
     base_message_queries = [sql for sql in base_message_queries if sql not in base_rest]
     observed = [sql for sql in message_queries if "idx_msg_conversation_observed" in sql]
