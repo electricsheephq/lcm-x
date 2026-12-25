@@ -3602,9 +3602,10 @@ class CompactionMixin:
                 found = (found[0], ids, *found[2:])
         if not found[0] and tries:
             # #1162: a message that was stored late stands before the end of the run, and its row lies behind F. It stays in
-            # the list, and the others are looked at without it.
+            # the list, and the others are looked at without it. A tool call or result never stays: its partner could go.
             last = next((i for i in range(len(working) - 1, head[1], -1) if mapped[i] <= frontier), 0)
-            rest = [i for i, store_id in enumerate(mapped) if not (head[1] <= i < last and store_id > frontier)]
+            rest = [i for i, store_id in enumerate(mapped) if not (head[1] <= i < last and store_id > frontier)
+                    or working[i].get("role") == "tool" or working[i].get("tool_calls")]
             if len(rest) < len(working):
                 again = self._committed_replay_drops([working[i] for i in rest], start, uid_first=uid_first,
                                                      exclude_store_ids=exclude_store_ids, tries=tries - 1)

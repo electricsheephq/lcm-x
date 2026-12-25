@@ -2,11 +2,13 @@
 with another text: a message sent into a running turn, a picture question, a stopped tool call, a reply that never came. When
 such a chat comes back after a compaction that Hermes dropped, the next compaction must go on (I1, I2)."""
 
+import json
 import uuid
 from copy import deepcopy
 
 import pytest
 
+from hermes_lcm.tool_pairs import repair_tool_pairs
 from tests.invariants.test_issue_3802_cut_after_undo import _forget, _goes_on, chat
 
 __all__ = ["chat"]  # the fixture
@@ -291,3 +293,68 @@ def test_the_same_plain_words_said_again_stop_it(chat):
     before, after, _reason = chat.go_on()
     assert after == before
     assert not chat.missing()
+
+
+def _late_tool_row(chat, what):
+    """A stopped call whose rows the summaries cover, and what the list shows of it later."""
+    result = called(chat, STOPPED)
+    call = chat.rows[-2]
+    if what == "one of two results":
+        other = {**call["tool_calls"][0], "id": "call-second"}
+        call["tool_calls"].append(other)
+        db = chat.engine._store._conn
+        db.execute("UPDATE messages SET tool_calls = ? WHERE store_id = ?", (
+            json.dumps(call["tool_calls"]), next(row["store_id"] for row in chat.stored if row.get("tool_calls"))))
+        db.commit()
+        result = add(chat, "tool", STOPPED, tool_call_id="call-second", tool_name="terminal")
+    late = {"a result that came later": result, "a call that came later": call}.get(what)
+    if late:
+        chat.rows.remove(late)
+        chat.sent.remove(late)
+        db = chat.engine._store._conn
+        db.execute("DELETE FROM messages WHERE store_id = ?", (chat.stored[-1 if late is result else -2]["store_id"],))
+        db.commit()
+    chat.say("assistant")
+
+    def shown():
+        if late is result:
+            chat.rows.insert(chat.rows.index(call) + 1, {**result, "content": LATE})
+        elif late:
+            chat.rows.insert(chat.rows.index(result), {**call, "content": LATE})
+        else:
+            shown_as(chat, call if what == "call" else result, LATE)
+    return shown
+
+
+LATE = "[m908] The export is done: 14 rows."
+
+
+@pytest.mark.parametrize("route", ["works", "refused"])
+@pytest.mark.parametrize("mode", ["shadow", "on"])
+@pytest.mark.parametrize("what, restart", [
+    ("result", True), ("call", True), ("one of two results", True), ("a result that came later", True),
+    ("a result that came later", False), ("a call that came later", True), ("a call that came later", False)])
+def test_a_tool_row_that_was_stored_late_keeps_its_partner(chat, what, restart, mode, route, monkeypatch):
+    """#1162: the call or its result says something else after the compaction, and that is stored behind the rows the summaries
+    cover. Every row is in the list, in a form that the repair of tool pairs keeps, or under a leaf."""
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+    chat = chat(2)
+    shown = _late_tool_row(chat, what)
+    chat.turn()
+    chat.dropped_compaction("stop")
+    frontier = chat.engine._last_compacted_store_id
+    shown()
+    if restart:
+        chat.engine.shutdown()
+        chat.open()
+    chat.say("assistant")
+    chat.say("user")
+    assert [row["store_id"] > frontier for row in chat.stored if row["content"] == LATE] == [True]
+    if route == "refused":
+        monkeypatch.setattr(chat.engine, "_summary_route_available", lambda: False)
+    chat.go_on()
+    kept = repair_tool_pairs(chat.rows, stub=lambda call: {"role": "tool", "tool_call_id": call, "content": "none"}).rows
+    listed = {(row["role"], str(row["content"]), row.get("tool_call_id")) for row in kept}
+    under = {store_id for node in chat.leaves for store_id in node.source_ids}
+    assert [(row["store_id"], row["role"], str(row["content"])[:40]) for row in chat.stored if row["store_id"] not in under
+            and (row["role"], str(row["content"]), row.get("tool_call_id") or None) not in listed] == []
