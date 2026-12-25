@@ -5,6 +5,7 @@ the next start shows that text; Hermes Desktop also writes the path in another w
 import json
 import re
 import sys
+import time
 from contextlib import contextmanager
 from copy import deepcopy
 from types import ModuleType
@@ -64,6 +65,11 @@ def asked(text, *names, pictures=None):
             *[picture(p) for p in pictures]]
 
 
+def desktop(text, *refs):
+    """As Hermes Desktop rewrites it at the end of a turn, before LCM-X is told of the turn: the first form LCM-X gets."""
+    return [{"type": "text", "text": "\n".join([text, *refs] if text else refs)}, *[picture(n) for n, _ref in enumerate(refs, 1)]]
+
+
 def saved(text, *names):
     return text + "\n\n" + "\n".join(f"[Image attached at: /m/{n}.png]" for n in names) + "\n[screenshot]" * len(names)
 
@@ -103,6 +109,11 @@ FORMS = {
     "desktop, later in the turn": (asked("look", 1), [{"type": "text", "text": "look\n@image:/m/1.png"}, picture(1)]),
     "desktop, after a restart": (asked("look", 1), "look\n@image:/m/1.png\n[screenshot]"),
     "desktop, no words": (asked("What do you see in this image?", 1), "@image:/m/1.png\n[screenshot]"),
+    "desktop's form first": (desktop("look", "@image:/m/1.png"), "look\n@image:/m/1.png\n[screenshot]"),
+    "desktop's form first, two pictures": (desktop("look", "@image:/m/1.png", "@image:/m/2.png"),
+                                           "look\n@image:/m/1.png\n@image:/m/2.png\n[screenshot]\n[screenshot]"),
+    "desktop's form first, a path with a space": (desktop("look", "@image:`/m/a b.png`"), "look\n@image:`/m/a b.png`\n[screenshot]"),
+    "desktop's form first, no words": (desktop("", "@image:/m/1.png"), "@image:/m/1.png\n[screenshot]"),
     "desktop, a path with a space": (asked("look", "a b"), "look\n@image:`/m/a b.png`\n[screenshot]"),
 }
 
@@ -297,6 +308,27 @@ def test_without_a_path_for_each_file_the_saved_text_is_a_second_row(tmp_path, f
         turn(engine, OPENING, row(3, first), ANSWER)
         turn(engine, OPENING, row(3, later), ANSWER, row(5, "and now?"))
         assert later in stored(engine) and "and now?" in stored(engine)
+
+
+def test_a_name_for_each_file_is_read_line_by_line():
+    """Many hints on one line, and many lines: the time grows with the length of the text only."""
+    one_line = "look\n\n" + "[Image attached at: /m/1.png]" * 40 + "!"
+    lines = "look\n\n" + "\n".join(f"[Image attached at: /m/{n}.png]" for n in range(3_000))
+    began = time.perf_counter()
+    assert _host_media_forms(json.dumps([{"type": "text", "text": one_line}, picture(1, 40)])) == []
+    assert time.perf_counter() - began < 0.1
+    forms = _host_media_forms(json.dumps([{"type": "text", "text": lines}, *[picture(1, 1)] * 3_000]))
+    assert forms[0] == lines + "\n[screenshot]" * 3_000 and forms[2].startswith("look\n@image:/m/0.png\n@image:/m/1.png\n")
+
+
+def test_ids_that_cannot_be_read_decide_for_a_row_of_its_own(tmp_path, id_mode, monkeypatch):
+    with opened(tmp_path) as engine:
+        turn(engine, OPENING, row(3, asked("look", 1)), ANSWER)
+        monkeypatch.setattr(engine, "_host_uid_lineage_key", lambda *args, **kwargs: (None, "read_error"))
+        first = engine._store.get_batch([3])[3]
+        assert engine._identity_anchor_same_uid(row(3, "look"), first) is (id_mode == "off")
+        monkeypatch.setattr(engine, "_host_uid_lineage_key", lambda *args, **kwargs: (None, "unresolved"))
+        assert engine._identity_anchor_same_uid(row(3, "look"), first) is True
 
 
 def test_two_pictures_with_the_same_words_stay_two(tmp_path):

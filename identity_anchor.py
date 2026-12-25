@@ -78,8 +78,8 @@ def _ws_equivalent(stored, identity) -> bool:
 
 
 _IMAGE_PARTS, _SOUND_PARTS = ("image", "image_url", "input_image"), ("audio", "input_audio")
-_IMAGE_HINTS_RE = re.compile(r"\n\n((?:\[Image attached at: [^\n]+\]\n?)+)\Z")
-_FILE_HINTS_RE = re.compile(r"\n\n((?:\[(?:Image|Audio|Video) attached(?: at)?: [^\n]+\]\n?)+)\Z")
+_FILE_HINT_RE = re.compile(r"\[(?:Image|Audio|Video) attached(?: at)?: [^\n]+\]")
+_IMAGE_REF_RE = re.compile(r"""@image:(?:`[^`\n]+`|"[^"\n]+"|'[^'\n]+'|\S+)""")
 _VIDEO_LABEL = "[Video frames from "
 _MEDIA_MARK_RE = re.compile(r"\[screenshot[\] ]|\[audio omitted|^\[\{")
 _DEFAULT_IMAGE_ASK = "What do you see in this image?"
@@ -101,8 +101,25 @@ def _host_saved_text(parts) -> str:
     return "\n".join(lines)
 
 
+def _lines_at_the_end(text: str, line) -> tuple[list, list]:
+    """The lines of ``text`` before the last ones that match ``line`` whole, and these. Line by line: one pattern over the
+    whole block would try every way to cut a line that holds many hints."""
+    lines = text.removesuffix("\n").split("\n")
+    start = len(lines)
+    while start and line.fullmatch(lines[start - 1]):
+        start -= 1
+    return lines[:start], lines[start:]
+
+
+def _host_file_hints(text: str) -> tuple[Optional[str], list]:
+    """What the person wrote and the lines Hermes put behind it, one for each file, after a blank line."""
+    words, hints = _lines_at_the_end(text, _FILE_HINT_RE)
+    return ("\n".join(words[:-1]), hints) if hints and len(words) > 1 and not words[-1] else (None, [])
+
+
 def _host_names_every_file(parts) -> bool:
-    """Hermes wrote one line with the path or address for each file. Only then does equal saved text mean the same file: a
+    """Hermes wrote one line with the path or address for each file: its hint for the model, or Hermes Desktop's
+    ``@image:<path>``, which can be the first form LCM-X gets. Only then does equal saved text mean the same file: a
     picture from an editor (ACP) or from a terminal chat on a gateway's agent leaves nothing but its mark there. A video is
     one file: its label, then its frames and its sound."""
     files = named = 0
@@ -113,15 +130,15 @@ def _host_names_every_file(parts) -> bool:
             continue
         text = str(part.get("text", ""))
         in_video = text.startswith(_VIDEO_LABEL)
-        hints = _FILE_HINTS_RE.search(text)
-        files, named = files + in_video, named + (len(hints[1].strip("\n").split("\n")) if hints else 0)
+        files, named = files + in_video, named + len(_host_file_hints(text)[1] or _lines_at_the_end(text, _IMAGE_REF_RE)[1])
     return files == named
 
 
 def _host_media_forms(content: str) -> list:
     """The other forms in which Hermes hands over the user message stored as ``content``, [] if it holds no picture and no
-    sound, or one that no path names. Everybody's: its saved text. Hermes Desktop's: at the end of the turn it writes ``@image:<path>`` for each
-    ``[Image attached at: <path>]`` (``_build_persist_user_message``), pictures kept, and saves the text of that."""
+    sound, or one that no path names. Everybody's: its saved text. Hermes Desktop's: at the end of the turn it writes
+    ``@image:<path>`` for each ``[Image attached at: <path>]`` (``_build_persist_user_message``), pictures kept, and saves
+    the text of that."""
     if not content.startswith("[{"):
         return []
     try:
@@ -135,11 +152,11 @@ def _host_media_forms(content: str) -> list:
         return []
     forms = [_host_saved_text(parts)]
     text = str(parts[0].get("text", "")) if kinds[0] == "text" and all(kind in _IMAGE_PARTS for kind in kinds[1:]) else ""
-    if hints := _IMAGE_HINTS_RE.search(text):
+    asked, hints = _host_file_hints(text)
+    if hints and all(hint.startswith("[Image attached at: ") for hint in hints):
         refs = "\n".join("@image:" + (path if not re.search(r"""[\s()\[\]{}<>"'`]""", path) else next(
             (f"{quote}{path}{quote}" for quote in "`\"'" if quote not in path), path))
-            for path in re.findall(r"\[Image attached at: ([^\n]+)\]", hints[1]))
-        asked = text[:hints.start()]
+            for path in (hint[len("[Image attached at: "):-1] for hint in hints))
         for typed in (asked, "")[:1 + (asked == _DEFAULT_IMAGE_ASK)]:  # Hermes asks this for a picture sent without a word
             shown = [{"type": "text", "text": f"{typed}\n{refs}" if typed else refs}, *parts[1:]]
             forms += [shown, _host_saved_text(shown)]
@@ -1694,7 +1711,9 @@ class IdentityAnchorMixin:
         if not _valid_uid(uid) or host_message_uid_mode() == "off":
             return True
         try:
-            lineage, _problem = self._host_uid_lineage_key()
+            lineage, problem = self._host_uid_lineage_key()
+            if problem == "read_error":  # nothing is known about the ids: stored as before
+                return False
             bound = self._store.host_uid_uids_of_stores(lineage, [row["store_id"]]) if lineage is not None else {}
         except Exception as exc:
             self._raise_ingest_busy(exc)

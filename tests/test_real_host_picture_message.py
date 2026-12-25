@@ -38,6 +38,7 @@ _PROBE = textwrap.dedent(
         try:
             desktop = _build_persist_user_message(words, paths, parts)
             later += [desktop, _durable_content(desktop)]
+            out.append([desktop, [_durable_content(desktop)]])  # without a compaction LCM-X gets this form first
         except NameError as error:  # a Hermes that forgot this import cannot make the desktop's form: there is none to know
             if str(error) != "name 'Path' is not defined":
                 raise
