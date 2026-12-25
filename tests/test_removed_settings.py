@@ -73,6 +73,11 @@ def test_a_removed_setting_in_config_yaml_is_read_and_named(monkeypatch, caplog,
     assert loaded.config_sources[name] == f"config_yaml:lcm.{name}"
     assert not loaded.ignored_config_yaml_lcm_keys and not loaded.config_source_warnings
 
+    monkeypatch.setenv(f"LCM_{name.upper()}", {bool: "false", int: "2"}[type(value)])  # the environment wins
+    loaded = LCMConfig.from_env()
+    assert loaded.config_sources[name] == f"env:LCM_{name.upper()}"
+    assert getattr(loaded, name) == {bool: False, int: 2}[type(value)]
+
 
 def test_the_engine_says_it_once_and_every_answer_stays_the_same(monkeypatch, tmp_path, caplog):
     def answers(folder, loaded):
