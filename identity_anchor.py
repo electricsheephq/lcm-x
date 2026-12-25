@@ -125,6 +125,20 @@ def _host_media_forms(content: str) -> list:
     return forms
 
 
+def _host_media_cut(form):
+    """A saved text of a stored picture message as Hermes hands it back: without what a memory had added in its tags (its
+    ``sanitize_context``). Only a stored row has this second form: what the host shows is always compared as it is."""
+    if not isinstance(form, str) or "memory-context" not in form.lower():
+        return form
+    try:
+        from session_rules.turns import sanitize_context
+
+        cut = sanitize_context(form)
+    except Exception:  # no Hermes, or one that does it another way: nothing is known about the cut
+        return form
+    return cut.strip() or form if isinstance(cut, str) else form
+
+
 def _host_media_grown(stored: str, shown: str) -> bool:
     """``shown`` is the picture or sound message ``stored`` with text parts more at its end: Hermes adds there what a memory
     or a plugin says for this turn (``_append_multimodal_context``). To plain text it adds that in a field LCM never stores.
@@ -1445,7 +1459,7 @@ class IdentityAnchorMixin:
         if len(donors) != 1:
             return
         row = donors[0]
-        head = {**message, "content": marker[:-2] if r34 else marker, "_merged_turn_prefix": None}
+        head = {**message, "content": marker[:-2] if r34 else marker}
         live, stored = self._message_replay_identity(head, strip_carrier=False), self._message_replay_identity(row, stored_row=True)
         if _lossy(live) or _lossy(stored) or _proof_user_identity(live) != _proof_user_identity(stored):
             return
@@ -1613,8 +1627,8 @@ class IdentityAnchorMixin:
         for row, forms in rows:
             if row.get("role") != "user" or int(row["store_id"]) in consumed:
                 continue
-            shown = {_proof_user_identity(self._message_replay_identity({"role": "user", "content": form}, strip_carrier=False))
-                     for stored in forms for form in _host_media_forms(stored[1])}
+            shown = {_proof_user_identity(self._message_replay_identity({"role": "user", "content": text}, strip_carrier=False))
+                     for stored in forms for form in _host_media_forms(stored[1]) for text in (form, _host_media_cut(form))}
             if ((_proof_user_identity(identity) in shown or not message.get("_merged_turn_prefix") and any(
                     _host_media_grown(stored[1], view) for stored in forms for view in views))
                     and self._identity_anchor_same_uid(message, row)):

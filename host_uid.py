@@ -36,7 +36,6 @@ from .reconcile import (
 )
 from .reconcile import _EXTERNALIZED_PLACEHOLDER_PREFIX
 from .reconcile import _has_lossy_redacted_identity as _lossy_identity
-from .reconcile import _host_cut_text
 
 logger = logging.getLogger(__name__)
 
@@ -511,8 +510,6 @@ class HostUidShadowMixin:
                 content = recovered[0] if recovered else content
             content, text = (value if found is None else found for value, found in zip((content, text), pointed))
             return content == text
-        if content == _host_cut_text(text):  # as Hermes hands it back from its database (#3907)
-            return True
         if row.get("role") != "user":
             return False
         texts, rewritten = [text], self._host_rewrite_override_content(stored)

@@ -65,15 +65,16 @@ def test_every_later_form_is_known(tmp_path):
         assert [normalize_content_value(form) for form in later if normalize_content_value(form) not in known] == []
 
 
-def test_hermes_cuts_what_the_other_test_says(tmp_path):
-    """The stand-in of ``test_issue_3907_memory_tag_once`` does with its texts what Hermes does."""
-    from tests.test_issue_3907_memory_tag_once import TEXTS, _sanitize
+def test_hermes_hands_a_picture_message_back_without_the_memory_text(tmp_path):
+    """What a memory added stands in Hermes' tags. The stand-in of ``test_issue_2989_picture_message_once`` cuts it as Hermes does."""
+    from tests.test_issue_2989_picture_message_once import MEMORY, _sanitize, saved
 
     python, src = HERMES
+    text = saved("look", 1) + "\n" + MEMORY
     completed = subprocess.run(
         [python, "-c", "import json, sys\ntry:\n    from session_rules.turns import sanitize_context as cut\n"
          "except ImportError as error:\n    print(json.dumps({'missing': str(error)})); raise SystemExit\n"
-         "print(json.dumps([cut(t) for t in json.loads(sys.argv[1])]))", json.dumps(list(TEXTS.values()))],
+         "print(json.dumps(cut(sys.argv[1])))", text],
         cwd=src or None, capture_output=True, text=True, timeout=300, check=False,
         env={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin", "HERMES_HOME": str(tmp_path), "PYTHONDONTWRITEBYTECODE": "1"},
     )
@@ -81,4 +82,4 @@ def test_hermes_cuts_what_the_other_test_says(tmp_path):
     result = json.loads(completed.stdout.strip().splitlines()[-1])
     if isinstance(result, dict):
         pytest.skip(f"this Hermes has no such function: {result['missing']}")
-    assert result == [_sanitize(text) for text in TEXTS.values()]
+    assert result == _sanitize(text) and result.strip() == saved("look", 1)

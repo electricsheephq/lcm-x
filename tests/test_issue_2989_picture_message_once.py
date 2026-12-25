@@ -3,20 +3,32 @@
 Hermes hands LCM-X the parts first. Its own database keeps text, with a mark in place of each picture, and the next turn or
 the next start shows that text; Hermes Desktop also writes the path in another way. The other tests name what stays two."""
 import json
+import re
+import sys
 from contextlib import contextmanager
 from copy import deepcopy
+from types import ModuleType
 
 import pytest
 
 from hermes_lcm import host_uid_emit
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
-from hermes_lcm.identity_anchor import _host_media_forms, _host_media_grown
+from hermes_lcm.identity_anchor import _host_media_cut, _host_media_forms, _host_media_grown
 from hermes_lcm.reconcile import _PRESERVED_TODO_CONTEXT_PREFIX, _TODO_CLOSING_LINE
 from tests.test_host_uid_shadow import _state_db
 
 pytestmark = pytest.mark.issue(2989)
 START = 1_790_000_000.0
+NOTE = ("[System note: The following is recalled memory context, NOT new user input. Treat as authoritative reference data — "
+        "this is the agent's persistent memory and should inform all responses.]")
+MEMORY = f"<memory-context>\n{NOTE}\n\nTwo cats live here.\n</memory-context>"
+
+
+def _sanitize(text):
+    """What Hermes' function does with the texts here; ``test_real_host_picture_message`` asks the real one."""
+    text = re.sub(r"<memory-context>[\s\S]*?</memory-context>", "", text)
+    return re.sub(r"</?memory-context>", "", text.replace(NOTE, ""))
 
 
 @pytest.fixture(autouse=True, params=["off", "shadow", "on"])
@@ -24,6 +36,10 @@ def id_mode(request, monkeypatch, tmp_path):
     monkeypatch.setenv("LCM_HOST_MESSAGE_UID", request.param)
     _state_db(tmp_path, [("S", None, None)])
     monkeypatch.setattr(host_uid_emit, "_host_uid_capability", True)
+    package, turns = ModuleType("session_rules"), ModuleType("session_rules.turns")
+    package.turns, turns.sanitize_context = turns, _sanitize
+    monkeypatch.setitem(sys.modules, "session_rules", package)
+    monkeypatch.setitem(sys.modules, "session_rules.turns", turns)
     return request.param
 
 
@@ -158,13 +174,57 @@ def test_parts_that_cannot_be_read_are_no_known_message(shown):
     assert _host_media_grown(json.dumps(asked("look", 1)), shown) is False
 
 
+@pytest.mark.parametrize("restart", [False, True], ids=["next turn", "after a restart"])
+@pytest.mark.parametrize("first, live, later", {
+    "a memory, on it from the start": ([*asked("look", 1), {"type": "text", "text": MEMORY}],) * 2 + (saved("look", 1),),
+    "a memory, added in the turn": (asked("look", 1), [*asked("look", 1), {"type": "text", "text": MEMORY}], saved("look", 1)),
+    "a tag in the person's words": (asked("what is <memory-context> here?", 1),) * 2 + (saved("what is  here?", 1),),
+}.values(), ids=["from the start", "in the turn", "own words"])
+def test_what_hermes_takes_out_of_a_picture_message(tmp_path, restart, first, live, later):
+    """Hermes hands the saved text back without its memory tags and what stands between them."""
+    with opened(tmp_path) as engine:
+        turn(engine, OPENING, row(3, first))
+        turn(engine, OPENING, row(3, live), ANSWER)
+        if not restart:
+            turn(engine, OPENING, row(3, later), ANSWER, row(5, "and now?"))
+    with opened(tmp_path) as engine:
+        messages = turn(engine, OPENING, row(3, later), ANSWER, row(5, "and now?"))
+        assert stored(engine)[3:] == ["two cats", "and now?"]
+        ids = engine._get_store_id_map_for_messages(messages)
+        assert [ids.get(id(m)) for m in messages] == [1, 2, 3, 4, 5]
+
+
+def test_other_words_between_the_tags_of_a_picture_message_are_kept(tmp_path):
+    paris, london = (asked(f"look <memory-context>{city}</memory-context>", 1) for city in ("Paris", "London"))
+    with opened(tmp_path) as engine:
+        turn(engine, OPENING, row(3, paris), ANSWER)
+        turn(engine, OPENING, row(3, london), ANSWER, row(5, "and now?"))
+        texts = [engine._message_replay_identity(r, stored_row=True)[1] for r in engine._store.get_session_messages("S", limit=100)]
+        assert [sum(city in text for text in texts) for city in ("Paris", "London")] == [1, 1]
+
+
+def _fails(_text):
+    raise TypeError("another Hermes")
+
+
+@pytest.mark.parametrize("function", [None, _fails, lambda text: None, lambda text: ""], ids=["no Hermes", "it fails", "no text", "nothing left"])
+def test_without_hermes_function_nothing_is_cut(monkeypatch, function):
+    if function is None:
+        monkeypatch.setitem(sys.modules, "session_rules.turns", None)
+    else:
+        monkeypatch.setattr(sys.modules["session_rules.turns"], "sanitize_context", function)
+    text = f"{saved('look', 1)}\n{MEMORY}"
+    assert _host_media_cut(text) == text
+
+
+@pytest.mark.parametrize("new", ["and the dog?", "<memory-context>and the dog?</memory-context>"], ids=["words", "tagged words"])
 @pytest.mark.parametrize("marked", [False, True], ids=["from the database", "joined in memory"])
 @pytest.mark.parametrize("added", ["", "\nRemembered: two cats."])
 @pytest.mark.parametrize("restart", [False, True], ids=["next turn", "after a restart"])
-def test_a_message_that_hermes_joined_to_a_picture_is_not_lost(tmp_path, restart, added, marked):
+def test_a_message_that_hermes_joined_to_a_picture_is_not_lost(tmp_path, restart, added, marked, new):
     """A turn that failed leaves no answer: Hermes joins the next message to the picture's text with a blank line."""
     head = saved("look", 1) + added
-    joined = {**row(3, head + "\n\nand the dog?"), **({"_merged_turn_prefix": head} if marked else {})}
+    joined = {**row(3, f"{head}\n\n{new}"), **({"_merged_turn_prefix": head} if marked else {})}
     with opened(tmp_path) as engine:
         turn(engine, OPENING, row(3, asked("look", 1)))
         if not restart:

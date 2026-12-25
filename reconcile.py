@@ -648,37 +648,6 @@ def _strip_volatile_host_scaffolding(content: str) -> str:
     return content
 
 
-_HOST_CUT_RE = re.compile(r"memory-context|is recalled memory context,", re.IGNORECASE)
-
-
-def _host_cut_text(content: str) -> str:
-    """The words of a user or assistant row as Hermes hands them back from its database: without its memory tags, the text
-    between two of them and its memory note (#3907). Hermes' own function, so both sides of a comparison are cut alike."""
-    if not _HOST_CUT_RE.search(content):
-        return content
-    try:
-        from session_rules.turns import sanitize_context
-
-        cut = sanitize_context(content)
-    except Exception:  # no Hermes, or one that does it another way: nothing is known about the cut
-        return content
-    return cut.strip() or content if isinstance(cut, str) else content
-
-
-def _host_shown_text(role: str, content: str, head: Any = None) -> str:
-    """``content`` without what Hermes adds to it or cuts from it between two turns. ``head``: Hermes just joined the person's
-    next message behind it. If the cut would take words of that one, which are new, nothing is cut."""
-    content = _strip_volatile_host_scaffolding(content)
-    if role not in ("user", "assistant"):
-        return content
-    cut = _host_cut_text(content)
-    if cut != content and isinstance(head, str) and content.startswith(head := _strip_volatile_host_scaffolding(head)):
-        apart = _host_cut_text(head) + _host_cut_text(content[len(head):])
-        if "".join(cut.split()) != "".join(apart.split()):
-            return content
-    return cut
-
-
 # Replay identities of rows that read no state are remembered, live and stored (#2856). The gate's kinds name
 # every branch of the identity that reads the store, the DAG, disk, the config or engine state; a row carrying
 # none of their markers (in its content or in any string of its tool calls) has an identity that is a function
@@ -696,7 +665,6 @@ _REPLAY_IDENTITY_MEMO_GATE = (
     ("externalized", _EXTERNALIZED_REF_HEADS),
     ("ingest_placeholder", (_EXTERNALIZED_PLACEHOLDER_PREFIX,)),
     ("summary", (_SUMMARY_EXPAND_MARKER,)),
-    ("host_cut", ("memory-context", "is recalled memory context,")),
 )
 _REPLAY_IDENTITY_MEMO_MAX_ENTRIES = 65_536
 _REPLAY_IDENTITY_MEMO_MAX_BYTES = 32 * 1024 * 1024  # R3: this memo's share of 64 MB with the token cache
@@ -1425,7 +1393,7 @@ class ReconcileMixin:
         instance override of _generated_context_carrier_remainder or _survival_projection_source that reads
         state without a marker would need the memo bypassed."""
         uncached = ReconcileMixin._message_replay_identity_uncached
-        if (with_host_rewrite or msg.get("_merged_turn_prefix") or store is not None or hermes_home is not None
+        if (with_host_rewrite or store is not None or hermes_home is not None
                 or session_id is not None or conversation_id is not None or type(msg) is not dict
                 or not isinstance(self, ReconcileMixin) or not getattr(self, "_storage_ready", True)):
             return uncached(self, msg, stored_row=stored_row, with_host_rewrite=with_host_rewrite,
@@ -1531,7 +1499,7 @@ class ReconcileMixin:
         # Strip ONLY the prefix (up to and including the closing "]" and
         # trailing newlines) so the user's actual content survives and
         # identity matching works across the switch boundary.
-        content = _host_shown_text(role, content, None if stored_row else msg.get("_merged_turn_prefix"))
+        content = _strip_volatile_host_scaffolding(content)
         # Out-of-band user messages appended mid-turn are delivery scaffolding
         # ONLY once THIS row is durable with them: the stored row carries them
         # and the replayed row does not, or vice versa.  Stripping a block this
@@ -1686,7 +1654,7 @@ class ReconcileMixin:
             if payload is not None and isinstance(payload.get("content"), str):
                 content = payload["content"].strip() if strip_payload else payload["content"]
                 if role in ("user", "assistant"):  # without Hermes' additions, like the other side (#3907)
-                    content = _host_shown_text(role, content)
+                    content = _strip_volatile_host_scaffolding(content)
         tool_calls_identity = self._stable_tool_calls_identity(tool_calls)
         # WHICH TOOL RAN is part of a tool row's identity. A tool result
         # carries no ``tool_calls``, so without the name the only distinguishing
