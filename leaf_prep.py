@@ -29,6 +29,7 @@ import sqlite3
 import threading
 import time
 from collections import Counter, OrderedDict
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -470,6 +471,7 @@ class _LeafPrep:
         self._changed: dict[tuple, bool] = {}  # chats whose file beside the database is behind the memory
         self._restored: set[tuple] = set()  # chats whose file this process has read
         self._job: Optional[_Job] = None  # the running job
+        self._expected: list[tuple] = []  # chats that have looked for their file and are about to wait for a job
         self._turn_ends: "OrderedDict[tuple, float]" = OrderedDict()  # when a chat last ended a turn
         self._files = threading.Lock()  # one writer at a time, so an older state never replaces a newer one
         self._pass = threading.local()  # .used: per conversation, did this thread's compress() use a prepared leaf
@@ -523,6 +525,16 @@ class _LeafPrep:
             self._turn_ends.move_to_end(key)
             if len(self._turn_ends) > _PER_PROCESS:
                 self._turn_ends.popitem(last=False)
+
+    @contextmanager
+    def expects_a_job(self, key: tuple):
+        with self._condition:
+            self._expected.append(key)
+        try:
+            yield
+        finally:
+            with self._condition:
+                self._expected.remove(key)
 
     def enqueue(self, job: _Job) -> bool:
         with self._condition:
@@ -801,8 +813,11 @@ class _LeafPrep:
                 changed = [(key, list(self._cache.get(key, ())), list(self._merges.get(key, {}).values()))
                            for key in self._changed]
                 self._changed.clear()
-            for (db_path, conversation_id), leaves, merges in changed:
-                prep_file.save(db_path, conversation_id, leaves, merges)
+            for key, leaves, merges in changed:
+                if not prep_file.save(*key, leaves, merges):
+                    with self._condition:  # it stays in the memory and is saved again, unless its engine has ended meanwhile
+                        if key in self._cache or key in self._merges:
+                            self._changed[key] = True
 
     def forget(self, real_path: str) -> None:
         """Drop what is prepared for this database, in memory and on disk; no write that has begun brings it back."""
@@ -1539,9 +1554,9 @@ class _LeafPrep:
 
     def _make_room_locked(self, key: tuple) -> None:
         """Too many leaves for the process: the oldest chats leave the memory, not their files, and read them again at their
-        next turn or compaction. Not a chat whose file is behind the memory, or whose waiting or running job counts on what is
-        there."""
-        busy = {key, *self._changed, *self._jobs, *([self._job.key] if self._job else [])}
+        next turn or compaction. Not a chat whose file is behind the memory, or whose coming, waiting or running job counts on
+        what is there."""
+        busy = {key, *self._changed, *self._expected, *self._jobs, *([self._job.key] if self._job else [])}
         while sum(len(cached) for cached in self._cache.values()) > _LEAVES_PER_PROCESS:
             oldest = next((chat for chat in self._cache if chat not in busy), None)
             if oldest is None:
@@ -1728,8 +1743,12 @@ def enqueue_after_turn(engine, history) -> bool:
     _LEAF_PREP.turn_ended((str(engine._store.db_path), engine._conversation_id))
     if tokens < (bounds[0] if bounds else threshold - 0.15 * window):
         return False  # below P: nothing to prepare yet
-    if not restore(engine):  # also for a host that sent no session start
-        return False
+    with _LEAF_PREP.expects_a_job((str(engine._store.db_path), engine._conversation_id)):
+        # the file is looked for here too, for a host that sent no session start
+        return restore(engine) and _enqueue(engine, history, tokens, threshold, window)
+
+
+def _enqueue(engine, history, tokens: int, threshold: int, window: int) -> bool:
     state = engine._lifecycle.get_by_conversation(engine._conversation_id)
     if (
         state is None
@@ -1776,8 +1795,8 @@ def forget(real_path) -> None:
 
 def restore(engine) -> bool:
     """Take back what an earlier process or engine prepared for this chat, as far as it still fits. The rest is dropped
-    here, so the next turn's job prepares it again and no compaction finds it out. False: the database was busy, so
-    what lies in the file is still unknown and must not be prepared again."""
+    here, so the next turn's job prepares it again and no compaction finds it out. False: the database was busy or the
+    file could not be read just now, so what lies in it is still unknown and must not be prepared again."""
     if not engine._session_id or not engine._conversation_id or engine._bypasses_lcm_context_management():
         return True
     db_path, conversation_id = str(engine._store.db_path), engine._conversation_id
@@ -1791,7 +1810,13 @@ def restore(engine) -> bool:
         return True
     if not _LEAF_PREP.restore_once((db_path, conversation_id)):
         return True
-    saved_leaves, saved_merges = prep_file.load(db_path, conversation_id)
+    try:
+        saved_leaves, saved_merges = prep_file.load(db_path, conversation_id)
+    except OSError as exc:
+        logger.warning("LCM could not read its prepared summaries: %s", type(exc).__name__)
+        with _LEAF_PREP._condition:  # the next turn looks again
+            _LEAF_PREP._restored.discard((db_path, conversation_id))
+        return False
     if not saved_leaves and not saved_merges:
         return True
     leaves, merges, fingerprint = [], [], route_fingerprint(engine._config)

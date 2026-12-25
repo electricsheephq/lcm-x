@@ -35,15 +35,15 @@ def _file(db_path, conversation_id: str) -> Path:
     return folder(db_path) / f"{hashlib.sha256(conversation_id.encode('utf-8')).hexdigest()[:32]}.json"
 
 
-def save(db_path, conversation_id: str, leaves, merges) -> None:
-    """Replace the chat's file as a whole; with nothing prepared there is none."""
+def save(db_path, conversation_id: str, leaves, merges) -> bool:
+    """Replace the chat's file as a whole; with nothing prepared there is none. False: it couldn't be written."""
     if str(db_path) == ":memory:":
-        return
+        return True
     path = _file(db_path, conversation_id)
     try:
         if not leaves and not merges:
             path.unlink(missing_ok=True)
-            return
+            return True
         path.parent.mkdir(mode=0o700, exist_ok=True)
         text = json.dumps({
             "format": _FORMAT, "leaves": [asdict(leaf) for leaf in leaves], "merges": [asdict(merge) for merge in merges],
@@ -57,6 +57,8 @@ def save(db_path, conversation_id: str, leaves, merges) -> None:
             path.unlink(missing_ok=True)
     except (OSError, ValueError, TypeError) as exc:
         logger.warning("LCM could not keep its prepared summaries for a restart: %s", type(exc).__name__)
+        return False
+    return True
 
 
 def _still_stored(db_path, leaves, merges) -> bool:
@@ -72,7 +74,8 @@ def _still_stored(db_path, leaves, merges) -> bool:
 
 
 def load(db_path, conversation_id: str) -> tuple[list[dict], list[dict]]:
-    """The fields of the saved leaves and merges; nothing when there is no file or it can't be read."""
+    """The fields of the saved leaves and merges; nothing when there is no file or it is of no use. An ``OSError`` that can
+    pass, as with too many open files, goes to the caller."""
     path = _file(db_path, conversation_id)
     try:
         for left in path.parent.glob(f"{path.stem}.*.tmp"):  # a write that a crash cut off
@@ -89,7 +92,7 @@ def load(db_path, conversation_id: str) -> tuple[list[dict], list[dict]]:
         return leaves, merges
     except FileNotFoundError:
         return [], []
-    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+    except (PermissionError, IsADirectoryError, ValueError, TypeError, KeyError, AttributeError) as exc:
         logger.warning("LCM could not read its prepared summaries: %s", type(exc).__name__)
         return [], []
 
