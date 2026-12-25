@@ -3869,14 +3869,11 @@ class MessageStore:
                 f"({directness_expr}) DESC, store_id DESC"
             )
 
-        def fetch(fetch_args: list[Any]) -> list[sqlite3.Row]:
+        def fetch(fetch_args: list[Any], gap: str = " ") -> list[sqlite3.Row]:
             def page() -> list[sqlite3.Row]:
                 return self._conn.execute(
-                    f"""SELECT {select_columns}
-                    FROM messages
-                    WHERE {' AND '.join(where)}
-                    {order_by}
-                    LIMIT ? OFFSET ?""", [*fetch_args, candidate_cap, 0]).fetchall()
+                    f"SELECT {select_columns}{gap}FROM messages{gap}WHERE {' AND '.join(where)}{gap}{order_by}{gap}LIMIT ? OFFSET ?",
+                    [*fetch_args, candidate_cap, 0]).fetchall()
 
             rows = page()
             own = [row for row in rows if role is None and is_own_answer({"role": row[3], "content": row[4], "tool_name": row[7]})]
@@ -3912,7 +3909,7 @@ class MessageStore:
 
         if normalized_sort == "recency":
             candidate_cap = compute_search_candidate_cap(limit)
-            rows = fetch([*base_args, *order_args])
+            rows = fetch([*base_args, *order_args], gap="\n                    ")
             add_rows(rows)
             if len(rows) == candidate_cap:
                 boundary_timestamp = rows[-1][8]
