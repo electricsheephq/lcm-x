@@ -224,7 +224,8 @@ The tool descriptions stay those of `v1`; `look` and `v2` can't be combined.
 hermes config set lcm.recall_guidance look
 ```
 
-Restart Hermes after a change; new sessions then get it.
+Restart Hermes after a change; new sessions then get it. In a chat that is already
+running, the text changes only at that chat's own next compaction.
 
 Measured on a made-up chat of about 3,600 messages with one model: 80 messages that
 need an old fact and 57 that don't, each answered twice.
