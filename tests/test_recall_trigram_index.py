@@ -193,7 +193,8 @@ def test_sqlite_without_trigram_stores_and_searches_as_before(tmp_path, monkeypa
     with monkeypatch.context() as old:
         old.setattr(boot, "trigram_supported", lambda: False)
         with closing(MessageStore(path)) as store:
-            assert store._index_state("fts_tri_state") == "backfilling"  # another process must not trust it either
+            # Another process must neither trust the index nor call it ready.
+            assert [store._index_state(f"fts_tri_{key}") for key in ("state", "reset")] == ["backfilling", "1"]
             assert not store.connection.execute("SELECT 1 FROM sqlite_master WHERE name LIKE 'msg_fts_tri%'").fetchone()
             fill(store, "没有这个分词器也能保存重启")
             assert store.search("重启", allow_operators=True, stemmed=True) and store._last_fts_index == "plain"
@@ -387,31 +388,71 @@ def test_the_read_only_reader_uses_a_ready_index_only(engine):
     assert index() == "plain"
 
 
-def test_filling_takes_small_pages_and_sees_a_message_missed_at_the_end(tmp_path, monkeypatch):
+@pytest.fixture
+def unfilled(tmp_path, monkeypatch):
+    """A store from before the index: 350 Chinese messages, then 1,500 English ones."""
     path = tmp_path / "lcm.db"
     with monkeypatch.context() as before:
         before.setattr("hermes_lcm.store.ensure_message_trigram_fts", lambda *a: None)
         with closing(MessageStore(path)) as store:
             fill(store, *["中文消息"] * 350, *["English"] * 1500)
-    monkeypatch.setattr(boot, "dispatch_background_stem_backfill", lambda *a: None)
-    spec = build_message_trigram_fts_spec()
-    with closing(MessageStore(path)) as store:
-        conn, pages, real = store.connection, [], boot._check_disk_space
+    with monkeypatch.context() as later:
+        later.setattr(boot, "dispatch_background_stem_backfill", lambda *a: None)
+        store = MessageStore(path)
+    yield store
+    store.close()
 
-        def at_the_end(db_path):
-            pages.append(len(indexed(conn)))
-            if len(pages) == 6:  # one look at the start, four pages, and the one before the final check
-                conn.execute("DROP TRIGGER msg_fts_tri_insert")
-                fill(store, "触发器没有看到的消息")
-                conn.execute(spec.trigger_sqls[0])
-                conn.commit()
-            return real(db_path)
 
-        monkeypatch.setattr(boot, "_check_disk_space", at_the_end)
-        monkeypatch.setattr(boot.time, "sleep", lambda seconds: None)
-        boot._run_stem_backfill(str(path), spec, "one")
-        assert pages[:6] == [0, 0, 100, 200, 300, 350]
-        assert len(indexed(conn)) == 351 and complete(conn)
+def test_filling_takes_small_pages_and_sees_a_message_missed_at_the_end(unfilled, monkeypatch):
+    conn, spec = unfilled.connection, build_message_trigram_fts_spec()
+    pages, pauses, claims, real = [], [], [], boot._check_disk_space
+
+    def at_the_end(db_path):
+        pages.append(len(indexed(conn)))
+        if len(pages) == 6:  # one look at the start, four pages, and the one before the final check
+            conn.execute("DROP TRIGGER msg_fts_tri_insert")
+            fill(unfilled, "触发器没有看到的消息")
+            conn.execute(spec.trigger_sqls[0])
+            conn.commit()
+        return real(db_path)
+
+    def pause(seconds):
+        pauses.append(seconds)
+        claims.append(boot._stem_metadata(conn, "fts_tri_claim"))
+
+    boot._stem_metadata(conn, "fts_tri_claim", "one")
+    conn.commit()
+    monkeypatch.setattr(boot, "_check_disk_space", at_the_end)
+    monkeypatch.setattr(boot.time, "sleep", pause)
+    boot._run_stem_backfill(str(unfilled.db_path), spec, "one")
+    assert pages[:6] == [0, 0, 100, 200, 300, 350]
+    assert min(pauses) > 0.1  # a waiting writer looks every 100 ms
+    assert "one" not in claims and len(set(claims)) == len(claims) and not boot._stem_metadata(conn, "fts_tri_claim")
+    assert len(indexed(conn)) == 351 and complete(conn)
+
+
+@pytest.mark.parametrize("page", [2, 4])
+def test_a_repair_does_not_wait_for_the_filling_which_begins_again(unfilled, monkeypatch, page):
+    conn, spec, seen = unfilled.connection, build_message_trigram_fts_spec(), []
+
+    def pause(seconds):
+        seen.append(len(indexed(conn)))
+        if len(seen) == page:  # in the middle, and between the last page and the final check
+            conn.execute("UPDATE messages_fts_tri_docsize SET id = id + 9000 WHERE id = 7")  # damage
+            boot._stem_metadata(conn, "fts_tri_reset", "1")
+            conn.commit()
+
+    monkeypatch.setattr(boot.time, "sleep", pause)
+    boot._run_stem_backfill(str(unfilled.db_path), spec, "one")
+    assert seen[page] <= 100 and complete(conn)
+
+    class Filling:
+        def join(self, timeout=None):
+            pytest.fail("waited for the filling")
+
+    with monkeypatch.context() as filling:
+        filling.setitem(boot._stem_threads, ("a store", "messages_fts_tri"), Filling())
+        boot.join_background_integrity_scans(but="messages_fts_tri")
 
 
 def test_a_full_disk_leaves_the_store_open_without_the_index(tmp_path, monkeypatch):

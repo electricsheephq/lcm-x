@@ -3637,7 +3637,7 @@ def _dispatch_background_integrity_scan(
         return True
 
 
-def join_background_integrity_scans(timeout: float | None = None) -> None:
+def join_background_integrity_scans(timeout: float | None = None, *, but: str = "") -> None:
     """Block until in-flight background integrity scans finish.
 
     Test/diagnostic helper so callers can deterministically observe the marker or
@@ -3646,7 +3646,7 @@ def join_background_integrity_scans(timeout: float | None = None) -> None:
         threads = list(_integrity_scan_threads.values())
     for thread in threads:
         thread.join(timeout)
-    join_background_stem_backfills(timeout)
+    join_background_stem_backfills(timeout, but=but)
 
 
 def _fts_needs_rebuild(
@@ -3895,7 +3895,9 @@ def ensure_message_trigram_fts(conn: sqlite3.Connection, spec: ExternalContentFt
         try:
             with conn:
                 _drop_fts_triggers(conn, spec.trigger_sqls)
-                _stem_metadata(conn, f"{spec.state_key}_state", "backfilling")  # for a newer SQLite still at work
+                # For a newer SQLite still at work: neither trust the index nor call it ready.
+                _stem_metadata(conn, f"{spec.state_key}_state", "backfilling")
+                _stem_metadata(conn, f"{spec.state_key}_reset", "1")
         except sqlite3.OperationalError as exc:
             logger.warning("%s triggers not dropped, the next open tries again: %s", spec.table_name, exc)
     return False
@@ -3923,15 +3925,22 @@ def _run_stem_backfill(db_path: str, spec: ExternalContentFtsSpec, stamp: str) -
 
             if not disk_available():
                 return
-            conn.execute("BEGIN IMMEDIATE")
-            if _stem_metadata(conn, f"{key}_reset") == "1":
+
+            def emptied() -> bool:
+                if _stem_metadata(conn, f"{key}_reset") != "1":
+                    return False
                 conn.execute(f"INSERT INTO {table}({table}) VALUES('delete-all')")
                 conn.execute("DELETE FROM metadata WHERE key=?", (f"{key}_reset",))
-            conn.commit()
+                return True
+
             for _ in range(2):
+                conn.execute("BEGIN IMMEDIATE")
+                emptied()
+                conn.commit()
                 # Page by key, 1000 existing rows at a time: sparse or imported store_ids cost no
                 # empty batches, so the run scales with the message count, not the id span.
-                last, page = conn.execute("SELECT COALESCE(MIN(store_id), 1) - 1 FROM messages").fetchone()[0], 1000
+                first = conn.execute("SELECT COALESCE(MIN(store_id), 1) - 1 FROM messages").fetchone()[0]
+                last, page = first, 1000
                 while True:
                     end = conn.execute(
                         "SELECT MAX(store_id) FROM (SELECT store_id FROM messages WHERE store_id > ? "
@@ -3951,6 +3960,10 @@ def _run_stem_backfill(db_path: str, spec: ExternalContentFtsSpec, stamp: str) -
                     if not disk_available():
                         return
                     conn.execute("BEGIN IMMEDIATE")
+                    if spec.partial and emptied():  # a repair does not wait for this filling
+                        conn.commit()
+                        last = first
+                        continue
                     conn.execute(f"INSERT INTO {table}(rowid, content) SELECT store_id, content {missing}", (last, end))
                     if spec.partial:  # it can take longer than a claim lasts
                         renewed = str(time.time())
@@ -4015,9 +4028,10 @@ def dispatch_background_stem_backfill(conn: sqlite3.Connection, spec: ExternalCo
         thread.start()
 
 
-def join_background_stem_backfills(timeout: float | None = None) -> None:
+def join_background_stem_backfills(timeout: float | None = None, *, but: str = "") -> None:
+    """Wait for the fillings that run in this process, except the one of the table ``but``."""
     with _stem_lock:
-        threads = list(_stem_threads.values())
+        threads = [thread for (_, table), thread in _stem_threads.items() if table != but]
     for thread in threads:
         thread.join(timeout)
 

@@ -995,7 +995,7 @@ def _doctor_repair_apply_text(engine) -> str:
     # mid-flight can error out (or re-check) after the repair commits and re-write
     # a fresh fts_integrity_failed marker, reproducing F1's stuck false-positive
     # via a race (F3).
-    join_background_integrity_scans()
+    join_background_integrity_scans(but="messages_fts_tri")  # its filling takes long and minds a repair itself
 
     store = engine._store
     conn = store.connection
@@ -1087,7 +1087,7 @@ def _doctor_repair_level3_text(engine) -> str:
 
 def _doctor_repair_level3_apply_text(engine) -> str:
     """Report in-place repair outcomes, totals, and a second scan."""
-    join_background_integrity_scans()
+    join_background_integrity_scans(but="messages_fts_tri")  # its filling takes long and minds a repair itself
     result = repair_level3_fragments(engine)
     lines = ["LCM doctor repair level3 apply", f"status: {result['status']}"]
     if result["reason"]:
