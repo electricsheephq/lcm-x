@@ -178,7 +178,7 @@ later, run the host's printed command:
 HERMES_HOME=<root> hermes -p <profile> plugins enable hermes-lcm-x-local-embeddings
 ```
 
-The CI host pins for dependency qualification are Hermes v1.0.3, v1.0.5, v1.0.7, v1.0.8
+The CI host pins for dependency qualification are Hermes v1.0.3, v1.0.5, v1.0.7, v1.0.8, v1.1.0
 and the pinned upstream main. All have the shared plugin manager, so the
 questions and the printed command above apply to each. An older Hermes with
 the legacy dependency installer (for LCM-X v0.32.x, the last release line that
@@ -339,7 +339,7 @@ this provider reactivates existing vectors without re-backfilling.
 Semantic and hybrid requests use one absolute deadline beginning at `lcm_grep` entry. It includes
 provider resolution, query embedding, optional NumPy import, bounded KNN, result hydration, any FTS
 fallback, both hybrid arms, and fusion. A semantic failure can degrade to full-text with
-`degraded_to_fts`; the fallback uses separate read-only SQLite connections with progress
+`degraded_to_fts`; a session without any summary yet gives full-text hits with a `note` instead. The fallback uses separate read-only SQLite connections with progress
 interruption. If hybrid already computed FTS results before its semantic arm times out, it may
 return that existing payload without starting new I/O. If no usable result exists when time runs
 out, the request returns an explicit `timeout` error and starts no later fallback/arm. Provider

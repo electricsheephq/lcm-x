@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        host: [upstream-v1.0.3, upstream-v1.0.5, upstream-v1.0.7, upstream-v1.0.8, upstream-main]
+        host: [upstream-v1.0.3, upstream-v1.0.5, upstream-v1.0.7, upstream-v1.0.8, upstream-v1.1.0, upstream-main]
     env:
       HERMES_DISABLE_LAZY_INSTALLS: "1"
       PYTHONDONTWRITEBYTECODE: "1"
@@ -72,6 +72,8 @@ jobs:
             tests/test_real_plugin_manager_identity.py \
             tests/test_real_host_bypass_cooldown_wire.py \
             tests/test_real_host_cold_compress.py \
+            tests/test_real_host_compress_first.py \
+            tests/test_real_host_helpers_stay_out.py \
             tests/test_real_host_open_store_list.py \
             tests/test_real_host_profile_store_guard.py \
             tests/test_real_host_persistence_handle.py \
@@ -89,19 +91,19 @@ jobs:
             --junitxml=real-host-results.xml
 
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        if: (success() || failure()) && (matrix.host == 'upstream-v1.0.3' || matrix.host == 'upstream-v1.0.5' || matrix.host == 'upstream-v1.0.7' || matrix.host == 'upstream-v1.0.8' || matrix.host == 'upstream-main')
+        if: (success() || failure()) && (matrix.host == 'upstream-v1.0.3' || matrix.host == 'upstream-v1.0.5' || matrix.host == 'upstream-v1.0.7' || matrix.host == 'upstream-v1.0.8' || matrix.host == 'upstream-v1.1.0' || matrix.host == 'upstream-main')
         with:
           persist-credentials: false
           fetch-depth: 0
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           path: scanner-source
       - name: catalog-scanner-on
-        if: (success() || failure()) && (matrix.host == 'upstream-v1.0.3' || matrix.host == 'upstream-v1.0.5' || matrix.host == 'upstream-v1.0.7' || matrix.host == 'upstream-v1.0.8' || matrix.host == 'upstream-main')
+        if: (success() || failure()) && (matrix.host == 'upstream-v1.0.3' || matrix.host == 'upstream-v1.0.5' || matrix.host == 'upstream-v1.0.7' || matrix.host == 'upstream-v1.0.8' || matrix.host == 'upstream-v1.1.0' || matrix.host == 'upstream-main')
         working-directory: scanner-source
         run: python -m pytest tests/test_catalog_scanner_on.py -q -ra --junitxml=catalog-scanner-on.xml
 
       - name: Upload catalog scanner receipts
-        if: always() && (matrix.host == 'upstream-v1.0.3' || matrix.host == 'upstream-v1.0.5' || matrix.host == 'upstream-v1.0.7' || matrix.host == 'upstream-v1.0.8' || matrix.host == 'upstream-main')
+        if: always() && (matrix.host == 'upstream-v1.0.3' || matrix.host == 'upstream-v1.0.5' || matrix.host == 'upstream-v1.0.7' || matrix.host == 'upstream-v1.0.8' || matrix.host == 'upstream-v1.1.0' || matrix.host == 'upstream-main')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: catalog-scanner-on-${{ matrix.host }}
@@ -132,7 +134,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        host: [upstream-v1.0.3, upstream-v1.0.5, upstream-v1.0.7, upstream-v1.0.8, upstream-main]
+        host: [upstream-v1.0.3, upstream-v1.0.5, upstream-v1.0.7, upstream-v1.0.8, upstream-v1.1.0, upstream-main]
         route: [native, installer]
     env:
       HERMES_DISABLE_LAZY_INSTALLS: "1"

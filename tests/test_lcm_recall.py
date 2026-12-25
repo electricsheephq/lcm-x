@@ -1539,16 +1539,31 @@ def test_summaries_include_degrades_to_fts_when_embeddings_off(recall_engine, mo
     assert all(h["kind"] == "message_excerpt" for h in payload["hits"])
 
 
-def test_empty_vector_corpora_reports_coverage_none(recall_engine, monkeypatch):
+def test_missing_vectors_report_coverage_none(recall_engine, monkeypatch):
     recall_engine._store.append(CURRENT, {"role": "user", "content": "kanban dashboard sprint only fts"})
+    _add_summary(recall_engine, "a summary without a vector", session_id="session-a", created_at=5.0)
 
     payload = _recall(recall_engine, monkeypatch, include="all", limit=10)
 
-    # Vector corpora are empty (no summaries/chunks seeded) -> coverage none, but
+    # Vectors are missing (none seeded) -> coverage none, but
     # the FTS arm still returns a hit, so the tool never bare-errors.
     assert payload["provenance"]["coverage"].get("summary") == "none"
     assert payload["degraded"] is True
+    assert payload["degraded_reason"] == "summary vectors are unavailable; chunk vectors are unavailable"
     assert payload["hits"]
+
+
+@pytest.mark.parametrize("include", ["all", "summaries"])
+def test_a_store_without_summaries_is_not_degraded(recall_engine, monkeypatch, include):
+    """#3430: a new store has messages and their vectors for a while before its first summary."""
+    row = recall_engine._store.append(CURRENT, {"role": "user", "content": "kanban dashboard sprint"})
+    _seed_chunk_vectors(recall_engine, [(row, 0, 0, 20, [1.0, 0.0])])
+
+    payload = _recall(recall_engine, monkeypatch, include=include, limit=10)
+
+    assert payload["degraded"] is False and "degraded_reason" not in payload
+    assert payload["provenance"]["coverage"]["summary"] == "full"
+    assert [hit["store_id"] for hit in payload["hits"]] == [row]
 
 
 def test_rerank_disabled_by_default(recall_engine, monkeypatch):
@@ -4149,6 +4164,7 @@ def test_fts_keeps_full_budget_when_requested_vector_corpus_is_unbackfilled(
 ):
     """Configured embeddings without requested vectors are still an FTS-only route."""
     recall_engine._config.recall_query_timeout_s = 8.0
+    recall_engine._store.append(CURRENT, {"role": "user", "content": "a message without a vector"})
 
     clock = [100.0]
     captured: dict[str, float] = {}
@@ -4159,6 +4175,7 @@ def test_fts_keeps_full_budget_when_requested_vector_corpus_is_unbackfilled(
         return [], None
 
     monkeypatch.setattr(lcm_tools.time, "monotonic", lambda: clock[0])
+    _freeze_vector_store_clock(monkeypatch, clock)
     monkeypatch.setattr(lcm_tools, "resolve_provider", lambda _config: MockProvider())
     monkeypatch.setattr(lcm_tools, "_lcm_recall_fts_arm", fts_arm)
 
@@ -4228,7 +4245,8 @@ def test_orphaned_summary_vectors_do_not_cap_the_fts_arm(recall_engine, monkeypa
     assert captured["fts_deadline"] == 108.0
     # ...and the semantic arm really did produce nothing, which is exactly why
     # the cap would have been unrecoverable rather than merely conservative.
-    assert payload["provenance"]["coverage"]["summary"] == "none"
+    # Nothing is left to search, which is no fault (#3430).
+    assert payload["provenance"]["coverage"]["summary"] == "full"
     assert payload["hits"] == []
 
 
@@ -4256,7 +4274,8 @@ def test_orphaned_chunk_vectors_do_not_cap_the_fts_arm(recall_engine, monkeypatc
     )
 
     assert captured["fts_deadline"] == 108.0
-    assert payload["provenance"]["coverage"]["chunk"] == "none"
+    # Nothing is left to search, which is no fault (#3430).
+    assert payload["provenance"]["coverage"]["chunk"] == "full"
     assert payload["hits"] == []
 
 
@@ -4292,7 +4311,8 @@ def test_suppressed_summary_corpus_does_not_cap_the_fts_arm(recall_engine, monke
     )
 
     assert captured["fts_deadline"] == 108.0
-    assert payload["provenance"]["coverage"]["summary"] == "none"
+    # Nothing is left to search, which is no fault (#3430).
+    assert payload["provenance"]["coverage"]["summary"] == "full"
     assert payload["hits"] == []
 
 
@@ -4353,6 +4373,34 @@ def test_recall_scan_batches_the_whole_corpus_and_reaches_the_oldest(
     assert [hit["store_id"] for hit in payload["hits"]] == [gold]
 
 
+def test_a_cut_vector_scan_still_delivers_its_hits(recall_engine, monkeypatch):
+    """The scan is cut by the clock and looking up the messages is slow, as beside a busy thread (#2748)."""
+    recall_engine._config.recall_query_timeout_s = 3.0
+    ids = [
+        recall_engine._store.append(CURRENT, {"role": "user", "content": f"unrelated note {i}"})
+        for i in range(60)
+    ]
+    _seed_chunk_vectors(recall_engine, [(sid, 0, 0, 10, [1.0, i / 1000]) for i, sid in enumerate(reversed(ids))])
+    monkeypatch.setattr(vector_store_module, "_reading_plan", lambda *_args: (8, 1))  # One vector per piece.
+    read, hydrate = VectorStore._read_piece, lcm_tools.hydrate_chunk_hits
+
+    def slow_read(numpy, conn, head, *args):
+        time.sleep(0.1 if head == "v.rowid" else 0.0)
+        return read(numpy, conn, head, *args)
+
+    def slow_hydrate(*args, **kwargs):
+        time.sleep(0.35)
+        return hydrate(*args, **kwargs)
+
+    monkeypatch.setattr(VectorStore, "_read_piece", staticmethod(slow_read))
+    monkeypatch.setattr(lcm_tools, "hydrate_chunk_hits", slow_hydrate)
+
+    payload = _recall(recall_engine, monkeypatch, include="verbatim", limit=3, query="kanban")
+
+    assert payload["provenance"]["coverage"]["chunk"] == "bounded"
+    assert len(payload["hits"]) == 3
+
+
 def test_recall_scan_reports_no_degraded_reason_by_default(recall_engine, monkeypatch):
     """Default config has no cap and no latency budget, so nothing truncates."""
     assert recall_engine._config.recall_scan_max_rows == 0
@@ -4405,6 +4453,7 @@ def test_pooled_vector_store_survives_across_recall_calls(recall_engine, monkeyp
     import hermes_lcm.retrieval_core as rc
 
     rc._reset_vector_store_pool()
+    recall_engine._config.recall_scan_budget_s = 60.0  # The scan that keeps its matrix (#2748).
     try:
         node = _add_summary(recall_engine, "kanban pooled cache", session_id="session-a", created_at=5.0)
         _seed_summary_vectors(recall_engine, [(node, [1.0, 0.0])])
