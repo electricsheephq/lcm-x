@@ -315,6 +315,12 @@ only where Hermes wrote a line with the path or address of each file. Another fi
 so it is stored. The same file sent again with the same words can stand for the row of the first one.
 Without such a line the duplicate is retained, as above.
 
+LCM-X's own mark of a stored file is the file only where it stands alone (or is the only text of a
+message in parts). A message that quotes a mark is itself: read as the file, it would share one
+identity with every other message that quotes the same mark. A compaction's proof from before this
+rule holds digests of the old reading; it is walked once more with that reading, for the output's
+digests only.
+
 Revisit only when an independently verified historical witness separates genuine resends from
 the legacy carried-stamp shape. Strict exactly-once remains unmet for these two shapes
 ([#1501 ruling](https://github.com/electricsheephq/lcm-x/issues/1501#issuecomment-6322150066)).
