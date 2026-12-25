@@ -335,14 +335,14 @@ def test_the_longer_limit_stays_out_of_the_retry_and_parking_keys():
         "bb145959955d88483672c07eb75ecee59a5267155a8a500e330d5ce05f699197")
 
 
-def _closed_days(world, monkeypatch, count, **summary):
+def _closed_days(world, monkeypatch, count):
     """Closed days with one summary each, in a week that hasn't ended. A model call also uses up the time of the pass."""
     monkeypatch.setattr(rollup_builder, "monotonic", lambda: time.monotonic())
     RollupStore(world.path).close()  # a bind opens the store before any summary exists
     world.now = datetime(2026, 11, 7, 12, tzinfo=timezone.utc)
     days = [MONDAY + timedelta(days=n) for n in range(count)]
     for day in days:
-        world.node(day, **summary)
+        world.node(day)
     return lambda: [world.row("day", day)["status"] for day in days]
 
 
@@ -417,24 +417,23 @@ def test_the_work_after_a_compaction_ends_when_every_model_only_hangs(world, mon
 
 
 @pytest.mark.parametrize("old", [True, False], ids=["old store", "new store"])
-def test_the_work_after_a_compaction_ends_when_a_model_hangs_and_then_says_nothing(world, monkeypatch, old):
-    """Such a build takes up to 10 minutes for a day and 20 for a week and brings nothing: one after a compaction."""
+def test_a_day_that_never_gets_its_text_holds_up_no_older_day(world, monkeypatch, old):
+    """On the newest day the first model hangs and the second says nothing. An older store starts with the newest day."""
     if old:
         world.old_release()
-    model, status = escalation._invoke_summary_llm, _closed_days(world, monkeypatch, 5, text="Dated fact. " * 10_000)
-    world.plan = [10_000]
-    monkeypatch.setattr(escalation, "_invoke_summary_llm",
-                        lambda prompt, *args, **kwargs: "" if prompt.startswith("Compress") else model(prompt, *args, **kwargs))
-    breaker = SummaryCircuitBreaker()
-    for compactions in (1, 2, 3):
-        assert _chain(world, breaker=breaker) == 1 and len(world.calls) == compactions
-        world.advance(1800)
-    assert "ready" not in status()
-    world.plan = [20]  # The model is back. A day that was tried in the last hour can wait for one more compaction.
-    for _ in range(2):
-        _chain(world, breaker=breaker)
-        world.advance(3600)
-    assert status() == ["ready"] * 5
+    world.config.summary_fallback_models = ["second"]
+    model, status = escalation._invoke_summary_llm, _closed_days(world, monkeypatch, 4)
+    newest = MONDAY + timedelta(days=4)
+    world.node(newest, text="Never works. " * 10_000)
+
+    def newest_fails(prompt, *args, **kwargs):
+        fails = "Never works" in prompt
+        world.plan = [10_000 if fails else 20]
+        return "" if fails and kwargs.get("model") == "second" else model(prompt, *args, **kwargs)
+
+    monkeypatch.setattr(escalation, "_invoke_summary_llm", newest_fails)
+    _chain(world)
+    assert status() == ["ready"] * 4 and world.row("day", newest)["status"] != "ready"
 
 
 @pytest.mark.parametrize("old", [True, False], ids=["old store", "new store"])
