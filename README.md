@@ -757,7 +757,7 @@ use the default with one WARNING per process. `/lcm doctor` shows the effective
 | `LCM_ALLOW_SHARED_DATABASE` | false | Allow a profile to deliberately open a database outside its own default path, even if the store has another profile's stamp. |
 | `LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS` | `24` | Minimum hours between startup FTS5 deep integrity-checks (O(index size)). `0` checks every startup; a negative value never checks on startup. Structural checks always run regardless. |
 | `LCM_ENABLE_SLASH_COMMAND` | `false` | Enable the optional `/lcm` operator command surface |
-| `LCM_EMBEDDING_AUTO_CATCHUP_ENABLED` | `true` | Register missing or changed cloud profiles and catch up in bounded background passes. When catch-up is inactive, registered summary profiles use single-pass maintenance and cloud chunks require manual backfill |
+| `LCM_EMBEDDING_AUTO_CATCHUP_ENABLED` | `true` | Register missing or changed cloud profiles and catch up in bounded background passes; with FastEmbed, also embed a turn's new messages right after the turn. When catch-up is inactive, registered summary profiles use single-pass maintenance and cloud chunks require manual backfill |
 
 When `LCM_FRESH_TAIL_MAX_TOKENS` is above `0`, the protected suffix must satisfy
 both the message-count and token bounds. While `LCM_FRESH_TAIL_COUNT` is nonzero

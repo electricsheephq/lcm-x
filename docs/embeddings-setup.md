@@ -358,8 +358,9 @@ therefore reports bounded coverage rather than claiming universal pre-bound sour
 With embeddings enabled and a registered profile (automatic for FastEmbed and
 configured cloud providers, or explicit `/lcm embed warmup` for other providers), LCM-X
 embeds new content in the background: after each leaf summary is published (condensed summaries
-are not embedding targets, as with `/lcm embed backfill`), and
-once when a session binds. Each pass handles at most one backfill batch per corpus, runs off the
+are not embedding targets, as with `/lcm embed backfill`),
+once when a session binds, and with FastEmbed or cloud catch-up also after a turn that stored new
+messages. Each pass handles at most one backfill batch per corpus, runs off the
 turn path, and uses the same lease, privacy policy, operation budget and provider timeout as
 `/lcm embed backfill`. If a manual backfill or another process holds the lease, the pass skips;
 the next pass picks up whatever is still unembedded. A manual backfill started while a pass runs
@@ -373,6 +374,11 @@ is refused until the pass ends, as with two manual runs.
   chunk indexing, with one summary pass per trigger after warmup. Remote Ollama chunk embedding
   stays operator-initiated. Manual cloud chunk backfill requires `--confirm-raw-text`
   for each invocation.
+- **FastEmbed** also works on a turn's new messages right after the turn, in the background; the turn does not wait.
+  So another open chat can find them by meaning a moment later, not only after the next session start or compaction.
+  This needs a loaded model and `LCM_EMBEDDING_AUTO_CATCHUP_ENABLED=true` (the default). It is left out where recall
+  does not search by meaning either: with two CPUs or fewer at default settings. While a pass still has rows left,
+  recall uses words only, for every chat on that store; after a turn with very many messages this can take seconds.
 - **Cloud catch-up** also starts when a turn stores new messages and continues in bounded passes on the
   embedding worker. Passes prioritize new messages before scanning older history. Catch-up
   stops after a whole-run error or repeated lack of progress. If a pass sends a request,

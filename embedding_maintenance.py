@@ -10,7 +10,8 @@ manual backfill or another process.
 
 FastEmbed, loopback Ollama and configured cloud providers index message chunks.
 The cloud worker registers missing or changed profiles before catch-up.
-Cloud catch-up also starts after turns and yields to the worker between passes.
+A turn that stored messages also starts a pass with cloud catch-up or a loaded
+FastEmbed model (turn_catchup_ready). Cloud catch-up yields to the worker between passes.
 Set LCM_EMBEDDING_AUTO_CATCHUP_ENABLED=false to restore operator-initiated cloud
 chunk indexing. Remote Ollama chunk indexing stays operator-initiated.
 """
@@ -127,7 +128,7 @@ def _record(db_path: str | Path, outcome: str, failure: str | None, *, delayed: 
         failure,
         "catch-up backs off before retrying" if delayed or outcome == "auto_register_mismatch" else
         "it retries after the next turn end or session bind" if cloud else
-        "it retries after the next summary or session bind",
+        "it retries with the next pass",
     )
 
 
@@ -275,6 +276,20 @@ def _cloud_embedding_catchup_active(config: Any, get_connection) -> bool:
     except Exception:
         logger.debug("Cloud embedding catch-up configuration check failed", exc_info=True)
     return _registered_cloud_embedding_catchup_active(config, get_connection)
+
+
+def turn_catchup_ready(config: Any, get_connection) -> bool:
+    """Whether a turn that stored messages starts a pass: with cloud catch-up, or once the local model is loaded.
+
+    Until then nothing is missed: the preparation that loads the model starts a pass over all rows itself. On a
+    machine where recall leaves out the search by meaning (#1186: two CPUs or fewer at defaults) no turn pays for it.
+    """
+    state = local_model_state(config)
+    if state is None:
+        return _cloud_embedding_catchup_active(config, get_connection)
+    from .tools import default_semantic_cpu_limited
+    return (state[0] == "present" and bool(getattr(config, "embeddings_enabled", False))
+            and bool(getattr(config, "embedding_auto_catchup_enabled", True)) and not default_semantic_cpu_limited(config))
 
 
 def _registered_cloud_embedding_catchup_active(config: Any, get_connection) -> bool:
@@ -875,6 +890,7 @@ def _continue_cloud_catchup(identity, state, results, progress, remaining):
 
 
 def _scan_frontier(db_path, command, *, cloud=False):
+    """What a pass can move forward. Every pass writes a new ``turn``, so that alone is no progress."""
     conn = command._embedding_read_connection(db_path)
     try:
         profile = command._chunk_current_profile(conn)
@@ -883,10 +899,10 @@ def _scan_frontier(db_path, command, *, cloud=False):
         identity = str(profile["identity_hash"])
         keys = [f"{prefix}:{identity}" for prefix in (
             "chunk_gapfill_scan", "chunk_policy_revision", "chunk_policy_revision_through")]
-        if cloud:
-            keys.append(f"chunk_gapfill_scan:{identity}:low")
+        keys.append(f"chunk_gapfill_scan:{identity}:low")
+        pending = ", '$.pending', '$.walk.pending'" if cloud else ""
         proof = ("CASE WHEN json_valid(value) THEN json_remove(value, '$.epoch', '$.turn', "
-                 "'$.deferred_low', '$.pending', '$.walk.pending') END" if cloud else "value")
+                 f"'$.deferred_low'{pending}) END")
         return (command._chunk_cursor(conn, identity), tuple(conn.execute(
             f"SELECT key, {proof} FROM metadata WHERE key IN ({','.join('?' for _ in keys)}) ORDER BY key",
             keys,
