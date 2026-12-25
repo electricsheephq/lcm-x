@@ -682,8 +682,8 @@ with the word search, as soon as a pass has noted how far that part reaches.
 complete; it does not wait for the messages. While more
 than 200 messages are missing, or more than are indexed, the answer begins with `indexed`: `search by meaning covers 12,400 of 50,000 messages so far`.
 It counts the stored messages of the part that has no gap, from its oldest to its
-newest one, tool results included: those have no vectors, also in a complete
-index, and are found by their words. A message that the model fails on every time
+newest one, tool results included: with the default content policy those have no
+vectors, also in a complete index, and are found by their words. A message that the model fails on every time
 holds that part where it is. In that state the page the word search alone
 would give stands, and its last quarter (2 of 8 places) goes to the messages
 closest in meaning that are not among its first three quarters. The reason: a
