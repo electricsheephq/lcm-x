@@ -144,7 +144,8 @@ def said_before_the_compaction(week: dict[str, Any]) -> bool:
 
 
 def fact_by_its_words(week: dict[str, Any]) -> bool:
-    return _place(week["last"]["answers"]["words"], life.FIRST) is not None
+    """The search by words itself has to find it: the one by meaning would find this message, too."""
+    return any(life.FIRST in _shown(hit) and "fts" in hit.get("arms", ()) for hit in _hits(week["last"]["answers"]["words"]))
 
 
 def fact_in_other_words(week: dict[str, Any]) -> bool:
