@@ -60,13 +60,30 @@ def make_engine(tmp_path, monkeypatch):
 def test_limit_follows_the_room_beside_the_fresh_tail(make_engine, window, fixed, tail, limit):
     engine = make_engine(window)
     engine._survival_overhead_observation = ("conv", fixed)
-    engine._largest_fresh_tail = ("conv", tail)
+    engine._largest_fresh_tail = ("conv", tail, 0)
     assert engine._summary_sweep_target_tokens() == limit
+
+
+@pytest.mark.parametrize(("turn", "limit"), [(1_700, 8_000), (1_701, 24_000)])
+def test_limit_needs_room_for_two_more_turns(make_engine, turn, limit):
+    """A compaction can cost a merge then. It pays only if turns follow that need none."""
+    engine = make_engine()
+    engine._survival_overhead_observation = ("conv", 75_000)
+    engine._largest_fresh_tail = ("conv", 9_600, turn)
+    assert engine._summary_sweep_target_tokens() == limit
+
+
+def test_the_size_of_a_turn_is_read_from_the_newest_messages(make_engine):
+    engine = make_engine()
+    rows = [{"role": role, "content": "x" * 1_200} for _ in range(5) for role in ("user", "assistant", "assistant")]
+    tail, turn = engine._largest_fresh_tail_tokens(rows)
+    assert tail == engine._fresh_tail_boundary(rows).tokens and turn == tail // 5
+    assert engine._largest_fresh_tail_tokens(rows[-2:])[1] == turn  # a tail without a question is one turn; the largest stays
 
 
 def test_limit_is_as_before_without_an_observation_of_this_chat(make_engine):
     engine = make_engine()
-    engine._largest_fresh_tail = ("conv", 9_600)
+    engine._largest_fresh_tail = ("conv", 9_600, 800)
     assert engine._survival_overhead_observation is None  # first turns, or after a restart
     assert engine._summary_sweep_target_tokens() == 24_000
     engine._survival_overhead_observation = ("another chat", 75_000)
@@ -87,7 +104,7 @@ def test_limit_does_not_go_back_and_forth_with_the_size_of_the_newest_messages(m
     assert engine._summary_sweep_target_tokens() == 8_000  # merges prepared in the background follow the same limit
     assert engine._summary_sweep_target_tokens(newest(700)) == 24_000
     assert engine._summary_sweep_target_tokens(newest(300)) == 24_000
-    engine._largest_fresh_tail = ("another chat", 20_000)
+    engine._largest_fresh_tail = ("another chat", 20_000, 4_000)
     assert engine._summary_sweep_target_tokens(newest(300)) == 8_000
 
 
@@ -97,7 +114,7 @@ def test_limit_does_not_go_back_and_forth_with_the_size_of_the_newest_messages(m
 def test_explicit_settings_keep_their_meaning(make_engine, settings, limit):
     engine = make_engine(**settings)
     engine._survival_overhead_observation = ("conv", 75_000)
-    engine._largest_fresh_tail = ("conv", 9_600)
+    engine._largest_fresh_tail = ("conv", 9_600, 800)
     assert engine._summary_sweep_target_tokens() == limit
 
 
@@ -172,9 +189,9 @@ def test_long_turns_gain_too_while_the_newest_messages_fit(make_engine, monkeypa
     assert unseen == []
 
 
-@pytest.mark.parametrize(("fixed", "turn_tokens"), [(75_000, 3_000), (82_000, 800)])
+@pytest.mark.parametrize(("fixed", "turn_tokens"), [(75_000, 3_000), (82_000, 800), (64_000, 2_000)])
 def test_limit_stays_where_the_newest_messages_fill_the_room(make_engine, monkeypatch, fixed, turn_tokens):
-    """Every turn compacts here whatever the summaries take, so the limit stays as it was."""
+    """Almost every turn compacts here whatever the summaries take, so the limit stays as it was."""
     engine = make_engine()
 
     passes, limits, _unseen = _talk(engine, monkeypatch, turns=60, fixed=fixed, turn_tokens=turn_tokens)
