@@ -3159,10 +3159,10 @@ def _lcm_grep_add_saved_outputs(payload: dict[str, Any], args: dict[str, Any], *
     files, limit = found.get("results") or [], payload["limit"]
     # The files hold every word and the messages do not, so they come first, but take at most three places from them.
     files = files[:max(limit - len(messages), min(3, limit))]
-    if files and not messages:  # nothing here comes from the any-term retry
+    payload["results"] = files + messages[:limit - len(files)]
+    if files and payload["results"] == files:  # nothing here comes from the any-term retry
         payload.pop("retried", None)
         payload["sort"] = found["sort"]
-    payload["results"] = files + messages[:limit - len(files)]
     payload["total_results"] += found.get("total_results", 0)
     payload["content_scope"] = "both"
     payload.update({key: found[key] for key in ("externalized_scan", "partial") if key in found})

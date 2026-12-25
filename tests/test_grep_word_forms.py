@@ -399,3 +399,13 @@ def test_the_marks_go_with_the_last_hit_they_stand_for(archive, message, query, 
     page = hermes_grep(archive, query=query, limit=1)
     assert [hit["type"] for hit in page["results"]] == ["externalized"]
     assert not {"retried", "fts_index"} & page.keys() and page["sort"] == "recency"
+
+
+def test_a_page_of_saved_outputs_alone_is_no_wider_page(archive):  # noqa: F811
+    """The wider try found only the question again, and the files take its place."""
+    question = {"role": "user", "content": "where is the spare key"}
+    archive.store.append("now", question)
+    files = [archive.save(session, "padding " * 1700 + "the spare key lies there")[0] for session in ("older", "newer")]
+    page = hermes_grep(archive, query="spare key", limit=2, live_messages=[question])
+    assert {hit.get("ref") for hit in page["results"]} == set(files) and page["total_results"] == 3
+    assert not {"retried", "fts_index"} & page.keys() and page["sort"] == "recency"

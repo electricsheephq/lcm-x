@@ -23,10 +23,10 @@ def archive(tmp_path):
     archive.close()
 
 
-def grep(archive, current="now", raw=False, **args):
+def grep(archive, current="now", raw=False, live_messages=None, **args):
     engine = SimpleNamespace(_config=archive.config, _hermes_home=str(archive.home), _store=archive.store,
                              _dag=archive.dag, current_session_id=current)
-    text = tools.lcm_grep({"query": ASK, "session_scope": "all", **args}, engine=engine)
+    text = tools.lcm_grep({"query": ASK, "session_scope": "all", **args}, engine=engine, live_messages=live_messages)
     return text if raw else json.loads(text)
 
 
