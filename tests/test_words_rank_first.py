@@ -1,10 +1,12 @@
 """The word search ranks inside the words index first (#3003): same answers as the full statement, fewer rows read."""
 import random
 import sqlite3
+import time
 
 import pytest
 
-from hermes_lcm import db_bootstrap, message_copy, store as sm
+from hermes_lcm import db_bootstrap, engine as em, message_copy, store as sm
+from hermes_lcm.config import LCMConfig
 
 T0 = 1_780_000_000.0
 LIMITS = (1, 2, 25, 50, 200, 700)
@@ -19,6 +21,7 @@ def _open(path, monkeypatch, rows):
         "INSERT INTO messages(session_id,source,conversation_id,role,content,timestamp,observed_at) "
         "VALUES(?,?,?,?,?,?,?)", rows)
     store.connection.execute("INSERT INTO messages_fts_stem(messages_fts_stem) VALUES('rebuild')")
+    store._ensure_identity_anchor_schema()  # As after the first turn with the host's times.
     store.connection.commit()
     return store
 
@@ -37,7 +40,7 @@ def store(tmp_path_factory):
         written = T0 + (i // 5) * 10
         # No event time, equal, long before, as late as trusted, a little too late, far in the future, before 2000.
         observed = (None, written, written - 20_000, written + 300, written + 301, written + 1e9, 5.0)[i % 7]
-        rows.append((f"s{i % 7}" if i % 50 else "small", ("cli", "telegram", "", None)[i % 4], f"c{i % 3}",
+        rows.append((f"s{i % 7}" if i % 50 else "small", ("cli", "telegram", "", None)[i % 4], ("c0", "c1", "c2", None, "")[i % 5],
                      pick.choice(["user", "assistant", "tool", "system"]), text, written, observed))
     with pytest.MonkeyPatch.context() as patch:
         result = _open(tmp_path_factory.mktemp("words") / "words.db", patch, rows)
@@ -205,6 +208,179 @@ def _varied(count, session="wide"):
             for i in range(count)]
 
 
+# -- Dates: the time indexes name the messages of the range ----------------------------------------------------------
+
+
+def _in_range(store, session_id, time_from, time_to, event_time=True):
+    """What the date filter of the full statement lets through."""
+    date = sm._message_event_time_sql(enabled=event_time)
+    return {row[0] for row in store.connection.execute(
+        f"SELECT store_id FROM messages WHERE (? IS NULL OR session_id = ?) AND (? IS NULL OR {date} >= ?) "
+        f"AND (? IS NULL OR {date} <= ?)", (session_id, session_id, time_from, time_from, time_to, time_to))}
+
+
+def _listed(store, *args, event_time=True):
+    found = sm._range_ids_sql(store.connection, *args, event_time=event_time)
+    if found is None:
+        return None
+    return [row[0] for row in store.connection.execute(*found)]
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_random_stores_and_ranges(tmp_path, monkeypatch, seed):
+    """Sent and written times run apart in every way; no list may lack a message of the range."""
+    pick, rows = random.Random(seed), []
+    imported = seed % 3 == 0
+    for i in range(700):
+        written = T0 + (50_000 + i / 100 if imported and i < 500 else i * 100)
+        observed = pick.choice((None, written, written - 5, written - pick.uniform(0, 60_000), written + 300, written + 301,
+                                written + 1e6, 5.0, -1.0, sm._EVENT_TIME_FLOOR, sm._EVENT_TIME_FLOOR - 1))
+        rows.append((f"s{pick.randrange(1 + seed)}", "cli", pick.choice(("c1", "c2", "", None)), "user",
+                     " ".join(pick.choices(("alpha", "beta", "filler"), k=pick.randint(1, 8))), written, observed))
+    store = _open(tmp_path / "random.db", monkeypatch, rows)
+    times = [time_ for row in rows for time_ in (row[5], row[6]) if time_ is not None]
+    try:
+        for event_time in (True, False):
+            monkeypatch.setattr(store, "_event_time_dates", event_time)
+            for _ in range(40):
+                time_from, time_to = sorted(pick.choice(times) + pick.choice((0, 0, -300, 1e-6)) for _ in range(2))
+                session, ends = pick.choice((None, None, "s0")), pick.randrange(4)
+                dates = (None if ends == 1 else time_from, None if ends == 2 else time_to)
+                wanted = _in_range(store, session, *dates, event_time)
+                # Each list alone must hold the range, not only the shortest one.
+                for limit in (100_000, 400, 100, 20):
+                    monkeypatch.setattr(sm, "_RANK_FIRST_RANGE_IDS", limit)
+                    ids = _listed(store, session, *dates, event_time=event_time)
+                    assert ids is None or wanted <= set(ids) and len(ids) <= limit, (session, dates, limit)
+                    full, actual, _ = _both(store, monkeypatch, "alpha beta", session_id=session, time_from=dates[0],
+                                            time_to=dates[1], limit=pick.choice((1, 10, 200)))
+                    assert actual == full
+    finally:
+        store.close()
+
+
+def test_every_list_holds_the_range(tmp_path, monkeypatch):
+    """The new lists one by one: with a start date both, with only an end date the one of both times."""
+    pick, statements = random.Random(1), []
+    rows = [("s", "cli", pick.choice(("c", None)), "user", "alpha", T0 + i, pick.choice(
+        (None, T0 + i, T0 + i - pick.uniform(0, 500), T0 + i + 300, T0 + i + 301, 5.0))) for i in range(600)]
+    store = _open(tmp_path / "lists.db", monkeypatch, rows)
+
+    class Reader:
+        def execute(self, sql, args=()):
+            if sql.startswith("SELECT count(*) FROM (SELECT 1 FROM ("):
+                statements.append((sql.split("(SELECT 1 FROM (", 1)[1].rsplit(") LIMIT ?)", 1)[0], args[:-1]))
+            return store.connection.execute(sql, args)
+
+    try:
+        for dates, count in (((T0 + 200, T0 + 300), 2), ((T0 + 200, None), 2), ((None, T0 + 300), 1)):
+            statements.clear()
+            sm._range_ids_sql(Reader(), None, *dates, event_time=True)
+            assert len(statements) == count
+            for sql, args in statements:
+                plan = [row[3] for row in store.connection.execute("EXPLAIN QUERY PLAN " + sql, args)]
+                reads = [step for step in plan if "idx_msg_" in step or "messages" in step]
+                assert reads and all(step.startswith("SEARCH ") and "COVERING INDEX" in step for step in reads), plan
+                assert _in_range(store, None, *dates) <= {row[0] for row in store.connection.execute(sql, args)}, sql
+    finally:
+        store.close()
+
+
+def _dated(count, *, imported):
+    """A history sent over ``count`` minutes, stored as it came or all at once later."""
+    return [("s%d" % (i % 5), "cli", "c", "user", "alpha beta " * (1 + i % 20) + "filler " * (i // 20 % 7),
+             T0 + (1e7 + i / 1000 if imported else i * 60 + 5), T0 + i * 60) for i in range(count)]
+
+
+@pytest.mark.parametrize("imported", [False, True])
+def test_the_list_is_as_short_as_the_range(tmp_path, monkeypatch, imported):
+    store = _open(tmp_path / "dated.db", monkeypatch, _dated(4_000, imported=imported))
+    day = 100 * 60.0
+    try:
+        for start in (0, 2_000, 3_900):
+            begin = T0 + start * 60
+            assert 100 <= len(set(_listed(store, None, begin, begin + day - 1))) <= 101, start
+        assert len(set(_listed(store, None, T0 + 3_900 * 60, None))) == 100  # Also with the whole import written since.
+        assert len(set(_listed(store, None, None, T0 + day))) == 101
+        if imported:  # The day of the import lies in the range.
+            assert len(_listed(store, None, T0 + 3_900 * 60, T0 + 2e7)) == 100
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("missing", ["idx_msg_conversation_observed", "idx_msg_session_ts"])
+def test_without_one_of_the_indexes_every_statement_stays(tmp_path, monkeypatch, missing):
+    store, statements = _open(tmp_path / "old.db", monkeypatch, _dated(600, imported=False)), {}
+    try:
+        store.connection.execute(f"DROP INDEX {missing}")
+        assert missing not in {row[0] for row in store.connection.execute("SELECT name FROM sqlite_master")}
+        for way in ("now", "before"):
+            if way == "before":
+                monkeypatch.setattr(sm, "_range_ids_sql", lambda conn, session, start, _end, **_: sm._written_range_sql(conn, session, start))
+            log = statements[way] = []
+            # Without FTS5's own reads: they depend on what it keeps in memory.
+            store.connection.set_trace_callback(lambda sql, log=log: None if sql.startswith("--") else log.append(sql))
+            for options in ({"time_from": T0 + 9_000}, {"time_to": T0 + 9_000}, {"time_from": T0 + 9_000, "time_to": T0 + 12_000},
+                            {"session_id": "s1", "time_from": T0 + 9_000}, {}):
+                assert store.search("alpha beta", limit=5, sort="relevance", **options)
+            store.connection.set_trace_callback(None)
+        assert statements["now"] == statements["before"] != []
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("anchor", ["1", "0"])
+def test_the_first_turn_with_the_hosts_times_makes_the_index(tmp_path, monkeypatch, anchor):
+    """The search only uses the index: neither opening a store nor searching makes it."""
+    monkeypatch.setenv("LCM_IDENTITY_ANCHOR", anchor)
+    engine = em.LCMEngine(LCMConfig(database_path=str(tmp_path / "lcm.db")), hermes_home=str(tmp_path))
+    try:
+        engine.on_session_start("s1", platform="cli", conversation_id="c1")
+        connection, sent = engine._store.connection, time.time() - 1000
+        def found():
+            return sm._range_ids_sql(connection, None, None, sent + 1, event_time=True)
+        assert found() is None
+        engine._store.search("roof", sort="relevance", time_to=sent)
+        assert not connection.execute("SELECT 1 FROM sqlite_master WHERE name = 'idx_msg_conversation_observed'").fetchone()
+        engine.ingest([{"role": role, "content": f"{role} on the roof", "timestamp": sent + i * 10}
+                       for i, role in enumerate(("user", "assistant"))])
+        assert (found() is not None) is (anchor == "1")
+        assert [row["role"] for row in engine._store.search("roof", sort="relevance", time_to=sent + 1)] == ["user"]
+    finally:
+        engine.shutdown()
+
+
+def test_without_dates_no_statement_is_added(store, monkeypatch):
+    log = []
+    monkeypatch.setattr(store, "_stem_state", lambda: "ready")
+    store.connection.set_trace_callback(lambda sql: None if sql.startswith("--") else log.append(sql))
+    try:
+        store.search("alpha beta", limit=5, sort="relevance")
+    finally:
+        store.connection.set_trace_callback(None)
+    assert len(log) == 1
+
+
+@pytest.mark.parametrize("column", ["session_id", "conversation_id"])
+def test_many_sessions_or_conversations_keep_the_old_way(tmp_path, monkeypatch, column):
+    rows = [(f"s{i % 30}" if column == "session_id" else "s", "cli", f"c{i % 30}" if column == "conversation_id" else "c",
+             "user", "alpha", T0 + i, T0 + i) for i in range(300)]
+    store = _open(tmp_path / "many.db", monkeypatch, rows)
+    try:
+        for limit, narrowed in ((30, True), (29, False)):
+            monkeypatch.setattr(sm, "_RANK_FIRST_RANGE_SESSIONS", limit)
+            assert (_listed(store, None, None, T0 + 9) is not None) is narrowed
+    finally:
+        store.close()
+
+
+def test_one_session_keeps_its_own_list(store):
+    """The index of the sent times does not know the sessions, so its list would hold those of all the others."""
+    for start in (T0 + 4_000, None):
+        own = sm._written_range_sql(store.connection, "s3", start)
+        assert own and sm._range_ids_sql(store.connection, "s3", start, T0 + 4_100, event_time=True) == own
+
+
 def test_store_without_the_session_time_index(tmp_path, monkeypatch):
     store = _open(tmp_path / "old.db", monkeypatch, _varied(600) + _varied(40, "small"))
     try:
@@ -271,7 +447,8 @@ def test_interrupt_goes_up_and_nothing_runs_after_it(store, monkeypatch):
 
 
 @pytest.mark.parametrize("options", [
-    {}, {"exclude_session_ids": {"other"}}, {"session_id": "small"}, {"time_from": T0 + 1e6}], ids=str)
+    {}, {"exclude_session_ids": {"other"}}, {"session_id": "small"}, {"time_from": T0 + 1e6},
+    {"time_from": T0 + 100, "time_to": T0 + 130}, {"time_to": T0 + 30}], ids=str)
 def test_message_rows_looked_up_do_not_grow_with_the_matches(tmp_path, monkeypatch, options):
     """Counted, not timed: a first filter that every row passes counts each message row the ranking looks up."""
     counts = []
