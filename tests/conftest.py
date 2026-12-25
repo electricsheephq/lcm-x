@@ -211,6 +211,14 @@ def _no_pause_of_larger_summaries():
         escalation.larger_input_paused_until.clear()
 
 
+@pytest.fixture(autouse=True)
+def _no_pace_of_earlier_tests():
+    """The process keeps what a chat has learned about the pace of its summary model, so for later tests too."""
+    escalation = sys.modules.get("hermes_lcm.escalation")
+    if escalation is not None:
+        escalation._kept_estimates.clear()
+
+
 _MAINTENANCE_SCHEDULERS = ("_ROLLUP_MAINTENANCE_SCHEDULER", "_EMBEDDING_MAINTENANCE_SCHEDULER")
 
 

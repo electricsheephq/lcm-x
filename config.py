@@ -895,6 +895,17 @@ def hermes_auxiliary_compression_max_concurrency(hermes_home: str = "") -> int |
         return None
 
 
+def hermes_auxiliary_compression_route(hermes_home: str = "") -> tuple[str, ...]:
+    """What the profile's auxiliary.compression says about the model for summaries, "" for what it leaves out."""
+    path = Path(hermes_home) / "config.yaml" if hermes_home else None
+    names = ("provider", "model", "base_url", "reasoning_effort", "extra_body")
+    try:
+        compression = (_load_hermes_config_yaml(path).get("auxiliary") or {}).get("compression") or {}
+        return tuple(str(compression.get(name) or "") for name in names)
+    except Exception:
+        return ("",) * len(names)
+
+
 def _lcm_config_string_with_source(
     env_name: str, yaml_key: str, default: str, *, env: Mapping[str, str] | None = None
 ) -> tuple[str, str]:

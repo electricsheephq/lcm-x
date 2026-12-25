@@ -42,7 +42,6 @@ from .db_bootstrap import conversation_owns_stored_id, session_route_names_key
 from .escalation import (
     _THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS,
     ForegroundBudget,
-    ForegroundEstimates,
     SweepBudgetExhausted,
     UnattributedRescueRefused,
     _summary_call,
@@ -1717,7 +1716,7 @@ class CompactionMixin:
             host_hard = max(idle - max(30.0, 0.1 * idle), 0.5 * idle)
             hard = min(hard, host_hard)
         return ForegroundBudget(soft=min(soft, hard), hard=hard, configured_timeout=self._config.summary_timeout_ms / 1000,
-                                estimates=self.__dict__.setdefault("_foreground_estimates", ForegroundEstimates()),
+                                estimates=self._estimates_of_this_route(),
                                 host_hard=host_hard)
 
     def _finish_foreground_budget(self, budget: ForegroundBudget, result, observed=None, *, automatic=False) -> None:

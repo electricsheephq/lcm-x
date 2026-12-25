@@ -17,6 +17,7 @@ import re
 import secrets
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Callable, Optional
@@ -126,6 +127,7 @@ class ForegroundEstimates:
 
     merge_wall = 0.0  # #3450: of the last merge before a leaf on a slow route
     merges_waiting: dict[str, int] | None = None  # #3450: per conversation, the passes a merge has left to leaves
+    route: tuple | None = None  # the store and the summary model that these times belong to (``kept_estimates``)
 
     def __init__(self):
         self.calls: dict[str, list[float]] = {}
@@ -145,6 +147,29 @@ class ForegroundEstimates:
     def finalize_reserve(self) -> float:
         """max(5 s, p90 of the last finalize walls), at most 20 s."""
         return min(20.0, max(5.0, _p90(self.finalize, 0.0)))
+
+
+# Hermes lets the agent of an idle chat go after an hour, and its next message gets a new engine. An engine that starts
+# without the pace of a slow model spends its first pass on a merge that can't finish; with an hour between the messages
+# that was every pass. So the process keeps the estimates of each chat, and its next engine goes on with them.
+_ESTIMATES_KEPT = 256
+_kept_estimates: OrderedDict[tuple, ForegroundEstimates] = OrderedDict()
+_kept_estimates_lock = threading.Lock()
+
+
+def kept_estimates(chat: str, route: tuple, own: ForegroundEstimates) -> ForegroundEstimates:
+    """The estimates of ``chat`` on ``route``: those that an engine left here, else the engine's ``own``, unless they
+    belong to another route."""
+    with _kept_estimates_lock:
+        found = _kept_estimates.get((chat, route))
+        if found is None:
+            found = own if own.route in (None, route) else ForegroundEstimates()
+            found.route = route
+        _kept_estimates[chat, route] = found
+        _kept_estimates.move_to_end((chat, route))
+        while len(_kept_estimates) > _ESTIMATES_KEPT:
+            _kept_estimates.popitem(last=False)
+        return found
 
 
 class ForegroundBudget:
