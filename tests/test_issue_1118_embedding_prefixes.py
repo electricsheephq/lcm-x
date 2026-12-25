@@ -13,6 +13,7 @@ import pytest
 
 from hermes_lcm import command, config as config_mod, retrieval_core, tools
 from hermes_lcm.config import LCMConfig
+from hermes_lcm.dag import SummaryDAG, SummaryNode
 from hermes_lcm.embedding_provider import HttpResponse, resolve_provider
 from hermes_lcm.ingest_protection import (
     embedding_privacy_revision,
@@ -340,14 +341,17 @@ def test_prescreen_before_suffix(tmp_path, monkeypatch):
     config = configured("ollama", QUERY_PREFIX, DOCUMENT_PREFIX)
     provider, _ = provider_with_transport(config, monkeypatch)
     hashes = []
-    for base in ("binprescreen", ""):  # an index of before v0.36.0 stays the one in use
+    with closing(SummaryDAG(tmp_path / "vectors.db")) as dag:
+        nodes = [dag.add_node(SummaryNode(session_id="s", summary=text, source_token_count=10, created_at=1.0,
+                                          earliest_at=1.0, latest_at=1.0)) for text in ("first", "second")]
+    for base, node in zip(("binprescreen", ""), nodes):  # an index of before v0.36.0 stays the one in use
         store = VectorStore(tmp_path / "vectors.db", config=config)
         try:
             hashes.append(store.register_profile("prefix-test", "ollama", 2,
                           revision=base, revision_suffix=provider.identity_revision_suffix))
             identity = captured(store, "ollama", "summary")
             assert identity.revision == "binprescreen+prefix:" + digest()
-            store.record_embedding(base or "later", "summary", "prefix-test", [1.0, 0.0], identity=identity)
+            store.record_embedding(str(node), "summary", "prefix-test", [1.0, 0.0], identity=identity)
         finally:
             store.close()
         with closing(sqlite3.connect(tmp_path / "vectors.db")) as conn:
