@@ -40,6 +40,8 @@ def render_reference() -> str:
         if spec.name in ENV_FIELD_DEPRECATIONS:
             since, removal = ENV_FIELD_DEPRECATIONS[spec.name]
             deprecation = f"Deprecated {since}; removed {removal}"
+        if spec.removed:
+            deprecation = f"Removed {spec.removed}; ignored"
         lines.append(
             f"| `{spec.env_key}` | `{spec.py_type.__name__}` | "
             f"{_code(getattr(defaults, spec.name))} | {', '.join(constraints) or '—'} | {deprecation} |"

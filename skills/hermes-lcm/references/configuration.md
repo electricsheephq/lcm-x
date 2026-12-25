@@ -271,6 +271,8 @@ Range warnings (`LCM_CONTEXT_THRESHOLD`, `LCM_SURVIVAL_RESERVE`, `LCM_LEAF_CHUNK
 
 `LCM_DEFERRED_MAINTENANCE_ENABLED` is deprecated in v0.30.0 and will be removed in v0.33.0 (#1246); `LCM_DEFERRED_MAINTENANCE_MAX_PASSES` only applies while it is on. Enabling it adds one `config_source_warnings` entry without changing behavior; false or unset values and direct `LCMConfig(...)` construction add no deprecation warning. These flags are environment-only; their `lcm.*` YAML keys are ignored and shipped presets do not set them.
 
+A setting marked "Removed v0.36.0; ignored" in the table below is still read and changes nothing. The log names it once per process: `LCM_... was removed in v0.36.0 and has no effect`. Take it out of the environment or `config.yaml`.
+
 ### Tool exposure
 
 Both native context-engine schemas and plugin-registry registration advertise
