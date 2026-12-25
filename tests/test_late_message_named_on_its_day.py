@@ -2,6 +2,7 @@
 
 import hashlib
 from datetime import timedelta
+from unittest.mock import patch
 
 import pytest
 
@@ -9,7 +10,7 @@ from hermes_lcm import day_sources, recent, tools
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.rollup_builder import build_day, build_week
 from hermes_lcm.rollup_periods import RollupCalendar
-from tests.test_issue_3688_recent_rest import CURRENT, DAY, append, follow, read, reader, section  # noqa: F401
+from tests.test_issue_3688_recent_rest import CONVERSATION, CURRENT, DAY, append, follow, read, reader, section  # noqa: F401
 
 MONDAY = DAY - timedelta(days=9)  # 6 July 2026; the reader's own day is Thursday of the week after.
 TUESDAY, NEXT_MONDAY = MONDAY + timedelta(days=1), MONDAY + timedelta(days=7)
@@ -211,3 +212,142 @@ def test_a_check_cut_short_says_so(reader, monkeypatch):  # noqa: F811
     monkeypatch.setattr(recent, "mixed_day_replays", cut)
     _, result = read(engine, MONDAY_LABEL)
     assert result["coverage"] == "incomplete" and result["incomplete"]
+
+
+def again(engine, stored, sent=SENT, *, content=LATE, role="user", conversation=CONVERSATION):
+    """One row as Hermes stores it: ``sent`` is the message's own time, ``stored`` the time of this row."""
+    message = {"role": role, "content": content} if sent is None else {
+        "role": role, "content": content, "timestamp": sent.timestamp()}
+    with patch("hermes_lcm.store.time.time", return_value=stored.timestamp()):
+        return engine._store.append(CURRENT, message, conversation_id=conversation)
+
+
+def named(engine, period):
+    part, = read(engine, period)[1]["sections"]
+    assert part["kind"] == "rollup" and "The boiler was ordered." in part["content"]
+    return part.get("uncovered", {}).get("store_ids", [])
+
+
+LATER = [TUESDAY + timedelta(hours=9), TUESDAY + timedelta(hours=11), NEXT_MONDAY + timedelta(hours=9)]
+
+
+@pytest.mark.parametrize("copies", [1, 3])
+def test_a_copy_of_a_message_of_the_day_is_not_named(reader, copies):  # noqa: F811
+    """Hermes can store a message again later with its old time; the day holds it already."""
+    engine, _ = reader
+    leaf(engine, append(engine, MONDAY + timedelta(hours=9), content="The boiler was ordered."),
+         again(engine, SENT), *(again(engine, stored) for stored in LATER[-copies:]))
+    build(reader, MONDAY, TUESDAY, NEXT_MONDAY) if copies == 3 else build(reader, MONDAY, NEXT_MONDAY)
+    build(reader, week=True)
+    assert LATE in read(engine, MONDAY_LABEL)[1]["sections"][0]["content"]
+    assert named(engine, MONDAY_LABEL) == named(engine, WEEK) == []
+
+
+def test_of_several_late_copies_the_first_is_named(reader):  # noqa: F811
+    """The day names the first; the week holds it, because that one was stored on Tuesday."""
+    engine, _ = reader
+    ids = [again(engine, stored) for stored in LATER]
+    leaf(engine, append(engine, MONDAY + timedelta(hours=9), content="The boiler was ordered."), *ids)
+    build(reader, MONDAY, TUESDAY, NEXT_MONDAY, week=True)
+    assert named(engine, MONDAY_LABEL) == ids[:1]
+    assert named(engine, WEEK) == []
+
+
+def test_the_same_words_sent_twice_are_two_messages(reader):  # noqa: F811
+    engine, _ = reader
+    ids = [again(engine, stored, SENT + timedelta(seconds=n), content="Yes.") for n, stored in enumerate(LATER[:2])]
+    leaf(engine, append(engine, MONDAY + timedelta(hours=9), content="The boiler was ordered."), *ids)
+    build(reader, MONDAY)
+    assert named(engine, MONDAY_LABEL) == ids[::-1]
+
+
+def test_a_first_row_without_a_chat_id_counts(reader):  # noqa: F811
+    """The reader takes such a row of this session for the chat's own everywhere else, too."""
+    engine, _ = reader
+    leaf(engine, append(engine, MONDAY + timedelta(hours=9), content="The boiler was ordered."),
+         again(engine, SENT, conversation=""), again(engine, LATER[0]))
+    build(reader, MONDAY)
+    assert named(engine, MONDAY_LABEL) == []
+
+
+def test_a_message_that_is_listed_itself_stands_for_its_copy(reader):  # noqa: F811
+    engine, _ = reader
+    ids = [append(engine, MONDAY + timedelta(hours=9), content="The boiler was ordered."), again(engine, SENT)]
+    leaf(engine, ids[0], again(engine, LATER[0]))
+    build(reader, MONDAY)
+    assert named(engine, MONDAY_LABEL) == ids[1:]
+
+
+@pytest.mark.parametrize("first", [
+    {"sent": SENT - timedelta(seconds=1)}, {"content": "The key is under the second pot."}, {"role": "assistant"},
+    {"conversation": "another chat"}, {"sent": None}], ids=["other-time", "other-text", "other-role", "other-chat", "no-time"])
+def test_a_message_that_is_no_copy_is_named(reader, first):  # noqa: F811
+    engine, _ = reader
+    ids = [append(engine, MONDAY + timedelta(hours=9), content="The boiler was ordered."),
+           again(engine, SENT, **first), again(engine, LATER[0])]
+    leaf(engine, *ids)
+    build(reader, MONDAY)
+    assert named(engine, MONDAY_LABEL) == ids[2:]
+
+
+@pytest.mark.parametrize("lack", ["index", "time"])
+def test_an_unfinished_check_names_the_copy(reader, monkeypatch, lack):  # noqa: F811
+    engine, _ = reader
+    ids = [append(engine, MONDAY + timedelta(hours=9), content="The boiler was ordered."),
+           again(engine, SENT), again(engine, LATER[0])]
+    leaf(engine, *ids)
+    build(reader, MONDAY)
+    if lack == "index":
+        engine._dag.connection.execute("DROP INDEX idx_msg_conversation_observed")
+    else:
+        clock = [0.0]
+        monkeypatch.setattr(recent, "monotonic", lambda: clock[0])
+
+        def slow(*fields):
+            clock[0] = recent._READ_SECONDS * 0.6  # More than the share of the check, less than the whole time.
+
+        monkeypatch.setattr(recent, "content_hash", slow)
+    assert named(engine, MONDAY_LABEL) == ids[2:]
+    assert "incomplete" not in read(engine, MONDAY_LABEL)[1]
+
+
+def test_two_hundred_copies_do_not_hide_the_one_late_message(reader):  # noqa: F811
+    engine, _ = reader
+    sent = [MONDAY + timedelta(hours=10, seconds=n) for n in range(200)]
+    first = append(engine, MONDAY + timedelta(hours=9), content="The boiler was ordered.")
+    originals = [again(engine, when, when, content=f"Note {n}.") for n, when in enumerate(sent)]
+    copies = [again(engine, LATER[0] + timedelta(seconds=n), when, content=f"Note {n}.") for n, when in enumerate(sent)]
+    late = again(engine, LATER[1])
+    leaf(engine, first, *originals, *copies, late)
+    build(reader, MONDAY, model=lambda text, **kwargs: ("The boiler was ordered.", 5))
+    assert named(engine, MONDAY_LABEL) == [late]
+
+
+def test_a_very_long_chat_costs_no_more_steps(reader):  # noqa: F811
+    engine, _ = reader
+    leaf(engine, append(engine, MONDAY + timedelta(hours=9), content="The boiler was ordered."),
+         again(engine, SENT), again(engine, LATER[0]))
+    build(reader, MONDAY)
+    conn, steps = engine._dag.connection, []
+
+    def count():
+        steps.append(0)
+        conn.set_progress_handler(lambda: steps.append(1), 10)
+        try:
+            assert named(engine, MONDAY_LABEL) == []
+        finally:
+            conn.set_progress_handler(None, 0)
+        size = len(steps)
+        steps.clear()
+        return size
+
+    short = count()
+    with conn:
+        for name, in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'messages'").fetchall():
+            conn.execute(f'DROP TRIGGER "{name}"')  # The words index takes no part here.
+        conn.execute(
+            "WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM n WHERE i < 650000) "
+            "INSERT INTO messages (session_id, conversation_id, role, content, timestamp, observed_at) "
+            "SELECT ?, ?, 'user', ?, ? - i * 60, ? - i * 60 FROM n",
+            (CURRENT, CONVERSATION, LATE, MONDAY.timestamp(), MONDAY.timestamp()))
+    assert count() <= short * 1.2 + 10

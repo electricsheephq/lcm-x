@@ -31,6 +31,7 @@ from .day_sources import (
     observed_rows_by_day,
 )
 from .lifecycle_state import LifecycleStateStore
+from .message_copy import content_hash
 from .rollup_periods import (
     CoverageNode,
     RecentPeriodWindow,
@@ -563,7 +564,9 @@ class _DayRead:
     lead: int | None = None
     replay_uncertain: bool = False
     cut: bool = False  # The check by message time did not finish for this day.
-    late: tuple[tuple[int, float], ...] = ()  # Sent on this day and stored later, in one of its summaries.
+    # Sent on this day and stored later, in one of its summaries: (store_id, timestamp, the message it is a copy of).
+    late: tuple[tuple[int, float, Any], ...] = ()
+    told: frozenset = frozenset()  # Of these messages, the ones the day holds or lists already.
 
     @property
     def has_content(self) -> bool:
@@ -761,7 +764,7 @@ def _guard_recent_day(conn, day, family, sessions, chain_complete, conversation_
         conn.check_deadline()
         # The day's summaries hold these messages; its stored text can lack them.
         held = day.sources.other_source_ids
-        day.late = tuple(pair for pair in replay.uncovered if pair[0] in held)
+        day.late = tuple((*pair, pair[0]) for pair in replay.uncovered if pair[0] in held)
         replay = replace(replay, uncovered=tuple(pair for pair in replay.uncovered if pair[0] not in held))
         replay_uncertain = not chain_complete or replay.proof == "uncertain"
         proof = day.raw.proof
@@ -845,15 +848,62 @@ def _rollup_has_full_coverage(days, scope):
                and not day.has_other_session(scope) for day in days)
 
 
+def _made_of_own_messages(rollup):
+    """A text of the older form is made of whole summaries, and these hold the late message."""
+    return str(rollup.get("source_fingerprint") or "").removeprefix(CATCHUP_FINGERPRINT_PREFIX).startswith("first:")
+
+
+def _match_late_copies(conn, days, conversation_id):
+    """Find the late messages that Hermes only stored again: same chat, sending time and stored fields.
+
+    Reads the index of sending times and then the matching rows. Without that index, or when half of the time left is
+    not enough, nothing is matched and every late message is named.
+    """
+    late = {row[0] for day in days for row in day.late}
+    shown = [day.sources.covered_ids.union(pair[0] for pair in day.raw.uncovered) for day in days]
+    wanted, found = late.union(*shown), []
+    stop = (monotonic() + conn.deadline) / 2
+    try:
+        rows = conn.execute(
+            "SELECT again.store_id FROM (SELECT DISTINCT observed_at FROM messages "
+            "WHERE store_id IN (SELECT value FROM json_each(?))) sent "
+            "CROSS JOIN messages again INDEXED BY idx_msg_conversation_observed "
+            "WHERE again.conversation_id IN (?, '') AND again.observed_at = sent.observed_at",
+            (json.dumps(sorted(late)), conversation_id),
+        )
+        for store_id, in rows:
+            if monotonic() >= stop:
+                return
+            if store_id in wanted:
+                found.append(store_id)
+        same = {}
+        for store_id, observed_at, *fields in conn.execute(
+            "SELECT store_id, observed_at, role, content, tool_call_id, tool_calls, tool_name FROM json_each(?) wanted "
+            "CROSS JOIN messages ON messages.store_id = wanted.value", (json.dumps(found),),
+        ):
+            if monotonic() >= stop:
+                return
+            same[store_id] = observed_at, content_hash(*fields)
+    except (_RecentQueryDeadline, sqlite3.Error):
+        return
+    for day, ids in zip(days, shown):
+        day.late = tuple((store_id, stamp, same.get(store_id, store_id)) for store_id, stamp, _ in day.late)
+        day.told = frozenset(same[store_id] for store_id in same.keys() & ids)
+
+
 def _stored_text_coverage(days, end, rollup):
     """What a stored text of these days can lack: with a text made of their own messages also a late one stored after the end.
 
-    A text of the older form is made of whole summaries, and these hold the late message.
+    A late copy is left out if the days hold or list the message already, and of several copies the first stands for all.
     """
-    fingerprint = str(rollup.get("source_fingerprint") or "").removeprefix(CATCHUP_FINGERPRINT_PREFIX)
-    own = fingerprint.startswith("first:")
     proof = next((level for level in ("uncertain", "sampled") if any(day.raw.proof == level for day in days)), "exact")
-    late = [pair for day in days for pair in day.late if own and pair[1] >= end.timestamp()]
+    late, told = [], set().union(*(day.told for day in days))
+    for store_id, stamp, message in sorted(
+        (row for day in days for row in day.late), key=lambda row: row[0],
+    ) if _made_of_own_messages(rollup) else ():
+        if stamp >= end.timestamp() and message not in told:
+            told.add(message)
+            late.append((store_id, stamp))
     pairs = [*late, *(pair for day in days for pair in day.raw.uncovered)]
     pairs.sort(key=lambda pair: (pair[1], pair[0]), reverse=True)
     return DayCoverage(frozenset(), tuple(pairs), proof), bool(late)
@@ -1070,6 +1120,10 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                         write_probes_complete = True
                         if event_time_dates:
                             _guard_recent_days(queries, days, family, engine, conversation_id, calendar)
+                            if any(day.late for day in days) and any(
+                                _made_of_own_messages(row) for row in (*rollups, *(day.rollup or {} for day in days))
+                            ):
+                                _match_late_copies(queries, days, conversation_id)
                             legacy_bytes = _name_late_messages(
                                 queries, legacy, legacy_bytes, rollups, days, event_time_dates, calendar)
                         queries.check_deadline()
