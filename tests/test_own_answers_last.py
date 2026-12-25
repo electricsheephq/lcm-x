@@ -402,6 +402,15 @@ def test_a_found_file_does_not_push_the_own_answer_that_found_the_words_off_the_
     assert len(hits) == limit and hits[0] == ref and (hits[-1] == own) is kept
 
 
+def test_a_message_that_holds_the_words_stays_before_the_own_answer_when_files_join(archive):  # noqa: F811
+    for chat in ("a", "b", "c"):
+        archive.save(chat, f"padding {chat} " * 1700 + FACT["en"])
+    messages = archive.store.append_batch("now", [{"role": "user", "content": f"{FACT['en']} {number}"} for number in range(2)])
+    archive.store.append("now", {"role": "tool", "tool_name": "lcm_recall", "content": json.dumps({"hits": [{"snippet": FACT["en"]}]})})
+    hits = hermes_grep(archive, query="spare key shed", limit=4)["results"]
+    assert [hit["type"] for hit in hits] == ["externalized"] * 3 + ["message"] and hits[3]["store_id"] in messages
+
+
 def test_an_opened_saved_output_does_not_keep_the_other_files_unread(archive):  # noqa: F811
     ref, _ = archive.save("other", "padding " * 1700 + TOKEN)
     opened = archive.store.append("asked", {"role": "tool", "tool_name": "lcm_expand", "tool_call_id": "c1", "content": json.dumps(

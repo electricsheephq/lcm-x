@@ -3305,7 +3305,8 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
         if wide_payloads and not _reader_any_session(engine) and not str(args.get("content_scope") or "").strip():
             own = {_grep_hit_key(hit) for hit in kept}.intersection(map(_grep_hit_key, payload.get("results") or []))
             payload = _lcm_grep_add_saved_outputs(payload, parsed_args, **kwargs)
-            if own and own.isdisjoint(map(_grep_hit_key, payload["results"])) and payload["results"][-1]["type"] == "message":
+            if (only_own or only_read) and own and own.isdisjoint(map(_grep_hit_key, payload["results"])) and (
+                    payload["results"][-1]["type"] == "message"):
                 payload["results"][-1] = kept[0]  # files take places from the end of the page, but not this one
         return json.dumps(payload)
 
