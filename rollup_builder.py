@@ -52,8 +52,6 @@ _FRONTIER_TOTAL_LIMIT = 65_536
 _MAINTENANCE_CANDIDATE_WINDOW = 64
 # #669: rollups record circuit results under their own keys, never the live route's.
 _ROLLUP_ROUTE_KEY_PREFIX = "<rollup>:"
-# Before such a key: the failures of weeks and months, which hold back no day (_RollupRoutes).
-_AGGREGATE_KEY_PREFIX = "weeks and months "
 _PARK_REASON = (
     "incomplete: input does not fit the summary model's context window; parked until its sources change"
 )
@@ -471,32 +469,27 @@ def longest_build_seconds(kind: str, config: LCMConfig) -> float:
     return (2 * routes + (kind == "day" and config.rollup_from_first_level)) * _call_seconds(kind, config)
 
 
-class _RollupRoutes:
-    """The circuit breaker as the calls for a day, or for a week or month, use it.
+class _BuildRoutes:
+    """The circuit breaker as one build uses it: a model that was let in gets both of the build's requests.
 
-    A week or month that fails holds back only weeks and months. It is longer than a day, so a slow model can fail
-    there and still write every day; on one count, its two failures left each later day one call instead of two.
-    A day that fails, or a model the route cannot serve, holds back all of them. A success clears both counts.
+    A build asks for its text and, if that fails, for a shorter one. The breaker's count of failures outlives its
+    pause, so after two failed requests every later build got one request only, and a slow model that needs the
+    shorter form wrote nothing more.
     """
 
-    def __init__(self, breaker, kind: str):
-        self._breaker, self._own = breaker, "" if kind == "day" else _AGGREGATE_KEY_PREFIX
+    def __init__(self, breaker):
+        self._breaker, self._let_in = breaker, set()
 
     def __getattr__(self, name):
         return getattr(self._breaker, name)
 
     def allows(self, key, **options) -> bool:
-        return self._breaker.allows(key, **options) and (not self._own or self._breaker.allows(self._own + key, **options))
-
-    def record_success(self, key) -> None:
-        self._breaker.record_success(key)
-        self._breaker.record_success(_AGGREGATE_KEY_PREFIX + key)
-
-    def record_failure(self, key, **options) -> None:
-        self._breaker.record_failure(self._own + key, **options)
-
-    def record_rejection(self, key, **options) -> None:
-        self._breaker.record_rejection(self._own + key, **options)
+        if key in self._let_in and not self._breaker.in_config_episode(key):
+            return True
+        if not self._breaker.allows(key, **options):
+            return False
+        self._let_in.add(key)
+        return True
 
 
 def _summarize_capped(
@@ -531,7 +524,7 @@ def _summarize_capped(
     if config.rollup_from_first_level:
         options["accept_tokens"] = min(_ACCEPTED_ANSWER_TOKENS, hard_max)
     if circuit_breaker is not None:
-        circuit_breaker = _RollupRoutes(circuit_breaker, kind)
+        circuit_breaker = _BuildRoutes(circuit_breaker)
 
     while True:
         summary, level = summarizer(
@@ -1465,12 +1458,12 @@ def mark_stale_for_published_summary(
             store.close()
 
 
-def _rollup_route_available(config: LCMConfig, circuit_breaker: object | None, kind: str) -> bool:
+def _rollup_route_available(config: LCMConfig, circuit_breaker: object | None) -> bool:
     """#669: the #628 route stop for rollups: the live route, then the rollup's own keys."""
-    routes = _RollupRoutes(circuit_breaker, kind) if circuit_breaker is not None else None
     return all(
-        summary_route_available(config.summary_model, config.summary_fallback_models, breaker, route_key_prefix=prefix)
-        for prefix, breaker in (("", circuit_breaker), (_ROLLUP_ROUTE_KEY_PREFIX, routes))
+        summary_route_available(config.summary_model, config.summary_fallback_models, circuit_breaker,
+                                route_key_prefix=prefix)
+        for prefix in ("", _ROLLUP_ROUTE_KEY_PREFIX)
     )
 
 
@@ -1847,9 +1840,7 @@ def run_rollup_maintenance(
                 build_guard = _ContinuationSpendGuard(spend_guard, 2 * limit)
             if build_guard is not None and not build_guard.allows():
                 break
-            if not _rollup_route_available(config, circuit_breaker, kind):  # #669: no build while refused
-                if kind != "day" and _rollup_route_available(config, circuit_breaker, "day"):
-                    continue  # Only weeks and months are refused; a day can still follow.
+            if not _rollup_route_available(config, circuit_breaker):  # #669: no build while refused
                 logger.info("LCM rollup maintenance skipped: summary route refused")
                 break
             if catchup:

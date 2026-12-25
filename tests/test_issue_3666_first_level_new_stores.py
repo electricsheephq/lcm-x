@@ -450,8 +450,8 @@ _WEEK_FAILS = {  # what sets the limit, the seconds of a day's first and second 
 def test_a_week_that_fails_takes_no_day_with_it(world, monkeypatch, case, compactions, old):
     """A slow model: the first call for a day fails, the second works, and both calls for a week fail.
 
-    On one count, the week's two failures paused the model and stayed after the pause, so from then on each day got its
-    first call only and no text. Weeks are tried after every compaction now, so that would hit every later day.
+    The week's two failures pause the model and stay counted after the pause. Then each later day got its first call
+    only and no text. Weeks are tried after every compaction now, so that would hit every later day.
     With nothing set the longer limits let the week work too.
     """
     by_hand, first, second, week, count = _WEEK_FAILS[case]
@@ -487,23 +487,49 @@ def test_a_week_that_fails_takes_no_day_with_it(world, monkeypatch, case, compac
     assert {world.row("week", day)["status"] == "ready" for day in days[::7]} == {case == "nothing set"}
 
 
-def test_failures_of_weeks_and_months_are_counted_apart():
-    """They hold back weeks and months only. A failed day, or a model that can't be served, holds back all; a success frees all."""
-    config, breaker = LCMConfig(summary_model="m"), SummaryCircuitBreaker()
-    key, open_for = rollup_builder._ROLLUP_ROUTE_KEY_PREFIX + "m", lambda: [
-        kind for kind in ("day", "week", "month") if rollup_builder._rollup_route_available(config, breaker, kind)]
-    day, week, month = (rollup_builder._RollupRoutes(breaker, kind) for kind in ("day", "week", "month"))
-    for record, tries, left in (
-        (week.record_failure, 1, ["day", "week", "month"]), (month.record_failure, 1, ["day"]),
-        (day.record_success, 1, ["day", "week", "month"]),
-        (week.record_rejection, breaker.rejection_threshold, ["day"]), (month.record_success, 1, ["day", "week", "month"]),
-        (day.record_failure, 2, []), (week.record_success, 1, ["day", "week", "month"]),
-        (week.record_config_error, 1, []),
-    ):
-        for _ in range(tries):
-            record(key)
-        assert open_for() == left and [kind for kind, routes in (("day", day), ("week", week), ("month", month)) if routes.allows(key)] == left
-    assert breaker.allows("m") and breaker.allows("prep:m")  # compactions and prepared summaries have keys of their own
+@pytest.mark.parametrize("old", [True, False], ids=["old store", "new store"])
+@pytest.mark.parametrize("case", ["one day too long", "server away for a night"])
+def test_a_day_that_fails_takes_no_later_day_with_it(world, monkeypatch, case, old):
+    """The first call for a day always fails and the second works. On one day, or in one night, both fail."""
+    if old:
+        world.old_release()
+    RollupStore(world.path).close()  # a bind opens the store before any summary exists
+    days = [MONDAY + timedelta(days=n) for n in range(6)]
+    model, night = escalation._invoke_summary_llm, datetime(2026, 11, 4, tzinfo=timezone.utc)
+
+    def second_call_works(prompt, *args, **kwargs):
+        both_fail = "too long" in prompt if case == "one day too long" else abs(world.now - night) < timedelta(hours=6)
+        if both_fail or not prompt.startswith("Compress"):
+            raise RuntimeError("502 bad gateway")
+        return model(prompt, *args, **kwargs)
+
+    monkeypatch.setattr(escalation, "_invoke_summary_llm", second_call_works)
+    breaker, guard = SummaryCircuitBreaker(), SummarySpendGuard()
+    world.now = datetime(2026, 11, 2, 1, tzinfo=timezone.utc)
+    for day in days:
+        fact = "A dated fact of a day that is too long. " if day == days[1] else "A dated fact about the work of the day. "
+        for hour in (9, 12, 15):
+            world.node(day, text=fact * 1000, hour=hour)
+        for _ in range(2):
+            world.advance(12 * 3600)
+            _chain(world, guard=guard, breaker=breaker)
+    left = [day for day in days if (world.row("day", day) or {}).get("status") != "ready"]
+    assert left == ([days[1]] if case == "one day too long" else [])
+
+
+def test_a_model_that_was_let_in_gets_both_requests_of_a_build(world):
+    """The pause itself stays: no other build is let in while it lasts, and a model that can't be served gets one request."""
+    breaker, key = SummaryCircuitBreaker(), rollup_builder._ROLLUP_ROUTE_KEY_PREFIX + "m"
+    for _ in range(breaker.failure_threshold):
+        breaker.record_failure(key)
+    assert not rollup_builder._BuildRoutes(breaker).allows(key)
+    world.advance(breaker.cooldown_seconds + 1)
+    build = rollup_builder._BuildRoutes(breaker)
+    assert build.allows(key)
+    build.record_failure(key)
+    assert build.allows(key) and not rollup_builder._BuildRoutes(breaker).allows(key)
+    build.record_config_error(key)
+    assert not build.allows(key)
 
 
 @pytest.mark.parametrize("old", [True, False], ids=["old store", "new store"])

@@ -1372,9 +1372,10 @@ the other chats' rollups for as long.
 **When calls fail.** Failed calls for rollups are counted apart from those of
 compactions. After `LCM_SUMMARY_CIRCUIT_BREAKER_FAILURE_THRESHOLD` failures without a
 success between them the model is paused for the rollups of that chat, for
-`LCM_SUMMARY_CIRCUIT_BREAKER_COOLDOWN_SECONDS`. Failures of weeks and months pause only
-weeks and months: a slow model that can't finish a week still writes the days. Failures
-of days pause all of them. A success ends both pauses and clears both counts.
+`LCM_SUMMARY_CIRCUIT_BREAKER_COOLDOWN_SECONDS`. Refused answers are counted in the same
+way, up to `LCM_SUMMARY_CIRCUIT_BREAKER_REJECTION_THRESHOLD`. After the pause each day,
+week or month that is tried gets both of its calls, the normal one and the shorter one. An
+error that says the provider can't serve the model pauses it at once.
 
 `/lcm rollups rebuild` uses the same limits and prints its result only when it has
 finished. It can therefore keep the command busy for that long, once for each period
