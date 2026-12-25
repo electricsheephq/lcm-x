@@ -86,7 +86,8 @@ from .reconcile import (
 )
 from .sanitize import _clean_active_assistant_message, _contains_sensitive_redaction
 from .sqlite_util import PhaseSqlTrace, _is_sqlite_locked_error
-from .store_complete import _MESSAGE_WEIGHT, _UID_COPY_SOURCES, _UID_DROP_INPUT, _CoverNoteWalk, _UidDropState, _cover_note_prefix
+from .store_complete import (_COVERED_ROWS, _MESSAGE_WEIGHT, _UID_COPY_SOURCES, _UID_DROP_INPUT, _CoverNoteWalk, _UidDropState,
+                             _cover_note_prefix)
 from .summary_prefix import COVER_NOTE_MODEL, COVER_NOTE_PREFIX, _LCM_SUMMARY_PART_HEADER_RE, summary_part_renderings
 from .summary_stamps import (
     DateAudit,
@@ -1257,6 +1258,7 @@ class CompactionMixin:
             _CompactionUidDropState(self, [], uid_binding) if uid_binding is not None else None
         )
         copy_sources_scope = _UID_COPY_SOURCES.set({} if uid_binding is not None else None)
+        covered_rows_scope = _COVERED_ROWS.set({})
         leaf_budget_scope = None
         if getattr(self._config, "summary_input_stamps", False):
             leaf_budget_cache = _LeafBudgetCache()
@@ -1589,6 +1591,7 @@ class CompactionMixin:
             finally:
                 if thread_context is not None:
                     thread_context.compress_refusal = outer_refusal
+                _COVERED_ROWS.reset(covered_rows_scope)
                 _UID_COPY_SOURCES.reset(copy_sources_scope)
                 _UID_DROP_INPUT.reset(uid_drop_scope)
                 _compaction_binding_check.reset(binding_scope)
