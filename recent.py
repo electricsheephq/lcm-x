@@ -7,7 +7,7 @@ import json
 import logging
 import os
 import sqlite3
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
@@ -938,6 +938,12 @@ class _RecentDayQueries:
         self.check_deadline()
         return self.conn.execute(sql, params)
 
+    def rows(self, sql, params=()):
+        """The rows one by one, so that a long answer stops at the deadline too."""
+        for row in self.execute(sql, params):
+            self.check_deadline()
+            yield row
+
 
 def _unread_recent(window, now, newest, count, requested_limit, limit, failure):
     result = _composed_response(window, now, [], newest, count, requested_limit, limit, failure)
@@ -1062,7 +1068,7 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
             payload = legacy_bytes
         else:
             result = _composed_response(window, now, days, newest, count, requested_limit, limit, failure,
-                                        other_days=others.days if others else ())
+                                        other_days=others.days if others else (), others_cut=bool(others and others.cut))
             if mismatch:
                 result["fallback_reason"] = "time_zone"
             if sections is None:
@@ -1137,7 +1143,7 @@ def _lead_legacy(payload, sentence):
     return _encode_recent(result)
 
 
-def _composed_response(window, now, days, newest, count, requested_limit, limit, failure, *, other_days=()):
+def _composed_response(window, now, days, newest, count, requested_limit, limit, failure, *, other_days=(), others_cut=False):
     empty_ranges, unknown_ranges = [], []
     reasons = []
     unvisited = 0 if failure == "contention" else count - min(count, MAX_DAY_PROBES)
@@ -1167,11 +1173,12 @@ def _composed_response(window, now, days, newest, count, requested_limit, limit,
                 continue
             if when != window.calendar.day(now) and (day.start, day.end) != window.calendar.bounds("day", when):
                 continue
-            if empty_ranges and empty_ranges[-1]["end"] == (when - _DAY).isoformat():
-                empty_ranges[-1]["end"] = when.isoformat()
-                empty_ranges[-1]["days"] += 1
+            ranges, reason = (unknown_ranges, "other_chats") if others_cut else (empty_ranges, None)
+            if ranges and ranges[-1].get("reason") == reason and ranges[-1]["end"] == (when - _DAY).isoformat():
+                ranges[-1]["end"] = when.isoformat()
+                ranges[-1]["days"] += 1
             else:
-                empty_ranges.append(_range(when, when))
+                ranges.append(_range(when, when, reason))
         elif not has_content or day.replay_uncertain:
             if (unknown_ranges and unknown_ranges[-1]["reason"] == proof
                     and unknown_ranges[-1]["end"] == (when - _DAY).isoformat()):
@@ -1632,17 +1639,25 @@ _HELPER_IDS = ("cron_", "bg_", "lcm-sidecar:")
 _SHARED_DIRECT_PLATFORMS = frozenset({"matrix", "ntfy", "raft", "a2a"})  # Their "dm" key can hold more people.
 _SENDER = "CASE sender_source WHEN 'gateway_principal' THEN sender_id END"
 _NAMED_CHATS, _TEXT_CHATS, _TEXT_MESSAGES, _MESSAGE_CHARS, _SHORTEST_TEXT = 10, 24, 400, 1200, 80
-# These stand in every answer to such a chat, so that nothing tells it whether others have chats here.
+_NOTE_ROOM, _CHAT_ROOM = 800, 800  # Characters.
+# One of these stands in every answer to such a chat, so that nothing tells it whether others have chats here.
 _DIRECT_ONLY = (" This covers this person's direct chats in this messenger, not chats on the computer, in groups or in other apps. "
                 "A day without messages means only that these chats have none.")
 _THIS_ONLY = " This covers this conversation only, no other chats. A day without messages means only that this conversation has none."
-_NOTE_ROOM, _OTHER_ROOM, _CHAT_ROOM = 800, 2000, 800  # Characters. A full answer gives up _OTHER_ROOM of its own text.
 
 
 class _OtherChats:
-    def __init__(self):
-        self.owner, self.search, self.about, self.cut = "on this computer", "", "", False
-        self.chats, self.texts, self.unclear, self.days = [], [], [], set()
+    def __init__(self, about):
+        self.about, self.owner, self.search, self.cut = about, "of this same conversation", "", False
+        self.chats, self.unclear, self.days = [], [], set()
+
+
+@dataclass
+class _OtherChat:
+    entry: dict[str, Any]
+    items: Any = ()  # (day; 0 summary, 1 the person's or 2 the agent's words; text), oldest first
+    cut: bool = False
+    left_out: int = 0
 
 
 def _chat_kind(conversation, platform):
@@ -1660,7 +1675,7 @@ def _chat_kind(conversation, platform):
 def _asking_sender(conn, conversation):
     """The person of a direct chat: its newest recorded sender. None when it has none, or when a second one wrote lately."""
     senders = set()
-    for place, (sender,) in enumerate(conn.execute(
+    for place, (sender,) in enumerate(conn.rows(
             f"SELECT {_SENDER} FROM messages WHERE conversation_id = ? ORDER BY session_id DESC, store_id DESC LIMIT 20000",
             (conversation,))):
         if senders and place >= 200:
@@ -1669,188 +1684,278 @@ def _asking_sender(conn, conversation):
     return senders.pop() if len(senders) == 1 else None
 
 
-def _every(column, index):
-    """Every value of an indexed column, one seek each instead of a scan. It ends with NULL."""
-    return f"""WITH RECURSIVE every(id) AS (SELECT min({column}) FROM messages INDEXED BY {index}
-        UNION ALL SELECT (SELECT min({column}) FROM messages INDEXED BY {index} WHERE {column} > every.id)
-        FROM every WHERE every.id IS NOT NULL) """
-
-
-def _may_see(conn, viewer, session, rows):
-    """True, False, or None for a messenger chat of a local viewer: the store does not say whose it is."""
-    conversation, kind, sender = viewer
-    own = conversation.split(":")
-    if kind == "local":
-        if own[0] == "agent" and any(key[0] == "agent" and key[1] != own[1] for key in (str(row[0]).split(":") for row in rows)):
-            return False  # Another Hermes profile in the same store.
-        return True if all(_chat_kind(*row[:2]) == "local" for row in rows) else None
-    # Every message of the session counts, not only those of the window: a summary can hold words from before it.
-    same, senders = bool(conversation), set()
-    for key, who in conn.execute(f"SELECT conversation_id, {_SENDER} FROM messages WHERE session_id = ?", (session,)):
+def _own_session(conn, session, conversation, sender, first):
+    """Whether it is all of this conversation, or a direct chat in this messenger where only this sender wrote.
+    Every message counts, not only those of the window: a summary can hold words from before it."""
+    same, direct, wrote = True, bool(sender), False
+    for key, who in conn.rows(f"SELECT conversation_id, {_SENDER} FROM messages WHERE session_id = ?", (session,)):
         same = same and key == conversation
-        senders |= {who} - {None}
-        if not same and not (sender and senders <= {sender} and _chat_kind(key, "") == "direct" and key.split(":")[1] == own[1]):
+        direct = direct and who in (None, sender) and key.startswith(first) and _chat_kind(key, "") == "direct"
+        wrote = wrote or who == sender
+        if not same and not direct:
             return False
-    return same or senders == {sender}
+    return same or wrote
 
 
-def _other_sessions(conn, lo, hi, late):
-    """(session, end of its write times) for sessions with messages of the window, newest first."""
-    found = {row[0]: (row[1], hi) for row in conn.execute(
-        _every("session_id", "idx_msg_session_ts") + "SELECT * FROM (SELECT id, (SELECT max(timestamp) FROM messages INDEXED BY "
-        "idx_msg_session_ts WHERE session_id = every.id AND timestamp >= ? AND timestamp < ?) AS last FROM every) "
-        "WHERE last IS NOT NULL", (lo, hi))}
-    if late and has_event_time_index(conn):  # Messages of the window that were stored after it, such as imported ones.
-        found.update((row[0], (row[1], float("inf"))) for row in conn.execute(
-            _every("conversation_id", "idx_msg_conversation_observed") + "SELECT session_id, max(observed_at) FROM every CROSS JOIN "
-            "messages INDEXED BY idx_msg_conversation_observed WHERE conversation_id IS every.id AND observed_at >= ? "
-            "AND observed_at < ? AND timestamp >= ? GROUP BY session_id", (lo, hi, hi)))
-    return [(session, end) for session, (_, end) in sorted(found.items(), key=lambda item: item[1][0], reverse=True)]
+def _window_sessions(conn, others, first, last, lo, hi, late):
+    """{session: (its newest time in the window, conversation, where to find what was said in the window and stored after it)}
+    of the conversations from `first` to `last`. It takes one step for each session, and never looks at another conversation."""
+    found, later = {}, {}
+    conn = _RecentDayQueries(conn.conn, conn.deadline - _READ_SECONDS / 2)  # The other half is for reading what this finds.
+    step = "SELECT store_id FROM messages INDEXED BY idx_msg_conversation_session WHERE conversation_id"
+    order = "ORDER BY conversation_id DESC, session_id DESC LIMIT 1"
+    stored = "(SELECT {} FROM messages INDEXED BY idx_msg_session_ts WHERE session_id = one.session_id AND timestamp >= ?"
+    try:
+        for session, conversation, stamp, after in conn.rows(
+            f"WITH RECURSIVE every(place) AS (SELECT ({step} BETWEEN ? AND ? {order}) UNION ALL SELECT ifnull("
+            f"({step} = one.conversation_id AND session_id < one.session_id {order}), "
+            f"({step} >= ? AND conversation_id < one.conversation_id {order})) FROM every CROSS JOIN messages one ON store_id = place) "
+            f"SELECT session_id, conversation_id, {stored.format('max(timestamp)')} AND timestamp < ?), "
+            f"{stored.format('store_id')} ORDER BY timestamp LIMIT 1) FROM every CROSS JOIN messages one ON store_id = place",
+            (first, last, first, lo - _EVENT_TIME_LATE_TOLERANCE_S, hi, hi if late else 1e18),
+        ):
+            if stamp is not None:
+                found[session] = stamp, conversation, None
+            if after is not None:
+                later[conversation] = min(after, later.get(conversation, after))
+        if later and has_event_time_index(conn):
+            for conversation, place, session, said in conn.rows(
+                "SELECT key, value, session_id, observed_at FROM json_each(?) CROSS JOIN messages INDEXED BY "
+                "idx_msg_conversation_observed WHERE conversation_id = key AND observed_at >= ? AND observed_at < ? "
+                "AND store_id >= value AND timestamp >= ?", (json.dumps(later), lo, hi, hi),
+            ):
+                found[session] = max(said, found.get(session, (said,))[0]), conversation, (conversation, place)
+    except _RecentQueryDeadline:
+        others.cut = True
+    return found
+
+
+def _session_rows(conn, session, later, lo, hi, event, day):
+    """(session, store id, conversation, platform, role, time, whether it has words to show, day) for the messages of the window."""
+    columns = (f"SELECT session_id, store_id, conversation_id, source, role, {event}, role IN ('user', 'assistant') AND content <> '' "
+               "FROM messages INDEXED BY ")
+    sql = columns + "idx_msg_session_ts WHERE session_id = ? AND timestamp >= ? AND timestamp < ?"
+    params = (session, lo - _EVENT_TIME_LATE_TOLERANCE_S, hi)
+    if later:
+        sql += (f" UNION ALL {columns}idx_msg_conversation_observed WHERE conversation_id = ? AND observed_at >= ? "
+                "AND observed_at < ? AND store_id >= ? AND session_id = ? AND timestamp >= ?")
+        params += later[0], lo, hi, later[1], session, hi
+    return [(*row, day(row[5] // 900)) for row in conn.rows(sql, params) if lo <= row[5] < hi]
+
+
+def _branch_parents(engine, sessions):
+    """{branch: the chat it was copied from} for Hermes' /branch, from Hermes' own database. Empty when that can't be read."""
+    try:
+        with closing(sqlite3.connect(engine._state_db_path().resolve().as_uri() + "?mode=ro", uri=True, timeout=0.05)) as host:
+            return {step[0]: step[1] for session in sessions if (step := _tools._expand_tools._branch_step(host, [session]))}
+    except Exception:
+        return {}
+
+
+def _first_own_message(conn, engine, session, parent):
+    """Where a branch goes on by itself: what stands before its person's first message that the first chat lacks is a copy."""
+    said = "SELECT store_id, ifnull(observed_at, content) FROM messages WHERE session_id = ? AND role = 'user' ORDER BY store_id"
+    held = {row[1] for part in _snapshot_raw_sessions(conn, [parent], engine)[0] for row in conn.rows(said, (part,))}
+    copied = False
+    for store_id, message in conn.rows(said, (session,)):
+        if message not in held:
+            return store_id if copied else 0
+        copied = True
+    return float("inf") if copied else 0
 
 
 def _read_other_chats(conn, engine, window, now, family, enabled, event_time_dates):
-    """The chats with messages in the window that the running chat may see, or None when it is no person's chat."""
-    conn = _RecentDayQueries(conn, monotonic() + _READ_SECONDS)
-    others, calendar, reads = _OtherChats(), window.calendar, []
+    """The chats with messages in the window that the running chat may see. None for a helper run, and when switched off."""
     scope, conversation = str(engine.current_session_id or ""), str(getattr(engine, "current_conversation_id", None) or "")
-    kind = _chat_kind(conversation, getattr(engine, "current_session_platform", ""))
-    lo, hi = window.start.timestamp(), min(window.end, now).timestamp()
-    if scope.startswith(_HELPER_IDS) or getattr(engine, "current_session_platform", "") in _HELPER_PLATFORMS:
+    platform = getattr(engine, "current_session_platform", "")
+    if (not getattr(engine._config, "recent_other_chats", True) or scope.startswith(_HELPER_IDS)
+            or platform in _HELPER_PLATFORMS):
         return None
+    conn, local = _RecentDayQueries(conn, monotonic() + _READ_SECONDS), _chat_kind(conversation, platform) == "local"
+    others, sender = _OtherChats("" if local else _THIS_ONLY), None
+    lo, hi = window.start.timestamp(), min(window.end, now).timestamp()
     event = _message_event_time_sql(enabled=event_time_dates)
-    where = ("FROM messages INDEXED BY idx_msg_session_ts WHERE session_id = ? AND timestamp >= ? AND timestamp < ? "
-             f"AND {event} >= ? AND {event} < ?")
-    others.about = "" if kind == "local" else _THIS_ONLY
+    # Every time zone starts its days on a quarter hour.
+    day = lru_cache(None)(lambda quarter: window.calendar.day(quarter * 900))
+    first, last = conversation, conversation
+    if local:
+        others.owner, first, last = "on this computer", "", chr(0x10FFFF)
+        others.search = (" If the person agrees, search them with lcm_grep: query=words to look for, session_scope='all', "
+                         f"time_from='{_recent_iso(window.start)}', time_to='{_recent_iso(window.end)}'.")
     try:
-        viewer = conversation, kind, _asking_sender(conn, conversation) if kind == "direct" else None
-        if kind == "local":
-            others.search = (" If the person agrees, search them with lcm_grep: query=words to look for, session_scope='all', "
-                             f"time_from='{_recent_iso(window.start)}', time_to='{_recent_iso(window.end)}'.")
-        elif viewer[2]:
+        if _chat_kind(conversation, platform) == "direct" and (sender := _asking_sender(conn, conversation)):
             others.owner, others.about = "of this person", _DIRECT_ONLY
-        else:
-            others.owner = "of this same conversation"
-        if lo >= hi:
-            return others
+            first = ":".join(conversation.split(":")[:4]) + ":"
+            last = first + chr(0x10FFFF)
+        found = _window_sessions(conn, others, first, last, lo, hi, event_time_dates and window.end <= now) if last and lo < hi else {}
+        chats, heads = {}, {}  # Sessions of one conversation are one chat, and so are those a compaction split.
+        for session in sorted(found, key=lambda session: found[session][0], reverse=True):
+            if session not in heads:
+                heads.update(dict.fromkeys(_snapshot_raw_sessions(conn, [session], engine)[0], session))
+            chats.setdefault(found[heads[session]][1] or heads[session], []).append(session)
         running = {scope, *_snapshot_raw_sessions(conn, family[:1], engine)[0]}
-        for session, end in _other_sessions(conn, lo, hi, event_time_dates and window.end <= now):
-            params = (session, lo - _EVENT_TIME_LATE_TOLERANCE_S, end, lo, hi)
-            # Every time zone starts its days on a quarter hour.
-            rows = [] if session in running or session.startswith(_HELPER_IDS) else conn.execute(
-                f"SELECT conversation_id, source, COUNT(*), MIN({event}), MAX({event}) {where} "
-                f"GROUP BY 1, 2, CAST({event} / 900 AS INTEGER)", params).fetchall()
-            platforms = {str(row[1] or "") for row in rows}
-            if not rows or not _HELPER_PLATFORMS.isdisjoint(platforms) or _optional_select(
-                conn, "SELECT 1 FROM session_lineage WHERE child_session_id = ? AND child_role IS NOT 'fork'", (session,),
-            ) or any(engine._session_id_matches_lcm_bypass_filters(session, platform=platform) for platform in platforms):
-                continue
-            seen = _may_see(conn, viewer, session, rows)
-            if seen is False:
-                continue
-            days, count = {calendar.day(row[3]) for row in rows}, sum(row[2] for row in rows)
-            others.days |= days
-            if seen is None:
-                others.unclear.append(count)
-                continue
-            first, last = min(row[3] for row in rows), max(row[4] for row in rows)
-            others.chats.append({
-                "platform": " and ".join(sorted(platforms)), "start": _span_timestamp(int(first)),
-                "end": _span_timestamp(int(last)), "messages": count, "load_rest": [{
-                    "tool": "lcm_load_session", "session_id": session, "time_from": floor(first), "time_to": ceil(last)}]})
-            reads.append((session, days, params))
-        for session, days, params in reads[:_TEXT_CHATS] if getattr(engine._config, "recent_other_chats", True) else ():
-            others.texts.append(_other_chat_text(
-                conn, session, days, params, where, window, now, family, enabled, event_time_dates))
-    except (_RecentQueryDeadline, sqlite3.Error, AttributeError):
+        branches = _branch_parents(engine, list(found))
+        for sessions in chats.values():
+            parts, unclear = {}, False
+            for session in sessions:
+                if session in running or session.startswith(_HELPER_IDS) or not (
+                    local or _own_session(conn, session, conversation, sender, first)) or _optional_select(
+                    conn, "SELECT 1 FROM session_lineage WHERE child_session_id = ? AND child_role IS NOT 'fork'", (session,)):
+                    continue
+                rows = _session_rows(conn, session, found[session][2], lo, hi, event, day)
+                names = {(str(row[2] or ""), str(row[3] or "")) for row in rows}
+                if not rows or any(source in _HELPER_PLATFORMS or engine._session_id_matches_lcm_bypass_filters(
+                        session, platform=source) for _, source in names):
+                    continue
+                if local and _other_profile(conversation, names):
+                    continue
+                if session in branches:
+                    own = _first_own_message(conn, engine, session, branches[session])
+                    rows = [row for row in rows if row[1] >= own]
+                if rows:
+                    unclear |= local and any(_chat_kind(*name) != "local" for name in names)
+                    parts.setdefault(heads[session], []).extend(rows)
+            rows = [row for part in parts.values() for row in part]
+            others.days |= {row[7] for row in rows}
+            if unclear:
+                others.unclear.append(len(rows))
+            elif rows:
+                others.chats.append(_OtherChat(_chat_entry(rows)))
+                if len(others.chats) <= _TEXT_CHATS:
+                    _read_chat_text(conn, others.chats[-1], parts.values(), window, now, family, enabled, event_time_dates)
+    except Exception:  # Whatever goes wrong here, the running chat keeps its answer.
         logger.debug("LCM recent read of the other chats was cut off", exc_info=True)
-        others.cut = not others.texts  # Once the first text is read, every chat is at least named.
+        others.cut = True
     return others
 
 
-def _other_chat_text(conn, session, days, params, where, window, now, family, enabled, event_time_dates):
-    """A chat's [(rank, text)], day texts or summaries and then the messages they do not cover, and whether a message is cut."""
-    # The running chat's own part already has the summaries of its last finished session.
-    covering, reads = list(dict.fromkeys((session, *family))) if session in family else [session], []
-    for start, end in (window.calendar.bounds("day", day) for day in sorted(days, reverse=True)):
-        reads.append(_probe_recent_day(conn, covering, max(window.start, start), min(now, end), end <= now, enabled, True,
-                                       event_time_dates, window.calendar))
-    known = set().union(*(read.sources.covered_ids | read.sources.other_source_ids for read in reads))
-    parts = [] if session in family else [part for section in _compose_sections(reads, window, session) for part in section.parts]
-    rows = conn.execute(f"SELECT store_id, role, substr(content, 1, {_MESSAGE_CHARS}) {where} AND role IN ('user', 'assistant') "
-                        "AND content <> '' ORDER BY timestamp DESC, store_id DESC LIMIT ?", (*params, _TEXT_MESSAGES)).fetchall()
-    fresh = [row for row in reversed(rows) if row[0] not in known]
-    return [(0, part) for part in dict.fromkeys(parts)] + [
-        (1 if role == "user" else 2, f"#{store_id} {role}: {' '.join(text.split())}") for store_id, role, text in fresh
-    ], len(rows) == _TEXT_MESSAGES or any(len(row[2]) == _MESSAGE_CHARS for row in fresh)
+def _other_profile(conversation, names):
+    keys = [key.split(":") for key in (conversation, *(name for name, _ in names)) if key.startswith("agent:")]
+    return conversation.startswith("agent:") and len({key[1] for key in keys}) > 1
+
+
+def _chat_entry(rows):
+    def span(rows):
+        return min(row[5] for row in rows), max(row[5] for row in rows)
+
+    sessions, (start, end) = list(dict.fromkeys(row[0] for row in rows)), span(rows)
+    spans = [(session, *span([row for row in rows if row[0] == session])) for session in sessions[:4]]
+    entry = {"platform": " and ".join(sorted({str(row[3] or "") for row in rows})), "start": _span_timestamp(int(start)),
+             "end": _span_timestamp(int(end)), "messages": len(rows), "tool_results": sum(row[4] == "tool" for row in rows),
+             "load_rest": [{"tool": "lcm_load_session", "session_id": session, "time_from": floor(first), "time_to": ceil(last)}
+                           for session, first, last in spans]}
+    return {**entry, "load_rest_more_sessions": len(sessions) - 4} if len(sessions) > 4 else entry
+
+
+def _read_chat_text(conn, chat, parts, window, now, family, enabled, event_time_dates):
+    """Day by day: day texts or summaries, then the messages they do not cover."""
+    calendar, summaries, known = window.calendar, {}, set()
+    for rows in parts:
+        covering = list(dict.fromkeys(row[0] for row in rows))
+        in_sections = not set(covering).isdisjoint(family)
+        bounds = [calendar.bounds("day", day) for day in sorted({row[7] for row in rows}, reverse=True)]
+        reads = [_probe_recent_day(conn, list(dict.fromkeys((*covering, *family))) if in_sections else covering,
+                                   max(window.start, start), min(now, end), end <= now, enabled, True, event_time_dates, calendar)
+                 for start, end in bounds]
+        known.update(*(read.sources.covered_ids | read.sources.other_source_ids for read in reads))
+        if in_sections and any(read.sources.nodes for read in reads):
+            chat.entry["summaries"] = "in sections"  # The running chat's part has them: its last finished session.
+        for section in () if in_sections else _compose_sections(reads, window, covering[0]):
+            for text in section.parts:
+                summaries.setdefault(text, (calendar.day(section.start), 0, text))
+    fresh = sorted((row[5], *row[1:]) for rows in parts for row in rows if row[6] and row[1] not in known)
+    chat.left_out, fresh = max(0, len(fresh) - _TEXT_MESSAGES), fresh[-_TEXT_MESSAGES:]
+    texts = dict(conn.execute(f"SELECT store_id, substr(content, 1, {_MESSAGE_CHARS + 1}) FROM json_each(?) source CROSS JOIN messages "
+                              "ON store_id = source.value", (json.dumps([row[1] for row in fresh]),)))
+    chat.cut = any(len(text) > _MESSAGE_CHARS for text in texts.values())
+    chat.items = [*reversed(summaries.values()), *(
+        (row[7], 1 if row[4] == "user" else 2, f"#{row[1]} {row[4]}: {' '.join(texts[row[1]][:_MESSAGE_CHARS].split())}") for row in fresh)]
+    chat.items.sort(key=lambda item: (item[0], item[1] > 0))
 
 
 def _text_cost(items):
-    return sum(_json_text_cost(text) + 2 for _, text in items)
+    """Its characters in the answer, with a line for each day when it has more than one."""
+    days = len({day for day, *_ in items})
+    return sum(_json_text_cost(text) + 2 for *_, text in items) + (14 * days if days > 1 else 0)
 
 
 def _fit_other_text(items, budget):
-    """Cut a chat's text to the budget: the answers most, then the person's words, then the summaries."""
-    if _text_cost(items) <= budget:
-        return "\n".join(text for _, text in items), False
-    while len(items) > 1 and len(items) * _SHORTEST_TEXT > budget:
-        items = [item for item in items if item[0] < 2] if any(item[0] == 2 for item in items) else items[::2]
-    fitted = {}
-    for rank, kept_back in ((0, 2), (1, 3), (2, 1)):
-        own = [index for index, item in enumerate(items) if item[0] == rank]
-        room = budget - min(_text_cost(item for item in items if item[0] > rank), budget // kept_back)
-        for index, share in zip(own, _water_fill([_text_cost([items[index]]) for index in own], room, None)):
-            text = items[index][1]
-            while text and (excess := _json_text_cost(text) + 2 - share) > 0:
-                text = text[:-excess]
-            fitted[index] = text
-            budget -= min(share, _json_text_cost(text) + 2)
-    return "\n".join(fitted[index] for index in sorted(fitted) if fitted[index]), True
+    """(text, whether one is shortened, how many are left out). Long texts are shortened first. Then single messages go, the
+    oldest first, from the person's or the agent's, whichever are more. Summaries go last."""
+    costs = [_json_text_cost(text) + 2 for *_, text in items]
+    least = [min(cost, _SHORTEST_TEXT) for cost in costs]
+    kept = [[index for index, item in enumerate(items) if item[1] == rank] for rank in (0, 1, 2)]
+    spare = budget - sum(least) - (_text_cost(items) - sum(costs))
+    while spare < 0 and sum(map(len, kept)) > 1:
+        spare += least[(max(kept[2], kept[1], key=len) or kept[0]).pop(0)]
+    spare, more, grants = max(0, spare), [cost - floor for cost, floor in zip(costs, least)], {}
+    for rank, own in enumerate(kept):  # Summaries, then the person's words, get two thirds of what is left, or all that the rest does not need.
+        rest = sum(more[index] for lower in kept[rank + 1:] for index in lower)
+        grants.update(zip(own, _water_fill([more[index] for index in own], max(spare * 2 // 3, spare - rest), None)))
+        spare = max(0, spare - sum(grants[index] for index in own))
+    lines, shortened, last = [], False, items[0][0] if items[0][0] == items[-1][0] else None
+    for index, grant in sorted(grants.items()):
+        day, _, text = items[index]
+        if day != last:
+            lines.append(f"[{day.isoformat()}]")
+            last = day
+        while (excess := _json_text_cost(text) + 2 - least[index] - grant) > 0:
+            text, shortened = text[:-excess], True
+        lines.append(text)
+    return "\n".join(lines), shortened, len(items) - len(grants)
 
 
-def _other_chats_note(others, named, unlisted):
-    def chats(counts):
-        return f"{len(counts)} other chat{'s' * (len(counts) != 1)} ({sum(counts)} message{'s' * (sum(counts) != 1)})"
+def _count_chats(counts):
+    return f"{len(counts)} other chat{'s' * (len(counts) != 1)} ({sum(counts)} message{'s' * (sum(counts) != 1)})"
 
-    counts = [chat["messages"] for chat in others.chats]
-    note = f"This window also has {chats(counts)} {others.owner}, newest first in other_chats." if counts else ""
+
+def _other_chats_note(others, counts, named, unlisted):
+    note = f"This window also has {_count_chats(counts)} {others.owner}, newest first in other_chats." if counts else ""
     if named:
         note += f" {named} without content: call the tool in load_rest to read {'it' if named == 1 else 'them'}."
     if unlisted:
         note += f" {unlisted} more did not fit" + (": ask for fewer days." if len(others.days) > 1 else ".")
     if others.unclear:
-        note += (f" Not listed: {chats(others.unclear)} from messengers or other apps. The store does not say whose "
+        note += (f" Not listed: {_count_chats(others.unclear)} from messengers or other apps. The store does not say whose "
                  f"{'it is' if len(others.unclear) == 1 else 'they are'}." + others.search)
     if others.cut:
-        note += " Not every other chat was read: ask once more, or for fewer days."
+        note += " Not every other chat was looked at: ask once more, or for fewer days."
     return (note + others.about).strip()
 
 
 def _add_other_chats(payload, others):
+    """Put the other chats into the room that the running chat's part leaves. That part keeps every character."""
     if others is None or not (others.chats or others.unclear or others.cut or others.about):
         return payload
-    result = json.loads(payload)
-    wanted = min(_OTHER_ROOM, _NOTE_ROOM + _CHAT_ROOM * len(others.chats))  # Also for the fixed sentence.
-    for section in reversed(result["sections"]):
-        excess = len(_encode_recent(result)) + wanted - result["char_limit"]
-        if excess > 0 and section["content"]:
-            section.update(content=section["content"][:-excess], content_truncated=True)
-            result["truncated"] = True
-    room = result["char_limit"] - len(_encode_recent(result)) - _NOTE_ROOM
-    shown = max(0, min(len(others.texts), room // _CHAT_ROOM))
-    entries = [dict(chat, content="", content_truncated=False) if index < shown else chat
-               for index, chat in enumerate(others.chats[:shown + _NAMED_CHATS])]
-    while entries and len(_encode_recent(entries)) > room:
-        entries.pop()
-    shares = _water_fill([_text_cost(items) for items, _ in others.texts[:shown]], max(0, room - len(_encode_recent(entries))), None)
-    for entry, (items, cut), share in zip(entries, others.texts, shares):
-        entry["content"], shortened = _fit_other_text(items, share)
-        entry["content_truncated"] = cut or shortened
-        result["truncated"] |= entry["content_truncated"]
-    named, unlisted = max(0, len(entries) - shown), len(others.chats) - len(entries)
+    result, entries = json.loads(payload), []
+    room = result["char_limit"] - len(payload) - _NOTE_ROOM
+    texts = [chat for chat in others.chats if chat.items][:max(0, room // _CHAT_ROOM)]
+    for chat in texts:
+        chat.entry.update(content="", content_truncated=False, left_out=len(chat.items) + chat.left_out)
+    for chat in others.chats:
+        entries.append(chat.entry)
+        if len(_encode_recent(entries)) > room or sum("content" not in entry for entry in entries) > _NAMED_CHATS:
+            entries.pop()
+            break
+    texts = texts[:sum("content" in entry for entry in entries)]
+    room -= len(_encode_recent(entries))
+    for chat, share in zip(texts, _water_fill([_text_cost(chat.items) for chat in texts], max(0, room), None)):
+        text, shortened, left_out = _fit_other_text(chat.items, share)
+        chat.entry.update(content=text, content_truncated=bool(chat.cut or shortened or left_out or chat.left_out),
+                          left_out=left_out + chat.left_out)
+        result["truncated"] |= chat.entry["content_truncated"]
+    named = sum("content" not in chat.entry and bool(chat.items or "summaries" not in chat.entry)
+                for chat in others.chats[:len(entries)])
+    counts, unlisted = [chat.entry["messages"] for chat in others.chats], len(others.chats) - len(entries)
     if "coverage" in result and (named or unlisted or others.unclear or others.cut):
         result["coverage"] = "incomplete"
         result["incomplete_reasons"].append("other_chats")
     first = {"incomplete": result.pop("incomplete")} if "incomplete" in result else {}
-    result = {**first, "other_chats_note": _other_chats_note(others, named, unlisted), **result, "other_chats": entries}
-    answer = _encode_recent(result)
-    return answer if len(answer) <= result["char_limit"] else payload
+    short = f"This window also has {_count_chats(counts + others.unclear)} that did not fit." if counts or others.unclear else ""
+    # The last two are for a running chat that leaves no room for more.
+    for note, shown in ((_other_chats_note(others, counts, named, unlisted), entries), (short or others.about.strip(), []), ("", [])):
+        answer = _encode_recent({**first, **({"other_chats_note": note} if note else {}), **result,
+                                 **({"other_chats": shown} if shown else {})})
+        if len(answer) <= result["char_limit"]:
+            return answer
+    return payload

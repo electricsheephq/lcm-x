@@ -101,7 +101,7 @@ def recent_parts(tmp_path, monkeypatch):
     dag = SummaryDAG(db_path)
     store = RollupStore(db_path)
     lifecycle = LifecycleStateStore(db_path)
-    config = LCMConfig(database_path=str(db_path), temporal_rollups_enabled=True)
+    config = LCMConfig(database_path=str(db_path), temporal_rollups_enabled=True, recent_other_chats=False)
     engine = SimpleNamespace(
         _dag=dag,
         _lifecycle=lifecycle,

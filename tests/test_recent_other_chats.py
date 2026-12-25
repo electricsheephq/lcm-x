@@ -2,6 +2,7 @@
 
 import json
 import re
+import sqlite3
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -99,17 +100,45 @@ def test_a_store_without_other_chats_keeps_its_answer(chats):
     assert "other_chats_note" not in chats.ask() and "other_chats" not in chats.ask("7d")
 
 
-def test_a_cut_read_is_said(chats, monkeypatch):
-    chats.say("old", "we fixed the heron pump")
-    chats.start()
+@pytest.mark.parametrize("viewer", [dict(), dict(key=DM, platform="telegram", sender=ONE), dict(key=GROUP, platform="telegram")])
+@pytest.mark.parametrize("error", [recent._RecentQueryDeadline, sqlite3.OperationalError, ValueError])
+def test_a_cut_read_is_said_and_calls_no_day_empty(chats, monkeypatch, viewer, error):
+    chats.say("old", "we fixed the heron pump", **viewer)
+    chats.start(**viewer)
 
     def cut(*args):
-        raise recent._RecentQueryDeadline
+        raise error
 
-    monkeypatch.setattr(recent, "_other_sessions", cut)
+    monkeypatch.setattr(recent, "_window_sessions", cut)
     answer = chats.ask("7d")
-    assert "Not every other chat was read" in answer["other_chats_note"]
-    assert answer["coverage"] == "incomplete" and "other_chats" in answer["incomplete_reasons"]
+    assert "Not every other chat was looked at" in answer["other_chats_note"]
+    assert answer["coverage"] == "incomplete" and answer["incomplete_reasons"] == ["other_chats"]
+    assert answer["empty_ranges"] == [] and [(item["days"], item["reason"]) for item in answer["unknown_ranges"]] == [(6, "other_chats")]
+
+
+@pytest.fixture
+def slow_clock(monkeypatch):
+    """Every look at the clock costs a millisecond, so half a second is over after 500 of them."""
+    ticks = iter(range(10**9))
+    monkeypatch.setattr(recent, "monotonic", lambda: next(ticks) / 1000)
+
+
+def test_a_cut_read_keeps_the_text_of_the_newest_chats(chats, slow_clock):
+    for n in range(6):
+        chats.say(f"old{n}", f"heronword{n}", *["filler"] * 90, at=NOON - timedelta(hours=2 * n))
+    chats.start()
+    answer = chats.ask()
+    assert "heronword0" in answer["other_chats"][0]["content"] and "heronword5" not in json.dumps(answer)
+    assert "Not every other chat was looked at" in answer["other_chats_note"]
+
+
+def test_the_search_for_later_stored_messages_leaves_time_for_the_chats(chats, slow_clock):
+    chats.engine._store._ensure_identity_anchor_schema()
+    chats.say("imported", *["old word"] * 600, at=NOON - timedelta(hours=11), stored=NOON + timedelta(hours=13))
+    chats.say("old", "we fixed the heron pump")
+    chats.start()
+    answer = chats.ask()
+    assert "we fixed the heron pump" in json.dumps(answer) and "Not every other chat was looked at" in answer["other_chats_note"]
 
 
 def test_many_chats_are_counted_and_only_some_named(chats):
@@ -183,6 +212,19 @@ def test_a_direct_chat_in_which_somebody_else_wrote_is_not_shown(chats):
     _never(chats, "othersecret", "myword")
 
 
+@pytest.mark.parametrize("before, viewer", [
+    (dict(key="agent:main:discord:dm:5", platform="discord"), dict(key=DM, platform="telegram", sender=ONE)),
+    (dict(key="agent:work:telegram:dm:1001", platform="telegram", sender=ONE), dict(key=DM, platform="telegram", sender=ONE)),
+    (dict(key="agent:main:slack:dm:T0AAA:G0BBB", platform="slack", sender="slack:U1"),
+     dict(key="agent:main:slack:dm:T0AAA:D0CCC", platform="slack", sender="slack:U1")),
+])
+def test_a_direct_chat_that_was_another_kind_of_chat_before_is_not_shown(chats, before, viewer):
+    chats.say("moved", "earliersecret", at=NOON - timedelta(days=30), **before)
+    chats.say("moved", "myword", **{**viewer, "key": viewer["key"] + ":55"})
+    chats.start(**viewer)
+    _never(chats, "earliersecret", "myword")
+
+
 VIEWERS = {
     "direct": dict(key=DM, platform="telegram", sender=ONE), "direct without a sender": dict(key=DM, platform="telegram"),
     "group": dict(key=GROUP, platform="telegram", sender=ONE), "thread": dict(key=GROUP + ":5", platform="telegram", sender=ONE),
@@ -208,6 +250,17 @@ def test_the_answer_is_the_same_byte_for_byte_with_and_without_somebody_elses_ch
     window = re.compile(r'"end": "[^"]*"')  # A running day ends now.
     assert [window.sub("", text) for text in after] == [window.sub("", text) for text in before]
     assert all("This covers this" in json.loads(text)["other_chats_note"] for text in after)
+
+
+@pytest.mark.parametrize("viewer", [VIEWERS["direct"], VIEWERS["group"]])
+def test_very_many_other_chats_do_not_use_up_the_time_of_a_messenger_chat(chats, slow_clock, viewer):
+    chats.start(**viewer)
+    chats.say("own", "ownword", **viewer)
+    before = chats.ask()
+    with chats.engine._store.connection as conn:
+        conn.executemany("INSERT INTO messages(session_id, source, conversation_id, role, content, timestamp) VALUES (?, 'cli', ?, 'user', 'x', ?)",
+                         ((f"desk{n}", f"desk{n}", NOON.timestamp()) for n in range(800)))
+    assert chats.ask() == before and _sessions(before) == ["own"]
 
 
 @pytest.mark.parametrize("platform", ["a2a", "bot_room"])
@@ -305,6 +358,27 @@ def test_helper_runs_and_ignored_sessions_are_not_chats(tmp_path):
     assert "helperword" not in json.dumps(answer) and "other_chats_note" not in answer
 
 
+@pytest.mark.parametrize("session", ["cron_7_20261224_0900", "lcm-sidecar:1", "bg_101500_aa11bb"])
+def test_a_helper_is_known_by_its_id_alone(chats, session):
+    chats.say(session, "helperword")
+    chats.start()
+    assert _sessions(chats.ask()) == []
+
+
+@pytest.mark.parametrize("platform", ["cron", "subagent"])
+def test_a_helper_is_known_by_its_platform_alone(chats, platform):
+    chats.say("run", "helperword", platform=platform)
+    chats.start()
+    assert "other_chats_note" not in chats.ask()
+
+
+def test_a_fork_is_a_chat(chats):
+    chats.say("branch", "heron")
+    chats.engine._store.record_session_lineage("branch", "old", source="x", child_role="fork")
+    chats.start()
+    assert _sessions(chats.ask()) == ["branch"]
+
+
 @pytest.mark.parametrize("session, platform", [("bg_101500_aa11bb", "cli"), ("cron_7_20261224_0900", "cron"), ("child", "subagent")])
 def test_a_helper_run_sees_no_chats(chats, session, platform):
     chats.say("old", "chatword")
@@ -371,62 +445,274 @@ def test_the_running_chat_keeps_its_own_part(chats):
     assert after["sections"] == before["sections"] and list(after)[0] == "other_chats_note"
 
 
-def test_a_full_running_chat_gives_up_room_to_name_the_others(chats):
-    chats.summary("new", "running words " * 4000, chats.say("new", "one", "two"))
+def _alone(chats, monkeypatch, *args, **kwargs):
+    """The answer as it would be if nothing looked for other chats."""
+    with monkeypatch.context() as patch:
+        patch.setattr(recent, "_read_other_chats", lambda *_: None)
+        return chats.ask(*args, **kwargs)
+
+
+@pytest.mark.parametrize("words", [4000, 2700, 1330, 1320, 1310, 1300, 1250])
+def test_the_running_chat_never_loses_a_character(tmp_path, monkeypatch, words):
+    chats = Chats(tmp_path, temporal_rollups_enabled=False)  # A background build would change the next answer.
+    chats.summary("new", "running words " * words, chats.say("new", "one", "two"))
     chats.start()
-    chats.say("old", "we fixed the heron pump")
-    answer = chats.ask()
-    assert _sessions(answer) == ["old"] and answer["sections"][0]["content"].startswith("running words") and answer["truncated"]
+    for n in range(4):
+        chats.say(f"old{n}", "we fixed the heron pump " * 40)
+    after = chats.ask()
+    assert after["sections"] == _alone(chats, monkeypatch)["sections"]
+    if words == 4000:
+        assert "other_chats" not in after
+    if words == 1250:
+        assert "4 other chats" in after["other_chats_note"]
 
 
-def test_long_messages_are_cut_and_the_persons_words_get_more(chats):
-    chats.say("old", *["mine " * 200, "theirs " * 1000] * 40)
+def test_no_day_of_a_full_running_chat_loses_text(tmp_path, monkeypatch):
+    chats = Chats(tmp_path, temporal_rollups_enabled=False)
+    for back in range(29):
+        at = NOON - timedelta(days=back)
+        chats.summary("new", f"day{back} " + "words " * 400, chats.say("new", "a", "b", at=at), at=at)
+    chats.start()
+    chats.say("old", "hi")
+    sections = chats.ask("30d", limit=30)["sections"]
+    assert len(sections) == 30 and sections == _alone(chats, monkeypatch, "30d", limit=30)["sections"]
+
+
+def test_long_messages_are_shortened_and_short_ones_stay_whole(chats):
+    chats.say("old", *["mine " * 20, "theirs " * 1000] * 40)
     chats.start()
     answer = chats.ask()
     chat = answer["other_chats"][0]
     assert chat["content_truncated"] and answer["truncated"]
     lines = chat["content"].split("\n")
-    assert len(lines) == 80 and len(lines[0]) > len(lines[1]) >= 80
+    assert len(lines) == 80 and lines[0].endswith("user: " + ("mine " * 20).strip()) and len(lines[1]) > 200 and chat["left_out"] == 0
+
+
+def test_the_persons_long_words_get_more_room_than_the_answers(chats):
+    chats.say("old", *["mine " * 200, "theirs " * 200] * 40)
+    chats.start()
+    lines = chats.ask()["other_chats"][0]["content"].split("\n")
+    assert len(lines) == 80 and len(lines[0]) > len(lines[1]) + 50
 
 
 def test_messages_left_out_are_said(chats):
     chats.say("old", *["tiny"] * 450)
     chats.start()
     chat = chats.ask()["other_chats"][0]
-    assert chat["messages"] == 450 and chat["content_truncated"]
+    assert chat["messages"] == 450 and chat["content_truncated"] and chat["left_out"] == 50
+    assert len(chat["content"].split("\n")) == 400
 
 
-def test_the_switch_leaves_the_sentence_and_the_calls(tmp_path, monkeypatch):
-    monkeypatch.setenv("LCM_RECENT_OTHER_CHATS", "false")
-    chats = Chats(tmp_path, recent_other_chats=LCMConfig.from_env().recent_other_chats)
-    chats.say("old", "we fixed the heron pump")
+def test_many_answers_are_shortened_and_thinned_but_never_all_gone(chats):
+    for n in range(5):
+        chats.say(f"old{n}", f"do it {n}", "then this", "and that", *[f"reply{m} " + "words " * 60 for m in range(57)],
+                  roles=("user",) * 3 + ("assistant",) * 57, at=NOON - timedelta(hours=2 * n))
+    chats.start()
+    for chat in chats.ask()["other_chats"]:
+        lines = chat["content"].split("\n")
+        assert sum(" user: " in line for line in lines) == 3 and chat["left_out"] == 60 - len(lines) and chat["content_truncated"]
+        assert len(chat["content"]) > 2000 and "reply56 " in lines[-1] and "reply0 " not in chat["content"]
+
+
+def test_summaries_outlive_short_words(chats):
+    for c in range(7):
+        for k in range(6):
+            at = NOON - timedelta(hours=8) + timedelta(minutes=30 * k + c)
+            chats.summary(f"old{c}", f"SUMMARY{k} " + "x " * 700, chats.say(f"old{c}", "a", "b", at=at), at=at)
+        chats.say(f"old{c}", *["ok", "long answer " * 40] * 30)
+    chats.start()
+    listed = chats.ask()["other_chats"]
+    assert len(listed) == 7
+    for chat in listed:
+        assert all(f"SUMMARY{k} x" in chat["content"] for k in range(6)) and " user: ok" in chat["content"] and " assistant: long" in chat["content"]
+
+
+def test_many_short_exchanges_keep_words_of_both_sides(chats):
+    for n in range(5):
+        chats.say(f"old{n}", *["what about this " * 6, "it is done " * 9] * 60, at=NOON - timedelta(hours=2 * n))
+    chats.start()
+    for chat in chats.ask()["other_chats"]:
+        assert chat["content"].count(" user: ") > 10 and chat["content"].count(" assistant: ") > 10
+
+
+def test_many_summaries_outlive_the_messages(chats):
+    for c in range(7):
+        for k in range(24):
+            at = NOON - timedelta(hours=11) + timedelta(minutes=20 * k + c)
+            chats.summary(f"old{c}", f"SUMMARY{k} " + "x " * 200, chats.say(f"old{c}", "a", "b", at=at), at=at)
+        chats.say(f"old{c}", *["my long word " * 20, "long answer " * 20] * 10)
+    chats.start()
+    for chat in chats.ask()["other_chats"]:
+        assert all(f"SUMMARY{k} x" in chat["content"] for k in range(24)) and chat["left_out"] > 5
+
+
+def test_a_text_of_several_days_says_which_day(chats):
+    for back in (0, 1, 2):
+        at = NOON - timedelta(days=back)
+        chats.summary("old", f"Work number {back}.", chats.say("old", "a", "b", at=at), at=at)
+        chats.say("talk", f"word {back}", at=at)
+    chats.start()
+    days = [(NOON - timedelta(days=back)).date().isoformat() for back in (0, 1, 2)]
+    talk, old = sorted(chats.ask("7d")["other_chats"], key=lambda chat: "Work" in chat["content"])
+    assert old["content"] == "\n".join(f"[{days[back]}]\nWork number {back}." for back in (2, 1, 0))
+    assert [line for line in talk["content"].split("\n") if line.startswith("[")] == [f"[{day}]" for day in reversed(days)]
+    assert "[" + days[0] not in json.dumps(chats.ask()["other_chats"])
+
+
+def test_tool_results_are_counted_and_a_chat_of_nothing_else_is_not_called_whole(chats):
+    chats.say("job", "{}", "{}", "{}", roles=("tool",))
+    chats.say("mixed", "heron", "done", "{}", roles=("user", "assistant", "tool"), at=NOON - timedelta(hours=1))
     chats.start()
     answer = chats.ask("7d")
-    assert "heron" not in json.dumps(answer) and _sessions(answer) == ["old"]
-    assert "1 without content: call the tool in load_rest to read it." in answer["other_chats_note"]
-    assert answer["coverage"] == "incomplete"
+    job, mixed = answer["other_chats"]
+    assert (job["messages"], job["tool_results"], mixed["messages"], mixed["tool_results"]) == (3, 3, 3, 1)
+    assert "content" not in job and "content_truncated" not in job and "heron" in mixed["content"]
+    assert "1 without content" in answer["other_chats_note"] and answer["coverage"] == "incomplete"
+
+
+def test_a_finished_session_says_that_its_summaries_are_in_the_sections(chats):
+    who = dict(key=DM, platform="telegram", sender=ONE)
+    chats.start("first", **who)
+    chats.summary("first", "The heron pump was repaired.", chats.say("first", "one", "two", **who))
+    chats.engine.on_session_end("first", [])
+    chats.start("second", **who)
+    answer = chats.ask()
+    chat = answer["other_chats"][0]
+    assert chat["summaries"] == "in sections" and "content" not in chat and "content_truncated" not in chat
+    assert "repaired" in json.dumps(answer["sections"]) and "without content" not in answer["other_chats_note"]
+
+
+def test_sessions_of_one_conversation_are_one_chat(chats):
+    who = dict(key=DM, platform="telegram", sender=ONE)
+    for n in range(6):
+        chats.say(f"part{n}", f"word{n}", at=NOON - timedelta(hours=n), **who)
+    chats.start(**who)
+    answer = chats.ask()
+    (chat,) = answer["other_chats"]
+    assert "1 other chat (6 messages) of this person" in answer["other_chats_note"]
+    assert all(f"word{n}" in chat["content"] for n in range(6))
+    assert [call["session_id"] for call in chat["load_rest"]] == ["part0", "part1", "part2", "part3"] and chat["load_rest_more_sessions"] == 2
+
+
+def test_a_chat_that_a_compaction_split_is_one_chat(chats):
+    ids = chats.say("seg1", "rawone", "rawtwo")
+    chats.say("seg2", "later", at=NOON + timedelta(hours=1))
+    chats.summary("seg2", "The heron pump was repaired.", ids)
+    chats.engine._store.write_metadata_json(["rotation_predecessor_session:seg2"], json.dumps("seg1"))
+    chats.start()
+    answer = chats.ask()
+    assert "1 other chat (3 messages)" in answer["other_chats_note"] and "rawone" not in json.dumps(answer)
+    assert json.dumps(answer).count("The heron pump was repaired.") == 1
+
+
+def test_the_earlier_part_of_the_running_chat_is_not_another_chat(chats):
+    chats.say("before", "heron")
+    chats.engine._store.write_metadata_json(["rotation_predecessor_session:new"], json.dumps("before"))
+    chats.start()
+    assert _sessions(chats.ask()) == []
+
+
+@pytest.mark.parametrize("who", [dict(), dict(key=DM, platform="telegram")])
+def test_what_a_branch_copied_counts_once_on_the_day_it_was_said(chats, who):
+    now = datetime.now(timezone.utc)
+    if now.hour == 0 and now.minute < 10:
+        pytest.skip("the branch would be made yesterday")
+    with sqlite3.connect(chats.path / "state.db") as host:
+        host.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, parent_session_id TEXT, source TEXT, model_config TEXT)")
+        host.executemany("INSERT INTO sessions VALUES (?, ?, 'cli', ?)", [
+            ("first", None, "not json"), ("branch", "first", json.dumps({"_branched_from": "first"}))])
+    chats.engine._store._ensure_identity_anchor_schema()
+    chats.say("first", "old question", "old answer", **who)
+    copied = chats.say("branch", "old question", "old answer", at=NOON, stored=now - timedelta(minutes=8), **who)
+    with chats.engine._store.connection as conn:  # Hermes hands over only the person's messages with their time.
+        conn.execute("UPDATE messages SET observed_at = NULL WHERE store_id = ?", (copied[1],))
+    chats.say("branch", "new question", "new answer", at=now - timedelta(minutes=5), **who)
+    chats.start(**who)
+    today, yesterday = chats.ask("today"), chats.ask()
+    assert "old question" not in json.dumps(today) and "old answer" not in json.dumps(today) and "new answer" in json.dumps(today) and "(2 messages)" in today["other_chats_note"]
+    assert "1 other chat (2 messages)" in yesterday["other_chats_note"]
+    assert (json.dumps(yesterday).count("old question"), json.dumps(yesterday).count("old answer")) == (1, 1)
+
+
+def test_the_switch_brings_back_the_answer_and_the_cost_of_before(tmp_path, monkeypatch):
+    monkeypatch.setenv("LCM_RECENT_OTHER_CHATS", "false")
+    chats = Chats(tmp_path, recent_other_chats=LCMConfig.from_env().recent_other_chats)
+    chats.start()
+
+    def ask():
+        seen = []
+        chats.engine._dag.connection.set_trace_callback(seen.append)
+        answer = chats.ask("7d")
+        chats.engine._dag.connection.set_trace_callback(None)
+        return {**answer, "window": answer["window"]["start"]}, len(seen)
+
+    before = ask()
+    chats.say("old", "we fixed the heron pump")
+    assert ask() == before and "other_chats_note" not in before[0]
+
+
+def test_an_answer_for_lcm_retrieve_has_no_other_chats(chats):
+    chats.say("old", "we fixed the heron pump")
+    chats.start()
+    answer = json.loads(tools.lcm_recent({"period": "yesterday"}, engine=chats.engine, require_summary_leads=True))
+    assert "other_chats" not in answer and "other_chats_note" not in answer
 
 
 def test_local_days_decide_which_day_a_message_belongs_to(tmp_path):
     chats = Chats(tmp_path, local_days=True, summary_time_zone="Asia/Tokyo")
-    tokyo_midnight = datetime.now(ZoneInfo("Asia/Tokyo")).replace(
-        hour=0, minute=0, second=0, microsecond=0)
-    chats.say("late", "heron", at=tokyo_midnight - timedelta(minutes=30))
-    chats.say("early", "otter", at=tokyo_midnight - timedelta(days=1, minutes=30))
+    midnight = datetime.now(ZoneInfo("Asia/Tokyo")).replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=1)
+    chats.say("before", "otter", at=midnight - timedelta(minutes=30))
+    chats.say("after", "heron", at=midnight + timedelta(minutes=30))
     chats.start()
-    assert _sessions(chats.ask()) == ["late"]
+    assert _sessions(chats.ask()) == ["after"]
 
 
-def test_no_query_scans_the_messages(chats):
+@pytest.mark.parametrize("viewer", [dict(), dict(key=DM, platform="telegram", sender=ONE), dict(key=GROUP, platform="telegram")])
+def test_no_query_scans_the_messages(chats, viewer):
+    chats.engine._store._ensure_identity_anchor_schema()
     for n in range(30):
-        chats.say(f"old{n}", "word", key=DM if n % 2 else None, platform="telegram" if n % 2 else "cli", sender=ONE if n % 2 else None)
-    chats.start()
+        chats.say(f"old{n}", "word", stored=NOON + timedelta(hours=13) if n % 3 else None, **(viewer if n % 2 else {}))
+    chats.start(**viewer)
     conn, seen = chats.engine._dag.connection, []
     conn.set_trace_callback(seen.append)
-    chats.ask()
-    chats.ask("30d")
+    for period in ("yesterday", "30d", f"month:{NOON:%Y-%m}"):
+        chats.ask(period)
     conn.set_trace_callback(None)
     plans = [row[3] for sql in dict.fromkeys(seen) if sql.lstrip().startswith(("SELECT", "WITH"))
              for row in conn.execute("EXPLAIN QUERY PLAN " + sql)]
-    assert any("idx_msg_session_ts" in plan for plan in plans)
+    for index in ("idx_msg_session_ts", "idx_msg_conversation_observed (conversation_id=? AND observed_at>? AND observed_at<?"):
+        assert any(index in plan for plan in plans)
     assert not [plan for plan in plans if plan.startswith("SCAN") and "messages" in plan]
+
+
+def _steps(chats, period):
+    ticks, conn = [], chats.engine._dag.connection
+    conn.set_progress_handler(lambda: ticks.append(1) and 0, 1000)
+    answer = chats.ask(period)
+    conn.set_progress_handler(None, 0)
+    return len(ticks), answer
+
+
+def _fill(chats, session, count, start):
+    with chats.engine._store.connection as conn:
+        conn.executemany("INSERT INTO messages(session_id, source, conversation_id, role, content, timestamp, ingested_at, observed_at) "
+                         "VALUES (?, 'cli', ?, 'user', 'word', ?, ?, ?)", ((session, session, *(start.timestamp() + n,) * 3) for n in range(count)))
+
+
+def test_somebody_elses_long_chat_costs_a_direct_chat_nothing(chats):
+    _fill(chats, "desk", 30_000, NOON - timedelta(days=60))
+    chats.say("desk", "one word yesterday")
+    chats.say("mine", "myword", key=DM, platform="telegram", sender=ONE)
+    chats.start(key=DM, platform="telegram", sender=ONE)
+    steps, answer = _steps(chats, "yesterday")
+    assert _sessions(answer) == ["mine"] and steps < 100
+
+
+def test_one_later_stored_message_does_not_open_its_whole_session(chats):
+    chats.engine._store._ensure_identity_anchor_schema()
+    day = NOON - timedelta(days=60)
+    chats.say("long", "said at night", at=day, stored=day + timedelta(hours=13))
+    _fill(chats, "long", 30_000, day + timedelta(days=1))
+    chats.start()
+    steps, answer = _steps(chats, f"date:{day.date()}")
+    assert "said at night" in json.dumps(answer) and answer["other_chats"][0]["messages"] == 1 and steps < 100

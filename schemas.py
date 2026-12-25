@@ -956,11 +956,12 @@ LCM_RECENT = {
         "Read recent conversation history composed by UTC day. Closed days may use ready rollups. "
         "The open day uses summaries and uncovered message handles. Newly composed sections name their "
         "input in source. Carried legacy rollup sections have kind, period_kind and period_start instead. "
-        "Coverage reports probe completeness, and ranges identify verified empty days or days without a "
+        "Coverage reports probe completeness, and ranges identify empty days or days without a "
         "coverage result. When uncovered.load_rest is present, call the named tool with those values, "
         "and follow next_cursor, to read the rest. "
         "other_chats brings the person's other chats of the period, so this also answers in a new chat; "
-        "read one without content, or with cut content, with its load_rest. "
+        "other_chats_note says which chats were looked at, and an empty day means none only there. "
+        "Read a chat without content, or with cut content, with its load_rest. "
         "If the answer has `incomplete`, some days were not read: ask once more, or for fewer days. "
         "If it is cut off again, tell the person which days are missing."
     ),
@@ -978,7 +979,7 @@ LCM_RECENT = {
             "scope": {
                 "type": "string",
                 "enum": ["conversation"],
-                "description": "Use the active conversation. Cross-session rollups are future work.",
+                "description": "The only value is conversation.",
                 "default": "conversation",
             },
             "limit": {

@@ -204,7 +204,7 @@ stored-time content already found.
 A deadline during the stored-time pass reports `deadline` in `incomplete_reasons`,
 and dates already read but not yet event-checked read `uncertain`. A deadline
 during the event-time checks reports `uncertain` only.
-A complete legacy response retains its bytes.
+A complete legacy response retains its bytes, apart from what is added about other chats.
 A composed response also carries the legacy rollup sections unchanged (with `kind`,
 `period_kind` and `period_start` instead of `period` and `source`). When a
 composed section serves the same ready rollup, for example with an uncovered tail,
@@ -241,27 +241,47 @@ plain date for both bounds to search the whole day.
 
 When chats besides the running one hold messages of the window, the answer starts with `other_chats_note`,
 which says how many chats and messages. `other_chats` lists them, newest first, each with `platform`, `start`,
-`end`, `messages` and a `load_rest` call that reads it. Such a day is not in `empty_ranges`. `coverage` is
-`incomplete`, with the reason `other_chats`, while a chat stands there without content, does not fit, or was not read.
-`content` holds what a chat has for the window: its ready day texts or its summaries, then the messages they do
-not cover, as `#<store_id> user: ...`. Open one with `lcm_expand(store_id=...)`. Long texts are cut
-(`content_truncated`), the answers before the person's own words. The running chat's sections stay as they are;
-the other chats use the room left in the same 20,000 characters. A running chat that fills them gives up at
-most 2,000, enough to name the others. `limit` counts only the running chat's sections.
-`LCM_RECENT_OTHER_CHATS=false` leaves `content` out.
+`end`, `messages`, how many of these are `tool_results`, and `load_rest`, the calls that read it (one for each of its
+newest four sessions; `load_rest_more_sessions` counts the others). The sessions of one conversation are one chat. What
+Hermes' `/branch` copied counts once, in the first chat, on the day it was said. A day of such a chat is not in
+`empty_ranges`. `coverage` is `incomplete`, with the reason `other_chats`, while a chat stands there without content, does
+not fit, or was not read. If the time was over before all chats were looked at, the days without messages so far are in
+`unknown_ranges` with the reason `other_chats`.
+
+`content` holds what a chat has for the window: for each day its ready day text or its summaries, then the messages they
+do not cover, as `#<store_id> user: ...`. Open one with `lcm_expand(store_id=...)`. A text of more than one day has a line
+`[YYYY-MM-DD]` before each day. Tool results are not in it. Long texts are shortened first, the agent's answers
+most; if that is not enough, single messages are left out, the oldest first, and `left_out` says how many. Both set `content_truncated`. A chat without
+`content` has nothing but tool results there, or no room was left. `summaries: "in sections"` means that the running
+chat's `sections` have its summaries, because it is that chat's last finished session.
+
+The running chat's sections keep every character; the other chats use the room left in the same 20,000 characters. If
+less than about 800 are left, the note says only that they did not fit; an answer that is full to the last characters
+says nothing about them. `limit` counts only the running chat's
+sections. `LCM_RECENT_OTHER_CHATS=false` brings back the answer and the cost of before: `lcm_recent` reads the running chat
+only and says nothing about others.
 
 Whose chats count:
 
-- From a group, a channel or a thread: earlier sessions of that same conversation only.
-- From a direct chat of a messenger: sessions in which the same recorded sender wrote. If no sender is
-  recorded, or more than one is: the same conversation only.
-- From a local chat (command line, Desktop): the other local chats of the store.
-- Between messenger and local chats only when every messenger chat of the store is a direct chat with one
-  and the same recorded sender.
+- At the computer (command line, Desktop): all other local chats of the store. Of the chats from messengers and
+  other apps the note says only how many the store holds for the period, that it does not know whose they are, and
+  the `lcm_grep` call that searches them.
+- In a direct chat of a messenger: other direct chats there in which only the same recorded sender wrote, and earlier
+  sessions of the same conversation. Not a group or a thread, even if this person wrote in it.
+- Everywhere else, that conversation only: a group, a channel, a thread, a hosted room, another agent's question, an
+  app LCM-X does not know, and a direct chat without a recorded sender or with two of them.
 
-Scheduled jobs, subagents, `/background` runs, other Hermes profiles and sessions on the ignore or stateless
-lists never count. When the store does not say whether a chat belongs to this person, `other_chats_note` gives
-only its number and its message count.
+In the last two cases the note says in one fixed sentence what the answer covers, and nothing about any other chat. A day
+in `empty_ranges`, and `coverage`, then speak only of the chats looked at.
+
+Scheduled jobs, subagents, `/background` runs and sessions on the ignore or stateless lists never count.
+
+Known limits:
+
+- The computer chats and the messenger chats of one person are not joined: nothing in the store proves that they are one person.
+- A chat kept under another profile's name does not count, not even your own from before the profile was renamed. Chats
+  stored without a profile (older command-line chats, editor sessions) are seen from every profile that shares the store.
+- A scheduled run, or one started with `--source tool`, that carries a local platform counts as a local chat.
 
 ## Exact evidence and computation
 
