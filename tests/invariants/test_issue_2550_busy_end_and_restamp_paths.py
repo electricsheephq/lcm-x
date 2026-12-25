@@ -1,23 +1,24 @@
-"""#2550 stays open on two more paths: a turn-0 tool call with inline-argument content, and its result, are stored again.
+"""#2550, two paths: a turn-0 tool call with inline-argument content, and its result, are stored once.
 
 Both paths need an inline-argument shape in turn 0's tool call (line-wrapped base64 in a file body, or a JSON-escaped
-`data:` URI key), and both store the unchanged call and its unchanged result a second time.
+`data:` URI key), and both stored the unchanged call and its unchanged result a second time. The cause was one: the
+payload went back into the JSON arguments unquoted, so the stored call was not recognised (#2890).
 
 Path 1, a busy session end. A session end hits SQLITE_BUSY on the store's ingest admission (and, for the
 before-append shape, on the session-count read), so the end runs its frozen read-only re-run. That re-run has no
-ingest-ledger attempt, so the ledger's cold cursor is skipped; reconcile's stored-tail compare fails on the
-inline-argument call, the cursor falls to 0, and the call and result are stored again. It is reached after a restart
+ingest-ledger attempt, so the ledger's cold cursor is skipped; reconcile's stored-tail compare failed on the
+inline-argument call, the cursor fell to 0, and the call and result were stored again. It is reached after a restart
 with no stamp, or with the host re-presenting the first user row with a changed timestamp or message_uid.
 
 Path 2, no busy end: the host re-presents the first user row with a changed timestamp or message_uid, then the
 binding is cut (another session's start and back, a profile rebind, or a restart), then the same view is presented
 again. The stamp breaks the ledger's contiguous proof at row 0, reconcile falls to cursor 0, and the whole-segment
-rule (#2191) drops the recognised result because the call is unrecognised, so both are stored again. Later
-presentations do not remove the second copy.
+rule (#2191) dropped the recognised result because the call was unrecognised, so both were stored again. Later
+presentations did not remove the second copy.
 
-These strict xfails pin both duplicates; a fix flips them. The controls, which pass today, run the same events with
-plain tool arguments, without the stamp, without the busy fault, or without the binding cut. The re-stamped user row
-may be stored as a new occurrence by design (#1179, #2720), so it is never asserted. Only real entry points are used
+The controls run the same events with plain tool arguments, without the stamp, without the busy fault, or without the
+binding cut. The re-stamped user row may be stored as a new occurrence by design (#1179, #2720), so it is never
+asserted. Only real entry points are used
 (ingest, on_session_end, on_session_start, shutdown and the exit flush hook), plus storage calls monkeypatched to raise
 sqlite3.OperationalError('database is locked'). No private engine state is set.
 """
@@ -35,19 +36,8 @@ from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
 from tests.harness.engine import make_engine
 
-_PIN_BUSY = pytest.mark.xfail(
-    strict=True, raises=AssertionError,
-    reason="#2550: a busy end's frozen read-only re-run skips the ledger, so the inline-argument call and result "
-           "are stored again",
-)
-_PIN_RESTAMP = pytest.mark.xfail(
-    strict=True, raises=AssertionError,
-    reason="#2550: a re-stamped first user row plus a binding cut stores the inline-argument call and result again",
-)
-
 
 def _require(condition, what):
-    # Setup checks raise pytest's Failed, never AssertionError, so the strict xfails cannot absorb them.
     if not condition:
         pytest.fail(f"setup: {what}")
 
@@ -251,11 +241,10 @@ BUSY_CONTROLS = [
 
 
 @pytest.mark.parametrize("env", ENVS, indirect=True)
-@pytest.mark.parametrize("scenario,shape,stamp", [pytest.param(*case, marks=_PIN_BUSY) for case in BUSY_CASES])
+@pytest.mark.parametrize("scenario,shape,stamp", BUSY_CASES)
 def test_inline_call_stored_once_after_busy_end(env, tmp_path, monkeypatch, scenario, shape, stamp):
     """Correct engine: the turn-0 tool call and its result are each stored once."""
     results, calls, summary = _run_busy(tmp_path, monkeypatch, scenario, shape, stamp)
-    # A missing row must fail loudly, never be absorbed by a strict xfail that expects the duplicate.
     _require(results >= 1 and calls >= 1, f"turn 0's call and result are each stored at least once: {summary}")
     assert (results, calls) == (1, 1), summary
 
@@ -382,7 +371,7 @@ RESTAMP_CONTROLS = [
 
 @pytest.mark.parametrize("uid_mode", UID_MODES)
 @pytest.mark.parametrize("shape,stamp,cut,present",
-                         [pytest.param(*c, marks=_PIN_RESTAMP, id="-".join(map(str, c))) for c in RESTAMP_CASES])
+                         [pytest.param(*c, id="-".join(map(str, c))) for c in RESTAMP_CASES])
 def test_restamp_cut_call_and_result_stored_once(tmp_path, monkeypatch, shape, stamp, cut, present, uid_mode):
     """Correct engine: the reply, the unchanged call and the unchanged result are each stored once."""
     rows, recon = _run_restamp(tmp_path, monkeypatch, shape=shape, stamp=stamp, cut=cut, present=present,
@@ -400,12 +389,10 @@ def test_control_restamp_cut_call_and_result_stored_once(tmp_path, monkeypatch, 
     _assert_once(rows, recon)
 
 
-@_PIN_RESTAMP
 @pytest.mark.parametrize("repeat_stamp", [False, True], ids=["plain-followups", "second-stamp-and-cut"])
 def test_restamp_cut_later_presentations_store_call_and_result_once(tmp_path, monkeypatch, repeat_stamp):
     """After the forcing sequence, later real presentations (ingest, an optional second stamp and cut, a restart and
-    an end). Correct engine: the call and result are each stored once at the end; today nothing later removes the
-    second copy, and a second stamp plus cut adds another."""
+    an end). The call and result are each stored once at the end."""
     home = _restamp_env(tmp_path, monkeypatch)
     made = []
     try:
@@ -420,7 +407,7 @@ def test_restamp_cut_later_presentations_store_call_and_result_once(tmp_path, mo
         _bind(engine, "parent")
         engine.ingest(copy.deepcopy(view))
         first = len(engine._store.get_session_messages("parent"))
-        # 7 today (re-stamped user row plus a second call and result); a fix stores fewer. Reported, not required.
+        # Reported, not required: the re-stamped user row may be stored as a new occurrence.
         _require(first >= 4, f"the re-presentation kept turn 0's rows (stored={first})")
         view.append({"role": "assistant", "content": "parent-final", "timestamp": 5.0, "message_uid": "parent-0-4"})
         engine.ingest(copy.deepcopy(view))
