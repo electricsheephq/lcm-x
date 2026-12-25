@@ -16,8 +16,11 @@ def test_each_leftover_is_named_and_reaches_no_later_test(tmp_path):
                          cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)
     left = re.findall(r"ERROR at teardown of (\w+) _+\n(?:.*\n)*?leftover_guard_cases\.py left replaced: (.+?)\. A test", run.stdout)
     assert dict(left) == {
-        "test_leaves_a_function": "hermes_lcm.embedding_provider.probe_provider_availability",
+        "test_leaves_a_function": "hermes_lcm.command.resolve_provider, "
+                                  "hermes_lcm.embedding_provider.probe_provider_availability",
+        "test_leaves_none": "hermes_lcm.embedding_provider.probe_provider_availability",
         "test_leaves_a_method": "hermes_lcm.engine.LCMEngine.shutdown",
+        "test_after_it_no_engine_is_registered": "hermes_lcm.engine_registry.use_cold_lcm_engine",  # by the file
         "test_undone_last": "hermes_lcm.embedding_maintenance.start_local_model_prepare",
     }, run.stdout
-    assert "7 passed, 3 errors" in run.stdout and "FAILED" not in run.stdout, run.stdout
+    assert "9 passed, 5 errors" in run.stdout and "FAILED" not in run.stdout, run.stdout

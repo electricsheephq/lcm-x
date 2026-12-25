@@ -17,13 +17,27 @@ def replaced_for_the_file():
         yield
 
 
+@pytest.fixture(scope="module", autouse=True)
+def left_by_the_file():
+    engine_registry.use_cold_lcm_engine = None
+
+
 def test_leaves_a_function(replaced_for_the_file):
     embedding_provider.probe_provider_availability = lambda config: {}
+    command.resolve_provider = lambda config: None
 
 
 def test_after_it_the_function_is_back():
     assert embedding_provider.probe_provider_availability is ORIGINAL
     assert command.resolve_provider is None  # a fixture of the whole file keeps its replacement
+
+
+def test_leaves_none():
+    embedding_provider.probe_provider_availability = None
+
+
+def test_after_none_the_function_is_back():
+    assert embedding_provider.probe_provider_availability is ORIGINAL
 
 
 def test_leaves_a_method(monkeypatch):

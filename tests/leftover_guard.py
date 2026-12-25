@@ -49,10 +49,10 @@ def nothing_left_behind(file):
             registry.pop(key, None)
     left = []
     for i, value in _replaced().items():
-        if before.get(i) is not value:
+        if i not in before or before[i] is not value:  # None is a replacement as well
             _, owner, name, original = _ORIGINALS[i]
             left.append(f"{owner.__module__}.{owner.__qualname__}.{name}" if isinstance(owner, type) else f"{owner.__name__}.{name}")
             setattr(owner, name, before.get(i, original))
     if left:
-        pytest.fail(f"{file} left replaced: {', '.join(left)}. A test must undo its replacement; one with monkeypatch of "
+        pytest.fail(f"{file} left replaced: {', '.join(sorted(left))}. A test must undo its replacement; one with monkeypatch of "
                     "something that conftest.py also replaces puts conftest.py's stand-in back.", pytrace=False)
