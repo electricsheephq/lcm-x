@@ -33,7 +33,7 @@ backups include an existing `<database filename>.records` as `<backup filename>.
 restore both together. Recorder snapshots exclude records. See
 [the records container](https://github.com/electricsheephq/lcm-x/blob/main/docs/records.md).
 
-If optional slash commands are enabled, `/lcm status` and `/lcm doctor` expose the corresponding operator views.
+The user can type `/lcm status`, `/lcm map` and `/lcm doctor` for the corresponding views: in a chat app a short form, in Hermes' terminal or desktop app the full one. The other `/lcm` commands are locked until the operator sets `LCM_ENABLE_SLASH_COMMAND=1`.
 
 From the first missing-lineage refusal, `compaction stuck` shows the streak, when it began and how many tokens are waiting, when those details are available.
 
