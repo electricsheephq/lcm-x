@@ -289,8 +289,26 @@ def test_known_head_copy_original_is_reachable(reader):
     others = {append(engine, DAY + timedelta(seconds=i)) for i in range(3, 6)}
     _, result = read(engine)
     block = section(result)["uncovered"]
-    assert block["count"] == 5
+    assert block["count"] == 4
     assert follow(engine, block)[0] == others | {original}
+
+
+@pytest.mark.parametrize("messages", [3, 4])
+def test_a_stored_summary_head_is_not_counted(reader, messages):
+    engine, _ = reader
+    _, node = leaf(engine, DAY - timedelta(days=1))
+    text = f"[Recent Summary (d0, node {node})]\ncovered message summary\n[Expand for details: node link]"
+    copy_id = append(engine, DAY, content=text)
+    with engine._store.connection as conn:
+        conn.execute("INSERT INTO message_relations(store_id,kind) VALUES (?,'generated_unproven')", (copy_id,))
+    ids = {append(engine, DAY + timedelta(seconds=i)) for i in range(1, messages + 1)}
+    _, result = read(engine)
+    day = section(result)
+    assert day["uncovered"]["count"] == messages and day["omitted"] == messages - 3
+    if messages == 3:
+        assert "load_rest" not in day["uncovered"] and set(day["uncovered"]["store_ids"]) == ids
+    else:
+        assert follow(engine, day["uncovered"])[0] == ids
 
 
 def _populate_window(engine, days, summary):

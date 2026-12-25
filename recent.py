@@ -30,6 +30,7 @@ from .day_sources import (
     mixed_day_replays,
     observed_rows_by_day,
 )
+from .head_copy import known_head_copy_ids
 from .lifecycle_state import LifecycleStateStore
 from .rollup_periods import (
     CoverageNode,
@@ -836,6 +837,14 @@ def _guard_recent_days(conn, days, family, engine, conversation_id, calendar=UTC
         _mark_guard_uncertain(days[next_day:], cut=not missing_schema(exc))
 
 
+def _leave_out_head_copies(conn, days):
+    """Stored copies of the summary head are no messages of the person; lcm_load_session leaves them out, too."""
+    copies = known_head_copy_ids(conn, store_ids=[pair[0] for day in days for pair in (*day.raw.uncovered, *day.late)])
+    for day in days if copies else ():
+        day.late = tuple(pair for pair in day.late if pair[0] not in copies)
+        day.raw = replace(day.raw, uncovered=tuple(pair for pair in day.raw.uncovered if pair[0] not in copies))
+
+
 def _rollup_interval(row, calendar):
     return calendar.bounds(row["period_kind"], date.fromisoformat(row["period_start"]))
 
@@ -1064,6 +1073,8 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                         write_probes_complete = True
                         if event_time_dates:
                             _guard_recent_days(queries, days, family, engine, conversation_id, calendar)
+                        _leave_out_head_copies(queries, days)
+                        if event_time_dates:
                             legacy_bytes = _name_late_messages(
                                 queries, legacy, legacy_bytes, days, event_time_dates, calendar)
                         queries.check_deadline()
