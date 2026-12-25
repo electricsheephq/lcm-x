@@ -380,7 +380,7 @@ def test_a_key_in_the_text_that_hermes_added_behind_a_picture(tmp_path, later, r
         if not restart:
             turn(engine, shown, *TALK[:2])
     with opened(tmp_path, sensitive_patterns_enabled=True, **SMALL) as engine:
-        messages = turn(engine, shown, *TALK)
+        turn(engine, shown, *TALK)
         own = [r["store_id"] for r in engine._store.get_session_messages("S", limit=100) if "/m/1.png" in r["content"]]
         assert len(own) == 2 and "LCM sensitive" in stored(engine)[own[1] - 1] and "sk-proj" not in str(stored(engine))
 
@@ -444,7 +444,7 @@ def test_a_store_from_before_with_a_quoted_mark_goes_on_without_second_rows(tmp_
     """An older version took a text that quotes a mark for the file, in the proof of its last compaction too. The first start
     after an update still accepts that proof. Hermes hands the replies of a saved chat over without a time."""
     with monkeypatch.context() as older:
-        older.setattr(reconcile, "_is_standalone_externalized_placeholder", lambda text: True)
+        older.setattr(reconcile, "_mark_stands_alone", lambda text: True)
         older.setattr(IdentityAnchorMixin, "_identity_anchor_media_row", lambda *args: None)
         payload = CompactionMixin._compress_commit_proof_payload
         older.setattr(CompactionMixin, "_compress_commit_proof_payload",
