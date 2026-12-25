@@ -224,7 +224,8 @@ those turns never reach the database file. A plugin-only rollback to v0.24.5
 or later is supported only when survival fits have not projected rows and the
 projection count is known. For a store whose survival fits projected rows, or
 whose projection count is unknown, a plugin-only rollback needs v0.27.0 or later.
-Check `/lcm doctor`'s `survival_fit` entry: a positive or unknown `projected_count`,
+Check the `survival_fit` entry of `/lcm doctor` in Hermes' terminal or desktop
+app (the short form in chats leaves the counts out): a positive or unknown `projected_count`,
 or `count_lost`, requires that floor. This entry is history and does not change
 the doctor's status. The `lcm_doctor` tool returns the record in its top-level
 `survival_fit` field, or null when no fit is recorded; it is outside `checks`
@@ -637,8 +638,8 @@ with the same ending (`a.db-wal` becomes `lcm.db-wal`), as
 describes.
 
 Malformed boolean, integer, or float values in the uniform `LCM_*` field loader
-keep the default and appear in `config_source_warnings` in `lcm_status` JSON,
-`/lcm status`, and the `lcm_doctor` configuration check. For example,
+keep the default and appear in `config_source_warnings` in `lcm_status` JSON, in
+`/lcm status` in Hermes' terminal or desktop app, and in the `lcm_doctor` configuration check. For example,
 `LCM_SURVIVAL_FIT=flase` keeps `true` and reports the key, a representation of the
 raw value limited to 40 characters, and the value used. Empty or whitespace-only
 values in that loader keep the default without a warning.
@@ -697,7 +698,7 @@ Useful environment variables:
 | `LCM_BACKGROUND_LEAF_PREP_ENABLED` | `false` | #787 slice 1: after each turn, summarise the oldest raw backlog above the frontier off-turn (never the fresh tail) once the host count passes P = threshold − 0.15 × window. A stored preserved objective or task list can be included inside a leaf. If it would start the next leaf, preparation stops there. At the threshold crossing, publish matching prepared leaves with no model call. `/compress <topic>` asks the model itself; prepared summaries that still fit afterwards wait for the next compaction without a topic. If the host view implies different coverage, the mismatch ends promotion and foreground compaction resumes. The default low water is L = threshold − max(2 × chunk, 0.1 × window). During automatic threshold sweeps, preparation aims at a positive depth target below L. Promotion uses the active depth target when set and L otherwise. Prepared leaves are in memory only. Off on windows where P ≤ 0.30 × window or L ≤ 0, when `auxiliary.compression.max_concurrency` is 1, and while ignore-message patterns are set. `/lcm status` reports `background_leaf_prep` counters while on |
 | `LCM_BACKGROUND_LEAF_PREP_MAX_CALLS` | `8` | The background preparation's own spend guard: summariser calls per window (it also waits while the foreground guard has fewer than 2 calls left, and uses its own `prep:` circuit keys). At the limit preparation holds back and starts no backoff (#3443): the held job returns, and once the oldest call has left the window the next job can prepare again (the other admission checks still apply), so an idle session prepares nothing until its next turn. The `lcm_status` tool counts each job it holds back as `held_by_spend_guard` (under `background_leaf_prep`), and one INFO line per window says it is holding back. When a chat's prepared leaves are refused or passed over twice in a row, one leaf at a time is prepared for it until one is used (`brake_trips`) |
 | `LCM_BACKGROUND_LEAF_PREP_WINDOW_S` | `600` | The window of that guard, in seconds |
-| `LCM_BACKGROUND_MERGE_PREP_ENABLED` | `false` | With leaf preparation enabled, the worker prepares merges after the leaf step, even when the leaf level rule prepares no leaves. Merges use at most half the shared call window, a merge call needs more than half of the limit left and at least two calls, so a limit of 1 allows none. A last-resort merge result is retried only after the sources or summary route change. Turn ends plan merges only when they already enqueue a preparation job. With both switches on, a threshold sweep promotes prepared leaves and publishes matching prepared merges without a call. If the prefix started over the cap and remains over it, the sweep runs foreground merges first and reserves time for one leaf. Otherwise it writes foreground leaves first and merges with the remaining budget. The merge counters appear in `/lcm status` when background leaf preparation is enabled |
+| `LCM_BACKGROUND_MERGE_PREP_ENABLED` | `false` | With leaf preparation enabled, the worker prepares merges after the leaf step, even when the leaf level rule prepares no leaves. Merges use at most half the shared call window, a merge call needs more than half of the limit left and at least two calls, so a limit of 1 allows none. That changes with a depth target once the prepared leaves are enough for the next compaction: due merges then go before further leaves and may use every call left in the window. A last-resort merge result is retried only after the sources or summary route change. Turn ends plan merges only when they already enqueue a preparation job. With both switches on, a threshold sweep promotes prepared leaves and publishes matching prepared merges without a call. If the prefix started over the cap and remains over it, the sweep runs foreground merges first and reserves time for one leaf. Otherwise it writes foreground leaves first and merges with the remaining budget. With `LCM_DEPTH_TARGET_RATIO` set as well, a compaction that used prepared leaves makes no model call once the prompt is at or below the low water L (or the depth target, if that is higher); a merge that is due then waits for the background until the summaries reach twice their budget (#3439). The merge counters appear in `/lcm status` when background leaf preparation is enabled |
 | Background preparation diagnostics | | No new preparation call is admitted during a marked turn or while `compress()` is running. An admitted call keeps its normal timeout. Post-call, engine turn completion or session end clears the turn mark, with a one-hour fallback when the host omits completion. Each model attempt logs an INFO line with the conversation, leaf or group number, elapsed seconds and estimated token counts. `/lcm status` reports `prepared_merges` (results cached), `cached_merges` (available now), `published_merges` and `dropped_merges` under `background_leaf_prep`. At most 64 chats wait for preparation in one process; past that the one waiting longest is dropped (`jobs_dropped`), and its next turn queues it again |
 | Background preparation quota stop | | A provider quota or billing refusal pauses prep across the profile for `LCM_SUMMARY_SPEND_BACKOFF_SECONDS` (default `1800`). The call logs `outcome=quota_stop` and one WARNING with the conversation ID, leaf or group number and backoff duration. |
 | `LCM_FOREGROUND_SOFT_SECONDS` | `60` | Sweep soft target, counted from `compress()` entry: after the first stored leaf or condensed node, no summariser call starts unless its recent duration says it ends by then. A pass's first leaf is exempt, unless extraction is on (`0` = none; at most the hard bound) |
@@ -755,7 +756,7 @@ Useful environment variables:
 | `LCM_ALLOW_SHARED_DATABASE` | false | Allow a profile to deliberately open a database outside its own default path, even if the store has another profile's stamp. |
 | `LCM_SQLITE_MMAP_SIZE` | `268435456` | SQLite mapped-read size in bytes; `0` disables mapping. Invalid or negative values fall back with one WARNING per process. |
 | `LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS` | `24` | Minimum hours between startup FTS5 deep integrity-checks (O(index size)). `0` checks every startup (previous behavior); a negative value never checks on startup. Structural checks always run regardless. |
-| `LCM_ENABLE_SLASH_COMMAND` | `false` | Enable the optional `/lcm` operator command surface |
+| `LCM_ENABLE_SLASH_COMMAND` | unset | Unset: `/lcm status`, `map`, `doctor` and `help` answer, in chat apps in a short form. `1` unlocks every `/lcm` command and the full answers for everybody who may type commands; `0` takes `/lcm` away |
 | `LCM_SENDER_CAPTURE` | `true` | Profile-aware, non-field toggle; `0` disables pending sender associations. Nullable columns remain; no historical backfill. Stores an unverified gateway session principal without changing stored or delivered text |
 | `LCM_EMBEDDINGS_ENABLED` | unset (local on) | Unset turns on local `fastembed` semantic recall; model warmup and index catch-up run in the background. `false` opts out without loading or downloading a model. Non-local providers need an explicit `true` |
 | `LCM_RERANK_WINDOW_LIMIT` | `0` | Optional positive cap on the `lcm_recall` rerank delivery window; `0` keeps the historical window unchanged, while a bound can stabilize the delivery set at `k ≤ limit` |
@@ -1556,7 +1557,7 @@ When `context.engine: lcm-x` is active, LCM takes its compaction threshold from,
 in order: `LCM_CONTEXT_THRESHOLD`, then `lcm.context_threshold` in config.yaml,
 then the Hermes core `compression.threshold` raised to at least the LCM default
 (`0.75`). A bare Hermes install seeds `compression.threshold: 0.50`, so without
-an LCM setting LCM uses `0.75`; `/lcm status` reports the source
+an LCM setting LCM uses `0.75`; `/lcm status` in Hermes' terminal or desktop app reports the source
 `config_yaml:compression.threshold(floored)` and a config warning when the
 inherited value was raised. To go lower, set `LCM_CONTEXT_THRESHOLD` or
 `lcm.context_threshold`. When Hermes core `compression.enabled` is false, LCM
@@ -1642,7 +1643,7 @@ engine keep OpenAI's compaction. LCM-X now sends the older messages of its
 chats to your summary model instead, and those calls count against that
 model's quota or bill.
 
-| `compression.codex_responses_native` | What happens | `openai_own_compaction` in `/lcm doctor` |
+| `compression.codex_responses_native` | What happens | `openai_own_compaction` in `/lcm doctor`, in Hermes' terminal or desktop app |
 |---|---|---|
 | not set, or `auto` | LCM-X keeps OpenAI's compaction out | `pass kept out of the chats LCM-X runs` |
 | `false` | Hermes does not ask OpenAI | `pass off by your own setting` |
@@ -1865,7 +1866,12 @@ What the main knobs do:
   pressure falls below the trigger. `LCM_DEPTH_TARGET_RATIO` can stop the leaf passes
   early based on the whole-prompt estimate, including the host's fixed load.
   The sweep then condenses an oversized summary frontier toward the configured
-  prefix budget. The whole invocation is bounded to 12 summary calls,
+  prefix budget. With leaf and merge preparation and a depth target, a sweep that
+  used prepared leaves ends without a further model call once the estimate is at or
+  below the low water (`stop_reason` `prepared_leaves_promoted`, the line in
+  `prepared_stop_line_tokens`). The prompt then stays above the depth target, so
+  `depth_target_met` is false although nothing went wrong; the log says
+  "LCM compaction ended on prepared summaries". The whole invocation is bounded to 12 summary calls,
   persists each completed DAG pass,
   and publishes one active context at the end. It remains synchronous and does
   not enable deferred/background maintenance.
@@ -2000,7 +2006,7 @@ They write to Hermes' `.env`. For a named profile use `hermes -p <profile> confi
 The price: the model sees fewer of the newest messages word for word (9 instead of 24 in the test below). The
 older ones stay stored and can be searched.
 
-**Check it** with `/lcm map` (first `hermes config set LCM_ENABLE_SLASH_COMMAND 1`, then restart). In a new chat,
+**Check it** with `/lcm map`. In a new chat,
 after the first short answer, `Last real prompt` is about the size of Hermes' own part. After a compaction and
 the next answer, a negative `Headroom to trigger` means that the prompt is still above the 75%.
 
@@ -2255,14 +2261,25 @@ readable through `externalized_ref`, `lcm_expand`, and `lcm_expand_query`.
 
 ## Slash Commands
 
-Slash commands are disabled by default. Enable them only in trusted operator
-contexts:
+You can type `/lcm status`, `/lcm map`, `/lcm doctor` and `/lcm help` right after the install. They change
+nothing themselves. Typed in a chat app, status and doctor give a short form without folders, chat keys or other chats;
+Hermes' terminal and desktop app show the full one. The short doctor also leaves out two checks, because
+chats would wait for them: SQLite's check of the file, and the full check of the word index. The full doctor in the
+terminal or desktop app runs both. LCM-X also runs the full check of the word index by itself, when it opens
+the store at a start and the last one is at least a day old. `LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS` changes that
+time; a negative value means never.
+
+All other `/lcm` commands list, copy, change or delete stored data and are locked. Hermes lets everybody who may
+talk to the agent type them, also in a group, unless you list admins there (`group_allow_admin_from`). This
+setting unlocks them, and the full answers, for everybody who may type commands:
 
 ```bash
 export LCM_ENABLE_SLASH_COMMAND=1
 ```
 
-Available commands:
+`LCM_ENABLE_SLASH_COMMAND=0` takes `/lcm` away. Restart Hermes after either change.
+
+All commands, once unlocked:
 
 - `/lcm` or `/lcm status` - current runtime/session status
 - `/lcm doctor` - read-only health checks

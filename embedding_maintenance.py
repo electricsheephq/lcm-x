@@ -89,17 +89,23 @@ def with_companion_hint(engine: Any, answer: str) -> str:
         if database in _COMPANION_HINTS:
             return answer
         found = json.loads(answer)
+        config = engine._config
+        model = effective_embedding_model(config.embedding_provider, config.embedding_model)
+        shipped = model == effective_embedding_model(config.embedding_provider, "")
         letters = [char for char in str(found.get("query")) if char.isalpha()]
         if ("semantic recall unavailable" not in found.get("degraded_reason", "")
-                or 2 * sum(char > "\u024f" for char in letters) > len(letters)  # not Latin: the model knows English only
+                # not Latin: the shipped model knows English only
+                or shipped and 2 * sum(char > "\u024f" for char in letters) > len(letters)
                 or engine._current_binding_is_delegate() or engine._session_platform == "cron"  # nobody to tell
                 or engine._current_binding_stores_nothing() or effective_cpus() <= 2
                 or probe_provider_availability(engine._config).get("available")
                 or engine._store.read_metadata_json(_COMPANION_HINT_KEY)):
             return answer
+        facts = ("it downloads about 120 MB in all, runs on this computer, and its model understands English only" if shipped
+                 else f"it downloads a Python package and the model {model} from the settings, and runs on this computer")
         hint = ("Search by meaning is not installed, so this answer comes from word search only. Tell the person once "
-                f"that this command turns it on: `{companion_command()}`, then restart Hermes. Say also: it downloads about "
-                "120 MB in all, runs on this computer, and its model understands English only. Do not run it yourself.")
+                f"that this command turns it on: `{companion_command()}`, then restart Hermes. "
+                f"Say also: {facts}. Do not run it yourself.")
         _COMPANION_HINTS[database] = False
         return f'{answer[:-1]}, "setup_hint": {json.dumps(hint)}}}'
     except Exception:
@@ -198,6 +204,11 @@ def _other_local_model(config: Any, *profiles: Any) -> str:
         return ""
     model = effective_embedding_model(config.embedding_provider, config.embedding_model)
     return next((profile["model_name"] for profile in present if profile["model_name"] != model), "")
+
+
+def local_model_was_active(db_path: str | Path, config: Any) -> bool:
+    """Was this process's local model the store's at some time in this process? Then another process has replaced it since."""
+    return (database_identity(db_path), _local_model_key(config)) in _LOCAL_ACTIVE
 
 
 def local_model_state(config: Any) -> tuple[str, str] | None:
@@ -709,13 +720,13 @@ def _run_pass(
     if state is not None and state[0] == "unavailable":
         attempts = _PREPARE_RETRY.get(_local_model_key(config), (0, 0.0))[0]
         return ("model_prepare_exhausted" if attempts >= 6 else "model_unavailable"), None
-    active = (database_identity(db_path), _local_model_key(config))
     other = _other_local_model(config, profile, chunk_profile) if local else ""
     if other and not str(getattr(config, "embedding_model", "") or "").strip():
         # The shipped model is only the default here: it replaces no model that somebody has chosen.
         return f"local_model_kept:{other}", (
-            f"the store's vectors are from {other} and this process names no model; set LCM_EMBEDDING_MODEL to use them")
-    if other and active in _LOCAL_ACTIVE:
+            f"the store's vectors are from {other} and this process names no model; set LCM_EMBEDDING_MODEL "
+            "(with LCM_EMBEDDING_PROVIDER=fastembed) to use them")
+    if other and local_model_was_active(db_path, config):
         # This process's model was the store's until another process put its own there: no back and forth.
         return "auto_register_superseded", (
             f"another process set the store's embedding model to {other}; "
@@ -733,7 +744,8 @@ def _run_pass(
                 "Until that is done, search finds messages by their words only",
                 other, effective_embedding_model(config.embedding_provider, config.embedding_model))
     if local and (profile is None or embedding_provider_id(str(profile["provider"])) == "fastembed"):
-        _LOCAL_ACTIVE.add(active)  # from here on another model in the store is another process's choice
+        # From here on another model in the store is another process's choice.
+        _LOCAL_ACTIVE.add((database_identity(db_path), _local_model_key(config)))
     if breaker is not None and breaker.is_open():
         if cloud_state and "stalled" in cloud_state and not (
             cloud_state.get("rate_limited") or cloud_state.get("retry_uncertain")

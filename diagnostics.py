@@ -304,7 +304,8 @@ def doctor_guidance_for_check(check: dict[str, Any]) -> dict[str, Any] | None:
             )
             warning_only = True
             rationale = "stale stored vectors affect only semantic recall, which is switched off"
-        elif isinstance(detail, dict) and str(detail.get("reason", "")).startswith("store's profile belongs to "):
+        elif isinstance(detail, dict) and str(detail.get("reason", "")).startswith(
+                ("store's profile belongs to ", "the store's vectors are from the local model ")):
             action = DOCTOR_ACTION_INSPECT
             command = detail["reason"]
             warning_only = True

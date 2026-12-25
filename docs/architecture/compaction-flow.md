@@ -112,11 +112,23 @@ be cut too.
 When both `LCM_BACKGROUND_LEAF_PREP_ENABLED` and
 `LCM_BACKGROUND_MERGE_PREP_ENABLED` are on, turn ends that already enqueue a
 preparation job also plan summary merges. The worker runs the leaf step first.
-Merges use at most half the shared background call window, a merge call needs more than half of the limit left and at least two calls, so a limit of 1 allows none. The worker can prepare merges even when the leaf level rule prepares no
+Merges use at most half the shared background call window, a merge call needs more than half of the limit left and at least two calls, so a limit of 1 allows none. That changes with a depth target once the prepared leaves are enough for the next compaction: due merges then go before further leaves and may use every call left in the window. The worker can prepare merges even when the leaf level rule prepares no
 leaves. A merge that returns a last-resort result is eligible again when its
 sources or summary route change. A threshold sweep can publish matching
 in-memory merges without a model call. A cached merge keeps its original focus
 hint.
+
+With a depth target as well, nobody waits for work that the background can do
+(#3439). A sweep that used prepared leaves also publishes the prepared merges of
+deeper summaries, but only those that take the oldest summaries of their depth,
+because the prompt shows summaries in the order in which they were stored. It
+then ends without a model call once its estimate is at or below the low water,
+or the depth target if that is higher (`_prepared_work_is_enough`). A merge that
+is due but not prepared waits for the worker while the summaries stay within
+twice their budget; above that the sweep makes it at once. The worker then keeps
+up to eight merges instead of four, and plans behind a group that still waits
+for a leaf, so deeper merges are prepared too. A sweep that used no prepared
+leaf, a forced one and one with a focus topic work as before.
 
 ### Between turns
 

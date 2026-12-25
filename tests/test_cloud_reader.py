@@ -2586,3 +2586,39 @@ def test_b_r3_forget_releases_readers(tmp_path, direct_mergers, monkeypatch, ref
         hits = body['other_stores'][0]['hits']
         assert hits and all(hit['session_id'] == qualified('visible') for hit in hits)
         assert R15_H not in json.dumps(body)
+
+
+CUT = 'nothing was searched to the end; no result here does not mean there is none. Ask once more.'
+
+
+@pytest.mark.parametrize('hits', [[], [{'store_id': 1, 'content': 'marker'}]], ids=['no-hits', 'some-hits'])
+def test_a_copy_whose_search_was_cut_off_says_so(tmp_path, corpus, direct_mergers, monkeypatch, hits):
+    """`incomplete` (#3359) also reaches the agent from a copy of another store: beside its hits, and when it is asked alone."""
+    local, sources = corpus
+    copy_generation(sources[0], local, COPIES[0])
+    merger = direct_mergers(local, replica_wait=30)
+    replica = merger.replicas[PREFIX]
+    if replica.probe is not None:
+        replica.probe.result(timeout=20)
+    merger.refresh()
+    assert replica.status == 'ok'
+    cut = CUT
+
+    def ask(raw):
+        future = cr.Future()
+        body = {'store_uuid': 'x', 'reader': 'y', **({'incomplete': cut} if cut else {}), 'hits': hits, 'provenance': {}}
+        future.set_result(cr.Merger.answer({'id': 1}, body))
+        return future
+
+    monkeypatch.setattr(replica.child, 'ask', ask)
+    body, _ = cr.tool_body(merger.handle(cr.tool_request('lcm_recall', {'query': 'marker'})))
+    entry, = body['other_stores']
+    assert entry['incomplete'] == CUT and entry['status'] == 'incomplete' and len(entry['hits']) == len(hits)
+    assert list(entry).index('incomplete') < list(entry).index('hits'), 'the sentence stands before the hits'
+    assert 'incomplete' not in body, "the own store's search was not cut off"
+    alone, _ = cr.tool_body(merger.handle(cr.tool_request('lcm_recall', {'query': 'marker', 'session_id': qualified('remote0')})))
+    assert alone['store'] == PREFIX and alone['incomplete'] == CUT
+    cut = ''
+    body, _ = cr.tool_body(merger.handle(cr.tool_request('lcm_recall', {'query': 'marker'})))
+    entry, = body['other_stores']
+    assert entry['status'] == 'ok' and 'incomplete' not in entry

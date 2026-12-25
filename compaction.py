@@ -248,6 +248,7 @@ class _CompressionState:
     _compress_started: float = 0.0
     observed_prompt_tokens: Optional[int] = None
     force_overflow: bool = False
+    forced: bool = False
     recovery_assembly_cap: Optional[int] = None
     working_messages: List[Dict[str, Any]] = field(default_factory=list)
     replayed_head_parts: List[Dict[str, Any]] = field(default_factory=list)
@@ -311,6 +312,7 @@ class _CompressionState:
     leaf_compacted_this_turn: bool = False
     prep_freed: int = 0
     prep_low_water: float = 0.0
+    prep_stop_line: float = 0.0  # #3439: set once the pass ends on prepared work alone
 
     sweep_step_seconds: Dict[str, float] = field(default_factory=dict)
     preexisting_dependent_reply_records: list[dict[str, str]] = field(default_factory=list)
@@ -320,6 +322,10 @@ class _CompressionState:
     explicit_focus_topic: bool = False
     prep_enabled: bool = False
     preparing_promotion: bool = False
+
+
+# #3439: a merge that is due but not prepared waits for the background until the summaries are this many times their target.
+_DUE_MERGE_WAITS_BELOW = 2
 
 
 def _should_condense_before_foreground(
@@ -1602,7 +1608,13 @@ class CompactionMixin:
                             sweep["whole_prompt_tokens_after"] = whole_prompt
                             sweep["provider_prompt_tokens_next_request"] = None
                             self._pending_after_pass_prompt = (sweep, whole_prompt, sweep["depth_target_tokens"])
-                            if not sweep["depth_target_met"]:
+                            if sweep["stop_reason"] == "prepared_leaves_promoted":  # #3440: meant, not missed
+                                logger.info(
+                                    "LCM compaction ended on prepared summaries: stop_line=%d target=%d whole_prompt_after=%d "
+                                    "leaves=%d figure=estimate", sweep["prepared_stop_line_tokens"],
+                                    sweep["depth_target_tokens"], whole_prompt, sweep["leaf_passes"],
+                                )
+                            elif not sweep["depth_target_met"]:
                                 logger.info(
                                     "LCM depth target missed: target=%d whole_prompt_after=%d leaves=%d reason=%s figure=estimate",
                                     sweep["depth_target_tokens"], whole_prompt, sweep["leaf_passes"], sweep["stop_reason"],
@@ -2569,6 +2581,30 @@ class CompactionMixin:
                 pending_calls.discard(result)
         return not pending_calls
 
+    def _marker_text_is_represented(self, row, store_id, represented) -> bool:
+        """A payload marker inside ``row`` hides no text from the prepared leaf: the mapped stored row, a source of the leaf,
+        holds the same words, letter for letter. LCM's own verified summary in front of them is not part of them.
+        The replay identity of the whole row proves nothing here: it may put another row's payload in its place (#3191).
+        Words without a marker may also differ by what the host adds: their identity is compared with that of the text the
+        leaf's worker read for the stored row. It opens a marker only where that is the whole row, of the same role and
+        session; a row that quotes one was read as the quotation."""
+        stored = self._store.get(store_id) if store_id in represented else None
+        if stored is None or stored.get("role") != row.get("role"):
+            return False
+        words = self._generated_context_carrier_remainder(row)
+        if words is None:
+            words = normalize_content_value(row.get("content"))
+        if stored.get("content") == words:
+            return True
+        read = self._text_prepared_from(stored)
+        if read is None or extract_externalized_ref(words) or extract_externalized_ref(read):
+            return False
+        try:
+            return (self._message_replay_identity(dict(row, content=words), strip_carrier=False)
+                    == self._message_replay_identity(dict(stored, content=read), stored_row=True))
+        except RecursionError:  # a pasted text that looks like very deep JSON
+            return False
+
     def _prepared_rows_represented(self, removed, anchored, dependents, coverage, witnesses):
         """Check each removed host row against the prepared leaf's sources."""
         full_map = self._compress_run.store_ids_by_message_id or {}
@@ -2579,7 +2615,8 @@ class CompactionMixin:
             if row_id in dependents:
                 continue
             # Replay identity can replace the whole row with the marker's payload.
-            if _has_embedded_payload_marker(row.get("content")):
+            if _has_embedded_payload_marker(row.get("content")) and not self._marker_text_is_represented(
+                    row, full_map.get(row_id), represented):
                 return False
             witness = witnesses.get(row_id, ())
             if witness is None or not represented.issuperset(witness):
@@ -3699,7 +3736,7 @@ class CompactionMixin:
                            focus_topic: Optional[str] = None,
                            force: bool = False) -> tuple[Literal["next", "return"], Optional[List[Dict[str, Any]]]]:
         """Consume the invocation request and handle empty or bypassed inputs."""
-        state.host_messages = messages
+        state.host_messages, state.forced = messages, force
         if self._compaction_is_closing():
             return "return", messages
         self._objective_only_noop = False
@@ -4026,6 +4063,28 @@ class CompactionMixin:
         recall_reserve = int(self._config.proactive_recall_budget_tokens) if self._config.proactive_recall_enabled else 0
         return estimate + state.depth_load_addend + recall_reserve <= state.depth_target_tokens
 
+    def _runs_on_prepared_work(self, state: _CompressionState) -> bool:
+        """#3439: an automatic pass that used prepared leaves, with leaves and merges prepared between turns and a depth target."""
+        return bool(state.promoted_leaves and state.depth_target_tokens and state.prep_enabled
+                    and self._config.background_merge_prep_enabled and not state.forced and not state.explicit_focus_topic)
+
+    def _prepared_work_is_enough(self, state: _CompressionState, *, saved: int = 0) -> bool:
+        """#3439: such a pass asks the model for nothing more once the prompt is at or under the ordinary low water (or
+        the target, if higher). ``saved``: summary tokens that prepared merges saved and the estimate does not have yet."""
+        if not self._runs_on_prepared_work(state):
+            return False
+        levels = leaf_prep.levels(self.threshold_tokens, self.context_length, self._working_leaf_chunk_tokens(0))
+        line = max(state.depth_target_tokens, levels[1] if levels else 0)
+        recall = int(self._config.proactive_recall_budget_tokens) if self._config.proactive_recall_enabled else 0
+        prompt = state.estimated_active_tokens + state.depth_load_addend + recall
+        if prompt - int(round(max(0, saved) * state.depth_token_scale)) > line:
+            return False
+        state.prep_stop_line = line
+        return True
+
+    def _due_merge_waits(self, state: _CompressionState) -> bool:
+        return self._summary_frontier_tokens() <= _DUE_MERGE_WAITS_BELOW * state.sweep_target_tokens
+
     def _update_depth_catchup(self, state: _CompressionState) -> None:
         budget = state.budget
         if (state.depth_target_tokens <= 0 or (budget.soft, budget.hard) != (60.0, 120.0)
@@ -4257,11 +4316,15 @@ class CompactionMixin:
                         on_cached_merge=record_cached_merge,
                         cached_only=True,
                         count_as_progress=state.started_oversized,
+                        **({"any_depth": True} if self._runs_on_prepared_work(state) else {}),
                     )
                     if self._compress_binding_changed() or self._compaction_is_closing():
                         return "return", state.host_messages
                     frontier_after = self._summary_frontier_tokens()
-                if _should_condense_before_foreground(
+                merge_waits = prepared_first and self._prepared_work_is_enough(
+                    state, saved=frontier_before - frontier_after,
+                ) and self._due_merge_waits(state)
+                if not merge_waits and _should_condense_before_foreground(
                     leaf_prep_enabled=leaf_prep_enabled, merge_prep_enabled=merge_prep_enabled,
                     sweep_active=state.threshold_full_sweep_active,
                     started_oversized=state.started_oversized, still_oversized=frontier_after > state.sweep_target_tokens,
@@ -4676,8 +4739,9 @@ class CompactionMixin:
             estimated_prompt = state.estimated_active_tokens + state.depth_load_addend
             if state.depth_target_tokens and self._config.proactive_recall_enabled:
                 estimated_prompt += int(self._config.proactive_recall_budget_tokens)
+            low_water = state.prep_stop_line or state.prep_low_water
             logger.info("LCM promoted %d prepared leaves: tokens_freed=%d low_water=%d at_low_water=%s",
-                        state.promoted_leaves, state.prep_freed, int(state.prep_low_water), estimated_prompt <= state.prep_low_water)
+                        state.promoted_leaves, state.prep_freed, int(low_water), estimated_prompt <= low_water)
         self._end_pre_leaf_phase(state.budget, "leaf" if state.leaf_compacted_this_turn else "stopped")
         if state.no_call_only:  # #628: this pass stored no leaf while every route is refused
             state.sweep_stop_reason, state.sweep_raw_drained = "summary_route_unavailable", False
@@ -5065,7 +5129,10 @@ class CompactionMixin:
         state.post_drain_condensation_skipped = ""
         try:
             if state.threshold_full_sweep_active:
-                post_leaf_condensation = state.sweep_raw_drained or state.sweep_stop_reason == "depth_target_reached"
+                post_leaf_condensation = state.sweep_raw_drained or state.sweep_stop_reason == "depth_target_reached" or (
+                    state.sweep_stop_reason == "prepared_leaves_promoted" and state.prep_stop_line > 0)
+                cached_only = (post_leaf_condensation and self._prepared_work_is_enough(state)
+                               and self._due_merge_waits(state))
                 if post_leaf_condensation and state.pre_leaf_condensation_reason == "summary_result_rejected":
                     state.post_drain_condensation_skipped = "pre_leaf_rejected"
                     state.sweep_stop_reason = "summary_result_rejected"
@@ -5100,6 +5167,7 @@ class CompactionMixin:
                             focus_topic=focus_topic,
                             allow_prepared=not state.explicit_focus_topic,
                             on_cached_merge=record_cached_merge,
+                            **({"cached_only": True, "any_depth": True} if cached_only else {}),
                             **({"on_stored": credit_group} if state.depth_target_tokens else {}),
                         )
                     )
@@ -5107,7 +5175,10 @@ class CompactionMixin:
                         condensation_reason == "time_budget_exhausted"
                         or (not state.condensation_passes and condensation_reason == "summary_prefix_target_reached")
                     )
-                    if not preserve_depth_stop:
+                    if cached_only:
+                        state.sweep_stop_reason = (
+                            "depth_target_reached" if self._depth_target_reached(state) else "prepared_leaves_promoted")
+                    elif not preserve_depth_stop:
                         state.sweep_stop_reason = condensation_reason
             else:
                 state.condensation_passes = self._maybe_condense(
@@ -5238,6 +5309,8 @@ class CompactionMixin:
                     "depth_target_tokens", "fixed_load_tokens", "whole_prompt_tokens_after", "depth_target_met",
                     "depth_token_scale",
                 )} if state.depth_target_tokens else {}),
+                **({"prepared_stop_line_tokens": int(state.prep_stop_line)}
+                   if state.depth_target_tokens and final_stop_reason == "prepared_leaves_promoted" else {}),
                 **self._hidden_backlog_status(),
             }
         self._write_generated_ignored_placeholder_hash_counts(
@@ -6713,6 +6786,9 @@ class CompactionMixin:
                     restore_first_promotion()
                 if leaf_passes >= max_leaf_passes:
                     break
+            if promotion_frontier is None and self._prepared_work_is_enough(state):
+                sweep_stop_reason = "prepared_leaves_promoted"
+                break
             try:
                 leaf = _LeafState()
                 state.working_messages = working_messages
