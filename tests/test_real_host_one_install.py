@@ -235,10 +235,11 @@ def _live(python: str, source: str | None, root: Path, day: str, at: float, unti
         (home / "plugins").mkdir(parents=True)
         (home / "plugins" / "hermes-lcm-x").symlink_to(_REPO)
     run = subprocess.run(
-        [python, "-B", str(_REPO / "tests/one_install_probe.py"), day, str(at), str(out)], cwd=source or None,
+        [python, str(_REPO / "tests/one_install_probe.py"), day, str(at), str(out)], cwd=source or None,
         capture_output=True, text=True, timeout=max(1.0, until - time.monotonic()), check=False,
         env={"HOME": str(root), "PATH": "/usr/bin:/bin", "HERMES_HOME": str(home), "TMPDIR": str(root), "TZ": "UTC",
-             "HERMES_DISABLE_LAZY_INSTALLS": "1", "FASTEMBED_CACHE_PATH": str(root / "no-models")})
+             "HERMES_DISABLE_LAZY_INSTALLS": "1", "FASTEMBED_CACHE_PATH": str(root / "no-models"),
+             "PYTHONPYCACHEPREFIX": str(root / "bytecode")})  # kept from day to day, as in an installation
     assert run.returncode == 0, f"{run.stdout[-2_000:]}{run.stderr[-4_000:]}"
     return json.loads(out.read_text(encoding="utf-8"))
 

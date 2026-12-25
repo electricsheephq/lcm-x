@@ -179,7 +179,8 @@ class Life:
             enabled_toolsets=["file", "context_engine"])
         self.agent.tool_delay, self.agent.save_trajectories = 0, False
         engine = self.agent.context_compressor
-        assert engine.name == "lcm-x", f"Hermes did not load LCM-X but {engine.name}"
+        assert engine.name == "lcm-x", (
+            f"Hermes did not load LCM-X but {engine.name}: it leaves out a plugin that takes more than 10 seconds to load")
         compress = engine.compress
 
         def counted(*args: Any, **kwargs: Any) -> Any:
