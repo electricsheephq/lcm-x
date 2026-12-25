@@ -15,6 +15,7 @@ lifecycle) through normal attribute lookup. ``LCMEngine`` mixes this in ahead of
 
 from __future__ import annotations
 
+import bisect
 import copy
 import json
 import logging
@@ -280,6 +281,7 @@ class _CompressionState:
     dropped_replayed_scaffold_messages: bool = False
     skipped_unprojected_summary_head: bool = False
     head_in_order: bool = False  # #3548: the leaf loop chose again, without a late row for the first message's text
+    late_messages: frozenset = frozenset()  # #1162: that choice left these out too, by id() (not with host ids "on")
     resumed_prefix: bool = False
     resumed_ahead: int = 0
     noop_reason: str = ""
@@ -4525,7 +4527,7 @@ class CompactionMixin:
                 if leaf.premapped_store_ids is not None and not state.head_in_order
                 else self._get_store_id_map_for_messages(
                     state.working_messages[leaf.leading_anchor_count:],
-                    **({"head_in_order": True} if state.head_in_order else {}))
+                    **({"head_in_order": True, "late_messages": state.late_messages} if state.head_in_order else {}))
             )
             if state.threshold_full_sweep_active and sweep_step_done("store_id_map", step_started) >= state.budget.step_deadline:
                 state.sweep_stop_reason = "time_budget_exhausted"
@@ -5643,7 +5645,7 @@ class CompactionMixin:
         """Advance the committed leaf and choose the next loop transfer."""
         if self._compress_binding_changed():
             return "return", state.host_messages
-        state.head_in_order = False  # #3548: the second choice was for this leaf only
+        state.head_in_order, state.late_messages = False, frozenset()  # #3548: the second choice was for this leaf only
         self._last_compacted_store_id = leaf.published_frontier
         published_ids = set(leaf.source_store_ids)
         escaped = [row for row in leaf.pending_escapes if row[0] in published_ids]
@@ -6168,6 +6170,53 @@ class CompactionMixin:
         return (late is not None and self._generated_context_carrier_remainder(working[0]) is not None
                 and self._get_store_id_map_for_messages(working, head_in_order=True).get(id(working[0])) != late)
 
+    def _chooses_again(self, state: _CompressionState, leaf: _LeafState) -> bool:
+        """Nothing here can be stored. Choose again without a late row for that text (#3548); when that does not apply or
+        does not help, without a row for any late message (#1162). Not with host ids "on": there more tool results would
+        leave the chat without a summary (#2934)."""
+        if leaf.prepared is not None or state.late_messages:
+            return False
+        if not state.head_in_order and self._head_waits_for_a_late_row(state, leaf):
+            state.head_in_order = True
+            return True
+        if host_message_uid_mode() != "on":
+            state.late_messages = self._late_messages(state, leaf)
+            state.head_in_order = state.head_in_order or bool(state.late_messages)
+        return bool(state.late_messages)
+
+    def _late_messages(self, state: _CompressionState, leaf: _LeafState) -> frozenset:
+        """The messages, by id(), that are tied to a stored row behind the rows of later messages (a copy, or a message
+        that was stored late). The whole list waits for such a row. When these messages take none, the later ones find
+        theirs, and a later summary covers the row. A message takes its first equal row, so its other copies are late too.
+
+        A row is late when it stands outside the longest rising run of rows and before a smaller row of that run."""
+        working = state.working_messages[leaf.leading_anchor_count:]
+        row_of, rest = {}, working
+        for _ in range(4):  # a late row hides the rows of the messages behind it: match those again on their own
+            found = self._get_store_id_map_for_messages(rest, exclude_store_ids=frozenset(row_of.values())) if rest else {}
+            if not found:
+                break
+            row_of.update(found)
+            rest = [m for m in rest if id(m) not in found]
+        placed = [id(m) for m in working if id(m) in row_of]
+        rows = [row_of[message] for message in placed]
+        ends, places, before = [], [], []  # the smallest end of a rising run of each length, and where it stands
+        for at, row in enumerate(rows):
+            length = bisect.bisect_left(ends, row)
+            ends[length:length + 1], places[length:length + 1] = [row], [at]
+            before.append(places[length - 1] if length else None)
+        run, at = set(), places[-1] if places else None
+        while at is not None:
+            run.add(at)
+            at = before[at]
+        smallest, late = None, set()
+        for at in reversed(range(len(rows))):
+            if at in run:
+                smallest = rows[at]
+            elif smallest is not None and rows[at] > smallest:
+                late.add(placed[at])
+        return frozenset(late)
+
     def _prepare_leaf_input(
         self, state: _CompressionState, leaf: _LeafState,
         dependent_reply_message_ids: set[int], sweep_step_done: Callable[[str, float], float],
@@ -6245,8 +6294,7 @@ class CompactionMixin:
             state.sweep_stop_reason = "time_budget_exhausted"
             return "break", None
         if leaf.anchored_input == []:
-            if leaf.prepared is None and not state.head_in_order and self._head_waits_for_a_late_row(state, leaf):
-                state.head_in_order = True
+            if self._chooses_again(state, leaf):
                 return "continue", None
             blocked = self._store_complete_blocked
             state.noop_reason = (_RETAINED_NOOP_REASON + " (store_id=%d role=%s kind=%s)" % blocked[:3]
@@ -6310,6 +6358,8 @@ class CompactionMixin:
             # #3548: the second choice never pays for a summary that the publication would refuse, in no try.
             leaf.can_be_stored = lambda chunk: self._leaf_can_be_stored(leaf, chunk, dependent_reply_message_ids)
             if not leaf.can_be_stored(leaf.summary_input_chunk):
+                if self._chooses_again(state, leaf):
+                    return "continue", None
                 state.noop_reason, state.unattributed_leaf_refused = "selected leaf chunk lacks raw store lineage", True
                 self._remember_stuck_window_refusal(state)
                 return "break", None
