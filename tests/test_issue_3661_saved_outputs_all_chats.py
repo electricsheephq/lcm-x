@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 from types import SimpleNamespace
 
 import pytest
@@ -158,3 +159,135 @@ def test_hybrid_search_takes_the_named_scope(archive):
     ref, _ = archive.save("old", output())
     assert payload_hits(grep(archive, mode="hybrid", content_scope="both"))[0]["ref"] == ref
     assert not payload_hits(grep(archive, mode="hybrid"))
+
+
+# From the two fresh readers of the first form.
+
+def test_the_question_itself_in_the_current_chat_does_not_end_the_search(archive):
+    ref, _ = archive.save("old", output())
+    asked = archive.store.append("now", {"role": "user", "content": f"Which chat had {ASK} in its log?"})
+    result = grep(archive)
+    assert [hit.get("ref") or hit["store_id"] for hit in result["results"]] == [ref, asked]
+    assert result["total_results"] == 2 and result["content_scope"] == "both"
+
+
+@pytest.mark.parametrize("row", [
+    {"role": "tool", "content": json.dumps({"query": ASK, "sort": "recency", "results": []}), "tool_call_id": "c1"},
+    {"role": "tool", "tool_name": "lcm_recall", "content": f"nothing about {ASK}", "tool_call_id": "c1"},
+], ids=["by-its-form", "by-its-name"])
+def test_an_earlier_answer_of_these_tools_does_not_end_the_search(archive, row):
+    ref, _ = archive.save("old", output())
+    archive.store.append("another", row)
+    assert payload_hits(grep(archive))[0]["ref"] == ref
+
+
+def test_another_tools_answer_does_end_the_search(archive):
+    archive.save("old", output())
+    archive.store.append("another", {"role": "tool", "content": f"exit 1: {ASK}", "tool_call_id": "c1"})
+    assert not payload_hits(grep(archive))
+
+
+@pytest.mark.parametrize("limit,files,messages", [(10, 5, 5), (6, 3, 3), (2, 2, 0)])
+def test_a_file_does_not_cost_the_messages_of_the_wider_retry(archive, limit, files, messages):
+    for index in range(5):
+        archive.save(f"old-{index}", output(f"{FACT} {index}"))
+        archive.store.append("another", {"role": "user", "content": f"the relay number {index} at quellenburg"})
+    before = grep(archive, content_scope="history", limit=limit)["results"]
+    result = grep(archive, limit=limit)
+    assert result["retried"] == "any_term" and result["total_results"] == 10
+    assert [hit["type"] for hit in result["results"]] == ["externalized"] * files + ["message"] * messages
+    assert result["results"][files:] == before[:messages]
+
+
+def test_naming_the_chat_reads_its_files_first_and_counts_no_others(archive, monkeypatch):
+    ref, _ = archive.save("old", output(), created_at=1.0)
+    for index in range(4):
+        archive.save(f"newer-{index}", output("nothing"), name=f"20990101_00000{index}_x.json")
+    looked, real = [], tools._payload_first_look
+    monkeypatch.setattr(tools, "_payload_first_look", lambda path, *rest: looked.append(path.name) or real(path, *rest))
+    result = grep(archive, session_scope="session", session_id="old")
+    assert looked[0] == ref == payload_hits(result)[0]["ref"]
+    assert result["externalized_scan"]["scanned_files"] == 1
+    assert result["externalized_scan"]["rejected_session_mismatch"] == 4
+    grep(archive)
+    assert looked[5].startswith("2099")
+
+
+def test_a_header_that_names_a_foreign_chat_first_is_left_to_the_parser(archive):
+    ref, _ = archive.save("old", output())
+    payload = json.loads((archive.storage / ref).read_text())
+    (archive.storage / ref).write_text(json.dumps({"metadata": {"session_id": "foreign"}, **payload}))
+    assert payload_hits(grep(archive, session_scope="session", session_id="old"))[0]["ref"] == ref
+
+
+def test_the_response_cap_is_told(archive, monkeypatch):
+    archive.save("old", output())
+    monkeypatch.setattr(tools, "_LCM_GREP_RESPONSE_CHAR_CAP", 10)
+    assert grep(archive)["partial"]["reasons"] == ["response_cap"]
+
+
+@pytest.mark.parametrize("fact", [FACT.upper(), FACT.replace("relay", "RELAY"), FACT.replace("trip", "tr\u0131p")])
+def test_upper_case_logs_are_found(archive, fact):
+    archive.save("old", output(fact))
+    assert payload_hits(grep(archive))
+
+
+def test_a_turkish_capital_is_found_as_the_match_finds_it(archive):
+    archive.save("old", output("\u0130STANBUL hatt\u0131 kesildi"))
+    assert payload_hits(grep(archive, query="istanbul kesildi"))
+
+
+def test_the_time_limit_holds_inside_a_big_file(archive, monkeypatch):
+    archive.save("old", output(before=3_000_000))
+    clock = iter([0.0, 0.0, 0.0] + [1.0] * 50)
+    real = tools._payload_first_look
+    monkeypatch.setattr(tools, "_payload_first_look", lambda path, words, deadline, wanted: (
+        monkeypatch.setattr(tools.time, "monotonic", lambda: next(clock)), real(path, words, 0.5, wanted))[1])
+    assert grep(archive)["partial"]["reasons"] == ["time_cap"]
+
+
+def test_a_folder_outside_the_profile_is_not_read_and_told(archive, tmp_path):
+    archive.save("old", output())
+    outside = tmp_path / "elsewhere"
+    archive.storage.rename(outside)
+    archive.config.large_output_externalization_path = str(outside)
+    result = grep(archive)
+    assert not payload_hits(result) and result["partial"]["reasons"] == ["containment"]
+
+
+def test_a_folder_that_cannot_be_listed_is_told(archive, monkeypatch):
+    archive.save("old", output())
+    monkeypatch.setattr(tools.os, "scandir", lambda path: (_ for _ in ()).throw(PermissionError(path)))
+    assert grep(archive)["partial"]["reasons"] == ["unreadable"]
+
+
+@pytest.mark.parametrize("broken", ["search", "has_session_messages"])
+def test_a_failing_store_never_costs_the_answer(archive, monkeypatch, broken):
+    archive.save("old", output())
+    message = archive.store.append("another", {"role": "user", "content": "the relay is fine"})
+
+    def fail(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+    if broken == "has_session_messages":
+        real = archive.store.has_session_messages
+        monkeypatch.setattr(archive.store, broken, lambda sid: fail() if sid == "old" else real(sid))
+        result = grep(archive)
+        assert [hit["store_id"] for hit in result["results"]] == [message]
+        assert result["partial"]["reasons"] == ["unreadable"]
+    else:
+        monkeypatch.setattr(archive.store, broken, fail)
+        result = grep(archive)
+        assert "database is locked" in result["message_search_error"] and "externalized_scan" not in result
+
+
+def test_a_named_link_is_an_error(archive, tmp_path):
+    ref, _ = archive.save("old", output())
+    os.symlink(archive.storage / ref, archive.storage / "link.json")
+    assert "symlink" in grep(archive, content_scope="externalized", externalized_refs=["link.json"])["error"]
+
+
+def test_the_readers_text_does_not_name_hermes_rule():
+    from hermes_lcm import mcp_reader, schemas
+    reader = next(tool for tool in mcp_reader.tool_definitions(set()) if tool["name"] == "lcm_grep")
+    assert schemas.SAVED_OUTPUTS_DESCRIPTION in schemas.LCM_GREP["description"]
+    assert schemas.SAVED_OUTPUTS_DESCRIPTION not in reader["description"]

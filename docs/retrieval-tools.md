@@ -864,8 +864,10 @@ lcm_grep(
 ```
 
 Over other chats (`session_scope="all"` or `"session"`), a full-text `lcm_grep` without `content_scope` also searches
-the files when no message holds all the words. A search that finds a message reads no file and answers as before.
-`content_scope="history"` never reads them.
+the files, unless a message of another chat holds all the words. The current chat does not count, because it holds the
+question itself, and earlier answers of LCM's own tools do not count either. Files that hold all the words come first in
+the answer. When messages fill it, the files take at most three of their places. A search that finds such a message reads
+no file; to search both then, pass `content_scope="both"`. `content_scope="history"` never reads the files.
 
 - A file matches the query as typed or all its terms in any order; quoted phrases and uppercase OR are honoured.
 - A result includes the ref, tool-call id, chat, bounded snippet, line and byte position, original content
@@ -883,8 +885,9 @@ the files when no message holds all the words. A search that finds a message rea
 | time | no limit of its own | 0.5 seconds per search |
 | when something was left out | `externalized_scan` and `scan_truncated` | `partial` with `payloads_searched`, `payloads_total` and `reasons` (`time_cap`, `prefix`, `discovery_cap`, `response_cap`, `unreadable`, `containment`) |
 
-One very large file can exceed the 0.5 seconds, because parsing a file is not interrupted. To search older files after a
-`time_cap`, narrow the search to one chat, or name files in `externalized_refs`. The read-only reader has its own limits,
+Very large files can exceed the 0.5 seconds, because parsing a file is not interrupted. To search older files after a
+`time_cap`, name the chat (`session_scope="session"`; the files its messages name are read first), or name files in
+`externalized_refs`. The read-only reader has its own limits,
 described in the [Claude Code adapter guide](claude-code-adapter.md).
 
 ### lossless-claw/OpenClaw import utility

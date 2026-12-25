@@ -10,6 +10,13 @@ _INCOMPLETE_DESCRIPTION = (
     "If it is cut off again, tell the person what was not searched."
 )
 
+SAVED_OUTPUTS_DESCRIPTION = (
+    "Large tool outputs are saved as separate files (externalized payloads): "
+    "a full-text search with session_scope='all' or 'session' looks into them by itself when no message of another chat "
+    "holds all the words; content_scope='externalized' or 'both' asks for them in any scope. `partial` says how many "
+    "of them were searched when time ran out. "
+)
+
 LCM_GREP = {
     "name": "lcm_grep",
     "description": (
@@ -19,10 +26,9 @@ LCM_GREP = {
         "over rows already present in lcm.db, including externally backfilled rows that may carry source strings "
         "such as openclaw-lcm:* . In broader scopes only raw-message hits are returned; cross-session summary "
         "node expansion is intentionally deferred. Use lcm_expand(store_id=...) on a cross-session message hit "
-        "to drill into its full content. Large tool outputs are saved as separate files (externalized payloads): "
-        "a full-text search with session_scope='all' or 'session' looks into them by itself when no message holds all the words; "
-        "content_scope='externalized' or 'both' asks for them in any scope. `partial` says how many of them were searched "
-        "when time ran out. For Hermes-tracked session history outside the LCM database, use session_search. "
+        "to drill into its full content. "
+        + SAVED_OUTPUTS_DESCRIPTION +
+        "For Hermes-tracked session history outside the LCM database, use session_search. "
         "For open-ended cross-conversation recall ('have we ever discussed…'), prefer lcm_recall."
         + _INCOMPLETE_DESCRIPTION
     ),
@@ -72,7 +78,7 @@ LCM_GREP = {
                     "Content stores to search. 'history' (default) preserves current raw-message and summary behavior. "
                     "'externalized' searches only saved tool outputs (externalized payloads) of the chats in session_scope. "
                     "'both' searches history and those payloads. Left out, a full_text search with session_scope='all' or 'session' "
-                    "searches the payloads too when no message holds all the words."
+                    "searches the payloads too when no message of another chat holds all the words."
                 ),
                 "default": "history",
             },

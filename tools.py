@@ -1267,14 +1267,17 @@ def _annotate_subagent_lineage(engine: "LCMEngine", hits: list[dict[str, Any]]) 
             hit["lineage"] = f"subagent of {parent}"
 
 
-def _payload_first_look(path: Path, words: list[bytes], deadline: float) -> str:
-    """First look at one saved output of any chat (#3661): do all ``words`` stand in its bytes? "parse" when they do,
-    "skip" when they do not, "cut" when they do not and the file goes on past the size cap, "time" at the deadline.
+_PAYLOAD_SESSION_ID = re.compile(rb'"session_id"\s*:\s*("(?:[^"\\]|\\.)*")')
 
-    Reading, lowering and searching bytes costs a small part of parsing the file. ``words`` are lower-case ASCII
-    letters and digits, which JSON never escapes, so a file without one of them cannot match (but for the four letters
-    in ``_ASCII_CASE_FOLDS``, which only a regex takes for ASCII ones). A file that cannot be
-    read here is parsed: the full check names the reason."""
+
+def _payload_first_look(path: Path, words: list[bytes], deadline: float, wanted) -> str:
+    """First look at one saved output of any chat (#3661), at a small part of the cost of parsing it.
+
+    "other" when it names only chats that are not ``wanted``; "parse" when every one of ``words`` stands in its bytes;
+    "skip" when one is missing; "cut" when one is missing and the file goes on past the size cap; "time" at the
+    deadline. ``words`` are lower-case ASCII letters and digits, which JSON never escapes, so a file without one of
+    them cannot match; a file with one of the letters of ``_ASCII_CASE_FOLDS`` is parsed, because the match takes them
+    for ASCII ones. A file that cannot be read here is parsed too: the full check names the reason."""
     data = bytearray()
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
@@ -1286,12 +1289,21 @@ def _payload_first_look(path: Path, words: list[bytes], deadline: float) -> str:
                 if not part:
                     break
                 data += part
+                if len(data) == len(part):
+                    # LCM writes the owner before the content; a header that says anything unusual is left to the parser.
+                    owners = _PAYLOAD_SESSION_ID.findall(part[:_LCM_GREP_EXTERNALIZED_METADATA_READ_BYTES].split(b'"content":')[0])
+                    if owners and not any(wanted(json.loads(owner)) for owner in owners):
+                        return "other"
+                    if not words:
+                        return "parse"
         finally:
             os.close(fd)
-    except OSError:
+    except (OSError, ValueError):
         return "parse"
     lowered = bytes(data).lower()
-    if all(word in lowered for word in words):
+    if all(word in lowered for word in words) or not (
+        lowered.isascii() or not any(letter in data for letter in _ASCII_CASE_FOLD_BYTES)
+    ):
         return "parse"
     return "cut" if len(data) >= _LCM_GREP_WIDE_PAYLOAD_BYTES else "skip"
 
@@ -1401,6 +1413,7 @@ _PAYLOAD_TOKEN = f"(?:[^\\W_]|[{_COMBINING_MARKS}])"
 # Kelvin sign). Content without them lets an ASCII first word be found with str.find on lower(), exactly as the regex
 # would find it; other content takes the regex search.
 _ASCII_CASE_FOLDS = re.compile("[" + "".join(map(chr, (0x130, 0x131, 0x17F, 0x212A))) + "]")
+_ASCII_CASE_FOLD_BYTES = tuple(chr(code).encode() for code in (0x130, 0x131, 0x17F, 0x212A))
 
 
 def _operand_hit(pattern: "re.Pattern[str]", content: str, lower: str | None, first: str) -> "re.Match[str] | None":
@@ -1583,6 +1596,9 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
             reader_sessions[session_id] = engine._store.has_session_messages(session_id)
         return reader_sessions[session_id]
 
+    def may_hold(session_id):  # payload_in_scope without the look into the store: enough to skip a file
+        return session_id not in excluded_session_ids and (session_scope == "all" or session_id in reader_session_ids)
+
     searches_externalized = content_scope in {"externalized", "both"}
     if searches_externalized and session_scope == "current" and not engine.current_session_id:
         return json.dumps({"error": "Externalized payload search requires an active session"})
@@ -1688,12 +1704,6 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
 
     if reader_default_payloads and len(results) >= limit:
         searches_externalized = False
-    if args.get("_payload_fallback") is True and not results and not (
-        message_search_error or externalized_filter_active
-    ):
-        # Hermes, search over other chats without content_scope: no message holds all the words, so look in the
-        # saved outputs. A search that found a message never gets here.
-        searches_externalized = True
     payload_slots = max(0, limit - len(results)) if reader_default_payloads else limit
     partial_reasons: list[str] = []
     payload_bytes = 0
@@ -1723,8 +1733,6 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
         # search above, so it intentionally does not affect summary omission.
         externalized_results_omitted = True
     elif searches_externalized and (wide_payloads or current_session_id not in excluded_session_ids):
-        if args.get("_payload_fallback") is True:
-            content_scope = "both"
         try:
             storage_dir = reader_storage if wide_payloads else get_large_output_storage_dir(
                 engine._config,
@@ -1827,11 +1835,20 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
         else:
             candidate_refs = externalized_refs
         if wide_payloads:
+            own_refs = set()
+            if session_scope == "session" and not reader_mode and externalized_refs is None:
+                # The chat's messages name its files, so they are read first and other chats' files cannot use up the time.
+                try:
+                    own_refs = engine._store.externalized_refs_of_session(explicit_session_id)
+                except sqlite3.Error as exc:  # only the order depends on it
+                    logger.warning("Could not read the chat's saved-output names: %s", exc)
+
             def newest(ref):
                 try:
-                    return (1, ref, ref) if re.match(r"^\d{8}_\d{6}_", ref) else (0, (storage_dir / ref).lstat().st_mtime, ref)
+                    return (ref in own_refs, 1, ref, ref) if re.match(r"^\d{8}_\d{6}_", ref) else (
+                        ref in own_refs, 0, (storage_dir / ref).lstat().st_mtime, ref)
                 except OSError:
-                    return (0, 0, ref)
+                    return (ref in own_refs, 0, 0, ref)
             candidate_refs.sort(key=newest, reverse=True)
             if scan_counts["discovery_truncated"]:
                 partial_reasons.append("discovery_cap")
@@ -1860,11 +1877,14 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                     partial_reasons.append("byte_cap")
                     break
             elif wide_payloads:
-                look = "time" if time.monotonic() >= payload_deadline else (
-                    _payload_first_look(storage_dir / ref, first_look, payload_deadline) if first_look else "parse")
+                look = "time" if time.monotonic() >= payload_deadline else "parse" if externalized_refs is not None else (
+                    _payload_first_look(storage_dir / ref, first_look, payload_deadline, may_hold))
                 if look == "time":
                     partial_reasons.append("time_cap")
                     break
+                if look == "other":
+                    scan_counts["rejected_session_mismatch"] += 1
+                    continue
                 if look != "parse":
                     if look == "cut":
                         partial_reasons.append("prefix")
@@ -1980,7 +2000,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
         for item in (externalized_matches[:payload_slots] if reader_default_payloads else externalized_matches):
             item_chars = len(json.dumps(item, ensure_ascii=False))
             if response_chars + item_chars > _LCM_GREP_RESPONSE_CHAR_CAP:
-                if reader_mode:
+                if wide_payloads:
                     partial_reasons.append("response_cap")
                 break
             response_chars += item_chars
@@ -2990,6 +3010,45 @@ def _lcm_grep_timed_answer(payload: dict[str, Any]) -> str:
     return json.dumps(lead_with_incomplete(payload, incomplete_sentence(finished, cut)))
 
 
+def _lcm_grep_add_saved_outputs(payload: dict[str, Any], args: dict[str, Any], **kwargs) -> dict[str, Any]:
+    """#3661: a Hermes search over other chats that names no ``content_scope`` also looks into saved tool outputs,
+    unless a message of another chat holds all the words. The current chat does not count, because it holds the
+    question itself, nor does an earlier answer of these tools, because it repeats the question. ``payload`` comes
+    back unchanged when a message was found or there was nothing to search."""
+    engine = _require_engine(kwargs)
+
+    def is_evidence(hit: dict[str, Any]) -> bool:
+        if hit.get("type") != "message" or hit.get("from_current_session"):
+            return False
+        if hit.get("role") != "tool":
+            return True
+        row = engine._store.get(hit.get("store_id")) or {}
+        return not (str(row.get("tool_name") or "").startswith("lcm_")
+                    or str(row.get("content") or "").lstrip().startswith('{"query": '))
+
+    messages = payload.get("results")
+    if "error" in payload or payload.get("message_search_error") or not isinstance(messages, list) or (
+        payload.get("retried") is None and any(map(is_evidence, messages))
+    ):
+        return payload
+    try:
+        found = json.loads(_lcm_grep_full_text({**args, "content_scope": "externalized"}, **kwargs))
+    except Exception as exc:  # the messages are the answer the person had before; a failed extra look must not cost it
+        logger.warning("Saved-output search failed: %s", exc)
+        found = {"partial": {"payloads_searched": 0, "payloads_total": 0, "reasons": ["unreadable"],
+                             "prefix_bytes": _LCM_GREP_WIDE_PAYLOAD_BYTES}}
+    if "error" in found or not ("externalized_scan" in found or "partial" in found):
+        return payload
+    files, limit = found.get("results") or [], payload["limit"]
+    # The files hold every word and the messages do not, so they come first, but take at most three places from them.
+    files = files[:max(limit - len(messages), min(3, limit))]
+    payload["results"] = files + messages[:limit - len(files)]
+    payload["total_results"] += found.get("total_results", 0)
+    payload["content_scope"] = "both"
+    payload.update({key: found[key] for key in ("externalized_scan", "partial") if key in found})
+    return payload
+
+
 def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
     """Search LCM history using full-text, semantic, or RRF hybrid retrieval."""
     request_started = time.monotonic()
@@ -3010,14 +3069,11 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
     parsed_args.pop("_stemmed", None)
     parsed_args.pop("_payload_any_term_stash", None)
     parsed_args.pop("_payload_any_term_sort", None)
-    parsed_args.pop("_payload_fallback", None)
     parsed_args["_agent_operators"] = True
     parsed_args["_reader_default_payloads"] = _reader_any_session(engine) and mode == "full_text" and "content_scope" not in args
     # Hermes outside the current session: one search of the saved outputs per call, as in the reader.
     wide_payloads = _reader_any_session(engine) or str(args.get("session_scope", "current")).lower() in {"all", "session"}
     if mode == "full_text":
-        if wide_payloads and not _reader_any_session(engine) and not str(args.get("content_scope") or "").strip():
-            parsed_args["_payload_fallback"] = True
         if getattr(engine._config, "recall_grep_stemmed", False):
             # MessageStore.search owns the same readiness/failure fallback as recall.
             parsed_args["_stemmed"] = True
@@ -3053,7 +3109,6 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
                 retry_args["content_scope"] = "history"  # one payload budget per call; OR is history syntax
                 retry_args.pop("externalized_refs", None)  # payload-only: refused with content_scope=history
                 retry_args["_reader_default_payloads"] = False
-                retry_args.pop("_payload_fallback", None)
             retried_payload = json.loads(_lcm_grep_full_text(retry_args, **kwargs))
             if "summary_search_error" in payload:
                 retried_payload.setdefault("summary_search_error", payload["summary_search_error"])
@@ -3078,6 +3133,8 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
             payload = retried_payload
             payload["query"] = query
             payload["retried"] = "any_term"
+        if wide_payloads and not _reader_any_session(engine) and not str(args.get("content_scope") or "").strip():
+            payload = _lcm_grep_add_saved_outputs(payload, parsed_args, **kwargs)
         return json.dumps(payload)
 
     timeout_s = max(

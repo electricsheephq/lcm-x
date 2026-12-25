@@ -44,6 +44,7 @@ from .db_bootstrap import (
     run_versioned_migrations,
 )
 from .config import LCMConfig
+from .externalize import extract_externalized_refs
 from .ingest_protection import protect_message_for_ingest, protect_messages_for_ingest
 from .search_query import (
     build_snippet_with_span,
@@ -2621,6 +2622,13 @@ class MessageStore:
             "SELECT EXISTS(SELECT 1 FROM messages WHERE session_id = ?)",
             (session_id,),
         ).fetchone()[0])
+
+    def externalized_refs_of_session(self, session_id: str) -> set[str]:
+        """The saved-output file names that the session's rows hold (#3661)."""
+        return {ref for row in self._conn.execute(
+            "SELECT content, tool_calls FROM messages WHERE session_id = ? "
+            "AND (content LIKE '%; ref=%' OR tool_calls LIKE '%; ref=%')", (session_id,),
+        ) for text in row for ref in extract_externalized_refs(text)}
 
     def get_session_count(self, session_id: str) -> int:
         """Count messages in a session."""
