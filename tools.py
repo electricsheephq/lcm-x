@@ -6389,15 +6389,17 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         ordered, fts_anchor_info = place_fts_anchor(
             ordered, anchor_hits, arm_order, limit, arm_weights=arm_weights
         )
-    # -- A few messages missing: the page a complete index gives, except that this chat's own newest messages stay on it.
+    # -- A few messages missing: the page a complete index gives, except that newest messages the words find stay on it,
+    #    this chat's own on up to half of the places, those of other chats on up to a quarter.
     #    Proactive recall keeps out as with the anchor: it drops hits by their own score. --
     if word_order and not history_missing and kwargs.get("fts_anchor", True):
         anchored = ordered[fts_anchor_info["position"] - 1] if fts_anchor_info and fts_anchor_info["fired"] else None
-        ordered = keep_word_hits(ordered, [
-            entry for entry in word_order[:limit] if entry["hit"].get("node_id") is None
-            and not index_reach[0] <= entry["hit"]["store_id"] <= index_reach[1]
-            and entry["hit"].get("session_id") in scope_session_ids and entry["hit"]["store_id"] not in behind
-        ], limit, anchor=anchored)
+        late = [entry for entry in word_order[:limit] if entry["hit"].get("node_id") is None
+                and not index_reach[0] <= entry["hit"]["store_id"] <= index_reach[1]
+                and entry["hit"]["store_id"] not in behind]
+        mine = [entry for entry in late if entry["hit"].get("session_id") in scope_session_ids]
+        others = [entry for entry in late if entry["hit"].get("session_id") not in scope_session_ids]
+        ordered = keep_word_hits(ordered, mine[:(limit + 1) // 2] + others[:limit // 4], limit, anchor=anchored)
         if anchored is not None:
             fts_anchor_info["position"] = next(i for i, entry in enumerate(ordered, 1) if entry is anchored)
     # -- Best summary for the lowest other one; every message keeps its place, also the anchored one and those of the window.

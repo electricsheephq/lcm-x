@@ -683,8 +683,9 @@ holds that part where it is. In that state the page the word search alone
 would give stands, and its last quarter (2 of 8 places) goes to
 what only the search by meaning found: a message without a vector can be found by
 its words only, and the usual order would push it off the page. With fewer
-missing only `degraded_reason` says so, and the usual order stands, except that messages of the current conversation
-that the word search alone would show, and that the agent no longer has in view, stay on the page (at most half of it). With a complete
+missing only `degraded_reason` says so, and the usual order stands, except that missing messages that the word search
+alone would show stay on the page: those of the current conversation that the agent no longer has in view on up to half
+of it, those of other conversations on up to a quarter (2 of 8 places). With a complete
 index nothing about the answers changes. A backlog whose record names no
 range yet (written by an earlier version) leaves recall to the words until the
 next pass, and so does a count that takes more than a quarter of the time. With

@@ -166,7 +166,7 @@ def test_the_page_of_the_word_search_stands_and_its_last_quarter_goes_by_meaning
 
 
 @pytest.mark.parametrize("missing", [1, 200])
-def test_a_few_new_messages_of_another_chat_do_not_change_the_page(engine, missing):
+def test_a_few_new_messages_of_another_chat_change_at_most_a_quarter_of_the_page(engine, missing):
     history(engine, 200)
     say(engine, "older", *(f"The kiln had to fire at {number} degrees." for number in range(1200, 1206)), age_days=200)
     [fact] = say(engine, "older", SAME_MEANING, age_days=1)
@@ -182,8 +182,20 @@ def test_a_few_new_messages_of_another_chat_do_not_change_the_page(engine, missi
     assert "indexed" not in behind  # a few messages nearly always wait in a running chat
     assert behind["degraded_reason"] == FILLING
     late = set(shown(behind)) - set(shown(complete))
-    assert len(late) <= 1  # the best word hit of all may be one of them (#950), as with a complete index
+    assert len(late) == min(missing, 2)
     assert [i for i in shown(behind) if i not in late] == [i for i in shown(complete) if i in shown(behind)]
+
+
+def test_what_another_chat_said_a_moment_ago_stays_on_the_page(engine):
+    """Only the word search can find it yet, and more than a page of older messages is found by both searches."""
+    history(engine, 40)
+    say(engine, "older", *(f"The kiln did fire, day {number}." for number in range(30)), age_days=100)
+    index(engine)
+    [first, second, third] = say(engine, "other", *(f"The kiln does fire at {number} degrees now." for number in (1240, 1250, 1260)))
+    record(engine, remaining=True)
+    before = [i for i in words_only(engine) if i in (first, second, third)]
+    page = shown(ask(engine))
+    assert len(before) == 3 and len(page) == 8 and [i for i in page if i in before] == sorted(before[:2], key=page.index)
 
 
 def test_from_201_missing_messages_on_the_word_page_stands(engine):
@@ -265,6 +277,16 @@ def test_a_count_that_does_not_end_leaves_the_words_their_time(engine, monkeypat
     assert limits[0] > 5.5
     assert shown(result) == before and result["provenance"]["arms_run"] == ["fts"]
     assert "indexed" not in result and result["degraded_reason"] == FILLING
+
+
+def test_this_chat_keeps_at_most_half_of_the_page(engine):
+    engine.on_session_start("now", conversation_id="now", context_length=200_000)
+    meant = say(engine, "older", *(f"{SAME_MEANING} Day {number}." for number in range(20)), age_days=1)
+    index(engine)
+    said = say(engine, "now", *(f"The kiln did fire, try {number}." for number in range(8)))
+    record(engine, remaining=True)
+    page = shown(ask(engine))
+    assert len(set(page) & set(said)) == 4 and len(set(page) & set(meant)) == 4
 
 
 def test_what_this_chat_said_two_turns_ago_stays_on_the_page(engine, monkeypatch):
@@ -504,9 +526,9 @@ def test_a_short_word_page_is_filled_by_meaning():
     assert ids(words_then_meaning(entries(1), entries(20, 1, 21), entries(30, 20, 31), 4)) == [1, 20, 21, 30, 31]
 
 
-def test_own_messages_take_the_lowest_other_places_and_at_most_half():
+def test_kept_messages_take_the_lowest_other_places():
     ordered = entries(1, 2, 3, 4, 11, 12, 13)
     assert ids(keep_word_hits(ordered, entries(11), 4)) == [1, 2, 3, 11, 4, 12, 13]
-    assert ids(keep_word_hits(ordered, entries(11, 12, 13), 4))[:4] == [1, 2, 11, 12]
+    assert ids(keep_word_hits(ordered, entries(3, 11, 12), 4)) == [1, 3, 11, 12, 2, 4, 13]
     assert ids(keep_word_hits(ordered, entries(11), 4, anchor=ordered[3]))[:4] == [1, 2, 4, 11]
     assert keep_word_hits(ordered, entries(2), 4) is ordered

@@ -1140,8 +1140,8 @@ def words_then_meaning(
 def keep_word_hits(
     ordered: list[dict[str, Any]], words: list[dict[str, Any]], limit: int, *, anchor: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Put those of ``words`` that the page leaves out on its lowest other places, at most half of it; ``anchor`` stays."""
-    kept = {_hit_identity(entry["hit"]) for entry in words[:(limit + 1) // 2]}
+    """Put those of ``words`` that the page leaves out on its lowest other places; ``anchor`` stays."""
+    kept = {_hit_identity(entry["hit"]) for entry in words}
     late = [entry for entry in ordered[limit:] if _hit_identity(entry["hit"]) in kept]
     if not late:
         return ordered
