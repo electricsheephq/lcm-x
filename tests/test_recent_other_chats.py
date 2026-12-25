@@ -3,7 +3,9 @@
 import json
 import re
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -49,8 +51,15 @@ class Chats:
         self.engine.on_session_start(session, platform=platform, context_length=200000, hermes_home=str(self.path), **kwargs)
         self.say(session, "what did we do yesterday?", key=key, platform=platform, sender=sender, at=datetime.now(timezone.utc))
 
-    def ask(self, period="yesterday", **args):
-        answer = tools.lcm_recent({"period": period, **args}, engine=self.engine)
+    def call(self, agent, period="yesterday", **args):
+        """Hermes' tool executor hands its agent on, so that stands on the call stack."""
+        return tools.lcm_recent({"period": period, **args}, engine=self.engine)
+
+    def agent(self, author=None):
+        return SimpleNamespace(session_id=self.engine.current_session_id, _turn_author=author)
+
+    def ask(self, period="yesterday", author=None, **args):
+        answer = self.call(self.agent(author), period, **args)
         assert len(answer) <= tools._LCM_RECENT_MAX_RESPONSE_CHARS
         return json.loads(answer)
 
@@ -217,6 +226,59 @@ def test_away_from_the_computer_nothing_changes(tmp_path, monkeypatch, viewer):
     assert ask() == after
 
 
+# Who asks. The platform says only where the agent runs.
+
+BOT = {"id": "bot:other-machine/helper", "name": "helper", "is_bot": True}
+
+
+def _as_before(chats, call):
+    """This call gets the answer with the switch off, and the person gets the other chat."""
+    assert _sessions(chats.ask()) == ["desk"]
+    answer = call()
+    chats.config.recent_other_chats = False
+    assert answer == json.dumps(chats.ask()) and "ownersecret" not in answer
+    chats.config.recent_other_chats = True
+
+
+@pytest.mark.parametrize("viewer", [WINDOW, dict()])
+def test_another_agent_that_asks_in_a_local_chat_does_not_see_the_others(chats, viewer):
+    """`hermes peer dm` puts another machine's question into the Bot Chat, which is a Desktop chat of the person."""
+    chats.say("desk", "ownersecret")
+    chats.start("botchat", **viewer)
+    _as_before(chats, lambda: json.dumps(chats.ask(author=BOT)))
+
+
+def test_a_kanban_worker_does_not_see_the_others(chats, monkeypatch):
+    chats.say("desk", "ownersecret")
+    chats.start("card")
+
+    def worker():
+        with monkeypatch.context() as patch:
+            patch.setenv("HERMES_KANBAN_TASK", "t_7")
+            return json.dumps(chats.ask())
+    _as_before(chats, worker)
+
+
+@pytest.mark.parametrize("agent", [None, SimpleNamespace(session_id="new"), SimpleNamespace(session_id="another", _turn_author=None)])
+def test_without_hermes_word_on_who_asks_the_answer_is_the_one_of_before(chats, agent):
+    chats.say("desk", "ownersecret")
+    chats.start()
+    _as_before(chats, lambda: json.dumps(json.loads(chats.call(agent))))
+
+
+def test_the_agent_is_found_in_the_thread_that_runs_the_tool(chats):
+    """Hermes runs each tool call in a thread of its own, some from a method of the agent."""
+    class Agent(SimpleNamespace):
+        def invoke(self, *_):
+            return tools.lcm_recent({"period": "yesterday"}, engine=chats.engine)
+
+    chats.say("desk", "deskword")
+    chats.start()
+    with ThreadPoolExecutor(1) as pool:
+        for call in (lambda agent=chats.agent(): Agent.invoke(None), Agent(**vars(chats.agent())).invoke):
+            assert _sessions(json.loads(pool.submit(call).result())) == ["desk"]
+
+
 def test_a_chat_that_moves_into_a_messenger_loses_the_other_chats(chats):
     chats.say("desk", "deskword")
     chats.start()
@@ -234,6 +296,47 @@ def test_a_peer_or_a_room_hosted_as_local_is_not_the_local_user(chats, platform)
     chats.start("mydesk", key="agent:main:local:dm:local-4", platform="desktop")
     answer = chats.ask()
     assert _sessions(answer) == ["desk"] and "peerword" not in json.dumps(answer)
+
+
+def test_an_old_row_without_a_platform_does_not_hide_a_local_chat(chats):
+    chats.say("desk", "an old word", platform="", at=NOON - timedelta(days=40))
+    chats.say("desk", "deskword")
+    with chats.engine._store.connection as conn:
+        conn.execute("UPDATE messages SET source = ''  WHERE content = 'an old word'")
+    chats.start()
+    assert _sessions(chats.ask()) == ["desk"]
+
+
+@pytest.mark.parametrize("cut", [False, True])
+@pytest.mark.parametrize("group", ["before the window", "after the window", "in the session it goes on from", "in the chat it was copied from"])
+def test_a_local_chat_that_was_a_group_at_another_time_is_only_counted(tmp_path, monkeypatch, group, cut):
+    """Its summary reaches further than the window. Only the person at the computer asks, but a group's words are not theirs."""
+    chats = Chats(tmp_path, temporal_rollups_enabled=False)
+    chats.engine._store._ensure_identity_anchor_schema()
+    linked = group.startswith("in the")
+    at = NOON + timedelta(hours=12, minutes=1) if group == "after the window" else NOON - timedelta(days=1)
+    ids = chats.say("first" if linked else "mixed", "GROUPRAW", "x", key=GROUP, platform="telegram", sender=TWO, at=at)
+    ids += chats.say("mixed", "deskone", "desktwo", **WINDOW)
+    chats.summary("mixed", "GROUPSUMMARY of both places", ids)
+    if group == "in the session it goes on from":
+        chats.engine._store.write_metadata_json(["rotation_predecessor_session:mixed"], json.dumps("first"))
+    elif linked:
+        with sqlite3.connect(tmp_path / "state.db") as host:
+            host.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, parent_session_id TEXT, source TEXT, model_config TEXT)")
+            host.execute("INSERT INTO sessions VALUES ('mixed', 'first', 'desktop', ?)", (json.dumps({"_branched_from": "first"}),))
+    chats.say("plain", "plainword")
+    chats.start(**{**WINDOW, "key": "agent:main:local:dm:w2"})
+    if cut:  # The search for the chats ran out of time and says so; it did not see the group.
+        find = recent._window_sessions
+
+        def search(conn, others, *args):
+            found = find(conn, others, *args)
+            others.cut, others.elsewhere = True, set()
+            return found
+        monkeypatch.setattr(recent, "_window_sessions", search)
+    _never(chats, "GROUPSUMMARY", "GROUPRAW", periods=("yesterday",))
+    answer = chats.ask()
+    assert _sessions(answer) == ["plain"] and "Not listed: 1 other chat (2 messages)" in answer["other_chats_note"]
 
 
 @pytest.mark.parametrize("other", [
@@ -287,7 +390,7 @@ def test_helper_runs_and_ignored_sessions_are_not_chats(tmp_path):
     assert "helperword" not in json.dumps(answer) and "other_chats_note" not in answer
 
 
-@pytest.mark.parametrize("session", ["cron_7_20261224_0900", "lcm-sidecar:1", "bg_101500_aa11bb"])
+@pytest.mark.parametrize("session", ["cron_7_20261224_0900", "lcm-sidecar:1", "bg_101500_aa11bb", "preview_ab12cd"])
 def test_a_helper_is_known_by_its_id_alone(chats, session):
     chats.say(session, "helperword")
     chats.start()
@@ -377,6 +480,23 @@ def test_a_message_stored_after_its_day_stands_beside_the_day_text(tmp_path, per
     assert own or "over midnight" in content
 
 
+@pytest.mark.parametrize("period", ["7d", "date"])
+def test_a_message_said_before_midnight_and_stored_after_it_stands_under_its_own_day(chats, period):
+    """Only the next day's summary holds it."""
+    chats.engine._store._ensure_identity_anchor_schema()
+    day = NOON - timedelta(days=3)
+    midnight = day + timedelta(hours=12)
+    chats.summary("old", "a summary of the day", chats.say("old", "rawone", "rawtwo", at=day), at=day)
+    (late,) = chats.say("old", "a late word", at=midnight - timedelta(minutes=2), stored=midnight + timedelta(minutes=20))
+    chats.summary("old", "a summary of the next day", [late, *chats.say("old", "rawthree", at=midnight + timedelta(minutes=21))],
+                  at=midnight + timedelta(minutes=20))
+    chats.start()
+    content = chats.ask(f"date:{day.date()}" if period == "date" else period)["other_chats"][0]["content"]
+    first = content.split(f"[{midnight.date()}]")[0]
+    assert "a summary of the day" in first and f"#{late} user: a late word" in first
+    assert content.count("a summary of the next day") == (period == "7d") and "raw" not in content
+
+
 @pytest.mark.parametrize("room, note", [(280, "This window also has 2 other chats (2 messages) that did not fit."), (20, None)])
 def test_an_almost_full_answer_names_the_others_in_short_or_not_at_all(tmp_path, room, note):
     chats = Chats(tmp_path, temporal_rollups_enabled=False)
@@ -387,7 +507,7 @@ def test_an_almost_full_answer_names_the_others_in_short_or_not_at_all(tmp_path,
 
     def ask(shown):
         chats.config.recent_other_chats = shown
-        return tools.lcm_recent({"period": "yesterday"}, engine=chats.engine)
+        return chats.call(chats.agent())
 
     with chats.engine._store.connection as conn:
         conn.execute("UPDATE summary_nodes SET summary = ?", ("x" * (100 + tools._LCM_RECENT_MAX_RESPONSE_CHARS - room - len(ask(False))),))
@@ -756,7 +876,9 @@ def test_a_command_line_chat_sees_every_profile_of_the_store(chats):
 def test_an_answer_for_lcm_retrieve_has_no_other_chats(chats):
     chats.say("old", "we fixed the heron pump")
     chats.start()
+    agent = chats.agent()
     answer = json.loads(tools.lcm_recent({"period": "yesterday"}, engine=chats.engine, require_summary_leads=True))
+    assert agent and "other_chats" in chats.ask()
     assert "other_chats" not in answer and "other_chats_note" not in answer
 
 

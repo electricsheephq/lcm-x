@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import sqlite3
+import sys
 from contextlib import closing, nullcontext
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
@@ -1921,14 +1922,14 @@ def _fit_recent(result, sections, now, limit, legacy_sections, scope, legacy_byt
 # A chat at the computer also gets the other chats held there (#3280): find them, add them to the answer.
 _LOCAL_PLATFORMS = frozenset({"cli", "desktop", "tui", "acp", "local", "gui"})
 _HELPER_PLATFORMS = frozenset({"cron", "subagent", "curator", "batch", "webhook", "msgraph_webhook"})
-_HELPER_IDS = ("cron_", "bg_", "lcm-sidecar:")
+_HELPER_IDS = ("cron_", "bg_", "preview_", "lcm-sidecar:")
 _NAMED_CHATS, _TEXT_CHATS, _TEXT_MESSAGES, _MESSAGE_CHARS, _SHORTEST_TEXT = 10, 24, 400, 1200, 80
 _NOTE_ROOM, _CHAT_ROOM, _LEAST_ROOM = 800, 800, 2000  # Characters.
 
 
 class _OtherChats:
     def __init__(self, search):
-        self.search, self.cut, self.chats, self.unclear, self.days = search, False, [], [], set()
+        self.search, self.cut, self.chats, self.unclear, self.days, self.elsewhere = search, False, [], [], set(), set()
 
 
 @dataclass
@@ -1945,9 +1946,22 @@ def _is_local(conversation, platform):
     return platform in _LOCAL_PLATFORMS and (key[0] != "agent" or len(key) < 4 or key[2] in _LOCAL_PLATFORMS and key[3] == "dm")
 
 
+def _person_asks(session):
+    """Whether the running turn is the person's own. The platform only says where the agent runs. Hermes' agent object knows who
+    wrote its turn, and it stands on the stack of every call it makes: no author is the person. A no when it can't be found."""
+    frame = sys._getframe()
+    while frame is not None:
+        for name in ("agent", "self"):
+            agent = frame.f_locals.get(name)
+            if hasattr(agent, "_turn_author") and getattr(agent, "session_id", None) == session:
+                return agent._turn_author is None and not os.environ.get("HERMES_KANBAN_TASK")
+        frame = frame.f_back
+    return False
+
+
 def _window_sessions(conn, others, lo, hi, late):
     """{session: (its newest time in the window, conversation, where to find what was said in the window and stored after it)}.
-    It takes one step for each session of the store."""
+    It takes one step for each session of the store and notes in `others` which of them were elsewhere, at whatever time."""
     found, later = {}, {}
     # The other half of the time is for reading what this finds.
     conn = _RecentDayQueries(conn.conn, conn.deadline - max(0, conn.deadline - monotonic()) / 2)
@@ -1955,14 +1969,16 @@ def _window_sessions(conn, others, lo, hi, late):
     order = "ORDER BY conversation_id DESC, session_id DESC LIMIT 1"
     stored = "(SELECT {} FROM messages INDEXED BY idx_msg_session_ts WHERE session_id = one.session_id AND timestamp >= ?"
     try:
-        for session, conversation, stamp, after in conn.rows(
+        for session, conversation, source, stamp, after in conn.rows(
             f"WITH RECURSIVE every(place) AS (SELECT ({step} >= '' {order}) UNION ALL SELECT ifnull("
             f"({step} = one.conversation_id AND session_id < one.session_id {order}), "
             f"({step} < one.conversation_id {order})) FROM every CROSS JOIN messages one ON store_id = place) "
-            f"SELECT session_id, conversation_id, {stored.format('max(timestamp)')} AND timestamp < ?), "
+            f"SELECT session_id, conversation_id, source, {stored.format('max(timestamp)')} AND timestamp < ?), "
             f"{stored.format('store_id')} ORDER BY timestamp LIMIT 1) FROM every CROSS JOIN messages one ON store_id = place",
             (lo - _EVENT_TIME_LATE_TOLERANCE_S, hi, hi if late else 1e18),
         ):
+            if not _is_local(conversation, source or "cli"):
+                others.elsewhere.add(session)
             if stamp is not None:
                 found[session] = stamp, conversation, None
             if after is not None:
@@ -2015,10 +2031,10 @@ def _first_own_message(conn, engine, session, parent):
 
 def _read_other_chats(conn, engine, window, now, family, enabled, event_time_dates, sections):
     """The other chats at this computer with messages in the window, for a chat at the computer. None for any other chat, for a
-    helper run, and when switched off. It uses what the running chat's part (`sections`) left of the half second."""
+    helper run or a turn that isn't the person's own, and when switched off. It uses what the running chat's part (`sections`) left of the half second."""
     scope, conversation = str(engine.current_session_id or ""), str(getattr(engine, "current_conversation_id", None) or "")
     if (not getattr(engine._config, "recent_other_chats", True) or scope.startswith(_HELPER_IDS)
-            or not _is_local(conversation, getattr(engine, "current_session_platform", ""))):
+            or not _is_local(conversation, getattr(engine, "current_session_platform", "")) or not _person_asks(scope)):
         return None
     others = _OtherChats(" If the person agrees, search them with lcm_grep: query=words to look for, session_scope='all', "
                          f"time_from='{_recent_iso(window.start)}', time_to='{_recent_iso(window.end)}'.")
@@ -2052,7 +2068,12 @@ def _read_other_chats(conn, engine, window, now, family, enabled, event_time_dat
                     own = _first_own_message(conn, engine, session, branches[session])
                     rows = [row for row in rows if row[1] >= own]
                 if rows:
-                    unclear |= not all(_is_local(*name) for name in names)
+                    # Its summaries can hold words of all it goes on from or was copied from, also from before the window.
+                    line = _snapshot_raw_sessions(conn, [session, *filter(None, [branches.get(session)])], engine)[0]
+                    if others.cut:  # Not every session was looked at.
+                        names.update(conn.rows("SELECT DISTINCT ifnull(conversation_id, ''), ifnull(nullif(source, ''), 'cli') FROM json_each(?) "
+                                               "CROSS JOIN messages INDEXED BY idx_msg_session_ts WHERE session_id = value", (json.dumps(line),)))
+                    unclear |= not others.elsewhere.isdisjoint(line) or not all(_is_local(*name) for name in names)
                     parts.setdefault(heads[session], []).extend(rows)
             rows = [row for part in parts.values() for row in part]
             others.days |= {row[7] for row in rows}
@@ -2088,7 +2109,7 @@ def _chat_entry(rows):
 
 def _read_chat_text(conn, chat, parts, window, now, family, enabled, event_time_dates, sections):
     """Day by day: day texts or summaries, then the messages they do not cover."""
-    calendar, summaries, known, late = window.calendar, {}, set(), set()
+    calendar, summaries, known = window.calendar, {}, set()
     for rows in parts:
         covering, reads = list(dict.fromkeys(row[0] for row in rows)), []
         for day in sorted({row[7] for row in rows}, reverse=True):
@@ -2098,20 +2119,21 @@ def _read_chat_text(conn, chat, parts, window, now, family, enabled, event_time_
                 section.start < end and start < section.end for section in sections))
             read = _probe_recent_day(conn, list(dict.fromkeys((*covering, *family))) if given else covering, max(window.start, start),
                                      min(now, end), end <= now, enabled, True, event_time_dates, calendar)
-            known |= read.sources.covered_ids | read.sources.other_source_ids
-            if read.rollup and _made_of_own_messages(read.rollup):  # Such a day text lacks what was stored after its day.
-                late |= {row[1] for row in rows if row[7] == day and row[1] in read.sources.other_source_ids}
+            held = read.sources.covered_ids
+            if not read.rollup or not _made_of_own_messages(read.rollup):  # Such a day text lacks what was stored after its day.
+                held |= read.sources.other_source_ids
+            known |= {(day, store_id) for store_id in held}
             if not given:
                 reads.append(read)
                 continue
             words = {item.first for section in sections or () for item in section.said or () if item.role != "tool"}
-            known |= words
+            known |= {(day, store_id) for store_id in words}
             if read.sources.nodes or any(row[1] in words for row in rows):
                 chat.entry["in_sections"] = True
         for section in _compose_sections(reads, window, covering[0]):
             for text in section.parts:
                 summaries.setdefault(text, (calendar.day(section.start), 0, text))
-    fresh = sorted((row for rows in parts for row in rows if row[6] and (row[1] not in known or row[1] in late)), key=lambda row: (row[5], row[1]))
+    fresh = sorted((row for rows in parts for row in rows if row[6] and (row[7], row[1]) not in known), key=lambda row: (row[5], row[1]))
     chat.left_out, fresh = max(0, len(fresh) - _TEXT_MESSAGES), fresh[-_TEXT_MESSAGES:]
     texts = dict(conn.execute("SELECT store_id, CASE WHEN content GLOB '[[]*' THEN content ELSE substr(content, 1, ?) END "
                               "FROM json_each(?) source CROSS JOIN messages ON store_id = source.value",
