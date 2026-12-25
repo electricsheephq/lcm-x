@@ -20,6 +20,7 @@ from tests.invariants.test_issue_2815_uid_restart import _view
 from tests.test_host_uid_shadow import _state_db
 from tests.test_issue_581_582_store_complete_survival import _covered, summaries as summaries
 from tests.test_issue_671_stub_first_exit import STUB, tool_pair
+from tests.old_joined_row import old_joined_rows  # noqa: F401  (a fixture, asked for by name)
 
 pytestmark = pytest.mark.issue(2815)
 SHAPES = ("plain", "carrier")
@@ -155,6 +156,7 @@ def _pairs(output):
     )
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 @pytest.mark.parametrize(("shape", "exit_case"), [
     ("plain", "fresh"), ("plain", "refused"), ("plain", "hidden"),
     ("carrier", "refused"), ("carrier", "two-absorbed"),
@@ -375,6 +377,7 @@ def _binding_records(engine, uid):
     ).fetchall()
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 @pytest.mark.parametrize("origin", ["host", "engine"])
 @pytest.mark.parametrize("cold", [False, True], ids=["warm", "cold"])
 def test_carrier_adopts_with_proven_engine_uid(tmp_path, monkeypatch, summaries, origin, cold):
@@ -613,6 +616,7 @@ def test_forced_overflow_starts_from_pretrim_view(tmp_path, monkeypatch, summari
         assert overflow.call_args_list[0].args[1] == scope.before
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 @pytest.mark.parametrize("shape", SHAPES)
 def test_cold_bind_matches_unset(tmp_path, monkeypatch, summaries, shape):
     path = tmp_path / "store"
@@ -653,6 +657,7 @@ def test_adopted_assembly_preserves_no_cap_argument(tmp_path, monkeypatch, summa
         assert assembly.call_args.kwargs["assembly_cap_override"] is None
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 @pytest.mark.parametrize("shape", SHAPES)
 @pytest.mark.parametrize("fault", ["aged-result", "missing-uid"])
 def test_adopted_assembly_on_production_shape(tmp_path, monkeypatch, summaries, shape, fault):
@@ -704,6 +709,7 @@ def test_adopted_assembly_on_production_shape(tmp_path, monkeypatch, summaries, 
             assert stub["message_uid"] == first_tool["message_uid"]
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 def test_carrier_emits_standalone_remainder_keys(tmp_path, monkeypatch, summaries):
     with _closing(_seed(tmp_path / "store")) as engine:
         view = _carrier_replay(engine, "engine", re_glue=False)
@@ -717,6 +723,7 @@ def test_carrier_emits_standalone_remainder_keys(tmp_path, monkeypatch, summarie
         assert output[1] == {"role": "user", "content": remainder, "message_uid": absorbed}
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 @pytest.mark.parametrize("shape", SHAPES)
 def test_pre_leaf_condensation_is_adopted(tmp_path, monkeypatch, summaries, shape):
     with _closing(_seed(tmp_path / "store")) as engine:
