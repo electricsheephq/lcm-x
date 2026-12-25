@@ -37,8 +37,8 @@ tool, even when its flag is enabled. The manifest retains all 16 declarations.
 
 | Tool | Use |
 |------|-----|
-| `lcm_grep` | Search current-session raw messages and summaries. `mode='full_text'` is the byte-compatible default; `mode='semantic'` searches embedded summaries; `mode='hybrid'` combines full-text and semantic ranks with RRF. Set `exclude_current_session=true` or pass `exclude_session_ids` to remove sessions before candidate caps, fusion, and final ranking. Opt into `content_scope='externalized'` or `'both'` for bounded literal search over recoverable payload prefixes owned by the active session. Opt into `session_scope='all'` or `session_scope='session'` (with `session_id`) for bounded archive recovery over rows already present in `lcm.db`, including externally backfilled rows that may carry source strings such as `openclaw-lcm:*`; broader scopes return raw-message hits only in full-text mode and cannot search externalized payloads. Raw-message filters `role`, `time_from`, `time_to`, `source`, and `conversation_id` are pushed into the full-text query; when any is supplied, externalized payload results are omitted, and summary hits are omitted for the role/conversation filters so the filter contract stays exact; with `time_from`/`time_to`, current-scope full-text search also returns summaries whose covered span overlaps the window (inclusive at both ends). Without `role`, stored answers of LCM-X's own tools (also `mcp__<server>__lcm_*`) go behind all other results in every sort order, never use up the fetch, and do not keep the any-term retry from running; such a result carries `tool_name`. When only such answers held all the words, the first of them that found them, and does not only repeat the question, keeps the last place of the any-term page. A saved output opened with `lcm_expand` counts as the output itself, not as such an answer: the store holds its text in no other row. Use `session_search` for earlier separate sessions or broad cross-session recall. |
-| `lcm_recall` | Search the agent's entire memory across ALL conversations and all time by meaning. Runs three arms over the whole local database — full-text raw messages, embedded summary KNN, and verbatim chunk KNN — removes sessions selected by `exclude_current_session` or `exclude_session_ids`, then fuses the remaining candidates with RRF, dedupes chunk hits against FTS by `store_id`, and applies a soft prior `final_score = rank_score × (1 + scope_bias × is_current_conversation) × recency_boost(half_life=30d, floor 0.5)`. `scope_bias` (0..1, default 0.5) and recency are ranking BOOSTS, never filters. Messages of this chat that the model still has word for word in its context go behind all other hits the search fetched (each search fetches 50 at the default `limit`); their scores stay the same. Behind them stand stored answers of LCM-X's own tools: they are copies of what was found before. Three options that are off by default (`recall_min_sessions`, `recall_adjacent_reply`, `recall_later_statements`) choose their extra entries after that and can bring such a message forward again. `include` selects `all`/`summaries`/`verbatim`. An optional voyage `rerank-2.5-lite` stage (`LCM_RERANK_ENABLED`, default off) reorders the top window of candidates AFTER the scope/recency prior (it can lift messages of the context and LCM-X's own answers again), as a pure rank-reorder (voyage relevance is never spliced onto the RRF scale); transient failures (no provider, network, deadline) preserve the incoming order. If the privacy residual detector refuses a candidate, the rerank stage also keeps that order and sends no rerank request (`provenance.rerank`: `skipped: privacy-withheld candidate (N of M)`, #3122). Other rerank privacy-policy errors propagate. When embeddings are disabled or the vector corpora are empty the tool degrades to the full-text arm — including for `include='summaries'`, whose only vector arm is dead in that state, so a summaries request still returns full-text hits rather than nothing; a stale cloud identity preserves the full-text arm and reports `embedding_identity_stale:`, while invalid policies, refused queries, and dispatch-time errors still raise (#370). Each hit carries an `expand_hint`: verbatim excerpts get `lcm_expand(store_id=..., content_offset=...)`, current-session summary hits get `lcm_expand(node_id=...)`, and cross-session summary hits get `lcm_expand(node_id=..., session_id=...)`. Every verbatim message hit, in both `detail='snippets'` and `detail='answer_ready'`, also carries `event_time` (ISO 8601 UTC to the second, e.g. `2024-03-20T13:45:30Z`) when the row has a host observation time (`messages.observed_at`), plus `event_time_source` (e.g. `host_message_timestamp`) when that is recorded; rows without one, such as imported history, carry neither key, and the hit `timestamp` stays LCM's write time. A hit of the model's own call (Hermes or the MCP reader) without these fields, summaries included, carries `stored` instead, the day of its `timestamp` (`2024-03-20`): the day LCM stored it (for a summary, its newest message), or for imported chats the day it was written if the source said so. It is a day of the zone in which the store counts, like a plain date in `time_from` and `time_to`, and the tool description names that zone if it isn't UTC. In a store that counts in UTC it can be one day off the local date. A hit whose event time was not read or did not fit has it too; the `event_time_unavailable` marker tells the two apart. Times before 2000 and optional extra entries get none. It is added last, best hit first, only while the answer has room, and never costs a hit. Summary hits do not carry the event-time fields, and they change neither ranking nor `content`. A missing `event_time` means no recorded time only when the response has no `event_time_unavailable` marker: when the event-time read was skipped because the request deadline was spent, or failed, the response carries `event_time_unavailable: true` and `event_time_unavailable_reason` (`deadline` or `read_error`), and the hits it covered carry no event-time fields. The fields never cost a hit under the response cap: the cap sizes the whole response without them, and a response over the cap with them loses the fields, lowest-ranked hit first, before any hit, with reason `response_cap` (left out only when the marker itself would be what evicts a hit). The read is bounded by `recall_query_timeout_s` and never extends the call. Use `lcm_grep(mode='full_text')` for exact text in a known range and `lcm_load_session` for full transcripts. |
+| `lcm_grep` | Search current-session raw messages and summaries. `mode='full_text'` is the byte-compatible default; `mode='semantic'` searches embedded summaries; `mode='hybrid'` combines full-text and semantic ranks with RRF. Set `exclude_current_session=true` or pass `exclude_session_ids` to remove sessions before candidate caps, fusion, and final ranking. Opt into `content_scope='externalized'` or `'both'` for bounded search over saved tool outputs. Opt into `session_scope='all'` or `session_scope='session'` (with `session_id`) for bounded archive recovery over rows already present in `lcm.db`, including externally backfilled rows that may carry source strings such as `openclaw-lcm:*`; broader scopes return raw-message hits and, in full-text mode without `content_scope`, saved tool outputs when no message of another chat holds all the words. Raw-message filters `role`, `time_from`, `time_to`, `source`, and `conversation_id` are pushed into the full-text query; when any is supplied, externalized payload results are omitted, and summary hits are omitted for the role/conversation filters so the filter contract stays exact; with `time_from`/`time_to`, current-scope full-text search also returns summaries whose covered span overlaps the window (inclusive at both ends). Without `role`, stored answers of LCM-X's own tools (also `mcp__<server>__lcm_*`) go behind all other results in every sort order, never use up the fetch, and do not keep the any-term retry from running; such a result carries `tool_name`. When only such answers held all the words, the first of them that found them, and does not only repeat the question, keeps the last place of the any-term page. A saved output opened with `lcm_expand` counts as the output itself, not as such an answer: the store holds its text in no other row. Use `session_search` for earlier separate sessions or broad cross-session recall. |
+| `lcm_recall` | Search the agent's entire memory across ALL conversations and all time by meaning. Runs three arms over the whole local database — full-text raw messages, embedded summary KNN, and verbatim chunk KNN — removes sessions selected by `exclude_current_session` or `exclude_session_ids`, then fuses the remaining candidates with RRF, dedupes chunk hits against FTS by `store_id`, and applies a soft prior `final_score = rank_score × (1 + scope_bias × is_current_conversation) × recency_boost(half_life=30d, floor 0.5)`. `scope_bias` (0..1, default 0.5) and recency are ranking BOOSTS, never filters. Messages of this chat that the model still has word for word, from the same speaker, in its context go behind all other hits the search fetched (each search fetches 50 at the default `limit`); their scores stay the same. Behind them stand stored answers of LCM-X's own tools: they are copies of what was found before. Three options that are off by default (`recall_min_sessions`, `recall_adjacent_reply`, `recall_later_statements`) choose their extra entries after that and can bring such a message forward again. `include` selects `all`/`summaries`/`verbatim`. An optional voyage `rerank-2.5-lite` stage (`LCM_RERANK_ENABLED`, default off) reorders the top window of candidates AFTER the scope/recency prior (it can lift messages of the context and LCM-X's own answers again), as a pure rank-reorder (voyage relevance is never spliced onto the RRF scale); transient failures (no provider, network, deadline) preserve the incoming order. If the privacy residual detector refuses a candidate, the rerank stage also keeps that order and sends no rerank request (`provenance.rerank`: `skipped: privacy-withheld candidate (N of M)`, #3122). Other rerank privacy-policy errors propagate. When embeddings are disabled or the vector corpora are empty the tool degrades to the full-text arm — including for `include='summaries'`, whose only vector arm is dead in that state, so a summaries request still returns full-text hits rather than nothing; a stale cloud identity preserves the full-text arm and reports `embedding_identity_stale:`, while invalid policies, refused queries, and dispatch-time errors still raise (#370). Each hit carries an `expand_hint`: verbatim excerpts get `lcm_expand(store_id=..., content_offset=...)`, current-session summary hits get `lcm_expand(node_id=...)`, and cross-session summary hits get `lcm_expand(node_id=..., session_id=...)`. Every verbatim message hit, in both `detail='snippets'` and `detail='answer_ready'`, also carries `event_time` (ISO 8601 UTC to the second, e.g. `2024-03-20T13:45:30Z`) when the row has a host observation time (`messages.observed_at`), plus `event_time_source` (e.g. `host_message_timestamp`) when that is recorded; rows without one, such as imported history, carry neither key, and the hit `timestamp` stays LCM's write time. A hit of the model's own call (Hermes or the MCP reader) without these fields, summaries included, carries `stored` instead, the day of its `timestamp` (`2024-03-20`): the day LCM stored it (for a summary, its newest message), or for imported chats the day it was written if the source said so (a message without a time of its own in an export has the date of its conversation). It is a day of the zone in which the store counts, like a plain date in `time_from` and `time_to`, and the tool description names that zone if it isn't UTC. In a store that counts in UTC it can be one day off the local date. A hit whose event time was not read or did not fit has it too; the `event_time_unavailable` marker tells the two apart. Times before 2000 and optional extra entries get none. It is added last, best hit first, only while the answer has room, and never costs a hit. Summary hits do not carry the event-time fields, and they change neither ranking nor `content`. A missing `event_time` means no recorded time only when the response has no `event_time_unavailable` marker: when the event-time read was skipped because the request deadline was spent, or failed, the response carries `event_time_unavailable: true` and `event_time_unavailable_reason` (`deadline` or `read_error`), and the hits it covered carry no event-time fields. The fields never cost a hit under the response cap: the cap sizes the whole response without them, and a response over the cap with them loses the fields, lowest-ranked hit first, before any hit, with reason `response_cap` (left out only when the marker itself would be what evicts a hit). The read is bounded by `recall_query_timeout_s` and never extends the call. Use `lcm_grep(mode='full_text')` for exact text in a known range and `lcm_load_session` for full transcripts. |
 | `lcm_query_state` | Query the feature-flagged same-DB V4 assertion sidecar by canonical subject, optional predicate/kind/scope/speaker, and optional as-of boundary. Returns typed lifecycle state with exact message store IDs, character spans, hashes, and quotes. It preserves unresolved conflicts and never treats recency alone as supersession. |
 | `lcm_compute` | Execute a question-derived, provider-neutral date/count/sum/difference/order/latest-state operation over exact raw spans or assertion IDs. Values, units, labels, keys, dates, operand order, completeness, and final wording are validated; unsupported or ambiguous inputs return an evidence-only fallback. |
 | `lcm_compile_evidence` | Turn one bounded semantic proposal into an exact-source-grounded evidence brief. The proposal may name facets and operands, but product code validates refs, quotes, spans, entities, dates, values, units, distinct keys, roles, and sources; finite coverage is never accepted from the proposal alone. |
@@ -193,7 +193,7 @@ Citation, session-density and character caps still apply; time delivery order
 still sorts the selected hits. Session delivery and internal callers skip the
 step. This is configuration, not a model-visible tool argument.
 
-All `detail="snippets"` responses enforce the 64,000-character `response_char_cap` on the whole serialized JSON, including the query echo, envelope, provenance and JSON escaping. This applies with snippet windows off or on, after skipped window reads, and with extras. Full hits are dropped from the end in rank order when needed, setting `response_cap_truncated: true`. With windows off or a skipped window read, an over-cap whole response cuts a query longer than 4,096 characters to its first 4,096 characters before stripping optional event-time fields or dropping hits. After a successful window read, the query is cut only if the no-hit envelope, including every marker the fit can add, exceeds the cap. A query cut adds top-level `query_truncated: true`; otherwise that key is absent. On the successful windows path, the envelope fit budgets the time-order marker and can evict hits to make room for it; it does not strip event-time fields first. On plain snippets and skipped window reads, optional event-time fields give way before hits, and the time-order marker is included only if it fits without evicting a hit; snippets fall back to score order if it does not fit. Optional `event_time_unavailable` and `extra_entries_skipped` markers are included only when they fit. Responses that already fit stay unchanged; stored rows are never changed.
+All `detail="snippets"` responses enforce the 64,000-character `response_char_cap` on the whole serialized JSON, including the query echo, envelope, provenance and JSON escaping, counted with a `\uXXXX` escape (six characters, twelve for an emoji) for each non-ASCII character. The answer itself carries the characters, so for other scripts it is shorter than the count. This applies with snippet windows off or on, after skipped window reads, and with extras. Full hits are dropped from the end in rank order when needed, setting `response_cap_truncated: true`. With windows off or a skipped window read, an over-cap whole response cuts a query longer than 4,096 characters to its first 4,096 characters before stripping optional event-time fields or dropping hits. After a successful window read, the query is cut only if the no-hit envelope, including every marker the fit can add, exceeds the cap. A query cut adds top-level `query_truncated: true`; otherwise that key is absent. On the successful windows path, the envelope fit budgets the time-order marker and can evict hits to make room for it; it does not strip event-time fields first. On plain snippets and skipped window reads, optional event-time fields give way before hits, and the time-order marker is included only if it fits without evicting a hit; snippets fall back to score order if it does not fit. Optional `event_time_unavailable` and `extra_entries_skipped` markers are included only when they fit. Responses that already fit stay unchanged; stored rows are never changed.
 
 A message hit found by word search starts from the piece SQLite's search picks: about 40 words, with `>>>` and `<<<` around the matches. When that piece already holds the whole message, recall shows it as it is. Otherwise, with `detail="snippets"`, recall shows up to 300 characters of the message around that piece, as plain text without marks, so a message of at most 300 characters is always whole. If the message itself holds such marks near the match, the marked piece stays. `lcm_grep` and the short text of `detail="answer_ready"` hits keep SQLite's piece. Proactive recall shows the word search's own short piece for a message found only by its words, because its block has a fixed token budget. A message hit found by meaning shows the start of its matched chunk.
 
@@ -276,8 +276,8 @@ its system prompt again, for example at a compaction.
 Default scopes differ per tool (see the table in the README's Retrieval contract): most tools
 default to the current session, and `lcm_recall` searches every conversation. `lcm_grep` accepts
 `session_scope='all'` or `session_scope='session'` as an explicit opt-in for
-bounded archive search over rows already present in `lcm.db` (raw-message hits
-only). Once a session id is known, `lcm_load_session` can enumerate that session's
+bounded archive search over rows already present in `lcm.db`: raw messages and,
+when no message of another chat holds all the words, saved tool outputs. Once a session id is known, `lcm_load_session` can enumerate that session's
 raw transcript in chronological `store_id` pages without a search query. Use
 Hermes `session_search` for broad cross-session history outside the LCM database.
 
@@ -299,7 +299,10 @@ not-found error.
 `lcm_expand_query(output='evidence')` uses the same `context_max_tokens` budget,
 recursive DAG traversal, raw-hit deduplication, and pagination metadata as answer
 mode, but returns the serialized blocks under `evidence` before synthesis. This
-path makes no auxiliary LLM call. `output='answer'` remains the default.
+path makes no auxiliary LLM call. `output='answer'` remains the default. Its
+budget also counts the JSON around the text. Matching messages that are too long
+for it are cut or left out from the last one on, and `context_pagination` names
+the first place that is missing.
 
 `lcm_retrieve` is a policy envelope around those existing tools, not another
 answering model. Its controller logic has no provider client; a dispatched
@@ -356,13 +359,16 @@ answer is cut off again, tell the person what was not searched. The size limit o
 answer never removes the key.
 
 - `lcm_recall`, `lcm_grep` with `mode='semantic'` or `'hybrid'`, and `lcm_recent`
-  search under a time limit and can carry the key. `lcm_evidence_pack`,
+  search under a time limit and can carry the key. A plain `lcm_grep` carries it when its page is complete for the words as
+  typed and only a wider try was cut or failed: the one with any of the words (2 seconds, only beside messages the model still
+  reads) or the one with other forms of the words (1 second). `lcm_evidence_pack`,
   `lcm_compile_evidence` and `lcm_retrieve` pass it on from the search they ran.
 - `lcm_recent` names dates. A date counts as read only after its check by message
   time. Ask once more, or for fewer days. If the answer is cut off again, tell the
   person which days are missing.
-- `lcm_grep` with `mode='full_text'` and `lcm_expand_query` search without a time
-  limit, so they never carry it. The time limit of `lcm_expand_query` covers only the
+- The first search of `lcm_grep` with `mode='full_text'` (all words as typed) and the
+  search of `lcm_expand_query` have no time limit, so they never set it; of a plain
+  `lcm_grep` it always names a wider try. The time limit of `lcm_expand_query` covers only the
   written answer. A reader that also searches copies of other stores waits only
   briefly for those copies in every mode, and marks a missing one `late` in
   `other_stores`.
@@ -379,14 +385,23 @@ answer never removes the key.
 - When the by-day read of `lcm_recent` fails with a database error, for example because
   the store is locked, the stored sections come back without the key.
 - Through the read-only MCP reader the key follows the reader's own `store_uuid` and
-  `reader` keys. With copies of other stores, `other_stores` comes first too.
+  `reader` keys. With copies of other stores, `other_stores` comes first too. A copy whose own search was cut off has
+  `status: "incomplete"` and the same sentence in its entry there.
 
 ### Full-text, semantic, and hybrid modes
 
 `lcm_grep` defaults to `mode='full_text'`. Omitting `mode` or setting it to
-`full_text` uses the historical FTS path without changing its serialized result.
+`full_text` uses full-text search.
 The existing `sort` argument still controls ordering inside that full-text arm;
 it is separate from the retrieval `mode`.
+
+A full-text query first looks for messages that hold all its words as typed. Only when it finds nothing does it try
+again with any of the words (`retried: "any_term"`). Messages the model still reads, such as the question it is searching
+for, do not count as found when they are all there is; the best of them stays first. Hits on other forms of the words then stand between the hits as
+typed: `invoices` finds `invoice`. For several words this needs `sort` left out or `relevance`. They come from the stemmed index `lcm_recall`
+uses, and `fts_index: "stem"` says that the page holds some. A mark goes when saved outputs take the places of all hits it stands for. A query with a quoted phrase or a `term*` prefix, and one
+token that is no plain word (`config_loader.py`, `ERR_4471`, `iOS`), keep their exact meaning.
+
 When `lcm_grep` or `lcm_recall` falls back to substring search, it keeps up to 256 of the longest terms and reports how many it skipped.
 
 If full-text search raises while searching raw messages or summary nodes, the
@@ -428,7 +443,8 @@ The same deadline covers provider resolution, query embedding, optional NumPy
 import, bounded KNN, result hydration, FTS fallback, both hybrid arms, and
 fusion. A disabled/missing provider or transient semantic failure degrades to
 the existing full-text result when one is available, adding
-`degraded_to_fts: true`, `degraded_reason`, and `coverage: 'none'`. A session without any
+`degraded_to_fts: true`, `degraded_reason`, and `coverage: 'none'`. So does a local FastEmbed index
+that is still being built, for example after a change of the model. A session without any
 summary yet is no failure: the answer holds full-text hits, with `degraded_to_fts: false`,
 `coverage: 'full'` and a `note` that says so. In both cases only the first full-text search runs,
 without the second try with any of the words that `mode='full_text'` makes when nothing holds all of them. Fallback
@@ -565,7 +581,7 @@ the ranked window. When two or more arms ran and fusion pushed the full-text
 arm's position-1 message past `limit`, that one message moves into the window at
 the start of the 10th distinct session (the window's last slot when it holds
 fewer distinct sessions than that), so at most one session leaves the window.
-A message of this chat that the model still has word for word in its context is
+A message of this chat that the model still has word for word, from the same speaker, in its context is
 passed over: the next best full-text match takes the place. The move is
 order-only: the hit keeps its own `score`, so a relevance floor on `score`
 still applies to it. It is inert with a single
@@ -778,6 +794,11 @@ row counts as a replay of a day when its trusted host time falls in that day
 and it was stored at least five minutes (300 seconds) after the day ended.
 The reader lists these rows as uncovered handles with their stored timestamps
 unless a summary for that day already represents them.
+A stored text can be made of the day's own messages instead of whole summaries.
+Beside such a text of a day, week or month, the reader also lists a replay that
+was stored after its end, even if a summary holds it. A mere copy is left out there:
+an earlier row that the day it was sent on holds in a summary or lists has the same
+chat, sending time, role, text and tool fields.
 A replay stored less than five minutes into the next day is listed only on its
 stored day when the event day already has content. A live row seen before
 midnight and stored at least five minutes after midnight (a long turn) is
@@ -827,7 +848,9 @@ Sessions that the sample did not show may also be missing.
 Complete legacy answers
 keep their original bytes. A composed answer also carries, unchanged, every rollup
 section the legacy answer returned (fields `kind`, `period_kind`, `period_start`)
-unless it serves the same rollup itself.
+unless it serves the same rollup itself. The one exception to both is a replay
+listed beside a stored text: it adds `uncovered` to that section, and a full
+answer then shortens the text.
 
 ```json
 {"period": "today"}
@@ -866,7 +889,8 @@ hops plus the producer's original `depth` and `truncated` state, rather than
 silently discarding recursive occurrence information.
 
 The nested object is capped at 10,000 characters using the same default
-`json.dumps` representation used by the final tool response (`ensure_ascii=true`).
+`json.dumps` representation (`ensure_ascii=true`). The final tool response carries
+printable characters as themselves, so it is never longer than that count.
 The cap applies to `evidence_provenance` only, not to the complete
 `lcm_expand_query` response. Whole trailing items are removed until the nested
 object fits. String metadata is capped at 256 characters; any shortening reports

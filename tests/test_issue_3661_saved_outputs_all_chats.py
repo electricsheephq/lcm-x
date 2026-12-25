@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hermes_lcm import tools
+from hermes_lcm import schemas, tools
 from tests.test_issue_2225_reader_payload_search import Archive, payload_hits
 
 FACT = "relay pressure threshold tripped at quellenburg station"
@@ -23,10 +23,10 @@ def archive(tmp_path):
     archive.close()
 
 
-def grep(archive, current="now", raw=False, **args):
+def grep(archive, current="now", raw=False, live_messages=None, **args):
     engine = SimpleNamespace(_config=archive.config, _hermes_home=str(archive.home), _store=archive.store,
                              _dag=archive.dag, current_session_id=current)
-    text = tools.lcm_grep({"query": ASK, "session_scope": "all", **args}, engine=engine)
+    text = tools.lcm_grep({"query": ASK, "session_scope": "all", **args}, engine=engine, live_messages=live_messages)
     return text if raw else json.loads(text)
 
 
@@ -199,7 +199,8 @@ def test_a_file_does_not_cost_the_messages_of_the_wider_retry(archive, limit, fi
         archive.store.append("another", {"role": "user", "content": f"the relay number {index} at quellenburg"})
     before = grep(archive, content_scope="history", limit=limit)["results"]
     result = grep(archive, limit=limit)
-    assert result["retried"] == "any_term" and result["total_results"] == 10
+    # files alone hold every word as typed, so nothing on such a page comes from the wider search
+    assert result.get("retried") == ("any_term" if messages else None) and result["total_results"] == 10
     assert [hit["type"] for hit in result["results"]] == ["externalized"] * files + ["message"] * messages
     assert result["results"][files:] == before[:messages]
 
@@ -323,3 +324,39 @@ def test_a_caller_cannot_set_the_private_switch(archive):
     archive.store.append("another", {"role": "tool", "tool_name": "lcm_grep", "tool_call_id": "c1",
                                      "content": json.dumps({"query": ASK, "results": ["x " * 7000]})})
     assert payload_hits(grep(archive, content_scope="externalized", _skip_own_answers=True))
+
+
+def test_a_model_that_writes_out_every_declared_default_finds_it_too(archive):
+    ref, _content = archive.save("old", output())
+    properties = schemas.LCM_GREP["parameters"]["properties"]
+    declared = {name: spec["default"] for name, spec in properties.items() if "default" in spec}
+    assert len(declared) > 3
+    result = grep(archive, **{**declared, "session_scope": "all"})
+    assert [hit["ref"] for hit in payload_hits(result)] == [ref]
+    assert not payload_hits(grep(archive, content_scope="history")), "asking for the history alone still reads no file"
+
+
+@pytest.mark.parametrize("query, message, file, reads_files", [
+    ("東京 予算", "東京旅行", "東京 予算 50000円", True),  # one of the two words
+    ("부산 예산", "부산 여행", "부산 예산 50000원", True),
+    ("東京 予算", "東京旅行の予算", "東京 予算 50000円", False),  # both
+    ("東京 OR 予算", "東京旅行", "東京 予算 50000円", False),  # either was asked for
+    ("(東京 OR 大阪) 予算", "東京の予算", "東京 予算 50000円", False),
+    ("東京 NOT 予算", "東京旅行", "東京 予算 50000円", False),
+    ("launch 🚀", "a rocket 🚀", "launch 🚀 at noon", True),
+    ("launch 🚀", "launch is on Monday", "launch 🚀 at noon", True),
+    ("LAUNCH 🚀", "our launch: 🚀", "launch 🚀 at noon", False),
+    ('"東京 予算" 旅行', "予算と東京の旅行", '"東京 予算" 旅行 50000円', True),  # the phrase is not in it
+    ('"東京 予算" 旅行', "旅行の東京 予算", '"東京 予算" 旅行 50000円', False),
+    ("東京 予*", "東京旅行の予定", "東京 予* 50000円", False),
+])
+def test_one_of_several_words_in_a_message_does_not_keep_the_files_closed(archive, query, message, file, reads_files):
+    """A search with Chinese, Japanese, Korean or emoji finds messages with any of the words."""
+    ref, _content = archive.save("old", output(file))
+    archive.store.append("other", {"role": "user", "content": message})
+    result = grep(archive, query=query)
+    assert any(hit.get("type") == "message" and hit["session_id"] == "other" for hit in result["results"])
+    assert [hit["ref"] for hit in payload_hits(result)] == ([ref] if reads_files else [])
+    assert ("externalized_scan" in result) is reads_files
+    if not {"OR", "NOT"}.intersection(query.split()):  # in these scripts a file matches only the words as typed
+        assert [hit["ref"] for hit in payload_hits(grep(archive, query=query, content_scope="externalized"))] == [ref]

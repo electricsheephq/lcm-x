@@ -784,6 +784,17 @@ def test_the_operator_sees_the_zone_and_its_source(host, opened, tmp_path, made,
     assert "Days are UTC" not in inspected and '"days"' not in inspected
 
 
+@pytest.mark.parametrize("there", ["no file", "an empty file"])
+def test_the_tools_name_the_days_that_a_store_will_have(host, opened, tmp_path, there):
+    path = tmp_path / "home" / "lcm.db"
+    if there == "an empty file":
+        path.parent.mkdir()
+        path.touch()
+    host.process(hermes=BKK)
+    look = unopened_calendar(path, LCMConfig())
+    assert look == RollupCalendar(BKK, True) == opened(path).tool_calendar()
+
+
 def test_the_look_from_outside_is_what_the_open_store_says(host, opened, tmp_path):
     path = tmp_path / "home" / "lcm.db"
     host.process(hermes=BKK)

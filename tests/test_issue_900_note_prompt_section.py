@@ -38,7 +38,7 @@ class LegacyContext:
     def register_tool(self, **kwargs):
         self.calls.append(("tool", kwargs["name"]))
 
-    def register_command(self, name, callback, description=""):
+    def register_command(self, name, callback, description="", args_hint=""):
         self.calls.append(("command", name))
 
 

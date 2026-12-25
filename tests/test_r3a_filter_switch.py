@@ -196,18 +196,19 @@ def test_filter_switch_bytes(tmp_path, monkeypatch, live, enabled):
 # The SQL was re-pinned after main moved, for the word search that ranks first (#3003), and for full scans that
 # read in pieces (#2748). Without those two and the fixed join order of a summary's dated messages, all eight
 # pins from before still match. The sort key for answers of LCM-X's own tools and the look at the store's own day are
-# taken out before the comparison. The four SQL pins were written anew when SQLite's own reads of the word index's
-# settings left the trace (#3280). With this trace main at da462b54f and the change gave the same fingerprints on one
-# machine.
+# taken out before the comparison. The four SQL pins changed once more for searches in Chinese, Japanese, Korean or emoji over
+# other chats: a hit counts as found only when its whole text holds every term, so ``grep-like-all`` and
+# ``grep-like-session`` read a row by its id. They were written anew when SQLite's own reads of the word index's settings
+# left the trace (#3280): with this trace, main at 2bec27a2d and the change gave the same fingerprints on one machine.
 BASELINES = {
     ("off", "replay", "response"): "6c128982bb07518ba23ce8180c82459c901a2b127199985eb1b8bd3f8568063d",
-    ("off", "replay", "sql"): "453357ba05ff2112c2ad104caefd46fef8e9d269e6f7012dc060eedc7896a85a",
+    ("off", "replay", "sql"): "6342056a3d9b21a9390f276590a6c5546b640d0a90e6f0566e9e8751053c1eac",
     ("off", "live", "response"): "0d3c05408c04c81565171d9f918d92d91390fea156a38416c29425d7208c2d98",
-    ("off", "live", "sql"): "4a748ddf97d2d19d37d95cc205eede35266cc55d95e79461b422ea98ae810859",
+    ("off", "live", "sql"): "d63469cb92bee8256c8976e95687c7be9fa37ad4742b426a01d2c7ec8edde06a",
     ("on", "replay", "response"): "cfc90e55353b4fe0097357b54bfbf02e325a50153406eb180154c24e8972a4f9",
-    ("on", "replay", "sql"): "6ebd7edfe263f3db60500cb8dbc7734ba8767e68262377f3c44168970a0a0358",
+    ("on", "replay", "sql"): "ae0b429e5a0c2cbb516388b8297a7941b43cd5cfe20a31ad42f4be77dd936a0b",
     ("on", "live", "response"): "0d3c05408c04c81565171d9f918d92d91390fea156a38416c29425d7208c2d98",
-    ("on", "live", "sql"): "5296fe676e56274788b833224c4538d1be49c3b311424be1f78890a8176c9562",
+    ("on", "live", "sql"): "ae5e7d4e65facb090081984814a3f816602ab2b1a985a764e265b7c40977b2ae",
 }
 
 

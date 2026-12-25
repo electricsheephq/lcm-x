@@ -78,8 +78,22 @@ def _unit(rng):
     return (vector / np.linalg.norm(vector)).astype("<f4")
 
 
+def _index_sent_times(conn):
+    """As the first turn that carries the times of the host does."""
+    conn.execute("CREATE INDEX idx_msg_conversation_observed ON messages(conversation_id, observed_at)")
+
+
+@pytest.fixture(scope="module", params=[False, True], ids=["", "sent times indexed"])
+def dated_corpus(request, tmp_path_factory):
+    yield from _corpus(tmp_path_factory, request.param)
+
+
 @pytest.fixture(scope="module")
 def corpus(tmp_path_factory):
+    yield from _corpus(tmp_path_factory, False)
+
+
+def _corpus(tmp_path_factory, sent_times):
     """1,500 rows: groups of equal vectors, two models, archived, suppressed and deleted sources, odd event times."""
     store = _open(tmp_path_factory.mktemp("pieces") / "lcm.db")
     rng, pick = np.random.default_rng(1), random.Random(1)
@@ -100,6 +114,9 @@ def corpus(tmp_path_factory):
         conn.execute("DELETE FROM summary_nodes WHERE node_id % 17 = 0")
         for table, key in TABLES.values():  # Noted as stored, but the vector is gone.
             conn.execute(f"DELETE FROM {table} WHERE CAST({key} AS INTEGER) % 19 = 0")
+        conn.execute("UPDATE messages SET conversation_id = 'c' || store_id % 3 WHERE store_id % 5")  # The others: NULL.
+        if sent_times:
+            _index_sent_times(conn)
     yield store
     store.close()
 
@@ -546,7 +563,8 @@ def test_the_walk_leads_the_dated_source_lookup(tmp_path, bounds, analyzed):
 @pytest.mark.parametrize("event_time_dates", [True, False])
 @pytest.mark.parametrize("analyzed", [False, True])
 @pytest.mark.parametrize("sessions_bound", [9, 8])
-def test_recent_messages_lead_to_the_same_candidates(tmp_path, monkeypatch, event_time_dates, analyzed, sessions_bound):
+@pytest.mark.parametrize("sent_times", [False, True])
+def test_recent_messages_lead_to_the_same_candidates(tmp_path, monkeypatch, event_time_dates, analyzed, sessions_bound, sent_times):
     store = _open(tmp_path / "lcm.db", event_time_dates=event_time_dates)
     conn = store.connection
     with store._write_transaction():
@@ -555,24 +573,30 @@ def test_recent_messages_lead_to_the_same_candidates(tmp_path, monkeypatch, even
             observed = (None, written, written - 5_000, written + 300, written + 301, written + 1e6, 5.0)[number % 7]
             _add(conn, number, np.eye(DIM)[0], written=written, observed=observed, session=f"s{number % 9}")
             _add(conn, number, np.eye(DIM)[0], model="other")
+    if sent_times:
+        _index_sent_times(conn)
     if analyzed:
         conn.execute("ANALYZE")
-    times = [row[0] for row in conn.execute("SELECT observed_at FROM messages WHERE store_id > 1900 AND observed_at > 1e9")]
+    times = [row[0] for row in conn.execute("SELECT observed_at FROM messages WHERE store_id > 1900 AND observed_at > 1e9 "
+                                          "ORDER BY store_id")]
 
-    def led(since):
-        """Whether the messages written since then lead to their chunks."""
+    def led(since, until=None):
+        """Whether the messages of the range, or those written since then, lead to their chunks."""
         statements = []
         conn.set_trace_callback(statements.append)
-        store._bounded_chunk_candidate_ids(_identity("knn_chunks"), since=since, until=None, conversation_ids=None,
+        store._bounded_chunk_candidate_ids(_identity("knn_chunks"), since=since, until=until, conversation_ids=None,
                                            source=None, limit=-1, one_row=True)
         conn.set_trace_callback(None)
         return any(") recent" in statement for statement in statements)
 
     dates = [T0 + 18_000, T0 + 19_999.5, T0 + 30_000, T0 - 5, T0 + 10_000, *times[::5]]
     assert [led(since) for since in dates] == [True, True, True, False, False] + [True] * len(times[::5])
+    # With the index of the sent times also a short range anywhere, not a long one. Every seventh message has a sent
+    # time from 1970: a range without a start holds them all, and those are too many here.
+    assert [led(T0 + 5_000, T0 + 5_200), led(None, T0 + 200), led(T0 + 1_000, T0 + 15_000)] == [sent_times, False, False]
     monkeypatch.setattr(store_module, "_RANK_FIRST_RANGE_SESSIONS", sessions_bound)
     assert led(T0 + 18_000) is (sessions_bound >= 9)  # More chats than the bound: today's join.
-    for since in dates:
+    for since in (*dates, T0 + 5_000):
         for until in (None, since + 500):
             for sessions in (None, ["s1", "s2"]):
                 for limit in (-1, 3):
@@ -639,8 +663,8 @@ DATES = {
 
 @pytest.mark.parametrize("case", DATES)
 @pytest.mark.parametrize("lookups", [12_000, 201])
-def test_a_large_store_answers_dates_as_row_by_row(corpus, monkeypatch, case, lookups):
-    rng = np.random.default_rng(12)
+def test_a_large_store_answers_dates_as_row_by_row(dated_corpus, monkeypatch, case, lookups):
+    corpus, rng = dated_corpus, np.random.default_rng(12)
     with _dated(monkeypatch, lookups) as seen:
         for question in (_unit(rng), _unit(rng)):
             for k in (1, 10, 200, 5_000):
@@ -649,7 +673,9 @@ def test_a_large_store_answers_dates_as_row_by_row(corpus, monkeypatch, case, lo
                     result = _search(corpus, "knn_chunks", question, k, deadline=time.monotonic() + 60, **DATES[case])
                     _assert_same(result, corpus, "knn_chunks", question, k, **DATES[case])
     assert len(seen) == 16
-    assert all(one.found for one in seen) == (case != "from in the future")  # No message was written since then.
+    # No message was written since then, or the index of the sent times shows an empty range: no vector to read.
+    indexed = corpus.connection.execute("SELECT 1 FROM sqlite_master WHERE name = 'idx_msg_conversation_observed'").fetchone()
+    assert all(one.found for one in seen) == (case != "from in the future" and not (indexed and case == "nothing between"))
 
 
 @pytest.mark.parametrize("event_time_dates", [True, False])
@@ -722,21 +748,280 @@ def test_the_lookups_end_when_few_lie_in_the_range(tmp_path, monkeypatch, inside
     store.close()
 
 
-@pytest.mark.parametrize("gap, read", [(1_500, True), (1_501, False)])
-def test_rows_far_apart_are_not_read(tmp_path, monkeypatch, gap, read):
-    """50 rows on both sides of ``gap`` old ones: read up to 16 times as many rows as were written since the date."""
+@pytest.mark.parametrize("dates", [{"since": T0}, {"since": T0, "until": T0}], ids=["from", "from and until"])
+@pytest.mark.parametrize("sent_times, gap, scored", [
+    (True, 1_500, 1_600), (True, 1_501, 100), (False, 1_500, 1_600), (False, 1_501, None)])
+def test_rows_far_apart_are_not_read_as_one_stretch(tmp_path, monkeypatch, dates, sent_times, gap, scored):
+    """50 rows on both sides of ``gap`` old ones: read up to 16 times as many rows as lie in the range, else each by
+    its number. Without the index of the sent times the list knows no end date: then (None) the path with a list."""
     store, rng = _open(tmp_path / "lcm.db"), np.random.default_rng(16)
     with store._write_transaction():
-        for number in range(1, gap + 101):
-            _add(store.connection, number, _unit(rng), written=T0 - 1e6 if 50 < number <= gap + 50 else T0)
+        for number in range(1, gap + 1_801):
+            late = number <= 50 or gap + 50 < number <= gap + 100
+            _add(store.connection, number, _unit(rng), written=T0 if late else T0 - 1e6)
         for number in range(5_000, 12_000):  # The time index is asked only when the message three quarters down is older.
             store.connection.execute("INSERT INTO messages(store_id,session_id,role,content,timestamp) VALUES(?,'s','user','',?)",
                                      (number, T0 - 1e6))
+        if sent_times:
+            _index_sent_times(store.connection)
     question = _unit(rng)
+    _pieces(monkeypatch, 100, 2)
     with _dated(monkeypatch) as seen:
-        result = _search(store, "knn_chunks", question, 7, since=T0, deadline=time.monotonic() + 60)
-        _assert_same(result, store, "knn_chunks", question, 7, since=T0)
-    assert len(result) == 7 and (seen[0].found is not None) == read
+        result = _search(store, "knn_chunks", question, 7, deadline=time.monotonic() + 60, **dates)
+        _assert_same(result, store, "knn_chunks", question, 7, **dates)
+    assert len(result) == 7 and (seen[0].scored if seen[0].found else None) == scored
+    store.close()
+
+
+@pytest.mark.parametrize("sent_times, since_then, inside", [(False, 170, 1), (False, 100, 1), (True, 170, 150), (True, 120, 110)])
+def test_a_list_without_an_end_date_does_not_lead_to_scattered_vectors(tmp_path, monkeypatch, sent_times, since_then, inside):
+    """Only the vectors between both dates are read, also without the index of the sent times or when too many lie there."""
+    store, rng, count = _open(tmp_path / "lcm.db"), np.random.default_rng(33), 3_200
+    with store._write_transaction():
+        for number in rng.permutation(np.arange(1, count + 1)).tolist():
+            _add(store.connection, number, _unit(rng), written=T0 + 1_000 * number)
+        if sent_times:
+            _index_sent_times(store.connection)
+    first = count - since_then + 1
+    dates = {"since": T0 + 1_000 * first, "until": T0 + 1_000 * (first + inside - 1)}
+    read, sizes = VectorStore._read_piece, []
+
+    def noted(numpy, conn, head, source, args, dim):
+        found = read(numpy, conn, head, source, args, dim)
+        if head == "v.rowid":
+            sizes.append(len(found[0]))
+        return found
+
+    monkeypatch.setattr(VectorStore, "_read_piece", staticmethod(noted))
+    with _dated(monkeypatch):
+        result = _search(store, "knn_chunks", np.eye(DIM)[0], 5, deadline=time.monotonic() + 60, **dates)
+    assert sum(sizes) == inside
+    _assert_same(result, store, "knn_chunks", np.eye(DIM)[0], 5, **dates)
+    store.close()
+
+
+def _sent_and_written(path, rng, order, *, imported, count=3_200, **config):
+    """One message every 100 s with one vector; the vectors were stored in ``order``. Sent times as in the first tests."""
+    store = _open(path, **config)
+    numbers = {"as sent": np.arange(count), "newest first": np.arange(count)[::-1], "mixed": rng.permutation(count)}[order]
+    with store._write_transaction():
+        conn = store.connection
+        for number in numbers.tolist():
+            sent = T0 + 100.0 * number
+            written = T0 + 1e7 + number / 100 if imported else sent + 5
+            observed = sent if imported else (sent, None, written + 300, written + 301, sent - 4_000,
+                                              5.0 if number % 180 == 5 else None)[number % 6]
+            _add(conn, number + 1, _unit(rng), written=written, observed=observed, session=f"s{number % 5}")
+            conn.execute("UPDATE messages SET conversation_id = ? WHERE store_id = ?",
+                         ((None, "", "c1", "c2")[number % 4], number + 1))
+        _index_sent_times(conn)
+    return store
+
+
+@pytest.mark.parametrize("imported", [False, True])
+@pytest.mark.parametrize("order", ["as sent", "newest first", "mixed"])
+def test_only_the_vectors_of_a_narrow_range_are_read(tmp_path, monkeypatch, order, imported):
+    """Any place in the history, also when the vectors lie scattered; a wider range is read as before."""
+    rng = np.random.default_rng(23)
+    store = _sent_and_written(tmp_path / "lcm.db", rng, order, imported=imported)
+    _pieces(monkeypatch, 64, 2)
+    with _dated(monkeypatch) as seen:
+        for first in (0, 1_600, 3_140):
+            for last in (first + 59, None if first == 3_140 else first + 30):
+                dates = {"since": T0 + 100.0 * first, "until": None if last is None else T0 + 100.0 * last + 50}
+                question = _unit(rng)
+                for k in (3, 5_000):
+                    result = _search(store, "knn_chunks", question, k, deadline=time.monotonic() + 60, **dates)
+                    _assert_same(result, store, "knn_chunks", question, k, **dates)
+                    with monkeypatch.context() as patch:
+                        patch.setattr(vsm, "_TWO_READERS_BYTES", 10**12)
+                        small = _search(store, "knn_chunks", question, k, deadline=time.monotonic() + 60, **dates)
+                        _assert_same(small, store, "knn_chunks", question, k, **dates)
+                assert seen[-1].found is None and seen[-2].found and not seen[-2].lists
+                # Up to 40 more were sent within the range, but reached the store later; whole pieces of 64.
+                assert seen[-2].scored <= (150 if order == "mixed" else 256), (dates, seen[-2])
+        result = _search(store, "knn_chunks", question, 5, until=T0 + 100.0 * 30, deadline=time.monotonic() + 60)
+        _assert_same(result, store, "knn_chunks", question, 5, until=T0 + 100.0 * 30)
+        assert seen[-1].scored <= 64
+        wide = {"since": T0 + 100_000.0, "until": T0 + 140_000.0}  # 400 of 3,200, more than every sixteenth.
+        _assert_same(_search(store, "knn_chunks", question, 5, deadline=time.monotonic() + 60, **wide),
+                     store, "knn_chunks", question, 5, **wide)
+        assert seen[-1].scored == 3_200
+    store.close()
+
+
+@pytest.mark.parametrize("order, inside, listed", [
+    ("mixed", 40, True), ("mixed", 100, True), ("mixed", 101, False), ("as sent", 200, True), ("as sent", 201, False)])
+def test_a_range_with_too_many_vectors_is_read_as_before(tmp_path, monkeypatch, order, inside, listed):
+    """The limit is every sixteenth vector, and every 32nd when they lie scattered."""
+    store = _sent_and_written(tmp_path / "lcm.db", np.random.default_rng(27), order, imported=True)
+    dates = {"since": T0 + 100_000, "until": T0 + 100_000 + 100 * (inside - 1)}
+    assert (store._few_messages_sql(store.connection, dates["since"], dates["until"]) is not None) == listed
+    _pieces(monkeypatch, 50, 2)
+    with _dated(monkeypatch) as seen:
+        result = _search(store, "knn_chunks", np.eye(DIM)[0], 5, deadline=time.monotonic() + 60, **dates)
+        _assert_same(result, store, "knn_chunks", np.eye(DIM)[0], 5, **dates)
+        assert seen[-1].scored == (inside if listed else 3_200)
+        # The other filters and the hidden copies keep their way.
+        for options in ({"conversation_ids": ["s1"]}, {"source": "cli"}, {"hide_copies": True}):
+            with monkeypatch.context() as patch:
+                patch.setattr(VectorStore, "_few_messages_sql", None)
+                _search(store, "knn_chunks", np.eye(DIM)[0], 5, deadline=time.monotonic() + 60, **options, **dates)
+                _row_by_row(store, "knn_chunks", np.eye(DIM)[0], 5, **dates)
+    store.close()
+
+
+@pytest.mark.parametrize("last, listed", [(1_404, True), (1_405, False)])
+def test_close_together_means_four_times_as_many_rows(tmp_path, last, listed):
+    """101 vectors, one more than every 32nd: 100 side by side and one 303 or 304 rows behind them."""
+    store = _sent_and_written(tmp_path / "lcm.db", np.random.default_rng(32), "as sent", imported=True)
+    conn = store.connection
+    conn.execute("INSERT INTO messages(store_id,session_id,role,content,timestamp) VALUES(10000,'s','user','',1)")
+    conn.execute("DELETE FROM lcm_chunk_meta WHERE store_id BETWEEN 1101 AND 1500 AND store_id <> ?", (last,))
+    assert (store._few_messages_sql(conn, T0 + 100_000, T0 + 145_000) is not None) == listed
+    store.close()
+
+
+@pytest.mark.parametrize("inside", [400, 401])
+def test_a_list_of_more_than_every_eighth_message_is_not_counted_to_its_end(tmp_path, monkeypatch, inside):
+    """Even when these messages have no vector. Here a list names each message once: none was sent on the day it was written."""
+    store = _sent_and_written(tmp_path / "lcm.db", np.random.default_rng(31), "mixed", imported=True)
+    store.connection.execute("DELETE FROM lcm_chunk_meta WHERE store_id BETWEEN 1001 AND 1401")
+    dates = {"since": T0 + 100_000, "until": T0 + 100_000 + 100 * (inside - 1)}
+    assert (store._few_messages_sql(store.connection, dates["since"], dates["until"]) is None) == (inside == 401)
+    question = np.eye(DIM)[0]
+    with _dated(monkeypatch):
+        _assert_same(_search(store, "knn_chunks", question, 5, deadline=time.monotonic() + 60, **dates), store, "knn_chunks", question, 5, **dates)
+    store.close()
+
+
+def test_far_apart_vectors_are_shared_by_the_readers(tmp_path, monkeypatch):
+    store = _sent_and_written(tmp_path / "lcm.db", np.random.default_rng(29), "mixed", imported=True)
+    with store._write_transaction():
+        for number in range(1_001, 1_021):  # A second model has vectors of the same messages: they are not read.
+            _add(store.connection, number, np.eye(DIM)[0], model="other")
+    read, sizes = VectorStore._read_piece, []
+
+    def noted(numpy, conn, head, source, args, dim):
+        found = read(numpy, conn, head, source, args, dim)
+        if head == "v.rowid":
+            sizes.append(len(found[0]))
+        return found
+
+    monkeypatch.setattr(VectorStore, "_read_piece", staticmethod(noted))
+    # Four readers for the whole stretch, one for so few rows.
+    monkeypatch.setattr(vsm, "_reading_plan", lambda total, _cpus: (2**20, 4 if total > 1_000 * DIM * 4 else 1))
+    with _dated(monkeypatch), _no_leftovers(monkeypatch) as opened:
+        assert _search(store, "knn_chunks", np.eye(DIM)[0], 5, since=T0 + 100_000, until=T0 + 104_100, deadline=time.monotonic() + 60)
+    assert len(opened) == 4 and sorted(sizes) == [9, 11, 11, 11]
+    store.close()
+
+
+def test_the_written_time_alone_leads_when_sent_times_do_not_count(tmp_path, monkeypatch):
+    """An import with event times switched off: no message was sent on that day, but all were written then."""
+    store = _sent_and_written(tmp_path / "lcm.db", np.random.default_rng(30), "mixed", imported=True, event_time_dates=False)
+    dates = {"since": T0 + 1e7 + 10, "until": T0 + 1e7 + 10.9}
+    for small_bytes in (0, 10**12):
+        with _dated(monkeypatch, small_bytes=small_bytes):
+            result = _search(store, "knn_chunks", np.eye(DIM)[0], 500, deadline=time.monotonic() + 60, **dates)
+            _assert_same(result, store, "knn_chunks", np.eye(DIM)[0], 500, **dates)
+        assert len(result) == 91
+    store.close()
+
+
+@pytest.mark.parametrize("small_bytes", [0, 10**12], ids=["large", "small"])
+@pytest.mark.parametrize("part", [
+    "SELECT (SELECT count(id) FROM (SELECT id FROM talks", "SELECT count(*) FROM (SELECT 1 FROM (WITH",
+    "SELECT max(rowid) FROM lcm_chunk_vectors", "SELECT count(*), min(id), max(id)", "json_group_array("])
+def test_an_interrupt_while_the_range_is_listed_ends_the_search(tmp_path, monkeypatch, part, small_bytes):
+    store = _sent_and_written(tmp_path / "lcm.db", np.random.default_rng(28), "mixed", imported=True)
+    connect, stop = sqlite3.connect, [part]
+
+    class Connection(sqlite3.Connection):
+        def execute(self, sql, *args):
+            if stop and stop[0] in sql:
+                stop.pop()
+                once = [1]
+                self.set_progress_handler(lambda: once.pop() if once else 0, 1)
+            return super().execute(sql, *args)
+
+    monkeypatch.setattr(vsm, "_TWO_READERS_BYTES", small_bytes)
+    monkeypatch.setattr(sqlite3, "connect", lambda *args, **kwargs: connect(*args, **{"factory": Connection, **kwargs}))
+    result = _search(store, "knn_chunks", np.eye(DIM)[0], 5, since=T0 + 100_000, until=T0 + 104_000, deadline=time.monotonic() + 60)
+    assert not stop and (list(result), result.coverage, result.scanned) == ([], "bounded", 0)
+    store.close()
+
+
+def test_the_steps_to_a_narrow_range_do_not_grow_with_the_store(tmp_path, monkeypatch):
+    """Counted, not timed: every step on the way from the dates to the vectors is a seek."""
+    steps, rng = {}, np.random.default_rng(24)
+    for count in (2_000, 8_000):
+        path = tmp_path / f"{count}.db"
+        _sent_and_written(path, rng, "mixed", imported=False, count=count).close()
+        with contextlib.closing(sqlite3.connect(path)) as conn:
+            conn.execute("ANALYZE")
+            conn.commit()
+        for small_bytes in (0, 10**12):  # The large and the small store's way.
+            with _dated(monkeypatch, small_bytes=small_bytes), _counted(monkeypatch) as cost:
+                store = VectorStore(path)
+                cost["steps"] = 0
+                result = _search(store, "knn_chunks", _unit(rng), 5, since=T0 + 100_000, until=T0 + 104_000,
+                                 deadline=time.monotonic() + 60)
+                steps[count, small_bytes] = cost["steps"]
+                store.close()
+            assert len(result) == 5
+    for small_bytes in (0, 10**12):
+        assert steps[8_000, small_bytes] <= steps[2_000, small_bytes] + 20, steps
+
+
+def test_time_over_while_reading_by_number_leaves_the_newest(tmp_path, monkeypatch):
+    store = _sent_and_written(tmp_path / "lcm.db", np.random.default_rng(25), "mixed", imported=True)
+    clock, now, read = time.monotonic, [0.0], VectorStore._read_piece
+    monkeypatch.setattr(vsm, "_monotonic", lambda: clock() + now[0])
+    pieces = []
+
+    def slow(numpy, conn, head, source, args, dim):
+        found = read(numpy, conn, head, source, args, dim)
+        if head == "v.rowid":
+            pieces.append(found[0])
+            if len(pieces) == 2:
+                now[0] = 59.0  # Into the reserve.
+        return found
+
+    monkeypatch.setattr(VectorStore, "_read_piece", staticmethod(slow))
+    _pieces(monkeypatch, 20, 1)
+    with _dated(monkeypatch) as seen:
+        result = _search(store, "knn_chunks", np.eye(DIM)[0], 10, since=T0 + 100_000, until=T0 + 109_000, deadline=clock() + 60)
+    assert (result.coverage, result.scanned, len(result), len(pieces)) == ("bounded", 40, 10, 2)
+    rows = [row[0] for row in store.connection.execute(
+        "SELECT v.rowid FROM lcm_chunk_vectors v JOIN messages m ON m.store_id = v.chunk_id + 0 "
+        "WHERE m.observed_at BETWEEN ? AND ? ORDER BY v.rowid DESC", (T0 + 100_000, T0 + 109_000))]
+    assert sorted(pieces[0] + pieces[1], reverse=True) == rows[:40] and seen[-1].found
+    store.close()
+
+
+def test_without_the_index_of_the_sent_times_every_statement_stays(tmp_path, monkeypatch):
+    store = _sent_and_written(tmp_path / "lcm.db", np.random.default_rng(26), "as sent", imported=False)
+    store.connection.execute("DROP INDEX idx_msg_conversation_observed")
+    logs, connect = {}, sqlite3.connect
+
+    def traced(*args, **kwargs):
+        conn = connect(*args, **kwargs)
+        conn.set_trace_callback(log.append)
+        return conn
+
+    for small_bytes in (0, 10**12):
+        for way in ("now", "before"):
+            log = logs[way] = []
+            with _dated(monkeypatch, small_bytes=small_bytes), monkeypatch.context() as patch:
+                if way == "before":
+                    patch.setattr(VectorStore, "_few_messages_sql", lambda *a: None)
+                patch.setattr(sqlite3, "connect", traced)
+                store.connection.set_trace_callback(log.append)
+                for dates in ({"since": T0 + 310_000}, {"since": T0 + 1_000, "until": T0 + 5_000}, {"until": T0 + 5_000}):
+                    assert _search(store, "knn_chunks", np.eye(DIM)[0], 5, deadline=time.monotonic() + 60, **dates)
+                store.connection.set_trace_callback(None)
+        assert logs["now"] == logs["before"] != []
     store.close()
 
 
@@ -745,10 +1030,11 @@ def _replace_a_late_one(conn):
     _add(conn, 290, np.eye(DIM)[0])
 
 
-@pytest.mark.parametrize("since", [T0 + 10_000, T0 + 230_000], ids=["whole table", "window"])
+@pytest.mark.parametrize("sent_times", [False, True])
+@pytest.mark.parametrize("since", [T0 + 10_000, T0 + 230_000, T0 + 285_000], ids=["whole table", "window", "narrow"])
 @pytest.mark.parametrize("write", [_number_given_again, _replace_a_late_one, lambda conn: conn.execute("DELETE FROM messages")],
                          ids=["number given again", "replaced", "messages deleted"])
-def test_a_write_during_a_dated_search_changes_nothing(tmp_path, monkeypatch, since, write):
+def test_a_write_during_a_dated_search_changes_nothing(tmp_path, monkeypatch, since, write, sent_times):
     path = tmp_path / "lcm.db"
     store, rng = _open(path), np.random.default_rng(17)
     with store._write_transaction():
@@ -767,7 +1053,7 @@ def test_a_write_during_a_dated_search_changes_nothing(tmp_path, monkeypatch, si
     store.close()
 
 
-@pytest.mark.parametrize("old_store", ["", "no index", "no event time"])
+@pytest.mark.parametrize("old_store", ["", "no index", "no event time", "sent times indexed"])
 def test_a_large_store_with_several_chunks_and_equal_vectors(tmp_path, monkeypatch, old_store):
     """Three chunks per message, one of them without a vector, and equal vectors at the edge of ``k``."""
     path = tmp_path / "lcm.db"
@@ -784,10 +1070,13 @@ def test_a_large_store_with_several_chunks_and_equal_vectors(tmp_path, monkeypat
             conn.execute("DROP INDEX idx_msg_session_ts")
         elif old_store == "no event time":
             conn.execute("ALTER TABLE messages DROP COLUMN observed_at")
+        elif old_store:
+            _index_sent_times(conn)
     writer, store = store, ReadOnlyVectorStore(path, config=LCMConfig()) if old_store else VectorStore(path)
     row = {ident: rowid for rowid, ident in store.connection.execute("SELECT rowid, chunk_id FROM lcm_chunk_vectors")}
     with _dated(monkeypatch) as seen:
-        for dates in ({"since": T0 + 800}, {"since": T0 + 200}, {"since": T0 + 200, "until": T0 + 500}, {"until": T0 + 60}):
+        for dates in ({"since": T0 + 800}, {"since": T0 + 200}, {"since": T0 + 200, "until": T0 + 500}, {"until": T0 + 60},
+                      {"since": T0 + 400, "until": T0 + 420}):
             for k in (5, 40, 170):
                 result = _search(store, "knn_chunks", shared[2], k, deadline=time.monotonic() + 60, **dates)
                 _assert_same(result, store, "knn_chunks", shared[2], k, **dates)
