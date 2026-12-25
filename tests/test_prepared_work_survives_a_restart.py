@@ -369,6 +369,83 @@ def test_a_chat_with_unsaved_changes_or_a_job_stays_in_the_memory(prepared, monk
     assert _state(engine) == ([], []) and _file(engine).exists()
 
 
+def test_a_chat_whose_turn_ends_stays_until_its_job_waits(prepared, monkeypatch, provider):
+    """Another chat needs room just between the look and the new job, which counts on what is in the memory."""
+    ready, _ = prepared
+    engine, view = ready()
+    prep, key = leaf_prep._LEAF_PREP, (str(engine._store.db_path), "conv")
+    before, calls, enqueue = _state(engine), len(provider.calls), prep.enqueue
+    prep._cache[key[0], "another"] = list(before[0])  # a chat that was prepared after this one
+    monkeypatch.setattr(leaf_prep, "_LEAVES_PER_PROCESS", 1)
+
+    def after_another(job):
+        with prep._condition:
+            prep._make_room_locked((key[0], "a third"))
+        return enqueue(job)
+
+    monkeypatch.setattr(prep, "enqueue", after_another)
+    engine._prepare_leaves_after_turn(view)
+    assert prep.wait_idle(10)
+    assert _state(engine) == before and len(provider.calls) == calls and (key[0], "another") not in prep._cache
+    with prep._condition:
+        prep._make_room_locked((key[0], "a third"))
+    assert key not in prep._cache  # its job is done
+
+
+@pytest.mark.parametrize(("failure", "read_again"), [(OSError("too many open files"), True), (PermissionError("closed"), False)],
+                         ids=["for a moment", "for good"])
+def test_a_file_that_cannot_be_read(prepared, monkeypatch, provider, failure, read_again):
+    """For a moment: it is left alone and read at the next turn. For good: it is replaced, or this chat never prepares again."""
+    ready, restart = prepared
+    engine, view = ready()
+    before, saved, read, calls = _state(engine), _file(engine).read_text(), prep_file.Path.read_text, len(provider.calls)
+
+    def fails(path, *args, **kwargs):
+        if path.suffix == ".json":
+            raise failure
+        return read(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(prep_file.Path, "read_text", fails)
+        new = restart(engine, monkeypatch)
+        _turn_end(new, view, tokens_now=55_000)
+        assert (len(provider.calls) == calls) is read_again
+    if read_again:
+        assert _file(new).read_text() == saved
+        _turn_end(new, view, tokens_now=55_000)
+        assert _state(new) == before and len(provider.calls) == calls
+
+
+def test_what_could_not_be_saved_stays_and_is_saved_later(prepared, monkeypatch):
+    ready, restart = prepared
+    engine, view = ready()
+    prep, key, replace = leaf_prep._LEAF_PREP, (str(engine._store.db_path), "conv"), os.replace
+
+    def full(*_args):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(prep_file.os, "replace", full)
+        with prep._condition:
+            del prep._cache[key][-1]
+            prep._changed[key] = True
+        prep.save_changed()
+        patch.setattr(leaf_prep, "_LEAVES_PER_PROCESS", 1)
+        with prep._condition:
+            prep._make_room_locked((key[0], "another"))
+        assert key in prep._cache
+        engine_state = _state(engine)
+    prep.save_changed()
+    assert len(json.loads(_file(engine).read_text())["leaves"]) == len(engine_state[0]) and not prep._changed
+    with monkeypatch.context() as patch:  # the engine ends while the write fails: its file stays as it is
+        patch.setattr(prep_file.os, "replace", lambda *args: prep.discard(key[0]) or full())
+        with prep._condition:
+            prep._changed[key] = True
+        prep.save_changed()
+    prep.save_changed()
+    assert replace is os.replace and _state(restart(engine, monkeypatch)) == engine_state
+
+
 def test_no_file_without_preparation(sweep, provider):
     engine = sweep(leaves=3)
     engine._config.background_leaf_prep_enabled = False
