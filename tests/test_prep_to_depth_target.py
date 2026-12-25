@@ -74,6 +74,7 @@ def test_deeper_job_resumes_after_cadence_and_stops_at_sixteen(
     clock = SimpleNamespace(now=10.0)
     fake_time = SimpleNamespace(monotonic=lambda: clock.now)
     monkeypatch.setattr(escalation, "time", fake_time)
+    monkeypatch.setattr(leaf_prep, "_PER_CONVERSATION", 16)
     calls_before = provider.on("lcm-leaf-prep")
     for advance, expected in ((0, 4), (59, 4), (2, 8), (61, 12), (61, 16), (61, 16)):
         clock.now += advance
@@ -144,7 +145,7 @@ def test_tail_cap_above_depth_does_not_cut_promotion_short(
     # On dbd1e558 the same history and settings promoted nine and ended at 20,346.
     assert sweep["promoted_leaves"] >= 9
     assert sweep["whole_prompt_tokens_after"] <= 20_346
-    assert 9 < prepared <= 16
+    assert 9 < prepared <= 32
     assert f"low_water={depth} " in caplog.text
 
 
