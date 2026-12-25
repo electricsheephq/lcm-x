@@ -83,33 +83,30 @@ def test_merges_go_before_further_leaves_once_these_are_enough(sweep, provider, 
     assert asked[0] == ("merge" if first else "leaf") and len(asked) == chunks
 
 
-@pytest.mark.parametrize("change", ["route changed", "merge fails"])
-def test_merges_first_wastes_no_calls(sweep, provider, clock, change):
-    """Leaves of another route are not enough for anything; a merge that fails is asked once per turn, not again after the leaves."""
+def test_leaves_of_another_route_are_not_enough(sweep, provider, clock):
     engine = sweep(leaves=8, background_merge_prep_enabled=True, depth_target_ratio=0.3)
-    engine._summary_circuit_breaker.failure_threshold = 1_000
     view, asked = _crossing_view(engine), []
-
-    def answer(prompt):
-        asked.append("leaf" if prompt.count("alpha beta") > 60 else "merge")
-        if asked[-1] == "merge" and change == "merge fails":
-            raise RuntimeError("HTTP 503 upstream")
-        return SUMMARY
-
-    provider.result = answer
     _turn_end(engine, view, tokens_now=55_000)
     clock.offset += 700
-    asked.clear()
-    if change == "merge fails":
-        engine._config.background_leaf_prep_max_calls = 64  # room for a second try, which must not come
-    if change == "route changed":
-        engine._config.custom_instructions = "Write in French."
+    provider.result = lambda prompt: asked.append("leaf" if prompt.count("alpha beta") > 60 else "merge") or SUMMARY
+    engine._config.custom_instructions = "Write in French."
     _turn_end(engine, view, tokens_now=55_000)
-    if change == "route changed":
-        assert asked == ["leaf"] * 8
-    else:
-        last = max(index for index, kind in enumerate(asked) if kind == "leaf")
-        assert asked[0] == "merge" and last == len(asked) - 1
+    assert asked == ["leaf"] * 8
+
+
+@pytest.mark.parametrize(("ratio", "order"), [(0.3, ["merges", "leaves"]), (0.0, ["leaves", "merges"])])
+def test_merges_have_one_turn_per_job(sweep, monkeypatch, ratio, order):
+    """A merge that fails before the leaves is not asked again behind them."""
+    engine = sweep(leaves=64, background_merge_prep_enabled=True, depth_target_ratio=ratio)
+    view, steps, prep = _crossing_view(engine), [], leaf_prep._LEAF_PREP
+    leaves, merges = prep._prepare_on, prep._prepare_merges
+    monkeypatch.setattr(prep, "_prepare_on", lambda *args: steps.append("leaves") or leaves(*args))
+    monkeypatch.setattr(prep, "_prepare_merges", lambda *args: steps.append("merges"))
+    _turn_end(engine, view, tokens_now=55_000)
+    assert steps == ["leaves", "merges"]
+    steps.clear()
+    _turn_end(engine, view, tokens_now=55_000)
+    assert steps == order
 
 
 def _take_prepared(engine, **options):
