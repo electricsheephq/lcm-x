@@ -3694,19 +3694,22 @@ def _is_fts_corruption_error(detail: str) -> bool:
     return any(signature in lowered for signature in _FTS_CORRUPTION_SIGNATURES)
 
 
-def check_external_content_fts_integrity(
+def check_external_content_fts_structure(
     conn: sqlite3.Connection,
     spec: ExternalContentFtsSpec,
 ) -> dict[str, str]:
-    """Run SQLite's FTS5 integrity-check for an external-content table.
+    """Check tables, columns and row counts of the index. Reads only: it never takes SQLite's write lock.
 
-    FTS5 exposes this as a special INSERT command. Wrap it in a savepoint and
-    roll it back so diagnostics can verify the index without leaving any state
-    behind on the shared connection.
-    """
-
+    The savepoint makes it one snapshot (#3941): a message that another connection stores between counting the
+    messages and counting the index rows is no broken index."""
+    savepoint_sql = quote_sql_identifier(f"lcm_fts_structure_{spec.table_name}")
     try:
-        if _fts_needs_rebuild_structural(conn, spec):
+        conn.execute(f"SAVEPOINT {savepoint_sql}")
+        try:
+            broken = _fts_needs_rebuild_structural(conn, spec)
+        finally:
+            conn.execute(f"RELEASE {savepoint_sql}")
+        if broken:
             return {"status": "fail", "detail": "structural repair needed"}
     except sqlite3.DatabaseError as exc:
         # The structural probe re-raises lock contention rather than reporting it
@@ -3719,6 +3722,23 @@ def check_external_content_fts_integrity(
         if not _is_sqlite_lock_error(exc):
             raise
         return {"status": "unchecked", "detail": str(exc)}
+    return {"status": "pass", "detail": "structure only"}
+
+
+def check_external_content_fts_integrity(
+    conn: sqlite3.Connection,
+    spec: ExternalContentFtsSpec,
+) -> dict[str, str]:
+    """Run SQLite's FTS5 integrity-check for an external-content table.
+
+    FTS5 exposes this as a special INSERT command. Wrap it in a savepoint and
+    roll it back so diagnostics can verify the index without leaving any state
+    behind on the shared connection.
+    """
+
+    structure = check_external_content_fts_structure(conn, spec)
+    if structure["status"] != "pass":
+        return structure
 
     savepoint = f"lcm_fts_integrity_{spec.table_name}"
     savepoint_sql = quote_sql_identifier(savepoint)

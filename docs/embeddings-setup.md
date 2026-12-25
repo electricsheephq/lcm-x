@@ -61,7 +61,6 @@ export LCM_EMBEDDINGS_ENABLED=true
 export LCM_EMBEDDING_PROVIDER=voyage
 export LCM_EMBEDDING_MODEL=voyage-4-lite   # or voyage-4 / voyage-4-large
 export VOYAGE_API_KEY=...
-export LCM_ENABLE_SLASH_COMMAND=1   # optional, for /lcm status and /lcm doctor
 ```
 
 On the next session bind, the background worker registers the configured setup
@@ -101,12 +100,13 @@ hermes plugins install electricsheephq/lcm-x/companions/hermes-lcm-x-local-embed
 
 For a named profile, write `hermes -p` and its name. Accept the host's question about the Python package (about
 40 to 55 MB to download), then restart Hermes. The model (67 MB) follows by itself. No `LCM_*` setting is needed. To
-check, have the agent call `lcm_doctor`, or run `/lcm doctor` where you have switched the `/lcm` command on.
+check, have the agent call `lcm_doctor`, or type `/lcm doctor` in Hermes' terminal or
+desktop app.
 
 The commit is fixed: this folder rarely changes, so the same command fits every LCM-X release that names it. While
 the package is missing, `lcm_doctor` prints the command for your profile. The agent's first `lcm_recall` answer
-in a store carries it too, so that the agent can tell you once; not after a search written mostly in non-Latin letters,
-and not on a machine with 2 or fewer processors, where search by meaning needs an explicit opt-in first.
+in a store carries it too, so that the agent can tell you once; not after a search written mostly in non-Latin letters
+(unless you named another model), and not on a machine with 2 or fewer processors, where search by meaning needs an explicit opt-in first.
 
 The model understands English only. In our test with 30 questions in other words than the message, search by meaning
 found 18 in English, 7 in Thai, and 0 to 2 in German, French, Spanish, Portuguese, Russian, Arabic, Chinese, Japanese
@@ -127,16 +127,19 @@ actual coverage. Full-text coverage of `none` is not a successful fallback.
 `lcm_doctor` reports preparing, unavailable (with the remedy), or model ready
 with separate summary coverage and chunk coverage/backlog. Model ready does not
 mean index ready. Manual `/lcm embed warmup` and `/lcm embed backfill --apply`
-remain operator tools, rather than prerequisites for the default local path.
+remain operator tools, rather than prerequisites for the default local path. All `/lcm embed` commands
+on this page are locked until you set `LCM_ENABLE_SLASH_COMMAND=1` and restart Hermes.
+That unlocks every `/lcm` command, with full answers, for everybody who may type commands to the agent.
 An existing cloud profile stays held when returning to the local default. Doctor
 names its provider: restore that provider's settings with `LCM_EMBEDDINGS_ENABLED=true`,
 or switch to the local model with `/lcm embed warmup`. Existing vectors stay intact.
 
 To use another local model, set `LCM_EMBEDDING_PROVIDER=fastembed` and `LCM_EMBEDDING_MODEL`, then restart. The worker
 prepares the model, registers it and indexes the store again in the background. Until that is complete, `lcm_recall`
-finds messages by their words only; `lcm_status` (`embeddings.local_index`) and `/lcm status` (`embedding_local_index`)
-show how many are done, without numbers when counting would take too long. The former model's vectors are kept: going back computes only what is new. To go back to the
-shipped model, name it (`BAAI/bge-small-en-v1.5`): a process that names no model never replaces the store's. A model
+finds messages by their words only; `lcm_status` (`embeddings.local_index`) and, in Hermes' terminal or desktop app,
+`/lcm status` (`embedding_local_index`) show how many are done, without numbers when counting would take too long. The former model's vectors are kept: going back computes only what is new. To go back to the
+shipped model, name it (`BAAI/bge-small-en-v1.5`): a process that names no model never replaces the store's,
+and `lcm_doctor` then names the settings that use it. A model
 that cannot be loaded changes nothing in the store. If two processes on one store name different models, the one that
 started later wins, and `lcm_recall` in the other finds messages by their words only until its restart.
 Queries use the model's query-specific encoding (distinct from document encoding) so query/passage asymmetry is
@@ -264,6 +267,7 @@ export LCM_EMBEDDING_PROVIDER=ollama
 export LCM_EMBEDDING_MODEL=nomic-embed-text
 export LCM_EMBEDDING_QUERY_PREFIX="search_query: "
 export LCM_EMBEDDING_DOCUMENT_PREFIX="search_document: "
+export LCM_ENABLE_SLASH_COMMAND=1   # unlocks every /lcm command, for everybody who may type commands
 # LCM_OLLAMA_BASE_URL defaults to http://127.0.0.1:11434
 /lcm embed warmup && /lcm embed backfill --apply
 ```

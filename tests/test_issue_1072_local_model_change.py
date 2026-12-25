@@ -1,6 +1,7 @@
 """Another local model in the settings takes effect by itself, and a wrong one harms nothing (#1072)."""
 
 import json
+import re
 import sqlite3
 from dataclasses import replace
 
@@ -8,6 +9,8 @@ import pytest
 
 from hermes_lcm import command, embedding_maintenance as maintenance, embedding_provider as providers, tools
 from hermes_lcm.config import LCMConfig
+from hermes_lcm.dag import SummaryNode
+from hermes_lcm.diagnostics import doctor_guidance_for_check
 from hermes_lcm.engine import LCMEngine
 
 FIRST, SECOND, TYPO = "fixture-first", "fixture-second", "fixture-tpyo"
@@ -82,6 +85,11 @@ def index_line(engine):
     return [line for line in command.handle_lcm_command("status", engine).splitlines() if "embedding_local_index" in line]
 
 
+def doctor(engine):
+    check = tools._embedding_provider_health_check(engine)
+    return check, doctor_guidance_for_check(check)["operator_action"] if check["status"] != "pass" else ""
+
+
 def test_a_wrong_model_name_leaves_the_vectors_and_correcting_it_computes_nothing(store, monkeypatch):
     use(store, FIRST)
     run(store)
@@ -148,6 +156,33 @@ def test_the_status_line_counts_until_the_index_answers(store, monkeypatch):
                                  "lcm_recall finds messages by their words only"]
     status = json.loads(store.handle_tool_call("lcm_status", {}))
     assert status["embeddings"]["local_index"].startswith("about 3 of 4 messages")
+
+
+@pytest.mark.parametrize("mode", ["semantic", "hybrid"])
+def test_grep_by_meaning_leaves_a_half_built_index_to_the_words(store, monkeypatch, mode):
+    def grep():
+        return json.loads(store.handle_tool_call("lcm_grep", {"query": "lighthouse", "mode": mode}))
+
+    for number in range(40):  # the newest are indexed first, so the only match comes last
+        store._dag.add_node(SummaryNode(session_id="s", depth=0, summary=f"note {number}" if number else "The lighthouse",
+                                        created_at=number + 1.0, latest_at=number + 1.0))
+    use(store, FIRST)
+    run(store)
+    assert grep()["coverage"] == "full" and not grep()["degraded_to_fts"]
+    process(monkeypatch)
+    use(store, SECOND)
+    maintenance.run_incremental_embedding_pass(store._store.db_path, store._config, slice_state={})
+
+    answer = grep()
+
+    assert answer["degraded_to_fts"] is True and answer["coverage"] == "none"
+    assert answer["degraded_reason"] == "summary semantic index catching up (8 rows not yet embedded)"
+    assert [hit["snippet"] for hit in answer["results"]] == ["The lighthouse"]
+    store._session_id = "without-summaries"
+    assert "no summaries yet" in grep()["note"]  # nothing is missing here
+    store._session_id = "s"
+    run(store)
+    assert grep()["coverage"] == "full" and not grep()["degraded_to_fts"]
 
 
 def test_vectors_of_another_provider_are_not_replaced(store):
@@ -219,3 +254,75 @@ def test_a_process_that_names_no_model_replaces_none(store, monkeypatch, caplog)
     assert len([r for r in caplog.records if r.levelname == "WARNING" and "names no model" in r.getMessage()]) == 1
     assert "names no model; set LCM_EMBEDDING_MODEL" in index_line(store)[0]
     assert active(store) == {SECOND}
+
+
+@pytest.mark.parametrize("case", ["no model named", "only the message index", "superseded"])
+def test_the_doctor_says_that_the_store_keeps_another_model(store, monkeypatch, case):
+    """Nothing failed, and catch-up cannot help: `/lcm embed backfill` is refused here and `warmup` replaces the model."""
+    store._dag.add_node(SummaryNode(session_id="s", depth=0, summary="a summary about the harbour", token_count=6,
+                                    source_token_count=60, source_ids=[1], source_type="messages", created_at=1.0))
+    gateway = process(monkeypatch)
+    use(store, FIRST)
+    run(store)
+    assert "summaries 1/1" in doctor(store)[0]["detail"]["impact"]
+    if case == "superseded":
+        process(monkeypatch)
+        use(store, SECOND)
+        run(store)
+        process(monkeypatch, gateway)
+        use(store, FIRST)
+    else:
+        if case == "only the message index":
+            with sqlite3.connect(store._store.db_path) as conn:
+                conn.execute("UPDATE lcm_embedding_profile SET active=0 WHERE task LIKE 'summary%'")
+        process(monkeypatch)
+        use(store, "")
+    kept = active(store)
+    before = doctor(store)
+    outcome = run(store)
+    assert outcome.startswith("auto_register_superseded" if case == "superseded" else "local_model_kept") and active(store) == kept
+    check, action = doctor(store)
+    assert check["status"] == "warn" and action == before[1], "true before this process's next pass too"
+    for text in (check["detail"]["reason"], action, command.handle_lcm_command("doctor", store)):
+        assert "failing" not in text and "embed backfill" not in text and "embed warmup" not in text, text
+        if case == "superseded":
+            assert f"model {SECOND}, which another process set after this one had started with {FIRST}; set LCM_EMBEDDING_MODEL" in text
+        else:
+            assert f"model {FIRST}, and this process names no model" in text and f"LCM_EMBEDDING_MODEL={FIRST}" in text
+
+
+@pytest.mark.parametrize("cpus", [8, 2])
+def test_the_settings_that_the_doctor_names_use_the_kept_model(store, monkeypatch, cpus):
+    use(store, FIRST)
+    run(store)
+    process(monkeypatch)
+    for name in ("LCM_EMBEDDINGS_ENABLED", "LCM_EMBEDDING_PROVIDER", "LCM_EMBEDDING_MODEL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(tools, "effective_cpus", lambda: cpus)
+    unset = LCMConfig.from_env()
+    store._config = replace(store._config, embedding_model="", embeddings_enabled_explicit=unset.embeddings_enabled_explicit)
+    assert tools.default_semantic_cpu_limited(store._config) is (cpus == 2)
+    use(store, "")
+    for name, value in re.findall(r"(LCM_\w+)=([^\s;,]+)", doctor(store)[1]):
+        monkeypatch.setenv(name, value)
+    named = LCMConfig.from_env()
+    assert named.embeddings_enabled and (named.embedding_provider, named.embedding_model) == ("fastembed", FIRST)
+    assert not tools.default_semantic_cpu_limited(named)
+
+
+def test_a_missing_package_comes_before_the_kept_model(store, monkeypatch):
+    use(store, FIRST)
+    run(store)
+    process(monkeypatch)
+    use(store, "")
+    monkeypatch.setattr(tools, "probe_provider_availability", lambda config: {
+        "provider": "fastembed", "model": "", "available": False, "detail": "the package is missing"})
+    assert "plugins install" in doctor(store)[1] or "plugins enable" in doctor(store)[1]
+
+
+def test_the_doctor_is_silent_about_a_model_that_this_process_may_replace(store, monkeypatch):
+    use(store, FIRST)
+    run(store)
+    process(monkeypatch)
+    use(store, SECOND)
+    assert "LCM_EMBEDDING_MODEL" not in doctor(store)[1]

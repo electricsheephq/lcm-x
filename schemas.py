@@ -17,6 +17,10 @@ SAVED_OUTPUTS_DESCRIPTION = (
     "of them were searched when time ran out. "
 )
 
+RECALL_SAVED_OUTPUTS_DESCRIPTION = (
+    "It does not search large tool outputs saved as files; lcm_grep(session_scope='all') does. "
+)
+
 LCM_GREP = {
     "name": "lcm_grep",
     "description": (
@@ -28,6 +32,8 @@ LCM_GREP = {
         "node expansion is intentionally deferred. Use lcm_expand(store_id=...) on a cross-session message hit "
         "to drill into its full content. "
         + SAVED_OUTPUTS_DESCRIPTION +
+        "A full-text search of plain words that finds nothing, or only messages you still read and earlier answers of these "
+        "tools, goes on with any of the words and, when no sort is given, with other forms of them (invoices, invoice). "
         "For Hermes-tracked session history outside the LCM database, use session_search. "
         "For open-ended cross-conversation recall ('have we ever discussed…'), prefer lcm_recall."
         + _INCOMPLETE_DESCRIPTION
@@ -75,13 +81,13 @@ LCM_GREP = {
                 "type": "string",
                 "enum": ["history", "externalized", "both"],
                 "description": (
-                    "Content stores to search. 'history' (default) preserves current raw-message and summary behavior. "
+                    "Content stores to search. 'history' searches only messages and summaries. "
                     "'externalized' searches only saved tool outputs (externalized payloads) of the chats in session_scope; "
                     "with 'current' only those of the active chat, not of its sub-agents (use 'session' with their session_id). "
                     "'both' searches history and those payloads. Left out, a full_text search with session_scope='all' or 'session' "
-                    "searches the payloads too when no message of another chat holds all the words."
+                    "searches the payloads too when no message of another chat holds all the words; "
+                    "any other search without it searches only the history."
                 ),
-                "default": "history",
             },
             "externalized_refs": {
                 "type": "array",
@@ -178,9 +184,11 @@ LCM_RECALL = {
         "original content: verbatim excerpts get lcm_expand(store_id=...), current-session summary hits get "
         "lcm_expand(node_id=...), and cross-session summary hits get lcm_expand(node_id=..., session_id=...). "
         "A hit without event_time has stored: the day this message was stored; for imported chats the day it was written. "
+        "For a summary, stored is the day of its last message. "
         "Not for retrieving exact/verbatim text within a known time range — "
-        "use lcm_grep(mode='full_text') for that. It does not search large tool outputs saved as files; "
-        "lcm_grep(session_scope='all') does. Not for full transcripts — after locating the right "
+        "use lcm_grep(mode='full_text') for that. "
+        + RECALL_SAVED_OUTPUTS_DESCRIPTION +
+        "Not for full transcripts — after locating the right "
         "conversation, use lcm_load_session(session_id). Recency and current-conversation preference are soft "
         "ranking boosts, not filters; explicit session exclusions are hard filters. "
         "Optional time_from/time_to are inclusive bounds in Unix seconds (number or numeric string) or "
@@ -1403,6 +1411,8 @@ def local_day_schemas(schemas, calendar):
                     "description": bound["description"]
                     + f" A plain YYYY-MM-DD uses the {edge} of that day in {calendar.name}.",
                 }
-            schema = {**schema, "parameters": {**params, "properties": properties}}
+            stored = "the day this message was stored"  # In lcm_recall, also when it delivers whole sessions.
+            schema = {**schema, "description": schema["description"].replace(stored, f"{stored}, in {calendar.name} days"),
+                      "parameters": {**params, "properties": properties}}
         selected.append(schema)
     return selected

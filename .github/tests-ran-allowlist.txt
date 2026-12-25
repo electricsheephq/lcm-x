@@ -24,6 +24,7 @@ tests/test_real_host_cold_compress.py  # Needs a real Hermes with the gateway's 
 tests/test_real_host_compress_first.py  # Needs a real Hermes (its gateway's /compress and clean-up); real-host.yml runs it on the pinned hosts (#3550).
 tests/test_real_host_confirmation_phrases.py  # Needs a real Hermes (its own functions change the message); real-host.yml runs it on the pinned hosts.
 tests/test_real_host_helpers_stay_out.py  # Needs a real Hermes (it builds the helper agents); real-host.yml runs it on the pinned hosts (#3550).
+tests/test_real_host_lcm_command.py  # Needs a real Hermes (its command dispatch and its rule for who may type a command); real-host.yml runs it on the pinned hosts (#3928).
 tests/test_real_host_message_key.py  # Needs a real Hermes (its plugin manager and turn loop); real-host.yml runs it on the pinned hosts (#3754).
 tests/test_real_host_native_compaction.py  # Needs a real Hermes (its plugin manager and request building); real-host.yml runs it on the pinned hosts (#1068).
 tests/test_real_host_open_store_list.py  # Needs a real Hermes; real-host.yml runs it, and it skips on pinned hosts whose @folder does not ask the list of open databases. Run by hand on v0.23.6, v1.0.2 and v1.0.3.

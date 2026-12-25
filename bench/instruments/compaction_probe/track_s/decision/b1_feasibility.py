@@ -15,6 +15,8 @@ def missed_cause(event):
     reason = (event.get("stop_reason") or "").lower()
     if reason in {"summary_route_unavailable", "leaf_summary_error", "summary_result_rejected", "condensation_error"}:
         return "summariser_route_failed"
+    if reason == "prepared_leaves_promoted":
+        return "ended_on_prepared_summaries"
     if reason in {"time_budget_exhausted", "soft_target_reached"}:
         return "time_budget_stop"
     calls = event.get("summariser_calls") or {}

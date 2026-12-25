@@ -22,6 +22,7 @@ from hermes_lcm.config import LCMConfig, hermes_auxiliary_compression_max_concur
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.escalation import SummaryCircuitBreaker, SummarySpendGuard
+from hermes_lcm.rollup_periods import LOCAL_DAY_ZONE_KEY
 from hermes_lcm.rollup_store import RollupStore
 
 SCOPE = "S"
@@ -413,6 +414,15 @@ def test_status_promises_no_rebuild_after_a_change_of_zone(make, home):
     _slots(home, 2)
     text = handle_lcm_command("rollups", engine)
     assert "the configured zone is Asia/Tokyo; the next maintenance pass rebuilds them" in text
+
+
+def test_status_promises_no_build_in_a_zone_this_machine_does_not_know(make, home):
+    engine = make()
+    with engine._dag.connection as conn:
+        conn.execute("INSERT OR REPLACE INTO metadata(key, value) VALUES (?, 'Mars/Base')", (LOCAL_DAY_ZONE_KEY,))
+    text = handle_lcm_command("rollups", engine)
+    assert "does not know Mars/Base" in text and "No rollup is built here" in text and "automatic_builds: off" in text
+    assert "builds rollups again" not in text and "still works" not in text
 
 
 @pytest.mark.parametrize("apply", ["apply", "--apply"])

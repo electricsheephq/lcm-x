@@ -129,11 +129,14 @@ class UntouchedEngine:
 
 
 class ConfigOnlyEngine:
-    # Help reads the configuration alone, to name the configured day (#3280).
+    # Help reads the configuration and the store's zone, to name the day (#3280).
     def __getattribute__(self, name):
         if name == "_config":
             from hermes_lcm.config import LCMConfig
             return LCMConfig()
+        if name == "tool_calendar":
+            from hermes_lcm.rollup_periods import UTC_CALENDAR
+            return lambda: UTC_CALENDAR
         raise AssertionError(f"unexpected engine read: {name}")
 
 

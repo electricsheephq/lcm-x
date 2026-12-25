@@ -1100,12 +1100,13 @@ def rows_in_window(
 ) -> set[int]:
     """This chat's stored messages that the model still reads, by ``store_id``.
 
-    A message counts as read only when its stored text stands word for word in the list the host sent
-    with the tool call. A row the host dropped or shortened does not count.
+    A message counts as read only when its stored text stands word for word, from the same speaker, in the list
+    the host sent with the tool call. A row the host dropped or shortened does not count.
     """
-    live = {normalize_content_value(message.get("content")) for message in live_messages or () if isinstance(message, dict)}
+    live = {(message.get("role"), normalize_content_value(message.get("content")))
+            for message in live_messages or () if isinstance(message, dict)}
     return {store_id for store_id, row in rows.items()
-            if row.get("content") and row.get("session_id") in scope_ids and row["content"] in live}
+            if row.get("content") and row.get("session_id") in scope_ids and (row.get("role"), row["content"]) in live}
 
 
 def window_rows_last(ordered: list[dict[str, Any]], window: set[int]) -> list[dict[str, Any]]:

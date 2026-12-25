@@ -112,6 +112,13 @@ def holds_item(messages: Any) -> bool:
     return isinstance(messages, list) and any(_holds_item(row) for row in messages)
 
 
+def behind_last_item(messages: Any) -> Any:
+    """The messages the model surely reads: all, or with OpenAI's compaction those behind the row of its last item."""
+    if not holds_item(messages):
+        return messages
+    return messages[max(at for at, row in enumerate(messages) if _holds_item(row)) + 1:]
+
+
 def has_old_item(messages: Any) -> bool:
     """Whether the list still holds an item OpenAI made before LCM-X kept its compaction out."""
     return holds_item(messages) and _registered is True and _host_setting() in {"auto", ""}

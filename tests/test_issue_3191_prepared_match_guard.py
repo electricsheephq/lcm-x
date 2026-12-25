@@ -599,6 +599,161 @@ def test_payload_marker_guard_follows_replay_text(content, replay_ref, embedded)
     assert _has_embedded_payload_marker(content) is embedded
 
 
+@pytest.mark.parametrize("source", [1, 4], ids=["other-row-inside", "other-row-outside"])
+@pytest.mark.parametrize("role", ["user", "assistant", "tool"])
+def test_a_message_that_quotes_the_marker_of_another_row(tmp_path, monkeypatch, uid_mode, role, source):
+    """The stored row holds the quote letter for letter: nothing is hidden, though the replay identity is the other row's text."""
+    _home(tmp_path)
+    stored = [_message(i) for i in range(9)]
+    if role == "tool":
+        stored[1] = _message(1, role="assistant", tool_calls=[
+            {"id": "log", "type": "function", "function": {"name": "log", "arguments": "{}"}}])
+    with _session(tmp_path, large_output_externalization_enabled=True,
+                  large_output_externalization_threshold_chars=50_000) as engine:
+        marker = _payload_marker(engine, stored[source])
+        extra = {"tool_call_id": "log", "tool_name": "log"} if role == "tool" else {}
+        stored[2] = dict(_message(2, role=role, **extra), content=f"the log says {marker} there")
+        if uid_mode is None:
+            for row in stored:
+                row.pop("message_uid")
+        rows = _reconciled(engine, monkeypatch, stored)
+        prep = _prepare(engine, monkeypatch, 3)
+        matches = _observe_matches(engine, monkeypatch)
+        published = _observe_publications(engine, monkeypatch)
+        output = engine.compress(stored, current_tokens=PROMPT)
+        assert rows[2]["content"] == stored[2]["content"]
+        assert not _missing(engine, rows, output, published), (matches, published)
+        assert prep.counters["promoted"] == 1, (matches, published, prep.status())
+        assert published[0] == ((1, 2, 3), {})
+
+
+def test_a_changed_quote_is_still_refused(tmp_path, monkeypatch, uid_mode):
+    _home(tmp_path)
+    stored = [_message(i) for i in range(9)]
+    with _session(tmp_path, large_output_externalization_enabled=True,
+                  large_output_externalization_threshold_chars=50_000) as engine:
+        marker = _payload_marker(engine, stored[4])
+        stored[1] = dict(stored[1], content=f"the log says {marker} there")
+        rows = _reconciled(engine, monkeypatch, stored)
+        shown = dict(stored[1], content=f"the log says {marker} there, and {_APPENDED}")
+        prep = _prepare(engine, monkeypatch, 2)
+        published = _observe_publications(engine, monkeypatch)
+        output = engine.compress([stored[0], shown, *stored[2:]], current_tokens=PROMPT)
+        assert prep.counters["promoted"] == 0, published
+        assert any(_APPENDED in row["content"] for row in output) or not published or 2 not in published[0][0], (rows, published)
+
+
+@pytest.mark.parametrize("quotes", [True, False], ids=["quoted-marker", "plain"])
+def test_our_own_summary_with_a_marker_in_front_of_a_message(tmp_path, monkeypatch, uid_mode, quotes):
+    """Hermes joins the next message to our summary message. A marker that a summary quotes is no payload of that message."""
+    if quotes:
+        monkeypatch.setitem(globals(), "SUMMARY", f"The log shows {_MARKER} there.\nExpand for details about: turns")
+    _home(tmp_path)
+    stored = [_message(i) for i in range(12)]
+    if uid_mode is None:
+        for row in stored:
+            row.pop("message_uid")
+    with _session(tmp_path) as engine:
+        engine.ingest(deepcopy(stored[:4]))
+        _prepare(engine, monkeypatch, 2)
+        shown = engine.compress(stored[:4], current_tokens=PROMPT)
+        assert engine._store_complete_frontier() == 2
+        engine.note_turn_complete()
+        rows = _reconciled(engine, monkeypatch, stored)
+        head = next(row["content"] for row in shown if engine._verified_lcm_summary_prefix_end(row["content"]))
+        head = head[:engine._verified_lcm_summary_prefix_end(head)]
+        joined = dict(stored[2], content=f"{head}\n\n{stored[2]['content']}")
+        assert engine._generated_context_carrier_remainder(joined) == stored[2]["content"]
+        assert _has_embedded_payload_marker(joined["content"]) is quotes
+        prep = _prepare(engine, monkeypatch, 4)
+        matches = _observe_matches(engine, monkeypatch)
+        published = _observe_publications(engine, monkeypatch)
+        output = engine.compress([joined, *stored[3:]], current_tokens=PROMPT)
+        assert prep.counters["promoted"] == 1, (matches, published, prep.status())
+        assert published[0] == ((3, 4), {})
+        assert not _missing(engine, rows, output, published, above=2)
+
+
+@pytest.mark.parametrize("ids", ["off", "shadow", "on"])
+@pytest.mark.parametrize("inside", [True, False], ids=["question-inside", "question-outside"])
+@pytest.mark.parametrize("shown", [True, False], ids=["paste-shown", "paste-gone"])
+@pytest.mark.parametrize("stamp", ["question", "paste", "none"])
+def test_our_summary_quotes_the_marker_of_a_paste_in_front_of_a_question(tmp_path, monkeypatch, ids, inside, shown, stamp):
+    """The replay identity puts the paste, a source of the piece, in place of our summary and the question behind it. The
+    piece has not read the question, so it may not take it out of the list."""
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", ids)
+    _home(tmp_path)
+    stored = [_message(i) for i in range(12)]
+    stored[2] = _message(2, 1_200)  # the paste: store row 3, the first row of the piece
+    with _session(tmp_path, large_output_externalization_enabled=True,
+                  large_output_externalization_threshold_chars=50_000) as engine:
+        marker = _payload_marker(engine, stored[2])
+        monkeypatch.setitem(globals(), "SUMMARY", f"The log shows {marker} there.\nExpand for details about: turns")
+        engine.ingest(deepcopy(stored[:4]))
+        _prepare(engine, monkeypatch, 2)
+        shown_first = engine.compress(stored[:4], current_tokens=PROMPT)
+        assert engine._store_complete_frontier() == 2
+        engine.note_turn_complete()
+        _reconciled(engine, monkeypatch, stored)
+        head = next(row["content"] for row in shown_first if engine._verified_lcm_summary_prefix_end(row["content"]))
+        head = head[:engine._verified_lcm_summary_prefix_end(head)]
+        question = stored[3 if inside else 6]
+        joined = dict(question, content=f"{head}\n\n{question['content']}")
+        if stamp != "question":
+            joined["timestamp"] = stored[2]["timestamp"] if stamp == "paste" else None
+        assert engine._message_replay_identity(joined, strip_carrier=False)[1] == stored[2]["content"]
+        assert engine._generated_context_carrier_remainder(joined) == question["content"]
+        view = [joined, *(row for row in stored[2:] if row is not question and (shown or row is not stored[2]))]
+        prep = _prepare(engine, monkeypatch, 4)
+        published = _observe_publications(engine, monkeypatch)
+        mapped = engine._get_store_id_map_for_messages(view)
+        output = engine.compress(view, current_tokens=PROMPT)
+        assert (mapped.get(id(joined)) == 3) is not shown  # the wrong row, where the paste itself is not in the list
+        assert prep.counters["promoted"] == 0, (mapped.get(id(joined)), published)
+        assert not any(sources == (3, 4) for sources, _copies in published), published
+        read = {store_id for sources, copies in published for store_id in (*sources, *copies)}
+        assert (4 if inside else 7) in read or any(question["content"] in str(row["content"]) for row in output), published
+
+
+@pytest.mark.parametrize("ids", ["off", "shadow", "on"])
+@pytest.mark.parametrize("held, used", [("quoted", False), ("alone behind a blank", False), ("another role's", False), ("alone", True)],
+                         ids=["quoted", "behind-a-blank", "of-another-role", "alone"])
+def test_a_paste_behind_our_summary_and_a_stored_row_that_names_its_file(tmp_path, monkeypatch, ids, held, used):
+    """The list shows the pasted text; the mapped row holds the marker of its file. The leaf's worker read the paste only
+    where the marker is the whole row, and of a file of the same role. Everywhere else it read a few words about it."""
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", ids)
+    _home(tmp_path)
+    stored = [_message(i) for i in range(12)]
+    paste = "row 6 " + "x" * 600 + " Remember to lock the shed. " + "x" * 600
+    stored[6 if not used else 2]["content"] = paste
+    with _session(tmp_path, large_output_externalization_enabled=True,
+                  large_output_externalization_threshold_chars=50_000) as engine:
+        marker = _payload_marker(engine, {"content": paste, "role": "assistant" if held == "another role's" else "user"})
+        monkeypatch.setitem(globals(), "SUMMARY", f"The log shows {marker} there.\nExpand for details about: turns")
+        engine.ingest(deepcopy(stored[:4]))
+        _prepare(engine, monkeypatch, 2)
+        shown = engine.compress(stored[:4], current_tokens=PROMPT)
+        assert engine._store_complete_frontier() == 2
+        engine.note_turn_complete()
+        _reconciled(engine, monkeypatch, stored)
+        engine._store.connection.execute("UPDATE messages SET content = ? WHERE store_id = 3", (
+            {"quoted": f"The log says {marker} there", "alone behind a blank": f" {marker}"}.get(held, marker),))
+        engine._store.connection.commit()
+        head = next(row["content"] for row in shown if engine._verified_lcm_summary_prefix_end(row["content"]))
+        head = head[:engine._verified_lcm_summary_prefix_end(head)]
+        source = stored[2 if used else 6]
+        joined = dict(source, content=f"{head}\n\n{paste}")
+        view = [joined, *(row for row in stored[3:] if row is not source)]
+        prompts = _observe_summary_inputs(monkeypatch)
+        prep = _prepare(engine, monkeypatch, 4)
+        published = _observe_publications(engine, monkeypatch)
+        mapped = engine._get_store_id_map_for_messages(view)
+        output = engine.compress(view, current_tokens=PROMPT)
+        assert mapped.get(id(joined)) == (7 if ids == "on" and not used else 3)  # Hermes' id finds the paste's own row
+        assert prep.counters["promoted"] == used, published
+        assert used or any("lock the shed" in text for text in [*prompts, *(str(row["content"]) for row in output)]), published
+
+
 @pytest.mark.parametrize("shape", ["split-before-ref", "bare-string-list", "output-text-extra-field"])
 def test_prepared_structured_payload_marker_replay_shapes(tmp_path, monkeypatch, uid_mode, shape):
     _home(tmp_path)
@@ -790,3 +945,16 @@ def test_generated_prepared_publication_preserves_rows(tmp_path, monkeypatch, ui
     if shape == "inside":
         assert promotions > 0, (uid_mode, shape)
     assert not failures, (uid_mode, shape, failures)
+
+
+def test_a_paste_that_looks_like_very_deep_json_is_refused_without_an_error(tmp_path):
+    _home(tmp_path)
+    deep = "[" * 100_000
+    with _session(tmp_path, large_output_externalization_enabled=True,
+                  large_output_externalization_threshold_chars=50_000) as engine:
+        marker = _payload_marker(engine, {"content": deep, "role": "user"})
+        engine.ingest([_message(0), _message(1)])
+        engine._store.connection.execute("UPDATE messages SET content = ? WHERE store_id = 2", (marker,))
+        engine._store.connection.commit()
+        assert engine._text_prepared_from(engine._store.get(2)) == deep
+        assert engine._marker_text_is_represented({"role": "user", "content": deep + "!"}, 2, {2}) is False

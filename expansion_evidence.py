@@ -16,7 +16,7 @@ _EXPAND_QUERY_EVIDENCE_SOURCE_PATH_MAX_PATHS = 8
 
 
 def _expand_query_evidence_serialized_chars(evidence: dict[str, Any]) -> int:
-    """Measure the exact JSON representation used by the tool response."""
+    """Measure the JSON with an escape per non-ASCII character; the sent answer is never longer."""
 
     return len(json.dumps(evidence))
 
@@ -512,18 +512,12 @@ def _select_expand_query_evidence_budget(
     return evidence
 
 def _serialized_context_token_count(blocks: list[dict[str, Any]]) -> int:
+    from .message_content import own_letters
     from .tokens import count_tokens
 
-    # Budget against the encoding the caller actually receives. Every
-    # ``lcm_expand_query`` return goes out as ``json.dumps(payload)`` with the
-    # default ``ensure_ascii=True``, which escapes non-ASCII to ``\uXXXX`` (a
-    # surrogate pair, 12 characters, per astral emoji). Counting an
-    # ``ensure_ascii=False`` serialization here under-counts CJK/emoji evidence
-    # by a multiple, so the emitted payload can overrun ``context_max_tokens``
-    # while ``context_tokens`` reports it inside budget. ASCII evidence is
-    # byte-identical under both encodings, so this only tightens the
-    # non-ASCII case.
-    return count_tokens(json.dumps(blocks))
+    # Budget against the encoding the caller actually receives: dispatch sends
+    # each printable character as itself (#2376).
+    return count_tokens(own_letters(json.dumps(blocks)))
 
 
 def continuations(
@@ -721,6 +715,42 @@ def _raw_match_cursor_block(raw_block: dict[str, Any]) -> dict[str, Any] | None:
             "next_store_id": next_store_id,
         },
     }
+
+
+def _raw_block_within(blocks: list[dict[str, Any]], raw_block: dict[str, Any], max_tokens: int) -> dict[str, Any]:
+    """Shorten *raw_block* until its JSON fits behind *blocks*; unchanged when it fits, or when no match does.
+
+    It was filled with the text of the matches alone, so matches that use up the budget never fit with the JSON
+    around them. The last ones make room first: earlier answers of our own tools stand there."""
+    if _serialized_context_token_count([*blocks, raw_block]) <= max_tokens:
+        return raw_block
+    messages = list(raw_block["messages"])
+    pagination = dict(raw_block["pagination"])
+
+    def page(kept: int) -> dict[str, Any]:
+        """All matches left, the last one with its first *kept* characters."""
+        last, more = messages[-1], {}
+        if kept < len(last["content"]):
+            more = {"has_more": True}
+            last = {**last, "content": last["content"][:kept], "content_returned_chars": kept, "content_truncated": True,
+                    "next_content_offset": last["content_offset"] + kept, **more}
+        return {**raw_block, "messages": [*messages[:-1], last],
+                "pagination": {**pagination, "returned_sources": len(messages), **more}}
+
+    while messages:
+        fits, most = 0, len(messages[-1]["content"])
+        if _serialized_context_token_count([*blocks, page(most)]) <= max_tokens:
+            fits = most  # asked first: without a tokenizer a longer text with fewer foreign letters can count less
+        while fits < most:
+            middle = (fits + most + 1) // 2
+            if _serialized_context_token_count([*blocks, page(middle)]) <= max_tokens:
+                fits = middle
+            else:
+                most = middle - 1
+        if fits:
+            return page(fits)
+        pagination.update(has_more=True, next_store_id=messages.pop()["store_id"])
+    return raw_block
 
 
 def _collect_store_ids_from_context_blocks(blocks: list[dict[str, Any]]) -> set[int]:

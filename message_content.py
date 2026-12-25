@@ -16,6 +16,7 @@ _TEXT_PART_TYPES = {"text", "input_text", "output_text"}
 _IMAGE_PART_TYPES = {"image", "image_url", "input_image"}
 _MULTIMODAL_IMAGE_PART_TYPES = {"image", "image_url"}
 _SURROGATES = re.compile(r"[\ud800-\udfff]")
+_JSON_ESCAPE = re.compile(r"\\(?:(u[0-9a-fA-F]{4}(?:\\u[0-9a-fA-F]{4})*)|.)")
 
 
 def canonical_text(text: str) -> str:
@@ -26,6 +27,22 @@ def canonical_text(text: str) -> str:
         except UnicodeEncodeError:
             return _SURROGATES.sub("\ufffd", text)
     return text
+
+
+def own_letters(encoded: str) -> str:
+    """JSON text with each ``\\uXXXX`` of a printable character replaced by the character itself (#2376).
+
+    Decodes to the same value. Every other byte stays, so a text without such escapes comes back unchanged. What
+    ``str.isprintable`` refuses (control and format characters, half surrogate pairs) keeps its escape.
+    """
+    return _JSON_ESCAPE.sub(_own_letters_of_run, encoded) if "\\u" in encoded else encoded
+
+
+def _own_letters_of_run(match: re.Match) -> str:
+    if match[1] is None:
+        return match[0]  # another escape, such as a backslash before a literal "u"
+    return "".join(char if char.isprintable() and not char.isascii() else json.dumps(char)[1:-1]
+                   for char in json.loads(f'"{match[0]}"'))
 
 
 def canonical_value(value: Any) -> Any:
