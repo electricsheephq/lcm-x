@@ -42,9 +42,21 @@ _PROBE = textwrap.dedent(
             if str(error) != "name 'Path' is not defined":
                 raise
         out.append([parts, later])
-    first = [{"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD", "detail": "high"}}, {"type": "text", "text": "look"}]
-    sound = [{"type": "text", "text": "listen"}, {"type": "input_audio", "input_audio": {"data": "QUJD", "format": "wav"}}]
-    out += [[first, [_durable_content(first)]], [sound, [_durable_content(sound)]]]
+    first = [{"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD", "detail": "high"}},
+             {"type": "text", "text": "look\\n\\n[Image attached at: /m/a.png]"}]
+    address, _ = build_native_content_parts("look", [], ["https://m.example/a.png"])
+    out += [[first, [_durable_content(first)]], [address, [_durable_content(address)]]]
+    try:
+        from agent.media_input import build_native_media_parts
+    except ImportError:  # a Hermes that takes no sound (1.0.3): there is no such message
+        build_native_media_parts = None
+    if build_native_media_parts:
+        import wave
+        with wave.open(str(folder / "a.wav"), "wb") as clip:
+            clip.setnchannels(1); clip.setsampwidth(2); clip.setframerate(8000); clip.writeframes(b"\\0\\0" * 8000)
+        sound, skipped = build_native_media_parts("listen", [str(folder / "a.png")], audio_paths=[str(folder / "a.wav")])
+        assert not skipped and any(part["type"] == "input_audio" for part in sound), (sound, skipped)
+        out.append([sound, [_durable_content(sound)]])
     print(json.dumps({"forms": out}))
     """
 )

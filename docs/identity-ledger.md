@@ -309,6 +309,12 @@ them. An undo and resend then made the earlier adjacency rule lose the resent oc
 its time, even though its bytes survived in an older row
 ([#1504 counterexample](https://github.com/electricsheephq/lcm-x/pull/1504#issuecomment-6244237007)).
 
+A picture, sound or video message that Hermes later shows as its saved text is not one of these
+shapes ([#2989](https://github.com/electricsheephq/lcm-x/issues/2989)): it stands for its stored row
+only where Hermes wrote a line with the path or address of each file. Another file has another line,
+so it is stored. The same file sent again with the same words can stand for the row of the first one.
+Without such a line the duplicate is retained, as above.
+
 Revisit only when an independently verified historical witness separates genuine resends from
 the legacy carried-stamp shape. Strict exactly-once remains unmet for these two shapes
 ([#1501 ruling](https://github.com/electricsheephq/lcm-x/issues/1501#issuecomment-6322150066)).

@@ -79,6 +79,8 @@ def _ws_equivalent(stored, identity) -> bool:
 
 _IMAGE_PARTS, _SOUND_PARTS = ("image", "image_url", "input_image"), ("audio", "input_audio")
 _IMAGE_HINTS_RE = re.compile(r"\n\n((?:\[Image attached at: [^\n]+\]\n?)+)\Z")
+_FILE_HINTS_RE = re.compile(r"\n\n((?:\[(?:Image|Audio|Video) attached(?: at)?: [^\n]+\]\n?)+)\Z")
+_VIDEO_LABEL = "[Video frames from "
 _MEDIA_MARK_RE = re.compile(r"\[screenshot[\] ]|\[audio omitted|^\[\{")
 _DEFAULT_IMAGE_ASK = "What do you see in this image?"
 
@@ -99,9 +101,26 @@ def _host_saved_text(parts) -> str:
     return "\n".join(lines)
 
 
+def _host_names_every_file(parts) -> bool:
+    """Hermes wrote one line with the path or address for each file. Only then does equal saved text mean the same file: a
+    picture from an editor (ACP) or from a terminal chat on a gateway's agent leaves nothing but its mark there. A video is
+    one file: its label, then its frames and its sound."""
+    files = named = 0
+    in_video = False
+    for part in parts:
+        if part.get("type") != "text":
+            files += part.get("type") in _IMAGE_PARTS + _SOUND_PARTS and not in_video
+            continue
+        text = str(part.get("text", ""))
+        in_video = text.startswith(_VIDEO_LABEL)
+        hints = _FILE_HINTS_RE.search(text)
+        files, named = files + in_video, named + (len(hints[1].strip("\n").split("\n")) if hints else 0)
+    return files == named
+
+
 def _host_media_forms(content: str) -> list:
     """The other forms in which Hermes hands over the user message stored as ``content``, [] if it holds no picture and no
-    sound. Everybody's: its saved text. Hermes Desktop's: at the end of the turn it writes ``@image:<path>`` for each
+    sound, or one that no path names. Everybody's: its saved text. Hermes Desktop's: at the end of the turn it writes ``@image:<path>`` for each
     ``[Image attached at: <path>]`` (``_build_persist_user_message``), pictures kept, and saves the text of that."""
     if not content.startswith("[{"):
         return []
@@ -111,6 +130,8 @@ def _host_media_forms(content: str) -> list:
         return []
     kinds = [part.get("type") if isinstance(part, dict) else None for part in parts]
     if not all(isinstance(kind, str) for kind in kinds) or not any(kind in _IMAGE_PARTS + _SOUND_PARTS for kind in kinds):
+        return []
+    if not _host_names_every_file(parts):
         return []
     forms = [_host_saved_text(parts)]
     text = str(parts[0].get("text", "")) if kinds[0] == "text" and all(kind in _IMAGE_PARTS for kind in kinds[1:]) else ""

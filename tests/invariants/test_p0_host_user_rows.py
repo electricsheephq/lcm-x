@@ -328,9 +328,9 @@ def test_turn_end_native_image_rewrite_is_stored_once(open_engine):
         first, = engine._store.get_session_messages(engine._session_id)
         row["content"] = rewritten
         engine.ingest([row])
-        # #2989: the text that a memory adds behind the picture is no new message; the row stands for the picture message.
         stored = engine._store.get_session_messages(engine._session_id)
-        assert stored == [first]
+        assert len(stored) == 2 and stored[0] == first
+        assert stored[1]["content"] == engine_module.normalize_content_value(rewritten)
         for _ in range(2):
             assert _compress(engine, [row])[0] is row
             engine.ingest([row])

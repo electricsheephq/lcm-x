@@ -86,6 +86,7 @@ OPENING = [row(1, "hello"), row(2, "hi", "assistant")]
 ANSWER = row(4, "two cats", "assistant")
 SOUND = [{"type": "text", "text": "listen\n\n[Audio attached at: /m/1.wav | 3 s]"},
          {"type": "input_audio", "input_audio": {"data": "QUJD" * 9000, "format": "wav"}}]
+FRAMES = [{"type": "text", "text": "[Video frames from /m/1.mp4 | 2 frames in order; soundtrack attached as audio]"}, picture(1), picture(2)]
 FORMS = {
     "one picture": (asked("look", 1), saved("look", 1)),
     "two pictures": (asked("look", 1, 2), saved("look", 1, 2)),
@@ -93,6 +94,11 @@ FORMS = {
     "picture first, with a detail": ([{"type": "image_url", "image_url": {**picture(1)["image_url"], "detail": "low"}}, asked("look", 1)[0]],
                                      "[screenshot detail=low]\nlook\n\n[Image attached at: /m/1.png]"),
     "sound": (SOUND, "listen\n\n[Audio attached at: /m/1.wav | 3 s]\n[audio omitted: not kept in saved history]"),
+    "a picture by its address": ([{"type": "text", "text": "look\n\n[Image attached: https://m.example/1.png]"}, picture(1)],
+                                 "look\n\n[Image attached: https://m.example/1.png]\n[screenshot]"),
+    "a video with its sound": ([{"type": "text", "text": "look\n\n[Video attached at: /m/1.mp4 | 3 s]"}, *FRAMES, SOUND[1]],
+                               f"look\n\n[Video attached at: /m/1.mp4 | 3 s]\n{FRAMES[0]['text']}\n[screenshot]\n[screenshot]\n"
+                               "[audio omitted: not kept in saved history]"),
     "with what a memory added": (asked("look", 1), [*asked("look", 1), {"type": "text", "text": "Remembered: two cats."}]),
     "desktop, later in the turn": (asked("look", 1), [{"type": "text", "text": "look\n@image:/m/1.png"}, picture(1)]),
     "desktop, after a restart": (asked("look", 1), "look\n@image:/m/1.png\n[screenshot]"),
@@ -248,6 +254,49 @@ def test_the_answers_behind_a_picture_are_stored_once_without_ids(tmp_path):
         with opened(tmp_path) as engine:
             turn(engine, [{k: v for k, v in m.items() if k != "message_uid"} for m in later])
             assert len(stored(engine)) == len(later)
+
+
+BARE = "look\n[screenshot]"  # a picture from an editor, or from a terminal chat on a gateway's agent: no line with its path
+
+
+def bare(number):
+    return [{"type": "text", "text": "look"}, picture(number)]
+
+
+@pytest.mark.parametrize("tagged", [False, True], ids=["plain", "tagged words"])
+@pytest.mark.parametrize("named", [False, True], ids=["no path", "the same file"])
+@pytest.mark.parametrize("shown_before", [False, True], ids=["not shown again", "shown again"])
+def test_a_picture_sent_after_an_undo_and_first_seen_after_a_restart(tmp_path, shown_before, named, tagged):
+    """Its saved text is letter for letter that of the withdrawn picture; its id and its time are its own. Without a path it
+    can be another picture and gets its row."""
+    words = "look <memory-context>Paris</memory-context>here" if tagged else "look"
+    text = _sanitize(words)
+    first = asked(words, 1) if named else [{"type": "text", "text": words}, picture(1)]
+    later = saved(text, 1) if named else f"{text}\n[screenshot]"
+    with opened(tmp_path) as engine:
+        turn(engine, OPENING, row(3, first), ANSWER)
+        if shown_before:
+            turn(engine, OPENING, row(3, later), ANSWER)
+        before = len(stored(engine))
+    with opened(tmp_path) as engine:
+        messages = turn(engine, OPENING, row(5, later, uid="uid-new"), row(6, "two cats", "assistant"), row(7, "and now?"))
+        ids = engine._get_store_id_map_for_messages(messages)
+        known = named and shown_before  # its text was recorded for the first one: the restart takes it for that one
+        assert len(stored(engine)) == before + (1 if known else 3) and "and now?" in stored(engine)
+        assert (ids.get(id(messages[2])) == 3) == known and (known or later in stored(engine))
+
+
+@pytest.mark.parametrize("first, later", {
+    "no path": (bare(1), BARE),
+    "a path for one of two": ([*asked("look", 1), picture(2)], saved("look", 1) + "\n[screenshot]"),
+    "a sound without a path": ([{"type": "text", "text": "listen"}, SOUND[1]], "listen\n[audio omitted: not kept in saved history]"),
+}.values(), ids=["no path", "one of two", "sound"])
+def test_without_a_path_for_each_file_the_saved_text_is_a_second_row(tmp_path, first, later):
+    assert _host_media_forms(json.dumps(first)) == []
+    with opened(tmp_path) as engine:
+        turn(engine, OPENING, row(3, first), ANSWER)
+        turn(engine, OPENING, row(3, later), ANSWER, row(5, "and now?"))
+        assert later in stored(engine) and "and now?" in stored(engine)
 
 
 def test_two_pictures_with_the_same_words_stay_two(tmp_path):
