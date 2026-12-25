@@ -93,20 +93,26 @@ class Chat:
     leaves = property(lambda self: [n for n in self.engine._dag.get_session_nodes(SID) if n.source_type == "messages"])
     stored = property(lambda self: self.engine._store.get_session_messages(SID, limit=100_000))
 
-    def dropped_compaction(self, end):
-        """The first compaction stores two summaries or more, and the list stays as it was."""
+    def stored_late(self, at):
+        """A message at an early place of the list that LCM-X stores only now, behind everything else (#1162)."""
+        self.say("user")
+        late = self.rows.pop()
+        self.rows.insert(at, late)
+
+    def dropped_compaction(self, end, summaries=2):
+        """The first compaction stores ``summaries`` or more, and the list stays as it was."""
         while True:
             self.say("user")
             if self.engine.should_compress(self.size):
                 break
             self.say("assistant")
-        self.cut = 2 if end != "refused" else None
+        self.cut = summaries if end != "refused" else None
         try:
             self.compress()
         except Cut:
             pass
         self.cut = None
-        assert len(self.leaves) >= 2
+        assert len(self.leaves) >= summaries
         if end == "killed":  # the files as they are, a new process on them
             for name in _MAINTENANCE_SCHEDULERS:  # a rollup pass outlives shutdown() and would write into both folders
                 assert _wait_scheduler_idle(getattr(maintenance_scheduler, name), 30.0), name
@@ -208,6 +214,28 @@ def test_a_refusal_that_hermes_reports(chat, how, restart, ids):
         chat.open()
     chat.engine.note_turn_complete()  # until then LCM-X holds the next compaction back
     _goes_on(chat)
+
+
+@pytest.mark.parametrize("ids", [True, False], ids=["ids", "no-ids"])
+@pytest.mark.parametrize("end, summaries", [("stop", 1), ("stop", 2), ("killed", 2)])
+@pytest.mark.parametrize("at", [0, 5])
+def test_a_message_that_was_stored_late(chat, at, end, summaries, ids):
+    """#1162: it stands early in the list, and its row lies behind those that the summaries cover."""
+    chat = chat(ids=ids)
+    while not chat.engine.should_compress(chat.size + 9_000):
+        chat.turn()
+    chat.stored_late(at)
+    chat.dropped_compaction(end, summaries)
+    late, frontier = chat.rows[at]["content"], chat.engine._last_compacted_store_id
+    assert [row["store_id"] > frontier for row in chat.stored if row["content"] == late] == [True]
+    before, after, reason = chat.go_on()
+    assert after < before * 0.7, reason
+    # A summary reads the late message, a later one covers its row (#1162), so it alone may be out of the list or read twice.
+    number = _numbers(late)
+    assert {n for text in chat.missing() for n in _numbers(text)} <= number
+    assert any(number <= call for call in chat.paid)
+    listed = {n for row in chat.rows for n in _numbers(str(row["content"]))}
+    assert {n for n, times in Counter(n for call in chat.paid for n in call).items() if times > 1} <= listed | number
 
 
 def _goes_on(chat):

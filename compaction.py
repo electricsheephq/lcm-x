@@ -3555,6 +3555,7 @@ class CompactionMixin:
         *,
         uid_first: bool = True,
         exclude_store_ids=(),
+        tries: int = 3,
     ) -> tuple[list[int], Optional[dict[int, int]], int, int]:
         """(#457) Positions of the replayed run at ``start`` that committed lineage accounts
         for, the store-id map of ``working[start:]`` when computed, the token cost of the
@@ -3566,7 +3567,8 @@ class CompactionMixin:
         assistant/tool reply the publication folded in after the first lineage row (a run
         trailing the lineage must hold only such replies). Every other row stays in place:
         a user row outside lineage is never consumed. Rows that /undo or /retry took out of the
-        list may stand between them if a leaf holds them (#3802). Any failed check consumes nothing:
+        list may stand between them if a leaf holds them (#3802). A message that was stored late, behind F, may stand between
+        them too and stays (#1162). Any failed check consumes nothing:
         today's behaviour. Leaf nodes are deleted only by a session reset or purge, which
         can only shrink the lineage and so keep more rows."""
         state = self._lifecycle.get_by_conversation(self._conversation_id)
@@ -3598,6 +3600,16 @@ class CompactionMixin:
                 if found[0]:
                     ids.update(own)
                 found = (found[0], ids, *found[2:])
+        if not found[0] and tries:
+            # #1162: a message that was stored late stands before the end of the run, and its row lies behind F. It stays in
+            # the list, and the others are looked at without it.
+            last = next((i for i in range(len(working) - 1, head[1], -1) if mapped[i] <= frontier), 0)
+            rest = [i for i, store_id in enumerate(mapped) if not (head[1] <= i < last and store_id > frontier)]
+            if len(rest) < len(working):
+                again = self._committed_replay_drops([working[i] for i in rest], start, uid_first=uid_first,
+                                                     exclude_store_ids=exclude_store_ids, tries=tries - 1)
+                if again[0]:
+                    found = ([rest[i] for i in again[0]], *again[1:])
         return found
 
     def _shown_coverage_end(self, scaffold):
