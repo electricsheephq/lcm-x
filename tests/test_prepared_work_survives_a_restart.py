@@ -333,7 +333,7 @@ def test_a_chat_that_leaves_the_memory_keeps_its_file(prepared, monkeypatch, pro
     engine, view = ready()
     before, saved = _state(engine), _file(engine).read_text()
     leaf_prep.restore(engine)  # it has looked for its file once already
-    monkeypatch.setattr(leaf_prep, "_LEAVES_PER_PROCESS", len(before[0]) + 4)
+    monkeypatch.setattr(leaf_prep, "_PER_PROCESS", len(before[0]) + 4)
     other = LCMEngine(config=engine._config)
     try:
         other.on_session_start("T", platform="telegram", context_length=60_000, conversation_id="other")
@@ -353,7 +353,7 @@ def test_a_chat_with_unsaved_changes_or_a_job_stays_in_the_memory(prepared, monk
     ready, _ = prepared
     engine, _ = ready()
     prep, key = leaf_prep._LEAF_PREP, (str(engine._store.db_path), "conv")
-    monkeypatch.setattr(leaf_prep, "_LEAVES_PER_PROCESS", 1)
+    monkeypatch.setattr(leaf_prep, "_PER_PROCESS", 1)
     for waiting in (prep._changed, prep._jobs):
         with prep._condition:
             waiting[key] = True

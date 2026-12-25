@@ -640,7 +640,7 @@ def test_prepared_chain_cannot_use_an_accounted_lookalike_for_a_glued_row(engine
 def test_cache_bound_evicts_the_least_recently_used_conversation(
     tmp_path, provider, _isolated, monkeypatch
 ):
-    monkeypatch.setattr(leaf_prep, "_LEAVES_PER_PROCESS", 2)
+    monkeypatch.setattr(leaf_prep, "_PER_PROCESS", 2)
     first = _engine(tmp_path)
     second = _engine(tmp_path / "b", database_path=str(tmp_path / "b.db"))
     try:
