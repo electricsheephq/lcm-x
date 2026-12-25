@@ -5465,14 +5465,13 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     requested_limit = parsed_limit
     limit = min(requested_limit, _LCM_RECALL_LIMIT_CAP)
 
-    floor_default = max(0, min(10, _parse_int_value(getattr(engine._config, "recall_min_sessions", 0), 0)))
     floor_arg = kwargs.get("min_sessions", args.get("min_sessions"))
     try:
-        min_sessions = (floor_default if isinstance(floor_arg, bool) or (
+        min_sessions = (0 if isinstance(floor_arg, bool) or (
             isinstance(floor_arg, float) and not floor_arg.is_integer()) else
-                        max(0, min(10, _parse_int_value(floor_arg, floor_default))))
+                        max(0, min(10, _parse_int_value(floor_arg, 0))))
     except OverflowError:
-        min_sessions = floor_default
+        min_sessions = 0
 
     scope_bias, scope_bias_error = _parse_optional_float(args.get("scope_bias"), "scope_bias")
     if scope_bias_error:

@@ -13,6 +13,7 @@ from tests.harness import engine_context
 ONCE = {
     "recall_hide_copies": "all",
     "recall_later_statements": "3",
+    "recall_min_sessions": "3",
     # next
 }
 
