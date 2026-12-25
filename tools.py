@@ -898,7 +898,8 @@ def _expand_message_sources(
             sliced = _full_content_slice(content, effective_content_offset)
         else:
             sliced = _slice_content_for_response(content, remaining_tokens, effective_content_offset)
-        if calls_used and sliced["has_more"]:  # tool calls took the room for this text: it starts the next page
+        # Without the tool calls this text would have fitted: it starts the next page.
+        if calls_used and sliced["has_more"] and count_tokens(content) <= remaining_tokens + calls_used:
             next_source_offset = source_index
             next_content_offset = 0
             has_more = True

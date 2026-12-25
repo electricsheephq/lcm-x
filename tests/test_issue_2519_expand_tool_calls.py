@@ -141,6 +141,29 @@ def test_summary_of_forty_messages_pages_to_the_end_with_every_message_once(engi
     assert 4 <= pages <= 8  # the texts alone fill two pages
 
 
+def test_small_calls_before_long_outputs_need_no_more_pages(engine):
+    def read(with_calls):
+        texts, ids = [], []
+        for n in range(8):
+            output = f"output {n}: ".ljust(8_396, "the next line. ")
+            assert count_tokens(output) == 2_100
+            texts += ["", output]
+            ids += [store(engine, *([call(json.dumps({"command": f"make {n}"}))] if with_calls else [])),
+                    engine._store.append("test-session", {"role": "tool", "content": output, "tool_call_id": "c1"})]
+        node_id, pages, pieces = summary(engine, ids), 0, []
+        position = {"next_source_offset": 0, "next_content_offset": 0, "has_more": True}
+        while position["has_more"]:
+            page = expand(engine, node_id=node_id, source_offset=position["next_source_offset"],
+                          content_offset=position["next_content_offset"])
+            pages, position = pages + 1, page["pagination"]
+            pieces += [(m["source_index"], m["content_offset"], m["content"]) for m in page["expanded"]]
+        assert pieces == sorted(pieces) and len({piece[:2] for piece in pieces}) == len(pieces)
+        assert ["".join(p[2] for p in pieces if p[0] == index) for index in range(16)] == texts
+        return pages
+
+    assert read(with_calls=True) == read(with_calls=False) == 5
+
+
 def test_text_longer_than_a_page_is_still_paged_whole(engine):
     texts = ["short", "long text " * 700, "end"]
     node_id = summary(engine, [store(engine, call(COMMAND), content=text) for text in texts])
@@ -249,6 +272,24 @@ def test_cut_never_splits_the_mark_of_inline_data(engine):
         assert listed["tool_calls"][0]["arguments"].count(mark) == 1
         assert message["tool_calls"][0]["arguments_truncated"] and listed["tool_calls"][0]["arguments_truncated"]
     assert listed["tool_calls"][0]["arguments"] == "- " * 195 + mark
+
+
+def test_inline_data_in_a_name_is_a_mark_too(engine):
+    store_id = store(engine, call("x"), raw=json.dumps([call("ls", "data:image/png;base64," + PAYLOAD)]))
+    shown, = expand(engine, store_id=store_id)["tool_calls"]
+    assert (shown["name"], shown["arguments"]) == (f"[inline data, {len(PAYLOAD) + 22} characters]", "ls")
+
+
+def test_cut_never_splits_the_reference_of_moved_arguments(engine, tmp_path):
+    engine._store._hermes_home = engine._hermes_home = str(tmp_path / "home")
+    arguments = json.dumps({"note": "why " * 60, "data": "data:image/png;base64," + PAYLOAD, "mode": "0644"})
+    store_id = store(engine, call(arguments, "write_file"))
+    message = expand(engine, store_id=store_id, max_tokens=1)
+    ref, = message["externalized_refs"]
+    listed = expand(engine, node_id=summary(engine, [store_id]))["expanded"][0]
+    assert len(message["tool_calls"][0]["arguments"]) == 200
+    assert listed["tool_calls"][0]["arguments"].endswith(f"; ref={ref}]")
+    assert listed["tool_calls"][0]["arguments_truncated"]
 
 
 def test_reader_of_several_stores_names_the_store_in_the_hint(engine):

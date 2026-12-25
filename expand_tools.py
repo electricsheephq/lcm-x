@@ -16,7 +16,7 @@ from .store import get_recall_message
 
 logger = logging.getLogger(__name__)
 
-_INLINE_DATA_MARK = re.compile(r"\[inline data, \d+ characters\]")
+_UNCUT = re.compile(r"\[(?:inline data, \d+ characters|Externalized LCM ingest payload:[^\[\]]{1,500})\]")
 _BRANCH_LOOK_FAILED = "could not check whether this chat is a branch of another one, try again"
 _BRANCH_LOOK_S = 1.0  # one look into Hermes' database and ours, waiting for a lock and reading
 
@@ -206,7 +206,7 @@ def _shown_tool_calls(stored: dict[str, Any], max_tokens: int | None = None, con
 
     With ``max_tokens``, the calls share what ``content`` leaves of it, in their order, but each gets at least 200
     characters of its arguments; without it, each gets 400. No fields for a message without calls. A form that is not
-    the usual one is shown as text, inline data as a mark that no cut splits. The hint stands beside the list: the
+    the usual one is shown as text, inline data as a mark. No cut splits a mark or a placeholder. The hint stands beside the list: the
     cloud reader rewrites ids only there."""
     calls = stored.get("tool_calls")
     if not calls:
@@ -217,7 +217,7 @@ def _shown_tool_calls(stored: dict[str, Any], max_tokens: int | None = None, con
         return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
 
     def cut(arguments: str, size: int) -> str:
-        marks = _INLINE_DATA_MARK.finditer(arguments)
+        marks = _UNCUT.finditer(arguments)
         return arguments[:next((m.end() for m in marks if m.start() < size < m.end()), size)]
 
     wanted: list[tuple[str, str, int]] = []
@@ -226,7 +226,7 @@ def _shown_tool_calls(stored: dict[str, Any], max_tokens: int | None = None, con
         fields = fields["function"] if isinstance(fields.get("function"), dict) else fields
         name = fields.get("name")
         arguments = text(fields.get("arguments", call))
-        wanted.append(("" if name is None else text(name), _without_inline_data(arguments), len(arguments)))
+        wanted.append(("" if name is None else _without_inline_data(text(name)), _without_inline_data(arguments), len(arguments)))
     least = 400 if max_tokens is None else 200
     used = count_tokens(content) + sum(count_tokens(name) + count_tokens(cut(arguments, least)) for name, arguments, _ in wanted)
     shown: list[dict[str, Any]] = []
