@@ -244,14 +244,28 @@ def _assert_same_output(unset, on):
     assert len(unset.output) == len(on.output)
 
 
+def _said(rows):
+    return [(row["role"], row["content"], [call["id"] for call in row.get("tool_calls") or ()], row.get("tool_call_id"))
+            for row in rows]
+
+
 @pytest.mark.parametrize("cell", _EXITS)
 def test_no_leaf_exit_preserves_host_rows(cell, paired_passes):
     unset, on = paired_passes(cell)
     assert unset.input_rows == on.input_rows
     _assert_same_output(unset, on)
     assert unset.same_object == on.same_object
-    assert len(unset.stored) == len(on.stored)
-    assert unset.stored == on.stored
+    copies = on.stored[len(unset.stored):]
+    assert on.stored[:len(unset.stored)] == unset.stored
+    if cell == "cold-bind":
+        # #2886: the default setting stores nothing here; ``_seed`` itself stored each host row twice. ``on`` stores one call again,
+        # the one whose result has its tool's name in ``name`` only, with that result, and nothing else.
+        host = on.input_rows[1:]
+        assert _said(unset.stored) == _said(host) * 2
+        assert host[2]["name"] == "read_file" and "tool_name" not in host[2]
+        assert _said(copies) == _said(host[1:3])
+    else:
+        assert copies == []
     assert unset.frontier == on.frontier == 8
     assert (unset.status, unset.noop_reason) == (on.status, on.noop_reason)
 
