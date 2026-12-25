@@ -346,9 +346,9 @@ def _closed_days(world, monkeypatch, count):
     return lambda: [world.row("day", day)["status"] for day in days]
 
 
-def _chain(world, after_compaction=True, guard=None, hermes_home=""):
+def _chain(world, after_compaction=True, guard=None, hermes_home="", breaker=None):
     """One pass and the follow-up passes it asks for; returns how many passes ran."""
-    breaker, guard, asked, passes = SummaryCircuitBreaker(), guard or SummarySpendGuard(), [True], 0
+    breaker, guard, asked, passes = breaker or SummaryCircuitBreaker(), guard or SummarySpendGuard(), [True], 0
     while asked:
         asked.clear()
         run_rollup_maintenance(world.dag, world.config, SCOPE, circuit_breaker=breaker, spend_guard=guard,
@@ -436,6 +436,36 @@ def test_the_longest_calls_of_a_build_fit_into_the_claim():
     for first in (False, True):  # a week or month makes two, a first-level day three
         for kind in ("day", "week", "month"):
             assert rollup_builder.longest_build_seconds(kind, LCMConfig(rollup_from_first_level=first)) <= rollup_store._BUILD_LEASE_SECONDS
+
+
+@pytest.mark.parametrize("compactions", [1, 3])
+def test_a_week_that_is_tried_in_an_old_store_takes_no_day_with_it(world, monkeypatch, compactions):
+    """A slow model: a day's first call needs 130 seconds and its second 70, a week's 200, in either form.
+
+    At 120 seconds a call the week failed twice. That paused the model and kept its count of failures, so from then on
+    each day got its first call only and stayed without a text. Weeks are tried after every compaction now, so this
+    needs the longer limit of the calls.
+    """
+    monkeypatch.setattr(rollup_builder, "monotonic", lambda: time.monotonic())
+    world.old_release()
+    model, breaker, guard = escalation._invoke_summary_llm, SummaryCircuitBreaker(), SummarySpendGuard()
+
+    def slow(prompt, *args, **kwargs):
+        week, second = prompt.count("[Summary node ") > 3, prompt.startswith("Compress")  # a day has three nodes
+        world.plan = [200 if week else 70 if second else 130]
+        return model(prompt, *args, **kwargs)
+
+    monkeypatch.setattr(escalation, "_invoke_summary_llm", slow)
+    world.now = datetime(2026, 11, 2, 1, tzinfo=timezone.utc)
+    days = [MONDAY + timedelta(days=n) for n in range(14)]
+    for day in days:
+        for hour in (9, 12, 15):  # Together too long to be stored as they are when no call brings a text.
+            world.node(day, text="A dated fact about the work of that day. " * 1000, hour=hour)
+        for _ in range(compactions):
+            world.advance(24 * 3600 / compactions)
+            _chain(world, guard=guard, breaker=breaker)
+    assert [world.row("day", day)["status"] for day in days] == ["ready"] * 14
+    assert [world.row("week", day)["status"] for day in (days[0], days[7])] == ["ready"] * 2
 
 
 @pytest.mark.parametrize("old", [True, False], ids=["old store", "new store"])
