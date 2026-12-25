@@ -193,7 +193,7 @@ Citation, session-density and character caps still apply; time delivery order
 still sorts the selected hits. Session delivery and internal callers skip the
 step. This is configuration, not a model-visible tool argument.
 
-All `detail="snippets"` responses enforce the 64,000-character `response_char_cap` on the whole serialized JSON, including the query echo, envelope, provenance and JSON escaping. This applies with snippet windows off or on, after skipped window reads, and with extras. Full hits are dropped from the end in rank order when needed, setting `response_cap_truncated: true`. With windows off or a skipped window read, an over-cap whole response cuts a query longer than 4,096 characters to its first 4,096 characters before stripping optional event-time fields or dropping hits. After a successful window read, the query is cut only if the no-hit envelope, including every marker the fit can add, exceeds the cap. A query cut adds top-level `query_truncated: true`; otherwise that key is absent. On the successful windows path, the envelope fit budgets the time-order marker and can evict hits to make room for it; it does not strip event-time fields first. On plain snippets and skipped window reads, optional event-time fields give way before hits, and the time-order marker is included only if it fits without evicting a hit; snippets fall back to score order if it does not fit. Optional `event_time_unavailable` and `extra_entries_skipped` markers are included only when they fit. Responses that already fit stay unchanged; stored rows are never changed.
+All `detail="snippets"` responses enforce the 64,000-character `response_char_cap` on the whole serialized JSON, including the query echo, envelope, provenance and JSON escaping, counted with a `\uXXXX` escape (six characters, twelve for an emoji) for each non-ASCII character. The answer itself carries the characters, so for other scripts it is shorter than the count. This applies with snippet windows off or on, after skipped window reads, and with extras. Full hits are dropped from the end in rank order when needed, setting `response_cap_truncated: true`. With windows off or a skipped window read, an over-cap whole response cuts a query longer than 4,096 characters to its first 4,096 characters before stripping optional event-time fields or dropping hits. After a successful window read, the query is cut only if the no-hit envelope, including every marker the fit can add, exceeds the cap. A query cut adds top-level `query_truncated: true`; otherwise that key is absent. On the successful windows path, the envelope fit budgets the time-order marker and can evict hits to make room for it; it does not strip event-time fields first. On plain snippets and skipped window reads, optional event-time fields give way before hits, and the time-order marker is included only if it fits without evicting a hit; snippets fall back to score order if it does not fit. Optional `event_time_unavailable` and `extra_entries_skipped` markers are included only when they fit. Responses that already fit stay unchanged; stored rows are never changed.
 
 A message hit found by word search starts from the piece SQLite's search picks: about 40 words, with `>>>` and `<<<` around the matches. When that piece already holds the whole message, recall shows it as it is. Otherwise, with `detail="snippets"`, recall shows up to 300 characters of the message around that piece, as plain text without marks, so a message of at most 300 characters is always whole. If the message itself holds such marks near the match, the marked piece stays. `lcm_grep` and the short text of `detail="answer_ready"` hits keep SQLite's piece. Proactive recall shows the word search's own short piece for a message found only by its words, because its block has a fixed token budget. A message hit found by meaning shows the start of its matched chunk.
 
@@ -275,7 +275,10 @@ not-found error.
 `lcm_expand_query(output='evidence')` uses the same `context_max_tokens` budget,
 recursive DAG traversal, raw-hit deduplication, and pagination metadata as answer
 mode, but returns the serialized blocks under `evidence` before synthesis. This
-path makes no auxiliary LLM call. `output='answer'` remains the default.
+path makes no auxiliary LLM call. `output='answer'` remains the default. Its
+budget also counts the JSON around the text. Matching messages that are too long
+for it are cut or left out from the last one on, and `context_pagination` names
+the first place that is missing.
 
 `lcm_retrieve` is a policy envelope around those existing tools, not another
 answering model. Its controller logic has no provider client; a dispatched
@@ -851,7 +854,8 @@ hops plus the producer's original `depth` and `truncated` state, rather than
 silently discarding recursive occurrence information.
 
 The nested object is capped at 10,000 characters using the same default
-`json.dumps` representation used by the final tool response (`ensure_ascii=true`).
+`json.dumps` representation (`ensure_ascii=true`). The final tool response carries
+printable characters as themselves, so it is never longer than that count.
 The cap applies to `evidence_provenance` only, not to the complete
 `lcm_expand_query` response. Whole trailing items are removed until the nested
 object fits. String metadata is capped at 256 characters; any shortening reports
