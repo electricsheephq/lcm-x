@@ -2,7 +2,8 @@
 
 Hermes loads the plugin, builds its agents, runs the turns and the tools and keeps its own database. Three things are made
 up: the chat, the clock, and what lies behind the network. The chat model is a script. The summary model forgets
-everything on purpose, so an answer can only come from the stored messages. The model for search by meaning (``fastembed``
+everything on purpose, so an answer can only come from the stored messages. All it keeps is the numbers of the turns it was
+given (``[A07]``): they answer nothing, but show which talk a summary tells of. The model for search by meaning (``fastembed``
 below) puts texts near each other that share words, as a real one does, and knows two groups of words that mean the same.
 So this shows that the way is connected, not how good a real model is.
 """
@@ -17,16 +18,18 @@ import logging
 import os
 from pathlib import Path
 import random
+import re
 import sqlite3
 import sys
 import time
 import types
 import zlib
-from typing import Any
+from typing import Any, Callable
 
 ROOT = Path(__file__).resolve().parents[1]
 WINDOW = 64_000  # the smallest window Hermes takes
 CHAT, OTHER, LAST = "chat-garden", "chat-party", "chat-later"
+BRANCH, SIDE = "chat-garden-branch", "chat-later-branch"  # what /branch makes of CHAT and of LAST
 
 OLD = "About the summer party: we hold it in the courtyard of the old mill. Please keep that in mind."
 NEW = "About the summer party: we changed our mind. We hold it in the boathouse at the lake."
@@ -36,6 +39,9 @@ VALVE = "valve 7731 pressure 4.2 bar, checked by hand"
 SMALL_TALK = ((CHAT, "A", 45), (CHAT, "B", 2), (OTHER, "C", 30), (CHAT, "D", 1))  # chat, name, turns
 SECRET_LINE = 2_345  # of 4,000: far from the start and the end that Hermes and LCM-X show
 FURTHER_ON = "valve 7751 pressure 3.9 bar"  # twenty lines below: no search result shows it, only the opened output
+PLUMBER = "The plumber comes on Tuesday at eight."  # said on Monday the 16th; read as said on the 19th it is a week later
+SUMMARY = "[Expand for details:"  # stands in every summary that LCM-X puts into the list
+TURN = re.compile(r"\[([A-Z])\d\d\]")  # the number at the start of every turn of small talk
 WORDS = ("amber", "birch", "cedar", "delta", "elm", "fjord", "gravel", "heather", "island", "juniper", "kettle", "linen",
          "marble", "nutmeg", "orchard", "pebble", "quartz", "ribbon", "saddle", "timber", "umber", "velvet", "willow")
 
@@ -105,6 +111,11 @@ def size(messages: list[dict[str, Any]]) -> int:
     return sum(len(json.dumps(message, default=str)) for message in messages) // 4
 
 
+def talk_in(text: str) -> str:
+    """Which small talk a text tells of: "AB" when it names turns of A and of B."""
+    return "".join(sorted(set(TURN.findall(text))))
+
+
 def talk(tag: str, number: int) -> tuple[str, str]:
     """A turn about nothing: long enough that a day of it fills the window more than once."""
     rng = random.Random(f"{tag}-{number}")
@@ -136,8 +147,10 @@ class Life:
         self.history: list[dict[str, Any]] = []
 
     def forget(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
-        body = "The person and the agent talked about this and that.\nExpand for details about: small talk"
-        nonce = self.nonce.search("\n".join(str(m.get("content") or "") for m in messages))
+        asked = "\n".join(str(m.get("content") or "") for m in messages)
+        turns = " ".join(sorted({turn[0] for turn in TURN.finditer(asked)}))
+        body = f"The person and the agent talked about this and that. {turns}\nExpand for details about: small talk"
+        nonce = self.nonce.search(asked)
         return {"content": f'<lcm-summary nonce="{nonce[1]}">\n{body}\n</lcm-summary>' if nonce else body}
 
     def reply(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
@@ -150,6 +163,8 @@ class Life:
     def open(self, session: str) -> None:
         """Hermes' gateway builds a new agent for a new chat, for one that is gone back to and after a restart."""
         self.history = self.db.get_messages_as_conversation(session, repair_alternation=True) if self.db.get_session(session) else []
+        if session in (BRANCH, SIDE):  # as the gateway hands a loaded chat over: without the times of answers and tool results
+            self.history = importlib.import_module("gateway.run")._build_gateway_agent_history(self.history)[0]
         self.agent = importlib.import_module("run_agent").AIAgent(
             api_key="made-up", base_url=self.provider.base_url, model="rel/main", provider="custom", quiet_mode=True,
             session_db=self.db, session_id=session, skip_context_files=True, skip_memory=True, platform="telegram",
@@ -173,6 +188,21 @@ class Life:
         self.agent.shutdown_memory_provider(self.history)
         self.agent.close()
 
+    def branch(self, chat: str, new: str) -> dict[str, str]:
+        """/branch as Hermes' gateway does it (``_handle_branch_command``), with its own reading and copying: a new session
+        that names the first one, and the list as the model reads it, summaries included, as new rows. LCM-X is told nothing."""
+        importlib.import_module("gateway.run")  # Hermes loads it before its parts
+        copy = importlib.import_module("gateway.slash_commands_session")._branch_message
+        kind = importlib.import_module("persistence.conversation.sessions").SessionLineageKind.BRANCH  # writes `_branched_from`
+        rows = self.db.get_messages_as_conversation(chat, repair_alternation=True)
+        self.db.create_session(new, "telegram", model="rel/main", parent_session_id=chat, lineage_kind=kind,
+                               system_prompt=self.db.get_session(chat).get("system_prompt"))
+        self.db._store.messages.append_batch(new, [copy(row) for row in rows], chunk_rows=500)
+        texts = {True: "", False: ""}
+        for row in rows:
+            texts[SUMMARY in str(row.get("content"))] += str(row.get("content"))
+        return {"summaries": talk_in(texts[True]), "messages": talk_in(texts[False])}
+
     def say(self, text: str, answer: Any = "All right.") -> str | None:
         """One turn. Returns what the tool gave back, if the script called one. After a refused turn the person goes on."""
         self.answer = answer
@@ -189,6 +219,12 @@ class Life:
     def small_talk(self, tag: str) -> None:
         for number in range(next(turns for _, name, turns in SMALL_TALK if name == tag)):
             self.say(*talk(tag, number))
+
+    def talk_until(self, tag: str, done: Callable[[], bool], most: int = 45) -> None:
+        for number in range(most):
+            self.say(*talk(tag, number))
+            if done():
+                return
 
     def ask(self, text: str, name: str, **args: Any) -> Any:
         given = self.say(text, {"name": name, "args": args})
@@ -208,6 +244,18 @@ class Life:
                     notes = db.execute("SELECT value FROM metadata WHERE key LIKE 'embedding_catchup:%'").fetchall()
                     if notes and not any(json.loads(note).get("remaining") for note, in notes):
                         return True
+            time.sleep(0.25)
+        return False
+
+
+    def day_ready(self, chat: str, day: str, seconds: float = 40.0) -> bool:
+        """The background has written the summary of a day that is over."""
+        until = time.monotonic() + seconds
+        while time.monotonic() < until:
+            with contextlib.closing(sqlite3.connect(self.home / "lcm.db")) as db, contextlib.suppress(sqlite3.OperationalError):
+                if db.execute("SELECT 1 FROM lcm_rollups WHERE scope = ? AND period_kind = 'day' AND period_start = ? "
+                              "AND status = 'ready'", (chat, day)).fetchone():
+                    return True
             time.sleep(0.25)
         return False
 
@@ -263,10 +311,41 @@ def last_day(life: Life) -> dict[str, Any]:
     ready = life.vectors_ready()
     answers["meaning later"] = life.ask("Once more: what food is allowed for our dog?", "lcm_recall",
                                         query="What food is allowed for our dog?")
+    life.say("When does the plumber come?", PLUMBER)
     life.leave()
     with sqlite3.connect(life.home / "lcm.db") as db:
         rows = db.execute("SELECT session_id, role, content FROM messages ORDER BY store_id").fetchall()
     return {"answers": answers, "rows": rows, "vectors": ready}
+
+
+def branch_day(life: Life) -> dict[str, Any]:
+    """A long talk in the first chat, until its list holds the summaries and else only messages of this day. So all older
+    talk that the branch gets is in the copied summaries. Then /branch, and the talk goes on there until it is compacted."""
+    life.open(CHAT)
+    first = talk("E", 0)[0]
+    life.talk_until("E", lambda: not any(first in str(m.get("content")) and SUMMARY not in str(m.get("content")) for m in life.history))
+    copied = life.branch(CHAT, BRANCH)
+    life.leave()  # behind the copying, as the gateway does it
+    life.open(BRANCH)
+    life.talk_until("F", lambda: any(chat == BRANCH and status == "compacted" for chat, status, *_ in life.compactions))
+    life.leave()
+    life.branch(LAST, SIDE)
+    life.open(SIDE)
+    life.say("Thank you, that is all for today.")
+    life.leave()
+    return {"copied": copied}
+
+
+def day_after(life: Life) -> dict[str, Any]:
+    life.open(BRANCH)
+    life.say("Good morning, here I am again.")
+    ready = life.day_ready(BRANCH, "2026-11-19")
+    answers = {
+        "branch day": life.ask("What did we talk about on Thursday?", "lcm_recent", period="date:2026-11-19"),
+        "plumber": life.ask("Which Tuesday was that?", "lcm_recall", query="plumber Tuesday"),
+    }
+    life.leave()
+    return {"answers": answers, "day ready": ready}
 
 
 def main() -> None:
@@ -284,7 +363,7 @@ def main() -> None:
     importlib.import_module("bench.instruments.reliability.probe").guard_sockets(local_ok=True)
     life = Life(home)
     try:
-        result = {"first": first_day, "second": second_day, "last": last_day}[day](life)
+        result = {"first": first_day, "second": second_day, "last": last_day, "branch": branch_day, "after": day_after}[day](life)
         out.write_text(json.dumps({**result, "compactions": life.compactions, "answered": life.answered,
                                     "refused": life.refused}), encoding="utf-8")
     finally:

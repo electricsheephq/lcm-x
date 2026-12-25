@@ -1,18 +1,21 @@
-"""One install, one life: does everything work together the way LCM-X comes out of the box? (#1587)
+"""One install, one life: does everything work together the way LCM-X comes out of the box? (#1246)
 
-A real Hermes loads LCM-X. No setting of LCM-X is changed. Within a made-up week one person
+A real Hermes loads LCM-X. No setting of LCM-X is changed. Within two made-up weeks one person
 
 - fills a chat until it is compacted, and lets the agent read a large file in it;
 - comes back after a restart, starts another chat (/new), changes a decision there, and goes back (/resume);
-- comes back after a second restart, in a third chat, and asks.
+- comes back after a second restart, in a third chat, and asks;
+- goes on in the first chat on another day, branches it (/branch) and talks there until the branch is compacted too;
+- asks in the branch, some days later, what was said on that day.
 
 Every line of ``STEPS`` is one test. A question counts as answered when LCM-X's tool hands over the right message: no model
-judges. What is made up, and why, stands at the top of ``one_install_probe.py``. The days and months of a long chat are
-not asked for here.
+judges. What is made up, and why, stands at the top of ``one_install_probe.py``. Of the days of a chat only the day of the
+branch is asked for; weeks and months are not.
 
-``KNOWN`` names the steps that do not work yet, with their issue. It may only get shorter: a step that begins to work
-turns red until its line is taken out. ``KNOWN_AT_TIMES`` is for a fault that depends on how fast the machine is: it only
-counts as known when the answer itself names the reason.
+``KNOWN`` names the steps that do not work yet, with their issue and how the fault looks. It may only get shorter: a step
+that begins to work turns red until its line is taken out, and so does a step that fails in another way than the known
+one. ``KNOWN_AT_TIMES`` is for a fault that depends on how fast the machine is: it only counts as known when the answer
+itself names the reason.
 """
 from __future__ import annotations
 
@@ -30,14 +33,22 @@ from tests import one_install_probe as life
 from tests.test_real_host_bypass_cooldown_wire import _hermes_python
 
 _REPO = Path(__file__).resolve().parents[1]
-DAYS = {"first": 1_794_301_200, "second": 1_794_560_400, "last": 1_794_819_600}  # 10, 13 and 16 November 2026, 09:00 UTC
+DAYS = {"first": 1_794_301_200, "second": 1_794_560_400, "last": 1_794_819_600,  # 10, 13 and 16 November 2026, 09:00 UTC
+        "branch": 1_795_078_800, "after": 1_795_338_000}  # the 19th and the 22nd
 
-KNOWN: dict[str, str] = {}
+KNOWN = {  # step: what is known about it, how the fault looks
+    "branch_day_is_its_own": ("#3809, a named limit of v0.35.0: the day of a branch also tells what the copied summaries tell",
+                              lambda week: bool(set(_told(week)) & set("ABD"))),
+    "branch_dates": ("#3809, a named limit of v0.35.0: a copied answer shows the day of the branch as `stored`",
+                     lambda week: "2026-11-19" in _plumber_days(week)),
+}
 KNOWN_AT_TIMES = {  # step: the answer, what it says when the fault is there, since when
     "fact_in_other_words": ("meaning", "catching up", "since #1956: right after another question the search by meaning is off for "
                             "all chats, until the newest messages are read"),
 }
-MOST_KNOWN = 1  # both together; may only go down
+# Both together; may only go down. It rose from 1 to 3 once, when the two steps for a branched chat came in: they are new
+# steps for faults that were there before, not new faults.
+MOST_KNOWN = 3
 
 
 def _hits(answer: Any) -> list[dict[str, Any]]:
@@ -52,6 +63,20 @@ def _shown(hit: Any) -> str:
 def _place(answer: Any, text: str) -> int | None:
     """Where the first hit stands that shows this text."""
     return next((n for n, hit in enumerate(_hits(answer)) if text in _shown(hit)), None)
+
+
+def _day(hit: dict[str, Any]) -> str:
+    return str(hit.get("event_time") or hit.get("stored") or "")[:10]
+
+
+def _told(week: dict[str, Any]) -> str:
+    """Which small talk LCM-X tells for the day of the branch: E and F are of that day, A, B and D are older."""
+    return life.talk_in(json.dumps(week["after"]["answers"]["branch day"]))
+
+
+def _plumber_days(week: dict[str, Any]) -> list[str]:
+    """The answer stands in the third chat and as a copy in its branch: the day that each hit gives for it."""
+    return [_day(hit) for hit in _hits(week["after"]["answers"]["plumber"]) if life.PLUMBER in _shown(hit)]
 
 
 def every_turn_is_answered(week: dict[str, Any]) -> bool:
@@ -115,7 +140,7 @@ def decision_new_before_old(week: dict[str, Any]) -> bool:
 def decision_dates(week: dict[str, Any]) -> bool:
     """Whoever sees both values also sees which one is from when."""
     hits = _hits(week["last"]["answers"]["decision"])
-    days = {text: str(hit.get("event_time") or hit.get("stored") or "")[:10]  # of the first hit: earlier answers stand behind it
+    days = {text: _day(hit)  # of the first hit: earlier answers stand behind it
             for text in (life.OLD, life.NEW) for hit in reversed(hits) if text in _shown(hit)}
     return days.get(life.NEW) == "2026-11-13" and days.get(life.OLD, "2026-11-10") == "2026-11-10"
 
@@ -130,12 +155,23 @@ def saved_output_opened(week: dict[str, Any]) -> bool:
     return life.VALVE in opened and life.FURTHER_ON in opened
 
 
+def branch_day_is_its_own(week: dict[str, Any]) -> bool:
+    """Asked for the day of the branch, LCM-X tells of that day only. The older talk reached the branch in the copied summaries."""
+    return bool(_told(week)) and set(_told(week)) <= set("EF")
+
+
+def branch_dates(week: dict[str, Any]) -> bool:
+    """An answer that was copied into a branch keeps its day. "On Tuesday" is another Tuesday three days later."""
+    return "2026-11-16" in _plumber_days(week) and "2026-11-19" not in _plumber_days(week)
+
+
 STEPS = {  # and the answers that a step looks at
     every_turn_is_answered: (), compacted: (), stored_once: (), new_chat_is_empty: (), goes_on_where_it_was: (),
     said_before_the_compaction: ("before",), fact_by_its_words: ("words",),
     fact_in_other_words: ("meaning", "meaning by words"), fact_in_other_words_later: ("meaning later", "meaning by words"),
     decision_new_value: ("decision",), decision_new_before_old: ("decision",), decision_dates: ("decision",),
     saved_output_found: ("output",), saved_output_opened: ("output", "output opened"),
+    branch_day_is_its_own: ("branch day",), branch_dates: ("plumber",),
 }
 
 
@@ -162,7 +198,7 @@ def _live(python: str, source: str | None, root: Path, day: str, at: float) -> d
         (home / "plugins" / "hermes-lcm-x").symlink_to(_REPO)
     run = subprocess.run(
         [python, "-B", str(_REPO / "tests/one_install_probe.py"), day, str(at), str(out)], cwd=source or None,
-        capture_output=True, text=True, timeout=240, check=False,
+        capture_output=True, text=True, timeout=480, check=False,
         env={"HOME": str(root), "PATH": "/usr/bin:/bin", "HERMES_HOME": str(home), "TMPDIR": str(root), "TZ": "UTC",
              "HERMES_DISABLE_LAZY_INSTALLS": "1", "FASTEMBED_CACHE_PATH": str(root / "no-models")})
     assert run.returncode == 0, f"the {day} day broke off: {run.stdout[-2_000:]}{run.stderr[-4_000:]}"
@@ -175,6 +211,7 @@ def _what_happened(root: Path, days: dict[str, Any]) -> str:
     lines = ["(chat, status, reason, turns answered, messages and tokens before, messages and tokens after)"]
     for day, found in days.items():
         lines += [f"{day}: {found['answered']} turns answered, {len(found['refused'])} refused {found['refused'][:3]}"]
+        lines += [f"  {key}: {found[key]}" for key in ("copied", "day ready") if key in found]
         lines += [f"  {compaction}" for compaction in found["compactions"][:40]]
     return "\n".join([*lines, "LOG", *(line[:400] for line in log[:120])])
 
@@ -182,9 +219,6 @@ def _what_happened(root: Path, days: dict[str, Any]) -> str:
 @pytest.mark.parametrize("step", STEPS, ids=lambda step: step.__name__)
 def test_step(week: dict[str, Any], step: Any) -> None:
     works, name = step(week), step.__name__
-    if name in KNOWN:
-        assert not works, f"{name} works now: take it out of KNOWN and lower MOST_KNOWN"
-        pytest.xfail(KNOWN[name])
     answers = {key: answer for day in week.values() for key, answer in day.get("answers", {}).items()}
     if not works and name in KNOWN_AT_TIMES:
         key, words, issue = KNOWN_AT_TIMES[name]
@@ -192,6 +226,11 @@ def test_step(week: dict[str, Any], step: Any) -> None:
             pytest.xfail(issue)
     seen = [f"{key}: {json.dumps(answers.get(key), ensure_ascii=False)[:7_000]}" for key in STEPS[step]]
     seen += [f"{day}: vectors ready {found.get('vectors')}, compactions {found['compactions'][-4:]}" for day, found in week.items()]
+    if name in KNOWN:
+        issue, fault = KNOWN[name]
+        assert not works, f"{name} works now: take it out of KNOWN and lower MOST_KNOWN"
+        assert fault(week), "\n".join([f"{name} fails, but not as known ({issue})", *seen])
+        pytest.xfail(issue)
     assert works, "\n".join([name, *seen])
 
 
@@ -207,4 +246,16 @@ def test_a_week_without_answers_passes_no_step(step: Any) -> None:
     answers = {name: wrong for names in STEPS.values() for name in names}
     full = life.talk("A", 40)[0] + life.FIRST
     days = {"answered": 0, "refused": [], "compactions": [], "answers": answers, "rows": [], "new_chat": full, "back": full}
-    assert not step({"first": days, "second": days, "last": days})
+    assert not step(dict.fromkeys(DAYS, days))
+
+
+def test_the_branch_steps_tell_right_from_wrong() -> None:
+    """Without a Hermes: each step is green for the right answer, and its known fault is seen only in the wrong one."""
+    def week(told: str, *stored: str) -> dict[str, Any]:
+        hits = [{"snippet": f">>>{life.PLUMBER[:3]}<<<{life.PLUMBER[3:]}", "stored": day} for day in stored]
+        return {"after": {"answers": {"branch day": {"sections": [{"content": told}]}, "plumber": {"hits": hits}}}}
+
+    right, wrong = week("[E03] [F11]", "2026-11-16", "2026-11-16"), week("[A07] [E03]", "2026-11-16", "2026-11-19")
+    for step in (branch_day_is_its_own, branch_dates):
+        fault = KNOWN[step.__name__][1]
+        assert step(right) and not fault(right) and not step(wrong) and fault(wrong)
