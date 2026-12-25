@@ -2,9 +2,12 @@
 
 import re
 
+import pytest
+
 import hermes_lcm.engine as lcm_engine_module
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
+from tests.old_joined_row import old_joined_rows  # noqa: F401  (a fixture, asked for by name)
 
 
 def _turn(i):
@@ -14,6 +17,7 @@ def _turn(i):
     )
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 def test_carrier_prefix_never_reaches_leaf_summarizer(tmp_path, monkeypatch):
     seen = []
     calls = {"n": 0}
