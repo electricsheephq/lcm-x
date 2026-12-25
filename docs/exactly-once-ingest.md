@@ -483,6 +483,28 @@ A tail exists because the store hit SQLite busy at session end. The ledger is in
   each stored once with one constant orphan.
   Across six cold restarts, a returning window's own receipt-backed compacted replay added no rows. After rollback to v0.30.4,
   an unstamped replay of the returning window's compacted view can still add a copy on each restart.
+- **A chat that moves to another route (#1250).** After `/handoff` the host keeps the session id under a new conversation id.
+  At the bind, LCM-X reads the host's session row and writes `session_route_names:<session>`: the other conversation ids that
+  name this same session. Those are the keys the host makes from the session's own id (its Desktop window, `local:dm:<id>`
+  and `detached:<id>`, also with the first id of a window that went on after `/new`) and, for such a key, the route in the
+  host's row. A leaf takes their unpublished rows over like provisional rows. The record counts for the one conversation
+  that the host's row, or such a key, puts on the session now. Any other owner's rows, and a chat that never had that proof,
+  keep the refusal above. While the host's row cannot be read, an earlier record stays.
+  Only rows of the bound session itself are taken over this way. With `compression.in_place: false` the host gives each
+  compaction a new session id; rows of a moved chat's earlier ids keep the refusal.
+  The same names let the first turn after a move know the kept messages again: by the last compaction's proof under the
+  earlier id, and for rows after it by text, order and either the host's time or the host id bound to that row.
+  An ignored message has no row, so this comparison passes over it. Where a moved chat does hold messages twice, a leaf of rows
+  that the host's list does not show frees nothing in that list; the same pass then takes the next leaf, up to twelve.
+- **Where a session starts when it comes back (#1250, #2048).** The position up to which a conversation is summarised is kept
+  per conversation, and another session may have used that conversation since: `/new` and then back to the old chat with
+  `/resume`, or a route that went on with the next chat. At each bind the position is therefore raised to the newest message
+  that the session's own newest leaf covers, if that message is stored under this conversation id or another proven one. It is
+  never lowered this way. It stays where it was when this conversation has messages above its own newest summarised one, which a
+  second window went past; such a chat keeps the refusal above. A message that a leaf left out on purpose (the answer to an
+  ignored message, a second copy, the system message) does not hold it. A message that another window wrote under another name of
+  this chat, after this one was bound, can stay without a summary, as before.
+  If the summary cannot be read, the log says so and the position stays as the conversation's row has it.
 - **v0.30.5 known issue (#1250).** When two windows share a session, cold replays can store unstamped rows
   again, one copy per unstamped retained or later row. The first two restarts can also store up to two
   copies of tool rows with their original stamps. The short-tail probes measured 1 to 6 extra rows

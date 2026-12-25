@@ -20,6 +20,7 @@ import pytest
 from tests.test_issue_1162_escape_v0291 import _audit
 from tests.test_issue_1162_retained_escape import _engine, _frontier, _rows
 from tests.test_issue_1162_retained_escape import lines as _shared_lines, summaries as _shared_summaries
+from tests.old_joined_row import old_joined_rows  # noqa: F401  (a fixture, asked for by name)
 
 lines = _shared_lines
 summaries = _shared_summaries
@@ -117,6 +118,7 @@ def _escape_on(monkeypatch):
     monkeypatch.setattr(LCMEngine, "_retained_escape_enabled", True, raising=False)
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 def test_2819_708_escapes_keep_every_host_copy_covered(tmp_path, summaries, lines):
     engine, view, retained_ids = _escape_once(tmp_path, lines)
     try:
@@ -130,6 +132,7 @@ def test_2819_708_escapes_keep_every_host_copy_covered(tmp_path, summaries, line
         engine.shutdown()
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 @pytest.mark.parametrize("secret", [False, True], ids=["plain", "redacted"])
 def test_2819_later_passes_progress_after_708_escapes(tmp_path, summaries, lines, secret):
     """``redacted``: ingest rewrites each R row (a password assignment), so the replay view that selection
@@ -161,6 +164,7 @@ def test_2819_later_passes_progress_after_708_escapes(tmp_path, summaries, lines
         engine.shutdown()
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 def test_2819_fresh_engine_after_708_escapes(tmp_path, summaries, lines):
     """The restart question: a fresh engine on the same store reads the persisted memo."""
     engine, view, _retained_ids = _escape_once(tmp_path, lines)

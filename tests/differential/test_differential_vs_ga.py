@@ -59,8 +59,8 @@ def test_v0315_host_view_regression(case, outputs):
 
 
 def test_previous_ga_pin():
-    assert PREVIOUS_GA == "v0.33.0"
-    assert BASELINES[PREVIOUS_GA] == "d18b04269cb91cc24a801ee8bc420b46e32481f9"
+    assert PREVIOUS_GA == "v0.34.2"
+    assert BASELINES[PREVIOUS_GA] == "4b3751247251bf63a3a38417bd5739f2e46aee9d"
     assert BASELINE_CONFIG[PREVIOUS_GA] == "bare"
 
 
@@ -165,7 +165,8 @@ def test_host_view_promotion_low_water(pass_comparison, sent, stop, expected):
 def test_host_view_requires_two_passes_on_both_sides(pass_comparison, side, promotes):
     pass_comparison[0]["promotes"] = promotes
     pass_comparison[side]["calls"][0]["passes"].pop()
-    assert [failure["oracle"] for failure in compare(*pass_comparison)] == ["CASE"]
+    # A pass that is missing on the candidate's side also takes its prepared leaf along (A5).
+    assert [failure["oracle"] for failure in compare(*pass_comparison)] == ["CASE"] + ["A5"] * (side == 2)
 
 
 @pytest.mark.parametrize("side", [1, 2])
@@ -179,6 +180,16 @@ def test_host_view_requires_prepared_stop_on_both_sides(pass_comparison, side):
 def test_host_view_low_water_does_not_rise(pass_comparison, low_water, expected):
     pass_comparison[2]["calls"][0]["passes"][1]["low_water"] = low_water
     assert [failure["oracle"] for failure in compare(*pass_comparison)] == expected
+
+
+@pytest.mark.parametrize("promoted,expected", [((0, 2), []), ((0, 3), []), ((1, 0), ["A5"])])
+def test_host_view_uses_as_many_prepared_leaves_as_the_previous_ga(pass_comparison, promoted, expected):
+    for decision, count in zip(pass_comparison[2]["calls"][0]["passes"], promoted):
+        decision["promoted"] = count
+    failures = compare(*pass_comparison)
+    assert [failure["oracle"] for failure in failures] == expected
+    if failures:
+        assert failures[0]["detail"] == dict(metric="promoted_leaves", ga=2, candidate=sum(promoted))
 
 
 @pytest.mark.parametrize("worker_calls,expected", [(3, []), (4, ["R3"])])

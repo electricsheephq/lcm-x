@@ -7,12 +7,14 @@ import os
 import sqlite3
 import sys
 import threading
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
 
+from hermes_lcm import engine as engine_module, engine_registry
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
 
@@ -36,6 +38,11 @@ def preflight(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "launching-profile"))
     monkeypatch.setenv("LCM_ENABLE_SLASH_COMMAND", "1")
     monkeypatch.setenv("LCM_EMBEDDINGS_ENABLED", "0")
+    # A command asks whether this process has a resident engine: one that an earlier test left open is none of ours.
+    for name in ("_ACTIVE_ENGINES_BY_SESSION_ID", "_ACTIVE_ENGINES_BY_CONVERSATION_ID"):
+        registry = weakref.WeakValueDictionary()
+        monkeypatch.setattr(engine_registry, name, registry)
+        monkeypatch.setattr(engine_module, name, registry)
     connects, binds, engines = [], [], []
     connect, bind = sqlite3.connect, LCMEngine._bind_storage
 

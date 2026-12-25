@@ -21,6 +21,7 @@ from tests.test_787_slice1_background_leaf_prep import (
 )
 from tests.test_787_slice1_background_leaf_prep import _isolated as _isolated
 from tests.test_787_slice1_background_leaf_prep import provider as provider
+from tests.old_joined_row import old_joined_rows  # noqa: F401  (a fixture, asked for by name)
 
 OLD_SUMMARY = "Earlier synthetic turns." + PAD * 34
 RENDERING_TOLERANCE = 200
@@ -133,6 +134,7 @@ def _promotion_credit(caplog):
     return record.args[1]
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 def test_promoted_credit_matches_recount(make_engine, provider, advances, caplog):
     engine = make_engine()
     view = _second_crossing_view(engine, provider)
@@ -149,6 +151,7 @@ def test_promoted_credit_matches_recount(make_engine, provider, advances, caplog
     assert abs(credit - (before - after)) <= RENDERING_TOLERANCE, (credit, before, after)
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 def test_promotion_stop_respects_low_water_recount(make_engine, advances, caplog):
     engine = make_engine()
     view = _summary_crossing(engine, prepared=True)
@@ -163,6 +166,7 @@ def test_promotion_stop_respects_low_water_recount(make_engine, advances, caplog
     assert recounted <= low_water, (recounted, low_water)
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 def test_foreground_leaf_credits_only_carried_row(make_engine, advances, caplog):
     engine = make_engine()
     view = _summary_crossing(engine, prepared=False)
@@ -175,6 +179,7 @@ def test_foreground_leaf_credits_only_carried_row(make_engine, advances, caplog)
     assert first.after == expected, (first.after, expected)
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 @pytest.mark.parametrize("scale", [1, 1.1])
 def test_depth_target_uses_carried_row_credit(make_engine, advances, caplog, monkeypatch, scale):
     target = 35_000
@@ -217,6 +222,7 @@ def test_ordinary_leaf_credit_is_unchanged(make_engine, advances, caplog, shape)
     assert _promotion_credit(caplog) == expected
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 def test_stored_carrier_leaf_source_tokens_are_unchanged(make_engine, advances, caplog):
     engine = make_engine()
     view = _summary_crossing(engine, prepared=True)
@@ -230,6 +236,7 @@ def test_stored_carrier_leaf_source_tokens_are_unchanged(make_engine, advances, 
     assert engine._store.get_session_messages("S", limit=1_000) == stored
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 def test_carrier_credit_at_a_wider_window(make_engine, advances, caplog):
     engine = make_engine(window=120_000)
     view = _summary_crossing(engine, prepared=True, turns=80)
@@ -241,6 +248,7 @@ def test_carrier_credit_at_a_wider_window(make_engine, advances, caplog):
     assert first.after == first.carried_row_estimate()
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 def test_promoted_carrier_credit_with_no_summary_route(make_engine, advances, caplog, monkeypatch, provider):
     engine = make_engine()
     view = _summary_crossing(engine, prepared=True)
@@ -258,6 +266,7 @@ def test_promoted_carrier_credit_with_no_summary_route(make_engine, advances, ca
     assert first.after == first.carried_row_estimate()
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 def test_carrier_credit_in_the_second_leaf(make_engine, advances, caplog):
     engine = make_engine()
     view = _summary_crossing(engine, prepared=False, preceding_rows=4)
@@ -271,6 +280,7 @@ def test_carrier_credit_in_the_second_leaf(make_engine, advances, caplog):
     assert second.after == second.carried_row_estimate()
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 def test_nested_carrier_credits_the_inner_carrier(make_engine, advances, caplog):
     engine = make_engine()
     view = _summary_crossing(engine, prepared=False)
