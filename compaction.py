@@ -2554,6 +2554,22 @@ class CompactionMixin:
                 pending_calls.discard(result)
         return not pending_calls
 
+    def _marker_text_is_represented(self, row, store_id, represented) -> bool:
+        """A payload marker inside ``row`` hides no text from the prepared leaf: the mapped stored row, a source of the leaf,
+        holds the same words, letter for letter. LCM's own verified summary in front of them is not part of them.
+        The replay identity of the whole row proves nothing here: it may put another row's payload in its place (#3191).
+        Words without a marker may also differ by what the host adds: their own identity is compared with the stored row's."""
+        stored = self._store.get(store_id) if store_id in represented else None
+        if stored is None or stored.get("role") != row.get("role"):
+            return False
+        words = self._generated_context_carrier_remainder(row)
+        if words is None:
+            words = normalize_content_value(row.get("content"))
+        if stored.get("content") == words:
+            return True
+        return not extract_externalized_ref(words) and self._message_replay_identity(
+            dict(row, content=words), strip_carrier=False) == self._message_replay_identity(stored, stored_row=True)
+
     def _prepared_rows_represented(self, removed, anchored, dependents, coverage, witnesses):
         """Check each removed host row against the prepared leaf's sources."""
         full_map = self._compress_run.store_ids_by_message_id or {}
@@ -2564,7 +2580,8 @@ class CompactionMixin:
             if row_id in dependents:
                 continue
             # Replay identity can replace the whole row with the marker's payload.
-            if _has_embedded_payload_marker(row.get("content")):
+            if _has_embedded_payload_marker(row.get("content")) and not self._marker_text_is_represented(
+                    row, full_map.get(row_id), represented):
                 return False
             witness = witnesses.get(row_id, ())
             if witness is None or not represented.issuperset(witness):
