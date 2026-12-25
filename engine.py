@@ -13152,6 +13152,8 @@ class LCMEngine(
                 delivery_unit="hits",
                 delivery_order="score", adjacent_reply=False, later_statements=0, min_sessions=0, session_hints=False, recall_guidance="v1", recency_floor=0.5,
                 snippet_window_hits=0, extra_entries=0,
+                # The block has a fixed budget: a filled piece (#2224) would leave room for fewer memories.
+                fill_snippets=False,
                 summary_event_time=False,
             )
             payload = json.loads(raw)
