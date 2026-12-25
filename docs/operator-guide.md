@@ -1322,24 +1322,25 @@ setting decided it; `lcm_inspect` has the same field.
 **How exact a day is.** By default LCM-X writes one first-level summary for about
 24,000 tokens of conversation (`LCM_LEAF_CHUNK_TOKENS`). In a chat with less than that
 a day, one summary covers two or more days, and up to about twice that, many still cross
-midnight. In place of such a summary, a day built from first-level summaries reads its
-own messages. They are prepared as for a first-level summary: long tool results are
+midnight. A summary can also hold messages that Hermes stored again, or stored a day after they were sent. In place
+of such a summary, a day built from first-level summaries reads its own messages, and never the summary itself
+([which day a message counts for](retrieval-tools.md)). They are prepared as for a first-level summary: long tool results are
 shortened, and secrets are redacted if you switched that on.
 
-A day is still written from the whole summaries, and facts of a neighbouring day can
-then stand under it, as they can in the older way, if:
+Such a summary is left out, and `lcm_recent` names the day's own messages in it beside the text, if:
 
-- The day is longer than `LCM_LEAF_CHUNK_TOKENS`, with the messages behind all its
-  summaries. Long tool results behind a summary of this day alone count in full. A day
-  whose size is not recorded, or whose messages would have to be cut, counts as longer.
-- The request with its own messages brings no usable answer. LCM-X makes one such
-  request, to the first available model only, and then asks from the summaries in the
-  same build. So a fallback model normally gets the summaries. While the first model is
-  paused after failures, the next one gets that one request with the messages.
-- A long tool result has lost its saved file. Then only that summary keeps its text.
+- Its messages do not fit beside the rest of the day into `LCM_LEAF_CHUNK_TOKENS`, the newest summary first. If the day
+  has nothing else to tell, they are cut to that length instead.
+- The request with the day's own messages brings no usable answer. LCM-X makes one such request, to the first available
+  model only, and then asks from the day's whole summaries in the same build. So a fallback model normally gets those.
+  While the first model is paused after failures, the next one gets that one request with the messages.
+- A long tool result in it has lost its saved file.
 
-A day written from its summaries stays so until something makes it stale or you rebuild
-it.
+A message that was stored after its day stands beside the text as well; it makes no text stale. A text that holds a
+message of another day, because an older release wrote it or a sending time was filled in later, is written anew with
+its week and month once `lcm_recent` is asked for that day. This takes one to three requests for the day and one or two
+each for the week and the month. An older release marks no text that shares a summary with another day, so such a text
+is written anew once, too.
 
 A day that shares a first-level summary with another day and has at most 512 tokens with
 its own messages is stored in its own words, without a model call, unless a tool result,
@@ -1362,8 +1363,7 @@ until one of its days or your settings change. In our tests with made-up chats a
 together, it is not. If the texts take longer than the week's time limit, the week is tried
 again at growing intervals, at last once a day. Its month waits with it.
 
-Days that were built before this change stay as they are until something makes them
-stale or you rebuild them. A day gets no rollup before a compaction has summarised it.
+A day gets no rollup before a compaction has summarised it.
 
 Do not switch a new store to `false` and later back to unset. The days that were
 built the older way then hold up their week and month until you rebuild those days,
