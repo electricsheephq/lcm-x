@@ -206,8 +206,8 @@ def _shown_tool_calls(stored: dict[str, Any], max_tokens: int | None = None, con
 
     With ``max_tokens``, the calls share what ``content`` leaves of it, in their order, but each gets at least 200
     characters of its arguments; without it, each gets 400. No fields for a message without calls. A form that is not
-    the usual one is shown as text, inline data as a mark. No cut splits a mark or a placeholder. The hint stands beside the list: the
-    cloud reader rewrites ids only there."""
+    the usual one is shown as text, inline data as a mark. No cut splits a mark or a placeholder. The hint stands
+    beside the list: the cloud reader rewrites ids only there."""
     calls = stored.get("tool_calls")
     if not calls:
         return {}, 0

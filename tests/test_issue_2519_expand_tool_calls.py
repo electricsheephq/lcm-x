@@ -145,7 +145,7 @@ def test_small_calls_before_long_outputs_need_no_more_pages(engine):
     def read(with_calls):
         texts, ids = [], []
         for n in range(8):
-            output = f"output {n}: ".ljust(8_396, "the next line. ")
+            output = (f"output {n}: " + "the next line. " * 600)[:8_396]
             assert count_tokens(output) == 2_100
             texts += ["", output]
             ids += [store(engine, *([call(json.dumps({"command": f"make {n}"}))] if with_calls else [])),
