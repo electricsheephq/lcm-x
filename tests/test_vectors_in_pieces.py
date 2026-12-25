@@ -1003,8 +1003,8 @@ def test_a_read_only_store_of_an_older_version(tmp_path, monkeypatch, caplog, se
 
 def test_an_empty_store_and_a_store_without_the_tables(tmp_path):
     store = _open(tmp_path / "lcm.db")
-    for search in SEARCHES:
-        assert _search(store, search, np.eye(DIM)[0]).coverage == "none"
+    for search in SEARCHES:  # nothing to search is no missing vector (#3430)
+        assert _search(store, search, np.eye(DIM)[0]).coverage == "full"
     store.connection.execute("DROP TABLE lcm_chunk_meta")
     assert _search(store, "knn_chunks", np.eye(DIM)[0]).coverage == "none"
     store.close()
