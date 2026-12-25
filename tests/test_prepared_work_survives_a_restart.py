@@ -6,6 +6,7 @@ import sqlite3
 import stat
 import threading
 from datetime import date
+from types import SimpleNamespace
 
 import pytest
 
@@ -348,7 +349,7 @@ def test_a_chat_that_leaves_the_memory_keeps_its_file(prepared, monkeypatch, pro
         other.shutdown()
 
 
-def test_a_chat_with_unsaved_changes_or_a_waiting_job_stays_in_the_memory(prepared, monkeypatch):
+def test_a_chat_with_unsaved_changes_or_a_job_stays_in_the_memory(prepared, monkeypatch):
     ready, _ = prepared
     engine, _ = ready()
     prep, key = leaf_prep._LEAF_PREP, (str(engine._store.db_path), "conv")
@@ -359,7 +360,11 @@ def test_a_chat_with_unsaved_changes_or_a_waiting_job_stays_in_the_memory(prepar
             prep._make_room_locked((key[0], "another"))
             assert key in prep._cache
             del waiting[key]
-    with prep._condition:
+    with prep._condition:  # the job runs: its first leaf goes behind those in the memory, and both into the file
+        monkeypatch.setattr(prep, "_job", SimpleNamespace(key=key))
+        prep._make_room_locked((key[0], "another"))
+        assert key in prep._cache
+        monkeypatch.setattr(prep, "_job", None)
         prep._make_room_locked((key[0], "another"))
     assert _state(engine) == ([], []) and _file(engine).exists()
 

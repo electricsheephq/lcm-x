@@ -1539,9 +1539,11 @@ class _LeafPrep:
 
     def _make_room_locked(self, key: tuple) -> None:
         """Too many leaves for the process: the oldest chats leave the memory, not their files, and read them again at their
-        next turn or compaction. Not a chat whose file is behind the memory, or whose waiting job counts on what is there."""
+        next turn or compaction. Not a chat whose file is behind the memory, or whose waiting or running job counts on what is
+        there."""
+        busy = {key, *self._changed, *self._jobs, *([self._job.key] if self._job else [])}
         while sum(len(cached) for cached in self._cache.values()) > _LEAVES_PER_PROCESS:
-            oldest = next((chat for chat in self._cache if chat != key and chat not in self._changed and chat not in self._jobs), None)
+            oldest = next((chat for chat in self._cache if chat not in busy), None)
             if oldest is None:
                 break
             self.counters["rejected_stale_evicted"] += len(self._cache.pop(oldest))
