@@ -60,6 +60,8 @@ def plugin(tmp_path, monkeypatch):
     monkeypatch.setenv("LCM_ENABLE_SLASH_COMMAND", "true")
     monkeypatch.delenv("LCM_DISABLED_TOOLS", raising=False)
     module = _load_plugin_entrypoint_module("hermes_lcm_issue_900")
+    # As conftest.py does it for hermes_lcm: else the tests would see the zone of the machine they run on.
+    monkeypatch.setattr(importlib.import_module("hermes_lcm_issue_900.rollup_periods"), "host_zone", lambda config: ("UTC", "this machine"))
     contexts = []
 
     def register(ctx):

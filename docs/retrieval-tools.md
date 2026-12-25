@@ -283,8 +283,8 @@ All of this was measured in one chat that runs on, and the 36 questions and the 
 been used in earlier tests. In a new chat `lcm_recent` finds nothing of earlier chats, except after `/new` in the same
 messenger conversation the one before it. Real chats and other models haven't been measured.
 
-A local day is the day of the time zone that the store has noted: Hermes' `timezone`, otherwise the machine's. On a server
-in another zone it is the server's.
+A local day is the day of the time zone that the store has noted: `LCM_SUMMARY_TIME_ZONE` if you set it, otherwise Hermes'
+`timezone`, otherwise the machine's. On a server in another zone it is the server's.
 
 It is left out when `LCM_DISABLED_TOOLS` names `lcm_recent`. A chat keeps the text it began with until Hermes builds
 its system prompt again, for example at a compaction.
