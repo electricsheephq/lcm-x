@@ -380,11 +380,9 @@ def test_prescreen_multiplier_respected(tmp_path):
 # -- float32 + binary prescreen: full-corpus two-stage with EXACT float rescore --
 
 
-def test_float32_prescreen_opt_in_writes_binary_and_stays_exact(tmp_path):
-    """A float32 identity with LCM_EMBEDDING_BINARY_PRESCREEN keeps float32 vec
-    bytes but gains a prescreen, giving the two-stage path with exact rescore."""
-    from hermes_lcm.config import LCMConfig
-
+def test_float32_index_with_sign_bits_keeps_them_and_stays_exact(tmp_path):
+    """A float32 index built with the removed LCM_EMBEDDING_BINARY_PRESCREEN has float32 vec
+    bytes and sign bits, giving the two-stage path with exact rescore."""
     db_path = tmp_path / "lcm.db"
     n, dim, k = 1500, 128, 10
     _seed_messages(db_path, n)
@@ -397,15 +395,14 @@ def test_float32_prescreen_opt_in_writes_binary_and_stays_exact(tmp_path):
         vecs[j] = (base + 0.4 * u / np.linalg.norm(u))
         vecs[j] /= np.linalg.norm(vecs[j])
 
-    cfg = LCMConfig(embedding_binary_prescreen=True)
-    vs = VectorStore(db_path, config=cfg)
+    vs = VectorStore(db_path)
     try:
         # Distinct identity (revision) so prescreen rows never mix with a legacy
         # float32 identity; dtype stays float32 -> vec bytes byte-identical.
         ident = EmbeddingIdentity.canonical(
-            PROVIDER, MODEL, "prescreen", dim, "float32", "little", "chunk"
+            PROVIDER, MODEL, "binprescreen", dim, "float32", "little", "chunk"
         )
-        vs.register_profile(MODEL, PROVIDER, dim, revision="prescreen", dtype="float32", task="chunk")
+        vs.register_profile(MODEL, PROVIDER, dim, revision="binprescreen", dtype="float32", task="chunk")
         for i in range(n):
             vs.record_chunk_embedding(
                 f"{i}:0", MODEL, vecs[i].tolist(), store_id=i, chunk_index=0,

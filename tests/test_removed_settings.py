@@ -20,6 +20,7 @@ ONCE = {
     "recall_delivery_order": "time",
     "rerank_window_limit": "3",
     "rerank_margin": "0.5",
+    "embedding_binary_prescreen": "true",
     # next
 }
 

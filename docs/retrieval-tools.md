@@ -347,7 +347,7 @@ survivors before the exact rescore — so, unlike exact-scan `full`, its top-k i
 an approximate result — and `none` means no usable profile/vector coverage was
 available. See the operator guide's
 [vector storage scale options](operator-guide.md#vector-storage-scale-options-v3)
-for how `LCM_EMBEDDING_BINARY_PRESCREEN` and the other v3 storage knobs produce
+for how the v3 storage knobs produce
 `full_approx` coverage.
 
 Semantic and hybrid requests run under one absolute wall-clock deadline from

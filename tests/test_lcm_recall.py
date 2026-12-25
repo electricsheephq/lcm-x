@@ -4331,7 +4331,9 @@ def test_two_stage_full_approx_coverage_surfaces_as_approximate(recall_engine, m
     but ranks approximately, so it reports coverage='full_approx' and discloses
     the approximate prescreen in degraded_reason (like 'bounded' is disclosed),
     rather than passing as an exact 'full'."""
-    recall_engine._config.embedding_binary_prescreen = True
+    store = VectorStore(recall_engine._store.db_path, config=recall_engine._config)
+    store.register_profile("mock-model", "mock", 2, revision="binprescreen")  # an index of before v0.36.0
+    store.close()
     node = _add_summary(
         recall_engine, "kanban board dashboard sprint plan",
         session_id="session-a", created_at=10.0,

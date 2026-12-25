@@ -271,7 +271,7 @@ Range warnings (`LCM_CONTEXT_THRESHOLD`, `LCM_SURVIVAL_RESERVE`, `LCM_LEAF_CHUNK
 
 `LCM_DEFERRED_MAINTENANCE_ENABLED` is deprecated in v0.30.0 and will be removed in v0.33.0 (#1246); `LCM_DEFERRED_MAINTENANCE_MAX_PASSES` only applies while it is on. Enabling it adds one `config_source_warnings` entry without changing behavior; false or unset values and direct `LCMConfig(...)` construction add no deprecation warning. These flags are environment-only; their `lcm.*` YAML keys are ignored and shipped presets do not set them.
 
-A setting marked "Removed v0.36.0; ignored" in the table below is still read and changes nothing. The log names it once per process: `LCM_... was removed in v0.36.0 and has no effect`. Take it out of the environment or `config.yaml`.
+A setting marked "Removed v0.36.0; ignored" in the table below is still read and changes nothing. The log names it once per process: `LCM_... was removed in v0.36.0 and has no effect`. Take it out of the environment or `config.yaml`. One exception: with an index built under `LCM_EMBEDDING_BINARY_PRESCREEN`, set that one again before going back to v0.35.0 or older, or the old version embeds everything again.
 
 ### Tool exposure
 
@@ -499,7 +499,7 @@ without changing its behavior until removal.
 | `LCM_EMBEDDING_BOUNDED_SCAN_ROWS` | `int` | `2000` | — | — |
 | `LCM_EMBEDDING_STORAGE_DTYPE` | `str` | `"float32"` | `"float32"`, `"int8"` | — |
 | `LCM_EMBEDDING_STORE_DIM` | `int` | `0` | — | — |
-| `LCM_EMBEDDING_BINARY_PRESCREEN` | `bool` | `false` | — | — |
+| `LCM_EMBEDDING_BINARY_PRESCREEN` | `bool` | `false` | — | Removed v0.36.0; ignored |
 | `LCM_KNN_PRESCREEN_MULTIPLIER` | `int` | `4` | — | — |
 | `LCM_EMBEDDING_PROVIDER` | `str` | `"fastembed"` | `"voyage"`, `"voyageai"`, `"ollama"`, `"fastembed"`, `"fast-embed"`, `"openai-compatible"`, `"openai"`, `"siliconflow"` | — |
 | `LCM_EMBEDDING_MODEL` | `str` | `""` | — | — |
