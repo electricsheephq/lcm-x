@@ -733,8 +733,8 @@ even when the sources still belong to the previous session.
 
 `lcm_recent` accepts `today`, `yesterday`, `Nd`, `week`, `month`,
 `date:YYYY-MM-DD`, `month:YYYY-MM`, `week:YYYY-Www` (ISO week), and
-`last Nh`. Days, weeks and months are those of the [store's time zone](operator-guide.md#local-days): in a store
-that Hermes opened empty the zone in which it tells the agent the date, in every other one UTC. The response names the zone in
+`last Nh`. Days, weeks and months are those of the [store's time zone](operator-guide.md#local-days), the
+zone in which Hermes tells the agent the date. The response names the zone in
 `time_zone`; without that key they are UTC days. `window` gives UTC instants with an exclusive end. `last Nh` keeps the exact
 rolling interval, with summaries and uncovered-message handles in one section.
 Omit `scope` or pass `"conversation"` to read the active conversation.
@@ -744,6 +744,9 @@ The open day always uses summary evidence and any uncovered-message handles.
 When a closed day has summaries in the active session and its rollup is missing
 or stale, the reader can request a background build. The current response uses
 the evidence already available.
+A store that [moves to its own days](operator-guide.md#existing-stores) keeps the old text of a finished week or month
+until the new one is written, and of a finished day whose summaries are too long for one answer. That text starts with the
+hours it covers.
 Each newly composed section names its `source` and can report a `rollup_miss`.
 `empty_ranges` lists verified empty days, with the open day checked up to now.
 The reader checks the conversation family by stored time first, then checks the

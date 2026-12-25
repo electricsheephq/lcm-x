@@ -39,6 +39,7 @@ from .rollup_periods import (
     canonical_frontier,
     load_source_lineage,
     parse_recent_period,
+    MOVED_PREFIX, WAITS_PREFIX, RollupCalendar, stored_day_move,
     stored_rollup_zone,
 )
 from .retrieval_core import incomplete_sentence, lead_with_incomplete
@@ -696,6 +697,38 @@ def _snapshot_legacy_rollups(store, window, scope, family, enabled):
         return ([] if _missing_recent_schema(exc) else None), "rollups_unavailable"
 
 
+def _text_before_the_move(conn, store, window, scope, family):
+    """The text a store had for this period before it moved to its own days, until the new one is written.
+
+    It names the hours it covers, as a summary that runs over midnight does. A single day has one only if its summaries
+    are too long for the answer: they hold the right hours, and the old text some of another day.
+    """
+    calendar, start = window.calendar, window.calendar.day(window.start)
+    if (not (calendar.enabled and calendar.noted)
+            or _snapshot_legacy_rollups(store, window, scope, family, True)[1] == "rollups_span_multiple_sessions"):
+        return []
+    if window.rollup_kind == "day" and (window.end != calendar.bounds("day", start)[1] or conn.execute(
+        "SELECT COALESCE(SUM(LENGTH(summary)), 0) FROM summary_nodes WHERE session_id=? AND depth=0 AND latest_at>=? "
+        "AND earliest_at<?", (scope, window.start.timestamp(), window.end.timestamp()),
+    ).fetchone()[0] < _tools._LCM_RECENT_MAX_RESPONSE_CHARS):
+        return []
+    row = conn.execute(f"SELECT {', '.join(_ROLLUP_COLUMNS)}, COALESCE(source_fingerprint, '') FROM lcm_rollups "
+                       "WHERE scope=? AND period_kind=? AND period_start=? AND summary IS NOT NULL",
+                       (scope, window.rollup_kind, start.isoformat())).fetchone()
+    if row is None:
+        return []
+    old, zone = dict(zip(_ROLLUP_COLUMNS, row)), stored_rollup_zone(conn) or "UTC"
+    if zone == calendar.name:  # The rollups have moved: the text itself says whether it is still the old one.
+        kind, _, zone = row[-1].removeprefix("catchup:").partition(":")
+        if kind + ":" not in (MOVED_PREFIX, WAITS_PREFIX):
+            return []
+    elif old["status"] != "ready":
+        return []
+    first, end = (_recent_iso(edge) for edge in RollupCalendar(zone).bounds(window.rollup_kind, start))
+    return [dict(old, status="stale", summary=f"[{first} to {end}, written before the days moved to {calendar.name}]\n"
+                                              f"{old['summary']}")]
+
+
 def _rollup_for_interval(conn, scope, kind, start, end, days, calendar=UTC_CALENDAR):
     if any(day.has_other_session(scope) for day in days):
         return None, "family", None
@@ -893,10 +926,10 @@ def _accepts_seed(function):
     ) for parameter in parameters.values())
 
 
-def _request_recent_seeds(engine, scope, days, calendar=UTC_CALENDAR):
+def _request_recent_seeds(engine, scope, days, calendar=UTC_CALENDAR, waiting=()):
     seed = tuple(
         ("day", calendar.day(day.start).isoformat()) for day in days
-        if day.miss in {"absent", "stale", "failed", "time_zone"}
+        if (day.miss in {"absent", "stale", "failed", "time_zone"} or calendar.day(day.start).isoformat() in waiting)
         and not day.sources.uncertain
         and any(node.session_id == scope for node in day.sources.nodes)
     )[:_MAX_SEEDS]
@@ -985,6 +1018,12 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                     enabled = False
                 else:
                     rollups, reason = _snapshot_legacy_rollups(store, window, scope, family, enabled)
+                waiting = ()
+                if engine._config.temporal_rollups_enabled and not window.subday and stored_day_move(conn) is not None:
+                    # A busy day has no other sign (its miss is "sampled") that a question should bring its new text.
+                    waiting = {row[0] for row in _optional_select(
+                        conn, "SELECT period_start FROM lcm_rollups WHERE scope=? AND source_fingerprint GLOB 'waits:*'", (scope,)) or ()}
+                    rollups = _text_before_the_move(conn, store, window, scope, family) if rollups == [] else rollups
                 if require_summary_leads and rollups:
                     rollups, reason = [], "rollups_without_summary_leads"
                 leaf_family_error = None
@@ -1082,7 +1121,7 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
         failure = "contention" if code in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED} else "read_error"
         return _unread_recent(window, now, newest, count, requested_limit, limit, failure)
 
-    _request_recent_seeds(engine, scope, days, calendar)
+    _request_recent_seeds(engine, scope, days, calendar, waiting)
     return payload
 
 
