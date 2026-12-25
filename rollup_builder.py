@@ -1610,9 +1610,9 @@ def run_rollup_maintenance(
                 request_follow_up()
             return True
 
+        store = RollupStore(dag.db_path, moves_zone=not continuation or bool(seed))
         # The one place a pass turns the configuration into its calendar.
-        calendar = store_calendar(connection, config)
-        store = RollupStore(dag.db_path, calendar, moves_zone=not continuation or bool(seed))
+        calendar = store.calendar = store_calendar(store.connection, config)
         config = store.resolve_first_level(config)
         noted = store.reconcile_calendar()
         if store.zone_lost:

@@ -368,6 +368,8 @@ def test_the_descriptions_know_the_zone_before_the_store_is_open(host, opened, t
     assert _described(late) == {TYO} and _metadata(path)[NOTE] == BKK
     late._ensure_storage()
     assert _metadata(path)[NOTE] == TYO
+    host.patch.setattr(rollup_periods.sqlite3, "connect", None)  # An open store is asked itself, not from outside.
+    assert late.tool_calendar() == RollupCalendar(TYO, True)
 
 
 def test_a_look_that_fails_gives_the_old_text(host, opened, tmp_path):
@@ -535,14 +537,14 @@ def test_a_zone_that_changes_between_the_check_and_the_move_wins(own, host):
     store.close()
 
 
-@pytest.mark.parametrize("built", [False, True], ids=["no rollups", "rollups"])
+@pytest.mark.parametrize("built", [None, "Mars/Base", "UTC"])
 def test_a_zone_this_machine_does_not_know_is_answered_in_utc_and_moves_nothing(own, built):
     h = own(BKK)
     days._content(h, [date(2026, 5, 25) + timedelta(days=n) for n in range(10)])
     if built:
         h.settle()
         with h.dag.connection as conn:
-            conn.execute("UPDATE metadata SET value='Mars/Base' WHERE key='rollup_time_zone'")
+            conn.execute("UPDATE metadata SET value=? WHERE key='rollup_time_zone'", (built,))
     h.local("Mars/Base")
     h.leaf(days._ts(date(2026, 6, 2), 5), "Late entry.")
     before, calls = (_rows(h), _metadata(h.path)), len(h.calls)
