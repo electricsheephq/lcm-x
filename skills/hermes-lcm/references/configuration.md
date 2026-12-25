@@ -133,7 +133,9 @@ durable storage stays raw. See
 
 `LCM_EMBEDDING_AUTO_CATCHUP_ENABLED` defaults to `true`. The worker registers
 missing or changed cloud profiles, then continues catch-up in bounded passes.
-With FastEmbed it also embeds a turn's new messages right after the turn.
+With FastEmbed and its model loaded, a turn that stored new messages also starts a
+background pass for them; the turn does not wait for the vectors. At default settings
+no such pass starts on machines with two CPUs or fewer.
 When cloud catch-up is inactive, registered summary profiles use single-pass
 maintenance and cloud chunks require manual backfill.
 
