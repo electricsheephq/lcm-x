@@ -259,3 +259,22 @@ def test_another_picture_first_seen_as_saved_text_is_stored(tmp_path, id_mode):
         assert len(stored(engine)) == 11
         ids = engine._get_store_id_map_for_messages(messages)
         assert [ids.get(id(message)) for message in messages] == [6, 7, 8, 9, 10, 11]
+
+
+def test_a_picture_without_the_name_of_its_tool_is_not_stored_again(tmp_path):
+    """WebUI sends tool results without the tool's name, and here without ids and times."""
+    first = [*OPENING, row(3, "look"), shot_call(4, "call_1"), shot(5, "call_1", [{"type": "text", "text": "Screenshot"}, picture(1, 40)]), row(6, "a cat", "assistant")]
+    bare = [{k: v for k, v in m.items() if k not in ("timestamp", "message_uid", "tool_name", "name")} for m in first]
+    with opened(tmp_path) as engine:
+        turn(engine, [{k: v for k, v in m.items() if k not in ("timestamp", "message_uid")} for m in first])
+    with opened(tmp_path) as engine:
+        turn(engine, bare, {"role": "user", "content": "and now?"})
+        assert len(stored(engine)) == 7
+
+
+def test_a_fingerprint_hides_no_missing_bytes(tmp_path):
+    """A secret taken out without its digest, or a file that is away: the identity shows it, as for any other result."""
+    with opened(tmp_path) as engine:
+        for hole in ("[LCM sensitive redaction: name=password_assignment; len=8]", "[Externalized LCM ingest payload: ref=gone.json]"):
+            result = shot(5, "call_1", [{"type": "text", "text": "Screenshot"}, {"type": "image_url", "image_url": {"url": hole}}])
+            assert hole in engine._message_replay_identity(result)[1]

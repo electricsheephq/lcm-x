@@ -1487,7 +1487,7 @@ class ReconcileMixin:
                         identity = self._message_replay_identity(row, stored_row=True, allow_pruned_tool_alias=False, **target)
                         saved, mark, _hash = identity[1].rpartition(_TOOL_MEDIA_HASH)
                         held = (identity, {saved, re.sub(r"\[screenshot detail=\w+\]", "[screenshot]", saved)} if mark else ())
-                        if not identity[1].startswith("[Externalized tool output:"):  # not a file that is away this time
+                        if mark or "[Externalized " not in identity[1]:  # not a file that is away this time
                             memo[3][row["store_id"], raw] = held if mark else (None, ())
                         if len(memo[3]) > _SAVED_TOOL_MEDIA_ROWS:  # FIFO-bounded
                             del memo[3][next(iter(memo[3]))]
@@ -1795,7 +1795,10 @@ class ReconcileMixin:
                 break
         if role == "tool":
             content = _host_saved_tool_text(content)
-            if saved := _host_saved_tool_media(content):  # its fingerprint: the bytes decide, and the identity stays short
+            # Its fingerprint: the bytes decide, and the identity stays short. None where the bytes are not known in full (a
+            # secret taken out, a file that is away): what stands there instead must stay visible to the checks for it.
+            if ((saved := _host_saved_tool_media(content)) and _EXTERNALIZED_PLACEHOLDER_PREFIX not in content
+                    and not _has_lossy_sensitive_redaction(content)):
                 content = f"{saved[0]}{_TOOL_MEDIA_HASH}{hashlib.sha256(content.encode('utf-8', 'surrogatepass')).hexdigest()}]"
         tool_calls_identity = self._stable_tool_calls_identity(tool_calls)
         # WHICH TOOL RAN is part of a tool row's identity. A tool result
@@ -4660,10 +4663,10 @@ class ReconcileMixin:
             if incoming == stored:
                 continue
             role, content, call_id, _, name = incoming
+            shown, kept = (normalize_content_value(side.get("content")) or "" for side in (message, row))
             if (role != "tool" or not call_id or incoming[:4] != stored[:4] or bool(name) == bool(stored[4])
                     or content == _HERMES_PRUNED_TOOL_PLACEHOLDER
-                    or content != (normalize_content_value(message.get("content")) or "")
-                    or content != (normalize_content_value(row.get("content")) or "")):
+                    or shown != kept or content != shown and _TOOL_MEDIA_HASH not in content):
                 return False
             explicit = message if name else row
             if str(explicit.get("tool_name") or explicit.get("name") or "") != (name or stored[4]):
