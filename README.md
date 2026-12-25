@@ -666,7 +666,7 @@ You can type `/lcm status`, `/lcm map`, `/lcm doctor` and `/lcm help` right afte
 nothing themselves. Typed in a chat app, status and doctor give a short form without folders, chat keys or other chats;
 Hermes' terminal and desktop app show the full one. The short doctor also leaves out two checks, because
 chats would wait for them: SQLite's check of the file, and the full check of the word index. The full doctor in the
-terminal or desktop app always runs both. LCM-X also runs the full check of the word index by itself, when it opens
+terminal or desktop app runs both. LCM-X also runs the full check of the word index by itself, when it opens
 the store at a start and the last one is at least a day old. `LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS` changes that
 time; a negative value means never.
 
