@@ -2540,12 +2540,13 @@ def test_2263_08_real_embedding_table_excluded(tmp_path):
 
 @needs312
 def test_2263_08_fresh_table_inventory(lab):
+    from tests.legacy_facts import add_entity_tables
     from tests.recorder_replay import EXCLUDED_TABLE_PREFIXES
     home = prepared_home(lab)
     bootstrap = importlib.import_module(lab.modules[-1].__name__ + ".db_bootstrap")
     with sqlite3.connect(home / "lcm.db") as conn:
         for ensure in (bootstrap.ensure_embedding_tables, bootstrap.ensure_chunk_tables,
-                       bootstrap.ensure_assertion_tables, bootstrap.ensure_entity_tables):
+                       bootstrap.ensure_assertion_tables, add_entity_tables):
             ensure(conn)
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     conn.close()

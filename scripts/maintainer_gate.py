@@ -94,8 +94,6 @@ NON_TURN_PATH_FILES = {
     "ingest_classifier.py",  # Pure, unwired P2 classifier; L1 moves it to TURN_PATH_FILES when wired.
     "recorder.py",  # Default-off recorder (#2243): register() imports it only when LCM_RECORDER_ENABLED is on.
     "recorder_read.py",  # Offline recording reader (#2243): imports nothing from the plugin.
-    "entity_ops.py",  # Default-off entity event operations and resolved view.
-    "entity_store.py",  # Default-off entity-memory persistence.
     "adaptive_retrieval.py",  # Default-off adaptive retrieval controller.
     "answer_contract.py",  # Default-off pre-answer requirements.
     "assertion_extraction.py",  # Default-off structured extraction.
@@ -135,7 +133,6 @@ NON_TURN_PATH_FILES = {
     "level3_repair.py",  # Explicit repair or read-only doctor scan.
     "maintenance.py",  # Explicit backup, repair or rotation only.
     "mcp_reader.py",  # Separate read-only `lcm-x mcp` process; never loaded by Hermes.
-    "memory_tools.py",  # Default-off, read-only entity cards.
     "message_copy.py",  # Doctor dedupe marking and the default-off search copy filter; no ingest, assembly or compaction path.
     "occurrence_time.py",  # Retrieval metadata; never durable turn occurrence.
     "presets.py",  # Status/dry-run suggestions; no live config mutation.

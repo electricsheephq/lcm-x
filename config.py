@@ -1118,6 +1118,7 @@ REMOVED_ENV_FIELDS: dict[str, str] = {
     "extraction_enabled": "v0.36.0",
     "extraction_model": "v0.36.0",
     "extraction_output_path": "v0.36.0",
+    "entities_enabled": "v0.36.0",
 }
 
 # Deprecation/removal versions shared by the loader and generated reference.
@@ -1481,8 +1482,7 @@ class LCMConfig:
     extraction_model: str = ""
     extraction_output_path: str = ""
 
-    # First flag-on open creates entity_memory_v1 (six tables); flag-off preserves them.
-    # Rollback/forget boundary: docs/entities-adr.md D11 (forget is not purge).
+    # Removed in v0.36.0; parsed and ignored (#1246). Its six tables stay in stores that have them.
     entities_enabled: bool = False
 
     # -- V4 assertion sidecar --

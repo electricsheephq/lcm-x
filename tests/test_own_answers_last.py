@@ -410,17 +410,7 @@ def test_a_saved_own_answer_keeps_the_last_place_only_when_it_found_the_words(ar
         assert (hits[9] == ref) is found and not any("_found" in hit for hit in result["results"])
 
 
-def test_lcm_memory_counts_every_mention_when_own_answers_fill_its_window(engine):
-    engine.on_session_start("one", conversation_id="one", context_length=200_000)
-    message = engine._store.append("one", {"role": "user", "content": CHINESE})
-    crowd(engine, 1000, CHINESE + CHINESE, "one")
-    engine._config.entities_enabled = True
-    card = json.loads(tools.lcm_memory({"action": "lookup", "name": "蓝色石头", "limit": 3}, engine=engine))
-    assert card["mention_count"] == 1001
-    assert card["sessions"][0]["snippets"][0]["store_id"] == message
-
-
-def test_lcm_expand_query_and_lcm_memory_take_messages_first(engine):
+def test_lcm_expand_query_takes_messages_first(engine):
     for session in ("one", "two"):
         crowd(engine, 8, FACT["en"], session)
     message = engine._store.append("two", {"role": "user", "content": FACT["en"] + ". " + "More words follow. " * 30})
@@ -430,10 +420,6 @@ def test_lcm_expand_query_and_lcm_memory_take_messages_first(engine):
     _, rows = expand_query_tools._retrieve_expand_query_matches(
         engine=engine, query="key shed", raw_node_ids=[], session_ids=["one", "two"], max_results=4)
     assert {row["store_id"] for row in rows[:2]} == {message, opened} and len(rows) == 4
-    engine._config.entities_enabled = True
-    card = json.loads(tools.lcm_memory({"action": "lookup", "name": "shed", "limit": 3}, engine=engine))
-    assert card["mention_count"] == 18
-    assert message in [snippet["store_id"] for found in card["sessions"] for snippet in found["snippets"]]
 
 
 NAMES = [None, "", "terminal", "lcm_recall", "lcm_status", "lcm_of", "xlcm_recall", "LCM_RECALL", "mcp__lcm__lcm_recall",

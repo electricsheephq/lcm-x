@@ -26,7 +26,6 @@ provides_tools:
   - lcm_status
   - lcm_inspect
   - lcm_doctor
-  - lcm_memory
 provides_middleware:
   - llm_request
 provides_hooks:

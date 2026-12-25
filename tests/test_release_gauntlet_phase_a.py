@@ -755,8 +755,7 @@ def test_engine_threads_embedding_privacy_setting(tmp_path, privacy_setting, exp
     # The all-tools matrix must expose all default-dormant tools.
     assert captured["assertions_enabled"] is True
     assert captured["adaptive_retrieval_enabled"] is True
-    assert captured["entities_enabled"] is True
-    assert len(phase_a.SCENARIOS - {"lcm_doctor (prepared)"}) == 16
+    assert len(phase_a.SCENARIOS - {"lcm_doctor (prepared)"}) == 15
     assert "lcm_doctor (prepared)" in phase_a.SCENARIOS
 
 

@@ -158,7 +158,6 @@ from .rollup_builder import (
 from .rollup_periods import RollupCalendar
 from .assertion_extraction import ModelAssertionExtractor
 from .assertion_store import AssertionStore, SourceSnapshot
-from .entity_store import EntityStore
 from .adaptive_retrieval import AdaptiveRetrievalRegistry
 from .query_view_store import QueryViewStore
 from .tool_registry import TOOL_REGISTRY
@@ -1690,7 +1689,6 @@ class LCMEngine(
     _dag = _lazy_storage_property("_dag")
     _lifecycle = _lazy_storage_property("_lifecycle")
     _assertions = _lazy_storage_property("_assertions")
-    _entities = _lazy_storage_property("_entities")
     _query_views = _lazy_storage_property("_query_views")
     _adaptive_retrieval = _lazy_storage_property("_adaptive_retrieval")
     _assertion_extractor = _lazy_storage_property("_assertion_extractor")
@@ -1735,7 +1733,6 @@ class LCMEngine(
     def _bind_storage(self, db_path: str | Path, hermes_home: str = "") -> None:
         """Bind store/DAG/lifecycle helpers to one SQLite database."""
         self._assertions = None
-        self._entities = None
         self._query_views = None
         self._adaptive_retrieval = None
         self._assertion_extractor = None
@@ -1762,8 +1759,6 @@ class LCMEngine(
                 if bool(getattr(self._config, "assertions_enabled", False))
                 else None
             )
-            self._entities = (EntityStore(db_path, profile_key=lambda: self._entity_profile_key(db_path))
-                if self._config.entities_enabled else None)
             self._query_views = (
                 QueryViewStore(db_path)
                 if bool(getattr(self._config, "query_views_enabled", False))
@@ -1804,7 +1799,7 @@ class LCMEngine(
         return store.get_context_window_tokens(session_id)
 
     # The message store comes last: its locks cover the others (#3534).
-    _CLOSING_ORDER = ("_adaptive_retrieval", "_dag", "_lifecycle", "_assertions", "_entities", "_query_views", "_store")
+    _CLOSING_ORDER = ("_adaptive_retrieval", "_dag", "_lifecycle", "_assertions", "_query_views", "_store")
 
     def _close_storage(self) -> None:
         """Best-effort close of currently bound SQLite helpers."""

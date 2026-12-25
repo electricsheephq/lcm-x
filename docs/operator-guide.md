@@ -11,6 +11,8 @@ Removed in v0.36.0 (#1246), ignored if set, with one WARNING in the log for each
 - `LCM_EXTRACTION_ENABLED`, `LCM_EXTRACTION_MODEL`, `LCM_EXTRACTION_OUTPUT_PATH`: daily Markdown notes of decisions,
   written by an extra model call before a compaction. Notes already in `lcm-extractions/` stay where they are. The
   summaries keep decisions, and `lcm_grep`, `lcm_recall` and `lcm_expand` find the messages themselves.
+- `LCM_ENTITIES_ENABLED`: the tool `lcm_memory` (what was said about a person or thing). `lcm_grep` with the name finds
+  the same messages. The six tables it created stay in the database; nothing reads or changes them.
 
 ## Requirements
 
@@ -393,16 +395,15 @@ Expected signals:
   `lcm_describe`, `lcm_expand`, `lcm_expand_query`, `lcm_status`, `lcm_inspect`,
   and `lcm_doctor`
 - `lcm_query_state` and `lcm_retrieve` appear only with their backing flags on;
-  `lcm_memory` appears only with `LCM_ENTITIES_ENABLED=1`;
   `LCM_DISABLED_TOOLS` can hide any of these tools
 - ordinary skill discovery includes `hermes-lcm`; plugin-qualified explicit
   loading is `hermes-lcm-x:hermes-lcm` on hosts that support plugin skills
 
-On the `main` line, output with all three opt-in flags enabled is:
+On the `main` line, output with both opt-in flags enabled is:
 
 ```text
 Plugins (1):
-  ✓ hermes-lcm-x v0.30.0 (16 tools)
+  ✓ hermes-lcm-x v0.30.0 (15 tools)
 
 Provider Plugins:
   Context Engine: lcm-x
@@ -505,7 +506,7 @@ See [`engine.py`](../engine.py) (`_ensure_storage`, `_bind_storage`, `clone_for_
 and [`sqlite_session.py`](../sqlite_session.py) (`open_connection`), which opens
 the handles for the core stores.
 
-Enabled assertion and entity stores each add a connection; query views and
+An enabled assertion store adds a connection; query views and
 adaptive retrieval share one `QueryViewStore`. Vector stores, tool reads,
 integrity scans, stem backfill and embedding passes can add connections.
 Rollup maintenance opens a private DAG and rollup stores; a slow summarizer can
@@ -1028,7 +1029,6 @@ until their backing flag is on in the loaded process config:
 - `lcm_compute`, `lcm_compile_evidence`, and `lcm_evidence_pack` are bounded,
   provider-neutral operations over caller-supplied exact refs. Calling them does
   not enable a store, run an extractor, or activate an answering model.
-- `lcm_memory` is advertised only when `LCM_ENTITIES_ENABLED=1`; lookup/list read existing messages and optional assertion facts.
 - `lcm_query_state` is advertised only when `LCM_ASSERTIONS_ENABLED=true`
   creates/binds the rebuildable assertion sidecar.
 - `lcm_retrieve` is advertised only when
@@ -1040,11 +1040,10 @@ until their backing flag is on in the loaded process config:
 flag is on, and refuses direct calls to it. A host calling a cached dormant
 schema still receives the handler's existing `status: disabled` response.
 Restart after changing the loaded flags. `plugin.yaml` continues to declare
-all 16 tools for manifest checks.
+all 15 tools for manifest checks.
 
 | Variable | Default | Use |
 |----------|---------|-----|
-| `LCM_ENTITIES_ENABLED` | `false` | Expose read-only `lcm_memory lookup/list` and create the `entity_memory_v1` family (six tables) on first flag-on open. Tables stay after the flag is turned off. Restart after changing the flag; see the [ADR rollback and forget boundary](entities-adr.md#d11-forget-e2). |
 | `LCM_ASSERTIONS_ENABLED` | `false` | Create and bind the same-DB assertion sidecar so `lcm_query_state` can return typed, source-cited state. This alone performs no extraction or backfill. |
 | `LCM_ASSERTION_EXTRACTION_ENABLED` | `false` | With assertions enabled, run bounded structured extraction over exact persisted rows before compaction. This may send source text to the configured extraction or summary model. |
 | `LCM_ASSERTION_EXTRACTION_MODEL` | empty | Extraction-model override; otherwise uses the summary model. |
@@ -1056,17 +1055,6 @@ all 16 tools for manifest checks.
 | `LCM_PREANSWER_EVIDENCE_MODE` | empty | When the master flag is enabled, empty selects legacy selective behavior; explicit values are `off`, `legacy_selective`, or `requirements_v1`. |
 | `LCM_SELECTIVE_COMPILER_ENABLED` | `false` | Separately opt into the semantic selector for code-derived closed operations. Disabling the selective compiler does not prevent the pre-answer hook from retrieving a baseline. |
 | `LCM_SELECTIVE_COMPILER_MODEL` | empty | Optional model override for the selective compiler. |
-
-Entity rows use the profile name resolved by Hermes; if no name resolves, they
-use the resolved profile home path. Moving or copying a home under the same
-profile name keeps its entity scope. Renaming a profile starts a new entity
-scope; a rekey path is a follow-up. Readers older than D11 do not honor forgets,
-so rollback can expose forgotten rows again: forget is not purge (see the
-[ADR boundary](entities-adr.md#d11-forget-e2)).
-
-Installs or roots whose profiles resolve to the same Hermes name and share one
-`database_path` share an entity scope; a home outside `profiles/` with no
-resolvable name falls back to its resolved path.
 
 When no caller-supplied baseline is available, routed pre-answer turns may call
 `lcm_recall` to build one. If embeddings are enabled, this retrieval inherits

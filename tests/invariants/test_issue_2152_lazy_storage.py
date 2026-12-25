@@ -166,7 +166,7 @@ def test_diagnostics_before_session_open_on_demand(preflight, entry):
     assert inactive_record_notice(str(preflight.home))
 
 
-@pytest.mark.parametrize("attribute", ["_assertions", "_entities", "_query_views", "_adaptive_retrieval", "_assertion_extractor"])
+@pytest.mark.parametrize("attribute", ["_assertions", "_query_views", "_adaptive_retrieval", "_assertion_extractor"])
 def test_optional_helper_first_access_opens_once(preflight, attribute):
     engine, _ = preflight.register()
     assert preflight.binds == []
@@ -176,13 +176,12 @@ def test_optional_helper_first_access_opens_once(preflight, attribute):
 
 def test_constructor_with_optional_stores_is_lazy(tmp_path, preflight):
     engine = LCMEngine(config=LCMConfig(
-        assertions_enabled=True, entities_enabled=True, query_views_enabled=True,
+        assertions_enabled=True, query_views_enabled=True,
         adaptive_retrieval_enabled=True, assertion_extraction_enabled=True,
     ), hermes_home=str(tmp_path / "optional"))
     try:
         assert preflight.connects == []
         assert engine._assertion_extractor is not None
-        assert engine._entities is not None
         assert engine._adaptive_retrieval is not None
         assert len(preflight.binds) == 1
     finally:
