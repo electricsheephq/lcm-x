@@ -10,3 +10,5 @@
   `incomplete` means and that saved tool outputs are searched by `lcm_grep`.
 - Fix: a search between two dates no longer moves what you said yesterday to the end because the assistant repeated it word for word
   today. A message counts as still in the agent's view only when it came from the same speaker.
+- Fix: `lcm_grep` over other chats also looks into saved tool outputs when a message holds only one of several Chinese, Japanese or
+  Korean words of the search. Before, that one word counted as "found". Such a file still has to hold the words as typed.

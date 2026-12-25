@@ -3057,13 +3057,21 @@ def _lcm_grep_add_saved_outputs(payload: dict[str, Any], args: dict[str, Any], *
     question itself, nor does an earlier answer of these tools, because it repeats the question. ``payload`` comes
     back unchanged when a message was found or there was nothing to search."""
     engine = _require_engine(kwargs)
+    query = _coerce_query_arg(args.get("query"))
+    safe, tokens, operands = agent_grep_operands(query)
+    # Chinese, Japanese, Korean and emoji: this search also finds messages that hold only one of the words.
+    needed = [word.strip('"*').casefold() for word in operands] if (
+        not {"OR", "NOT"}.intersection(tokens) and requires_like_fallback(query, safe)) else []
 
     def is_evidence(hit: dict[str, Any]) -> bool:
         if hit.get("type") != "message" or hit.get("from_current_session"):
             return False
-        if hit.get("role") != "tool":
+        if hit.get("role") != "tool" and not needed:
             return True
         row = engine._store.get(hit.get("store_id")) or {}
+        text = str(row.get("content") or "").casefold()
+        if any(word not in text for word in needed):
+            return False
         return not is_own_answer({"tool_name": row.get("tool_name")})  # an opened saved output ends no search either
 
     messages = payload.get("results")

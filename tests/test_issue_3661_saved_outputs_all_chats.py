@@ -333,3 +333,22 @@ def test_a_model_that_writes_out_every_declared_default_finds_it_too(archive):
     result = grep(archive, **{**declared, "session_scope": "all"})
     assert [hit["ref"] for hit in payload_hits(result)] == [ref]
     assert not payload_hits(grep(archive, content_scope="history")), "asking for the history alone still reads no file"
+
+
+@pytest.mark.parametrize("query, message, file, reads_files", [
+    ("東京 予算", "東京旅行", "東京 予算 50000円", True),  # one of the two words
+    ("부산 예산", "부산 여행", "부산 예산 50000원", True),
+    ("東京 予算", "東京旅行の予算", "東京 予算 50000円", False),  # both
+    ("東京 OR 予算", "東京旅行", "東京 予算 50000円", False),  # either was asked for
+    ("launch 🚀", "a rocket 🚀", "launch 🚀 at noon", True),
+])
+def test_one_of_several_words_in_a_message_does_not_keep_the_files_closed(archive, query, message, file, reads_files):
+    """A search with Chinese, Japanese, Korean or emoji finds messages with any of the words."""
+    ref, _content = archive.save("old", output(file))
+    archive.store.append("other", {"role": "user", "content": message})
+    result = grep(archive, query=query)
+    assert any(hit.get("type") == "message" and hit["session_id"] == "other" for hit in result["results"])
+    assert [hit["ref"] for hit in payload_hits(result)] == ([ref] if reads_files else [])
+    assert ("externalized_scan" in result) is reads_files
+    if "OR" not in query:  # in these scripts a file matches only the words as typed
+        assert [hit["ref"] for hit in payload_hits(grep(archive, query=query, content_scope="externalized"))] == [ref]
