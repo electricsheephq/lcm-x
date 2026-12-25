@@ -111,7 +111,7 @@ for byte compatibility.
 
 Use for semantic discovery across all conversations stored in the local LCM database. It fuses raw full-text, summary-vector, and verbatim-chunk arms when available and degrades honestly when embeddings are unavailable.
 
-- If an answer has `incomplete`, part of the search was cut off and the sentence says which part, so "0 results" does not mean that nothing exists: ask once more, and if it is cut off again, tell the person what was not searched. `lcm_grep` (`semantic` and `hybrid`), `lcm_recent` and the evidence tools use the same key.
+- If an answer has `incomplete`, part of the search was cut off and the sentence says which part, so "0 results" does not mean that nothing exists: ask once more, and if it is cut off again, tell the person what was not searched. `lcm_grep` (`semantic` and `hybrid`), `lcm_recent` and the evidence tools use the same key. A copy of another store carries it in its `other_stores` entry, with `status: "incomplete"`.
 - `scope_bias` and recency are ranking boosts, never hard filters.
 - `setup_hint` stands in one answer per store, when search by meaning is on but its Python package is not installed. Tell the person once, with the command it holds and its costs, and let them run it: do not run it yourself. Until then the search uses words only. `lcm_doctor` names the same command at any time.
 - Pass `time_from`, `time_to`, or both to apply inclusive bounds. Use Unix

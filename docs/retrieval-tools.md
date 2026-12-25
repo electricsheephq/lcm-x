@@ -355,7 +355,8 @@ answer never removes the key.
 - When the by-day read of `lcm_recent` fails with a database error, for example because
   the store is locked, the stored sections come back without the key.
 - Through the read-only MCP reader the key follows the reader's own `store_uuid` and
-  `reader` keys. With copies of other stores, `other_stores` comes first too.
+  `reader` keys. With copies of other stores, `other_stores` comes first too. A copy whose own search was cut off has
+  `status: "incomplete"` and the same sentence in its entry there.
 
 ### Full-text, semantic, and hybrid modes
 
