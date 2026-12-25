@@ -3581,10 +3581,11 @@ class LCMEngine(
                         or active_engine._session_stateless or active_engine._thread_context_stateless()):
                     return
                 cached = getattr(active_engine, "_last_active_replay_source_identities", None)
+                as_read, _pairs = active_engine._with_send_times_as_stored(messages)  # #3774: `cached` holds the rows as read
                 if (active_engine._ingest_cursor <= 0 or active_engine._pending_reset_session_id
                         or active_engine._ingest_cursor_needs_reconcile or cached is None
                         or cached != [active_engine._message_replay_identity(message, strip_carrier=False)
-                                      for message in messages[:len(cached)]]):
+                                      for message in as_read[:len(cached)]]):
                     # Check under the lease: a reset/rebind may have won admission.
                     logger.debug("LCM stopped-turn ownership unproven; defer to completed-turn catch-up")
                     return

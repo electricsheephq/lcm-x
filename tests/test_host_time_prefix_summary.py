@@ -225,21 +225,24 @@ def test_a_stored_row_is_known_on_every_way_in(tmp_path, way, before, after):
     assert [text for _role, text, *_ in added] == [row["content"] for row in after(new)]
 
 
+@pytest.mark.parametrize("first", ["hi", "hi\n"], ids=["words", "a line break"])
 @pytest.mark.parametrize("before, after", [(stamped, stamped), (stamped, list), (list, stamped)],
                          ids=["times on", "times turned off", "times turned on"])
-def test_a_stopped_turn_is_not_lost(tmp_path, before, after):
-    """LCM takes it when it stops if it knows the list by the texts alone. If not, the next turn brings it."""
+def test_a_stopped_turn_is_not_lost(tmp_path, before, after, first):
+    """LCM takes it when it stops, also a message the person sent into it. After ``/undo`` no later turn brings it."""
     chat = Chat()
-    rows = [asked("hi", "A"), OK]
+    rows = [asked(first, "A"), OK]
     started(tmp_path, before(rows))
-    rows = after([*rows, chat.row("stopped", "user")])
+    rows = after([*loaded(rows), chat.row("stopped", "user")])
     with opened(tmp_path) as engine:
         engine.ingest(deepcopy(rows))
-        rows.append({"role": "assistant", "content": "I was at"})
+        rows += [chat.row("sent into it", "user"), {"role": "assistant", "content": "I was at"}]
         engine.on_turn_complete(deepcopy(rows), interrupted=True)
-        assert (stored(engine)[-1][1] == "I was at") == (before is after)
+        at_the_stop = stored(engine)
+        assert "sent into it" in at_the_stop[-2][1] and at_the_stop[-1][1] == "I was at"
         engine.ingest(deepcopy([*rows, *after([chat.row("next", "user")])]))
         assert [text for _role, text, *_ in stored(engine)].count("I was at") == 1
+        assert sum("sent into it" in text for _role, text, *_ in stored(engine)) == 1
 
 
 @pytest.mark.parametrize("before, after", [(stamped, stamped), (stamped, list), (list, stamped)],
