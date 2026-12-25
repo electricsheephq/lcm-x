@@ -242,6 +242,21 @@ def test_a_try_with_any_of_the_words_that_takes_too_long_leaves_the_page_and_say
     assert cut == plain and len(cut["results"]) == 1
 
 
+def test_a_try_with_any_of_the_words_that_fails_leaves_the_page_and_says_so(engine, monkeypatch):
+    ask(engine, "zzqx")  # stores the question
+    plain, search = grep(engine, "invoices pay"), type(engine._store).search
+
+    def broken(store, query, *args, **kwargs):
+        if " OR " in query:
+            raise sqlite3.DatabaseError("database disk image is malformed")
+        return search(store, query, *args, **kwargs)
+
+    monkeypatch.setattr(type(engine._store), "search", broken)
+    failed = ask(engine, "invoices pay")
+    assert next(iter(failed)) == "incomplete" and "any of the words was cut off" in failed.pop("incomplete")
+    assert failed == plain and len(failed["results"]) == 1
+
+
 def test_a_chat_that_cannot_be_compared_leaves_the_plain_answer(engine, monkeypatch):
     def locked(*_args):
         raise sqlite3.OperationalError("database is locked")

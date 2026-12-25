@@ -3246,8 +3246,8 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
             if only_read:
                 retried_payload = _lcm_grep_full_text_with_deadline(
                     retry_args, engine=engine, deadline=time.monotonic() + _LCM_GREP_ANY_TERM_S)
-                if "results" not in retried_payload:
-                    nothing_as_typed = False  # the page stays
+                if "results" not in retried_payload or "message_search_error" in retried_payload:
+                    nothing_as_typed = False  # cut or failed: the page stays
                     payload = lead_with_incomplete(payload, incomplete_sentence(
                         ["the search for all words as typed"], ["the search for any of the words"]))
             else:
