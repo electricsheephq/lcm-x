@@ -5284,26 +5284,6 @@ def _lcm_recall_adjacent_reply(
     return placed, pairs, None
 
 
-def _lcm_recall_session_hint(
-    engine: "LCMEngine", hit: dict[str, Any], *, time_window: dict[str, float | None] | None = None,
-) -> str | None:
-    try:
-        store_id = hit.get("store_id")
-        if time_window is None and hit.get("node_id") is not None and (hit.get("kind") == "summary" or store_id is None):
-            sources = engine._dag.source_message_ids(hit["node_id"], limit=1)
-            store_id = sources[0] if sources else None
-        row = engine._store.get(store_id) if store_id is not None else None
-        if row and time_window is not None and not recall_delivery._timestamp_in_window(
-            recall_delivery._message_event_time(row, enabled=engine._config.event_time_dates), time_window,
-        ):
-            return None
-        session = row.get("session_id") if row else None
-        return f"lcm_load_session(session_id={session!r}, anchor_store_id={store_id})" if session else None
-    except Exception:  # Optional hints must not fail recall or suppress other hints.
-        logger.debug("LCM session hint skipped", exc_info=True)
-        return None
-
-
 def _lcm_recall_session_floor(
     ordered: list[dict[str, Any]], limit: int, requested: int,
     *, protected_entry: dict[str, Any] | None = None,
@@ -6118,9 +6098,6 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         session_floor_info=session_floor_info,
         fts_rerun=fts_rerun,
         summary_leads=summary_leads,
-        session_hint=partial(
-            _lcm_recall_session_hint, engine, **({"time_window": time_window} if time_window else {}),
-        ) if kwargs.get("session_hints", getattr(engine._config, "recall_session_hints", False)) else None,
         guidance_v2=kwargs.get("recall_guidance", getattr(engine._config, "recall_guidance", "v1")) == "v2",
         limit_cap=_LCM_RECALL_LIMIT_CAP,
         snippet_chars=_LCM_RECALL_SNIPPET_CHARS,

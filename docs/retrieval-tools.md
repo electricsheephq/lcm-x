@@ -69,7 +69,6 @@ plugin registry and read-only MCP reader serve the same guidance. In hits delive
 and ranked candidate pool. With
 `detail="answer_ready"`, compare the counts; when fewer sessions were delivered than
 are in the pool, call again with `exclude_session_ids` set to the sessions already read.
-When a hit carries a `session_hint`, use it to read around that hit.
 Session-delivery guidance omits the hits-only provenance instruction. These are bounded
 retrieval signals, not proof that all matching sessions have been searched.
 
@@ -93,26 +92,19 @@ FTS anchor. Null, fractional or unparseable values count as `0`.
 size fitting (extra entries are not counted), so the floor is a ranking target rather than a delivery guarantee.
 Proactive recall, pre-answer retrieval and evidence wrappers keep the floor off.
 
-Set `recall_session_hints: true` (env `LCM_RECALL_SESSION_HINTS=true`; default
-`false`) to add `session_hint` to answer-ready hits and summary leads. It is a
-call string such as `lcm_load_session(session_id='session-a', anchor_store_id=42)`.
-The session ID comes from the anchor's stored row, including for summary sources,
-so the hint still works after a compression rollover moves summary ownership.
-A missing source row or failed hint read omits only that hint. The two settings are independent; environment
-values override their `lcm.*` YAML keys. For example:
+`LCM_RECALL_GUIDANCE` overrides the YAML key `lcm.recall_guidance`. For example:
 
 ```bash
 hermes config set lcm.recall_guidance v2
-hermes config set lcm.recall_session_hints true
 ```
 
 Hermes says that it doesn't know an `lcm.` key, but saves it, and LCM-X reads it.
 If you edit Hermes' `config.yaml` by hand, keep all `lcm` keys in one `lcm:`
 block: with a second one, Hermes can't read the file.
 
-Both settings leave internal recall consumers unchanged, including proactive
+The setting leaves internal recall consumers unchanged, including proactive
 recall, pre-answer retrieval and evidence wrappers. Defaults preserve existing
-output and schemas. Agentic FMP runs must set these keys through `--recall-option`;
+output and schemas. Agentic FMP runs must set it through `--recall-option`;
 FMP constructs its config explicitly and ignores environment overrides.
 
 Set `recall_summary_event_time: true` (or `LCM_RECALL_SUMMARY_EVENT_TIME=true`,

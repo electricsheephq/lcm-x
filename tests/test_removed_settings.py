@@ -14,6 +14,7 @@ ONCE = {
     "recall_hide_copies": "all",
     "recall_later_statements": "3",
     "recall_min_sessions": "3",
+    "recall_session_hints": "true",
     # next
 }
 

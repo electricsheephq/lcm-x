@@ -143,7 +143,6 @@ def test_v2_served_identically_on_every_path(monkeypatch, unit):
         if variant == 'v2':
             description = by_name['lcm_recall']['description']
             assert 'more_available' not in description
-            assert 'When a hit carries a session_hint, read around it using that hint.' in description
             if unit == 'session':
                 assert 'provenance.answer_ready' not in by_name['lcm_recall']['description']
             else:

@@ -1249,7 +1249,7 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("recall_extra_entries", "LCM_RECALL_EXTRA_ENTRIES", int),
     _EnvFieldSpec("recall_later_statements", "LCM_RECALL_LATER_STATEMENTS", int, "v0.36.0"),
     _EnvFieldSpec("recall_min_sessions", "LCM_RECALL_MIN_SESSIONS", int, "v0.36.0"),
-    _EnvFieldSpec("recall_session_hints", "LCM_RECALL_SESSION_HINTS", bool),
+    _EnvFieldSpec("recall_session_hints", "LCM_RECALL_SESSION_HINTS", bool, "v0.36.0"),
     _EnvFieldSpec("recall_guidance", "LCM_RECALL_GUIDANCE", str),
     _EnvFieldSpec("recall_fts_anchor", "LCM_RECALL_FTS_ANCHOR", bool),
     _EnvFieldSpec("recall_recency_floor", "LCM_RECALL_RECENCY_FLOOR", float),
@@ -1671,7 +1671,7 @@ class LCMConfig:
     # FTS-only (embeddings-off) output is unchanged; False restores the previous order.
     recall_fts_anchor: bool = True
     recall_min_sessions: int = 0  # Removed in v0.36.0; read and ignored.
-    recall_session_hints: bool = False
+    recall_session_hints: bool = False  # Removed in v0.36.0; read and ignored.
     recall_guidance: str = "v1"
     # -- Proactive memory injection (SPEC F, default-OFF) ---
     # At active-context assembly, embed the newest user message and run the
@@ -1963,8 +1963,7 @@ class LCMConfig:
             else:
                 config_source_warnings.append("invalid config.yaml lcm.recall_adjacent_reply ignored; expected bool")
 
-        for name, expected in (("recall_guidance", "v1, v2 or look"), ("recall_session_hints", "bool"),
-                               ("recall_grep_stemmed", "bool")):
+        for name, expected in (("recall_guidance", "v1, v2 or look"), ("recall_grep_stemmed", "bool")):
             key = "LCM_" + name.upper()
             raw = env.get(key, "").strip()
             value = raw or (prefix_yaml.get(name, getattr(c, name)) if isinstance(prefix_yaml, dict) else getattr(c, name))

@@ -234,35 +234,27 @@ def test_unbounded_sql_bytes(engine, monkeypatch):
     assert _digest(selects) == "76e65742760718dbfcf9e233d925e49b047ef02158f16d8e3c0dfe018545a9e9"
 
 
-@pytest.mark.parametrize("mode", ("adjacent", "session", "hint"))
+@pytest.mark.parametrize("mode", ("adjacent", "session"))
 def test_recall_delivery_event_window(engine, monkeypatch, mode):
     engine._config.recall_adjacent_reply = mode == "adjacent"
     engine._config.recall_delivery_unit = "session" if mode == "session" else "hits"
-    engine._config.recall_session_hints = mode == "hint"
     _append(engine, monkeypatch, SESSION, "earlier note", D2, D1)
     seed = _append(engine, monkeypatch, SESSION, "kiln inspection", D5, D2)
     neighbor = _append(engine, monkeypatch, SESSION, "completed inspection", D5, D2, role="assistant")
     _append(engine, monkeypatch, SESSION, "later note", D5, D3)
     raw = _date_tool(engine, "recall", _bounds(D2), detail="answer_ready")
-    assert _ids(raw, "recall") == ({seed} if mode == "hint" else {seed, neighbor})
-    if mode == "hint":
-        hit, = json.loads(raw)["hits"]
-        assert hit["session_hint"] == f"lcm_load_session(session_id={SESSION!r}, anchor_store_id={seed})"
+    assert _ids(raw, "recall") == {seed, neighbor}
 
 
-@pytest.mark.parametrize("mode", ("adjacent", "session", "hint"))
+@pytest.mark.parametrize("mode", ("adjacent", "session"))
 def test_recall_delivery_uses_write_time_for_late_observation(engine, monkeypatch, mode):
     engine._config.recall_adjacent_reply = mode == "adjacent"
     engine._config.recall_delivery_unit = "session" if mode == "session" else "hits"
-    engine._config.recall_session_hints = mode == "hint"
     late = D5 + timedelta(seconds=301)
-    seed = _append(engine, monkeypatch, SESSION, "kiln inspection", D5, late if mode == "hint" else D5)
+    seed = _append(engine, monkeypatch, SESSION, "kiln inspection", D5, D5)
     reply = _append(engine, monkeypatch, SESSION, "completed inspection", D5, late, role="assistant")
     raw = _date_tool(engine, "recall", _bounds(D5), detail="answer_ready")
-    assert _ids(raw, "recall") == ({seed} if mode == "hint" else {seed, reply})
-    if mode == "hint":
-        hit, = json.loads(raw)["hits"]
-        assert hit["session_hint"] == f"lcm_load_session(session_id={SESSION!r}, anchor_store_id={seed})"
+    assert _ids(raw, "recall") == {seed, reply}
 
 
 @pytest.mark.parametrize("method", ("fts", "like"))
