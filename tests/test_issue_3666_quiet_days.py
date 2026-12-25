@@ -559,6 +559,32 @@ def test_the_stored_words_of_a_day_run_from_early_to_late(world, monkeypatch, as
         assert row["summary"] == f"{early}\n\n{late}" and world.prompts == []
 
 
+def test_a_message_joined_to_the_next_one_stands_once(world, monkeypatch):
+    kept = "The visit is at ten."
+    world.leaf([world.message(at(TUESDAY, 8), kept), world.message(at(TUESDAY, 9), f"{kept}\n\nBring the ladder."),
+                world.message(at(WEDNESDAY, 8), "Wednesday.")])
+    world.host_model(monkeypatch, "usable")
+    text = world.build(TUESDAY)["summary"]
+    assert text.count(kept) == 1 and text.endswith(f"[USER]: {kept}\n\nBring the ladder.") and world.prompts == []
+
+
+@pytest.mark.parametrize("first, role, then", [
+    ("Ten.", "user", "Ten. Or eleven.\n\nBring the ladder."), ("Ten.", "user", "Not ten.\n\nTen.\n\nBring it."),
+    ("Ten.", "assistant", "Ten.\n\nBring the ladder."), ("Ten.", "user", "Ten.")], ids=str)
+def test_other_messages_of_a_day_all_stay(world, monkeypatch, first, role, then):
+    world.leaf([world.message(at(TUESDAY, 8), first), world.message(at(TUESDAY, 9), then, role),
+                world.message(at(WEDNESDAY, 8), "Wednesday.")])
+    world.host_model(monkeypatch, "usable")
+    assert world.build(TUESDAY)["summary"].endswith(f"[USER]: {first}\n\n[{role.upper()}]: {then}")
+
+
+def test_a_repeated_answer_after_a_question_stays(world, monkeypatch):
+    world.leaf([world.message(at(TUESDAY, 8), "Yes."), world.message(at(TUESDAY, 9), "And the ladder?", "assistant"),
+                world.message(at(TUESDAY, 10), "Yes.\n\nBring it."), world.message(at(WEDNESDAY, 8), "Wednesday.")])
+    world.host_model(monkeypatch, "usable")
+    assert world.build(TUESDAY)["summary"].count("[USER]: Yes.") == 2
+
+
 # c. One try with the day's own messages, then exactly what #3818 asks.
 
 FAILED = ["timeout", "usage limit", "login", "too long input", "content refused", "empty", "no closing line", "too short", "error"]
