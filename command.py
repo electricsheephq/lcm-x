@@ -3899,6 +3899,8 @@ def _record_embedding_catchup(db_path, task: str, identity: str, remaining: int 
                 if task == "chunk":
                     record["scan_max_store_id"] = state.get("max_store_id")
                     record["pending_at_scan"] = state.get("pending_at_scan")
+                    # Oldest and newest message of the finished part: recall uses it while the rest is missing.
+                    record["indexed_from"], record["indexed_through"] = state.get("bounds") or (None, None)
                 value = json.dumps(record)
                 conn.execute(
                     "INSERT INTO metadata(key, value) SELECT ?, CASE WHEN ? IS NOT NULL AND "
@@ -5560,6 +5562,9 @@ def _chunk_backfill_remaining(
                 include_boundaries=include_boundaries, include_partials=False, chunk_cache=chunk_cache,
                 gap_scan_state=gap_scan_state,
             )
+            # Only a range proven to have no gap under this policy; the "full" policy has no such proof.
+            coverage = _chunk_coverage(check_conn, identity_hash, 0)
+            scan_state["bounds"] = coverage[:2] if coverage and coverage[2] == normalize_content_policy(policy) else None
             if incremental and gap_scan_state.get("unproven"):
                 remaining = max(remaining, 1)
             # Even held/uncertain chunks leave their recorded message incomplete.

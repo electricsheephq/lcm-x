@@ -311,7 +311,9 @@ def local_index_note(engine: Any, conn: sqlite3.Connection, chunk_profile: Any) 
             "(with LCM_EMBEDDING_PROVIDER=fastembed)")
     else:
         provider = SimpleNamespace(provider_id="fastembed", model_id=model, identity_revision_suffix="")
-        waiting = [task for task in ("chunk", "summary") if tools._recall_catchup_reason(engine, provider, task)]
+        reasons = {task: reason for task in ("chunk", "summary")
+                   if (reason := tools._recall_catchup_reason(engine, provider, task))}
+        waiting = list(reasons)
         if not waiting:
             return ""
         what = f"the {'messages' if 'chunk' in waiting else 'summaries'} are being indexed with {model}"
@@ -319,8 +321,14 @@ def local_index_note(engine: Any, conn: sqlite3.Connection, chunk_profile: Any) 
             "lower(trim(role)) IN ('user', 'assistant') AND ")
         deadline = time.monotonic() + 0.5
         conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+        used = "; lcm_recall already uses the finished ones"
         try:
             if "chunk" in waiting:
+                used = ""  # without a proven range in the record lcm_recall keeps to words for every message
+                named = conn.execute("SELECT json_extract(value, '$.indexed_through') FROM metadata WHERE key = ?",
+                                     (f"embedding_catchup:chunk:{chunk_profile['identity_hash']}",)).fetchone()
+                if named and named[0] is not None:
+                    used = "; meanwhile lcm_recall finds the others by their words only"
                 done = conn.execute("SELECT COUNT(DISTINCT store_id) FROM lcm_chunk_meta WHERE identity_hash = ?",
                                     (chunk_profile["identity_hash"],)).fetchone()[0]
                 total = conn.execute(f"SELECT COUNT(*) FROM messages WHERE {roles}trim(COALESCE(content, '')) != ''").fetchone()[0]
@@ -329,6 +337,8 @@ def local_index_note(engine: Any, conn: sqlite3.Connection, chunk_profile: Any) 
             pass  # too slow to count on this store: the sentence stands without numbers
         finally:
             conn.set_progress_handler(None, 0)
+        if used and all(map(tools._index_still_filling, reasons.values())):
+            return what + used
     return f"{what}; meanwhile lcm_recall finds messages by their words only"
 
 

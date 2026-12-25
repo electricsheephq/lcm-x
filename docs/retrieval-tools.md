@@ -718,6 +718,28 @@ clears the marker and only `--retry-uncertain` resends uncertain rows.
 Recall uses a keyed metadata
 lookup, without counting corpus rows; coverage enums still describe the kNN scan.
 
+While FastEmbed still builds its index, recall uses the finished part together
+with the word search, as soon as a pass has noted how far that part reaches.
+`include='summaries'` uses words only until the index of the summaries is
+complete; it does not wait for the messages. While more
+than 200 messages are missing, or more than are indexed, the answer begins with `indexed`: `search by meaning covers 12,400 of 50,000 messages so far`.
+It counts the stored messages of the part that has no gap, from its oldest to its
+newest one, tool results included: with the default content policy those have no
+vectors, also in a complete index, and are found by their words. A message that the model fails on every time
+holds that part where it is. In that state the page the word search alone
+would give stands, and its last quarter (2 of 8 places) goes to the messages
+closest in meaning that are not among its first three quarters. The reason: a
+message without a vector can be found by its words only, and the usual order would
+push it off the page. With fewer
+missing only `degraded_reason` says so, and the usual order stands, except that missing messages that the word search
+alone would show stay on the page: those of the current conversation that the agent no longer has in view on up to half
+of it, those of other conversations on up to a quarter (2 of 8 places). With a complete
+index nothing about the answers changes. A backlog whose record names no
+range yet (written by an earlier version) leaves recall to the words until the
+next pass, and so does a count that takes more than a quarter of the time. With
+`LCM_EMBED_CONTENT_POLICY=full` no range is proven, so recall uses words only
+until the index is complete.
+
 `lcm_status.embeddings` is `{"enabled": false}` when embeddings are off.
 When enabled, it includes an entry for each active `summary` or `chunk` profile,
 with `provider`, `model`, `catchup`, and `behind`. `catchup` is the recorded
