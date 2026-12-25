@@ -2099,7 +2099,7 @@ def _rollups_status_text(engine) -> str:
             f"{status['time_zone_configured']}"
             + ("" if "automatic_builds" in status else "; the next maintenance pass rebuilds them")
         )
-    if status["enabled"] and engine._config.local_days is None:
+    if status["enabled"] and getattr(engine._config, "local_days", False) is None:
         lines.append(_own_days_line(engine))
     if "automatic_builds" in status:
         lines.extend([

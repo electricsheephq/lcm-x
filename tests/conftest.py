@@ -7,6 +7,7 @@ import hashlib
 import fnmatch
 import os
 import sys
+import time
 import importlib.util
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,6 +19,12 @@ pytest_plugins = ["tests.diag_1753_capture"]
 # Measured with/without the CI host stub: only engine needs agent.context_engine.
 # Allow that missing host dependency, never arbitrary errors in engine itself.
 _OPTIONAL_HOST_IMPORTS = {"hermes_lcm.engine": {"agent", "agent.context_engine"}}
+
+# A new store takes the time zone of the machine (#3280). The suite runs in UTC wherever it runs, as in CI; this also
+# reaches child processes and the plugin copies that some tests load under another name.
+if hasattr(time, "tzset"):
+    os.environ["TZ"] = "UTC"
+    time.tzset()
 
 # Make the repo root importable (for agent.context_engine etc.)
 repo_root = str(Path(__file__).resolve().parent.parent.parent.parent)
@@ -146,8 +153,8 @@ def rollup_clock(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _new_stores_count_in_utc(monkeypatch):
-    """#3280: a new store takes the time zone of Hermes or of this machine. Tests must not depend on who runs them;
-    test_issue_3280_own_day.py puts the real ``host_zone`` back."""
+    """#3280: a test that sets LCM_SUMMARY_TIME_ZONE or a Hermes stand-in means the older switch, not a new store's own
+    zone. test_issue_3280_own_day.py puts the real ``host_zone`` back."""
     from hermes_lcm import rollup_periods
 
     monkeypatch.setattr(rollup_periods, "host_zone", lambda config: ("UTC", "this machine"))

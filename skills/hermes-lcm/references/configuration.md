@@ -528,7 +528,7 @@ without changing its behavior until removal.
 | `LCM_RECALL_EXACT_RERUN_ENABLED` | `bool` | `false` | — | — |
 | `LCM_ROLLUP_PAGED_READ_ENABLED` | `bool` | `true` | — | — |
 | `LCM_ROLLUP_FROM_FIRST_LEVEL` | `bool` | `null` | — | — |
-| `LCM_LOCAL_DAYS` | `bool` | `false` | — | — |
+| `LCM_LOCAL_DAYS` | `bool` | `null` | — | — |
 | `LCM_COVER_NOTES_ENABLED` | `bool` | `false` | — | — |
 <!-- END GENERATED CONFIG REFERENCE -->
 
