@@ -28,7 +28,8 @@ def session_schema(schema):
         "Session delivery returns source messages around ranked seeds, possibly partial sessions, "
         "within 16,000 estimated tokens and 64,000 JSON characters. Both details return full source rows. "
         "limit bounds seeds; total_results can exceed limit. include selects seed arms; "
-        "even summary seeds expand to raw source messages. Explicit exclusions remain hard filters."
+        "even summary seeds expand to raw source messages. Explicit exclusions remain hard filters. "
+        "A hit without event_time has stored: the day this message was stored; for imported chats the day it was written."
     )
     props = schema["parameters"]["properties"]
     props["limit"]["description"] = "Ranked seed limit (default 8, maximum 25), not delivered message count."
@@ -42,7 +43,7 @@ def session_schema(schema):
 
 def deliver_session(ordered, response, *, engine, deadline, excluded, allowed, seen_refs,
                     delta_requested, event_time_fields, occurrence, summary_leads, summary_event_time=None,
-                    elapsed_for_answer=None):
+                    elapsed_for_answer=None, stored_date=None):
     time_window = response.get("time_window")
     source_bounds = ({"since": time_window["time_from"], "until": time_window["time_to"]}
                      if time_window else {})
@@ -500,7 +501,18 @@ def deliver_session(ordered, response, *, engine, deadline, excluded, allowed, s
             break
     raw = encode()
     if raw is not None:
-        return raw
+        # Stored dates come last, first rows first, and only as many as fit: they never cost a row.
+        dated = [(hit, date) for hit in response.get("hits", ()) if (date := stored_date(hit))] if stored_date else []
+        for hit, date in dated:
+            hit.update(date)
+        final = dict(delivery)
+        while dated and not fits():
+            delivery.clear()
+            delivery.update(final)
+            for hit, _ in dated[len(dated) // 2:]:
+                del hit["stored"]
+            dated = dated[:len(dated) // 2]
+        return encode() if dated else raw
     # Fixed-point failure must never escape as None or an oversized payload.
     # The last attempt retains size_nonconvergence from the failed refits.
     if len(last_encoded) <= CHAR_BUDGET and count(last_encoded) <= TOKEN_BUDGET:

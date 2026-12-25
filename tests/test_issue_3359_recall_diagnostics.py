@@ -239,7 +239,7 @@ def test_recall_timing_writer_failure_preserves_handler_outcome(
             assert caught.value is failure
         else:
             args = {"query": QUERY}
-            expected = tools.lcm_recall(args, engine=engine)
+            expected = tools._lcm_recall_with_stored_dates(tools.lcm_recall(args, engine=engine), ensure_ascii=True)
             assert engine.handle_tool_call("lcm_recall", args) == expected
     assert tools._recall_dispatch_timing.get() is None
     record, = (r for r in caplog.records if r.message == "LCM recall timing log failed")
