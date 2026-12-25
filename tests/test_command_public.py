@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import inspect
+import json
 from pathlib import Path
 import sqlite3
 import sys
@@ -13,7 +14,8 @@ import types
 
 import pytest
 
-from hermes_lcm import command, command_doctor, command_public, db_bootstrap
+from hermes_lcm import command, command_doctor, command_public, db_bootstrap, tools
+from hermes_lcm.command_auth import Decision
 from hermes_lcm.command_router import ROUTES
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.diagnostics import DAMAGED_STORE
@@ -163,6 +165,10 @@ def test_another_profiles_chat_is_refused_in_plain_words(plugin, monkeypatch, en
     ask = handler(plugin, monkeypatch, engine, resolved=False, profile="work")
     for raw in ("status", "map", "doctor"):
         assert ask(raw, platform="telegram") == command_public._NOT_LOADED
+        for window in ("cli", "desktop"):  # a message to the agent would not help there
+            assert ask(raw, platform=window) == Decision.PROFILE_MISMATCH.value
+    for window in ("telegram", "cli"):
+        assert command_public.answer("map", window, lambda: Decision.OWNERSHIP_UNPROVEN.value) == command_public._NOT_LOADED
 
 
 @pytest.mark.parametrize("text", [
@@ -213,7 +219,8 @@ def test_the_doctor_in_a_chat_never_takes_the_write_lock(plugin, monkeypatch, en
     assert [sql for sql in wrote() if "integrity-check" in sql] and command_public._LEFT_OUT not in full
 
 
-def test_a_message_stored_during_the_doctor_is_no_broken_index(plugin, monkeypatch, engine):
+@pytest.mark.parametrize("asked", ["telegram", "cli", "the agent's lcm_doctor"])
+def test_a_message_stored_during_the_doctor_is_no_broken_index(plugin, monkeypatch, engine, asked):
     """Another chat stores a message between counting the messages and counting the index."""
     ask, stored = handler(plugin, monkeypatch, engine), []
 
@@ -224,7 +231,11 @@ def test_a_message_stored_during_the_doctor_is_no_broken_index(plugin, monkeypat
                 other.execute("INSERT INTO messages (session_id, role, content, timestamp) VALUES ('other', 'user', 'hi', 1)")
 
     engine._store.connection.set_trace_callback(between)
-    said = ask("doctor", platform="telegram")
+    if asked == "the agent's lcm_doctor":
+        checks = {check["check"]: check["status"] for check in json.loads(tools.lcm_doctor({}, engine=engine))["checks"]}
+        assert stored and checks["messages_fts_integrity"] == "pass", checks
+        return
+    said = ask("doctor", platform=asked)
     assert stored and "messages_total: 3" in said and "issues: none" in said, said
 
 
