@@ -31,7 +31,8 @@ def parse_recall_options(raw):
     if not raw:
         return {}
     from hermes_lcm import config as module
-    allowed = {f.name for f in fields(module.LCMConfig) if f.name.startswith("recall_")}
+    removed = {spec.name for spec in module.ENV_FIELD_SPECS if getattr(spec, "removed", "")}
+    allowed = {f.name for f in fields(module.LCMConfig) if f.name.startswith("recall_")} - removed
     # --delivery-unit owns the delivery unit (session_mode would silently override an option).
     allowed.discard("recall_delivery_unit")
     options = {}

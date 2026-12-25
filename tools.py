@@ -129,7 +129,7 @@ from .head_copy import _head_copy_candidate, exclude_head_copies, known_head_cop
 from .store import _normalize_observed_at, build_message_fts_spec, get_recall_message, is_own_answer
 from .vector_store import VectorStore, _interrupt_read_on_deadline
 from .config import effective_embedding_model, LCMConfig, embedding_provider_id, normalize_embedding_provider, profile_bound
-from .config import _recall_extra_entries, _recall_later_statements, _recall_snippet_window_hits
+from .config import _recall_extra_entries, _recall_snippet_window_hits
 
 if TYPE_CHECKING:
     from .engine import LCMEngine
@@ -4107,8 +4107,7 @@ def _lcm_recall_answer_ready_content(
                 if like_span is not None:
                     span = {"char_start": like_span[0], "char_end": sum(like_span)}
                     break
-        if not span and (hit.get("later_statement_of") is not None or
-                         fts_arm_index is not None and fts_arm_index in entry.get("ranks", {})):
+        if not span and fts_arm_index is not None and fts_arm_index in entry.get("ranks", {}):
             # Fusion may retain a chunk preview; use the FTS representation of
             # this same row when it is available, before the literal fallback.
             for candidate in [hit, *entry.get("_alternates", [])]:
@@ -5285,114 +5284,6 @@ def _lcm_recall_adjacent_reply(
     return placed, pairs, None
 
 
-def _lcm_recall_later_statements(engine, ordered, identity_rows, *, n, limit, query, seen_refs, fts_arm_index, deadline, excluded, allowed,
-                               hydrate=None, rows_by_id=None, reference_strict=False, answer_ready_content=None,
-                               delta_requested=False, fts_anchor_identity=None, time_window=None):
-    """Place one later lexical match per source, atomically and read-only."""
-    started, now = time.monotonic(), time.time()
-    info = dict(requested=n, searched=0, found=0, delivered=0, ms=0, displaced=0)
-    placed, tail = ordered[:limit], ordered[limit:]
-    def replay_ids(hit):
-        return {hit.get("store_id"), *hit.get("duplicate_store_ids", [])}
-    seen = set().union(*(replay_ids(e["hit"]) for e in placed))
-    sources = [entry for entry in placed[:limit] if entry["hit"].get("store_id") is not None
-               and entry["hit"].get("kind") != "summary" and entry["hit"].get("node_id") is None
-               and entry["hit"].get("adjacent_to") is None]
-    def normalize(text):
-        return " ".join(unicodedata.normalize("NFKC", str(text or "")).casefold().split())
-    reason, children, child_rows, displaced, child_sources = None, [], {}, [], {}
-    try:
-        if time.monotonic() >= deadline:
-            raise TimeoutError
-        if any(s["hit"]["store_id"] not in identity_rows for s in sources):
-            raise OSError
-        for source in sources[:n]:
-            hit = source["hit"]
-            row = identity_rows.get(hit["store_id"], {})
-            if not str(row.get("content") or "").strip():
-                continue
-            observed = _normalize_observed_at(row.get("observed_at"))
-            source_time = observed or _normalize_observed_at(hit.get("timestamp"))
-            if source_time is None:
-                continue
-            info["searched"] += 1
-            candidates, error = _lcm_recall_fts_arm(
-                engine, hit.get("_fts_snippet") or hit.get("snippet") or "",
-                candidate_limit=10, deadline=deadline, excluded_session_ids=excluded,
-                **(time_window or {}),
-            )
-            if error:
-                raise TimeoutError if time.monotonic() >= deadline or error.get("timeout") else OSError
-            candidates = [c for c in candidates if c["store_id"] not in seen
-                          and c.get("session_id") not in excluded
-                          and (allowed is None or c.get("session_id") in allowed)]
-            rows, reason = _lcm_recall_event_time_rows(
-                engine, [c["store_id"] for c in candidates], deadline=deadline,
-            ) if candidates else ({}, None)
-            if reason:
-                raise TimeoutError if reason == "deadline" else OSError
-            prior = [{"hit": {"store_id": sid}, "rrf_score": 0.0, "ranks": {}} for sid in seen if sid is not None]
-            fresh = [{"hit": c, "rrf_score": 0.0, "ranks": {}} for c in candidates]
-            texts = duplicate_identity_rows(engine, prior + fresh, deadline=deadline) if candidates else {}
-            if any(c["store_id"] not in texts or c["store_id"] not in rows for c in candidates):
-                raise OSError
-            child_rows.update(texts)
-            # Replay copies of a delivered or already chosen row join its group, never a second slot.
-            candidates = [g["hit"] for g in collapse_duplicate_candidates(prior + fresh, texts)
-                          if not replay_ids(g["hit"]) & seen]
-            for candidate in candidates:
-                candidate_observed = _normalize_observed_at(rows[candidate["store_id"]].get("observed_at"))
-                if ((observed is None) != (candidate_observed is None)
-                        or normalize(texts[candidate["store_id"]]["content"]) == normalize(row.get("content"))):
-                    continue
-                stamp = candidate_observed if observed is not None else _normalize_observed_at(candidate.get("timestamp"))
-                if stamp is None or not source_time < stamp <= now:
-                    continue
-                store_id = candidate["store_id"]
-                group = replay_ids(candidate)
-                group |= set().union(*(replay_ids(e["hit"]) for e in tail if e["hit"].get("kind") != "summary" and group & replay_ids(e["hit"])))
-                if group - {store_id}:
-                    candidate = {**candidate, "duplicate_store_ids": sorted(group - {store_id})}
-                children.append({"hit": {**candidate, "later_statement_of": hit["store_id"]},
-                                 "rrf_score": source["rrf_score"], "_final_score": source["_final_score"], "ranks": {}})
-                child_sources[_hit_identity(candidate)] = _hit_identity(hit)
-                seen |= group
-                info["found"] += 1
-                break
-        _annotate_subagent_lineage(engine, [child["hit"] for child in children])
-        hydrated = hydrate(children, query=query, expanded_limit=len(children),
-                           rows_by_id={**child_rows, **(rows_by_id or {})},
-                           fts_arm_index=fts_arm_index) if hydrate and children else {}
-        for child in children:
-            hit = child["hit"]
-            ref = recall_delivery._exact_ref(hit, hydrated.get(_hit_identity(hit)))
-            source = next((e for e in placed if _hit_identity(e["hit"]) == child_sources[_hit_identity(hit)]), None)
-            if source is None or ref in seen_refs or (reference_strict or delta_requested) and ref is None:
-                continue
-            if len(placed) >= limit:
-                removable = next((e for e in reversed(placed)
-                                  if e is not source and _hit_identity(e["hit"]) != fts_anchor_identity
-                                  and not e["hit"].get("has_later_statements") and "later_statement_of" not in e["hit"]), None)
-                if removable is None:
-                    continue
-                placed.remove(removable)
-                displaced.insert(0, removable)
-                info["displaced"] += 1
-            index = placed.index(source)
-            placed[index:index + 1] = [{**source, "hit": {**source["hit"], "has_later_statements": [hit["store_id"]]}}, child]
-            tail = [e for e in tail if e["hit"].get("kind") == "summary" or not replay_ids(e["hit"]) & replay_ids(hit)]
-        placed += displaced + tail
-        if time.monotonic() >= deadline:
-            raise TimeoutError
-        if answer_ready_content is not None:
-            answer_ready_content.update(hydrated)
-    except Exception as exc:  # noqa: BLE001 - optional expansion never fails recall
-        reason = "deadline" if isinstance(exc, TimeoutError) or time.monotonic() >= deadline else "read_error"
-        placed, info["displaced"] = ordered, 0
-    info["ms"] = round((time.monotonic() - started) * 1000, 3)
-    return placed, info, reason
-
-
 def _lcm_recall_session_hint(
     engine: "LCMEngine", hit: dict[str, Any], *, time_window: dict[str, float | None] | None = None,
 ) -> str | None:
@@ -6109,7 +6000,6 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     delivery_unit = kwargs.get("delivery_unit", getattr(engine._config, "recall_delivery_unit", "hits"))
     delivery_order = kwargs.get("delivery_order", getattr(engine._config, "recall_delivery_order", "score"))
     adjacent_reply = kwargs.get("adjacent_reply", getattr(engine._config, "recall_adjacent_reply", False))
-    later_n = _recall_later_statements(kwargs.get("later_statements", getattr(engine._config, "recall_later_statements", 0)))
     identity_rows = duplicate_identity_rows(engine, ordered, deadline=deadline)
     ordered = collapse_duplicate_candidates(ordered, identity_rows)
     fts_arm_index = arm_order.index("fts") if "fts" in arm_order else None
@@ -6164,14 +6054,14 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         )
     # -- Best summary for the lowest other one; every message keeps its place, also the anchored one and those of the window.
     #    Proactive recall keeps out with the same internal keyword: it drops hits by their own score.
-    #    Answer mode, the session floor, later statements and extra entries choose messages by what is already
+    #    Answer mode, the session floor and extra entries choose messages by what is already
     #    shown (a summary counts for its chat and its first source message), so there a swap could cost one. --
     extra_n = _recall_extra_entries(kwargs.get("extra_entries", getattr(engine._config, "recall_extra_entries", 0)))
-    if (detail == "snippets" and delivery_unit == "hits" and not (min_sessions or later_n or extra_n)
+    if (detail == "snippets" and delivery_unit == "hits" and not (min_sessions or extra_n)
             and kwargs.get("fts_anchor", True)):
         ordered = swap_in_best_summary(ordered, arm_hits, limit)
     anchor_index = (fts_anchor_info["position"] - 1 if fts_anchor_info["fired"] else
-                    fts_anchor_index(ordered, anchor_hits, arm_order, limit, arm_weights)) if (later_n or min_sessions) and fts_anchor_info is not None else None
+                    fts_anchor_index(ordered, anchor_hits, arm_order, limit, arm_weights)) if min_sessions and fts_anchor_info is not None else None
     protected_entry = ordered[anchor_index] if anchor_index is not None else None
     session_floor_info = None
     if min_sessions:
@@ -6180,13 +6070,6 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         if fts_anchor_info is not None and fts_anchor_info["fired"]:
             fts_anchor_info["position"] = next(
                 i for i, entry in enumerate(ordered, 1) if entry is protected_entry)
-    place_later = partial(
-        _lcm_recall_later_statements, engine, identity_rows=identity_rows, n=min(later_n, limit),
-        deadline=deadline, excluded=excluded_session_ids, allowed=candidate_session_ids,
-        query=query, fts_arm_index=fts_arm_index,
-        fts_anchor_identity=_hit_identity(protected_entry["hit"]) if protected_entry is not None else None,
-        **({"time_window": time_window} if time_window else {}),
-    ) if later_n and delivery_unit != "session" else None
 
     _annotate_subagent_lineage(engine, [entry["hit"] for entry in ordered if isinstance(entry.get("hit"), dict)])
     # Only the model's own call follows config; internal callers pin it off.
@@ -6261,7 +6144,6 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         session_delivery=session_delivery,
         adjacent_reply=adjacent_pairs,
         adjacent_reply_unavailable=adjacent_unavailable,
-        place_later=place_later,
         extra_entries=extra_n,
         snippet_window_hits=_recall_snippet_window_hits(
             kwargs.get("snippet_window_hits", getattr(engine._config, "recall_snippet_window_hits", 0)),

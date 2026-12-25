@@ -7411,7 +7411,7 @@ class LCMEngine(
             tool_kwargs = {k: v for k, v in kwargs.items() if k in {
                 "delivery_unit", "delivery_order", "adjacent_reply", "summary_event_time",
                 "snippet_window_hits", "extra_entries",
-                "later_statements", "min_sessions", "session_hints", "recall_guidance", "recency_floor",
+                "min_sessions", "session_hints", "recall_guidance", "recency_floor",
                 "require_summary_leads", "exact_rerun",
             }}
             if name == "lcm_recall" and messages and not native_compaction.holds_item(messages):
@@ -13177,7 +13177,7 @@ class LCMEngine(
                 fts_anchor=False,
                 exact_rerun=False,
                 delivery_unit="hits",
-                delivery_order="score", adjacent_reply=False, later_statements=0, min_sessions=0, session_hints=False, recall_guidance="v1", recency_floor=0.5,
+                delivery_order="score", adjacent_reply=False, min_sessions=0, session_hints=False, recall_guidance="v1", recency_floor=0.5,
                 snippet_window_hits=0, extra_entries=0,
                 # The block has a fixed budget: a filled piece (#2224) would leave room for fewer memories.
                 fill_snippets=False,

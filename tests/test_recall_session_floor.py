@@ -125,43 +125,6 @@ def test_delivery_count_after_fitting(ranked, monkeypatch, guidance):
     assert fitted['provenance']['session_floor'] == dict(requested=3, achieved=3, promoted=2, delivered=2)
 
 
-def test_floor_precedes_later_statements_without_lost_or_duplicate_entries(ranked, monkeypatch):
-    e, ids, _ = ranked
-    later = e._store.append('D', {'role': 'user', 'content': 'My favorite hobby is now painting.', 'timestamp': 1700000100})
-    original = recall_delivery.deliver_recall
-    captured = []
-    def deliver(ordered, **kw):
-        captured.extend(ordered)
-        return original(ordered, **kw)
-    monkeypatch.setattr(recall_delivery, 'deliver_recall', deliver)
-    result = json.loads(tools.lcm_recall({'query': 'needle', 'limit': 3, 'min_sessions': 3}, engine=e, later_statements=1))
-    assert [x['hit']['store_id'] for x in captured[:3]] == [ids[0], ids[3], ids[4]]
-    assert sorted(x['hit']['store_id'] for x in captured) == ids
-    delivered = [h['store_id'] for h in result['hits']]
-    assert delivered == [ids[0], later, ids[3]]
-    assert len(delivered) == len(set(delivered))
-    assert result['provenance']['session_floor']['delivered'] == 3
-
-
-def test_anchor_is_protected_through_floor_and_later_placement(ranked, monkeypatch):
-    e, ids, _ = ranked
-    def anchor(ordered, *a, **kw):
-        return [ordered[1], ordered[0], *ordered[2:]], {'fired': True, 'position': 2}
-    monkeypatch.setattr(tools, 'place_fts_anchor', anchor)
-    seen = []
-    original = tools._lcm_recall_later_statements
-    def later(engine, ordered, **kw):
-        seen.append(kw['fts_anchor_identity'])
-        assert ids[0] in [entry['hit']['store_id'] for entry in ordered[:3]]
-        return original(engine, ordered, **kw)
-    monkeypatch.setattr(tools, '_lcm_recall_later_statements', later)
-    result = json.loads(tools.lcm_recall({'query': 'needle', 'limit': 3, 'min_sessions': 3},
-                                       engine=e, later_statements=1))
-    assert seen == [('message', ids[0])]
-    # The first A stays; the protected repeat prevents a second promotion.
-    assert [h['store_id'] for h in result['hits']] == [ids[1], ids[0], ids[3]]
-
-
 def test_session_delivery_refreshes_floor(ranked):
     e, _, _ = ranked
     e._config.recall_min_sessions = 3
