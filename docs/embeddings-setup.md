@@ -129,6 +129,7 @@ with separate summary coverage and chunk coverage/backlog. Model ready does not
 mean index ready. Manual `/lcm embed warmup` and `/lcm embed backfill --apply`
 remain operator tools, rather than prerequisites for the default local path. All `/lcm embed` commands
 on this page are locked until you set `LCM_ENABLE_SLASH_COMMAND=1` and restart Hermes.
+That unlocks every `/lcm` command, with full answers, for everybody who may type commands to the agent.
 An existing cloud profile stays held when returning to the local default. Doctor
 names its provider: restore that provider's settings with `LCM_EMBEDDINGS_ENABLED=true`,
 or switch to the local model with `/lcm embed warmup`. Existing vectors stay intact.
@@ -266,7 +267,7 @@ export LCM_EMBEDDING_PROVIDER=ollama
 export LCM_EMBEDDING_MODEL=nomic-embed-text
 export LCM_EMBEDDING_QUERY_PREFIX="search_query: "
 export LCM_EMBEDDING_DOCUMENT_PREFIX="search_document: "
-export LCM_ENABLE_SLASH_COMMAND=1   # unlocks /lcm embed
+export LCM_ENABLE_SLASH_COMMAND=1   # unlocks every /lcm command, for everybody who may type commands
 # LCM_OLLAMA_BASE_URL defaults to http://127.0.0.1:11434
 /lcm embed warmup && /lcm embed backfill --apply
 ```
