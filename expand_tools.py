@@ -25,11 +25,11 @@ def _branch_origins(engine: Any) -> list[tuple[list[str], int | None]] | None:
     point can't be told. Nothing is recorded for this: Hermes keeps the marker and the time of every copied message.
     An empty list for any other chat, and where Hermes' database isn't there or never had this; None if a look at it failed."""
     current, state_db_path = engine.current_session_id, getattr(engine, "_state_db_path", None)
-    if not isinstance(current, str) or not current or not callable(state_db_path) or _tools._reader_any_session(engine):
+    if not isinstance(current, str) or not current or _tools._reader_any_session(engine):
         return []
     try:
         path, store_path = state_db_path(), Path(engine._store.db_path)
-    except Exception:  # a folder that LCM-X may not read
+    except Exception:  # an engine without Hermes, or a folder that LCM-X may not read
         return []
     try:
         if not path.exists() or not store_path.exists():

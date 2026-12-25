@@ -114,6 +114,7 @@ def test_a_merged_summary_opens_step_by_step(chats):
     merged = _node(first, "first", leaves[:2], "nodes", 1)
     answer = _expand(branch, node_id=merged)
     assert [child["node_id"] for child in answer["expanded"]] == leaves[:2]
+    assert (answer["session_id"], answer["branch_point_store_id"]) == ("first", ids[5])
     assert [_opened(_expand(branch, node_id=node)) for node in leaves[:2]] == [
         [f"first says {n}" for n in (1, 2, 3)], [f"first says {n}" for n in (4, 5, 6)]]
     assert "error" in _expand(branch, node_id=_node(first, "first", leaves, "nodes", 1))
@@ -135,7 +136,8 @@ def test_an_answer_from_the_first_chat_says_where_the_branch_was_made(chats):
     assert f"up to store_id {ids[5]} with lcm_load_session(session_id='first')" in note
 
 
-def test_messages_that_share_a_time_do_not_move_the_point(tmp_path):
+@pytest.mark.parametrize("made_after", [4, 5])
+def test_messages_that_share_a_time_do_not_move_the_point(tmp_path, made_after):
     host = Host(tmp_path)
     rows = _rows("first", 1, 6)
     rows[4]["timestamp"] = rows[3]["timestamp"]  # a person's message, stamped like the reply before it
@@ -144,10 +146,8 @@ def test_messages_that_share_a_time_do_not_move_the_point(tmp_path):
     first = _engine(tmp_path, "first")
     first.ingest(rows)
     host.session("branch", "first")
-    host.say("branch", rows[:4] + _rows("branch", 107, 1) + rows[5:])  # a delivery that came to both chats at once
-    branch = _engine(tmp_path, "branch")
-    ids = _store_ids(first, "first")
-    assert json.loads(lcm_load_session({"session_id": "first"}, engine=branch))["branch_point_store_id"] == ids["first says 4"]
+    host.say("branch", rows[:made_after] + _rows("branch", 107, 1) + rows[5:])  # a delivery that came to both chats at once
+    assert _point(_engine(tmp_path, "branch")) == _store_ids(first, "first")[f"first says {made_after}"]
 
 
 def _made_after_six(tmp_path, *stored):
