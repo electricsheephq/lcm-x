@@ -3638,9 +3638,10 @@ def _lcm_recall_event_time(stored: dict[str, Any] | None) -> dict[str, str]:
 
 
 def _lcm_recall_stored_date(row: dict[str, Any]) -> dict[str, str]:
-    """The day LCM stored a hit without an event date, named as that: an old value without any date reads as today's."""
+    """The day LCM stored a hit that shows no event date: an old value without any date reads as today's."""
     stored = _normalize_observed_at(row.get("timestamp"))
-    if stored is None or any(key in row for key in recall_delivery._EVENT_TIME_KEYS):
+    # Before 2000: an import takes any number as a time, and a machine without a clock starts in 1970.
+    if stored is None or stored < 946_684_800 or any(key in row for key in recall_delivery._EVENT_TIME_KEYS):
         return {}
     return {"stored": datetime.fromtimestamp(stored, tz=timezone.utc).strftime("%Y-%m-%d")}
 
@@ -5985,10 +5986,8 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         session_delivery = partial(
             deliver_session, engine=engine, deadline=deadline, excluded=excluded_session_ids,
             allowed=candidate_session_ids, seen_refs=seen_refs, delta_requested=delta_requested,
-            event_time_fields=(
-                (lambda row: _lcm_recall_event_time(row) or _lcm_recall_stored_date(row))
-                if dispatch_timings is not None else _lcm_recall_event_time
-            ),
+            event_time_fields=_lcm_recall_event_time,
+            stored_date=_lcm_recall_stored_date if dispatch_timings is not None else None,
             occurrence=include_occurrence_time,
             summary_leads=summary_leads, elapsed_for_answer=timing.for_answer,
             **({"summary_event_time": read_summary_event_time} if read_summary_event_time else {}),
@@ -6059,21 +6058,23 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         **({"incomplete": incomplete} if incomplete else {}),
         **({"read_summary_event_time": read_summary_event_time} if read_summary_event_time else {}),
     )
-    if dispatch_timings is not None and delivery_unit != "session":  # the session unit measures its own size
-        result = _lcm_recall_with_stored_dates(result, ensure_ascii=detail == "snippets")
-    if copy_filter is None or delivery_unit == "session":
+    if delivery_unit == "session":
         return result
-    # A receipt alone must not change which hits or event fields fit the cap.
-    response = json.loads(result)
-    provenance = response["provenance"]
-    provenance["copy_filter"] = copy_filter
-    if folded_copies:
-        # Preserve the grouped receipt's position immediately after ordering.
-        keys = list(provenance)
-        for key in keys[keys.index("ordering") + 1:-1]:
-            provenance[key] = provenance.pop(key)
-    encoded = json.dumps(response, ensure_ascii=detail == "snippets")
-    return encoded if len(encoded) <= _LCM_RECALL_RESPONSE_CHAR_CAP else result
+    if copy_filter is not None:
+        # A receipt alone must not change which hits or event fields fit the cap.
+        response = json.loads(result)
+        provenance = response["provenance"]
+        provenance["copy_filter"] = copy_filter
+        if folded_copies:
+            # Preserve the grouped receipt's position immediately after ordering.
+            keys = list(provenance)
+            for key in keys[keys.index("ordering") + 1:-1]:
+                provenance[key] = provenance.pop(key)
+        encoded = json.dumps(response, ensure_ascii=detail == "snippets")
+        result = encoded if len(encoded) <= _LCM_RECALL_RESPONSE_CHAR_CAP else result
+    if dispatch_timings is not None:
+        result = _lcm_recall_with_stored_dates(result, ensure_ascii=detail == "snippets")
+    return result
 
 
 def lcm_describe(args: Dict[str, Any], **kwargs) -> str:

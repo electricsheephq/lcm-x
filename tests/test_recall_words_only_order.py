@@ -1,11 +1,13 @@
 """With the word search alone, a good match of an old chat keeps its place on the page of the model's own lcm_recall call."""
 
 import json
+import re
 import time
+from types import SimpleNamespace
 
 import pytest
 
-from hermes_lcm import evidence_compiler, evidence_pack, retrieval_core, tools
+from hermes_lcm import evidence_compiler, evidence_pack, recall_session, retrieval_core, tools
 from hermes_lcm.__init__ import _make_wrapped_handler, _preanswer_recall
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
@@ -116,9 +118,52 @@ def test_a_hit_without_an_event_date_says_when_it_was_stored(engine, detail):
     assert dates(own_call(engine, detail=detail)["hits"][0]) == {"event_time": "2026-06-21T00:00:00Z"}
 
 
-def test_a_session_delivered_whole_says_when_its_rows_were_stored(engine):
-    engine._config.recall_delivery_unit = "session"
-    assert next(dates(hit) for hit in own_call(engine)["hits"] if hit["session_id"] == "older") == DAY
+def bare(encoded):
+    return re.sub(r', "stored": "\d{4}-\d\d-\d\d"', "", encoded)
+
+
+@pytest.fixture
+def frozen(engine, monkeypatch):
+    """One clock and one constant, so that the stored dates are all that can differ between the two calls."""
+    now = time.time()
+    monkeypatch.setattr(tools, "time", SimpleNamespace(time=lambda: now, monotonic=time.monotonic))
+    monkeypatch.setattr(tools, "_LCM_RECALL_WORDS_ONLY_RRF_K", 60)
+    engine._store.append("öfen", {"role": "user", "content": "The kiln did fire: Öfen müssen glühen."})
+    return engine
+
+
+@pytest.mark.parametrize("hide_copies", ["off", "all"])
+@pytest.mark.parametrize("detail", ["snippets", "answer_ready"])
+def test_the_stored_dates_are_all_that_changes_and_stay_under_the_size_limit(frozen, monkeypatch, detail, hide_copies):
+    frozen._config.recall_hide_copies = hide_copies
+    monkeypatch.setattr(tools, "_LCM_RECALL_RESPONSE_CHAR_CAP", 9_999)  # the answer prints it: keep four digits
+    args = {"query": QUESTION, "detail": detail}
+    plain = tools.lcm_recall(args, engine=frozen)
+    full = len(frozen.handle_tool_call("lcm_recall", args))
+    for cap in (full, full - 1, full - 100, len(plain)):
+        monkeypatch.setattr(tools, "_LCM_RECALL_RESPONSE_CHAR_CAP", cap)
+        own = frozen.handle_tool_call("lcm_recall", args)
+        assert len(own) <= cap and own.count('"stored"') == 8 - (full - cap + 23) // 24
+        assert json.loads(bare(own))["hits"] == json.loads(plain)["hits"]
+
+
+def test_a_session_delivered_whole_says_when_its_rows_were_stored_while_there_is_room(frozen, monkeypatch):
+    frozen._config.recall_delivery_unit = "session"
+    args = {"query": QUESTION}
+    plain, full = tools.lcm_recall(args, engine=frozen), frozen.handle_tool_call("lcm_recall", args)
+    assert all(dates(hit).keys() == {"stored"} for hit in json.loads(full)["hits"])
+    for budget, some in ((len(full), 8), (len(full) - 1, 1), (len(plain), 0)):
+        monkeypatch.setattr(recall_session, "CHAR_BUDGET", budget)
+        own = json.loads(frozen.handle_tool_call("lcm_recall", args))
+        raw = json.dumps(own, ensure_ascii=False)
+        assert len(raw) <= budget and own["provenance"]["delivery"]["response_chars"] == len(raw)
+        assert own["provenance"]["delivery"]["truncated"] is False
+        assert some <= sum("stored" in hit for hit in own["hits"]) <= some * 8
+        assert json.loads(bare(raw))["hits"] == json.loads(plain)["hits"]
+
+    frozen._store.connection.execute("UPDATE messages SET observed_at = 1782000000")
+    frozen._store.connection.commit()
+    assert all(dates(hit).keys() == {"event_time"} for hit in own_call(frozen)["hits"])
 
 
 def test_a_summary_and_a_failed_look_at_the_event_date_say_when_they_were_stored(recall_engine, monkeypatch):  # noqa: F811
@@ -134,7 +179,7 @@ def test_a_summary_and_a_failed_look_at_the_event_date_say_when_they_were_stored
     assert result["event_time_unavailable_reason"] == "read_error"
 
 
-@pytest.mark.parametrize("timestamp", [None, 0, "soon", float("inf"), 1.8e12])
+@pytest.mark.parametrize("timestamp", [None, 0, 100, "soon", float("inf"), 1.8e12])
 def test_a_stored_time_that_is_no_date_gives_no_field(timestamp):
     assert tools._lcm_recall_stored_date({"timestamp": timestamp}) == {}
 

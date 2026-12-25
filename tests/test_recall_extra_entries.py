@@ -214,8 +214,7 @@ def test_kwarg_clamps_and_override_config(recall_engine, monkeypatch, limit):
     on = json.loads(tools.lcm_recall(args, engine=e, extra_entries=40))
     assert len(on["hits"]) == limit + limit // 2
     e._disabled_tool_names = lambda: set()
-    own = json.loads(LCMEngine.handle_tool_call(e, "lcm_recall", args, extra_entries=0))
-    assert {hit.pop("stored") for hit in own["hits"]} == {"1970-01-01"} and own == off
+    assert json.loads(LCMEngine.handle_tool_call(e, "lcm_recall", args, extra_entries=0)) == off
 
 
 def test_cap_drops_only_extras_and_no_read_after_full_hit_truncation():

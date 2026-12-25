@@ -945,9 +945,9 @@ def rrf_fuse(
 _LCM_RECALL_RECENCY_HALF_LIFE_S = 30 * 24 * 3600.0
 _LCM_RECALL_RECENCY_FLOOR = 0.5
 _LCM_RECALL_RRF_K = 60
-# For the model's own lcm_recall when only the word search has hits. Age can halve a score: with 60 that is
-# worth 61 places, more than the 50 hits ranked at the default limit, so any recent hit stood above the best
-# match of an older chat. With 16 it is worth 17 places. Smaller values also lift old values of changed facts
+# For the model's own lcm_recall when only the word search has hits. Age can halve a score. For the
+# best match that is worth 61 places with 60, more than the 50 hits ranked at the default limit, so any recent
+# hit stood above it. With 16 it is worth 17 places. Smaller values also lift old values of changed facts
 # above their newer ones on long pages.
 _LCM_RECALL_WORDS_ONLY_RRF_K = 16
 # FTS anchor slot (#950): the FTS arm's best message, when fusion pushed it out
