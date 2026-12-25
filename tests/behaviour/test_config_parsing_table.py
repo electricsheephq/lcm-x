@@ -77,7 +77,7 @@ CONFIG_ROWS = (
     ('recall_fts_anchor', 'LCM_RECALL_FTS_ANCHOR', 'bool', True),
     ('recall_min_sessions', 'LCM_RECALL_MIN_SESSIONS', 'int', 0),
     ('recall_session_hints', 'LCM_RECALL_SESSION_HINTS', 'bool', False),
-    ('recall_guidance', 'LCM_RECALL_GUIDANCE', 'str', 'v1'),
+    ('recall_guidance', 'LCM_RECALL_GUIDANCE', 'str', 'look'),
     ('recall_summary_event_time', 'LCM_RECALL_SUMMARY_EVENT_TIME', 'bool', False),
     ('proactive_recall_enabled', 'LCM_PROACTIVE_RECALL_ENABLED', 'bool', False),
     ('preanswer_evidence_enabled', 'LCM_PREANSWER_EVIDENCE_ENABLED', 'bool', False),
@@ -224,7 +224,7 @@ SPECIAL = {
     "recall_delivery_order": ("score",) * 16,
     "recall_hide_copies": ("off",) * 16,
     "survival_fit_notice": ("chat",) * 16,
-    "recall_guidance": ("v1",) * 16,
+    "recall_guidance": (D, D) + ("v1",) * 14,  # a wrong value keeps v1, not the default
     "fresh_tail_max_tokens": (D, D, D, D, 1, 0, D, D, D, D, D, D, D, 0, D, HUGE),
     "leaf_target_ratio": (D, D, D, D, 1.0, D, D, D, D, D, D, D, D, D, 0.5, D),
     "leaf_target_min_tokens": (D, D, D, D, 1, D, D, D, D, D, D, D, D, D, D, D),
@@ -332,13 +332,14 @@ def test_recall_guidance_and_hints_empty_invalid_env(monkeypatch, name, yaml_val
     monkeypatch.setenv(key, raw)
     cfg = config.LCMConfig.from_env()
     invalid = bool(raw.strip())
-    assert getattr(cfg, name) == (yaml_value if yaml and not invalid else default)
+    unset = "look" if name == "recall_guidance" else default  # a wrong value is not the same as none
+    assert getattr(cfg, name) == (default if invalid else yaml_value if yaml else unset)
     assert cfg.config_sources.get(name, "default") == (f"config_yaml:lcm.{name}" if yaml and not invalid else "default")
     warnings = [w for w in cfg.config_source_warnings if key in w]
     assert bool(warnings) is invalid
     if invalid:
         assert "invalid env " + key in warnings[0]
-        assert warnings[0].endswith("expected v1, v2 or look" if name == "recall_guidance" else "expected bool")
+        assert warnings[0].endswith("expected v1, v2 or look; using v1" if name == "recall_guidance" else "expected bool")
 
 
 @pytest.fixture(scope="module")

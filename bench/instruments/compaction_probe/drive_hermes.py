@@ -493,6 +493,7 @@ def run(args: argparse.Namespace) -> int:
     # Hermes resolves config, sessions, and the LCM store from HERMES_HOME.
     # Pin it in the child so the requested/fingerprinted arm is the one run.
     child_env["HERMES_HOME"] = str(hermes_home.resolve())
+    child_env.setdefault("LCM_RECALL_GUIDANCE", "v1")  # as in the pilot's earlier runs (README, "The agent's instructions")
     session = PtySession(raw_log, child_env=child_env)
     try:
         if not session.wait_idle(args.boot_timeout, args.quiet_seconds):

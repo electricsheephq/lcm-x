@@ -35,7 +35,7 @@ def outputs(e):
 def test_config_and_default_output_bytes(orchard, monkeypatch):
     # This control is captured on b1768887 before product edits.
     assert outputs(orchard) == json.loads(GOLDEN.read_text())['outputs']
-    assert LCMConfig().recall_guidance == 'v1'
+    assert LCMConfig().recall_guidance == 'look'
     assert LCMConfig().recall_session_hints is False
     monkeypatch.setenv('LCM_RECALL_GUIDANCE', 'v2')
     monkeypatch.setenv('LCM_RECALL_SESSION_HINTS', 'true')

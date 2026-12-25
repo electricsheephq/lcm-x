@@ -47,8 +47,9 @@ def lcm_system_prompt_note(disabled: set[str]) -> str:
     return note.rstrip()
 
 
-# LCM_RECALL_GUIDANCE=look puts this paragraph behind the note. Its words are the ones that were measured, so a
-# change here is a change of what the agent does (tests/test_issue_900_note_prompt_section.py holds its digest).
+# LCM_RECALL_GUIDANCE=look, the default, puts this paragraph behind the note. Its words are the ones that were
+# measured, so a change here is a change of what the agent does (tests/test_issue_900_note_prompt_section.py holds
+# its digest).
 LCM_WHEN_TO_LOOK_NOTE = (
     "When to look. "
     "Only the latest part of what you know about this person stands here; the rest is stored and can be "
@@ -713,6 +714,7 @@ def register(ctx):
                 disabled = _disabled_tool_names()
                 note = lcm_system_prompt_note(disabled)
                 if (getattr(resolved._config, "recall_guidance", "v1") == "look"
+                        and resolved._tools_asked_for  # a chat with a tool list of its own may have none of ours
                         and not disabled & {"lcm_recall", "lcm_grep"}):  # the paragraph names both
                     note += "\n\n" + LCM_WHEN_TO_LOOK_NOTE
                 with suppress(Exception):  # then the note without the sentence

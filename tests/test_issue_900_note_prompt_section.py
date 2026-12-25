@@ -1,3 +1,4 @@
+# ruff: noqa: F811  # Imported pytest fixture is intentionally injected by name.
 """#900: a session-scoped Hermes prompt section without replay scaffold grammar."""
 
 import hashlib
@@ -10,6 +11,8 @@ import threading
 import pytest
 
 from tests.conftest import _MAINTENANCE_SCHEDULERS, _wait_scheduler_idle
+from tests.test_issue_1931_delegate_children import DELEGATE, Agent as DelegatedAgent, host as delegate_host  # noqa: F401
+from tests.test_issue_622_slow_load import _Ctx as HostContext
 from tests.test_packaging_install import (
     _ensure_agent_context_engine_importable,
     _load_plugin_entrypoint_module,
@@ -107,6 +110,7 @@ def test_prompt_callback_survives_package_eviction(plugin, monkeypatch, guidance
     module, register = plugin
     monkeypatch.setenv("LCM_RECALL_GUIDANCE", guidance)
     ctx = register(SectionContext())
+    ctx.engine.get_tool_schemas()
     ctx.engine.on_session_start("bound", platform="cli")
     content = ctx.sections[0][1]
     root = Path(module.__file__).resolve().parent
@@ -380,7 +384,8 @@ def test_engine_only_context_logs_each_missing_registration_and_continues(plugin
     assert "LCM could not register post_llm_call hook" in caplog.text
 
 
-def _section(plugin, monkeypatch, guidance, session_id="ordinary", **env):
+def _section(plugin, monkeypatch, guidance, session_id="ordinary", *, tools=True, **env):
+    """The section of a new chat, made as Hermes makes it: first the tools, if the chat gets them, then the start."""
     module, register = plugin
     if guidance is None:
         monkeypatch.delenv("LCM_RECALL_GUIDANCE", raising=False)
@@ -389,17 +394,19 @@ def _section(plugin, monkeypatch, guidance, session_id="ordinary", **env):
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     ctx = register(SectionContext())
+    if tools:
+        ctx.engine.get_tool_schemas()
     ctx.engine.on_session_start(session_id, platform="cli")
     return module, ctx, ctx.sections[0][1]({"session_id": session_id})
 
 
-@pytest.mark.parametrize("guidance", ["", "v1", "v2", "nonsense"])
+@pytest.mark.parametrize("guidance", ["v1", "v2", "nonsense"])
 def test_only_look_changes_the_section(plugin, monkeypatch, guidance):
     module, _, text = _section(plugin, monkeypatch, guidance)
     assert text == module.LCM_SYSTEM_PROMPT_NOTE
 
 
-@pytest.mark.parametrize("guidance", ["look", " Look "])
+@pytest.mark.parametrize("guidance", [None, "", "look", " Look "])  # it is the default
 def test_look_puts_the_measured_paragraph_behind_the_note(plugin, monkeypatch, guidance):
     module, _, text = _section(plugin, monkeypatch, guidance)
     note, paragraph = text.split("\n\n")
@@ -410,11 +417,38 @@ def test_look_puts_the_measured_paragraph_behind_the_note(plugin, monkeypatch, g
     assert len(text) <= 4000  # Hermes refuses a longer section, and the note would go with it
 
 
-def test_look_from_the_hermes_config_file(plugin, monkeypatch, tmp_path):
+@pytest.mark.parametrize("value,looks", [("look", True), ("v1", False), ("v2", False), ("nonsense", False)])
+def test_guidance_from_the_hermes_config_file(plugin, monkeypatch, tmp_path, value, looks):
     (tmp_path / "home").mkdir(exist_ok=True)
-    (tmp_path / "home" / "config.yaml").write_text("lcm:\n  recall_guidance: look\n", encoding="utf-8")
+    (tmp_path / "home" / "config.yaml").write_text(f"lcm:\n  recall_guidance: {value}\n", encoding="utf-8")
     module, _, text = _section(plugin, monkeypatch, None)
-    assert text == f"{module.LCM_SYSTEM_PROMPT_NOTE}\n\n{module.LCM_WHEN_TO_LOOK_NOTE}"
+    assert text == module.LCM_SYSTEM_PROMPT_NOTE + (f"\n\n{module.LCM_WHEN_TO_LOOK_NOTE}" if looks else "")
+
+
+def test_the_default_section_fits_into_what_hermes_gives_a_plugin(plugin, monkeypatch):
+    """Hermes 1.0.7 leaves out a section over 4,000 characters, and one that no longer fits into the 8,000 that all
+    plugins have together (hermes_cli/plugins_dispatch.py); it cuts nothing. LCM-X keeps to half of its own share."""
+    # The longest form: a store in local days has the sentence about days as well.
+    module, _, text = _section(plugin, monkeypatch, None, LCM_LOCAL_DAYS="true", LCM_SUMMARY_TIME_ZONE="Asia/Bangkok")
+    assert module.LCM_WHEN_TO_LOOK_NOTE in text and text.endswith(module.LCM_ASK_THE_DAY_FIRST_NOTE)
+    framed = f"## Plugin Context: lcm-x\n<!-- hermes-plugin-section-chars:{len(text)} -->\n\n{text}"
+    assert len(text) <= 2000 and len(framed) <= 2100
+
+
+@pytest.mark.parametrize("guidance", [None, "look"])
+def test_look_says_nothing_in_a_chat_without_the_tools(plugin, monkeypatch, guidance):
+    """`platform_toolsets: {telegram: []}` or a scheduled job with a tool list of its own: Hermes gives such a chat no
+    lcm_* tool and doesn't ask the engine for them."""
+    module, ctx, text = _section(plugin, monkeypatch, guidance, tools=False)
+    assert text == module.LCM_SYSTEM_PROMPT_NOTE
+    # Each agent has an engine of its own, so another chat's tools don't count.
+    ctx.engine.get_tool_schemas()
+    other = ctx.engine.clone_for_agent()
+    try:
+        other.on_session_start("other", platform="cli")
+        assert ctx.sections[0][1]({"session_id": "other"}) == module.LCM_SYSTEM_PROMPT_NOTE
+    finally:
+        other.shutdown()
 
 
 def test_each_session_gets_the_setting_of_its_own_engine(plugin, monkeypatch):
@@ -441,6 +475,22 @@ def test_look_says_nothing_in_a_session_lcm_leaves_alone(plugin, monkeypatch):
     assert ctx.sections[0][1]({"session_id": "auxiliary-child"}) != ""
     ctx.engine._mark_thread_context_stateless("auxiliary-child")
     assert ctx.sections[0][1]({"session_id": "auxiliary-child"}) == ""
+
+
+def test_look_says_nothing_to_a_delegated_agent(monkeypatch, delegate_host):
+    load, clone = delegate_host
+    sections = {}
+    monkeypatch.setattr(HostContext, "register_system_prompt_section",
+                        lambda self, name, content: sections.update({name: content}), raising=False)
+    monkeypatch.delenv("LCM_RECALL_GUIDANCE", raising=False)
+    ctx, _ = load()
+    parent, engine = clone(ctx), clone(ctx)
+    parent.get_tool_schemas()
+    parent.on_session_start("parent", platform="cli")
+    engine.get_tool_schemas()
+    DelegatedAgent("child", **DELEGATE).start(engine)
+    assert "When to look. " in sections["lcm-x"]({"session_id": "parent"})
+    assert sections["lcm-x"]({"session_id": "child"}) == ""
 
 
 def test_look_is_no_replay_scaffold_and_no_second_note(plugin, monkeypatch):

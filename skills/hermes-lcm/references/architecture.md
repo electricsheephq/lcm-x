@@ -35,6 +35,9 @@ enters the message store. Older hosts without the section API keep the existing
 in-band note path: when a host passes a leading system row, assembly appends the
 note only if that row does not already contain the LCM phrase.
 
+By default (`LCM_RECALL_GUIDANCE=look`) the section also says when to search the store.
+The in-band note of older hosts does not.
+
 ## Cloud embedding privacy boundary
 
 The experimental provider-input filter is off by default. Set

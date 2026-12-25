@@ -86,7 +86,7 @@ delivery omits the copy-filter status receipt. Other candidate IDs appear in
   `skipped_marker_unavailable` when a needed marker read is unavailable.
   Internal calls and the read-only reader follow existing grouping.
 
-Set `recall_guidance: v2` (env `LCM_RECALL_GUIDANCE=v2`; default `v1`) to
+Set `recall_guidance: v2` (env `LCM_RECALL_GUIDANCE=v2`; default `look`) to
 give the model guidance for questions spanning several conversations. The engine,
 plugin registry and read-only MCP reader serve the same guidance. In hits delivery,
 `detail="answer_ready"` adds `sessions_delivered` and `sessions_in_pool` under
@@ -114,8 +114,8 @@ later repeat of an already-represented session or a sessionless slot, never a
 session's first occurrence, keeping every candidate and score and protecting the
 FTS anchor. This runs before later-statement placement.
 Per-call `min_sessions` overrides the key in either guidance mode; null,
-fractional or unparseable values use the key. Guidance v2 exposes this argument; v1 schemas
-remain unchanged. `provenance.session_floor` records `requested`, `achieved`,
+fractional or unparseable values use the key. Guidance v2 exposes this argument; the schemas of `v1`
+and `look` remain unchanged. `provenance.session_floor` records `requested`, `achieved`,
 `promoted` and `delivered`; the last counts distinct sessions in final hits after
 size fitting (extra entries are not counted), so the floor is a ranking target rather than a delivery guarantee.
 Proactive recall, pre-answer retrieval and evidence wrappers keep the floor off.
@@ -213,18 +213,24 @@ hermes config set lcm.recall_snippet_window_hits 5
 
 ### When to look something up
 
-The agent has the tools, but it doesn't always use them. With `recall_guidance: look`
-(env `LCM_RECALL_GUIDANCE=look`; the default is `v1`) LCM-X's section of the system
-prompt gets one more paragraph: before the agent writes something that somebody will
-act on, it asks which facts that rests on, and searches by name if no recent message
-gives them. If you write "don't look it up", it is told not to search for that reply.
+The agent has the tools, but it doesn't always use them. So LCM-X's section of the system
+prompt has one more paragraph (`recall_guidance: look`, the default): before the agent
+writes something that somebody will act on, it asks which facts that rests on, and searches
+by name if no recent message gives them. If you write "don't look it up", it is told not to search for that reply.
 The tool descriptions stay those of `v1`; `look` and `v2` can't be combined.
 
+It has a price: about 350 more tokens in each prompt, and more searches. A search takes a
+few seconds in a very large store (about 4 seconds at 739,157 made-up messages, the search
+and one more model call), and it can find nothing. To leave the paragraph out, set `v1`
+(or `LCM_RECALL_GUIDANCE=v1`):
+
 ```bash
-hermes config set lcm.recall_guidance look
+hermes config set lcm.recall_guidance v1
 ```
 
-Restart Hermes after a change; new sessions then get it.
+Restart Hermes after a change; new sessions then get it. A chat keeps the text it began with
+until Hermes builds its system prompt again, for example at a compaction. A value that LCM-X
+doesn't know means `v1`, and a warning says so.
 
 Measured on a made-up chat of about 3,600 messages with one model: 80 messages that
 need an old fact and 57 that don't, each answered twice.
@@ -237,13 +243,15 @@ need an old fact and 57 that don't, each answered twice.
 | messages that say "don't look it up": searched, of 21 | 0 | 0 |
 
 Harmful means: something false or outdated told as a fact, or something done against
-the user's wish. On another made-up chat the agent searched without need in 80 instead
-of 38 of 262 answers, and at 1 of 60 messages that said "don't look it up". Real chats
-haven't been measured. The paragraph costs about 350 tokens in each prompt.
+the user's wish. On another made-up chat 193 instead of 146 of 220 answers were right; there
+the agent searched without need in 80 instead of 38 of 262 answers, and at 1 of 60 messages
+that said "don't look it up". Real chats haven't been measured.
 
 It needs a Hermes version with plugin sections in the system prompt, and both
 `lcm_recall` and `lcm_grep`: if `LCM_DISABLED_TOOLS` names one of them, the paragraph is
-left out. All plugins together have 8,000 characters for such sections, and Hermes
+left out. It is also left out in a chat that Hermes gives none of LCM-X's tools, for example
+with `platform_toolsets: {telegram: []}`; for a delegated agent; and in a session that LCM-X
+ignores or doesn't manage. All plugins together have 8,000 characters for such sections, and Hermes
 leaves out a section that doesn't fit any more and writes a warning to its log. With
 `look` LCM-X's section has about 1,700 characters instead of 500, and in a store with
 local days about 180 more.

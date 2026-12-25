@@ -125,7 +125,7 @@ def test_rows_commands_environment_and_manifest_are_compatible(tmp_path, monkeyp
     assert manifest["probes_sha256"]
     assert manifest["argv"] == ["hermes", "-z", "<TEXT>"]
     assert manifest["continue_argv"][-1] == "--continue"
-    assert manifest["env_names"] == ["HERMES_HOME", "LCM_ENABLE_SLASH_COMMAND"]
+    assert manifest["env_names"] == ["HERMES_HOME", "LCM_ENABLE_SLASH_COMMAND", "LCM_RECALL_GUIDANCE"]
     assert '"prompt": "material"' not in json.dumps(manifest)
 
 

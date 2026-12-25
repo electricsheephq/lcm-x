@@ -45,6 +45,7 @@ def test_scenario_override_is_visible(canonical):
         "__trace_config__": 1, "fresh_tail_count": 2,
         "local_days": None,
         "ollama_base_url": "http://127.0.0.1:11434",
+        "recall_guidance": "look",
         "rollup_from_first_level": None,
         "rollup_paged_read_enabled": True,
     }
