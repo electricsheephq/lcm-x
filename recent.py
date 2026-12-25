@@ -855,21 +855,22 @@ def _made_of_own_messages(rollup):
 def _find_late_copies(conn, days, conversation_id):
     """Find the messages that Hermes only stored again later, with their old time.
 
-    A copy has the same chat, trusted sending time, role, text and tool fields as an earlier row that the days read here
-    hold in a summary or list. A row that is in neither doesn't count: then the later one is the only way to the message.
+    A copy has the same chat, trusted sending time, role, text and tool fields as an earlier row that the day it was
+    sent on holds in a summary or lists. Another row doesn't count: that day's answer gives no way to it.
     On a day that was not read to the end, without the index of sending times, or when half of the time left is not
     enough, nothing counts as a copy.
     """
     later = [{store_id for store_id, stamp in (*day.late, *day.raw.uncovered) if stamp >= day.end.timestamp()}
              if day.raw.proof == "exact" else set() for day in days]
-    late = set().union(*later)
-    if not late:
+    if not any(later):
         return
-    shown = late.union(*(day.sources.covered_ids for day in days), (pair[0] for day in days for pair in day.raw.uncovered))
     first, messages = {}, {}
     stop = (monotonic() + conn.deadline) / 2
     try:
-        for ids in filter(None, later):  # Day by day, so that the time is checked in between.
+        for day, ids in zip(days, later):  # Day by day, so that the time is checked in between.
+            if not ids:
+                continue
+            shown = ids.union(day.sources.covered_ids, (pair[0] for pair in day.raw.uncovered))
             for store_id, *fields in conn.execute(
                 "SELECT store_id, observed_at, role, content, tool_call_id, tool_calls, tool_name FROM "
                 "(SELECT DISTINCT observed_at AS sent FROM messages WHERE store_id IN (SELECT value FROM json_each(?))) "
@@ -895,14 +896,14 @@ def _find_late_copies(conn, days, conversation_id):
 def _stored_text_coverage(days, end, rollup):
     """What a stored text of these days can lack: with a text made of their own messages also a late one stored after the end.
 
-    A copy is neither named nor counted there.
+    A copy is neither named nor counted there, and a row that two days list counts once.
     """
     proof = next((level for level in ("uncertain", "sampled") if any(day.raw.proof == level for day in days)), "exact")
     own = _made_of_own_messages(rollup)
-    late = [pair for day in days for pair in day.late
-            if own and pair[1] >= end.timestamp() and pair[0] not in day.copies]
-    pairs = [*late, *(pair for day in days for pair in day.raw.uncovered if not own or pair[0] not in day.copies)]
-    pairs.sort(key=lambda pair: (pair[1], pair[0]), reverse=True)
+    copies = frozenset().union(*(day.copies for day in days)) if own else frozenset()
+    late = [pair for day in days for pair in day.late if own and pair[1] >= end.timestamp() and pair[0] not in copies]
+    pairs = {*late, *(pair for day in days for pair in day.raw.uncovered if pair[0] not in copies)}
+    pairs = sorted(pairs, key=lambda pair: (pair[1], pair[0]), reverse=True)
     return DayCoverage(frozenset(), tuple(pairs), proof), bool(late)
 
 

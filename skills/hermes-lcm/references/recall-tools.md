@@ -193,8 +193,8 @@ summary for that day already represents them.
 A stored text can be made of the day's own messages instead of whole summaries.
 Beside such a text of a day, week or month, the reader also lists a replay that
 was stored after its end, even if a summary holds it. A mere copy is left out there:
-an earlier row that the days read here hold in a summary or list has the same chat,
-sending time, role, text and tool fields.
+an earlier row that the day it was sent on holds in a summary or lists has the same
+chat, sending time, role, text and tool fields.
 A replay stored less than five minutes into the next day is listed only on its
 stored day when the event day already has content. A live row seen before
 midnight and stored at least five minutes after midnight (a long turn) is

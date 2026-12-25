@@ -304,6 +304,36 @@ def test_a_copy_stays_listed_on_the_day_it_was_stored(reader):  # noqa: F811
     assert "uncovered" not in section(read(engine, "14d")[1], MONDAY_LABEL)
 
 
+@pytest.mark.parametrize("sent, stored", [
+    (MONDAY + timedelta(minutes=1), MONDAY - timedelta(minutes=1)), (TUESDAY - timedelta(minutes=1), TUESDAY + timedelta(minutes=1)),
+], ids=["stored-before-the-day", "stored-after-it"])
+def test_a_first_row_of_the_neighbouring_day_hides_no_copy(reader, sent, stored):  # noqa: F811
+    """The answer can leave that day out, so also a long one names the copy on the day the message was sent."""
+    engine, _ = reader
+    leaf(engine, append(engine, MONDAY - timedelta(hours=9)), again(engine, stored, sent),
+         append(engine, MONDAY + timedelta(hours=9), content="The boiler was ordered."), append(engine, TUESDAY + timedelta(hours=8)))
+    copy = again(engine, LATER[0], sent)
+    build(reader, MONDAY)
+    assert named(engine, MONDAY_LABEL) == [copy]
+    day = section(read(engine, "14d")[1], MONDAY_LABEL)
+    assert day["source"] == "rollup" and day["uncovered"]["store_ids"] == [copy]
+
+
+@pytest.mark.parametrize("known", [False, True], ids=["message", "copy"])
+def test_a_week_counts_a_row_of_two_days_once(reader, known):  # noqa: F811
+    """Sent on Monday, stored on Tuesday and in no summary, a row is in the lists of both days."""
+    engine, _ = reader
+    wednesday = MONDAY + timedelta(days=2, hours=9)
+    ids = [append(engine, MONDAY + timedelta(hours=9), content="The boiler was ordered.")]
+    ids += [again(engine, SENT, content="The plumber comes at ten.")] if known else []
+    early = again(engine, LATER[0], content="The plumber comes at ten.")
+    late = again(engine, LATER[2], wednesday)
+    leaf(engine, *ids, append(engine, wednesday), late)
+    build(reader, MONDAY, wednesday, NEXT_MONDAY, week=True)
+    week = next(part for part in read(engine, WEEK)[1]["sections"] if part.get("period_kind") == "week")
+    assert week["uncovered"]["store_ids"] == [late, early][:2 - known] and week["uncovered"]["count"] == 2 - known
+
+
 @pytest.mark.parametrize("held", [True, False], ids=["held", "not-held"])
 @pytest.mark.parametrize("linked", [True, False], ids=["earlier-session", "another-chat"])
 def test_a_first_row_counts_only_if_the_day_has_it(reader, linked, held):  # noqa: F811
