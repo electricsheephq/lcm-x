@@ -127,6 +127,11 @@ def _env_flag_enabled(name: str, default: bool = False) -> bool:
 
 
 def _slash_command_on() -> bool:
+    return _env_flag_enabled("LCM_ENABLE_SLASH_COMMAND", default=True)
+
+
+def _slash_command_unlocked() -> bool:
+    """Only the operator's own yes opens the commands that write, copy, delete or list (command_public.py)."""
     return _env_flag_enabled("LCM_ENABLE_SLASH_COMMAND", default=False)
 
 
@@ -228,8 +233,8 @@ def _command_engine_profile(engine) -> str:
         return ""
 
 
-def _make_command_handler(handle_lcm_command, engine, resolve_active_lcm_engine):
-    def _handler(raw_args: str):
+def _make_command_handler(handle_lcm_command, engine, resolve_active_lcm_engine, *, unlocked=True):
+    def _full(raw_args: str):
         active_engine, resolved, context_present = _command_engine_for_current_session(
             engine, resolve_active_lcm_engine, with_resolution=True,
         )
@@ -249,6 +254,14 @@ def _make_command_handler(handle_lcm_command, engine, resolve_active_lcm_engine)
             if answer is None:
                 raise
             return answer
+
+    if unlocked:
+        return _full
+
+    def _handler(raw_args: str, platform: str = ""):  # Hermes passes *platform* to a handler that names it
+        from .command_public import answer
+
+        return answer(raw_args, platform, lambda: _full(raw_args))
 
     return _handler
 def _hook_question_date(payload: dict) -> object:
@@ -878,7 +891,7 @@ def register(ctx):
         )
 
     register_command = getattr(ctx, "register_command", None)
-    slash_enabled = _slash_command_on()
+    slash_enabled, unlocked = _slash_command_on(), _slash_command_unlocked()
     if callable(register_command) and slash_enabled:
         from .command import handle_lcm_command
 
@@ -888,11 +901,13 @@ def register(ctx):
                 handle_lcm_command,
                 engine,
                 resolve_active_lcm_engine,
+                unlocked=unlocked,
             ),
             description="LCM status and diagnostics",
+            args_hint="[status|map|doctor|help]",  # without it Discord offers no field for the word after /lcm
         )
     elif callable(register_command):
-        logger.info("LCM slash command registration disabled (set LCM_ENABLE_SLASH_COMMAND=1 to enable /lcm)")
+        logger.info("LCM slash command registration switched off by LCM_ENABLE_SLASH_COMMAND")
     else:
         logger.info("LCM slash command registration unavailable on this Hermes host; continuing without /lcm")
 

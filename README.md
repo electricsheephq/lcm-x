@@ -184,7 +184,7 @@ Core capabilities:
   keys, bearer tokens, passwords, and private keys before LCM stores or summarizes them
   and a separate experimental opt-in filter for copies sent to known cloud embedding
   providers. Both flags default to off
-- **Diagnostics** - runtime health, database checks, optional `/lcm` slash
+- **Diagnostics** - runtime health, database checks, `/lcm` slash
   commands, backup-first repair/rotate paths
 
 Beyond the core loop, three feature families extend LCM
@@ -363,7 +363,7 @@ export LCM_EMBEDDINGS_ENABLED=true
 export LCM_EMBEDDING_PROVIDER=voyage
 export LCM_EMBEDDING_MODEL=voyage-4-lite
 export VOYAGE_API_KEY=...
-export LCM_ENABLE_SLASH_COMMAND=1   # registers /lcm for the setup commands
+export LCM_ENABLE_SLASH_COMMAND=1   # unlocks the /lcm embed commands
 ```
 
 Set these in Hermes' environment and restart. On session bind the worker registers
@@ -657,14 +657,22 @@ behavior.
 
 ### Slash commands
 
-Slash commands are disabled by default. Enable them only in trusted operator
-contexts:
+You can type `/lcm status`, `/lcm map`, `/lcm doctor` and `/lcm help` right after the install. They change
+nothing. Typed in a chat app, status and doctor give a short form without folders, chat keys or other chats;
+Hermes' terminal and desktop app show the full one. The short doctor also leaves out the deep check of the word
+index, because other chats would wait for it; LCM-X runs that check by itself in the background.
+
+All other `/lcm` commands list, copy, change or delete stored data and are locked. Hermes lets everybody who may
+talk to the agent type them, also in a group, unless you list admins there (`group_allow_admin_from`). This
+setting unlocks them, and the full answers, for everybody who may type commands:
 
 ```bash
 export LCM_ENABLE_SLASH_COMMAND=1
 ```
 
-Available commands:
+`LCM_ENABLE_SLASH_COMMAND=0` takes `/lcm` away. Restart Hermes after either change.
+
+All commands, once unlocked:
 
 - `/lcm` or `/lcm status` - current runtime/session status
 - `/lcm doctor` - read-only health checks
@@ -756,7 +764,7 @@ use the default with one WARNING per process. `/lcm doctor` shows the effective
 | `LCM_DATABASE_PATH` | auto | SQLite database path. Empty config resolves to `HERMES_HOME/lcm.db`; plugin installs or operators may set this env var to another profile-scoped path such as `${HOME}/.hermes/hermes-lcm.db`. |
 | `LCM_ALLOW_SHARED_DATABASE` | false | Allow a profile to deliberately open a database outside its own default path, even if the store has another profile's stamp. |
 | `LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS` | `24` | Minimum hours between startup FTS5 deep integrity-checks (O(index size)). `0` checks every startup; a negative value never checks on startup. Structural checks always run regardless. |
-| `LCM_ENABLE_SLASH_COMMAND` | `false` | Enable the optional `/lcm` operator command surface |
+| `LCM_ENABLE_SLASH_COMMAND` | unset | Unset: `/lcm status`, `map`, `doctor` and `help` answer, in chat apps in a short form. `1` unlocks every `/lcm` command and the full answers for everybody who may type commands; `0` takes `/lcm` away |
 | `LCM_EMBEDDING_AUTO_CATCHUP_ENABLED` | `true` | Register missing or changed cloud profiles and catch up in bounded background passes; with FastEmbed, also embed a turn's new messages right after the turn. When catch-up is inactive, registered summary profiles use single-pass maintenance and cloud chunks require manual backfill |
 
 When `LCM_FRESH_TAIL_MAX_TOKENS` is above `0`, the protected suffix must satisfy
@@ -1451,7 +1459,7 @@ config case in the [migration section](#migrating-from-hermes-lcm-v023x-and-earl
 
 Run the read-only `/lcm status` and `/lcm doctor` diagnostics, or ask your agent to use
 `lcm_status` and `lcm_doctor` with default arguments if slash commands are unavailable.
-Slash commands are disabled by default; never run repair or apply modes to reproduce a bug.
+The other `/lcm` commands are locked by default; never run repair or apply modes to reproduce a bug.
 From the next release, ask your Hermes agent to "report a problem with LCM-X"; it shows a draft for your approval.
 Search existing issues, then use the [bug report form](https://github.com/electricsheephq/lcm-x/issues/new?template=bug_report.yml).
 Include versions and short, redacted excerpts from `hermes logs -n 300 | grep -i lcm`.
@@ -1511,7 +1519,7 @@ Important files:
 
 ```text
 plugin.yaml      manifest
-__init__.py      plugin registration and optional slash-command registration
+__init__.py      plugin registration and slash-command registration
 engine.py        LCMEngine main orchestrator
 store.py         SQLite message store and FTS
 dag.py           summary DAG and FTS

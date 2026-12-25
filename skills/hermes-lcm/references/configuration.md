@@ -132,7 +132,6 @@ export LCM_EMBEDDINGS_ENABLED=true
 export LCM_EMBEDDING_PROVIDER=voyage
 export LCM_EMBEDDING_MODEL=voyage-4-lite
 export VOYAGE_API_KEY=...
-export LCM_ENABLE_SLASH_COMMAND=1   # optional, for /lcm status and /lcm doctor
 ```
 
 Restart Hermes. The worker registers and indexes eligible history on session
@@ -240,7 +239,7 @@ catch-up enabled register and rebuild automatically. For Ollama or with catch-up
 off, run `/lcm embed warmup` and `/lcm embed backfill --apply` with chunk corpus
 and consent options as needed.
 
-Optional slash commands are disabled by default with `LCM_ENABLE_SLASH_COMMAND=false`. Destructive cleanup apply is separately guarded. Do not enable mutation surfaces merely to diagnose a problem.
+`/lcm status`, `/lcm map`, `/lcm doctor` and `/lcm help` answer without a setting; in chat apps status and doctor give a short form without folders, chat keys or other chats. `LCM_ENABLE_SLASH_COMMAND=1` unlocks the other `/lcm` commands and the full answers for everybody who may type commands to the agent; `0` takes `/lcm` away. Destructive cleanup apply is separately guarded. Do not unlock mutation surfaces merely to diagnose a problem.
 
 `LCM_SENDER_CAPTURE` is a non-field, profile-aware boolean toggle (default
 `true`). Set `LCM_SENDER_CAPTURE=0` to disable pending sender associations;
@@ -585,7 +584,7 @@ checkout root. Credential entries list only variable names, never values.
 | Environment key | Reader file(s) | Purpose | Read when |
 | --- | --- | --- | --- |
 | `LCM_ABSOLUTE_THRESHOLD_TOKENS` | `config.py`, `engine.py` | Absolute compaction threshold override; also settable as `lcm.context_threshold_tokens` in config.yaml; an integer env value wins, including `0` to turn the YAML pin off; empty or non-integer env values fall back to YAML | registration for YAML, provenance, and routed-profile env pins; each `_set_context_length()` call with a positive context length for live env on non-routed hosts, through model updates, session-start metadata, or cloning |
-| `LCM_ENABLE_SLASH_COMMAND` | `__init__.py` | Optional slash-command registration | plugin registration |
+| `LCM_ENABLE_SLASH_COMMAND` | `__init__.py` | Unset: the reading `/lcm` commands; `1` unlocks all of them; `0` registers none | plugin registration |
 | `LCM_RECORDER_ENABLED` | `__init__.py` | Opt-in event recorder (#2243); Python 3.12 or newer | plugin registration |
 | `LCM_RECORDER_DIR` | `recorder.py` | Recording directory | plugin registration, when the recorder starts |
 | `LCM_RECORDER_MAX_BYTES` | `recorder.py` | Cap on all recorder writes under `LCM_RECORDER_DIR`: events, blobs, snapshots, payload copies, manifests, checkpoints and status; each planned write must also leave 20 GiB free | plugin registration, when the recorder starts |
