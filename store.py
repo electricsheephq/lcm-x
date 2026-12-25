@@ -10,9 +10,11 @@ retain their row identity (`store_id`) for DAG/source lookup.
 
 
 import hashlib
+import heapq
 import json
 import logging
 import math
+import re
 import secrets
 import sqlite3
 import threading
@@ -34,6 +36,7 @@ from .db_bootstrap import (
     configure_connection,
     ensure_external_content_fts,
     ensure_message_stem_fts,
+    ensure_message_trigram_fts,
     held_checkpoint,
     mark_migration_step_complete,
     hold_store_locks,
@@ -65,6 +68,11 @@ from .search_query import (
     sanitize_like_query,
     AGE_DECAY_RATE,
     should_apply_directness_rank_adjustment,
+    SPACED_WORD_END,
+    TRIGRAM_SCRIPT_RANGES,
+    TRIGRAM_SCRIPT_RE,
+    is_spaced_word,
+    trigram_terms,
     widen_cyrillic_terms,
 )
 from .message_content import canonical_value, count_surrogates
@@ -297,6 +305,10 @@ def _fetch_ranked_search_rows(conn: sqlite3.Connection, sql: str, args: list[Any
 
 _RANK_FIRST_KEYS = 20_000  # Best-ranked ids kept before any message row is read.
 _RANK_FIRST_RANGE_IDS = 100_000  # A larger range passes enough of the best ids without its own set.
+# Reading a message for a question costs 6 + its pieces in looks, and one look as much as three places of a short word
+# in the index. The cheaper way answers. Measured with 200,000 Chinese messages of 300 characters. Counting all places
+# of a very common character takes 0.14 s there; up to 240,000 looks (0.2 s) a few of them have to be enough.
+_SCAN_BASE, _WALK_PLACES, _SCAN_PAGE, _FEW_LOOKS = 6, 3, 500, 240_000
 _RANK_FIRST_FEW_MATCHES = 1_000  # Up to here, finding the messages of a range can cost more than it saves.
 _RANK_FIRST_RANGE_SESSIONS = 10_000  # With more sessions, finding them all costs more than the range saves.
 
@@ -333,9 +345,20 @@ def _written_range_sql(
     return (sql, args) if size <= _RANK_FIRST_RANGE_IDS else None
 
 
+@dataclass(frozen=True)
+class _AskedPieces:
+    """A question for ``MessageStore._best_by_pieces``."""
+    pieces: list[str]  # texts to find anywhere in a message
+    words: list[str]  # words and quoted phrases for the word index
+    first: int  # the first and the last id
+    last: int
+    indexed: bool  # look into the trigram index, or read every message between the two ids
+    by_places: bool  # every place of a piece counts one point; else the piece counts once, by how rare it is
+
+
 def _range_ids_sql(
     conn: sqlite3.Connection, session_id: str | None, time_from: float | None, time_to: float | None, *,
-    event_time: bool, fts_table: str, match: str,
+    event_time: bool, fts_table: str = "", match: str | None = None,
 ) -> tuple[str, list[Any]] | None:
     """Select every id that ``session_id`` and the dates can pass, from the time indexes alone.
 
@@ -343,21 +366,23 @@ def _range_ids_sql(
     two lies in the range. And when the ``timestamp`` counts, ``observed_at`` is not between 2000 and ``time_from``:
     it is missing, older, or later than the write. That second list stays short on the day of an import.
     The shorter one is taken. ``_written_range_sql`` answers for one session, for few matches, when both lists are too
-    long, and without idx_msg_conversation_observed, which the first host-stamped turn makes."""
+    long, and without idx_msg_conversation_observed, which the first host-stamped turn makes.
+    Without ``match`` None in all these cases. An id can come twice."""
     dates = [date for date in (time_from, time_to) if date is not None]
     if session_id is not None or not dates:
         return _written_range_sql(conn, session_id, time_from)
     try:  # It names both indexes, so without one of them it fails before it reads anything.
+        found = "SELECT 1" if match is None else f"SELECT 1 FROM {fts_table} WHERE {fts_table} MATCH ? LIMIT ?"
         matches = conn.execute(
-            f"""SELECT count(*) FROM (SELECT 1 FROM {fts_table} WHERE {fts_table} MATCH ? LIMIT ?)
+            f"""SELECT count(*) FROM ({found})
                 WHERE EXISTS (SELECT 1 FROM messages INDEXED BY idx_msg_conversation_observed)
                   AND EXISTS (SELECT 1 FROM messages INDEXED BY idx_msg_session_ts)""",
-            (match, _RANK_FIRST_FEW_MATCHES + 1)).fetchone()[0]
+            () if match is None else (match, _RANK_FIRST_FEW_MATCHES + 1)).fetchone()[0]
     except sqlite3.OperationalError as exc:
         if not str(exc).startswith("no such index: "):
             raise
-        return _written_range_sql(conn, session_id, time_from)
-    if matches <= _RANK_FIRST_FEW_MATCHES:
+        return None if match is None else _written_range_sql(conn, session_id, time_from)
+    if match is not None and matches <= _RANK_FIRST_FEW_MATCHES:
         return _written_range_sql(conn, session_id, time_from)
 
     def walk(name: str, column: str, index: str) -> str:
@@ -390,7 +415,7 @@ def _range_ids_sql(
         size = conn.execute(f"SELECT count(*) FROM (SELECT 1 FROM ({sql}) LIMIT ?)", [*args, longest + 1]).fetchone()[0]
         if size <= longest:
             best, longest = (sql, args), size - 1
-    return best or _written_range_sql(conn, session_id, time_from)
+    return best if best or match is None else _written_range_sql(conn, session_id, time_from)
 
 
 def _fetch_rank_first_rows(
@@ -656,6 +681,41 @@ def build_message_stem_fts_spec() -> ExternalContentFtsSpec:
                 SELECT 'delete', old.store_id, old.content
                 WHERE EXISTS (SELECT 1 FROM messages_fts_stem_docsize WHERE id=old.store_id);
                 INSERT INTO messages_fts_stem(rowid, content) VALUES(new.store_id, new.content);
+            END;""",
+        ),
+    )
+
+
+def build_message_trigram_fts_spec() -> ExternalContentFtsSpec:
+    """Pieces of three characters of the messages written in Arabic, Thai, Korean, Japanese or Chinese.
+
+    A word of one or two characters is found as the beginning of a piece, so the view adds two spaces: the last
+    character of a message begins a piece too."""
+    script = f"GLOB '*[{TRIGRAM_SCRIPT_RANGES}]*'"
+    return ExternalContentFtsSpec(
+        table_name="messages_fts_tri", content_table="messages_tri_text",
+        content_rowid="store_id", indexed_column="content", tokenize="trigram",
+        state_key="fts_tri", partial=True,
+        setup_sql="CREATE VIEW IF NOT EXISTS messages_tri_text AS "
+                  f"SELECT store_id, content || '  ' AS content FROM messages WHERE content {script}",
+        trigger_sqls=(
+            f"""CREATE TRIGGER IF NOT EXISTS msg_fts_tri_insert AFTER INSERT ON messages
+                WHEN new.content {script} BEGIN
+                INSERT INTO messages_fts_tri(rowid, content) VALUES(new.store_id, new.content || '  ');
+            END;""",
+            f"""CREATE TRIGGER IF NOT EXISTS msg_fts_tri_delete AFTER DELETE ON messages
+                WHEN old.content {script} BEGIN
+                INSERT INTO messages_fts_tri(messages_fts_tri, rowid, content)
+                SELECT 'delete', old.store_id, old.content || '  '
+                WHERE EXISTS (SELECT 1 FROM messages_fts_tri_docsize WHERE id=old.store_id);
+            END;""",
+            f"""CREATE TRIGGER IF NOT EXISTS msg_fts_tri_update AFTER UPDATE OF content ON messages
+                WHEN old.content {script} OR new.content {script} BEGIN
+                INSERT INTO messages_fts_tri(messages_fts_tri, rowid, content)
+                SELECT 'delete', old.store_id, old.content || '  '
+                WHERE EXISTS (SELECT 1 FROM messages_fts_tri_docsize WHERE id=old.store_id);
+                INSERT INTO messages_fts_tri(rowid, content)
+                SELECT new.store_id, new.content || '  ' WHERE new.content {script};
             END;""",
         ),
     )
@@ -1328,6 +1388,7 @@ class MessageStore:
         self._conn.commit()
         # False: a busy writer deferred stem init, so this handle reads only the plain index.
         self._stem_usable = ensure_message_stem_fts(self._conn, build_message_stem_fts_spec())
+        self._trigram_usable = ensure_message_trigram_fts(self._conn, build_message_trigram_fts_spec())
 
     def _ensure_source_column(self) -> None:
         columns = {
@@ -3500,10 +3561,11 @@ class MessageStore:
         )
 
     def _stem_state(self) -> str:
-        if not getattr(self, "_stem_usable", True):
-            return ""
+        return self._index_state("fts_stem_state") if getattr(self, "_stem_usable", True) else ""
+
+    def _index_state(self, key: str) -> str:
         try:
-            row = self._conn.execute("SELECT value FROM metadata WHERE key='fts_stem_state'").fetchone()
+            row = self._conn.execute("SELECT value FROM metadata WHERE key=?", (key,)).fetchone()
         except sqlite3.Error:
             return ""
         return str(row[0]) if row else ""
@@ -3517,10 +3579,254 @@ class MessageStore:
         not answer as complete, so the plain index answers instead."""
         if term_notes is not None:
             kwargs["term_notes"] = term_notes
+        if stemmed and kwargs.get("allow_operators") and not kwargs.get("agent_operators"):
+            results = self._search_trigrams(query, *args, **kwargs)
+            if results is not None:
+                return results
         results = self._search_fts(query, *args, stemmed=stemmed, **kwargs)
         if self._last_fts_index == "stem" and self._stem_state() != "ready":
             results = self._search_fts(query, *args, stemmed=False, **kwargs)
         return results
+
+    def _search_trigrams(self, query: str, *args: Any, **kwargs: Any) -> List[Dict[str, Any]] | None:
+        """Recall's question with Arabic, Thai, Korean, Japanese or Chinese in it, from the trigram index.
+
+        Words of another script in it are asked of the word index as well: a message holds such a word if either index
+        says so. None: not such a question, or no complete index; ``search`` goes on."""
+        pieces, pairs, words = trigram_terms(query)
+        usable = getattr(self, "_trigram_usable", True) and getattr(self, "_fts_usable", True)
+        if not (pieces or pairs) or not usable or self._index_state("fts_tri_state") != "ready":
+            return None
+        first, last, count = self._trigram_range(*args, **kwargs)
+        # Short words alone are ranked as the character scan ranks them. It finds nothing for a whole sentence.
+        by_places = not (pieces or words or any(map(is_spaced_word, pairs)) or contains_risky_fts_ascii(query))
+        like = {key: value for key, value in kwargs.items() if key not in ("allow_operators", "agent_operators")}
+        like["_include_excerpt"] = like.pop("_include_like_excerpt", False)
+        try:
+            if len(pieces) > 48:
+                pieces, pairs = self._rarest_pieces(pieces), []
+            indexed = self._index_is_quicker(pairs, count * (_SCAN_BASE + len(pieces) + len(pairs)))
+            asked = _AskedPieces([*pieces, *pairs], words if len(words) <= 48 else words[:24] + words[-24:],
+                                 first, last, indexed, by_places)
+            results = self._search_like(query, *args, _pieces=asked, **like)
+        except (sqlite3.Error, ValueError) as exc:  # ValueError: a stored text that is no text
+            if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
+                raise
+            logger.warning("Trigram index not readable, searching without it: %s", exc)
+            return None
+        if self._index_state("fts_tri_state") != "ready":
+            return None
+        self._last_fts_index = "trigram" if indexed else "plain"
+        return results
+
+    def _trigram_range(self, first_filter: str | None = None, *_: Any, session_id: str | None = None,
+                       time_from: float | None = None, time_to: float | None = None, **__: Any) -> tuple[int, int, int]:
+        """(first id, last id, how many) of the messages that a session and a time range let through; without either all.
+        Counted in the time indexes where these can, which may give a few more."""
+        if (session_id := first_filter if session_id is None else session_id) is None and time_from is None and time_to is None:
+            newest = self._conn.execute("SELECT max(store_id) FROM messages").fetchone()[0] or 0
+            return 0, newest, newest
+        has_observed_at = "observed_at" not in self._search_missing_time_columns()
+        listed = None if session_id is not None else _range_ids_sql(
+            self._conn, None, time_from, time_to, event_time=self._event_time_dates and has_observed_at)
+        each = "DISTINCT store_id"
+        if listed is None:
+            each = "*"
+            where, args = ["session_id = ?"] if session_id is not None else [], [session_id] if session_id is not None else []
+            event_time = _message_event_time_sql(enabled=self._event_time_dates, has_observed_at=has_observed_at)
+            for limit, compare in ((time_from, ">="), (time_to, "<=")):
+                if limit is not None:
+                    where.append(f"{event_time} {compare} ?")
+                    args.append(limit)
+            listed = f"SELECT store_id FROM messages WHERE {' AND '.join(where)}", args
+        count, first, last = self._conn.execute(
+            f"SELECT count({each}), min(store_id), max(store_id) FROM ({listed[0]})", listed[1]).fetchone()
+        return first or 0, last or 0, count
+
+    def _best_by_pieces(self, where: str, args: list[Any], asked: "_AskedPieces", limit: int,
+                        sort: str | None) -> dict[int, tuple[float, list[str]]]:
+        """The ``limit`` best messages: id -> (score, its pieces, the rarest first).
+
+        A piece counts once a message, and more the fewer messages hold it; or every place of it counts one point.
+        With words of another script there are two rankings, merged by place: the messages that share something of the
+        question's own script, and those that share such a word, by these first. One in English shares nothing else.
+        Rows come packed, since every single one fetched can cost a wait for Python's lock."""
+        pieces, first, last = [piece.lower() for piece in asked.pieces], asked.first, asked.last
+        held: dict[int, int] = {}  # message -> its pieces, one bit each
+        points: Counter[int] = Counter()
+        rows: list[list[Any]] = []
+
+        def read(sql: str, values: list[Any]) -> list[Any]:
+            return json.loads(self._conn.execute(f"SELECT json_group_array(json_array({sql}", values).fetchone()[0])
+
+        texts, with_word = list(pieces), Counter()
+        for word in asked.words:
+            text = word.strip('"').lower()
+            if text not in texts:
+                texts.append(text)
+            bit = 1 << texts.index(text)
+            for store_id in self._messages_with_word(word, first, last):
+                with_word[store_id] |= bit
+        if asked.indexed:
+            count = last - first + 1  # the messages between the two ids: these are looked up, whatever their dates
+            held.update(with_word)
+            for bit, piece in enumerate(pieces):
+                found = self._messages_with_piece(piece, first, last, every_place=asked.by_places)
+                if asked.by_places:
+                    points.update(found)
+                else:
+                    for store_id in found:
+                        held[store_id] = held.get(store_id, 0) | 1 << bit
+            if asked.by_places and len(pieces) == 1:
+                points.update(dict.fromkeys(self._messages_that_say_only(pieces[0]), 0.5))
+        else:
+            looks = [(1 << bit, piece, re.compile(re.escape(piece) + SPACED_WORD_END).search
+                      if len(piece) < 3 and is_spaced_word(piece) else None) for bit, piece in enumerate(pieces)]
+            letters = any(piece != piece.upper() for piece in pieces)
+            native = sum(1 << bit for bit, piece in enumerate(pieces) if TRIGRAM_SCRIPT_RE.search(piece))
+            count, seen, page = 0, first - 1, [None] * _SCAN_PAGE
+            while len(page) == _SCAN_PAGE:
+                page = read(f"""store_id, timestamp, role, content)) FROM (
+                    SELECT store_id, timestamp, role, content FROM messages
+                    WHERE store_id > ? AND store_id <= ? AND {where} ORDER BY store_id LIMIT {_SCAN_PAGE})""", [seen, last, *args])
+                for store_id, timestamp, role, content in page:
+                    text, bits = content.lower() if letters else content, 0
+                    if asked.by_places:
+                        if bits := sum(map(text.count, pieces)):
+                            points[store_id] = bits + 0.5 * (text == pieces[0] and len(pieces) == 1)
+                    else:
+                        for bit, piece, ends in looks:
+                            if piece in text and (ends is None or ends(text)):
+                                bits |= bit
+                        # The trigram index holds no message that is in other scripts altogether.
+                        if not bits & native and bits and not TRIGRAM_SCRIPT_RE.search(text):
+                            bits = 0
+                        if bits := bits | with_word[store_id]:
+                            held[store_id] = bits
+                    if bits:
+                        rows.append([store_id, timestamp, role])
+                count += len(page)
+                seen = page[-1][0] if page else seen
+
+        parts: dict[int, list[int]] = {}
+        if not asked.by_places:
+            kinds, holders = Counter(held.values()), Counter()
+            for bits, messages in kinds.items():
+                parts[bits] = [bit for bit in range(len(texts)) if bits >> bit & 1]
+                holders.update(dict.fromkeys(parts[bits], messages))
+            weight = {bit: math.log(1 + max(0, count - n + 0.5) / (n + 0.5)) for bit, n in holders.items()}
+            score = {bits: round(sum(weight[bit] for bit in parts[bits]), 9) for bits in kinds}
+            points.update({store_id: score[bits] for store_id, bits in held.items()})
+        relevance = normalize_search_sort(sort) == "relevance"
+
+        def take(ids: list[int], order: str = "") -> None:
+            rows.extend(read(f"""store_id, timestamp, role)) FROM (SELECT store_id, timestamp, role FROM messages
+                WHERE store_id IN (SELECT value FROM json_each(?)) AND {where}{order})""", [json.dumps(ids), *args]))
+
+        def best(points: dict[int, float]) -> list[int]:
+            if asked.indexed:
+                rows.clear()
+                groups: dict[float, list[int]] = {}
+                for store_id, value in points.items():
+                    groups.setdefault(value, []).append(store_id)
+                wanted: list[int] = []
+                for value in sorted(groups, reverse=True):
+                    if relevance and len(wanted) >= _SCAN_PAGE:
+                        take(wanted)
+                        wanted = []
+                    if relevance and len(rows) >= limit:
+                        break
+                    if relevance and len(groups[value]) > 10 * _SCAN_PAGE:  # so many with one score: SQLite sorts them
+                        take(wanted)
+                        wanted = []
+                        take(groups[value], f" ORDER BY {_MESSAGE_ROLE_BIAS_SQL.replace('m.', '')}, timestamp DESC, store_id DESC LIMIT {limit}")
+                    else:
+                        wanted += groups[value]
+                take(wanted)
+            return [row[0] for row in heapq.nsmallest(limit, (row for row in rows if row[0] in points), key=lambda row: (
+                *_fallback_result_sort_key({"_fallback_score": points[row[0]], "timestamp": row[1], "role": row[2]}, sort), -row[0]))]
+
+        others = sum(1 << bit for bit, text in enumerate(texts) if not TRIGRAM_SCRIPT_RE.search(text))
+        if others and not asked.by_places and normalize_search_sort(sort) != "recency":
+            by_words = {bits: round(1e6 * sum(weight[bit] for bit in parts[bits] if others >> bit & 1) + score[bits], 6)
+                        for bits in kinds if bits & others}
+            places: Counter[int] = Counter()
+            for ranking in (best({store_id: points[store_id] for store_id, bits in held.items() if bits & ~others}),
+                            best({store_id: by_words[bits] for store_id, bits in held.items() if bits & others})):
+                for place, store_id in enumerate(ranking, 1):
+                    places[store_id] += 1 / (60 + place)
+            points, order = places, [store_id for store_id, _ in places.most_common(limit)]
+        else:
+            order = best(points)
+        return {store_id: (points[store_id], pieces if asked.by_places else [
+                    texts[bit] for bit in sorted(parts[held[store_id]], key=weight.get, reverse=True)])
+                for store_id in order}
+
+    def _piece_list(self, kind: str) -> str:
+        """FTS5's list of the trigram index's pieces, ``row`` (each once) or ``instance`` (each place of each)."""
+        read_only = self._conn.execute("PRAGMA query_only").fetchone()[0]
+        try:
+            if read_only:  # it lies in this connection's own temporary space, nothing in the store
+                self._conn.execute("PRAGMA query_only=OFF")
+            self._conn.execute(f"CREATE VIRTUAL TABLE IF NOT EXISTS temp.messages_fts_tri_{kind} "
+                               f"USING fts5vocab(main, messages_fts_tri, {kind})")
+        finally:
+            if read_only:
+                self._conn.execute("PRAGMA query_only=ON")
+        return f"temp.messages_fts_tri_{kind}"
+
+    def _index_is_quicker(self, pairs: list[str], looks: int) -> bool:
+        """Whether walking over all places of these texts of up to two characters costs less than so many looks."""
+        few = looks <= _FEW_LOOKS
+        left = looks if few else looks * _WALK_PLACES
+        for pair in pairs:
+            span = pair.lower(), pair.lower() + "\U0010ffff"
+            left -= self._conn.execute(
+                f"SELECT count(*) FROM (SELECT 1 FROM {self._piece_list('instance')} WHERE term >= ? AND term <= ? LIMIT ?)"
+                if few else f"SELECT total(cnt) FROM {self._piece_list('row')} WHERE term >= ? AND term <= ?",
+                (*span, left) if few else span).fetchone()[0]
+            if left <= 0:
+                return False
+        return looks > 0
+
+    def _messages_with_piece(self, piece: str, first: int, last: int, *, every_place: bool = False) -> list[int]:
+        """The messages between two ids that hold this text, from the trigram index: each once, or once a place.
+
+        Up to two characters are the beginning of a piece. One walk over all of these takes a few milliseconds for
+        10,000 messages, asking for each of them far longer."""
+        if len(piece) > 2:
+            sql = "SELECT json_group_array(rowid) FROM messages_fts_tri WHERE messages_fts_tri MATCH ? AND rowid BETWEEN ? AND ?"
+            return json.loads(self._conn.execute(sql, (f'"{piece}"', first, last)).fetchone()[0])
+        ends = [(piece, piece + "\U0010ffff")]
+        if is_spaced_word(piece):  # with another letter behind it, it is another word
+            ends = [(term, term) for (term,) in self._conn.execute(
+                f"SELECT term FROM {self._piece_list('row')} WHERE term >= ? AND term <= ?", ends[0]) if not is_spaced_word(term[len(piece)])]
+        sql = f"""SELECT json_group_array({'' if every_place else 'DISTINCT '}doc) FROM {self._piece_list('instance')}
+            WHERE term >= ? AND term <= ? AND doc BETWEEN ? AND ?"""
+        return [store_id for span in ends for store_id in json.loads(self._conn.execute(sql, (*span, first, last)).fetchone()[0])]
+
+    def _messages_with_word(self, word: str, first: int, last: int) -> list[int]:
+        """The messages between two ids in which the word index has this word or quoted phrase, or a form of it."""
+        table = "messages_fts_stem" if self._stem_state() == "ready" else "messages_fts"
+        return json.loads(self._conn.execute(
+            f"SELECT json_group_array(rowid) FROM {table} WHERE {table} MATCH ? AND rowid BETWEEN ? AND ?",
+            (widen_cyrillic_terms(sanitize_fts5_query(word, allow_operators=True)), first, last)).fetchone()[0])
+
+    def _messages_that_say_only(self, text: str) -> list[int]:
+        """The messages that are this text and nothing else. The index knows where a message ends: two spaces follow."""
+        return [store_id for (store_id,) in self._conn.execute(
+            """SELECT fts.rowid FROM messages_fts_tri fts CROSS JOIN messages m ON m.store_id = fts.rowid
+               WHERE messages_fts_tri MATCH ? AND LOWER(m.content) = ?""", (f'"{text}  "', text))]
+
+    def _rarest_pieces(self, pieces: list[str]) -> list[str]:
+        """The 48 rarest pieces of a long question: they tell the messages apart, and hundreds of common ones would
+        not be done in time in a big store. Of a pasted text the beginning and the end count, where the question stands."""
+        messages: dict[str, int] = {}
+        for piece in dict.fromkeys(pieces[:150] + pieces[-150:]):
+            row = self._conn.execute(f"SELECT doc FROM {self._piece_list('row')} WHERE term = ?", (piece.lower(),)).fetchone()
+            if row:  # a longer word is no single piece; the word index is asked for it
+                messages[piece] = row[0]
+        return sorted(messages, key=messages.__getitem__)[:48]
 
     @_search_with_head_copy_filter
     def _search_fts(self, query: str, session_id: str | None = None,
@@ -3535,7 +3841,8 @@ class MessageStore:
                     agent_operators: bool = False,
                     stemmed: bool = False,
                     matching_names: Collection[str] | None = None,
-                    _include_like_excerpt: bool = False, _memory=None, *, hide_copies: bool = False,
+                    _include_like_excerpt: bool = False, _memory=None, *,
+                    hide_copies: bool = False,
                     hide_copies_same_observed_at: bool = False, _copy_ids=None,
                     term_notes: dict | None = None) -> List[Dict[str, Any]]:
         """FTS5 search across raw messages.
@@ -3722,7 +4029,7 @@ class MessageStore:
                 if _memory is not None and offset == 0:
                     _memory['rows'] = [dict(zip(('store_id', 'session_id', 'timestamp', 'observed_at'), r))
                                        for r in memory_rows]
-                self._last_fts_index = "stem" if fts_table == "messages_fts_stem" else "plain"
+                self._last_fts_index = {"messages_fts_stem": "stem", "messages_fts_tri": "trigram"}.get(fts_table, "plain")
                 scanned_rows += len(rows)
             except sqlite3.Error as exc:
                 if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
@@ -3766,6 +4073,10 @@ class MessageStore:
                 base_columns = _MESSAGE_SELECT_COLUMN_COUNT
                 d["search_rank"] = r[base_columns] if len(r) > base_columns else None
                 d["snippet"] = r[base_columns + 1] if len(r) > (base_columns + 1) else ""
+                if fts_table == "messages_fts_tri":
+                    # The last space is the view's own, not the message's.
+                    mark = "<<<" if d["snippet"].endswith("<<<") else ""
+                    d["snippet"] = d["snippet"].removesuffix(mark).removesuffix(" ") + mark
                 d["_directness_score"] = _message_directness_score(d.get("role"), d.get("content"), terms, phrases)
                 if apply_directness_adjustment and d["search_rank"] is not None:
                     rank_adjustment = max(float(d["_directness_score"]), 0.0)
@@ -3805,7 +4116,8 @@ class MessageStore:
                      matching_names: Collection[str] | None = None,
                      _include_excerpt: bool = False, _memory=None, hide_copies: bool = False,
                      hide_copies_same_observed_at: bool = False, _copy_ids=None,
-                     term_notes: dict | None = None) -> List[Dict[str, Any]]:
+                     term_notes: dict | None = None,
+                     _pieces: "_AskedPieces | None" = None) -> List[Dict[str, Any]]:
         # LIKE keeps every character the index cannot spell (emoji, punctuation)
         # because substring matching is the only way to find those rows.
         if _memory is not None:
@@ -3816,7 +4128,7 @@ class MessageStore:
         phrases, _ = limit_like_terms([phrase for phrase in extract_quoted_phrases(safe_query) if phrase in kept_terms])
         if skipped and term_notes is not None:
             term_notes["skipped"] = max(skipped, term_notes.get("skipped", 0))
-        if not terms:
+        if not terms and _pieces is None:
             return []
 
         missing_time_columns = (
@@ -3858,10 +4170,10 @@ class MessageStore:
             where.append(f"{event_time} <= ?")
             args.append(time_to)
         like_clauses = []
-        for term in terms:
+        for term in terms if _pieces is None else ():
             like_clauses.append("content LIKE ? ESCAPE '\\'")
             args.append(f"%{escape_like(term)}%")
-        where.append("(" + " OR ".join(like_clauses) + ")")
+        where.append("(" + (" OR ".join(like_clauses) or "1") + ")")
         if hide_copies:
             k_names, k_name_args = _matching_names_filter(matching_names, "k.")
             copy_clause, copy_args = hidden_copy_clause(
@@ -3873,6 +4185,31 @@ class MessageStore:
                 where.append(copy_clause)
                 args.extend(copy_args)
         base_args = list(args)
+        if _pieces is not None:
+            by_places = _pieces.by_places
+            best = self._best_by_pieces(
+                " AND ".join(where), args, _pieces, compute_search_candidate_cap(limit) if by_places else limit, sort)
+            found = {row[0]: row for row in self._conn.execute(
+                f"SELECT {select_columns} FROM messages WHERE store_id IN (SELECT value FROM json_each(?))", (json.dumps(list(best)),))}
+            if _copy_ids is None and any(_could_be_head_copy(row[3], row[4]) for row in found.values()):
+                raise _HeadCopySearchNeeded(session_id)
+            hits: List[Dict[str, Any]] = []
+            for store_id, (score, held) in best.items():
+                # A word that stands there in another form is shown by its beginning.
+                texts = terms if by_places else [*held, *(text[:max(3, len(text) * 2 // 3)] for text in held)]
+                snippet, start, end = build_snippet_with_span(found[store_id][4], texts)
+                hits.append({**self._row_to_dict(found[store_id]), "search_rank": -score, "snippet": snippet})
+                if _include_excerpt:
+                    hits[-1]["_like_excerpt"] = {"snippet": found[store_id][4][start:end], "content_offset": start}
+                if by_places:  # the last step of the scan below, which repeated words and JSON of a tool set back
+                    hits[-1]["_fallback_score"] = float(sum(count_term_matches(found[store_id][4], term) for term in terms))
+                    hits[-1]["search_rank"] = -hits[-1]["_fallback_score"]
+                    hits[-1]["_directness_score"] = _message_directness_score(found[store_id][3], found[store_id][4], terms, phrases)
+            if by_places:
+                hits.sort(key=lambda hit: _fallback_result_sort_key(hit, sort))
+                for hit in hits:
+                    hit.pop("_fallback_score")
+            return hits[:limit]
         normalized_sort = normalize_search_sort(sort)
         results: List[Dict[str, Any]] = []
         collapse_risky_repeats = contains_risky_fts_ascii(query)

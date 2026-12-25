@@ -40,7 +40,8 @@ RELATIONS = ("message_relations", "host_uid_bindings", "lcm_message_copy")
 CUT = ("messages", "summary_nodes", "summary_node_provenance", "message_relations", "session_lineage",
        "host_uid_bindings", "lcm_message_copy", "metadata")
 KEEP = ("lcm_migration_state", "sqlite_sequence")
-FTS = {"messages_fts": "messages", "messages_fts_stem": "messages", "nodes_fts": "summary_nodes"}
+FTS = {"messages_fts": "messages", "messages_fts_stem": "messages", "messages_fts_tri": "messages_tri_text",
+       "nodes_fts": "summary_nodes"}
 DROP = (
     "lcm_lifecycle_state", "ledger_meta", "occurrence_bindings", "ledger_emissions", "stamp_observations",
     "ingest_views", "lineage_marks", "capture_events", "lcm_rollups", "lcm_rollup_sources",

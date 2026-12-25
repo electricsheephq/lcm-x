@@ -658,6 +658,7 @@ def test_recall_or_cjk_keeps_existing_like_route(recall_engine, monkeypatch):
     from hermes_lcm.search_query import build_recall_or_query
 
     target = recall_engine._store.append("cjk", {"role": "user", "content": "launch 東京"})
+    recall_engine._store._trigram_usable = False  # an SQLite before 3.34, or an index not ready yet
     original = recall_engine._store._search_like
     like_queries = []
 

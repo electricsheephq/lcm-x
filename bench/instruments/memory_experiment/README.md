@@ -100,7 +100,7 @@ scratch folder lies under it): an existence test only, nothing is opened (`exact
 - Store order is taken as the order of writing: the product only ever adds rows with higher ids.
 - A saved result's owner session and metadata merged into it after T are today's; files found only by call id
   (no message names them) are not copied.
-- The new store's own keys (`schema_version`, `fts_stem_state`, `fts_integrity_checked_at:*`) carry build time.
+- The new store's own keys (`schema_version`, `fts_stem_state`, `fts_tri_state`, `fts_integrity_checked_at:*`) carry build time.
 
 ## Clocks on the reading path (found in stage 1; what stage 2 does with each is in its section)
 

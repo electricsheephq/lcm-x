@@ -44,6 +44,7 @@ from .db_bootstrap import (
     join_background_integrity_scans,
     dispatch_background_stem_backfill,
     stem_index_status as stem_index_status,
+    trigram_supported,
     load_integrity_failed as load_integrity_failed,
     remediate_interim_schema_stamp,
     repair_external_content_fts,
@@ -93,7 +94,7 @@ from .rollup_store import RollupStore
 from .sqlite_util import _sqlite_savepoint
 from .sidecar_ingest import SIDECAR_SESSION_PREFIX
 from .session_patterns import build_session_match_keys, matches_session_pattern
-from .store import build_message_fts_spec, build_message_stem_fts_spec, delete_chunk_inflight, delete_host_uid_bindings, delete_ingest_ledger_rows, delete_message_copy_marks, delete_message_relations, delete_session_lineage, \
+from .store import build_message_fts_spec, build_message_stem_fts_spec, build_message_trigram_fts_spec, delete_chunk_inflight, delete_host_uid_bindings, delete_ingest_ledger_rows, delete_message_copy_marks, delete_message_relations, delete_session_lineage, \
     run_session_purges, RecordsFormatError
 from .store import ensure_event_time_index
 from .survival_fit import SURVIVAL_FIT_COUNTER_KEY as SURVIVAL_FIT_COUNTER_KEY, survival_counter_store_key as survival_counter_store_key
@@ -994,10 +995,11 @@ def _doctor_repair_apply_text(engine) -> str:
     # mid-flight can error out (or re-check) after the repair commits and re-write
     # a fresh fts_integrity_failed marker, reproducing F1's stuck false-positive
     # via a race (F3).
-    join_background_integrity_scans()
+    join_background_integrity_scans(but="messages_fts_tri")  # its filling takes long and minds a repair itself
 
     store = engine._store
     conn = store.connection
+    optional = [build_message_stem_fts_spec(), *([build_message_trigram_fts_spec()] if trigram_supported() else [])]
     try:
         # #2345: the store write lock keeps a concurrent foreground ingest on this
         # shared connection out of these transactions. The FTS helpers own their
@@ -1006,10 +1008,12 @@ def _doctor_repair_apply_text(engine) -> str:
             messages_result = repair_external_content_fts(conn, build_message_fts_spec())
             nodes_result = repair_external_content_fts(conn, build_nodes_fts_spec())
             with store.atomic(immediate=True):
-                _create_stem_fts(conn, build_message_stem_fts_spec())
-                conn.executemany("INSERT OR REPLACE INTO metadata(key, value) VALUES(?, ?)",
-                                 [("fts_stem_state", "backfilling"), ("fts_stem_reset", "1")])
-        dispatch_background_stem_backfill(conn, build_message_stem_fts_spec())
+                for spec in optional:
+                    _create_stem_fts(conn, spec)
+                    conn.executemany("INSERT OR REPLACE INTO metadata(key, value) VALUES(?, ?)",
+                                     [(f"{spec.state_key}_state", "backfilling"), (f"{spec.state_key}_reset", "1")])
+        for spec in optional:
+            dispatch_background_stem_backfill(conn, spec)
     except sqlite3.Error as exc:
         return "\n".join([
             "LCM doctor repair apply",
@@ -1083,7 +1087,7 @@ def _doctor_repair_level3_text(engine) -> str:
 
 def _doctor_repair_level3_apply_text(engine) -> str:
     """Report in-place repair outcomes, totals, and a second scan."""
-    join_background_integrity_scans()
+    join_background_integrity_scans(but="messages_fts_tri")  # its filling takes long and minds a repair itself
     result = repair_level3_fragments(engine)
     lines = ["LCM doctor repair level3 apply", f"status: {result['status']}"]
     if result["reason"]:

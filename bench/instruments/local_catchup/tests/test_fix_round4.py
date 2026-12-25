@@ -189,7 +189,7 @@ def test_corpus_reuses_reader_and_preserves_bytes(tmp_path, monkeypatch):
     manifest["preimage"].pop("provenance", None)
     manifest.pop("expected_metadata", None)
     assert hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest() == (
-        "d9da4afa574e7c3421dee29480c4cc87c6410d26556149e9b1c37b47ceb81683")
+        "8abbcdd4f39b24a591e1473b999e9d5055fa67aa176a34e729a11ef7bf739a81")
     # Normalize only setup clocks; compare canonical schema/row bytes (page counters vary).
     with sqlite3.connect(db) as c:
         c.execute("UPDATE lcm_embedding_profile SET registered_at='fixture-clock'")
@@ -199,6 +199,7 @@ def test_corpus_reuses_reader_and_preserves_bytes(tmp_path, monkeypatch):
         snapshot = canonical_store_snapshot(c)
     # #1748 added gap-fill invalidation triggers, first in 34cc7a53f58f,
     # extended in 04b38508e2bb, f84f849e63cb and 1eb0620a917d. Row bytes did not change.
+    # The trigram index added its table, view, triggers, state and migration step; no other row changed.
     golden = json.loads(Path(__file__).with_name("local_catchup_store_golden.json").read_text())
     assert snapshot == golden, "Canonical store changed:\n" + store_changes(golden, snapshot)
     assert len(reads) <= 2, "one read connection for the build plus the preimage read"

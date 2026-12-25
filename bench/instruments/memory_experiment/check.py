@@ -218,7 +218,7 @@ def marker_hits(db, payloads, words):
                 folded = value.decode("utf-8", errors="replace").casefold()
                 hits |= {(i, "a table") for i, word in enumerate(words) if word.casefold() in folded}
         for i, word in enumerate(words):
-            hits |= {(i, "a word index") for name in ("messages_fts", "messages_fts_stem", "nodes_fts") if
+            hits |= {(i, "a word index") for name in ("messages_fts", "messages_fts_stem", "messages_fts_tri", "nodes_fts") if
                      conn.execute(f"SELECT 1 FROM {name} WHERE {name} MATCH ? LIMIT 1", ('"' + word.replace('"', '""') + '"',)).fetchone()}
     hits |= {(i, "the store's bytes") for i in contains(db, words)}
     files = sorted(payloads.iterdir()) if payloads.is_dir() else []

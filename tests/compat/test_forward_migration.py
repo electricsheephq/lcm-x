@@ -104,6 +104,8 @@ def snapshot(directory, before_columns=None, *, source_reader):
                 step = columns.index("step_name")
                 rows = [row for row in rows if row[step] != "ingest_ledger_v1"]
             if table == "metadata":
+                if before_columns is not None and ("fts_tri_state", "backfilling") in rows:
+                    rows.remove(("fts_tri_state", "backfilling"))  # a newer index than any source here
                 markers = [row for row in rows if row[0] == "fts_stem_state"]
                 if source_reader == PREVIOUS_GA:
                     assert markers == [("fts_stem_state", "ready")]

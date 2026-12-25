@@ -39,6 +39,15 @@ EVENT_SPAN_INDEX = (
     'CREATE INDEX idx_nodes_session_event_latest ON summary_nodes(session_id, event_latest_at)',
 )
 
+# The trigram index (exact definitions: SCHEMA_HASHES in test_message_origin_migration.py), its state and its marker.
+TRIGRAM_OBJECTS = {
+    *(('table', 'messages_fts_tri' + part, 'messages_fts_tri' + part)
+      for part in ('', '_config', '_data', '_docsize', '_idx')),
+    *(('trigger', 'msg_fts_tri_' + event, 'messages') for event in ('delete', 'insert', 'update')),
+    ('view', 'messages_tri_text', 'messages_tri_text'),
+}
+TRIGRAM_ROWS = {'metadata': ('fts_tri_state', 'ready'), 'lcm_migration_state': ('fts_tri_v1',)}
+
 
 def _b64(n):
     return base64.b64encode(bytes((i * 37 + 11) % 256 for i in range(n))).decode("ascii")
@@ -299,6 +308,20 @@ def _schema_matches(main, candidate):
     return True
 
 
+def _without_trigram_index(main, candidate):
+    """The candidate without the index that ``main`` lacks: all its objects and rows, or none is taken away."""
+    schema, tables = dict(candidate['schema']), dict(candidate['tables'])
+    for path, observed in schema.items():
+        added = {obj[:3] for obj in observed} & TRIGRAM_OBJECTS
+        if added != TRIGRAM_OBJECTS or added & {obj[:3] for obj in main['schema'].get(path, ())}:
+            continue
+        schema[path] = [obj for obj in observed if obj[:3] not in added]
+        if path in tables:
+            tables[path] = {name: (columns, [row for row in rows if TRIGRAM_ROWS.get(name) != row[:len(TRIGRAM_ROWS.get(name, ()))]])
+                            for name, (columns, rows) in tables[path].items() if ('table', name, name) not in added}
+    return dict(candidate, schema=schema, tables=tables)
+
+
 def _without_null_event_spans(baseline, observed):
     result = observed.copy()
     for path, before in baseline.items():
@@ -313,6 +336,7 @@ def _without_null_event_spans(baseline, observed):
 
 
 def judge(main, candidate, stage, *, case=None, mode=None, seen=None):
+    candidate = _without_trigram_index(main, candidate)
     for key in ('canonical', 'schema', 'tables', 'payload', 'pending', 'ledger', 'lifecycle'):
         if key == 'schema':
             assert _schema_matches(main[key], candidate[key]), f'{stage}: schema changed'
