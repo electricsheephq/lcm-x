@@ -19,6 +19,7 @@ import pytest
 from hermes_lcm import engine as engine_module, host_uid_emit, message_content, reconcile, sender_capture, survival_fit
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
+from hermes_lcm.store import MessageStore
 from hermes_lcm.tokens import count_messages_tokens
 
 from tests import test_issue_534_recovery_descriptors as recovery
@@ -1068,3 +1069,19 @@ def test_a_row_that_is_stored_as_it_is_shown_is_not_looked_into(tmp_path, monkey
         assert read_by(engine, sent := stamped(rows)) is sent and failed == [] and message_content._host_time == ()
         monkeypatch.setitem(sys.modules, "hermes_time", None)
         assert read_by(engine, sent) is sent
+
+
+@pytest.mark.parametrize("made_before", [True, False], ids=["index there", "no index yet"])
+def test_the_first_lookup_of_a_process_goes_by_the_clock_when_the_index_is_there(tmp_path, made_before):
+    """An index made by an earlier process is used at once, not only after this process has made sure of the schema."""
+    first = MessageStore(tmp_path / "lcm.db")
+    if made_before:
+        first._ensure_identity_anchor_schema()
+    first.close()
+    store, statements = MessageStore(tmp_path / "lcm.db"), []
+    store._conn.set_trace_callback(statements.append)
+    assert store.find_user_texts_at("conversation", "session", [1.0]) == {}
+    looked = [sql for sql in statements if "INDEXED BY" in sql]
+    store.close()
+    assert len(looked) == 1
+    assert ("idx_msg_conversation_observed" if made_before else "idx_msg_session") in looked[0]

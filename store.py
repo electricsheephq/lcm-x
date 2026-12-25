@@ -2568,18 +2568,25 @@ class MessageStore:
     def find_user_texts_at(self, conversation_id: str, session_id: str, observed_ats: List[float]) -> Dict[float, List[str]]:
         """``{observed_at: [text, ...]}`` of the session's user rows whose own host clock is one of ``observed_ats``, in
         store order. Waits for an open ingest of another thread: a row it takes back was never there. Goes by the clock when
-        the index for it is known to be there (made for the identity anchor, on first use), else by the session."""
-        index = "conversation_observed" if getattr(self, "_identity_anchor_schema_ready", False) else "session"
+        the index for it is there (made for the identity anchor, on first use, maybe by an earlier process), else by the
+        session."""
         found: Dict[float, List[str]] = {}
         values = sorted(set(observed_ats))
         with self._write_lock:
             for start in range(0, len(values), 500):
                 chunk = values[start:start + 500]
-                for observed_at, text in self._conn.execute(
-                    f"SELECT observed_at, content FROM messages INDEXED BY idx_msg_{index} WHERE conversation_id IN (?, '') "
-                    f"AND session_id = ? AND role = 'user' AND observed_at IN ({','.join('?' * len(chunk))}) ORDER BY store_id",
-                    [_normalize_conversation_id_value(conversation_id), session_id, *chunk],
-                ):
+                params = [_normalize_conversation_id_value(conversation_id), session_id, *chunk]
+                sql = (
+                    "SELECT observed_at, content FROM messages INDEXED BY {} WHERE conversation_id IN (?, '') "
+                    f"AND session_id = ? AND role = 'user' AND observed_at IN ({','.join('?' * len(chunk))}) ORDER BY store_id"
+                )
+                try:
+                    rows = self._conn.execute(sql.format("idx_msg_conversation_observed"), params)
+                except sqlite3.OperationalError as exc:  # not made yet: a statement that names it is not prepared
+                    if "no such index" not in str(exc):
+                        raise
+                    rows = self._conn.execute(sql.format("idx_msg_session"), params)
+                for observed_at, text in rows:
                     found.setdefault(observed_at, []).append(text or "")
         return found
 
