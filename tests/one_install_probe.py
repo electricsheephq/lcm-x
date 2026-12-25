@@ -2,8 +2,9 @@
 
 Hermes loads the plugin, builds its agents, runs the turns and the tools and keeps its own database. Three things are made
 up: the chat, the clock, and what lies behind the network. The chat model is a script. The summary model forgets
-everything on purpose, so an answer can only come from the stored messages. The model for search by meaning knows a few
-words that mean the same (``fastembed`` below), so this shows that the way is connected, not how good a real model is.
+everything on purpose, so an answer can only come from the stored messages. The model for search by meaning (``fastembed``
+below) puts texts near each other that share words, as a real one does, and knows two groups of words that mean the same.
+So this shows that the way is connected, not how good a real model is.
 """
 from __future__ import annotations
 
@@ -20,6 +21,7 @@ import sqlite3
 import sys
 import time
 import types
+import zlib
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -33,6 +35,7 @@ VET = "The vet says Bruno may only have boiled rice and chicken for the next ten
 VALVE = "valve 7731 pressure 4.2 bar, checked by hand"
 SMALL_TALK = ((CHAT, "A", 45), (CHAT, "B", 2), (OTHER, "C", 30), (CHAT, "D", 1))  # chat, name, turns
 SECRET_LINE = 2_345  # of 4,000: far from the start and the end that Hermes and LCM-X show
+FURTHER_ON = "valve 7751 pressure 3.9 bar"  # twenty lines below: no search result shows it, only the opened output
 WORDS = ("amber", "birch", "cedar", "delta", "elm", "fjord", "gravel", "heather", "island", "juniper", "kettle", "linen",
          "marble", "nutmeg", "orchard", "pebble", "quartz", "ribbon", "saddle", "timber", "umber", "velvet", "willow")
 
@@ -71,7 +74,7 @@ def start_clock(at: float) -> None:
 
 
 def install_word_model() -> None:
-    """``fastembed`` as the companion plugin installs it, with a model that knows two groups of words."""
+    """``fastembed`` as the companion plugin installs it: every word has a place of its own, two groups share one."""
     groups = [{"dog", "vet", "bruno", "puppy", "pet"}, {"eat", "food", "feed", "diet", "meal", "rice", "chicken"}]
 
     class TextEmbedding:
@@ -82,9 +85,9 @@ def install_word_model() -> None:
             out = []
             for text in texts:
                 words = [word.strip(".,:;?!'\"").lower() for word in str(text).split()]
-                vector = [float(sum(word in group for word in words)) for group in groups] + [0.0] * 14
+                vector = [float(sum(word in group for word in words)) for group in groups] + [0.0] * 382
                 for word in words:
-                    vector[2 + sum(map(ord, word)) % 14] += 0.02
+                    vector[2 + zlib.crc32(word.encode()) % 382] += 0.5
                 size = sum(value * value for value in vector) ** 0.5 or 1.0
                 out.append([value / size for value in vector])
             return out
@@ -195,13 +198,16 @@ class Life:
             return {"not json": given}
 
     def vectors_ready(self, seconds: float = 40.0) -> bool:
-        """The person comes back days later: by then the background has read every message for the search by meaning."""
+        """The person comes back later: by then the background has read every message for the search by meaning, and its
+        last pass has noted that nothing remains (LCM-X goes by that note, not by the messages)."""
         until = time.monotonic() + seconds
         while time.monotonic() < until:
             with contextlib.closing(sqlite3.connect(self.home / "lcm.db")) as db, contextlib.suppress(sqlite3.OperationalError):
                 if not db.execute("SELECT 1 FROM messages m WHERE role IN ('user', 'assistant') AND trim(content) != '' AND NOT "
                                   "EXISTS (SELECT 1 FROM lcm_chunk_meta c WHERE c.store_id = m.store_id) LIMIT 1").fetchone():
-                    return True
+                    notes = db.execute("SELECT value FROM metadata WHERE key LIKE 'embedding_catchup:%'").fetchall()
+                    if notes and not any(json.loads(note).get("remaining") for note, in notes):
+                        return True
             time.sleep(0.25)
         return False
 
@@ -250,13 +256,17 @@ def last_day(life: Life) -> dict[str, Any]:
         "decision": life.ask("Where is the summer party?", "lcm_recall", query="Where is the summer party?"),
         "output": life.ask("What was the pressure of valve 7731?", "lcm_grep", query="valve 7731 pressure", session_scope="all"),
     }
-    ref = next((hit["externalized_ref"] for hit in answers["output"].get("results") or [] if hit.get("externalized_ref")), None)
-    if ref:
-        answers["output opened"] = life.ask("Open it, please.", "lcm_expand", externalized_ref=ref, session_id=CHAT)
+    saved = next((hit for hit in answers["output"].get("results") or [] if hit.get("type") == "externalized"), None)
+    if saved:
+        answers["output opened"] = life.ask("Open it there, please.", "lcm_expand", externalized_ref=saved["ref"],
+                                            session_id=saved.get("session_id") or CHAT, content_offset=saved["byte_position"])
+    ready = life.vectors_ready()
+    answers["meaning later"] = life.ask("Once more: what food is allowed for our dog?", "lcm_recall",
+                                        query="What food is allowed for our dog?")
     life.leave()
     with sqlite3.connect(life.home / "lcm.db") as db:
         rows = db.execute("SELECT session_id, role, content FROM messages ORDER BY store_id").fetchall()
-    return {"answers": answers, "rows": rows}
+    return {"answers": answers, "rows": rows, "vectors": ready}
 
 
 def main() -> None:
