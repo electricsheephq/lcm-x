@@ -306,7 +306,8 @@ def local_index_note(engine: Any, conn: sqlite3.Connection, chunk_profile: Any) 
     elif chunk_profile is None or embedding_provider_id(str(chunk_profile["provider"])) != "fastembed":
         return ""
     elif chunk_profile["model_name"] != model:
-        what = f"the store's vectors are from {chunk_profile['model_name']}, this process is set to {model}"
+        what = f"the store's vectors are from {chunk_profile['model_name']}, this process " + (
+            f"is set to {model}" if str(config.embedding_model or "").strip() else "names no model; set LCM_EMBEDDING_MODEL")
     else:
         provider = SimpleNamespace(provider_id="fastembed", model_id=model, identity_revision_suffix="")
         waiting = [task for task in ("chunk", "summary") if tools._recall_catchup_reason(engine, provider, task)]

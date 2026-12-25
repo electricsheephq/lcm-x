@@ -187,4 +187,5 @@ def test_a_process_that_names_no_model_replaces_none(store, monkeypatch):
     process(monkeypatch)
     use(store, "")
     assert run(store) == f"profile_held:{SECOND}"
+    assert "names no model; set LCM_EMBEDDING_MODEL" in index_line(store)[0]
     assert active(store) == {SECOND}

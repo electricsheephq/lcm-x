@@ -4287,7 +4287,8 @@ def _lcm_recall_catchup_reason(engine, provider, task: str) -> str | None:
                 return f"store's profile belongs to {held[0]}"
             active = conn.execute(
                 "SELECT model_name FROM lcm_embedding_profile WHERE active=1 AND archived_at IS NULL "
-                "AND replace(task, '+prefix', '')=? AND lower(provider)='fastembed' LIMIT 1", (task,)).fetchone()
+                "AND replace(task, '+prefix', '')=? AND lower(provider)='fastembed' "
+                "ORDER BY registered_at DESC, identity_hash DESC LIMIT 1", (task,)).fetchone()
             if embedding_provider_id(provider.provider_id) == "fastembed" and active and active[0] != str(provider.model_id).strip():
                 # An index that is no longer the active one gets no new rows, however complete it was.
                 return f"{task} semantic index belongs to the model {active[0]}"
