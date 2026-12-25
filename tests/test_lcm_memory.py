@@ -821,7 +821,7 @@ def test_equal_forms_preserve_base_counts_order_and_unaffected_aggregates(tmp_pa
             assert [s for s in statements if s in ('BEGIN', 'COMMIT')] == ['BEGIN', 'COMMIT']
             statements = [s for s in statements if s.lstrip().upper().startswith(('SELECT', 'WITH'))]
             assert len(statements) == (4 if case == 0 else 3)
-            assert sum('json_each' in q for q in statements) == 1
+            assert sum("kind='carried_stamp'" in q and 'json_each' in q for q in statements) == 1
             assert sum('sqlite_master' in q for q in statements) == (case == 0)
             actual_ids = [m['store_id'] for s in card['sessions'] for m in s['snippets']]
             assert actual_ids == ids

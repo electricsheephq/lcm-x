@@ -218,13 +218,18 @@ def test_the_kept_place_survives_the_same_question_asked_again_and_again(engine)
     engine.on_session_start("now", conversation_id="now", context_length=200_000)
     engine._store.append_batch("now", [{"role": "user", "content": f"The valve number {number}."} for number in range(12)])
     engine._store.append("now", {"role": "tool", "tool_name": "lcm_grep", "content": json.dumps(
-        {"query": "error", "results": [{"type": "externalized", "snippet": "error: zirconium valve failed"}]})})
+        {"query": "error", "results": [{"type": "externalized", "snippet": "error: >>>zirconium<<< >>>valve<<< failed"}]})})
     for number in range(9):  # with ten newer answers to the same question the first try's page ends before it
         answer = engine.handle_tool_call("lcm_grep", {"query": "zirconium valve", **({"sort": "recency"} if number % 2 else {})})
         results = json.loads(answer)["results"]
         assert len(results) == 10 and "valve" in results[0]["snippet"], number
         assert "zirconium" in engine._store.get(results[-1]["store_id"])["content"], number
         engine._store.append("now", {"role": "tool", "tool_name": "lcm_grep", "content": answer})
+    engine._store.append("now", {"role": "tool", "tool_name": "lcm_expand_query", "content": json.dumps(
+        {"prompt": "zirconium valve failed", "answer": "Nothing was found."})})
+    for question in ("zirconium valve failed", '"zirconium valve" failed'):
+        rows = [engine._store.get(hit["store_id"]) for hit in ask(engine, "lcm_grep", question)]
+        assert any(row["tool_name"] == "lcm_grep" and "failed" in row["content"] for row in rows), question
 
 
 def test_an_id_that_only_an_own_answer_holds_is_searched_in_its_words(engine):
