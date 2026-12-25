@@ -189,9 +189,10 @@ def _combined_result_sort_key(result: dict[str, Any], sort: str) -> tuple:
 def _found_every_word(answer: str, operands: list[str]) -> bool:
     """Whether an own answer holds the words, or other forms of them, in what it found, not only in the question it repeats."""
     found = re.sub(r'(?:query|prompt)\\*": \\*".*?\\*"[,}]|names_searched\\*": \[.*?\\*"\]|>>>|<<<', "", answer)
-    if start := re.match(r'[^{]*\{\s*"\w+":\s*(?:"\{\s*(\\+)")?', answer):
+    if start := re.match(r'[^{]*\{\s*"(?:(?:query|prompt)"|\w+":\s*(?:"\{\s*(\\+)")?)', answer):
         # The names of the answer's own fields (session_id, limit) are no find. Inside a wrapper ({"result": "{...}"}) they have
         # a backslash; a word in quotes in the text that was found always has more of them. An answer with another start is left as it is.
+        # A question that is JSON itself ({"query": "{...}"}) is no wrapper.
         level = re.escape(start[1] or "")
         found = re.sub(rf'(?<!\\){level}"\w+{level}":', " ", found)
     found += " " + re.sub(r"\\+[nrt]", " ", found)  # inside JSON a line break would become part of the next word
