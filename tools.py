@@ -1273,7 +1273,7 @@ _PAYLOAD_SESSION_ID = re.compile(rb'"session_id"\s*:\s*("(?:[^"\\]|\\.)*")')
 def _payload_first_look(path: Path, words: list[bytes], deadline: float, wanted) -> str:
     """First look at one saved output of any chat (#3661), at a small part of the cost of parsing it.
 
-    "other" when it names only chats that are not ``wanted``; "parse" when every one of ``words`` stands in its bytes;
+    "other" when it names only chats that are not ``wanted`` (``None``: every chat is); "parse" when every one of ``words`` stands in its bytes;
     "skip" when one is missing; "cut" when one is missing and the file goes on past the size cap; "time" at the
     deadline. ``words`` are lower-case ASCII letters and digits, which JSON never escapes, so a file without one of
     them cannot match; a file with one of the letters of ``_ASCII_CASE_FOLDS`` is parsed, because the match takes them
@@ -1291,7 +1291,8 @@ def _payload_first_look(path: Path, words: list[bytes], deadline: float, wanted)
                 data += part
                 if len(data) == len(part):
                     # LCM writes the owner before the content; a header that says anything unusual is left to the parser.
-                    owners = _PAYLOAD_SESSION_ID.findall(part[:_LCM_GREP_EXTERNALIZED_METADATA_READ_BYTES].split(b'"content":')[0])
+                    owners = [] if wanted is None else _PAYLOAD_SESSION_ID.findall(
+                        part[:_LCM_GREP_EXTERNALIZED_METADATA_READ_BYTES].split(b'"content":')[0])
                     if owners and not any(wanted(json.loads(owner)) for owner in owners):
                         return "other"
                     if not words:
@@ -1878,7 +1879,8 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                     break
             elif wide_payloads:
                 look = "time" if time.monotonic() >= payload_deadline else "parse" if externalized_refs is not None else (
-                    _payload_first_look(storage_dir / ref, first_look, payload_deadline, may_hold))
+                    _payload_first_look(storage_dir / ref, first_look, payload_deadline,
+                                        None if session_scope == "all" and not excluded_session_ids else may_hold))
                 if look == "time":
                     partial_reasons.append("time_cap")
                     break
@@ -3049,6 +3051,9 @@ def _lcm_grep_add_saved_outputs(payload: dict[str, Any], args: dict[str, Any], *
     files, limit = found.get("results") or [], payload["limit"]
     # The files hold every word and the messages do not, so they come first, but take at most three places from them.
     files = files[:max(limit - len(messages), min(3, limit))]
+    if files and not messages:  # nothing here comes from the any-term retry
+        payload.pop("retried", None)
+        payload["sort"] = found["sort"]
     payload["results"] = files + messages[:limit - len(files)]
     payload["total_results"] += found.get("total_results", 0)
     payload["content_scope"] = "both"
