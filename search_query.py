@@ -446,8 +446,7 @@ def trigram_terms(match: str) -> tuple[list[str], list[str], list[str]]:
         if spaced and not requires_like_fallback(text, f'"{text}"'):
             words.append(f'"{text}"' if text != term or text in _BOOLEAN_OPERATORS else text)
         if len(text) < 3:
-            if len(text) == 2 or native and not is_spaced_word(text):
-                pairs.append(text)
+            pairs.append(text)
         elif not native or text != term:
             pieces.append(text)
         else:

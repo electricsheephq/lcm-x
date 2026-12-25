@@ -265,7 +265,7 @@ def test_the_parts_of_a_question():
     assert trigram_terms('"旧服务器"') == (["旧服务器"], [], [])
     assert trigram_terms("재시작했나요") == (["재시작", "시작했", "작했나", "했나요"], ["재시", "시작", "작했", "했나", "나요"], [])
     assert trigram_terms("しました")[1] == []  # two hiragana are an ending, not a word
-    assert trigram_terms("PR OR 进度 OR 3月 OR 5") == ([], ["PR", "进度", "3月"], ["PR", "5"])
+    assert trigram_terms("PR OR 进度 OR 3月 OR 5") == ([], ["PR", "进度", "3月", "5"], ["PR", "5"])
     assert trigram_terms('"error 500" OR 出现 OR NOT') == (["error 500", "NOT"], ["出现"], ['"error 500"', '"NOT"'])
     assert trigram_terms("ＡＰＩ OR 密钥") == (["ＡＰＩ"], ["密钥"], [])  # the word index would scan every message
     assert trigram_terms(" OR ".join([f"词{i}" for i in range(257)])) == ([], [], [])  # the scan says what it skips
@@ -465,7 +465,7 @@ def test_the_scan_reads_its_messages_in_packed_pages(many, monkeypatch):
 def test_no_part_of_a_question_falls_back_to_the_scan(engine, monkeypatch, caplog, question):
     fill(engine._store, "NOT NULL 约束要加在邮箱列，ＡＰＩ密钥放在保险箱", "天气很好")
     real = MessageStore._search_like
-    monkeypatch.setattr(MessageStore, "_search_like", lambda *a, **k: real(*a, **k) if k["_pieces"][3] else pytest.fail("read every message"))
+    monkeypatch.setattr(MessageStore, "_search_like", lambda *a, **k: real(*a, **k) if k["_pieces"].indexed else pytest.fail("read every message"))
     assert len(recall(engine, question)[0]) == 1
     assert not [record for record in caplog.records if "FTS message search failed" in record.message]
 
@@ -501,9 +501,66 @@ def test_the_shown_text_stands_around_the_rarest_piece(engine, way):
     assert text[excerpt["content_offset"]:].startswith(excerpt["snippet"]) and excerpt["snippet"] in hit["snippet"]
 
 
-def test_the_place_in_each_ranking_counts(engine):
+@pytest.mark.parametrize(("question", "text", "native"), [
+    ("Postgres 密码", "Postgres数据库的密码是长颈鹿", "密码"), ("Grafana 비밀번호", "Grafana비밀번호는 기린이야", "비밀번호"),
+    ("Docker 設定ファイル", "Docker用の設定ファイルは二階", "設定ファイル")])
+def test_a_name_written_together_with_the_next_word_counts(engine, way, question, text, native):
+    """The word index does not see the name there; both indexes together do."""
+    name = question.split()[0]
+    fill(engine._store, text, *[f"We upgraded {name} again, part {n}" for n in range(20)], *[f"{name} {n}: 天气 날씨" for n in range(20)],
+         *[f"{native}{n}" for n in range(10)])
+    hits = ids(engine._store, question.replace(" ", " OR "))
+    assert hits[0] == 1 and len(hits) == 20 and engine._store._last_fts_index == way
+    assert set(ids(engine._store, question.replace(" ", " OR "), limit=60)) == set(range(1, 52))
+
+
+def test_the_place_in_each_ranking_counts(engine, way):
     fill(engine._store, "服务器", "服务器", "a server")
     assert ids(engine._store, "server OR 服务器") == [2, 3, 1]  # the first of either ranking before the second of one
+
+
+def test_an_english_message_that_shares_only_the_name_is_found(engine, way):
+    """Fifty messages share four pieces of the question with it, and one word is all that the right one has."""
+    fill(engine._store, "Toyota failed the inspection", *[f"どうして車検に通らなかったの{n}" for n in range(50)])
+    assert 1 in ids(engine._store, "Toyota OR どうして車検に通らなかったの", limit=8)[:2] and engine._store._last_fts_index == way
+
+
+def test_a_word_of_another_script_is_found_in_its_other_forms(engine, way):
+    fill(engine._store, "she visited 大阪", "visiting friends", "大阪城", "серверами", "nothing")
+    assert set(ids(engine._store, "visit OR 大阪城")) == {1, 2, 3} and ids(engine._store, "сервер OR 猫咪") == [4]
+
+
+def test_a_word_in_another_form_is_shown(engine, way):
+    fill(engine._store, "nothing to see here. " * 20 + "She was visiting Osaka.")
+    assert "visiting Osaka" in engine._store.search("visited OR 大阪", **ASK)[0]["snippet"]
+
+
+def test_a_lone_digit_or_letter_counts_at_the_beginning_of_a_word(engine, way):
+    fill(engine._store, "一共5台机器", "一共55台机器", "一共x5y台", "他在学C#", "Carl在学习", "二〇二六")
+    assert ids(engine._store, "重做 OR 5") == [2, 1] and ids(engine._store, "〇 OR 重做") == [6]
+    assert ids(engine._store, "C OR 教程") == [4] and engine._store._last_fts_index == way
+
+
+def test_messages_of_another_day_between_two_ids_do_not_change_what_is_rare(engine, way):
+    """An import lies between the first and the last message of the day, and holds a word more often than the day has messages."""
+    rows = [{"role": "user", "content": "服务器和天气很好", "timestamp": 1_750_000_000.0}, *[{"role": "user", "content": f"天气很好{n}", "timestamp": 1_740_000_000.0} for n in range(300)],
+            {"role": "user", "content": "服务器", "timestamp": 1_750_000_001.0}, *[{"role": "user", "content": f"天气很好{n}", "timestamp": 1_750_000_002.0} for n in range(20)]]
+    engine._store.append_batch("earlier", rows, [9] * len(rows))
+    assert ids(engine._store, "服务器 OR 天气很好", time_from=1_750_000_000.0)[0] == 1 and engine._store._last_fts_index == way
+
+
+def test_a_message_that_is_only_the_question_comes_first_among_equals(engine, way):
+    rows = [{"role": role, "content": text, "timestamp": 1_750_000_000.0} for role, text in [("tool", "小明"), *[("tool", '{"a": "小明"}')] * 600]]
+    engine._store.append_batch("earlier", rows, [9] * len(rows))
+    engine._store.connection.execute("UPDATE messages SET timestamp = 1750000000")
+    assert ids(engine._store, "小明", limit=3) == [1, 601, 600] and engine._store._last_fts_index == way
+
+
+def test_a_text_that_is_no_text_leaves_the_question_to_the_old_search(engine, monkeypatch):
+    fill(engine._store, "服务器在大阪", "bad")
+    engine._store.connection.execute("UPDATE messages SET content = CAST(x'E69CFF' AS TEXT) WHERE store_id = 2")
+    monkeypatch.setattr(MessageStore, "_index_is_quicker", lambda *a: False)
+    assert ids(engine._store, "服务器") == [1]
 
 
 def test_a_quoted_phrase_minds_no_comma_between_whole_words(engine):
@@ -544,6 +601,9 @@ def test_the_read_only_reader_uses_a_ready_index_only(engine):
             return reading._store._last_fts_index
 
     assert index() == "trigram"
+    conn.execute("PRAGMA query_only=ON")  # as for the reads of a running engine: it stays on
+    assert engine._store._piece_list("row") and conn.execute("PRAGMA query_only").fetchone()[0] == 1
+    conn.execute("PRAGMA query_only=OFF")
     conn.execute("DROP TRIGGER msg_fts_tri_insert")  # the state still says ready
     conn.commit()
     assert index() == "plain"
