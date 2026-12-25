@@ -79,7 +79,7 @@ def load(db_path, conversation_id: str) -> tuple[list[dict], list[dict]]:
     path = _file(db_path, conversation_id)
     try:
         for left in path.parent.glob(f"{path.stem}.*.tmp"):  # a write that a crash cut off
-            if time.time() - left.stat().st_mtime > 60:
+            if _OUR_NAMES.fullmatch(left.name) and time.time() - left.stat().st_mtime > 60:
                 left.unlink(missing_ok=True)
         saved = json.loads(path.read_text(encoding="utf-8", errors="surrogatepass"))
         if saved["format"] != _FORMAT:
