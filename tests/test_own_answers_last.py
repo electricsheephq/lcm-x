@@ -218,6 +218,9 @@ def test_an_own_answer_that_found_nothing_costs_no_message_its_place(engine, sor
     ("spare key", {"names_searched": ["Ann"], "sessions": [{"snippets": ["the >>>spare<<< key"]}]}, True),
     ("cat dog", {"query": "cat dog", "results": [{"snippet": "concatenate dog"}]}, False),
     ("cat dog", {"query": "cat dog", "results": [{"snippet": "a dog\nCat"}]}, True),
+    ("session limit", {"query": "session limit", "session_scope": "current", "results": [], "limit": 10}, False),  # only names
+    ("session limit", {"limit": 10, "results": [{"session_id": "s1", "snippet": "a new session"}]}, False),
+    ("session limit", {"limit": 10, "results": [{"session_id": "s1", "snippet": "session: the limit is 5"}]}, True),
     ("invoices dog", {"query": "invoices dog", "results": [{"snippet": "one invoice of the dog"}]}, True),
     ("invo* dog", {"query": "invo* dog", "results": [{"snippet": "one invoice of the dog"}]}, True),
     ("organiz* shed", {"query": "organiz* shed", "results": [{"snippet": "the organization of the shed"}]}, True),
@@ -230,6 +233,13 @@ def test_an_own_answer_found_the_words_only_when_its_hits_hold_them_as_words(que
     text = json.dumps(answer)
     for content in (text, json.dumps({"result": text})):  # as Hermes stores it, and as an MCP client wraps it
         assert tools._found_every_word(content, agent_grep_operands(query)[2]) is found, content
+
+
+def test_an_empty_answer_whose_field_names_match_costs_no_message_its_place(engine):
+    engine.on_session_start("now", conversation_id="now", context_length=200_000)
+    talk(engine, ["Something else."], ["session limit"], ("lcm_grep",))
+    messages = engine._store.append_batch("now", [{"role": "user", "content": f"The session number {n} went well."} for n in range(10)])
+    assert {hit["store_id"] for hit in ask(engine, "lcm_grep", "session limit")} == set(messages)
 
 
 def test_an_own_answer_that_cannot_be_checked_has_not_found_the_words(monkeypatch):

@@ -14,3 +14,5 @@
   Korean words of the search. Before, that one word counted as "found". Such a file still has to hold the words as typed.
 - Fix: in a summary that is one long paragraph, `lcm_recall` also shows words that stand on both sides of its 300th character
   together. Before, it showed the beginning, with only one of them.
+- Fix: an earlier `lcm_grep` answer that found nothing no longer takes the last place on a page because the names of its fields
+  (`session_scope`, `limit`) match the words of the search.

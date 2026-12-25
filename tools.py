@@ -189,6 +189,7 @@ def _combined_result_sort_key(result: dict[str, Any], sort: str) -> tuple:
 def _found_every_word(answer: str, operands: list[str]) -> bool:
     """Whether an own answer holds the words, or other forms of them, in what it found, not only in the question it repeats."""
     found = re.sub(r'(?:query|prompt)\\*": \\*".*?\\*"[,}]|names_searched\\*": \[.*?\\*"\]|>>>|<<<', "", answer)
+    found = re.sub(r'\\*"\w+\\*":', " ", found)  # the names of the fields (session_id, limit) are no find
     found += " " + re.sub(r"\\+[nrt]", " ", found)  # inside JSON a line break would become part of the next word
     with suppress(sqlite3.Error, UnicodeError), closing(sqlite3.connect(":memory:")) as scratch:
         for table, rule in (("typed", "unicode61"), ("forms", "porter unicode61")):
