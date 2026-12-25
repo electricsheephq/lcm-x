@@ -1,4 +1,4 @@
-"""#3666: new stores build rollups from first-level summaries; their weeks and months get 600 seconds a call.
+"""#3666: new stores build rollups from first-level summaries; every store's calls get time for a slow model.
 
 The model is a stand-in at ``escalation._invoke_summary_llm``, the clock is moved by hand.
 """
@@ -268,7 +268,7 @@ def test_rebuild_all_on_a_new_store_ends_the_wait_of_a_queued_month(world):
     assert world.row("month", month)["status"] == "ready"
 
 
-# -- 600 seconds for first-level weeks and months -----------------------------------------------------------------------------
+# -- 300 seconds a call for days, 600 for weeks and months ---------------------------------------------------------------------
 
 def _environment(monkeypatch, tmp_path, *, env=None, yaml=None):
     home = tmp_path / "limit-home"
@@ -285,11 +285,11 @@ def _environment(monkeypatch, tmp_path, *, env=None, yaml=None):
 
 @pytest.mark.parametrize("first", [None, False, True], ids=["old store", "merged", "first-level"])
 @pytest.mark.parametrize(("source", "day", "longer"), [
-    ("nothing set", 120, 600), ("env 120000", 120, 120), ("env 90000", 90, 90),
+    ("nothing set", 300, 600), ("env 120000", 120, 120), ("env 90000", 90, 90),
     # older Hermes versions often saved their default of 120 into the profile, so that one value there is not a choice
-    ("yaml 120", 120, 600), ("yaml 90", 90, 90), ("yaml 121", 121, 121), ("yaml 900", 900, 900),
+    ("yaml 120", 300, 600), ("yaml 90", 90, 90), ("yaml 121", 121, 121), ("yaml 900", 900, 900),
     ("yaml 120 env 120000", 120, 120),
-    ("by hand, default", 120, 600), ("by hand, 45000", 45, 45),
+    ("by hand, default", 300, 600), ("by hand, 45000", 45, 45),
 ])
 def test_limit_of_each_call(world, monkeypatch, tmp_path, source, day, longer, first):
     words = source.split()
@@ -320,7 +320,7 @@ def test_limit_of_each_call(world, monkeypatch, tmp_path, source, day, longer, f
     for number in range(4):
         assert build_week(store, world.dag, config, SCOPE, MONDAY + timedelta(weeks=number), summarizer=model)
     assert build_month(store, world.dag, config, SCOPE, date(2026, 11, 1), summarizer=model)
-    assert seen == [longer if first else day] * 5  # the older way keeps the limit it had
+    assert seen == [longer] * 5
     store.close()
 
 
@@ -410,8 +410,27 @@ def test_the_work_after_a_compaction_ends_when_the_model_only_hangs(world, monke
     assert "ready" not in status()
 
 
-def test_two_of_the_longest_calls_fit_into_the_claim():
-    assert rollup_store._BUILD_LEASE_SECONDS >= 2 * rollup_builder._AGGREGATE_CALL_SECONDS
+def test_the_longest_calls_of_a_build_fit_into_the_claim():
+    for first in (False, True):  # a week or month makes two, a first-level day three
+        for kind in ("day", "week", "month"):
+            assert rollup_builder.longest_build_seconds(kind, LCMConfig(rollup_from_first_level=first)) <= rollup_store._BUILD_LEASE_SECONDS
+
+
+@pytest.mark.parametrize("old", [True, False], ids=["old store", "new store"])
+def test_a_slow_model_brings_a_day_and_its_week_at_default_settings(world, old):
+    """It needs 200 seconds for a day and 400 for a week; 120 seconds were too few for both."""
+    if old:
+        world.old_release()
+    else:
+        RollupStore(world.path).close()  # a bind opens the store before any summary exists
+    world.config.rollup_builds_per_pass = 1
+    for number in range(7):
+        world.node(MONDAY + timedelta(days=number))
+    world.plan = [200] * 7 + [400]
+    for _ in range(8):
+        world.run()
+    assert world.calls == [300] * 7 + [600]
+    assert world.row("day", MONDAY)["status"] == world.row("week", MONDAY)["status"] == "ready"
 
 
 def test_a_week_of_300_seconds_is_stored(world):
@@ -460,16 +479,18 @@ def test_the_rebuild_command_uses_the_same_limits_and_help_names_them(world):
     line = next(li for li in handle_lcm_command("help", engine).splitlines() if "/lcm rollups rebuild" in li)
     assert "a period can take minutes, sometimes much longer" in line
     first = LCMConfig(rollup_from_first_level=True)
-    assert rollup_builder.longest_build_seconds("day", first) == 6 * 60
+    assert rollup_builder.longest_build_seconds("day", first) == 15 * 60
     assert rollup_builder.longest_build_seconds("week", first) == 20 * 60
     first.summary_fallback_models = ["second"]
     assert rollup_builder.longest_build_seconds("month", first) == 40 * 60
-    assert rollup_builder.longest_build_seconds("week", LCMConfig()) == 4 * 60  # not resolved for a store: off
+    assert rollup_builder.longest_build_seconds("day", LCMConfig(rollup_from_first_level=False)) == 10 * 60
+    assert rollup_builder.longest_build_seconds("week", LCMConfig()) == 20 * 60
 
 
 @pytest.mark.parametrize("opened", [True, False], ids=["opened", "no tables yet"])
 @pytest.mark.parametrize(("store", "kind", "minutes"), [
-    ("new", "day", 6), ("new", "week", 20), ("new", "month", 20), ("new", "all", 20), ("old", "week", 4), ("old", "all", 4),
+    ("new", "day", 15), ("new", "week", 20), ("new", "month", 20), ("new", "all", 20),
+    ("old", "day", 10), ("old", "week", 20), ("old", "all", 20),
 ])
 def test_the_one_slot_warning_names_the_time_for_this_store(world, monkeypatch, tmp_path, store, kind, minutes, opened):
     if store == "old":

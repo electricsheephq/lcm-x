@@ -725,7 +725,7 @@ Useful environment variables:
 | `LCM_SUMMARY_CIRCUIT_BREAKER_REJECTION_THRESHOLD` | `6` | Consecutive rejected summary results (no usable text, or not shorter than the source) before a route is skipped temporarily; minimum 1 |
 | `LCM_EXPANSION_MODEL` | summary model / auxiliary | Override `lcm_expand_query` synthesis model |
 | `LCM_EXPANSION_CONTEXT_TOKENS` | `32000` | Context budget used by the auxiliary LLM for `lcm_expand_query` |
-| `LCM_SUMMARY_TIMEOUT_MS` | `120000` | Timeout for one summarization call (inherits `auxiliary.compression.timeout` when that is set); the foreground time budget can cut a call shorter. While neither is set, a week or month rollup built from first-level summaries gets 600 seconds a call. For this, exactly 120 in the Hermes profile counts as not set, because older Hermes versions saved their default there. |
+| `LCM_SUMMARY_TIMEOUT_MS` | `120000` | Timeout for one summarization call (inherits `auxiliary.compression.timeout` when that is set); the foreground time budget can cut a call shorter. While neither is set, a day rollup gets 300 seconds a call and a week or month rollup 600. For this, exactly 120 in the Hermes profile counts as not set, because older Hermes versions saved their default there. |
 | `LCM_SUMMARY_PROMPT_VERSION` | `1` | Selects version `1`, `2`, `3`, `4`, or `5`. Unsupported values fall back to `1` with a config warning. See [Summary prompt version](#summary-prompt-version). |
 | `LCM_SUMMARY_INPUT_STAMPS` | `false` | Add message IDs and times to leaf summary input and the current date and time to leaf and merge prompt policy. A tilde marks save times. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
 | `LCM_SUMMARY_SENDER_PLATFORMS` | `telegram,discord,whatsapp,whatsapp_cloud,slack,signal,mattermost,matrix,sms,dingtalk,feishu,wecom,weixin,bluebubbles,qqbot,yuanbao,desktop,local` | Version `5` sender allowlist with stamps. Empty or invalid values warn and keep the default. Including `*` allows every platform. |
@@ -1319,12 +1319,14 @@ then the week, then the month. The same can happen when you go back to an older
 release for a while. `/lcm rollups` shows the waiting period in `last_error`, and
 the older text stays readable.
 
-**Time for one call.** A rollup call gets the summary time limit, 120 seconds by
-default. A week or month that is built from first-level summaries gets 600 seconds,
-unless `LCM_SUMMARY_TIMEOUT_MS` or Hermes' `auxiliary.compression.timeout` is set;
-then that limit applies to all of them. Exactly 120 in the Hermes profile counts as
-not set, because older Hermes versions often saved that default into it. To keep 120
-seconds for all calls, set `LCM_SUMMARY_TIMEOUT_MS=120000`. A build makes a second
+**Time for one call.** A call for a day gets 300 seconds and one for a week or month
+600, unless `LCM_SUMMARY_TIMEOUT_MS` or Hermes' `auxiliary.compression.timeout` is set;
+then that limit applies to all of them. A compaction keeps its 120 seconds. Exactly 120
+in the Hermes profile counts as not set, because older Hermes versions often saved that
+default into it. To get 120 seconds for all calls, set `LCM_SUMMARY_TIMEOUT_MS=120000`.
+With a model that writes 20 to 40 tokens a second, for example a local one, that is too
+few for a busy day or week, and most of them then stay without a text; a still slower
+model needs more than the default. A build makes a second
 call when the first one fails, and each fallback model adds two more. The second call
 asks for a shorter text. For a week or month built from first-level summaries that is at
 most 4,000 tokens, whatever `LCM_L2_BUDGET_RATIO` says, with at most 8,000 reserved for
@@ -1335,11 +1337,11 @@ rebuild it. A day built from
 first-level summaries can make one more before these, with its own messages.
 
 So a build takes minutes, sometimes much longer. With one summary model, and every
-call running into its limit, it is about 4 minutes, about 6 for a first-level day, and
-about 20 for a first-level week or month. It gets longer when Hermes falls back to
+call running into its limit, it is about 10 minutes for a day, about 15 for a first-level
+day, and about 20 for a week or month. It gets longer when Hermes falls back to
 another provider inside the same call, when an answer keeps streaming, or when an answer
 is too long and is summarised again. On some routes Hermes sets no upper limit of its own. With a
-fallback model, a hanging first-level week or month can outlive its claim of 25
+fallback model, a hanging week or month can outlive its claim of 25
 minutes. So can a hanging first-level day if your limit is above 500 seconds with one
 model, or above 300 seconds with one fallback model. Another process may then take the
 period over, and the late text is dropped.
@@ -1356,8 +1358,8 @@ It does wait when:
   instead of a summary. Set `auxiliary.compression.max_concurrency: 1` there (then
   [no rollup is built by itself](#rollups-one-compression-call), and only a rebuild by
   hand can hold up a compaction), or
-  `LCM_SUMMARY_TIMEOUT_MS=120000`, which makes the wait for a first-level week or
-  month shorter but does not end it. A week or month that needs longer then fails,
+  `LCM_SUMMARY_TIMEOUT_MS=120000`, which makes the wait for a rollup call
+  shorter but does not end it. A day, week or month that needs longer then fails,
   and LCM-X tries it again after an hour, later after up to a day.
 
 One worker builds the rollups of all chats of a process, so a hanging week holds up

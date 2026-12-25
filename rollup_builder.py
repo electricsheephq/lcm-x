@@ -35,8 +35,10 @@ Summarizer = Callable[..., tuple[str, int]]
 _FAILED_ROLLUP_BACKOFF = timedelta(seconds=30)
 _DAY_COVERAGE_GRACE = timedelta(hours=24)
 _ATTEMPT_COOLDOWN = timedelta(hours=1)
-# One summary call of a week or month built from first-level days; two of them fit into a build's claim.
+# One summary call of a week or month; two of them fit into a build's claim.
 _AGGREGATE_CALL_SECONDS = 600.0
+# One of a day; three of them fit, and a first-level day can make three.
+_DAY_CALL_SECONDS = 300.0
 # The second, shorter form of such a week or month asks for at most this many tokens and reserves twice as many.
 _AGGREGATE_SECOND_FORM_TOKENS = 4_000
 # A period's own text up to this size is stored without a call, as a small first-level source is (#605).
@@ -442,16 +444,17 @@ def _summary_controls(config: LCMConfig) -> dict[str, object]:
 
 
 def _call_seconds(kind: str, config: LCMConfig) -> float:
-    """The limit of one summary call: first-level weeks and months get more time, unless a limit was set.
+    """The limit of one summary call: more than a compaction's 120 s, because no reply waits for it, unless one was set.
 
-    Exactly 120 s in the profile is not a choice: older Hermes versions saved that default into it. ``config`` is the
-    one resolved for the store. The limit stays out of ``_summary_controls``, whose values decide whether a parked or
-    waiting row is tried again.
+    A slow model can't finish a busy day or a week in 120 s, and every failure pauses it for the other texts as well.
+    Exactly 120 s in the profile is not a choice: older Hermes versions saved that default into it. The limit stays out
+    of ``_summary_controls``, whose values decide whether a parked or waiting row is tried again.
     """
     default = (config.summary_timeout_ms == LCMConfig.summary_timeout_ms and config.config_sources.get(
         "summary_timeout_ms", "default") in ("default", "config_yaml:auxiliary.compression.timeout"))
-    longer = kind != "day" and config.rollup_from_first_level and default
-    return _AGGREGATE_CALL_SECONDS if longer else config.summary_timeout_ms / 1000.0
+    if not default:
+        return config.summary_timeout_ms / 1000.0
+    return _DAY_CALL_SECONDS if kind == "day" else _AGGREGATE_CALL_SECONDS
 
 
 def longest_build_seconds(kind: str, config: LCMConfig) -> float:
