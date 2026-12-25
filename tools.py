@@ -20,6 +20,7 @@ from contextvars import ContextVar
 from types import SimpleNamespace
 from datetime import date, datetime, timezone
 from functools import cache, partial
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any, Dict, TYPE_CHECKING
 
@@ -186,9 +187,17 @@ def _combined_result_sort_key(result: dict[str, Any], sort: str) -> tuple:
 
 
 def _found_every_word(answer: str, operands: list[str]) -> bool:
-    """Whether an own answer holds the words in what it found, not only in the question it repeats."""
-    found = re.sub(r'(?:query|prompt)\\*": \\*".*?\\*"[,}]|>>>|<<<', "", answer).casefold()
-    return all(word.strip('"*').casefold() in found for word in operands)
+    """Whether an own answer holds the words, or other forms of them, in what it found, not only in the question it repeats."""
+    found = re.sub(r'(?:query|prompt)\\*": \\*".*?\\*"[,}]|names_searched\\*": \[.*?\\*"\]|>>>|<<<', "", answer)
+    found += " " + re.sub(r"\\+[nrt]", " ", found)  # inside JSON a line break would become part of the next word
+    with suppress(sqlite3.Error, UnicodeError), closing(sqlite3.connect(":memory:")) as scratch:
+        for table, rule in (("typed", "unicode61"), ("forms", "porter unicode61")):
+            scratch.execute(f"CREATE VIRTUAL TABLE {table} USING fts5(content, tokenize='{rule}')")
+            scratch.execute(f"INSERT INTO {table} VALUES (?)", (found,))
+        return all(any(
+            scratch.execute(f"SELECT 1 FROM {table} WHERE {table} MATCH ?", (word,)).fetchone()
+            for table in (("typed",) if word[-1] in '"*' else ("typed", "forms"))) for word in operands)
+    return False
 
 
 def _require_engine(kwargs: Dict[str, Any]) -> "LCMEngine | None":
@@ -590,6 +599,8 @@ _LCM_RECENT_HARD_LIMIT_CAP = 200
 _LCM_RECENT_FRONTIER_WORK_LIMIT = 4096
 _LCM_GREP_HYBRID_CANDIDATE_CAP = 500
 _LCM_GREP_SEMANTIC_SNIPPET_CHARS = 300
+_LCM_GREP_ANY_TERM_S = 2.0  # the most that the try with any of the words may add when a page is there already
+_LCM_GREP_WORD_FORMS_S = 1.0  # the most that the search for other forms of the words may add
 _LCM_GREP_RRF_K = 60
 # -- lcm_recall (cross-conversation forever-memory recall) --
 _LCM_RECALL_DEFAULT_LIMIT = 8
@@ -1628,6 +1639,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
     message_search_error: str | None = None
     summary_search_error: str | None = None
     term_notes: dict = {}
+    plain_index = False
 
     if content_scope in {"history", "both"}:
         try:
@@ -1663,6 +1675,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                     **({"_include_like_excerpt": True} if args.get("mode") == "recall" else {}),
                     **({"agent_operators": True} if args.get("_agent_operators") else {}),
                 )
+                plain_index = plain_index or getattr(engine._store, "_last_fts_index", "plain") != "stem"
                 if args.get("mode") != "recall":
                     msg_hits = collapse_duplicate_hits(msg_hits)
                 for hit in msg_hits:
@@ -1678,7 +1691,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                     if role is None and is_own_answer(hit):
                         results[-1]["tool_name"] = hit["tool_name"]
                         if args.get("_payload_any_term_stash"):
-                            results[-1]["_found"] = _found_every_word(hit.get("content") or "", agent_grep_operands(query)[2])
+                            results[-1]["_own_text"] = hit.get("content") or ""
                     if args.get("mode") == "recall":
                         if "_like_excerpt" in hit:
                             results[-1]["_like_excerpt"] = hit["_like_excerpt"]
@@ -1701,7 +1714,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
     # sessions via lcm_expand(store_id=...).
     if (
         content_scope in {"history", "both"}
-        and session_scope == "current"
+        and session_scope == "current" and not args.get("_messages_only")
         and not summary_filter_active
         and search_session_id not in excluded_session_ids
     ):
@@ -2073,7 +2086,13 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                 result["_hybrid_summary_override"] = 1 if float(result.get("_sort_directness") or 0.0) >= (max_message_directness + 8.0) else 0
 
     results.sort(key=lambda result: _combined_result_sort_key(result, sort))
+    own_texts = [(result, result.pop("_own_text")) for result in results[:limit] if "_own_text" in result]
+    for result, text in own_texts:  # only the first one that found every word can keep a place
+        if _found_every_word(text, agent_grep_operands(query)[2]):
+            result["_found"] = True
+            break
     for result in results:
+        result.pop("_own_text", None)
         result.pop("_sort_ts", None)
         result.pop("_sort_rank", None)
         result.pop("_sort_directness", None)
@@ -2095,6 +2114,8 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
     }
     if args.get("_stemmed") and content_scope in {"history", "both"}:
         response["fts_index"] = getattr(engine._store, "_last_fts_index", "plain")
+    if args.get("_messages_only") and plain_index:
+        response["_plain_index"] = True  # the search for other forms fell back; its answer never leaves lcm_grep
     if role is not None:
         response["role"] = role
     if time_from is not None:
@@ -2139,6 +2160,11 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
         )
     if stashed_any_term:
         response["_payload_any_term"] = stashed_any_term  # private: the dispatch pops it (#2586)
+    if args.get("_payload_any_term_stash"):
+        # Private, too: the matches behind the page; None when a search may have been cut before its last message. Every
+        # search returns its own answers last, and a hit can stand for several rows.
+        rows = sum(1 + len(result.get("duplicate_store_ids") or ()) for result in results if not is_own_answer(result))
+        response["_behind"] = results[limit:] if rows < source_limit else None
     return json.dumps(response)
 
 
@@ -3051,6 +3077,57 @@ def _lcm_grep_timed_answer(payload: dict[str, Any]) -> str:
     return json.dumps(lead_with_incomplete(payload, incomplete_sentence(finished, cut)))
 
 
+def _asks_in_plain_words(query: str) -> bool:
+    """Whether a query that found nothing may also match other forms of its words ("invoices" and "invoice").
+
+    Not with a quoted phrase or a ``term*`` prefix, and not one token that is no plain word: a file name, ``ERR_4471``, ``iOS``.
+    """
+    query = query.strip()
+    return not {'"', "*"}.intersection(query) and (len(query.split()) > 1 or (query.isalpha() and query[1:] == query[1:].lower()))
+
+
+def _model_reads_all_hits(engine: "LCMEngine", hits: list[dict[str, Any]], live_messages: list[dict[str, Any]] | None) -> bool:
+    """Whether all matches are messages the model still reads, such as the question it searches for, and own answers."""
+    if not live_messages or not hits:
+        return False
+    try:
+        rows = {hit.get("store_id"): engine._store.get(hit["store_id"]) if hit.get("store_id") else None
+                for hit in hits if not is_own_answer(hit)}
+        return bool(rows) and None not in rows.values() and rows.keys() == rows_in_window(
+            rows, set(_recent._recent_conversation_scope_session_ids(engine)), live_messages)
+    except sqlite3.Error as exc:
+        logger.debug("LCM grep could not compare its hits with the chat: %s", exc)
+        return False
+
+
+def _grep_hit_key(hit: dict[str, Any]) -> tuple:
+    return tuple(hit.get(key) for key in ("type", "store_id", "node_id", "ref"))
+
+
+def _add_word_forms(payload: dict[str, Any], forms: dict[str, Any], kept: list[dict[str, Any]]) -> bool:
+    """Put hits on other forms of the words between the hits as typed, so that the best of those keep their place on the page.
+
+    Own answers stand behind both; the one in ``kept`` does not leave the page for them.
+    """
+    if forms.get("fts_index") != "stem" or "message_search_error" in forms or "results" not in payload:
+        return False
+    typed = {_grep_hit_key(hit) for hit in payload["results"]}
+    merged: dict[tuple, dict[str, Any]] = {}
+    for pair in zip_longest(payload["results"], forms.get("results") or []):
+        for hit in filter(None, pair):
+            merged.setdefault(_grep_hit_key(hit), hit)
+    own = {key for key, hit in merged.items() if is_own_answer(hit)}
+    page = sorted(merged, key=own.__contains__)[:payload["limit"]]
+    if kept and (key := _grep_hit_key(kept[0])) in merged and key not in page and len(page) > 1:
+        page[-1] = key
+    if (typed | own).issuperset(page):
+        return False
+    payload["results"] = [merged[key] for key in page]
+    payload["total_results"] = max(payload["total_results"], forms["total_results"], len(merged))
+    payload["fts_index"] = "stem"
+    return True
+
+
 def _lcm_grep_add_saved_outputs(payload: dict[str, Any], args: dict[str, Any], **kwargs) -> dict[str, Any]:
     """#3661: a Hermes search over other chats that names no ``content_scope`` also looks into saved tool outputs,
     unless a message of another chat holds all the words. The current chat does not count, because it holds the
@@ -3082,10 +3159,10 @@ def _lcm_grep_add_saved_outputs(payload: dict[str, Any], args: dict[str, Any], *
     files, limit = found.get("results") or [], payload["limit"]
     # The files hold every word and the messages do not, so they come first, but take at most three places from them.
     files = files[:max(limit - len(messages), min(3, limit))]
-    if files and not messages:  # nothing here comes from the any-term retry
+    payload["results"] = files + messages[:limit - len(files)]
+    if files and payload["results"] == files:  # nothing here comes from the any-term retry
         payload.pop("retried", None)
         payload["sort"] = found["sort"]
-    payload["results"] = files + messages[:limit - len(files)]
     payload["total_results"] += found.get("total_results", 0)
     payload["content_scope"] = "both"
     payload.update({key: found[key] for key in ("externalized_scan", "partial") if key in found})
@@ -3106,10 +3183,12 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
         return json.dumps({"error": exclusions_error})
     parsed_args = dict(args)
     parsed_args["_excluded_session_ids"] = excluded_session_ids
+    live_messages = kwargs.pop("live_messages", None)  # the list the model reads now, only from its own call
     parsed_args.pop("_allow_operators", None)
     parsed_args.pop("_agent_operators", None)
     parsed_args.pop("_grep_any_term", None)
     parsed_args.pop("_stemmed", None)
+    parsed_args.pop("_messages_only", None)
     parsed_args.pop("_payload_any_term_stash", None)
     parsed_args.pop("_payload_any_term_sort", None)
     parsed_args.pop("_skip_own_answers", None)
@@ -3127,10 +3206,12 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
         if not str(retry_sort or "").strip():
             # No order was asked for (absent, null or blank): rank the wider retry by relevance.
             retry_sort = "relevance"
+        retry_sort = normalize_search_sort(retry_sort)
         payload = json.loads(_lcm_grep_full_text({
             **parsed_args, "_payload_any_term_stash": True, "_payload_any_term_sort": retry_sort,
         }, **kwargs))
         stashed = payload.pop("_payload_any_term", None) or []
+        behind = payload.pop("_behind", None)
         query = _coerce_query_arg(args.get("query"))
         safe, tokens, operands = agent_grep_operands(query)
         # Sanitization already removes unquoted parentheses from retry operands.
@@ -3140,24 +3221,38 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
         )
         or_query = " OR ".join(operands)
         # An own answer repeats the question it was asked, so it can hold every word when no message does.
-        first_hits = payload.get("results") or []
+        first_hits, first_sort = payload.get("results") or [], payload.get("sort")
         only_own = bool(first_hits) and is_own_answer(first_hits[0])  # they stand last
         kept = [hit for hit in first_hits if hit.pop("_found", False)][:1]
-        if (
-            (payload.get("total_results") == 0 or only_own) and not payload.get("message_search_error")
+        only_read = not only_own and behind is not None and _model_reads_all_hits(
+            engine, first_hits + behind, live_messages)
+        read = {_grep_hit_key(hit) for hit in first_hits + behind} if only_read else set()
+        # The wider tries find what was read again, so they look that much further.
+        wider = {"limit": min(payload["limit"] + len(read), _LCM_GREP_HARD_LIMIT_CAP)} if read else {}
+        nothing_as_typed = (
+            (payload.get("total_results") == 0 or only_own or only_read) and not payload.get("message_search_error")
             and payload.get("content_scope") in {"history", "both"}
             and not requires_like_fallback(query, safe)
             and not {"OR", "NOT"}.intersection(tokens)
             and not has_operator_with_parentheses
-            and len(operands) >= 2
-        ):
-            retry_args = {**parsed_args, "query": or_query, "sort": retry_sort,
+        )
+        if nothing_as_typed and len(operands) >= 2:
+            retry_args = {**parsed_args, **wider, "query": or_query, "sort": retry_sort,
                           "_agent_operators": True, "_allow_operators": True, "_grep_any_term": True}
             if wide_payloads:
                 retry_args["content_scope"] = "history"  # one payload budget per call; OR is history syntax
                 retry_args.pop("externalized_refs", None)  # payload-only: refused with content_scope=history
                 retry_args["_reader_default_payloads"] = False
-            retried_payload = json.loads(_lcm_grep_full_text(retry_args, **kwargs))
+            if only_read:
+                retried_payload = _lcm_grep_full_text_with_deadline(
+                    retry_args, engine=engine, deadline=time.monotonic() + _LCM_GREP_ANY_TERM_S)
+                if "results" not in retried_payload or "message_search_error" in retried_payload:
+                    nothing_as_typed = False  # cut or failed: the page stays
+                    payload = lead_with_incomplete(payload, incomplete_sentence(
+                        ["the search for all words as typed"], ["the search for any of the words"]))
+            else:
+                retried_payload = json.loads(_lcm_grep_full_text(retry_args, **kwargs))
+        if nothing_as_typed and len(operands) >= 2:
             stashed += [hit for hit in first_hits if hit["type"] == "externalized"]
             if "summary_search_error" in payload:
                 retried_payload.setdefault("summary_search_error", payload["summary_search_error"])
@@ -3181,6 +3276,13 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
                     retried_payload["results"] = sorted(
                         retried_payload["results"] + hits, key=is_own_answer)[:retried_payload["limit"]]
             page = retried_payload.get("results")
+            if only_read and isinstance(page, list):  # the best hit as typed stays first, the others take turns with new ones
+                new = [hit for hit in page if _grep_hit_key(hit) not in read]
+                both = ([hit for pair in zip_longest(first_hits, new) for hit in pair if hit] if retry_sort == "relevance"
+                        else first_hits + new)
+                retried_payload.update({key: payload[key] for key in ("limit", "limit_clamped_from") if key in payload})
+                page = retried_payload["results"] = sorted(both, key=is_own_answer)[:retried_payload["limit"]]
+                retried_payload["total_results"] = max(retried_payload["total_results"], len(both))
             if kept and isinstance(page, list) and retried_payload["limit"] > 1 and (
                     kept[0].get("store_id") or kept[0]["ref"]) not in {hit.get("store_id") or hit.get("ref") for hit in page}:
                 # The first answer that found every word keeps the last place: its source may be out of this search's reach.
@@ -3189,8 +3291,39 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
             payload = retried_payload
             payload["query"] = query
             payload["retried"] = "any_term"
+        other_forms: set[tuple] = set()
+        if (nothing_as_typed and _asks_in_plain_words(query) and "_stemmed" not in parsed_args
+                and operands and (retry_sort == "relevance" or (len(tokens) == 1 and not only_read))
+                and engine._store._stem_state() == "ready"):
+            forms_args = {**parsed_args, **wider, "query": or_query, "sort": retry_sort, "content_scope": "history", "_stemmed": True,
+                          "_allow_operators": True, "_grep_any_term": True, "_reader_default_payloads": False,
+                          "_messages_only": True}  # summaries have no stemmed index: the tries above have searched them
+            forms_args.pop("externalized_refs", None)
+            forms = _lcm_grep_full_text_with_deadline(
+                forms_args, engine=engine, deadline=time.monotonic() + _LCM_GREP_WORD_FORMS_S)
+            if read and "results" in forms:
+                forms["results"] = [hit for hit in forms["results"] if _grep_hit_key(hit) not in read]
+            typed = set(map(_grep_hit_key, payload.get("results") or []))
+            if _add_word_forms(payload, forms, kept):
+                payload["sort"], payload["retried"] = retry_sort, "any_term"
+                other_forms = set(map(_grep_hit_key, payload["results"])) - typed
+            if "error" in forms or "message_search_error" in forms or forms.get("_plain_index"):
+                payload = lead_with_incomplete(payload, incomplete_sentence(
+                    ["the search for the words as typed"], ["the search for other forms of the words"]))
         if wide_payloads and not _reader_any_session(engine) and not str(args.get("content_scope") or "").strip():
+            before = set(map(_grep_hit_key, payload.get("results") or []))
+            own = {_grep_hit_key(hit) for hit in kept} & before
             payload = _lcm_grep_add_saved_outputs(payload, parsed_args, **kwargs)
+            if (only_own or only_read) and own and own.isdisjoint(map(_grep_hit_key, payload["results"])) and (
+                    payload["results"][-1]["type"] == "message"):
+                payload["results"][-1] = kept[0]  # files take places from the end of the page, but not this one
+            left = set(map(_grep_hit_key, payload.get("results") or []))
+            if other_forms and left.isdisjoint(other_forms):
+                del payload["fts_index"]
+            wider_hits = before.difference(map(_grep_hit_key, first_hits))
+            if "retried" in payload and wider_hits and left.isdisjoint(wider_hits):  # files took all their places
+                del payload["retried"]
+                payload["sort"] = first_sort
         return json.dumps(payload)
 
     timeout_s = max(
@@ -3861,8 +3994,10 @@ def _lcm_recall_with_stored_dates(encoded: str, *, ensure_ascii: bool) -> str:
     """Add the stored dates to a finished answer, best hit first, while it has room; no hit ever leaves for them."""
     response = json.loads(encoded)
     room = (_LCM_RECALL_RESPONSE_CHAR_CAP - len(encoded)) // len(', "stored": "2026-07-03"')
-    for hit in response["hits"][:max(0, room)]:
-        hit.update(_lcm_recall_stored_date(hit))
+    for hit in response["hits"]:
+        if room > 0 and (stored := _lcm_recall_stored_date(hit)):
+            hit.update(stored)
+            room -= 1
     return json.dumps(response, ensure_ascii=ensure_ascii)
 
 
