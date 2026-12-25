@@ -117,8 +117,8 @@ def _plumber_days(week: dict[str, Any]) -> list[tuple[str, str]]:
 
 
 def every_turn_is_answered(week: dict[str, Any]) -> bool:
-    """No turn is refused because the chat no longer fits the window of the model, and the messages of no request were larger than
-    that window: the made-up model would answer them all the same."""
+    """No turn is refused because the chat no longer fits the window of the model, and the messages of no request to the chat model
+    were larger than that window: the made-up one answers every size. The descriptions of the tools are not counted."""
     return all(week[day]["answered"] and not week[day]["refused"] and 0 < week[day]["largest"] <= life.WINDOW for day in DAYS)
 
 
@@ -173,7 +173,7 @@ def fact_by_its_words(week: dict[str, Any]) -> bool:
 def _not_by_words(week: dict[str, Any]) -> bool:
     """The search by words ran, and it does not find the fact. One that broke off would prove nothing."""
     answer = week["last"]["answers"]["meaning by words"]
-    return "results" in answer and "error" not in answer and _place(answer, life.VET) is None
+    return "results" in answer and not any("error" in key for key in answer) and _place(answer, life.VET) is None
 
 
 def fact_in_other_words(week: dict[str, Any]) -> bool:
@@ -437,7 +437,8 @@ def test_a_search_that_broke_off_and_a_request_over_the_window_are_seen() -> Non
     """Without a Hermes: a search by words that broke off is no proof that only the one by meaning finds the fact."""
     found = {"hits": [{"snippet": life.VET}]}
     for by_words, right in (({"results": []}, True), ({"results": [{"snippet": life.VET}]}, False),
-                            ({"error": "search failed"}, False), ({"error": "search failed", "results": []}, False), ({"not json": "x"}, False)):
+                            ({"error": "search failed"}, False), ({"message_search_error": "read_error", "results": []}, False),
+                            ({"not json": "x"}, False)):
         week = {"last": {"answers": {"meaning": found, "meaning later": found, "meaning by words": by_words}, "vectors": True}}
         assert fact_in_other_words(week) is right and fact_in_other_words_later(week) is right
     for largest, right in ((life.WINDOW, True), (life.WINDOW + 1, False), (0, False)):
