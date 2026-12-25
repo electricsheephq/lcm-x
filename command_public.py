@@ -14,7 +14,7 @@ import re
 import threading
 
 from .command_auth import Decision
-from .command_doctor import DEEP_INDEX_CHECK
+from .command_doctor import WHOLE_STORE_CHECKS
 from .diagnostics import DAMAGED_STORE
 
 READING = frozenset({"status", "map", "map json", "doctor"})
@@ -35,8 +35,9 @@ _SHARED_LINES = {
 _WHY = ("- survival_fit: applied ", "- survival_fit: attempted ")
 _SHORT = ("This is the short form for chats. The full answer names folders and other chats: type the same command in "
           "Hermes' terminal or desktop app.")
-_LEFT_OUT = ("Left out here: whether the word index matches every message. That check makes other chats wait; LCM-X runs it "
-             "by itself in the background.")
+_LEFT_OUT = ("Left out here, because they read the whole database: SQLite's check of the file, and whether the word index "
+             "matches every message. LCM-X runs the second one by itself in the background.")
+_WHAT_TO_DO = "What to do stands in the full answer: type /lcm doctor in Hermes' terminal or desktop app."
 _NOT_LOADED = "LCM-X is not loaded for this chat yet. Send the agent one message, then type the command again."
 _FAILED = "LCM-X could not answer here. Type the same command in Hermes' terminal or desktop app to see why."
 _BUSY = "LCM-X is already checking its database. Wait for that answer, then type the command again."
@@ -66,11 +67,11 @@ def answer(raw_args: str | None, platform: str, run: Callable[[], str]) -> str:
     elif not _doctor_running.acquire(blocking=False):  # it reads the whole database: one at a time
         return _BUSY
     else:
-        deep = DEEP_INDEX_CHECK.set(local)
+        deep = WHOLE_STORE_CHECKS.set(local)
         try:
             text = run()
         finally:
-            DEEP_INDEX_CHECK.reset(deep)
+            WHOLE_STORE_CHECKS.reset(deep)
             _doctor_running.release()
     if text in (Decision.PROFILE_MISMATCH.value, Decision.OWNERSHIP_UNPROVEN.value):
         return _NOT_LOADED
@@ -89,6 +90,8 @@ def _shared(path: str, text: str) -> str:
         return _FAILED
     kept = [_why(line) if line.startswith(_WHY) else _readable(line) for line in lines[1:]
             if line.partition(":")[0] in _SHARED_LINES[path] or (path == "doctor" and line.startswith(_WHY))]
+    if "status: action-recommended" in kept:
+        kept.append(_WHAT_TO_DO)
     return "\n".join([lines[0], *kept, *([_LEFT_OUT] if path == "doctor" else []), _SHORT])
 
 
@@ -99,7 +102,9 @@ def _readable(line: str) -> str:
 
 
 def _why(line: str) -> str:
-    """How often older messages left the view, and the reason as long as it is plain words: no number, no path."""
+    """How often older messages left the view, and the reason as long as it is plain words: no number, no path.
+    One counter for the whole store: it can tell of another chat, so the line says so."""
     counted, _, reason = line[2:].partition("; projected_count ")[0].partition("; last reason ")
+    counted = counted.replace("survival_fit: ", "survival_fit (all chats in this store): ", 1)
     plain = re.fullmatch(r"[A-Za-z_:;,.'() -]+", reason)
     return f"{counted}; last reason {reason}" if plain else f"{counted}; the reason stands in the full answer"

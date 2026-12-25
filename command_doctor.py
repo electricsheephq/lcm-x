@@ -15,13 +15,15 @@ from .db_bootstrap import SQLITE_WAL_RESET_ACTION, check_external_content_fts_st
 from .diagnostics import cover_note_opportunity, fresh_sqlite_check, hidden_rows_left_observation, sqlite_wal_reset_check
 from .lifecycle_state import LifecycleOtherWindowConflictError
 from .native_compaction import ADVICE as NATIVE_COMPACTION_ADVICE, status as native_compaction_status
+from .sqlite_util import _sqlite_savepoint
 from .store import _MESSAGE_SELECT_COLUMNS
 
 
 TWO_WINDOW_REPLAY_SCAN_LIMIT = 20_000
-# False leaves out the word index's deep check. It holds SQLite's only write lock for as long as it reads the index,
-# so in a big store other chats' messages would wait. The daily background check reports its own result either way.
-DEEP_INDEX_CHECK: ContextVar[bool] = ContextVar("lcm_doctor_deep_index_check", default=True)
+# False leaves out the checks that read the whole store. SQLite's two checks of the file keep the asking chat waiting (most of
+# a minute at 650,000 messages). The word index's deep check also holds SQLite's only write lock, so other chats' messages
+# would wait; the daily background check reports its own result either way.
+WHOLE_STORE_CHECKS: ContextVar[bool] = ContextVar("lcm_doctor_whole_store_checks", default=True)
 
 
 def two_window_replay_copies_check(engine: Any) -> dict[str, Any]:
@@ -186,8 +188,14 @@ def collect_doctor(engine: Any) -> DoctorFacts:
     store_conn = engine._store.connection
     dag_conn = engine._dag.connection
 
-    index_check = (command.check_external_content_fts_integrity if DEEP_INDEX_CHECK.get()
-                   else check_external_content_fts_structure)
+    whole = WHOLE_STORE_CHECKS.get()
+
+    def index_check(conn, spec):
+        if whole:
+            return command.check_external_content_fts_integrity(conn, spec)
+        with _sqlite_savepoint(conn):  # one snapshot: a message stored between its two counts is no broken index
+            return check_external_content_fts_structure(conn, spec)
+
     probe_errors: dict[str, bool] = {}
     schema_health = command.inspect_lcm_schema_health(store_conn, database_path=str(db_path))
     schema_missing_raw = schema_health.get("missing_tables")
@@ -204,7 +212,7 @@ def collect_doctor(engine: Any) -> DoctorFacts:
             return f"error: {exc}"
 
     try:
-        integrity_ok, integrity = fresh_sqlite_check(engine, "integrity_check")
+        integrity_ok, integrity = fresh_sqlite_check(engine, "integrity_check") if whole else (True, "left out")
         if integrity.startswith("error:"):
             probe_errors["sqlite_integrity"] = True
     except Exception as exc:  # pragma: no cover - defensive
@@ -279,7 +287,7 @@ def collect_doctor(engine: Any) -> DoctorFacts:
         journal_mode = f"error: {exc}"
         probe_errors["sqlite_journal_mode"] = True
     try:
-        _, quick_check = fresh_sqlite_check(engine, "quick_check")
+        _, quick_check = fresh_sqlite_check(engine, "quick_check") if whole else (True, "left out")
         if quick_check.startswith("error:"):
             probe_errors["sqlite_quick_check"] = True
     except Exception as exc:  # pragma: no cover - defensive

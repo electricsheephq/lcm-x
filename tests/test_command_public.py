@@ -12,7 +12,7 @@ import types
 
 import pytest
 
-from hermes_lcm import command, command_public, db_bootstrap
+from hermes_lcm import command, command_doctor, command_public, db_bootstrap
 from hermes_lcm.command_router import ROUTES
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.diagnostics import DAMAGED_STORE
@@ -82,6 +82,7 @@ def test_a_shared_chat_sees_no_folder_no_chat_key_and_no_other_chat(plugin, monk
         return
     body, _, last = said.rpartition("\n")
     assert last == command_public._SHORT
+    body = body.replace(command_public._WHAT_TO_DO, "")  # its "/lcm" is no folder
     assert not [word for word in PRIVATE if word in body], body
     assert body.startswith("LCM doctor\nstatus: " if raw == "doctor" else "LCM status\n")
     assert ("issues: " if raw == "doctor" else "store_messages: 1") in body
@@ -160,6 +161,14 @@ def test_sqlites_own_words_stay_out_of_a_shared_chat(raw, line, said):
     assert line in command_public.answer(raw, "cli", lambda: f"LCM {raw}\n{line}")
 
 
+def test_a_recommended_action_names_the_way_to_it():
+    def ask(status, window):
+        return command_public.answer("doctor", window, lambda: f"LCM doctor\nstatus: {status}")
+
+    assert command_public._WHAT_TO_DO in ask("action-recommended", "telegram")
+    assert command_public._WHAT_TO_DO not in ask("ok", "telegram") + ask("action-recommended", "cli")
+
+
 def test_the_map_of_a_shared_chat_names_no_store():
     assert command_public.answer("map", "telegram", lambda: "Prompt\nstore: /Users/real.name/lcm.db") == "Prompt"
 
@@ -169,7 +178,7 @@ def test_the_doctor_in_a_chat_never_takes_the_write_lock(plugin, monkeypatch, en
     ask, ran = handler(plugin, monkeypatch, engine), []
     for connection in {engine._store.connection, engine._dag.connection}:
         connection.set_trace_callback(ran.append)
-    writes = ("INSERT", "UPDATE", "DELETE", "REPLACE", "SAVEPOINT", "BEGIN IMMEDIATE", "BEGIN EXCLUSIVE")
+    writes = ("INSERT", "UPDATE", "DELETE", "REPLACE", "BEGIN IMMEDIATE", "BEGIN EXCLUSIVE")
 
     def wrote():
         return [sql for sql in ran if sql.lstrip().upper().startswith(writes)]
@@ -179,6 +188,30 @@ def test_the_doctor_in_a_chat_never_takes_the_write_lock(plugin, monkeypatch, en
     assert "issues: none" in said and command_public._LEFT_OUT in said
     full = ask("doctor", platform="cli")  # the control: a local window still runs it
     assert [sql for sql in wrote() if "integrity-check" in sql] and command_public._LEFT_OUT not in full
+
+
+def test_a_message_stored_during_the_doctor_is_no_broken_index(plugin, monkeypatch, engine):
+    """Another chat stores a message between counting the messages and counting the index."""
+    ask, stored = handler(plugin, monkeypatch, engine), []
+
+    def between(sql):
+        if sql.startswith("SELECT COUNT(*)") and "messages_fts_docsize" in sql and not stored:
+            stored.append(sql)
+            with sqlite3.connect(engine._store.db_path) as other:
+                other.execute("INSERT INTO messages (session_id, role, content, timestamp) VALUES ('other', 'user', 'hi', 1)")
+
+    engine._store.connection.set_trace_callback(between)
+    said = ask("doctor", platform="telegram")
+    assert stored and "messages_total: 3" in said and "issues: none" in said, said
+
+
+def test_the_doctor_in_a_chat_leaves_sqlites_full_checks_out(plugin, monkeypatch, engine):
+    """At 650,000 messages they take most of a minute, and the chat that asked waits for them."""
+    ask, ran, real = handler(plugin, monkeypatch, engine), [], command_doctor.fresh_sqlite_check
+    monkeypatch.setattr(command_doctor, "fresh_sqlite_check", lambda e, pragma: ran.append(pragma) or real(e, pragma))
+    said = ask("doctor", platform="telegram")
+    assert not ran and "issues: none" in said and command_public._LEFT_OUT in said
+    assert "sqlite_integrity: ok" in ask("doctor", platform="cli") and ran == ["integrity_check", "quick_check"]
 
 
 @pytest.mark.parametrize("damage", ["found in the background", "a row is missing"])
@@ -206,7 +239,8 @@ def test_the_doctor_reports_why_as_the_warning_in_the_chat_says(plugin, monkeypa
         assert "/lcm doctor reports " in warning and ("in time" in warning) is bool(summary_failure)
         answer = ask("doctor", platform="telegram")
         assert f" time(s); last reason window_overflow; last cause {summary_failure or cause}\n" in answer, answer
-        assert answer.count("survival_fit") == 1 and "rollback" not in answer and "lcm.db" not in answer
+        assert answer.count("survival_fit") == 1 and "survival_fit (all chats in this store): applied " in answer
+        assert "rollback" not in answer and "lcm.db" not in answer
     for count, private in ((3, "in /Users/real.name"), (4, "chat 20261201 refused")):
         engine._survival_record("window_overflow", 3, [1, 2, 3], 900, 100, 500, 0, None, fit_cause=private)
         answer = ask("doctor", platform="telegram")

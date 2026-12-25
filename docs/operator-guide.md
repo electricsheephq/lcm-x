@@ -224,7 +224,8 @@ those turns never reach the database file. A plugin-only rollback to v0.24.5
 or later is supported only when survival fits have not projected rows and the
 projection count is known. For a store whose survival fits projected rows, or
 whose projection count is unknown, a plugin-only rollback needs v0.27.0 or later.
-Check `/lcm doctor`'s `survival_fit` entry: a positive or unknown `projected_count`,
+Check the `survival_fit` entry of `/lcm doctor` in Hermes' terminal or desktop
+app (the short form in chats leaves the counts out): a positive or unknown `projected_count`,
 or `count_lost`, requires that floor. This entry is history and does not change
 the doctor's status. The `lcm_doctor` tool returns the record in its top-level
 `survival_fit` field, or null when no fit is recorded; it is outside `checks`
@@ -637,8 +638,8 @@ with the same ending (`a.db-wal` becomes `lcm.db-wal`), as
 describes.
 
 Malformed boolean, integer, or float values in the uniform `LCM_*` field loader
-keep the default and appear in `config_source_warnings` in `lcm_status` JSON,
-`/lcm status`, and the `lcm_doctor` configuration check. For example,
+keep the default and appear in `config_source_warnings` in `lcm_status` JSON, in
+`/lcm status` in Hermes' terminal or desktop app, and in the `lcm_doctor` configuration check. For example,
 `LCM_SURVIVAL_FIT=flase` keeps `true` and reports the key, a representation of the
 raw value limited to 40 characters, and the value used. Empty or whitespace-only
 values in that loader keep the default without a warning.
@@ -1556,7 +1557,7 @@ When `context.engine: lcm-x` is active, LCM takes its compaction threshold from,
 in order: `LCM_CONTEXT_THRESHOLD`, then `lcm.context_threshold` in config.yaml,
 then the Hermes core `compression.threshold` raised to at least the LCM default
 (`0.75`). A bare Hermes install seeds `compression.threshold: 0.50`, so without
-an LCM setting LCM uses `0.75`; `/lcm status` reports the source
+an LCM setting LCM uses `0.75`; `/lcm status` in Hermes' terminal or desktop app reports the source
 `config_yaml:compression.threshold(floored)` and a config warning when the
 inherited value was raised. To go lower, set `LCM_CONTEXT_THRESHOLD` or
 `lcm.context_threshold`. When Hermes core `compression.enabled` is false, LCM
@@ -1642,7 +1643,7 @@ engine keep OpenAI's compaction. LCM-X now sends the older messages of its
 chats to your summary model instead, and those calls count against that
 model's quota or bill.
 
-| `compression.codex_responses_native` | What happens | `openai_own_compaction` in `/lcm doctor` |
+| `compression.codex_responses_native` | What happens | `openai_own_compaction` in `/lcm doctor`, in Hermes' terminal or desktop app |
 |---|---|---|
 | not set, or `auto` | LCM-X keeps OpenAI's compaction out | `pass kept out of the chats LCM-X runs` |
 | `false` | Hermes does not ask OpenAI | `pass off by your own setting` |
@@ -2257,8 +2258,9 @@ readable through `externalized_ref`, `lcm_expand`, and `lcm_expand_query`.
 
 You can type `/lcm status`, `/lcm map`, `/lcm doctor` and `/lcm help` right after the install. They change
 nothing. Typed in a chat app, status and doctor give a short form without folders, chat keys or other chats;
-Hermes' terminal and desktop app show the full one. The short doctor also leaves out the deep check of the word
-index, because other chats would wait for it; LCM-X runs that check by itself in the background.
+Hermes' terminal and desktop app show the full one. The short doctor also leaves out the checks that read the
+whole database (SQLite's check of the file, and whether the word index matches every message), because chats would
+wait for them. LCM-X runs the second one by itself in the background.
 
 All other `/lcm` commands list, copy, change or delete stored data and are locked. Hermes lets everybody who may
 talk to the agent type them, also in a group, unless you list admins there (`group_allow_admin_from`). This
