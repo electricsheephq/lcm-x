@@ -121,8 +121,8 @@ from .retrieval_core import (
 )
 from .search_query import (
     AGE_DECAY_RATE, LIKE_TERM_LIMIT, build_recall_or_query, contains_emoji, is_identifier_shaped_query,
-    extract_quoted_phrases, normalize_search_sort, recall_content_terms,
-    requires_like_fallback, agent_grep_operands,
+    extract_quoted_phrases, extract_search_terms, normalize_search_sort, recall_content_terms,
+    requires_like_fallback, sanitize_like_query, agent_grep_operands,
 )
 from .sidecar_ingest import sidecar_session_id
 from .head_copy import _head_copy_candidate, exclude_head_copies, known_head_copies_in_rows, known_head_copy_ids
@@ -3058,10 +3058,9 @@ def _lcm_grep_add_saved_outputs(payload: dict[str, Any], args: dict[str, Any], *
     back unchanged when a message was found or there was nothing to search."""
     engine = _require_engine(kwargs)
     query = _coerce_query_arg(args.get("query"))
-    safe, tokens, operands = agent_grep_operands(query)
-    # Chinese, Japanese, Korean and emoji: this search also finds messages that hold only one of the words.
-    needed = [word.strip('"*').casefold() for word in operands] if (
-        not {"OR", "NOT"}.intersection(tokens) and requires_like_fallback(query, safe)) else []
+    # Chinese, Japanese, Korean and emoji: this search also finds messages that hold only one of its terms.
+    any_term = requires_like_fallback(query) and not re.search(r"\b(?:OR|NOT)\b", re.sub(r'"[^"]*"', " ", query))
+    needed = [term.casefold() for term in extract_search_terms(sanitize_like_query(query))] if any_term else []
 
     def is_evidence(hit: dict[str, Any]) -> bool:
         if hit.get("type") != "message" or hit.get("from_current_session"):

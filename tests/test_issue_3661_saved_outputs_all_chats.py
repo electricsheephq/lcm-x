@@ -340,7 +340,14 @@ def test_a_model_that_writes_out_every_declared_default_finds_it_too(archive):
     ("부산 예산", "부산 여행", "부산 예산 50000원", True),
     ("東京 予算", "東京旅行の予算", "東京 予算 50000円", False),  # both
     ("東京 OR 予算", "東京旅行", "東京 予算 50000円", False),  # either was asked for
+    ("(東京 OR 大阪) 予算", "東京の予算", "東京 予算 50000円", False),
+    ("東京 NOT 予算", "東京旅行", "東京 予算 50000円", False),
     ("launch 🚀", "a rocket 🚀", "launch 🚀 at noon", True),
+    ("launch 🚀", "launch is on Monday", "launch 🚀 at noon", True),
+    ("LAUNCH 🚀", "our launch: 🚀", "launch 🚀 at noon", False),
+    ('"東京 予算" 旅行', "予算と東京の旅行", '"東京 予算" 旅行 50000円', True),  # the phrase is not in it
+    ('"東京 予算" 旅行', "旅行の東京 予算", '"東京 予算" 旅行 50000円', False),
+    ("東京 予*", "東京旅行の予定", "東京 予* 50000円", False),
 ])
 def test_one_of_several_words_in_a_message_does_not_keep_the_files_closed(archive, query, message, file, reads_files):
     """A search with Chinese, Japanese, Korean or emoji finds messages with any of the words."""
@@ -350,5 +357,5 @@ def test_one_of_several_words_in_a_message_does_not_keep_the_files_closed(archiv
     assert any(hit.get("type") == "message" and hit["session_id"] == "other" for hit in result["results"])
     assert [hit["ref"] for hit in payload_hits(result)] == ([ref] if reads_files else [])
     assert ("externalized_scan" in result) is reads_files
-    if "OR" not in query:  # in these scripts a file matches only the words as typed
+    if not {"OR", "NOT"}.intersection(query.split()):  # in these scripts a file matches only the words as typed
         assert [hit["ref"] for hit in payload_hits(grep(archive, query=query, content_scope="externalized"))] == [ref]
