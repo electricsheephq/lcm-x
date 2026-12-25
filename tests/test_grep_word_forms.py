@@ -71,7 +71,9 @@ def test_the_best_hits_as_typed_keep_their_place(engine, monkeypatch):
 def test_saved_outputs_on_the_page_stay_separate_hits():
     typed = [{"type": "externalized", "ref": f"{name}.json"} for name in "abc"]
     page = {"results": list(typed), "total_results": 3, "limit": 3}
-    assert not tools._add_word_forms(page, {"results": typed, "total_results": 3, "fts_index": "stem"})
+    again = [{**hit, "snippet": "other marks"} for hit in reversed(typed)]
+    assert not tools._add_word_forms(page, {"results": again, "total_results": 3, "fts_index": "stem"})
+    assert page["results"] == typed and "fts_index" not in page
     form = {"type": "message", "store_id": 7}
     assert tools._add_word_forms(page, {"results": [form], "total_results": 20, "fts_index": "stem"})
     assert (page["results"], page["total_results"]) == ([typed[0], form, typed[1]], 20)

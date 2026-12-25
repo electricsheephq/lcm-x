@@ -2941,14 +2941,18 @@ def _add_word_forms(payload: dict[str, Any], forms: dict[str, Any]) -> bool:
     """Put hits on other forms of the words between the hits as typed, so that the best of those keep their place on the page."""
     if forms.get("fts_index") != "stem" or "message_search_error" in forms or "results" not in payload:
         return False
+    def identity(hit: dict[str, Any]) -> tuple:
+        return tuple(hit.get(key) for key in ("type", "store_id", "node_id", "ref"))
+
+    typed = {identity(hit) for hit in payload["results"]}
     merged: dict[tuple, dict[str, Any]] = {}
     for pair in zip_longest(payload["results"], forms.get("results") or []):
         for hit in filter(None, pair):
-            merged.setdefault(tuple(hit.get(key) for key in ("type", "store_id", "node_id", "ref")), hit)
-    page = list(merged.values())[:payload["limit"]]
-    if all(hit in payload["results"] for hit in page):
+            merged.setdefault(identity(hit), hit)
+    page = list(merged)[:payload["limit"]]
+    if typed.issuperset(page):
         return False
-    payload["results"] = page
+    payload["results"] = [merged[key] for key in page]
     payload["total_results"] = max(payload["total_results"], forms["total_results"], len(merged))
     payload["fts_index"] = "stem"
     return True
