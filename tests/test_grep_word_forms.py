@@ -7,7 +7,10 @@ import pytest
 
 from hermes_lcm import mcp_reader, tools
 from hermes_lcm.config import LCMConfig
+from hermes_lcm.dag import SummaryNode
 from tests.harness import engine_context
+from tests.test_issue_2225_reader_payload_search import archive  # noqa: F401 - pytest fixture
+from tests.test_issue_3661_saved_outputs_all_chats import grep as hermes_grep
 
 TEXTS = ("The invoice from Marten was paid in March", "We repaired config_loader today", "note one txt", "Error 4471 in the log",
          "An exact phrase here", "Something else entirely", "organized shelves")
@@ -323,3 +326,68 @@ def test_the_switch_that_stems_everything_adds_no_second_search(engine, monkeypa
     monkeypatch.setattr(tools, "_lcm_grep_full_text", lambda args, **kwargs: calls.append(1) or search(args, **kwargs))
     grep(engine, "zzqx")
     assert len(calls) == 1
+
+
+def test_a_stemmed_index_that_cannot_be_read_is_named(engine):
+    with_forms = grep(engine, "invoices")
+    engine._store._conn.execute("DROP TABLE messages_fts_stem")
+    engine._store._conn.commit()
+    assert engine._store._stem_state() == "ready" and with_forms["results"]
+    page = grep(engine, "invoices")
+    assert next(iter(page)) == "incomplete" and "other forms of the words was cut off" in page["incomplete"]
+    assert page["results"] == [] and not [key for key in page if key.startswith("_")]
+    assert "incomplete" not in grep(engine, "invoice")
+
+
+@pytest.mark.parametrize("args", [{}, {"exclude_current_session": True}])
+def test_a_search_for_forms_that_finds_nothing_is_complete(engine, args):
+    page = grep(engine, "zzqx", **args)
+    assert page["results"] == [] and "incomplete" not in page
+
+
+@pytest.mark.parametrize("sort", ["recency", "hybrid"])
+@pytest.mark.parametrize("query", ["not invoices", "invoices invoices"])
+def test_words_are_counted_as_typed(engine, sort, query):
+    assert "fts_index" not in grep(engine, query, sort=sort)
+    assert grep(engine, "invoices", sort=sort)["fts_index"] == "stem"
+
+
+@pytest.mark.parametrize("query, args", [("invoices\tpaying", {}), ("invoices\npaying", {}), ("invoices paying", {"sort": " Relevance "})])
+def test_other_spaces_and_spellings_change_nothing(engine, query, args):
+    assert grep(engine, query, **args)["results"] == grep(engine, "invoices paying")["results"] != []
+
+
+def test_a_question_sorted_by_relevance_in_capitals_mixes_like_relevance(engine):
+    live = [dict(role="user", content=f"invoices topic {i}", timestamp=60.0 + i) for i in range(4)]
+    engine.ingest([dict(role="user", content="one topic for March", timestamp=40.0)])
+    pages = [ask(engine, "invoices topic", live, limit=4, sort=sort) for sort in ("relevance", "Relevance")]
+    assert pages[0]["results"] == pages[1]["results"] and len({hit["store_id"] for hit in pages[1]["results"]} & {1, 8}) > 0
+
+
+def test_the_question_an_own_answer_and_a_summary_stand_on_one_page(engine):
+    own = store_answers(engine, json.dumps({"hits": [{"snippet": "the spare key for the shed is under the stone"}]}))[0]
+    node = engine._dag.add_node(SummaryNode(session_id=engine.current_session_id, depth=0, summary="shed maintenance", token_count=5,
+                                            source_token_count=9, source_ids=[1], source_type="messages", created_at=1.0))
+    page = ask(engine, "spare key shed", [dict(role="user", content="Where is the spare key for the shed?", timestamp=90.0)])
+    assert node in [hit.get("node_id") for hit in page["results"]] and page["results"][-1]["store_id"] == own
+    assert page["results"][0]["role"] == "user" and len(page["results"]) == 3
+
+
+def test_the_question_behind_openais_compaction_does_not_hide_the_message(engine):
+    sealed = dict(role="assistant", content="Noted.", timestamp=40.0,
+                  codex_reasoning_items=[{"type": "compaction", "encrypted_content": "sealed"}])
+    assert ask(engine, "invoices", [sealed, QUESTION])["fts_index"] == "stem"
+    assert "fts_index" not in ask(engine, "invoices", [QUESTION, sealed])  # before the item: the model may not read it
+
+
+@pytest.mark.parametrize("message, query, text", [("The invoice was paid", "invoices", "all invoices of March"),
+                                                  ("key number 4", "spare key", "the spare key")])
+def test_the_marks_go_with_the_last_hit_they_stand_for(archive, message, query, text):  # noqa: F811
+    archive.store.append("old", {"role": "user", "content": message})
+    archive.save("other", "padding " * 1700 + text)
+    page = hermes_grep(archive, query=query, limit=2)
+    assert [hit["type"] for hit in page["results"]] == ["externalized", "message"]
+    assert (page["retried"], page["sort"], "fts_index" in page) == ("any_term", "relevance", query == "invoices")
+    page = hermes_grep(archive, query=query, limit=1)
+    assert [hit["type"] for hit in page["results"]] == ["externalized"]
+    assert not {"retried", "fts_index"} & page.keys() and page["sort"] == "recency"

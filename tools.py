@@ -1639,6 +1639,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
     message_search_error: str | None = None
     summary_search_error: str | None = None
     term_notes: dict = {}
+    plain_index = False
 
     if content_scope in {"history", "both"}:
         try:
@@ -1674,6 +1675,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                     **({"_include_like_excerpt": True} if args.get("mode") == "recall" else {}),
                     **({"agent_operators": True} if args.get("_agent_operators") else {}),
                 )
+                plain_index = plain_index or getattr(engine._store, "_last_fts_index", "plain") != "stem"
                 if args.get("mode") != "recall":
                     msg_hits = collapse_duplicate_hits(msg_hits)
                 for hit in msg_hits:
@@ -2112,6 +2114,8 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
     }
     if args.get("_stemmed") and content_scope in {"history", "both"}:
         response["fts_index"] = getattr(engine._store, "_last_fts_index", "plain")
+    if args.get("_messages_only") and plain_index:
+        response["_plain_index"] = True  # the search for other forms fell back; its answer never leaves lcm_grep
     if role is not None:
         response["role"] = role
     if time_from is not None:
@@ -3079,7 +3083,7 @@ def _asks_in_plain_words(query: str) -> bool:
     Not with a quoted phrase or a ``term*`` prefix, and not one token that is no plain word: a file name, ``ERR_4471``, ``iOS``.
     """
     query = query.strip()
-    return not {'"', "*"}.intersection(query) and (" " in query or (query.isalpha() and query[1:] == query[1:].lower()))
+    return not {'"', "*"}.intersection(query) and (len(query.split()) > 1 or (query.isalpha() and query[1:] == query[1:].lower()))
 
 
 def _model_reads_all_hits(engine: "LCMEngine", hits: list[dict[str, Any]], live_messages: list[dict[str, Any]] | None) -> bool:
@@ -3202,6 +3206,7 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
         if not str(retry_sort or "").strip():
             # No order was asked for (absent, null or blank): rank the wider retry by relevance.
             retry_sort = "relevance"
+        retry_sort = normalize_search_sort(retry_sort)
         payload = json.loads(_lcm_grep_full_text({
             **parsed_args, "_payload_any_term_stash": True, "_payload_any_term_sort": retry_sort,
         }, **kwargs))
@@ -3216,7 +3221,7 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
         )
         or_query = " OR ".join(operands)
         # An own answer repeats the question it was asked, so it can hold every word when no message does.
-        first_hits = payload.get("results") or []
+        first_hits, first_sort = payload.get("results") or [], payload.get("sort")
         only_own = bool(first_hits) and is_own_answer(first_hits[0])  # they stand last
         kept = [hit for hit in first_hits if hit.pop("_found", False)][:1]
         only_read = not only_own and behind is not None and _model_reads_all_hits(
@@ -3286,8 +3291,9 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
             payload = retried_payload
             payload["query"] = query
             payload["retried"] = "any_term"
+        other_forms: set[tuple] = set()
         if (nothing_as_typed and _asks_in_plain_words(query) and "_stemmed" not in parsed_args
-                and operands and (retry_sort == "relevance" or (len(operands) == 1 and not only_read))
+                and operands and (retry_sort == "relevance" or (len(tokens) == 1 and not only_read))
                 and engine._store._stem_state() == "ready"):
             forms_args = {**parsed_args, **wider, "query": or_query, "sort": retry_sort, "content_scope": "history", "_stemmed": True,
                           "_allow_operators": True, "_grep_any_term": True, "_reader_default_payloads": False,
@@ -3297,17 +3303,27 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
                 forms_args, engine=engine, deadline=time.monotonic() + _LCM_GREP_WORD_FORMS_S)
             if read and "results" in forms:
                 forms["results"] = [hit for hit in forms["results"] if _grep_hit_key(hit) not in read]
+            typed = set(map(_grep_hit_key, payload.get("results") or []))
             if _add_word_forms(payload, forms, kept):
-                payload["sort"], payload["retried"] = normalize_search_sort(retry_sort), "any_term"
-            elif "error" in forms or "message_search_error" in forms:
+                payload["sort"], payload["retried"] = retry_sort, "any_term"
+                other_forms = set(map(_grep_hit_key, payload["results"])) - typed
+            if "error" in forms or "message_search_error" in forms or forms.get("_plain_index"):
                 payload = lead_with_incomplete(payload, incomplete_sentence(
                     ["the search for the words as typed"], ["the search for other forms of the words"]))
         if wide_payloads and not _reader_any_session(engine) and not str(args.get("content_scope") or "").strip():
-            own = {_grep_hit_key(hit) for hit in kept}.intersection(map(_grep_hit_key, payload.get("results") or []))
+            before = set(map(_grep_hit_key, payload.get("results") or []))
+            own = {_grep_hit_key(hit) for hit in kept} & before
             payload = _lcm_grep_add_saved_outputs(payload, parsed_args, **kwargs)
             if (only_own or only_read) and own and own.isdisjoint(map(_grep_hit_key, payload["results"])) and (
                     payload["results"][-1]["type"] == "message"):
                 payload["results"][-1] = kept[0]  # files take places from the end of the page, but not this one
+            left = set(map(_grep_hit_key, payload.get("results") or []))
+            if other_forms and left.isdisjoint(other_forms):
+                del payload["fts_index"]
+            wider_hits = before.difference(map(_grep_hit_key, first_hits))
+            if "retried" in payload and wider_hits and left.isdisjoint(wider_hits):  # files took all their places
+                del payload["retried"]
+                payload["sort"] = first_sort
         return json.dumps(payload)
 
     timeout_s = max(

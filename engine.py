@@ -7412,8 +7412,8 @@ class LCMEngine(
                 "later_statements", "min_sessions", "session_hints", "recall_guidance", "recency_floor",
                 "require_summary_leads", "exact_rerun",
             }}
-            if name in {"lcm_recall", "lcm_grep"} and messages and not native_compaction.holds_item(messages):
-                tool_kwargs["live_messages"] = messages
+            if name in {"lcm_recall", "lcm_grep"} and (live_messages := native_compaction.behind_last_item(messages)):
+                tool_kwargs["live_messages"] = live_messages
             # Native and registered agent calls share this dispatch. Internal
             # recall through dispatch explicitly pins summary event time off.
             recall_timing = (

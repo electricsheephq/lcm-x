@@ -333,14 +333,15 @@ answer never removes the key.
 
 - `lcm_recall`, `lcm_grep` with `mode='semantic'` or `'hybrid'`, and `lcm_recent`
   search under a time limit and can carry the key. A plain `lcm_grep` carries it when its page is complete for the words as
-  typed and only a wider try was cut: the one with any of the words (2 seconds, only beside messages the model still
+  typed and only a wider try was cut or failed: the one with any of the words (2 seconds, only beside messages the model still
   reads) or the one with other forms of the words (1 second). `lcm_evidence_pack`,
   `lcm_compile_evidence` and `lcm_retrieve` pass it on from the search they ran.
 - `lcm_recent` names dates. A date counts as read only after its check by message
   time. Ask once more, or for fewer days. If the answer is cut off again, tell the
   person which days are missing.
-- `lcm_grep` with `mode='full_text'` and `lcm_expand_query` search without a time
-  limit, so they never carry it. The time limit of `lcm_expand_query` covers only the
+- The first search of `lcm_grep` with `mode='full_text'` (all words as typed) and the
+  search of `lcm_expand_query` have no time limit, so they never set it; of a plain
+  `lcm_grep` it always names a wider try. The time limit of `lcm_expand_query` covers only the
   written answer. A reader that also searches copies of other stores waits only
   briefly for those copies in every mode, and marks a missing one `late` in
   `other_stores`.
@@ -370,7 +371,7 @@ A full-text query first looks for messages that hold all its words as typed. Onl
 again with any of the words (`retried: "any_term"`). Messages the model still reads, such as the question it is searching
 for, do not count as found when they are all there is; the best of them stays first. Hits on other forms of the words then stand between the hits as
 typed: `invoices` finds `invoice`. For several words this needs `sort` left out or `relevance`. They come from the stemmed index `lcm_recall`
-uses, and `fts_index: "stem"` says that the page holds some. A query with a quoted phrase or a `term*` prefix, and one
+uses, and `fts_index: "stem"` says that the page holds some. A mark goes when saved outputs take the places of all hits it stands for. A query with a quoted phrase or a `term*` prefix, and one
 token that is no plain word (`config_loader.py`, `ERR_4471`, `iOS`), keep their exact meaning.
 
 When `lcm_grep` or `lcm_recall` falls back to substring search, it keeps up to 256 of the longest terms and reports how many it skipped.
