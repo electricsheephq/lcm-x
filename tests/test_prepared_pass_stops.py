@@ -5,6 +5,7 @@ import random
 import pytest
 
 from hermes_lcm import compaction, leaf_prep, tokens
+from hermes_lcm.dag import SummaryNode
 from tests.test_787_slice1_background_leaf_prep import SUMMARY, _crossing_view, _frontier, _turn_end, _view
 from tests.test_787_slice1_background_leaf_prep import _isolated as _isolated
 from tests.test_787_slice1_background_leaf_prep import provider as provider
@@ -73,7 +74,7 @@ def test_a_pass_with_prepared_leaves_ends_without_a_call(ready, caplog):
 @pytest.mark.parametrize("off", [
     {"background_merge_prep_enabled": False}, {"depth_target_ratio": 0.0}, {"background_leaf_prep_enabled": False}, {},
     {"later_merge": True}, {"force": True},
-], ids=["no-merge-prep", "no-depth-target", "no-leaf-prep", "nothing-prepared", "only-a-later-merge-prepared", "forced"])
+], ids=["no-merge-prep", "no-depth-target", "no-leaf-prep", "nothing-prepared", "only-merges-out-of-turn-prepared", "forced"])
 def test_the_rule_changes_nothing_elsewhere(sweep, monkeypatch, provider, clock, off):
     """The same chat with the rule and without it: calls, list, stored rows and summaries, status."""
     seen, forced, later_merge = [], off.get("force", False), off.get("later_merge", False)
@@ -91,7 +92,13 @@ def test_the_rule_changes_nothing_elsewhere(sweep, monkeypatch, provider, clock,
         else:
             engine.ingest(view)
         if later_merge:
-            _seed(engine, engine._summary_frontier_nodes()[4:6])
+            for index in range(2):
+                engine._dag.add_node(SummaryNode(
+                    session_id="S", depth=1, summary=f"deeper {index}", token_count=1000, source_token_count=2000,
+                    source_ids=[], source_type="messages", created_at=float(index)))
+            nodes = engine._summary_frontier_nodes()
+            _seed(engine, [node for node in nodes if node.depth == 0][4:6])
+            _seed(engine, [node for node in nodes if node.depth == 1])
         with monkeypatch.context() as patch:
             if not rule:
                 patch.setattr(engine, "_runs_on_prepared_work", lambda *_: False)
@@ -105,7 +112,7 @@ def test_the_rule_changes_nothing_elsewhere(sweep, monkeypatch, provider, clock,
     assert {"leaf", "condense"} & set(seen[0]["calls"]) or off == {"depth_target_ratio": 0.0}
 
 
-@pytest.mark.parametrize(("times", "merged"), [(1.5, False), (6, True)])
+@pytest.mark.parametrize(("times", "merged"), [(1.5, False), (3.5, True), (6, True)])
 def test_a_due_merge_waits_only_while_the_block_is_small(ready, times, merged):
     engine, view, chain, events = ready(times=times)
     _compress(engine, view)

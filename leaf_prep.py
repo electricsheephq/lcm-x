@@ -830,7 +830,7 @@ class _LeafPrep:
             if job.merges_first:
                 self._prepare_merges(job, conn)
             self._prepare_on(job, conn)
-            if job.merge_plan:
+            if job.merge_plan and not job.merges_first:
                 self._prepare_merges(job, conn)
         finally:
             conn.close()
@@ -841,7 +841,8 @@ class _LeafPrep:
         if not job.merge_plan or job.config.depth_target_ratio <= 0:
             return False
         bounds = levels(job.threshold_tokens, job.context_length, job.config.leaf_chunk_tokens)
-        freed = sum(leaf.source_tokens - leaf.summary_tokens for leaf in self.peek_leaf_chain(job))
+        freed = sum(leaf.source_tokens - leaf.summary_tokens for leaf in self.peek_leaf_chain(job)
+                    if leaf.route_fingerprint == job.fingerprint)
         return bounds is not None and freed >= job.threshold_tokens - bounds[1]
 
     def _prepare_merges(self, job: _Job, conn: sqlite3.Connection) -> None:

@@ -71,6 +71,33 @@ def test_merges_go_before_further_leaves_once_these_are_enough(sweep, provider, 
     assert asked[0] == ("merge" if first else "leaf") and len(asked) == chunks
 
 
+@pytest.mark.parametrize("change", ["route changed", "merge fails"])
+def test_merges_first_wastes_no_calls(sweep, provider, clock, change):
+    """Leaves of another route are not enough for anything; a merge that fails is asked once per turn, not again after the leaves."""
+    engine = sweep(leaves=8, background_merge_prep_enabled=True, depth_target_ratio=0.3)
+    engine._summary_circuit_breaker.failure_threshold = 1_000
+    view, asked = _crossing_view(engine), []
+
+    def answer(prompt):
+        asked.append("leaf" if prompt.count("alpha beta") > 60 else "merge")
+        if asked[-1] == "merge" and change == "merge fails":
+            raise RuntimeError("HTTP 503 upstream")
+        return SUMMARY
+
+    provider.result = answer
+    _turn_end(engine, view, tokens_now=55_000)
+    clock.offset += 700
+    asked.clear()
+    if change == "route changed":
+        engine._config.custom_instructions = "Write in French."
+    _turn_end(engine, view, tokens_now=55_000)
+    if change == "route changed":
+        assert asked == ["leaf"] * 8
+    else:
+        last = max(index for index, kind in enumerate(asked) if kind == "leaf")
+        assert asked[0] == "merge" and last == len(asked) - 1
+
+
 def _take_prepared(engine, **options):
     return engine._run_threshold_sweep_condensation(
         target_tokens=1, pass_budget=0, deadline=float("inf"), cached_only=True, **options)
