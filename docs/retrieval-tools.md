@@ -245,7 +245,8 @@ It needs a Hermes version with plugin sections in the system prompt, and both
 `lcm_recall` and `lcm_grep`: if `LCM_DISABLED_TOOLS` names one of them, the paragraph is
 left out. All plugins together have 8,000 characters for such sections, and Hermes
 leaves out a section that doesn't fit any more and writes a warning to its log. With
-`look` LCM-X's section has about 1,700 characters instead of 500.
+`look` LCM-X's section has about 1,700 characters instead of 500, and in a store with
+local days about 180 more.
 
 ### Questions about a day
 
@@ -263,10 +264,19 @@ day, of 132.
 | UTC days | 51 | 57 |
 | local days | 18 | 5 |
 
-So a store in UTC days doesn't get the sentence. On 137 messages that ask for no time, 274 answers with the sentence
-stayed within the limits for wrong, outdated and harmful answers that were set beforehand, against 274 without it; that
-was in UTC days. `look` was on in all these runs. The sentence in local days without `look`, real chats and other
-models haven't been measured.
+So a store in UTC days doesn't get the sentence. The gain came from "what have we done so far today?" (17 wrong answers
+of 88 without the sentence, 3 with it); "yesterday" was right almost every time without it, too. "Last week" and "since
+Monday" were not asked. `look` was on in these runs. Without it, 36 of the questions about today were asked again,
+once with and once without the sentence: 1 instead of 8 of 36 answers told a thing of another day. The agent then asked
+for the day every time; without the sentence it called no tool in 18 of 36 answers. An answer took about 11 seconds
+instead of 9.
+
+On 137 messages that ask for no time, 274 answers with the sentence stayed within the limits for wrong, outdated and
+harmful answers that were set beforehand, against 274 without it; that was in UTC days and with `look`.
+
+`lcm_recent` knows what was said and done on a day, not what is planned for it. In a new chat it finds nothing of earlier
+chats, with or without the sentence; the measurements were made in one chat that runs on. Real chats and other models haven't been measured. A local day is the day of the time zone that the store has
+noted: Hermes' `timezone`, otherwise the machine's. On a server in another zone it is the server's.
 
 It is left out when `LCM_DISABLED_TOOLS` names `lcm_recent`. A chat keeps the text it began with until Hermes builds
 its system prompt again, for example at a compaction.
