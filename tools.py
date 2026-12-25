@@ -578,6 +578,9 @@ _LCM_GREP_EXTERNALIZED_FILE_CAP = 256
 _LCM_GREP_EXTERNALIZED_DISCOVERY_CAP = 4096
 _LCM_GREP_EXTERNALIZED_METADATA_READ_BYTES = 64 * 1024
 _LCM_GREP_EXTERNALIZED_CONTENT_BYTES = 512_000
+# Saved outputs of other chats (#3661): a whole file up to 16 MiB, newest first, for at most half a second per call.
+_LCM_GREP_WIDE_PAYLOAD_BYTES = 16 * 1024 * 1024
+_LCM_GREP_WIDE_PAYLOAD_SECONDS = 0.5
 _LCM_GREP_EXTERNALIZED_DOCUMENT_TAIL_BYTES = 64 * 1024
 _LCM_GREP_RESPONSE_CHAR_CAP = 64_000
 _LCM_RECENT_DEFAULT_LIMIT = 10
@@ -1276,7 +1279,50 @@ def _annotate_subagent_lineage(engine: "LCMEngine", hits: list[dict[str, Any]]) 
             hit["lineage"] = f"subagent of {parent}"
 
 
-def _reader_payload_search(path: Path, budget: int, in_scope) -> dict[str, Any]:
+_PAYLOAD_SESSION_ID = re.compile(rb'"session_id"\s*:\s*("(?:[^"\\]|\\.)*")')
+
+
+def _payload_first_look(path: Path, words: list[bytes], deadline: float, wanted) -> str:
+    """First look at one saved output of any chat (#3661), at a small part of the cost of parsing it.
+
+    "other" when it names only chats that are not ``wanted`` (``None``: every chat is); "parse" when every one of ``words`` stands in its bytes;
+    "skip" when one is missing; "cut" when one is missing and the file goes on past the size cap; "time" at the
+    deadline. ``words`` are lower-case ASCII letters and digits, which JSON never escapes, so a file without one of
+    them cannot match; a file with one of the letters of ``_ASCII_CASE_FOLDS`` is parsed, because the match takes them
+    for ASCII ones. A file that cannot be read here is parsed too: the full check names the reason."""
+    data = bytearray()
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+        try:
+            while len(data) < _LCM_GREP_WIDE_PAYLOAD_BYTES:
+                if time.monotonic() >= deadline:
+                    return "time"
+                part = os.read(fd, 1024 * 1024)
+                if not part:
+                    break
+                data += part
+                if len(data) == len(part):
+                    # LCM writes the owner before the content; a header that says anything unusual is left to the parser.
+                    owners = [] if wanted is None else _PAYLOAD_SESSION_ID.findall(
+                        part[:_LCM_GREP_EXTERNALIZED_METADATA_READ_BYTES].split(b'"content":')[0])
+                    if owners and not any(wanted(json.loads(owner)) for owner in owners):
+                        return "other"
+                    if not words:
+                        return "parse"
+        finally:
+            os.close(fd)
+    except (OSError, ValueError):
+        return "parse"
+    lowered = bytes(data).lower()
+    if all(word in lowered for word in words) or not (
+        lowered.isascii() or not any(letter in data for letter in _ASCII_CASE_FOLD_BYTES)
+    ):
+        return "parse"
+    return "cut" if len(data) >= _LCM_GREP_WIDE_PAYLOAD_BYTES else "skip"
+
+
+def _reader_payload_search(path: Path, budget: int, in_scope,
+                           content_bytes: int = _LCM_GREP_EXTERNALIZED_CONTENT_BYTES) -> dict[str, Any]:
     """Validate and search one no-follow file; every unbuffered read spends the budget."""
     result = {"status": "unreadable", "bytes_read": 0}
     fd = -1
@@ -1350,7 +1396,7 @@ def _reader_payload_search(path: Path, budget: int, in_scope) -> dict[str, Any]:
                 created = float(document.get("created_at") or 0)
                 encoded_size = offset + index - len(prefix)
                 handle.seek(len(prefix))
-                raw = read(min(encoded_size, _LCM_GREP_EXTERNALIZED_CONTENT_BYTES))
+                raw = read(min(encoded_size, content_bytes))
                 for trim in range(min(7, len(raw) + 1)):
                     try:
                         content = json.loads(b'"' + raw[:len(raw) - trim] + b'"')
@@ -1381,6 +1427,7 @@ _PAYLOAD_TOKEN = f"(?:[^\\W_]|[{_COMBINING_MARKS}])"
 # Kelvin sign). Content without them lets an ASCII first word be found with str.find on lower(), exactly as the regex
 # would find it; other content takes the regex search.
 _ASCII_CASE_FOLDS = re.compile("[" + "".join(map(chr, (0x130, 0x131, 0x17F, 0x212A))) + "]")
+_ASCII_CASE_FOLD_BYTES = tuple(chr(code).encode() for code in (0x130, 0x131, 0x17F, 0x212A))
 
 
 def _operand_hit(pattern: "re.Pattern[str]", content: str, lower: str | None, first: str) -> "re.Match[str] | None":
@@ -1438,8 +1485,8 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
     both raw-message and summary-node hits. Callers may explicitly request
     ``session_scope='all'`` (every session in the local LCM database) or
     ``session_scope='session'`` (a single ``session_id``); broader scopes return
-    raw-message hits only and exist for bounded archive recovery over rows already
-    present in ``lcm.db``. ``limit`` is clamped to ``_LCM_GREP_HARD_LIMIT_CAP``
+    raw-message hits, never summaries, and exist for bounded archive recovery over rows
+    already present in ``lcm.db``; saved tool outputs are searched as ``content_scope`` says (#3661). ``limit`` is clamped to ``_LCM_GREP_HARD_LIMIT_CAP``
     regardless of input.
     """
     engine = _require_engine(kwargs)
@@ -1546,6 +1593,8 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
         )
 
     reader_mode = _reader_any_session(engine)
+    # The reader and, outside the current session, Hermes search the saved outputs of every chat in scope (#3661).
+    wide_payloads = reader_mode or session_scope != "current"
     reader_default_payloads = reader_mode and args.get("_reader_default_payloads") is True and session_scope != "current"
     if reader_default_payloads:
         content_scope = "both"
@@ -1553,7 +1602,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
     reader_sessions = {}
 
     def payload_in_scope(session_id):
-        if not reader_mode:
+        if not wide_payloads:
             return session_id == engine.current_session_id
         if not session_id or session_id in excluded_session_ids or (session_scope != "all" and session_id not in reader_session_ids):
             return False
@@ -1561,11 +1610,10 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
             reader_sessions[session_id] = engine._store.has_session_messages(session_id)
         return reader_sessions[session_id]
 
+    def may_hold(session_id):  # payload_in_scope without the look into the store: enough to skip a file
+        return session_id not in excluded_session_ids and (session_scope == "all" or session_id in reader_session_ids)
+
     searches_externalized = content_scope in {"externalized", "both"}
-    if searches_externalized and session_scope != "current" and not reader_mode:
-        return json.dumps({
-            "error": "Externalized payload search supports session_scope=current only",
-        })
     if searches_externalized and session_scope == "current" and not engine.current_session_id:
         return json.dumps({"error": "Externalized payload search requires an active session"})
 
@@ -1682,7 +1730,8 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
     partial_reasons: list[str] = []
     payload_bytes = 0
     payloads_searched = 0
-    if searches_externalized and reader_mode:
+    payload_deadline = time.monotonic() + _LCM_GREP_WIDE_PAYLOAD_SECONDS  # listing the folder counts too
+    if searches_externalized and wide_payloads:
         try:
             reader_storage = get_large_output_storage_dir(
                 engine._config, hermes_home=engine._hermes_home, create=False).resolve()
@@ -1706,9 +1755,9 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
         # rather than leak unscoped payloads. Source remains valid for summary
         # search above, so it intentionally does not affect summary omission.
         externalized_results_omitted = True
-    elif searches_externalized and current_session_id not in excluded_session_ids:
+    elif searches_externalized and (wide_payloads or current_session_id not in excluded_session_ids):
         try:
-            storage_dir = reader_storage if reader_mode else get_large_output_storage_dir(
+            storage_dir = reader_storage if wide_payloads else get_large_output_storage_dir(
                 engine._config,
                 hermes_home=engine._hermes_home,
                 create=False,
@@ -1727,18 +1776,26 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
             "rejected_invalid_or_unreadable": 0,
             "rejected_session_mismatch": 0,
         }
-        if externalized_refs is None or reader_mode:
+        own_refs = set()
+        if session_scope == "session" and not reader_mode and externalized_refs is None:
+            # The chat's messages name its files, so they come first and other chats' files cannot use up the caps.
+            try:
+                own_refs = engine._store.externalized_refs_of_session(explicit_session_id)
+            except sqlite3.Error as exc:  # only the order depends on it
+                logger.warning("Could not read the chat's saved-output names: %s", exc)
+        if externalized_refs is None or wide_payloads:
             discovered_refs = []
             try:
                 if externalized_refs is not None:
                     paths = (storage_dir / ref for ref in externalized_refs)
-                elif reader_mode:
+                elif wide_payloads:
                     # The reader keeps the newest names, not the first ones the file system lists: names only (no
                     # stat or open), streamed into a heap that keeps the newest cap+1 by name (memory and sort bounded
                     # by the cap), then capped below. Path.iterdir is never called here: from 3.13 it lists eagerly.
                     with os.scandir(storage_dir) as entries:
                         paths = [storage_dir / name for name in heapq.nlargest(
-                            _LCM_GREP_EXTERNALIZED_DISCOVERY_CAP + 1, (entry.name for entry in entries))]
+                            _LCM_GREP_EXTERNALIZED_DISCOVERY_CAP + 1, (entry.name for entry in entries),
+                            key=(lambda name: (name in own_refs, name)) if own_refs else None)]
                 else:
                     paths = storage_dir.iterdir()
                 for entries_seen, path in enumerate(paths, start=1):
@@ -1750,7 +1807,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                     discovered_refs.append(path.name)
             except OSError:
                 discovered_refs = []
-                if reader_mode and externalized_refs is None:
+                if wide_payloads and externalized_refs is None:
                     partial_reasons.append("unreadable")  # the payload folder could not be listed: nothing was searched
             # Bound directory consumption before sorting so one busy payload
             # directory cannot make a search materialize every sidecar name.
@@ -1759,12 +1816,16 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
             for ref in discovered_refs:
                 scan_counts["discovery_files"] += 1
                 path = storage_dir / ref
+                if wide_payloads and not reader_mode and externalized_refs is None:
+                    # No look at 4,096 files before the time limit starts: opening refuses a link.
+                    candidate_refs.append(ref)
+                    continue
                 if path.is_symlink():
                     scan_counts["rejected_symlink"] += 1
-                    if reader_mode and externalized_refs is not None:
+                    if wide_payloads and externalized_refs is not None:
                         return json.dumps({"error": f"Externalized ref is a symlink: {ref}"})
                     continue
-                if reader_mode:
+                if wide_payloads:
                     candidate_refs.append(ref)
                     continue
                 metadata = _inspect_externalized_payload_metadata(
@@ -1804,12 +1865,13 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                     scan_counts["rejected_invalid_or_unreadable"] += 1
         else:
             candidate_refs = externalized_refs
-        if reader_mode:
+        if wide_payloads:
             def newest(ref):
                 try:
-                    return (1, ref, ref) if re.match(r"^\d{8}_\d{6}_", ref) else (0, (storage_dir / ref).lstat().st_mtime, ref)
+                    return (ref in own_refs, 1, ref, ref) if re.match(r"^\d{8}_\d{6}_", ref) else (
+                        ref in own_refs, 0, (storage_dir / ref).lstat().st_mtime, ref)
                 except OSError:
-                    return (0, 0, ref)
+                    return (ref in own_refs, 0, 0, ref)
             candidate_refs.sort(key=newest, reverse=True)
             if scan_counts["discovery_truncated"]:
                 partial_reasons.append("discovery_cap")
@@ -1822,6 +1884,11 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
         stash_any_term = (reader_default_payloads and args.get("_payload_any_term_stash") is True
                           and len(match_operands) >= 2 and not {"OR", "NOT"}.intersection(match_tokens))
         any_term_matches: list[dict[str, Any]] = []
+        first_look = [word.lower().encode("ascii") for word in re.findall(
+            _PAYLOAD_TOKEN + "+", " ".join(match_operands) or query)] if (
+            wide_payloads and not reader_mode and externalized_refs is None and query.isascii()
+            and not {"OR", "NOT"}.intersection(match_tokens)
+        ) else []
         for ref in candidate_refs:
             content_bytes = _LCM_GREP_EXTERNALIZED_CONTENT_BYTES
             if reader_mode:
@@ -1831,7 +1898,23 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                 if payload_bytes >= READER_PAYLOAD_BYTE_CAP:
                     partial_reasons.append("byte_cap")
                     break
-            if externalized_refs is not None and not reader_mode:
+            elif wide_payloads:
+                look = "time" if time.monotonic() >= payload_deadline else "parse" if externalized_refs is not None else (
+                    _payload_first_look(storage_dir / ref, first_look, payload_deadline,
+                                        None if session_scope == "all" and not excluded_session_ids else may_hold))
+                if look == "time":
+                    partial_reasons.append("time_cap")
+                    break
+                if look == "other":
+                    scan_counts["rejected_session_mismatch"] += 1
+                    continue
+                if look != "parse":
+                    if look == "cut":
+                        partial_reasons.append("prefix")
+                    payloads_searched += 1
+                    scan_counts["scanned_files"] += 1
+                    continue
+            if externalized_refs is not None and not wide_payloads:
                 path = storage_dir / ref
                 if path.is_symlink():
                     scan_counts["rejected_symlink"] += 1
@@ -1850,7 +1933,14 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                     scan_counts["rejected_invalid_or_unreadable"] += 1
                     return json.dumps({"error": f"Externalized ref is not readable: {ref}"})
             try:
-                if reader_mode:
+                if wide_payloads and not reader_mode:
+                    payload = _reader_payload_search(
+                        storage_dir / ref, 2 * _LCM_GREP_WIDE_PAYLOAD_BYTES, payload_in_scope,
+                        content_bytes=_LCM_GREP_WIDE_PAYLOAD_BYTES)
+                    payloads_searched += payload["status"] != "out_of_scope"
+                    if payload.get("scan_truncated"):
+                        partial_reasons.append("prefix")
+                elif reader_mode:
                     payload = _reader_payload_search(storage_dir / ref, READER_PAYLOAD_BYTE_CAP - payload_bytes, payload_in_scope)
                     payload_bytes += payload["bytes_read"]
                     payloads_searched += payload["status"] != "out_of_scope"
@@ -1877,11 +1967,13 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                     break  # the budget ran out before this file's checks finished: byte_cap is recorded, earlier matches stand
                 scan_counts["rejected_session_mismatch" if status == "out_of_scope" else "rejected_invalid_or_unreadable"] += 1
                 if externalized_refs is not None:
-                    return json.dumps({"error": f"Externalized ref is not readable{' or not owned by the requested scope' if reader_mode else ''}: {ref}"})
-                if reader_mode and status != "out_of_scope":
+                    return json.dumps({"error": f"Externalized ref is not readable{' or not owned by the requested scope' if wide_payloads else ''}: {ref}"})
+                if wide_payloads and status != "out_of_scope":
                     partial_reasons.append("unreadable")  # a payload this reader could not parse was not searched
                 continue
             scan_counts["scanned_files"] += 1
+            if args.get("_skip_own_answers") and is_own_answer({"tool_name": payload.get("tool_name")}):
+                continue  # a saved answer of these tools repeats the question and what it found elsewhere
             if not payload_in_scope(payload.get("session_id")):
                 scan_counts["rejected_session_mismatch"] += 1
                 if externalized_refs is not None:
@@ -1916,8 +2008,9 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                 "_match_tier": tier,
                 "_terms": terms,
             }
-            if reader_mode:
-                item.update(session_id=payload.get("session_id"), from_current_session=False)
+            if wide_payloads:
+                item.update(session_id=payload.get("session_id"), from_current_session=(
+                    not reader_mode and payload.get("session_id") == current_session_id))
                 if is_own_answer({"tool_name": payload.get("tool_name")}):
                     item["tool_name"] = payload["tool_name"]
             if stash_any_term and tier == 2:
@@ -1934,7 +2027,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
         for item in (externalized_matches[:payload_slots] if reader_default_payloads else externalized_matches):
             item_chars = len(json.dumps(item, ensure_ascii=False))
             if response_chars + item_chars > _LCM_GREP_RESPONSE_CHAR_CAP:
-                if reader_mode:
+                if wide_payloads:
                     partial_reasons.append("response_cap")
                 break
             response_chars += item_chars
@@ -1953,12 +2046,16 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
             stashed_any_term.append(item)
         externalized_scan = {
             **scan_counts,
-            "file_limit": READER_PAYLOAD_FILE_CAP if reader_mode else _LCM_GREP_EXTERNALIZED_FILE_CAP,
+            "file_limit": READER_PAYLOAD_FILE_CAP if reader_mode else (
+                _LCM_GREP_EXTERNALIZED_DISCOVERY_CAP if wide_payloads else _LCM_GREP_EXTERNALIZED_FILE_CAP),
             "discovery_limit": _LCM_GREP_EXTERNALIZED_DISCOVERY_CAP,
             "content_bytes_per_file": _LCM_GREP_EXTERNALIZED_CONTENT_BYTES,
             "response_char_limit": _LCM_GREP_RESPONSE_CHAR_CAP,
-            "active_session_only": not reader_mode,
+            "active_session_only": not wide_payloads,
         }
+        if wide_payloads and not reader_mode:
+            externalized_scan.update(content_bytes_per_file=_LCM_GREP_WIDE_PAYLOAD_BYTES,
+                                     time_limit_s=_LCM_GREP_WIDE_PAYLOAD_SECONDS)
 
     if sort == "hybrid":
         max_message_directness = max(
@@ -2025,7 +2122,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
         response["partial"] = {"payloads_searched": payloads_searched,
                                "payloads_total": (">4096" if scan_counts["discovery_truncated"] else len(candidate_refs)) if externalized_scan else 0,
                                "reasons": list(dict.fromkeys(partial_reasons)),
-                               "prefix_bytes": _LCM_GREP_EXTERNALIZED_CONTENT_BYTES}
+                               "prefix_bytes": _LCM_GREP_EXTERNALIZED_CONTENT_BYTES if reader_mode else _LCM_GREP_WIDE_PAYLOAD_BYTES}
     if message_search_error is not None:
         response["message_search_error"] = message_search_error
     if summary_search_error is not None:
@@ -2949,6 +3046,46 @@ def _lcm_grep_timed_answer(payload: dict[str, Any]) -> str:
     return json.dumps(lead_with_incomplete(payload, incomplete_sentence(finished, cut)))
 
 
+def _lcm_grep_add_saved_outputs(payload: dict[str, Any], args: dict[str, Any], **kwargs) -> dict[str, Any]:
+    """#3661: a Hermes search over other chats that names no ``content_scope`` also looks into saved tool outputs,
+    unless a message of another chat holds all the words. The current chat does not count, because it holds the
+    question itself, nor does an earlier answer of these tools, because it repeats the question. ``payload`` comes
+    back unchanged when a message was found or there was nothing to search."""
+    engine = _require_engine(kwargs)
+
+    def is_evidence(hit: dict[str, Any]) -> bool:
+        if hit.get("type") != "message" or hit.get("from_current_session"):
+            return False
+        if hit.get("role") != "tool":
+            return True
+        return not is_own_answer(engine._store.get(hit.get("store_id")) or {})
+
+    messages = payload.get("results")
+    if "error" in payload or payload.get("message_search_error") or not isinstance(messages, list):
+        return payload
+    try:
+        if payload.get("retried") is None and any(map(is_evidence, messages)):
+            return payload
+        found = json.loads(_lcm_grep_full_text({**args, "content_scope": "externalized", "_skip_own_answers": True}, **kwargs))
+    except Exception as exc:  # the messages are the answer the person had before; a failed extra look must not cost it
+        logger.warning("Saved-output search failed: %s", exc)
+        found = {"partial": {"payloads_searched": 0, "payloads_total": 0, "reasons": ["unreadable"],
+                             "prefix_bytes": _LCM_GREP_WIDE_PAYLOAD_BYTES}}
+    if "error" in found or not ("externalized_scan" in found or "partial" in found):
+        return payload
+    files, limit = found.get("results") or [], payload["limit"]
+    # The files hold every word and the messages do not, so they come first, but take at most three places from them.
+    files = files[:max(limit - len(messages), min(3, limit))]
+    if files and not messages:  # nothing here comes from the any-term retry
+        payload.pop("retried", None)
+        payload["sort"] = found["sort"]
+    payload["results"] = files + messages[:limit - len(files)]
+    payload["total_results"] += found.get("total_results", 0)
+    payload["content_scope"] = "both"
+    payload.update({key: found[key] for key in ("externalized_scan", "partial") if key in found})
+    return payload
+
+
 def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
     """Search LCM history using full-text, semantic, or RRF hybrid retrieval."""
     request_started = time.monotonic()
@@ -2969,8 +3106,11 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
     parsed_args.pop("_stemmed", None)
     parsed_args.pop("_payload_any_term_stash", None)
     parsed_args.pop("_payload_any_term_sort", None)
+    parsed_args.pop("_skip_own_answers", None)
     parsed_args["_agent_operators"] = True
     parsed_args["_reader_default_payloads"] = _reader_any_session(engine) and mode == "full_text" and "content_scope" not in args
+    # Hermes outside the current session: one search of the saved outputs per call, as in the reader.
+    wide_payloads = _reader_any_session(engine) or str(args.get("session_scope", "current")).lower() in {"all", "session"}
     if mode == "full_text":
         if getattr(engine._config, "recall_grep_stemmed", False):
             # MessageStore.search owns the same readiness/failure fallback as recall.
@@ -3007,7 +3147,7 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
         ):
             retry_args = {**parsed_args, "query": or_query, "sort": retry_sort,
                           "_agent_operators": True, "_allow_operators": True, "_grep_any_term": True}
-            if _reader_any_session(engine):
+            if wide_payloads:
                 retry_args["content_scope"] = "history"  # one payload budget per call; OR is history syntax
                 retry_args.pop("externalized_refs", None)  # payload-only: refused with content_scope=history
                 retry_args["_reader_default_payloads"] = False
@@ -3018,7 +3158,7 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
             if payload.get("search_terms_skipped", 0) > retried_payload.get("search_terms_skipped", 0):
                 retried_payload["search_terms_skipped"] = payload["search_terms_skipped"]
                 retried_payload["search_terms_note"] = payload["search_terms_note"]
-            if _reader_any_session(engine):
+            if wide_payloads:
                 for key in ("partial", "externalized_scan", "externalized_results_omitted", "content_scope", "externalized_refs"):
                     if key in payload:
                         retried_payload[key] = payload[key]
@@ -3043,6 +3183,8 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
             payload = retried_payload
             payload["query"] = query
             payload["retried"] = "any_term"
+        if wide_payloads and not _reader_any_session(engine) and not str(args.get("content_scope") or "").strip():
+            payload = _lcm_grep_add_saved_outputs(payload, parsed_args, **kwargs)
         return json.dumps(payload)
 
     timeout_s = max(
