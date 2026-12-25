@@ -231,6 +231,32 @@ def test_one_id_for_two_tool_calls(tmp_path, monkeypatch, provider, _isolated, c
         engine.shutdown()
 
 
+@pytest.mark.parametrize("sweep", [True, False])
+@pytest.mark.parametrize("mode", MODES)
+def test_the_slice_ends_between_a_call_and_its_result(tmp_path, monkeypatch, provider, _isolated, caplog, mode, sweep):  # noqa: F811
+    """The result is stored behind the next user message. A late message is not put between the two, or the result would
+    stand alone and leave the list although no summary holds it. The pass ends after the slice: the model does not answer."""
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+    late, waiting = _message("user", "late", 20), _messages("w", 420)[1:]
+    call = {**_message("assistant", "call", 95), "tool_calls": [
+        {"id": "call_7", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]}
+    answer = {**_message("tool", "answer", 20), "tool_call_id": "call_7", "tool_name": "read_file"}
+    count = next(n for n in range(120, 420, 2) if tokens.count_messages_tokens([late, *waiting[:n]]) >= 45_000)
+    waiting = waiting[:count]
+    engine, view, _late = _chat(tmp_path, "front", stored=[*waiting[:46], call, *waiting[47:110], late, answer, *waiting[110:]],
+                                view=[late, *waiting[:46], call, answer, *waiting[47:]])
+    engine._config.threshold_full_sweep_enabled, engine._config.survival_fit = sweep, True  # as shipped, this chat then ends
+    try:
+        chain = _turn_end(engine, view)
+        rows = {row["store_id"]: row["content"] for row in _rows(engine)}
+        assert rows[chain[0].covered_store_ids[-1]] == call["content"]
+        provider.result = TimeoutError("the summary model does not answer")
+        result, _refused = _compact(engine, view, caplog)
+        _nothing_lost_or_doubled(engine, result)
+    finally:
+        engine.shutdown()
+
+
 def test_a_list_in_order_asks_nothing_more(tmp_path, monkeypatch, provider, _isolated, caplog):  # noqa: F811
     """A matching summary is used at the first try, and a refusal for another reason leaves the list as it was."""
     engine, view, _late = _chat(tmp_path, "front")

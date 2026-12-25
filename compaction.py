@@ -6324,6 +6324,8 @@ class CompactionMixin:
             *map(_tool_call_id, message.get("tool_calls") or ()), str(message.get("tool_call_id") or "").strip()))
         if calls != results or any(used[tool_id] > 2 for tool_id in calls) or order == list(range(end)):
             return None
+        if tool_group_safe_end(candidate, end) != end:  # a late message would come between a call and its result
+            return None
         working, pressure = (
             [*messages[:start], *(messages[start + i] for i in order), *messages[start + end:]]
             for messages in (state.working_messages, state.pressure_messages))
