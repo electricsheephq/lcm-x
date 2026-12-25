@@ -15,3 +15,6 @@
   measured. Each hit says with `event_time` or `stored` how old it is.
 - Removed: `LCM_RERANK_WINDOW_LIMIT` and `LCM_RERANK_MARGIN` (a smaller window for the reranker, and a lead it needed
   before it could change the first hit). `LCM_RERANK_ENABLED` works as before and uses the reranker's order as it is.
+- Removed: `LCM_EMBEDDING_BINARY_PRESCREEN` (sign bits beside full-size vectors, for a faster but approximate search by
+  meaning). An index that was built with it stays in use and nothing is embedded again. For a small, fast index there
+  is `LCM_EMBEDDING_STORAGE_DTYPE=int8`.

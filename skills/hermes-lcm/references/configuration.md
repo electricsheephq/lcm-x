@@ -499,7 +499,7 @@ without changing its behavior until removal.
 | `LCM_EMBEDDING_BOUNDED_SCAN_ROWS` | `int` | `2000` | — | — |
 | `LCM_EMBEDDING_STORAGE_DTYPE` | `str` | `"float32"` | `"float32"`, `"int8"` | — |
 | `LCM_EMBEDDING_STORE_DIM` | `int` | `0` | — | — |
-| `LCM_EMBEDDING_BINARY_PRESCREEN` | `bool` | `false` | — | — |
+| `LCM_EMBEDDING_BINARY_PRESCREEN` | `bool` | `false` | — | Removed v0.36.0; ignored |
 | `LCM_KNN_PRESCREEN_MULTIPLIER` | `int` | `4` | — | — |
 | `LCM_EMBEDDING_PROVIDER` | `str` | `"fastembed"` | `"voyage"`, `"voyageai"`, `"ollama"`, `"fastembed"`, `"fast-embed"`, `"openai-compatible"`, `"openai"`, `"siliconflow"` | — |
 | `LCM_EMBEDDING_MODEL` | `str` | `""` | — | — |

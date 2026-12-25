@@ -339,18 +339,15 @@ def test_prescreen_before_suffix(tmp_path, monkeypatch):
     config = configured("ollama", QUERY_PREFIX, DOCUMENT_PREFIX)
     provider, _ = provider_with_transport(config, monkeypatch)
     hashes = []
-    for enabled in (False, True):
-        config.embedding_binary_prescreen = enabled
+    for base in ("binprescreen", ""):  # an index of before v0.36.0 stays the one in use
         store = VectorStore(tmp_path / "vectors.db", config=config)
         try:
             hashes.append(store.register_profile("prefix-test", "ollama", 2,
-                          revision_suffix=provider.identity_revision_suffix))
-            assert captured(store, "ollama", "summary").revision == (
-                ("binprescreen" if enabled else "") + "+prefix:" + digest()
-            )
+                          revision=base, revision_suffix=provider.identity_revision_suffix))
+            assert captured(store, "ollama", "summary").revision == "binprescreen+prefix:" + digest()
         finally:
             store.close()
-    assert hashes[0] != hashes[1]
+    assert hashes[0] == hashes[1]
 
 
 @pytest.mark.parametrize("provider_name", ("fastembed", "voyage"))

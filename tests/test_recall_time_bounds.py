@@ -94,10 +94,18 @@ def test_bounds_filter_every_arm(recall_engine, monkeypatch, bounds, eligible):
     }
 
 
+def _index_with_sign_bits(engine):
+    """An index built with the removed LCM_EMBEDDING_BINARY_PRESCREEN: the next registration goes on with it."""
+    with closing(VectorStore(engine._store.db_path, config=engine._config)) as vectors:
+        for task in ("summary", "chunk"):
+            vectors.register_profile("mock-model", "mock", 2, task=task, revision="binprescreen")
+
+
 @pytest.mark.parametrize("binary", [False, True], ids=["exact", "binary"])
 def test_summary_covered_span_and_endpoint_fallbacks(recall_engine, monkeypatch, binary):
     engine = recall_engine
-    engine._config.embedding_binary_prescreen = binary
+    if binary:
+        _index_with_sign_bits(engine)
     monkeypatch.setattr(tools, "resolve_provider", lambda _config: MockProvider())
     late = END + 3 * 86_400
     inside = [
@@ -208,7 +216,8 @@ def test_readonly_dag_filters_summary_sources_before_limit(recall_engine, monkey
 @pytest.mark.parametrize("binary", [False, True], ids=["exact", "binary"])
 def test_healthy_vectors_outside_window_are_empty_not_unavailable(recall_engine, monkeypatch, binary):
     engine = recall_engine
-    engine._config.embedding_binary_prescreen = binary
+    if binary:
+        _index_with_sign_bits(engine)
     monkeypatch.setattr(tools, "resolve_provider", lambda _config: MockProvider())
     text = "ceramic archive"
     outside = _message(engine, monkeypatch, CURRENT, text, START - 1)

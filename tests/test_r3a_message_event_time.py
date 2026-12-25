@@ -342,9 +342,8 @@ def test_legacy_readonly_bounded_fulltext_grep(engine, monkeypatch):
 def test_chunk_knn_event_window(engine, monkeypatch, legacy, binary):
     ids = _seed(engine, monkeypatch)
     current_ids = [ids[SESSION, day] for day in (D1, D2, D3)]
-    engine._config.embedding_binary_prescreen = binary
     with closing(VectorStore(engine._store.db_path, config=engine._config)) as vectors:
-        vectors.register_profile("mock-model", "mock", 2, task="chunk")
+        vectors.register_profile("mock-model", "mock", 2, task="chunk", revision="binprescreen" if binary else "")
         identity = vectors._identity_from_profile(vectors._current_chunk_profile())
         for store_id in current_ids:
             vectors.record_chunk_embedding(

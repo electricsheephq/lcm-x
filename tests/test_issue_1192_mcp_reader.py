@@ -753,6 +753,14 @@ def test_t7_prefix_configured_profile_uses_vector_arms(tmp_path, monkeypatch, _h
     assert payload["reader"]["capabilities"]["embeddings"] is True  # #2180: the flag agrees with the gate
 
 
+def test_t7_index_with_sign_bits_uses_vector_arms(tmp_path, monkeypatch, _hash_provider):
+    """An index of before v0.36.0 that was built with LCM_EMBEDDING_BINARY_PRESCREEN is still read."""
+    reader = make_reader(build_store(tmp_path, revision="binprescreen"), monkeypatch)
+    payload, _, _ = call(reader, "lcm_recall", {"query": "which logo did we choose for Aurora"})
+    assert payload["reader"]["degraded"] == []
+    assert payload["provenance"]["coverage"]["summary"] == "full_approx"
+
+
 def test_t7_warmed_fastembed_model_is_present_for_the_first_recall(tmp_path, monkeypatch):
     """REGRESSION: the reader's warmup marks the local model present for its process, so the first
     recall uses it instead of starting a second warmup and serving full text meanwhile."""

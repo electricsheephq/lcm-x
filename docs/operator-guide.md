@@ -762,7 +762,7 @@ Useful environment variables:
 | `LCM_EMBEDDING_API_KEY_ENV` | `LCM_EMBEDDING_API_KEY` | Name of the environment variable holding the OpenAI-compatible endpoint key; store the value in an operator secret manager, never in config/docs |
 | `LCM_EMBEDDING_STORAGE_DTYPE` | `float32` | Vector storage dtype for newly-registered embedding profiles: `float32` (byte-identical legacy path) or `int8` (per-vector quantization plus a sign-bit prescreen, a distinct profile identity). See [Vector storage scale options (v3)](#vector-storage-scale-options-v3) |
 | `LCM_EMBEDDING_STORE_DIM` | `0` | Optional Matryoshka truncation dimension for newly-registered profiles (`0` = full profile dim); truncated vectors are renormalized and are also a distinct profile identity |
-| `LCM_EMBEDDING_BINARY_PRESCREEN` | `false` | Write the sign-bit prescreen for float32 identities too (int8 identities always write it), unlocking the full-corpus two-stage KNN; flipping it on an already-populated identity mints a new, distinct identity rather than mutating the existing one |
+| `LCM_EMBEDDING_BINARY_PRESCREEN` | `false` | Removed in v0.36.0; still read, without effect, with one log line at start. An index that was built with it stays in use as it is. For a small, fast index use `LCM_EMBEDDING_STORAGE_DTYPE=int8`. |
 | `LCM_KNN_PRESCREEN_MULTIPLIER` | `4` | Stage-1 prescreen breadth for two-stage KNN: `M = multiplier × k` lowest-Hamming-distance survivors are exact-rescored |
 | `LCM_RERANK_ENABLED` | `false` | Let `lcm_recall` ask Voyage to rerank its bounded fused candidate window. Ordinary rerank failures preserve the incoming RRF order. When the embedding privacy residual detector refuses a candidate snippet, no rerank request is sent to Voyage (query embedding may already have run). The rerank stage keeps the incoming order and reports `provenance.rerank` as `skipped: privacy-withheld candidate (N of M)` (N refused snippets in a window of M); any other embedding privacy-policy error (a refused query, a policy revision mismatch, a dispatch-time check) fails the `lcm_recall` call instead. `lcm_grep` is unaffected. `LCM_EMBEDDING_PRIVACY_ENABLED` also governs the query and the candidate snippets that optional cloud rerank (`LCM_RERANK_ENABLED=true`, Voyage only, off by default) sends to Voyage. The privacy transform is off by default, so they are sent unfiltered unless it is `true`. |
 | `LCM_RERANK_MODEL` | `rerank-2.5-lite` | Voyage reranker model used by `lcm_recall`; set `rerank-2.5` for the quality-oriented model |
@@ -2480,9 +2480,6 @@ some exactness for full-corpus reach at much lower query cost:
   truncated to that many leading dimensions and renormalized before
   storage/quantization and before scoring search queries. The stored dimension is also part of the profile
   identity hash, so truncated vectors never mix with full-dimension ones.
-- `LCM_EMBEDDING_BINARY_PRESCREEN` (default `false`) writes the sign-bit
-  Hamming prescreen for float32 identities too (int8 identities always write
-  it), unlocking the two-stage KNN described below.
 - `LCM_KNN_PRESCREEN_MULTIPLIER` (default `4`) sets the two-stage KNN's stage-1
   prescreen breadth: `M = multiplier × k` lowest-Hamming-distance survivors are
   loaded and exact-rescored in stage 2. Larger values widen the approximate
@@ -2497,19 +2494,14 @@ whole corpus was reached, but stage-1 keeps only the closest `M` candidates
 before the exact rescore, so the result is an approximate top-k rather than the
 exhaustive top-k that exact-scan `coverage='full'` gives.
 
-**Safety design (flipping the prescreen flag never silently truncates a
-corpus).** `LCM_EMBEDDING_BINARY_PRESCREEN` growing a companion sign-bit table
-means a prescreen corpus must never be read as if it were a legacy
-binary-free float32 corpus. Flipping the flag on an already-populated float32
-identity therefore mints a **new, distinct profile identity** (folded into the
-identity hash) rather than adding sign-bits to the existing one in place. As a
-second, independent guard, the two-stage path only engages when the sign-bit
-table is a **complete** mirror of the vector table for that identity — every
-stored vector has a matching sign-bit row. If the two tables disagree (a
-partially-populated prescreen, or none at all), `knn` falls back to the
-existing exact bounded/full scan and reports honest `bounded`/`full` coverage
-instead of silently dropping rows the sign-bit table doesn't cover while still
-claiming `coverage='full'`.
+**An index from `LCM_EMBEDDING_BINARY_PRESCREEN`.** Up to v0.35.0 this setting wrote
+sign bits beside float32 vectors too. It was removed in v0.36.0. An index that was
+built with it stays in use, new vectors still get their sign bits, and nothing is
+embedded again; going back to v0.35.0 works as well. New indexes never get them. A
+cloud index gets no new sign bits, so it goes back to the exact scan with its first
+new vector. The two-stage path only engages when every stored vector has its
+sign-bit row; otherwise `knn` uses the exact bounded/full scan and reports honest
+`bounded`/`full` coverage.
 
 **Measured trade-offs (C1 bench, 92,997-vector real chunk archive, Voyage
 `voyage-context-3`, dim 1024):**
@@ -2517,21 +2509,19 @@ claiming `coverage='full'`.
 | Path | Coverage | Query latency (warm) | Peak RSS | recall@10 vs. exact |
 |---|---|---|---|---|
 | float32 full-scan (default) | `full` | ~195ms | ~3.3GB | — (exact) |
-| float32 + binary prescreen, two-stage | `full_approx` | ~67ms | ~279MB | 0.96 |
+| float32 with sign bits (index from before v0.36.0), two-stage | `full_approx` | ~67ms | ~279MB | 0.96 |
 | int8, two-stage | `full_approx` | ~65ms | ~279MB | 0.84 |
 
 The int8 path trades additional recall for roughly a quarter of the disk
 footprint of stored vectors (quantized bytes vs. float32), making it the option
-for installs with limited disk space; the float32+binary path keeps full-precision
-vectors on disk and gives up less recall for the same query-time and RAM win.
+for installs with limited disk space or memory.
 
-**Current limitation.** Enabling `LCM_EMBEDDING_BINARY_PRESCREEN` (or switching
-to `int8`) on an archive that is already fully embedded requires a full
+**Current limitation.** Switching to `int8` on an archive that is already fully embedded requires a full
 re-backfill under the newly-minted identity — there is no shipped operator path
-yet to derive the prescreen bits (or quantized vectors) locally from the
+yet to derive the quantized vectors locally from the
 existing float32 corpus without re-registering and re-running
 `/lcm embed backfill --apply` against the new identity. A local-derive
-migration path (computing sign-bits/quantization from already-stored float32
+migration path (computing quantization from already-stored float32
 vectors, no provider re-call) is planned but not yet built.
 
 ## Use LCM-X memory from Claude Code (read-only)

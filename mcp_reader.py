@@ -29,7 +29,6 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, Iterator, MutableMapping, TextIO
 
 from . import embedding_provider, retrieval_core, schemas, tokens, tools
@@ -50,7 +49,7 @@ from .readonly_store import (
     store_uuid_for,
 )
 from .rollup_periods import RollupCalendar
-from .vector_store import _VECTOR_BYTEORDER, EmbeddingIdentity, VectorStore
+from .vector_store import _BINARY_PRESCREEN_REVISION_TAG, _INT8_DTYPE, _VECTOR_BYTEORDER, EmbeddingIdentity
 
 logger = logging.getLogger(__name__)
 
@@ -282,7 +281,7 @@ class StoreReader:
         self.disabled = disabled_tool_names(environ)
         self._provider: Any = None
         self._provider_problem = ""
-        self._expected_identity: dict[str, str | None] = {}
+        self._expected_identity: dict[str, set[str]] = {}
         self._provider_caches: dict[str, Any] = {}
         self._last_uuid: tuple[str, str] | None = None
         self.tokenizer = "estimate"
@@ -325,17 +324,18 @@ class StoreReader:
             return
         dtype = _resolve_storage_dtype(cfg)
         dim = _resolve_store_dim(cfg, len(vector))
-        # The same rules the writer's register_profile applies: the prescreen tag, and for a profile
+        # The same rules the writer's register_profile applies: a float32 index of before v0.36.0 may carry the
+        # prescreen tag, and for a profile
         # with embedding prefixes the prefix digest on the revision and a `<task>+prefix` task.
-        prescreen = SimpleNamespace(_write_binary_prescreen=bool(getattr(cfg, "embedding_binary_prescreen", False)))
         suffix = str(getattr(provider, "identity_revision_suffix", "") or "")
-        revision = VectorStore._prescreen_revision(prescreen, "", dtype=dtype) + suffix
+        revisions = [suffix] if dtype == _INT8_DTYPE else [suffix, _BINARY_PRESCREEN_REVISION_TAG + suffix]
         provider_id, model_id = str(provider.provider_id), str(provider.model_id)
-        expected = {task: EmbeddingIdentity.canonical(provider_id, model_id, revision, dim, dtype, _VECTOR_BYTEORDER,
-                                                      task + ("+prefix" if suffix else "")).identity_hash
+        expected = {task: {EmbeddingIdentity.canonical(provider_id, model_id, revision, dim, dtype, _VECTOR_BYTEORDER,
+                                                       task + ("+prefix" if suffix else "")).identity_hash
+                           for revision in revisions}
                     for task in ("summary", "chunk")}
         if embedding_provider.default_chunk_model(provider_id, model_id) != model_id:
-            expected["chunk"] = None  # a separate chunk model is a cloud (Voyage) path: never matched
+            expected["chunk"] = set()  # a separate chunk model is a cloud (Voyage) path: never matched
         from .embedding_maintenance import note_local_model_present
 
         # A warmed local model is present for this process, so the first recall uses it at once
@@ -357,8 +357,8 @@ class StoreReader:
             active.setdefault(task.removesuffix("+prefix"), identity)
         if not active.get("summary"):
             return False, []  # no corpus; the capability flags say so
-        if active["summary"] != self._expected_identity.get("summary") or (
-            "chunk" in active and active["chunk"] != self._expected_identity.get("chunk")
+        if active["summary"] not in self._expected_identity.get("summary", ()) or (
+            "chunk" in active and active["chunk"] not in self._expected_identity.get("chunk", ())
         ):
             return False, ["embedding_identity_mismatch"]
         return True, []
