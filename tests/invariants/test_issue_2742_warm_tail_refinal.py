@@ -3,9 +3,9 @@
 A session end on the current binding that hits SQLITE_BUSY freezes the rows it selected as new into a warm pending
 tail, after the session's last stored row. When a later ordinary write stores the final reply (FINAL) first, and the
 tail's first row is one that write treated differently (a first user row the host re-presents with a changed
-timestamp), the retry's positional proof (`_match_pending_tail`) fails at row 0 and appends the whole tail: FINAL is stored twice, with no
-relation linking the copies. The retry runs at a later session end, at shutdown plus a new engine on the same store,
-or at a sibling engine's start. These strict xfails pin that duplicate; a fix flips them.
+timestamp), the retry's positional proof (`_match_pending_tail`) fails at row 0 and appends the whole tail: FINAL is
+stored twice, with no relation linking the copies. The retry runs at a later session end, at shutdown plus a new
+engine on the same store, or at a sibling engine's start. These strict xfails pin that duplicate; a fix flips them.
 
 A tool call whose arguments carry an inline encoded block, after a profile rebind, took the same path until its stored
 arguments were restored as JSON (#2890). That case passes.

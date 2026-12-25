@@ -81,3 +81,19 @@ def test_the_stored_arguments_match_the_live_ones_again(chat, kind, spaces):
 
     assert json.loads(restored[0]["function"]["arguments"]) == json.loads(arguments)
     assert engine._stable_tool_calls_identity(restored) == engine._stable_tool_calls_identity(live["tool_calls"])
+
+
+@pytest.mark.parametrize("arguments", [
+    pytest.param({"path": "/srv/a.txt", "content": FILES["mime"]}, id="dict-goes-back-raw"),
+    pytest.param('{"p": "data:image\\/png;base64,' + BLOB + '"}', id="escaped-text-goes-back-raw"),
+    pytest.param(json.dumps([FILES["mime"], "x"]), id="top-level-list-goes-back-quoted"),
+])
+def test_other_forms_of_arguments_match_the_live_ones(chat, arguments):
+    engine, write = chat
+    live = next(row for row in write(arguments) if row.get("tool_calls"))
+    stored = next(row for row in engine._store.get_session_messages("S") if row.get("tool_calls"))
+    assert "[Externalized LCM ingest payload:" in json.dumps(stored["tool_calls"])
+
+    restored = engine._restore_ingest_payload_placeholders_in_value(stored["tool_calls"], session_id="S")
+
+    assert engine._stable_tool_calls_identity(restored) == engine._stable_tool_calls_identity(live["tool_calls"])
