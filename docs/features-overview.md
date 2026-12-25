@@ -113,7 +113,7 @@ versioning plan". Keyword search misses it; semantic search doesn't.
 
 Safety posture: `mode='full_text'` remains the byte-compatible default;
 semantic timeouts degrade to full-text with an explicit `degraded_to_fts`
-marker; filters that the semantic arm cannot honor exactly cause a degrade
+marker, and a session without summaries gives full-text hits with a `note`; filters that the semantic arm cannot honor exactly cause a degrade
 rather than approximate results; source-lineage checks fail closed.
 A stale or missing cloud embedding identity also degrades to full-text, with an
 `embedding_identity_stale:` reason and a doctor warning. Invalid embedding-privacy

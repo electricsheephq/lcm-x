@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -236,6 +237,15 @@ def test_off_equals_main_over_a_month(parts, monkeypatch, zone):
         ("failed", "RuntimeError: generated build failure"),
         ("stale", "incomplete: input does not fit the summary model's context window; parked until its sources change"),
     ]
+    # Since #3778 a prompt names at most half of its source. Main named half of the output limit, which did not change:
+    # with that number put back, every request must still be main's, byte for byte.
+    shorter = 0
+    for request in requests:
+        named, main_named = int(re.search(r"(?:Target ~|Maximum )(\d+) tokens", request["prompt"])[1]), request["max_tokens"] // 2
+        assert named <= main_named
+        shorter += named < main_named
+        request["prompt"] = re.sub(r"(Target ~|Maximum )\d+ tokens", rf"\g<1>{main_named} tokens", request["prompt"], count=1)
+    assert shorter
     digests = {
         name: hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         for name, value in data.items() if name != "metadata"

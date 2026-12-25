@@ -1611,8 +1611,11 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                             has_current_session=has_current_session,
                         )
                     )
-                    if args.get("mode") == "recall" and "_like_excerpt" in hit:
-                        results[-1]["_like_excerpt"] = hit["_like_excerpt"]
+                    if args.get("mode") == "recall":
+                        if "_like_excerpt" in hit:
+                            results[-1]["_like_excerpt"] = hit["_like_excerpt"]
+                        results[-1]["_filled_snippet"] = _lcm_recall_filled_snippet(
+                            results[-1]["snippet"], hit.get("content"))
         except Exception as exc:
             # Grep degrades to whatever the other stages produce, but the
             # failure must reach the PAYLOAD, not just the log: lcm_recall's
@@ -2671,10 +2674,13 @@ def _lcm_grep_semantic(
         empty_reason = getattr(knn_results, "reason", None)
         if empty_reason == "no_summaries_in_scope":
             verb = "has" if len(knn_conversation_ids) == 1 else "have"
-            return degraded(
+            payload = degraded(
                 f"{scope} {verb} no summaries yet, so search by meaning has nothing "
                 "to look at here; these are full-text matches"
             )
+            if "error" not in payload:  # an empty scope is no fault (#3430)
+                payload.update(degraded_to_fts=False, coverage=coverage, note=payload.pop("degraded_reason"))
+            return payload
         if empty_reason == "vectors_missing_in_scope":
             return degraded(
                 f"summaries in {scope} have no vectors yet (run /lcm embed backfill --apply); "
@@ -2837,12 +2843,16 @@ def _lcm_grep_hybrid(
                 coverage=str(semantic.get("coverage", "none")),
             )
         return semantic
-    if semantic.get("degraded_to_fts"):
-        return degraded_to_fts(
+    if semantic.get("degraded_to_fts") or "note" in semantic:
+        response = degraded_to_fts(
             str(semantic.get("degraded_reason", "semantic arm unavailable")),
             coverage=str(semantic.get("coverage", "none")),
             cut=semantic.get("_meaning_cut", False),
         )
+        if "note" in semantic:  # the same answer, without the fault
+            response.update(degraded_to_fts=False, note=semantic["note"])
+            del response["degraded_reason"]
+        return response
 
     if time.monotonic() >= deadline:
         return _lcm_grep_deadline_error("hybrid", "fusion")
@@ -2907,7 +2917,7 @@ def _lcm_grep_timed_answer(payload: dict[str, Any]) -> str:
     if payload.get("timeout"):
         cut = ["fts", "summary"]
     elif "error" not in payload:
-        if payload.get("mode") == "hybrid" or payload.get("degraded_to_fts"):
+        if payload.get("mode") == "hybrid" or payload.get("degraded_to_fts") or "note" in payload:
             failed = "message_search_error" in payload or "summary_search_error" in payload
             (cut if failed else finished).append("fts")
         if meaning_cut:
@@ -3608,6 +3618,28 @@ def _lcm_recall_content_window(
     }
 
 
+def _lcm_recall_filled_snippet(snippet: Any, content: Any) -> str | None:
+    """Return the word search's piece filled up on both sides from its own row.
+
+    SQLite cuts 40 words, often half of the characters recall may show, and the
+    answer can stand just outside (#2224). The window is centred on the part of
+    the piece recall would show, so nothing of that part is lost. ``None`` keeps
+    the piece: it already shows the whole row, or it is not in the row as it
+    stands (for example because the row holds the marks itself).
+    """
+    content, snippet = str(content or ""), str(snippet or "")
+    shown = snippet[:_LCM_RECALL_SNIPPET_CHARS].replace(">>>", "").replace("<<<", "")
+    if shown == content:
+        return None
+    shown = shown.strip(".<> \n")
+    start = content.find(shown) if shown else -1
+    if start < 0:
+        return None
+    return _lcm_recall_content_window(
+        content, match_start=start, match_end=start + len(shown), char_cap=_LCM_RECALL_SNIPPET_CHARS,
+    )["content"]
+
+
 def _lcm_recall_event_time(stored: dict[str, Any] | None) -> dict[str, str]:
     """Return a message hit's event-time fields from its stored host observation.
 
@@ -4090,6 +4122,8 @@ def _lcm_recall_fts_arm(
         }
         if "_like_excerpt" in row:
             hit["_like_excerpt"] = row["_like_excerpt"]
+        if row.get("_filled_snippet"):
+            hit["_filled_snippet"] = row["_filled_snippet"]
         hit["expand_hint"] = _lcm_recall_excerpt_expand_hint(hit)
         hits.append(hit)
     return hits, None

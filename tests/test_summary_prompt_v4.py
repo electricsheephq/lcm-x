@@ -393,6 +393,8 @@ def test_rollup_prompt_contract(monkeypatch, version):
         circuit_breaker=None, spend_guard=None,
     )
     l1, l2 = [call.args[0] for call in invoke.call_args_list]
+    # #3778: the prompts of this tiny source name the least length; the output limits still follow the target.
+    assert [call.args[1] for call in invoke.call_args_list] == ([240, 120] if version == 2 else [160, 80])
     assert "policy_context" not in summarize.call_args.kwargs
     if version in (4, 5):
         merge_contract = {4: EXPECTED_V4_MERGE_CONTRACT, 5: EXPECTED_V5_MERGE_CONTRACT}[version]
@@ -403,10 +405,10 @@ def test_rollup_prompt_contract(monkeypatch, version):
             "Remove repetition and conversational filler.\n"
             f"{merge_contract}"
             'End with: "Expand for details about: <what was compressed>"\n\n\n'
-            f"Target ~80 tokens.\n\nCONTENT:\n{TEXT}"
+            f"Target ~32 tokens.\n\nCONTENT:\n{TEXT}"
         )
         assert l2 == (
-            "Compress this into bullet points. Maximum 40 tokens.\n"
+            "Compress this into bullet points. Maximum 16 tokens.\n"
             "Keep only: decisions made, files changed, errors hit, current state.\n"
             "Drop all reasoning, alternatives considered, and process detail.\n"
             f"{l2_contract}"
@@ -414,8 +416,8 @@ def test_rollup_prompt_contract(monkeypatch, version):
             f"CONTENT:\n{TEXT}"
         )
     else:
-        assert l1 == escalation._build_l1_prompt(TEXT, 80, 0, prompt_version=version)
-        assert l2 == escalation._build_l2_prompt(TEXT, 40, prompt_version=version)
+        assert l1 == escalation._build_l1_prompt(TEXT, 32, 0, prompt_version=version)
+        assert l2 == escalation._build_l2_prompt(TEXT, 16, prompt_version=version)
         assert "prompt_scope" not in summarize.call_args.kwargs
 
 

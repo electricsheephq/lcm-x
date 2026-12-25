@@ -8,6 +8,9 @@ interrupted shapes are the ones the v0.30.0 driven run (r7) lost; the guards pin
 normally stores the same rows exactly once, and that the parent's resume in a new process adds no copy.
 """
 
+import os
+import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -15,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from tests.test_issue_1931_delegate_children import DELEGATE, PARENT_VIEW, Agent, child_rows, host  # noqa: F401
+from tests.test_issue_622_slow_load import REPO_ROOT, _Ctx, _install_host, _load_plugin, _Manager
 
 PROMPT = {"role": "user", "content": "Count the ledger rows and report the total."}
 
@@ -326,7 +330,7 @@ def test_an_auxiliary_child_with_a_subagent_start_record_stores_nothing(host):
     ctx, _ = load()
     parent = clone(ctx)
     parent.on_session_start("parent", platform="cli", context_length=200_000)
-    child = HostChild("child", **dict(DELEGATE, enabled_toolsets=["memory", "skills"]))
+    child = HostChild("child", **dict(DELEGATE, _memory_write_origin="background_review"))
     child.spawn(ctx)
     engine = clone(ctx)
     child.start(engine)
@@ -441,49 +445,43 @@ def test_a_queued_store_after_the_childs_end_store_adds_nothing(host, monkeypatc
     assert _contents(child_rows(parent)) == _contents(final)
 
 
-@pytest.mark.skipif(not hasattr(__import__("os"), "fork"), reason="needs os.fork (the dying process is a fork)")
+def _die_mid_store(home):
+    """The dying process: its own plugin load, engines and connections. Exit 17: it died after the first row INSERT."""
+    with pytest.MonkeyPatch.context() as patch:
+        _install_host(patch, home)
+        ctx = _Ctx(_Manager())
+        _load_plugin("hermes_lcm_dying").register(ctx)
+        parent = ctx.offered.clone_for_agent()
+        parent.on_session_start("parent", platform="cli", context_length=200_000)
+        child = HostChild("child", **DELEGATE)
+        child.spawn(ctx)
+        engine = ctx.offered.clone_for_agent()
+        child.start(engine)
+        inserts = []
+
+        def trace(sql):
+            if sql.lstrip().upper().startswith("INSERT INTO MESSAGES"):
+                inserts.append(sql)
+                if len(inserts) == 2:
+                    os._exit(17)
+
+        for candidate in (engine, parent, ctx.offered):
+            candidate._store.connection.set_trace_callback(trace)
+        child.api_call(ctx, view(2), 1)
+        sys.modules["hermes_lcm_dying.aux_session"].drain_live_child_stores(30)  # the hook itself waits only 2 s
+
+
 def test_a_store_cut_off_mid_write_leaves_no_partial_prefix_and_a_resume_appends_once(host, tmp_path):
     # The process dies inside the store's transaction, after its first row INSERT (as a kill, or interpreter exit
     # ending a daemon worker): nothing of that batch is stored, and the next store appends the list once.
-    import os
-    import signal
-
+    # A fresh Python, not a fork: a fork of this process can inherit a lock that another thread holds, and hang.
     load, clone = host
-    pid = os.fork()
-    if pid == 0:  # the dying process: its own plugin load, engines and connections
-        try:
-            ctx, _ = load()
-            parent = clone(ctx)
-            parent.on_session_start("parent", platform="cli", context_length=200_000)
-            child = HostChild("child", **DELEGATE)
-            child.spawn(ctx)
-            engine = clone(ctx)
-            child.start(engine)
-            inserts = []
-
-            def trace(sql):
-                if sql.lstrip().upper().startswith("INSERT INTO MESSAGES"):
-                    inserts.append(sql)
-                    if len(inserts) == 2:
-                        os._exit(17)
-
-            for candidate in (engine, parent, ctx.offered):
-                candidate._store.connection.set_trace_callback(trace)
-            child.api_call(ctx, view(2), 1)
-        finally:
-            os._exit(3)  # never reached when the store died mid-write
-    deadline = time.monotonic() + 30
-    status = None
-    while time.monotonic() < deadline:
-        done, status = os.waitpid(pid, os.WNOHANG)
-        if done:
-            break
-        time.sleep(0.05)
-    else:
-        os.kill(pid, signal.SIGKILL)
-        os.waitpid(pid, 0)
-        pytest.fail("the dying process did not exit")
-    assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 17
+    died = subprocess.run([sys.executable, "-B", "-c", "import sys; from pathlib import Path; import tests.conftest; "
+                           "from tests.test_issue_2482_interrupted_child import _die_mid_store; "
+                           "_die_mid_store(Path(sys.argv[1]))", str(tmp_path)],
+                          cwd=REPO_ROOT, capture_output=True, text=True, timeout=60)
+    assert died.returncode == 17, died.stderr
+    assert (tmp_path / "lcm.db").exists()  # it wrote where the resumed process reads
     ctx, _ = load()  # the resumed process
     parent = clone(ctx)
     parent.on_session_start("parent", platform="cli", context_length=200_000)
