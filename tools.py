@@ -1235,6 +1235,7 @@ def lcm_load_session(args: Dict[str, Any], **kwargs) -> str:
         response["limit_clamped_from"] = requested_limit
     if requested_max_content_chars > _LCM_LOAD_SESSION_HARD_MAX_CONTENT_CHARS:
         response["max_content_chars_clamped_from"] = requested_max_content_chars
+    response.update(_expand_tools._branch_point(engine, session_id))  # #3809
     return json.dumps(response)
 
 
