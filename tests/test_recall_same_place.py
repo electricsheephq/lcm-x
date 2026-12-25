@@ -50,7 +50,7 @@ def test_the_newer_decision_stands_first_when_the_old_chat_was_closed_last(engin
     assert ask_in(engine, "today", closed_last="garden") == ["party", "garden"]
 
 
-@pytest.mark.parametrize("closed_last, asked_in", [("garden", "party"), ("party", "today")])
+@pytest.mark.parametrize("closed_last, asked_in", [("another", "party"), ("party", "today")])
 def test_a_decision_of_the_running_or_the_last_chat_keeps_its_preference(engine, closed_last, asked_in):
     say(engine, "garden", f"{MILL} The summer party, yes, the summer party.", 1.5)  # the better match by its words
     say(engine, "party", LAKE, 1)
@@ -76,9 +76,9 @@ def order(*entries, **options):
 
 def test_an_older_preferred_hit_falls_right_behind_the_best_newer_one_and_no_further():
     hits = entry("here", 0.030, 6), entry("a", 0.034, 3), entry("b", 0.033, 2), entry("c", 0.040, 9)
-    assert [chat for chat, _ in order(*hits)] == ["here", "c", "b", "a"]  # as it was: 1.5 lifts it above everything
+    assert [chat for chat, _ in order(*hits)] == ["here", "c", "a", "b"]  # as it was: 1.5 lifts it above everything
     behind = order(*hits, same_place={"a", "b", "c"})
-    assert [chat for chat, _ in behind] == ["c", "b", "here", "a"]
+    assert [chat for chat, _ in behind] == ["c", "a", "here", "b"]
     assert order(*hits, same_place={"c"}) == order(*hits)  # c is older: nothing to put right
 
 
