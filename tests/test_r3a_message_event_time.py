@@ -15,7 +15,6 @@ from hermes_lcm.command import handle_lcm_command
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.readonly_store import ReadOnlyMessageStore, ReadOnlyVectorStore
-from hermes_lcm.retrieval_core import _bounded_copy_occurrences
 from tests.harness import engine_context, pin_char_counter, ScriptedSummarizer
 from hermes_lcm.vector_store import VectorStore
 
@@ -291,10 +290,6 @@ def test_copy_suppression_event_window(engine, monkeypatch, method):
     _append(engine, monkeypatch, SESSION, "kiln safety", D2, D2)
     assert message_copy.mark_copies(messages)["copies_marked"] == 1
     assert search_ids(D2, same_time=True) == {second, third, kept_in_window}
-    lo, hi = _bounds(D2).values()
-    assert _bounded_copy_occurrences(messages.connection, {first}, lo, hi, event_time_dates=True) == {
-        first: (2, third, D3.timestamp()),
-    }
 
 
 def _make_legacy(conn):

@@ -402,8 +402,6 @@ def deliver_recall(
             item["store_id"] = hit.get("store_id")
             if hit.get("duplicate_store_ids"):
                 item["duplicate_store_ids"] = hit["duplicate_store_ids"]
-            if "copy_occurrences" in hit:
-                item["copy_occurrences"] = hit["copy_occurrences"]
             if hit.get("chunk_span"):
                 item["chunk_span"] = hit["chunk_span"]
             if _hit_identity(hit) not in answer_ready_content and hit.get("store_id") is not None:

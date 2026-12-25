@@ -11,6 +11,7 @@ from tests.harness import engine_context
 
 # One value for each removed setting that did something while the setting was alive.
 ONCE = {
+    "recall_hide_copies": "all",
     # next
 }
 
