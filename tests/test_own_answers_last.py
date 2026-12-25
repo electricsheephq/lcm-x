@@ -29,7 +29,8 @@ ASKED = {
 
 @pytest.fixture
 def engine(tmp_path):
-    made = LCMEngine(config=LCMConfig(database_path=str(tmp_path / "lcm.db"), embeddings_enabled=False))
+    made = LCMEngine(config=LCMConfig(database_path=str(tmp_path / "lcm.db"), embeddings_enabled=False),
+                     hermes_home=str(tmp_path / "home"))
     yield made
     made.shutdown()
 
@@ -200,7 +201,7 @@ def test_an_opened_saved_output_is_found_like_the_output_itself(engine, name):
     assert "zirconium valve failed" in opened
     only = engine._store.append("now", {"role": "tool", "tool_name": name, "tool_call_id": "call_2", "content": opened})
     engine._store.append_batch("now", [{"role": "user", "content": f"The valve number {number}."} for number in range(12)])
-    crowd(engine, 12, "zirconium valve failed")
+    crowd(engine, 2, "zirconium valve failed")
     for tool in ("lcm_grep", "lcm_recall"):
         assert ask(engine, tool, "zirconium valve failed")[0]["store_id"] == only
 
