@@ -4073,7 +4073,7 @@ class CompactionMixin:
         if force or state.force_overflow:  # #605: the soft target is for automatic compactions; these keep the hard bound
             state.budget.soft = 0.0
         self._update_depth_catchup(state)
-        state.sweep_target_tokens = self._summary_sweep_target_tokens()
+        state.sweep_target_tokens = self._summary_sweep_target_tokens(state.working_messages)
         state.sweep_summary_prefix_before = (
             self._summary_frontier_tokens() if state.threshold_full_sweep_active else 0
         )
