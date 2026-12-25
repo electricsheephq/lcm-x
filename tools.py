@@ -189,11 +189,14 @@ def _combined_result_sort_key(result: dict[str, Any], sort: str) -> tuple:
 def _found_every_word(answer: str, operands: list[str]) -> bool:
     """Whether an own answer holds the words, or other forms of them, in what it found, not only in the question it repeats."""
     found = re.sub(r'(?:query|prompt)\\*": \\*".*?\\*"[,}]|names_searched\\*": \[.*?\\*"\]|>>>|<<<', "", answer)
-    found = re.sub(r"\\+[nrt]", " ", found)  # a line break inside JSON would become part of the next word
+    found += " " + re.sub(r"\\+[nrt]", " ", found)  # inside JSON a line break would become part of the next word
     with suppress(sqlite3.Error, UnicodeError), closing(sqlite3.connect(":memory:")) as scratch:
-        scratch.execute("CREATE VIRTUAL TABLE answer USING fts5(content, tokenize='porter unicode61')")
-        scratch.execute("INSERT INTO answer VALUES (?)", (found,))
-        return scratch.execute("SELECT 1 FROM answer WHERE answer MATCH ?", (" AND ".join(operands),)).fetchone() is not None
+        for table, rule in (("typed", "unicode61"), ("forms", "porter unicode61")):
+            scratch.execute(f"CREATE VIRTUAL TABLE {table} USING fts5(content, tokenize='{rule}')")
+            scratch.execute(f"INSERT INTO {table} VALUES (?)", (found,))
+        return all(any(
+            scratch.execute(f"SELECT 1 FROM {table} WHERE {table} MATCH ?", (word,)).fetchone()
+            for table in (("typed",) if word[-1] in '"*' else ("typed", "forms"))) for word in operands)
     return False
 
 
@@ -1686,7 +1689,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                     if role is None and is_own_answer(hit):
                         results[-1]["tool_name"] = hit["tool_name"]
                         if args.get("_payload_any_term_stash"):
-                            results[-1]["_found"] = _found_every_word(hit.get("content") or "", agent_grep_operands(query)[2])
+                            results[-1]["_own_text"] = hit.get("content") or ""
                     if args.get("mode") == "recall":
                         if "_like_excerpt" in hit:
                             results[-1]["_like_excerpt"] = hit["_like_excerpt"]
@@ -2081,7 +2084,13 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                 result["_hybrid_summary_override"] = 1 if float(result.get("_sort_directness") or 0.0) >= (max_message_directness + 8.0) else 0
 
     results.sort(key=lambda result: _combined_result_sort_key(result, sort))
+    own_texts = [(result, result.pop("_own_text")) for result in results[:limit] if "_own_text" in result]
+    for result, text in own_texts:  # only the first one that found every word can keep a place
+        if _found_every_word(text, agent_grep_operands(query)[2]):
+            result["_found"] = True
+            break
     for result in results:
+        result.pop("_own_text", None)
         result.pop("_sort_ts", None)
         result.pop("_sort_rank", None)
         result.pop("_sort_directness", None)
@@ -3294,7 +3303,10 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
                 payload = lead_with_incomplete(payload, incomplete_sentence(
                     ["the search for the words as typed"], ["the search for other forms of the words"]))
         if wide_payloads and not _reader_any_session(engine) and not str(args.get("content_scope") or "").strip():
+            own = {_grep_hit_key(hit) for hit in kept}.intersection(map(_grep_hit_key, payload.get("results") or []))
             payload = _lcm_grep_add_saved_outputs(payload, parsed_args, **kwargs)
+            if own and own.isdisjoint(map(_grep_hit_key, payload["results"])) and payload["results"][-1]["type"] == "message":
+                payload["results"][-1] = kept[0]  # files take places from the end of the page, but not this one
         return json.dumps(payload)
 
     timeout_s = max(

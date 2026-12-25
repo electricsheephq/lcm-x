@@ -261,6 +261,9 @@ def test_own_answers_stay_behind_the_forms_and_the_kept_one_stays_on_the_page():
     # An own answer that did not find the words makes room.
     assert tools._add_word_forms(without, {"results": hits(3, 4), "total_results": 9, "fts_index": "stem"}, [])
     assert [hit["store_id"] for hit in without["results"]] == [1, 3, 2]
+    one = {"results": list(kept), "total_results": 1, "limit": 1}
+    assert tools._add_word_forms(one, {"results": hits(3), "total_results": 1, "fts_index": "stem"}, kept)
+    assert [hit["store_id"] for hit in one["results"]] == [3]
     small = {"results": hits(1) + hits(9, **own), "total_results": 2, "limit": 2}
     assert not tools._add_word_forms(small, {"results": hits(3), "total_results": 1, "fts_index": "stem"}, kept)  # no room beside the kept one
     assert [hit["store_id"] for hit in small["results"]] == [1, 9] and small["total_results"] == 2
