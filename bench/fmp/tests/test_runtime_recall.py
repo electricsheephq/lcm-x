@@ -215,7 +215,7 @@ def test_dev_retrieval_metadata(local_store, question, monkeypatch, summaries):
     local_store.summaries = summaries
     local_store.build(question)
     replies = capture(monkeypatch)
-    value = dev.retrieve(question, local_store, {"delivery_unit": "session"})
+    value = dev.retrieve(question, local_store, {})
     assert_metadata(value["metadata"], json.loads(replies[-1]), "none")
 
 

@@ -97,8 +97,7 @@ def test_bundled_skill_has_valid_minimal_frontmatter_and_matching_tool_reference
         assert f'"name": "{tool_name}"' in schemas_text
 
 
-@pytest.mark.parametrize('unit', ['hits', 'session'])
-def test_v2_served_identically_on_every_path(monkeypatch, unit):
+def test_v2_served_identically_on_every_path(monkeypatch):
     import json
     from types import SimpleNamespace
     from hermes_lcm import mcp_reader
@@ -109,7 +108,6 @@ def test_v2_served_identically_on_every_path(monkeypatch, unit):
     guidance = _load_guidance_module()
     plugin = sys.modules[guidance.__package__]
     cfg = LCMConfig()
-    cfg.recall_delivery_unit = unit
     shim = SimpleNamespace(_config=cfg, _disabled_tool_names=lambda: set(),
                            _omitted_tool_names=lambda: set(), apply_identity_migration=lambda notice: None)
     monkeypatch.setattr(LCMConfig, 'from_env', classmethod(lambda cls: cfg))
@@ -128,8 +126,8 @@ def test_v2_served_identically_on_every_path(monkeypatch, unit):
                               register_tool=lambda **kw: captured.append(kw['schema']))
         plugin.register(ctx)
         # Default invocation remains a backwards-compatible reader API.
-        reader = mcp_reader.tool_definitions(set(), cfg) if variant != 'v1' or unit == 'session' else mcp_reader.tool_definitions(set())
-        if variant != 'v2' and unit == 'hits':
+        reader = mcp_reader.tool_definitions(set(), cfg) if variant != 'v1' else mcp_reader.tool_definitions(set())
+        if variant != 'v2':
             assert json.dumps(engine) == golden['engine_schemas']
             assert json.dumps(captured) == golden['engine_schemas']
             assert json.dumps(reader) == golden['reader_schemas']
@@ -143,13 +141,10 @@ def test_v2_served_identically_on_every_path(monkeypatch, unit):
         if variant == 'v2':
             description = by_name['lcm_recall']['description']
             assert 'more_available' not in description
-            if unit == 'session':
-                assert 'provenance.answer_ready' not in by_name['lcm_recall']['description']
-            else:
-                assert ('With detail="answer_ready", check `provenance.answer_ready.sessions_delivered` '
-                        'against `provenance.answer_ready.sessions_in_pool`.') in description
-                assert ('If fewer sessions were delivered than are in the pool, call again with '
-                        '`exclude_session_ids` set to the sessions you have read or raise `min_sessions`.') in description
+            assert ('With detail="answer_ready", check `provenance.answer_ready.sessions_delivered` '
+                    'against `provenance.answer_ready.sessions_in_pool`.') in description
+            assert ('If fewer sessions were delivered than are in the pool, call again with '
+                    '`exclude_session_ids` set to the sessions you have read or raise `min_sessions`.') in description
             assert 'For questions that combine or compare' in by_name['lcm_recall']['description']
             props = by_name['lcm_recall']['parameters']['properties']
             assert props['min_sessions'] == {

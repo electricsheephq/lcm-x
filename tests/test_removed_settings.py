@@ -16,6 +16,7 @@ ONCE = {
     "recall_min_sessions": "3",
     "recall_session_hints": "true",
     "recall_exact_rerun_enabled": "true",
+    "recall_delivery_unit": "session",
     # next
 }
 

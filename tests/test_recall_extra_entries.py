@@ -236,11 +236,10 @@ def test_cap_drops_only_extras_and_no_read_after_full_hit_truncation():
     reader.assert_not_called()
 
 
-@pytest.mark.parametrize("delivery", [{"detail": "answer_ready"}, {"session_delivery": lambda entries, response: json.dumps(response)}])
-def test_other_delivery_ignores_setting(delivery):
+def test_other_delivery_ignores_setting():
     d = make_delivery()
     reader = Mock(side_effect=AssertionError("other delivery"))
-    assert d.invoke(extra_entries=3, read_extra_entries=reader, **delivery) == d.invoke(**delivery)
+    assert d.invoke(extra_entries=3, read_extra_entries=reader, detail="answer_ready") == d.invoke(detail="answer_ready")
     reader.assert_not_called()
 
 

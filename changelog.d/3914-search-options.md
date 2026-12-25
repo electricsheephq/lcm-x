@@ -9,3 +9,5 @@
 - Removed: `LCM_RECALL_EXACT_RERUN_ENABLED` (a second full-text try for names and quoted words when the first was cut
   short but the search by meaning had hits). It stayed off because no store showed that it helps. `incomplete` at the
   top of an answer says when a search was cut, and the model can ask again.
+- Removed: `LCM_RECALL_DELIVERY_UNIT=session` (whole neighbourhoods of messages in place of the ranked hits). It was off by
+  default and no test showed that it answers more. To read around a hit, use `lcm_load_session` with `anchor_store_id`.

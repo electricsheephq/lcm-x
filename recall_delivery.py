@@ -163,7 +163,6 @@ def deliver_recall(
     rerank_enabled: Callable[[], bool],
     guidance_v2: bool = False,
     session_floor_info: dict[str, Any] | None = None,
-    session_delivery: Callable[..., str] | None = None,
     elapsed_for_answer: Callable[[bool], dict[str, int] | None] | None = None,
     delivery_order: str = "score",
     read_summary_event_time: Callable[..., tuple[dict[int, dict[str, str]], str | None]] | None = None,
@@ -177,21 +176,8 @@ def deliver_recall(
     time_window: dict[str, float | None] | None = None,
     time_zone: str | None = None,
     incomplete: str | None = None,
-    _fit_snippets: bool = True,
 ) -> str:
     """Deliver ranked entries without changing retrieval or host-read policy."""
-    if session_delivery is not None:
-        # Reuse the existing empty envelope/metrics; only the opt-in branch pays
-        # for it. The hits branch below retains its exact read/serialization order.
-        options = dict(locals())
-        options.pop("ordered")
-        options.pop("session_delivery")
-        options["_fit_snippets"] = False
-        options["delivery_order"] = "score"
-        options["read_summary_event_time"] = None
-        response = json.loads(_deliver_hits([], **options))
-        response["provenance"].pop("answer_ready", None)
-        return session_delivery(ordered, response)
     # -- Response shaping (char-capped). The default snippets path retains the
     # historical order and serialized response exactly. answer_ready applies
     # stable post-rank diversity before bounded exact-ref hydration.
@@ -570,9 +556,9 @@ def deliver_recall(
         response["snippet_window_skipped"] = snippet_window_skipped
     if elapsed_for_answer is not None and (elapsed := elapsed_for_answer(timed_out)) is not None:
         response["provenance"]["elapsed_ms"] = elapsed
-    if detail == "snippets" and _fit_snippets and response_cap_truncated:
+    if detail == "snippets" and response_cap_truncated:
         response["response_cap_truncated"] = True
-    if detail == "snippets" and _fit_snippets and (
+    if detail == "snippets" and (
         (snippet_window_hits > 0 and snippet_window_skipped is None)
         or len(json.dumps(response)) > response_char_cap
     ):
@@ -1009,11 +995,6 @@ def _fts_anchor_delivered(
         or (anchor[0] == "message" and anchor[1] in hit.get("duplicate_store_ids", []))
         for hit in hits
     )
-
-
-# The opt-in empty-envelope call must not re-enter observer wrappers installed
-# on deliver_recall (FMP observes the real tools.py caller's effective K caps).
-_deliver_hits = deliver_recall
 
 
 def _sessions(hits: list[dict[str, Any]]) -> int:

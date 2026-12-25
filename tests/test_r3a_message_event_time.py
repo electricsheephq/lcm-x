@@ -234,10 +234,8 @@ def test_unbounded_sql_bytes(engine, monkeypatch):
     assert _digest(selects) == "76e65742760718dbfcf9e233d925e49b047ef02158f16d8e3c0dfe018545a9e9"
 
 
-@pytest.mark.parametrize("mode", ("adjacent", "session"))
-def test_recall_delivery_event_window(engine, monkeypatch, mode):
-    engine._config.recall_adjacent_reply = mode == "adjacent"
-    engine._config.recall_delivery_unit = "session" if mode == "session" else "hits"
+def test_recall_delivery_event_window(engine, monkeypatch):
+    engine._config.recall_adjacent_reply = True
     _append(engine, monkeypatch, SESSION, "earlier note", D2, D1)
     seed = _append(engine, monkeypatch, SESSION, "kiln inspection", D5, D2)
     neighbor = _append(engine, monkeypatch, SESSION, "completed inspection", D5, D2, role="assistant")
@@ -246,10 +244,8 @@ def test_recall_delivery_event_window(engine, monkeypatch, mode):
     assert _ids(raw, "recall") == {seed, neighbor}
 
 
-@pytest.mark.parametrize("mode", ("adjacent", "session"))
-def test_recall_delivery_uses_write_time_for_late_observation(engine, monkeypatch, mode):
-    engine._config.recall_adjacent_reply = mode == "adjacent"
-    engine._config.recall_delivery_unit = "session" if mode == "session" else "hits"
+def test_recall_delivery_uses_write_time_for_late_observation(engine, monkeypatch):
+    engine._config.recall_adjacent_reply = True
     late = D5 + timedelta(seconds=301)
     seed = _append(engine, monkeypatch, SESSION, "kiln inspection", D5, D5)
     reply = _append(engine, monkeypatch, SESSION, "completed inspection", D5, late, role="assistant")

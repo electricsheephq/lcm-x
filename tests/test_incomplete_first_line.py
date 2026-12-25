@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 import hermes_lcm.vector_store as vector_store
-from hermes_lcm import day_sources, evidence_pack, recall_session, recent, schemas, tools
+from hermes_lcm import day_sources, evidence_pack, recent, schemas, tools
 from hermes_lcm.dag import SummaryDAG
 from hermes_lcm.embedding_provider import HttpResponse, OpenAICompatibleProvider, VoyageError
 from hermes_lcm.engine import LCMEngine
@@ -298,32 +298,6 @@ def test_size_limit_keeps_the_key(case, detail, order):
     case.patch.setattr(tools, "_LCM_RECALL_RESPONSE_CHAR_CAP", 10)
     case.clock[0] = 100.0
     assert _first(_ask(case, detail=detail), NO_MESSAGES)["hits"] == []
-
-
-@pytest.mark.parametrize("budget", [None, 10, "unstable"])
-def test_session_delivery_keeps_the_key(case, budget):
-    _cut(case, "fts")
-    case.engine._config.recall_delivery_unit = "session"
-    if budget == 10:
-        case.patch.setattr(recall_session, "CHAR_BUDGET", 10)
-    elif budget == "unstable":
-        sizes = iter(range(10**6, 10**7))
-        case.patch.setattr(recall_session.tokens, "count_tokens_with_encoder", lambda *a, **k: next(sizes))
-    payload = _first(_ask(case), NO_WORDS)
-    assert ("error" in payload) is (budget is not None)
-
-
-def test_session_delivery_out_of_time_while_found_messages_are_read(case):
-    case.engine._config.recall_delivery_unit = "session"
-    chunk = tools._lcm_recall_chunk_arm
-
-    def last(*args, deadline, **kwargs):
-        case.clock[0] = deadline
-        return chunk(*args, deadline=deadline, **kwargs)
-
-    case.patch.setattr(tools, "_lcm_recall_chunk_arm", last)
-    payload = _first(_ask(case), "only the search finished; the read of the messages it found was cut off." + MISSING)
-    assert payload["timeout"] is True and payload["total_results"] == 0
 
 
 @pytest.mark.parametrize("mode", ["semantic", "hybrid"])
@@ -634,9 +608,6 @@ def complete_answers(engine, recent_engine, monkeypatch):
         "recall_summaries": recall(include="summaries"), "recall_verbatim": recall(include="verbatim"),
         "recall_answer_ready": recall(detail="answer_ready"), "recall_other_sessions": recall(exclude_current_session=True),
     }
-    engine._config.recall_delivery_unit = "session"
-    answers["recall_session"] = recall()
-    engine._config.recall_delivery_unit = "hits"
     for mode in ("full_text", "semantic", "hybrid"):
         answers[f"grep_{mode}"] = tools.lcm_grep({"query": QUERY, "mode": mode}, engine=engine)
     engine._config.embeddings_enabled = False
@@ -652,7 +623,6 @@ def complete_answers(engine, recent_engine, monkeypatch):
 
 def test_complete_answers_are_unchanged(recall_engine, reader, monkeypatch):  # noqa: F811
     recorded = json.loads(RECORDED.read_text(encoding="utf-8"))
-    monkeypatch.setattr(recall_session.tokens, "_get_encoder", lambda: None)
     answers = complete_answers(recall_engine, reader[0], monkeypatch)
     assert answers.keys() == recorded.keys()
     for name, raw in answers.items():

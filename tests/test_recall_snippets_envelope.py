@@ -204,16 +204,6 @@ def test_long_query_without_hits():
     assert result["hits"] == [] and result["total_results"] == 0
 
 
-def test_session_delivery_receives_the_original_envelope():
-    query = "q" * 70_000
-    session = Mock(return_value="session delivery owns its cap")
-    raw = make_delivery((1300,)).invoke(query=query, session_delivery=session)
-    assert raw == "session delivery owns its cap"
-    response = session.call_args.args[1]
-    assert response["query"] == query
-    assert "query_truncated" not in response
-
-
 @pytest.mark.parametrize("mode", ["plain", "windows", "window-error"])
 @pytest.mark.parametrize("deficit", [0, 1])
 def test_exact_boundary_and_one_character_over(mode, deficit):

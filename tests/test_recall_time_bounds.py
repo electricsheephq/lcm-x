@@ -134,29 +134,22 @@ def test_answer_ready_summary_sources_honor_bounds(recall_engine, monkeypatch):
     assert [lead["node_id"] for lead in result["provenance"]["answer_ready"]["summary_leads"]] == [node]
 
 
-@pytest.mark.parametrize("feature", ["adjacent", "session"])
-def test_delivery_neighbors_stay_in_window(recall_engine, monkeypatch, feature):
+def test_delivery_neighbors_stay_in_window(recall_engine, monkeypatch):
     engine = recall_engine
     engine._config.embeddings_enabled = False
-    engine._config.recall_adjacent_reply = feature == "adjacent"
-    engine._config.recall_delivery_unit = "session" if feature == "session" else "hits"
+    engine._config.recall_adjacent_reply = True
     before = _message(engine, monkeypatch, CURRENT, "Ceramic records", START - 1)
     inside = _message(engine, monkeypatch, CURRENT, "Kiln calibration?", MID)
     after = _message(engine, monkeypatch, CURRENT, "Calibration completed.", END + 1, role="assistant")
 
     unbounded_ids = {hit["store_id"] for hit in _recall(engine)["hits"]}
     assert {inside, after} <= unbounded_ids
-    assert (before in unbounded_ids) == (feature == "session")
+    assert before not in unbounded_ids
     bounded = _recall(engine, time_from=START, time_to=END)
     assert {hit["store_id"] for hit in bounded["hits"]} == {inside}
-    if feature == "session":
-        session, = bounded["provenance"]["delivery"]["sessions"]
-        assert session["seed_ids"] == [inside]
-        assert session["returned_id_ranges"] == [[inside, inside]]
-        assert "expand_hint" not in session
 
 
-@pytest.mark.parametrize("detail", ["snippets", "answer_ready", "session"])
+@pytest.mark.parametrize("detail", ["snippets", "answer_ready"])
 @pytest.mark.parametrize("has_source", [True, False], ids=["overlap", "creation-fallback"])
 def test_summary_source_pointers_stay_in_window(recall_engine, monkeypatch, detail, has_source):
     engine = recall_engine
@@ -168,10 +161,7 @@ def test_summary_source_pointers_stay_in_window(recall_engine, monkeypatch, deta
         created_at=MID, source_ids=[earlier, inside] if has_source else [earlier],
     )
     _seed_summary_vectors(engine, [(node, SCORE)])
-    if detail == "session":
-        engine._config.recall_delivery_unit = "session"
-    result = _recall(engine, include="summaries", time_from=START, time_to=END,
-                     detail="answer_ready" if detail == "answer_ready" else "snippets")
+    result = _recall(engine, include="summaries", time_from=START, time_to=END, detail=detail)
 
     if detail == "snippets":
         hit, = result["hits"]
@@ -179,16 +169,12 @@ def test_summary_source_pointers_stay_in_window(recall_engine, monkeypatch, deta
         assert hit.get("store_id") == (inside if has_source else None)
     else:
         assert [hit["store_id"] for hit in result["hits"]] == ([inside] if has_source else [])
-        if detail == "answer_ready":
-            lead, = result["provenance"]["answer_ready"]["summary_leads"]
-            assert lead["node_id"] == node
-            if has_source:
-                assert lead["store_id"] == inside
-            else:
-                assert "store_id" not in lead
-        elif not has_source:
-            lead, = result["provenance"]["delivery"]["summary_leads"]
-            assert lead["node_id"] == node
+        lead, = result["provenance"]["answer_ready"]["summary_leads"]
+        assert lead["node_id"] == node
+        if has_source:
+            assert lead["store_id"] == inside
+        else:
+            assert "store_id" not in lead
 
 
 def test_summary_source_limit_applies_after_time_filter(recall_engine, monkeypatch):
@@ -217,28 +203,6 @@ def test_readonly_dag_filters_summary_sources_before_limit(recall_engine, monkey
         assert dag.source_message_ids(node, limit=1) == [before]
     finally:
         conn.close()
-
-
-def test_session_delivery_keeps_time_straddling_tool_group_atomic(recall_engine, monkeypatch):
-    engine = recall_engine
-    engine._config.embeddings_enabled = False
-    engine._config.recall_delivery_unit = "session"
-    with monkeypatch.context() as patch:
-        patch.setattr(tools.time, "time", lambda: MID)
-        call = engine._store.append(CURRENT, {
-            "role": "assistant", "content": "kiln calibration",
-            "tool_calls": [{"id": "test-call", "type": "function",
-                            "function": {"name": "lookup", "arguments": "{}"}}],
-        })
-        patch.setattr(tools.time, "time", lambda: END + 1)
-        reply = engine._store.append(CURRENT, {
-            "role": "tool", "content": "calibrated", "tool_call_id": "test-call",
-        })
-
-    assert [hit["store_id"] for hit in _recall(engine)["hits"]] == [call, reply]
-    bounded = _recall(engine, time_from=START, time_to=END)
-    assert bounded["hits"] == []
-    assert f"store_id={reply}" not in json.dumps(bounded)
 
 
 @pytest.mark.parametrize("binary", [False, True], ids=["exact", "binary"])

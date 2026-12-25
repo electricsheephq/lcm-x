@@ -15,49 +15,6 @@ from tests import test_lcm_recall
 recall_engine = test_lcm_recall.recall_engine
 
 
-@pytest.mark.parametrize("depth", [1, 2, 25, 50, 100])
-@pytest.mark.parametrize("local", [False, True])
-def test_dev_p_k_e(recall_engine, tmp_path, monkeypatch, depth, local):
-    # RED: base rejects delivery_unit; effective config/readback must retain K/E.
-    e = recall_engine
-    original_dispatch = delivery.dispatch
-    payloads = []
-    def checked(*a, **kw):
-        raw = original_dispatch(*a, **kw)
-        assert "error" not in json.loads(raw), raw
-        payloads.append(json.loads(raw))
-        return raw
-    monkeypatch.setattr(delivery, "dispatch", checked)
-    e._config.embeddings_enabled = False
-    for i in range(7):
-        e._store.append("one", {"role": "user", "content": "needle" if i == 3 else f"context {i}"})
-    if local:
-        from hermes_lcm import tools
-        from tests.test_lcm_recall import MockProvider
-        e._config.embeddings_enabled = True
-        provider = MockProvider()
-        monkeypatch.setattr(tools, "_resolve_recall_provider", lambda *a, **kw: provider)
-    @contextmanager
-    def engine(q):
-        yield e, None
-    (tmp_path / "speakers.json").write_text("{}")
-    store = SimpleNamespace(engine=engine, directory=lambda q: tmp_path)
-    q = SimpleNamespace(question="needle", question_date="")
-    hits = dev.retrieve(q, store, {"recall_depth": depth})
-    query_calls = len(provider.queries) if local else 0
-    pack = dev.retrieve(q, store, {"recall_depth": depth, "delivery_unit": "session"})
-    assert pack["metadata"]["delivery_unit"] == "session"
-    assert pack["metadata"]["hit_count"] == 7
-    assert pack["metadata"]["response_limit"] == depth
-    assert hits["source_sha256"] != pack["source_sha256"]
-    assert pack["metadata"]["coverage"] == hits["metadata"]["coverage"]
-    assert "context 0" in pack["evidence"]
-    if local:
-        assert len(provider.queries) == 2 * query_calls
-    assert payloads[0]["metrics"] == payloads[1]["metrics"]
-    assert [h["store_id"] for h in payloads[0]["hits"]] == payloads[1]["provenance"]["delivery"]["sessions"][0]["seed_ids"]
-
-
 def test_single_does_not_reread(tmp_path, monkeypatch):
     # RED: base calls get_batch and loses supplied content/time.
     payload = {"provenance": {"delivery": {"unit": "session"}}, "hits": [
@@ -67,32 +24,6 @@ def test_single_does_not_reread(tmp_path, monkeypatch):
     text, raw = delivery.single(SimpleNamespace(question="needle"), engine, {"1": "Alice"})
     assert text == "[unknown] Alice: Alice: image caption"
     assert json.loads(raw) == payload
-
-
-def test_mcp_spec_and_reopen(monkeypatch, tmp_path, recall_engine):
-    # RED: base drops delivery_unit from server spec/reopen.
-    args = run.parser().parse_args(["answer", "--split-label", "fixture", "--store-root", str(tmp_path),
-        "--output", str(tmp_path), "--delivery-unit", "session"])
-    spec = run.server_spec(args, "fixture", SimpleNamespace(qid="q", dataset="lme-s", store_id="s",
-        session_map={}, question_date=""))
-    assert spec["delivery_unit"] == "session"
-    from io import StringIO
-    from bench.fmp import stores
-    @contextmanager
-    def opened(self, q):
-        yield recall_engine, None
-    monkeypatch.setattr(stores.Stores, "__init__", lambda *a, **kw: None)
-    monkeypatch.setattr(stores.Stores, "engine", opened)
-    monkeypatch.setattr(mcp_reader, "load_lcm", lambda *a: None)
-    def dispatch(name, arguments, engine, offered=None):
-        assert engine._config.recall_delivery_unit == "session"
-        return '{"provenance":{"delivery":{"unit":"session"}},"hits":[]}'
-    monkeypatch.setattr(delivery, "dispatch", dispatch)
-    spec["log"] = str(tmp_path / "metadata.jsonl")
-    stdin = StringIO(json.dumps(dict(id=1, method="tools/call", params=dict(name="lcm_recall", arguments={}))) + "\n")
-    stdout = StringIO()
-    mcp_reader.serve(spec, stdin, stdout)
-    assert json.loads(stdout.getvalue())["result"]["content"][0]["text"] == '{"provenance":{"delivery":{"unit":"session"}},"hits":[]}'
 
 
 def test_agentic_reserve_and_raw_forwarding(monkeypatch, tmp_path):
@@ -157,16 +88,6 @@ def test_judge_default_hits_rejects_session_identity(tmp_path, monkeypatch):
 
 
 
-def test_fix1_date_parity(recall_engine):
-    e = recall_engine
-    e._config.embeddings_enabled = False
-    e._store.append("one", dict(role="user", content="needle", timestamp=1684540800))
-    q = SimpleNamespace(question="needle")
-    hits = delivery.single(q, e)[0]
-    e._config.recall_delivery_unit = "session"
-    assert delivery.single(q, e)[0] == hits
-
-
 def test_fix1_effective_delivery(recall_engine, monkeypatch):
     from hermes_lcm import tools
     recall_engine._config.recall_delivery_unit = "session"
@@ -175,13 +96,14 @@ def test_fix1_effective_delivery(recall_engine, monkeypatch):
         delivery.dispatch("lcm_recall", {"query": "needle"}, recall_engine)
 
 
-def test_fix3_admission_without_retrieval(recall_engine, monkeypatch):
+def test_a_checkout_without_session_delivery_is_refused_without_retrieval(recall_engine, monkeypatch):
+    # v0.36.0 took session delivery out: the arm runs on v0.35.0 and older.
     from hermes_lcm import tools
     probe = Mock(side_effect=AssertionError("unreported recall"))
     monkeypatch.setattr(tools, "lcm_recall", probe)
-    delivery.session_mode(recall_engine)
+    with pytest.raises(delivery.DeliveryMismatch, match="unavailable"):
+        delivery.session_mode(recall_engine)
     probe.assert_not_called()
-    assert recall_engine._config.recall_delivery_unit == "session"
 
 
 def test_fix1_old_checkout_manifest(recall_engine, tmp_path, monkeypatch):
@@ -210,39 +132,3 @@ def test_fix1_mcp_mismatch_invalidates_row(tmp_path):
     q = SimpleNamespace(qid="q", qtype="x", question="needle", question_date="")
     with pytest.raises(RuntimeError, match="delivery"):
         delivery.harness_agentic(q, Client(), "fixture", {}, [])
-
-
-@pytest.mark.parametrize("args", [
-    {"query": ""}, {"limit": 0}, {"limit": -1}, {"include": "bad"}, {"detail": "bad"},
-    {"scope_bias": "bad"}, {"seen_refs": ["ref"]},
-    {"detail": "answer_ready", "seen_refs": "bad"},
-    {"detail": "answer_ready", "seen_refs": ["ref"] * 101},
-    {"include_occurrence_time": True}, {"exclude_session_ids": "bad"},
-])
-def test_fix2_product_errors_forwarded_in_process_and_mcp(recall_engine, tmp_path, monkeypatch, args):
-    from io import StringIO
-    from bench.fmp import stores
-    e = recall_engine
-    e._config.embeddings_enabled = False
-    arguments = {"query": "needle", **args}
-    raw = delivery.dispatch("lcm_recall", arguments, e)
-    assert "error" in json.loads(raw)
-    delivery.session_mode(e)
-    assert delivery.dispatch("lcm_recall", arguments, e) == raw
-    @contextmanager
-    def opened(self, q):
-        yield e, None
-    monkeypatch.setattr(stores.Stores, "__init__", lambda *a, **kw: None)
-    monkeypatch.setattr(stores.Stores, "engine", opened)
-    monkeypatch.setattr(mcp_reader, "load_lcm", lambda *a: None)
-    spec = dict(config="fixture", repo="fixture", store_root=str(tmp_path), dataset_sha="fixture",
-        summaries=False, delivery_unit="session", max_calls=2, log=str(tmp_path / "mcp.jsonl"),
-        question=dict(qid="q", dataset="lme-s", question_date="", store_id="s", session_map={}))
-    requests = [dict(id=1, method="tools/call", params=dict(name="lcm_recall", arguments=arguments)),
-                dict(id=2, method="tools/call", params=dict(name="lcm_recall", arguments={"query": "needle"}))]
-    stdout = StringIO()
-    mcp_reader.serve(spec, StringIO("\n".join(json.dumps(r) for r in requests)), stdout)
-    error, ok = [json.loads(line)["result"] for line in stdout.getvalue().splitlines()]
-    assert error["isError"] and error["content"][0]["text"] == raw
-    assert not ok["isError"]
-    assert json.loads(ok["content"][0]["text"])["provenance"]["delivery"]["unit"] == "session"
