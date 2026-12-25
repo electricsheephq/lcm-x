@@ -210,17 +210,32 @@ def test_tool_results_of_the_same_second_are_told_apart(tmp_path, stored, point)
     assert _point(_engine(tmp_path, "branch")) == ids[point]
 
 
-def test_a_result_that_desktop_left_out_is_not_later_than_the_reply_of_its_second(tmp_path):
+@pytest.mark.parametrize("hermes_has", [5, 4])  # the fifth message, or it was deleted there
+def test_a_later_message_with_the_time_of_the_last_copied_one_stays_shut(tmp_path, hermes_has):
+    host = Host(tmp_path)
+    rows = _rows("first", 1, 5)
+    rows[4]["timestamp"] = rows[3]["timestamp"]
+    host.session("first")
+    host.say("first", rows[:hermes_has])
+    first = _engine(tmp_path, "first")
+    ids = [first._store.append("first", rows[n - 1]) for n in (1, 2, 5, 3, 4)]
+    host.session("branch", "first")
+    host.say("branch", rows[:4])
+    assert _point(_engine(tmp_path, "branch")) == ids[1]
+
+
+@pytest.mark.parametrize("stored, point", [("qtr", 3), ("tq", 2)])  # in the second one LCM-X missed the reply
+def test_a_result_that_desktop_left_out_is_not_later_than_the_reply_of_its_second(tmp_path, stored, point):
     host = Host(tmp_path)
     question, reply = _rows("first", 1, 2)
     result = {"role": "tool", "content": "done", "tool_call_id": "a", "timestamp": reply["timestamp"]}
     host.session("first")
     host.say("first", [question, result, reply])
     first = _engine(tmp_path, "first")
-    ids = [first._store.append("first", row) for row in (question, result, reply)]
+    ids = [first._store.append("first", {"q": question, "t": result, "r": reply}[row]) for row in stored]
     host.session("branch", "first")
     host.say("branch", [question, reply])
-    assert _point(_engine(tmp_path, "branch")) == ids[2]
+    assert _point(_engine(tmp_path, "branch")) == ids[point - 1]
 
 
 @pytest.mark.parametrize("copies_tools", [True, False])  # Desktop leaves tool results out
