@@ -35,7 +35,7 @@ def _branch_origins(engine: Any) -> list[tuple[list[str], int | None]] | None:
         if not path.exists() or not store_path.exists():
             return []
         origins: list[tuple[list[str], int | None]] = []
-        copied: list[tuple[float, str]] | None = None
+        copied: list[tuple[float, str, str]] | None = None
         with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=_BRANCH_LOOK_S)) as host:
             deadline = time.monotonic() + _BRANCH_LOOK_S
             host.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
@@ -75,43 +75,49 @@ def _branch_step(host: sqlite3.Connection, ids: list[str]) -> tuple[str, str, st
     return None
 
 
-def _copied_rows(host: sqlite3.Connection, child: str, parents: list[str]) -> list[tuple[float, str]]:
-    """Time and role of the unbroken run of the first chat's messages at the start of the branch."""
+def _copied_rows(host: sqlite3.Connection, child: str, parents: list[str]) -> list[tuple[float, str, str]]:
+    """Time, role and tool call of the unbroken run of the first chat's messages at the start of the branch."""
     own = host.execute(
         "SELECT c.id FROM main.messages c WHERE c.session_id = ? AND NOT EXISTS (SELECT 1 FROM main.messages p "
         "WHERE p.session_id IN (SELECT value FROM json_each(?)) AND p.timestamp = c.timestamp AND p.role = c.role "
-        "AND p.tool_call_id IS c.tool_call_id) ORDER BY c.id LIMIT 1", (child, json.dumps(parents))).fetchone()
-    return host.execute("SELECT timestamp, role FROM main.messages WHERE session_id = ? AND id < ? ORDER BY id",
-                        (child, own[0] if own else 1 << 62)).fetchall()
+        "AND coalesce(p.tool_call_id, '') = coalesce(c.tool_call_id, '')) ORDER BY c.id LIMIT 1",
+        (child, json.dumps(parents))).fetchone()
+    return host.execute("SELECT timestamp, role, coalesce(tool_call_id, '') FROM main.messages WHERE session_id = ? AND id < ? "
+                        "ORDER BY id", (child, own[0] if own else 1 << 62)).fetchall()
 
 
-def _last_stored(host: sqlite3.Connection, ids: list[str], copied: list[tuple[float, str]]) -> int | None:
+def _last_stored(host: sqlite3.Connection, ids: list[str], copied: list[tuple[float, str, str]]) -> int | None:
     """The newest of these messages that LCM-X holds. If it was stored late, behind messages that the branch doesn't have:
     an older one stored before those, so that the point is too early rather than too late."""
-    stored = host.execute("SELECT store_id, observed_at, role FROM lcm.messages WHERE session_id IN (SELECT value FROM json_each(?)) "
-                          "ORDER BY store_id", (json.dumps(ids),)).fetchall()
+    stored = host.execute("SELECT store_id, observed_at, role, coalesce(tool_call_id, '') FROM lcm.messages "
+                          "WHERE session_id IN (SELECT value FROM json_each(?)) ORDER BY store_id", (json.dumps(ids),)).fetchall()
     place = {row: n for n, row in enumerate(copied)}
     held = [(place[row[1:]], row[0]) for row in stored if row[1:] in place]
     if not held:
         return None
     last = max(held)[0]
-    later = next((row[0] for row in stored if row[1] is not None and row[1] > copied[last][0] and row[1:] not in place), None)
+
+    def behind(when: float | None, role: str, call: str) -> bool:  # said in the first chat after the last copied message
+        return when is not None and (when > copied[last][0] or (when, role) == copied[last][:2]) and (when, role, call) not in place
+
+    later = next((row[0] for row in stored if behind(*row[1:])), None)
     point = min(store_id for n, store_id in held if n == last)
     if later is not None and point > later:
         point = max((store_id for _, store_id in held if store_id < later), default=0)
     first = host.execute(  # the same message, stored before without its time: what lies between can be later
         "SELECT MIN(m.store_id) FROM lcm.messages m, lcm.messages p WHERE p.store_id = ? AND m.role = p.role AND m.content = p.content "
-        "AND m.observed_at IS NULL AND m.store_id < p.store_id AND m.session_id IN (SELECT value FROM json_each(?))",
+        "AND coalesce(m.tool_call_id, '') = coalesce(p.tool_call_id, '') AND m.observed_at IS NULL AND m.store_id < p.store_id AND m.session_id IN (SELECT value FROM json_each(?))",
         (point, json.dumps(ids))).fetchone()[0]
     point = first or point
-    bare = host.execute("SELECT store_id, role, coalesce(tool_call_id, content) FROM lcm.messages WHERE session_id IN "
+    bare = host.execute("SELECT store_id, role, coalesce(nullif(tool_call_id, ''), content) FROM lcm.messages WHERE session_id IN "
                         "(SELECT value FROM json_each(?)) AND observed_at IS NULL AND store_id < ? ORDER BY store_id",
                         (json.dumps(ids), point)).fetchall()
     if bare:  # one of them is later if Hermes has the same message only behind the copied ones
         said: tuple[set[Any], set[Any]] = (set(), set())
-        for when, role, text in host.execute("SELECT timestamp, role, coalesce(tool_call_id, content) FROM main.messages "
-                                             "WHERE session_id IN (SELECT value FROM json_each(?))", (json.dumps(ids),)):
-            said[when > copied[last][0] and (when, role) not in place].add((role, text))
+        for when, role, call, text in host.execute(
+                "SELECT timestamp, role, coalesce(tool_call_id, ''), content FROM main.messages "
+                "WHERE session_id IN (SELECT value FROM json_each(?))", (json.dumps(ids),)):
+            said[behind(when, role, call)].add((role, call or text))
         stop = next((row[0] for row in bare if row[1:] in said[True] and row[1:] not in said[False]), point + 1)
         point = max((store_id for store_id in (point, *(row[1] for row in held)) if store_id < stop), default=0)
     return point or None

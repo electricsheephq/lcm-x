@@ -186,6 +186,41 @@ def test_messages_that_were_stored_late_do_not_open_later_ones(tmp_path, stored,
         assert not (opens and abs(number) > 6)
 
 
+@pytest.mark.parametrize("stored, point", [
+    ("q-ab", "q"),  # the copied result has lost its time, the later one has it
+    ("qab", "a"), ("qba", "q"), ("q-ba", "q"), ("qa-b", "a"),
+    ("q-ca", "a"),  # an earlier result with the same text is not the same message
+])
+def test_tool_results_of_the_same_second_are_told_apart(tmp_path, stored, point):
+    """The branch has the question and the results of the calls c and a. Hermes and LCM-X write "no call" as NULL or as an empty text."""
+    host = Host(tmp_path)
+    rows = {"q": {"role": "user", "content": "question", "timestamp": 1001.0}} | {
+        call: {"role": "tool", "content": "done", "tool_call_id": call, "timestamp": when}
+        for call, when in (("c", 1001.5), ("a", 1002.0), ("b", 1002.0))}
+    host.session("first")
+    host.say("first", [{**rows["q"], "tool_call_id": ""}, rows["c"], rows["a"], rows["b"]])
+    first = _engine(tmp_path, "first")
+    ids = {call: first._store.append("first", {**rows[call], "timestamp": None if f"-{call}" in stored else rows[call]["timestamp"]})
+           for call in stored.replace("-", "")}
+    host.session("branch", "first")
+    host.say("branch", [rows["q"], rows["c"], rows["a"]])
+    assert _point(_engine(tmp_path, "branch")) == ids[point]
+
+
+def test_two_replies_of_the_same_second_are_not_told_apart(tmp_path):
+    """The named limit: without a tool call, time and role are all that Hermes and LCM-X both keep."""
+    host = Host(tmp_path)
+    rows = _rows("first", 1, 3)
+    rows[2] = {**rows[1], "content": "first says 3"}
+    host.session("first")
+    host.say("first", rows)
+    first = _engine(tmp_path, "first")
+    ids = [first._store.append("first", row) for row in (rows[0], {**rows[1], "timestamp": None}, rows[2])]
+    host.session("branch", "first")
+    host.say("branch", rows[:2])
+    assert _point(_engine(tmp_path, "branch")) == ids[2]
+
+
 def test_a_later_tool_result_is_known_by_its_call(tmp_path):
     """LCM-X can hold a file name in place of the text that Hermes has."""
     host = Host(tmp_path)
