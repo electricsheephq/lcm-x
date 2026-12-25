@@ -4,3 +4,5 @@
   declared default missed the search in saved tool outputs of other chats. `content_scope='history'` still searches only the history.
 - Fix: when a store keeps the vectors of another local embedding model, `lcm_doctor` and `/lcm doctor` say so and name
   the settings that help. Before, they said "failing" and named a command that is refused there.
+- Fix: the note that the package for search by meaning is missing no longer says "English only" and "about 120 MB" to a person who
+  chose another local model. It names that model, and it also comes after a question in non-Latin letters then.

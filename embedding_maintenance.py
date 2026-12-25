@@ -89,17 +89,23 @@ def with_companion_hint(engine: Any, answer: str) -> str:
         if database in _COMPANION_HINTS:
             return answer
         found = json.loads(answer)
+        config = engine._config
+        model = effective_embedding_model(config.embedding_provider, config.embedding_model)
+        shipped = model == effective_embedding_model(config.embedding_provider, "")
         letters = [char for char in str(found.get("query")) if char.isalpha()]
         if ("semantic recall unavailable" not in found.get("degraded_reason", "")
-                or 2 * sum(char > "\u024f" for char in letters) > len(letters)  # not Latin: the model knows English only
+                # not Latin: the shipped model knows English only
+                or shipped and 2 * sum(char > "\u024f" for char in letters) > len(letters)
                 or engine._current_binding_is_delegate() or engine._session_platform == "cron"  # nobody to tell
                 or engine._current_binding_stores_nothing() or effective_cpus() <= 2
                 or probe_provider_availability(engine._config).get("available")
                 or engine._store.read_metadata_json(_COMPANION_HINT_KEY)):
             return answer
+        facts = ("it downloads about 120 MB in all, runs on this computer, and its model understands English only" if shipped
+                 else f"it downloads a Python package and the model {model} from the settings, and runs on this computer")
         hint = ("Search by meaning is not installed, so this answer comes from word search only. Tell the person once "
-                f"that this command turns it on: `{companion_command()}`, then restart Hermes. Say also: it downloads about "
-                "120 MB in all, runs on this computer, and its model understands English only. Do not run it yourself.")
+                f"that this command turns it on: `{companion_command()}`, then restart Hermes. "
+                f"Say also: {facts}. Do not run it yourself.")
         _COMPANION_HINTS[database] = False
         return f'{answer[:-1]}, "setup_hint": {json.dumps(hint)}}}'
     except Exception:
