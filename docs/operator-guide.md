@@ -1168,6 +1168,9 @@ one early retry. A matching source fingerprint lets the worker restore the
 published rollup without a model call if its token count fits the current hard
 ceiling for that period.
 
+In a store that counts in [local days](#local-days), passes that did not follow a compaction request further passes,
+too, as long as a closed day, week or month waits that was never built. The limits above apply to them as well.
+
 <a id="rollups-one-compression-call"></a>
 
 **Profiles that allow one compression call at a time.** Hermes gives every
@@ -1280,7 +1283,8 @@ Automatic weeks and months must lie entirely inside the window and the dates
 discovery has covered. They need at least one day row, with all day rows ready.
 A parked or failed day blocks the period. In per-turn mode, automatic maintenance skips
 building or rebuilding a week or month outside the window or crossing its edge, even if a
-day rebuild makes it stale. Readers fall back to its days.
+day rebuild makes it stale. Readers fall back to its days. In a store that counts in local days, such weeks and months
+are built, too.
 
 `/lcm rollups rebuild` builds directly at any age. In per-turn mode, automatic
 passes finish a week or month that the rebuild deferred or did not attempt only

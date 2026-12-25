@@ -1618,8 +1618,8 @@ def run_rollup_maintenance(
             )
 
         def rebuild_left() -> bool:
-            # After a change of zone, closed rows never built since ask for
-            # follow-up passes, also outside compaction. Per-turn passes wait for turns.
+            # In a store with a zone note, closed rows never built (since a change of zone) ask
+            # for follow-up passes, also outside compaction. Per-turn passes wait for turns.
             return noted and connection.execute(
                 "SELECT 1 FROM lcm_rollups WHERE scope = ? AND status = 'stale' AND built_at IS NULL AND CASE "
                 "period_kind WHEN 'day' THEN period_start WHEN 'week' THEN date(period_start, '+6 days') "
