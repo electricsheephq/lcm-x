@@ -6110,30 +6110,8 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     delivery_order = kwargs.get("delivery_order", getattr(engine._config, "recall_delivery_order", "score"))
     adjacent_reply = kwargs.get("adjacent_reply", getattr(engine._config, "recall_adjacent_reply", False))
     later_n = _recall_later_statements(kwargs.get("later_statements", getattr(engine._config, "recall_later_statements", 0)))
-    copy_options = {}
-    copy_filter = None
-    folded_copies = False
-    if (getattr(engine._config, "recall_hide_copies", "off") == "all"
-            and kwargs.keys() == {"engine"} and not _reader_any_session(engine)):
-        if (delivery_unit == "hits" and delivery_order == "score"
-                and not (adjacent_reply or later_n or min_sessions or delta_requested)):
-            from .retrieval_core import RecallCopyFamilies
-
-            copy_options["copy_families"] = RecallCopyFamilies()
-        else:
-            copy_filter = {"mode": "all", "status": "skipped_delivery_mode"}
-    identity_rows = duplicate_identity_rows(
-        engine, ordered, deadline=deadline, **copy_options,
-        **((time_window or {}) if copy_options else {}),
-    )
-    ordered = collapse_duplicate_candidates(ordered, identity_rows, **copy_options)
-    if copy_options:
-        families = copy_options["copy_families"]
-        if families.canonical is None:
-            copy_filter = {"mode": "all", "status": "skipped_marker_unavailable"}
-        else:
-            folded_copies = families.grouped > 0
-            copy_filter = {"mode": "all", "status": "applied", "grouped": families.grouped}
+    identity_rows = duplicate_identity_rows(engine, ordered, deadline=deadline)
+    ordered = collapse_duplicate_candidates(ordered, identity_rows)
     fts_arm_index = arm_order.index("fts") if "fts" in arm_order else None
     now = time.time()
     scope_session_ids = set(_recent._recent_conversation_scope_session_ids(engine))
@@ -6296,18 +6274,6 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     )
     if delivery_unit == "session":
         return result
-    if copy_filter is not None:
-        # A receipt alone must not change which hits or event fields fit the cap.
-        response = json.loads(result)
-        provenance = response["provenance"]
-        provenance["copy_filter"] = copy_filter
-        if folded_copies:
-            # Preserve the grouped receipt's position immediately after ordering.
-            keys = list(provenance)
-            for key in keys[keys.index("ordering") + 1:-1]:
-                provenance[key] = provenance.pop(key)
-        encoded = json.dumps(response, ensure_ascii=detail == "snippets")
-        result = encoded if len(encoded) <= _LCM_RECALL_RESPONSE_CHAR_CAP else result
     if dispatch_timings is not None:
         result = _lcm_recall_with_stored_dates(result, ensure_ascii=detail == "snippets")
     return result

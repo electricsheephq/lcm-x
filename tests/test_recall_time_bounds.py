@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hermes_lcm import cloud_reader, message_copy, tools
+from hermes_lcm import cloud_reader, tools
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.readonly_store import ReadOnlySummaryDAG
 from hermes_lcm.vector_store import VectorStore
@@ -244,29 +244,6 @@ def test_session_delivery_keeps_time_straddling_tool_group_atomic(recall_engine,
     bounded = _recall(engine, time_from=START, time_to=END)
     assert bounded["hits"] == []
     assert f"store_id={reply}" not in json.dumps(bounded)
-
-
-def test_copy_occurrences_stay_in_window(recall_engine, monkeypatch):
-    engine = recall_engine
-    engine._config.embeddings_enabled = False
-    engine._config.recall_hide_copies = "all"
-    content = "Kiln calibration records"
-    kept = _message(engine, monkeypatch, CURRENT, content, MID)
-    edge = _message(engine, monkeypatch, CURRENT, content, END)
-    future = _message(engine, monkeypatch, CURRENT, content, 1_800_000_000)
-    assert message_copy.mark_copies(engine._store)["copies_marked"] == 2
-    for bounds, count, latest, stamp in [
-        ({}, 2, future, 1_800_000_000),
-        ({"time_from": START, "time_to": END}, 1, edge, END),
-    ]:
-        hit, = _recall(engine, **bounds)["hits"]
-        assert hit["store_id"] in {kept, edge, latest}
-        assert hit["copy_occurrences"] == {"count": count, "latest_store_id": latest, "latest_timestamp": stamp}
-        if bounds:
-            assert future not in hit.get("duplicate_store_ids", [])
-    hit, = _recall(engine, time_from=START, time_to=MID)["hits"]
-    assert hit["store_id"] == kept
-    assert "copy_occurrences" not in hit
 
 
 @pytest.mark.parametrize("binary", [False, True], ids=["exact", "binary"])

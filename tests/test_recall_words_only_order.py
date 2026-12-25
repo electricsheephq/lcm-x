@@ -132,10 +132,8 @@ def frozen(engine, monkeypatch):
     return engine
 
 
-@pytest.mark.parametrize("hide_copies", ["off", "all"])
 @pytest.mark.parametrize("detail", ["snippets", "answer_ready"])
-def test_the_stored_dates_are_all_that_changes_and_stay_under_the_size_limit(frozen, monkeypatch, detail, hide_copies):
-    frozen._config.recall_hide_copies = hide_copies
+def test_the_stored_dates_are_all_that_changes_and_stay_under_the_size_limit(frozen, monkeypatch, detail):
     monkeypatch.setattr(tools, "_LCM_RECALL_RESPONSE_CHAR_CAP", 9_999)  # the answer prints it: keep four digits
     args = {"query": QUESTION, "detail": detail}
     plain = tools.lcm_recall(args, engine=frozen)
