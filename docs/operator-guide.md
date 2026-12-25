@@ -1115,12 +1115,13 @@ rollup spend guard and a 60-minute cooldown per row. With the default
 maintenance runs additional bounded passes for the remaining closed days and
 the eligible early retries. It requests another pass only while the rollup
 spend guard has more calls left than twice the larger of the calls this pass
-spent and the builds-per-pass setting; an unlimited guard always allows it. A
+spent and the builds-per-pass setting; an unlimited guard always allows it. After
+a build whose calls all failed because no model answered, it requests none. A
 positive guard budget of at most twice the builds-per-pass setting therefore
 allows no follow-up pass, and above that the number of follow-ups depends on
 the calls each pass spends. A follow-up pass makes a summary call only while the guard has more calls left than twice the builds-per-pass setting; a build it interrupts for that reason is not stored, is logged as "LCM rollup not stored: continuation spend reserve reached", and stays stale for a later pass. A first pass that runs out of time before it builds
 anything is retried once, and a follow-up pass that makes no progress ends the
-chain. So does a build whose calls all failed because no model answered. Where rollups are not built from first-level summaries, a pass that
+chain. Where rollups are not built from first-level summaries, a pass that
 stops with only weeks and months left, other than early retries, requests no
 follow-up; they wait for a later pass, such as a session bind, a later
 compaction or a reader's request. Rows marked failed still wait for the
