@@ -1,6 +1,7 @@
 """A message sent on one day and stored on a later one is named beside the stored text that does not hold it."""
 
 import hashlib
+import json
 from datetime import timedelta
 from unittest.mock import patch
 
@@ -214,12 +215,11 @@ def test_a_check_cut_short_says_so(reader, monkeypatch):  # noqa: F811
     assert result["coverage"] == "incomplete" and result["incomplete"]
 
 
-def again(engine, stored, sent=SENT, *, content=LATE, role="user", conversation=CONVERSATION):
+def again(engine, stored, sent=SENT, *, content=LATE, role="user", conversation=CONVERSATION, session=CURRENT, **fields):
     """One row as Hermes stores it: ``sent`` is the message's own time, ``stored`` the time of this row."""
-    message = {"role": role, "content": content} if sent is None else {
-        "role": role, "content": content, "timestamp": sent.timestamp()}
+    message = {"role": role, "content": content, **fields} | ({"timestamp": sent.timestamp()} if sent else {})
     with patch("hermes_lcm.store.time.time", return_value=stored.timestamp()):
-        return engine._store.append(CURRENT, message, conversation_id=conversation)
+        return engine._store.append(session, message, conversation_id=conversation)
 
 
 def named(engine, period):
@@ -270,6 +270,53 @@ def test_a_first_row_without_a_chat_id_counts(reader):  # noqa: F811
     assert named(engine, MONDAY_LABEL) == []
 
 
+def test_the_same_words_on_two_days_are_two_messages(reader):  # noqa: F811
+    engine, _ = reader
+    sunday = MONDAY - timedelta(hours=4)
+    ids = [again(engine, sunday, sunday, content="Yes."), append(engine, MONDAY + timedelta(hours=9), content="The boiler was ordered."),
+           again(engine, LATER[0], content="Yes.")]
+    leaf(engine, *ids)
+    build(reader, MONDAY)
+    assert named(engine, MONDAY_LABEL) == ids[2:]
+
+
+@pytest.mark.parametrize("held", ["first", "copy", "none"])
+def test_a_copy_outside_the_summary_is_no_second_message(reader, held):  # noqa: F811
+    """The first late row is named once, whether a summary of the day holds it, its copy or neither."""
+    engine, _ = reader
+    sunday = append(engine, MONDAY - timedelta(hours=9))
+    boiler = append(engine, MONDAY + timedelta(hours=9), content="The boiler was ordered.")
+    ids = [again(engine, stored) for stored in LATER[:2]]
+    leaf(engine, sunday, boiler, *({"first": ids[:1], "copy": ids[1:], "none": []}[held]))
+    build(reader, MONDAY)
+    assert named(engine, MONDAY_LABEL) == ids[:1]
+    assert read(engine, MONDAY_LABEL)[1]["sections"][0]["uncovered"]["count"] == 1
+
+
+def test_a_copy_stays_listed_on_the_day_it_was_stored(reader):  # noqa: F811
+    engine, _ = reader
+    boiler = append(engine, MONDAY + timedelta(hours=9), content="The boiler was ordered.")
+    leaf(engine, boiler, again(engine, SENT), append(engine, TUESDAY + timedelta(hours=8)))
+    copy = again(engine, LATER[0])
+    build(reader, MONDAY, TUESDAY)
+    for period in ("date:2026-07-07", "14d"):
+        assert section(read(engine, period)[1], "date:2026-07-07")["uncovered"]["store_ids"] == [copy]
+    assert "uncovered" not in section(read(engine, "14d")[1], MONDAY_LABEL)
+
+
+@pytest.mark.parametrize("linked", [True, False], ids=["earlier-session", "another-chat"])
+def test_a_first_row_counts_only_where_the_answer_reads(reader, linked):  # noqa: F811
+    engine, _ = reader
+    if linked:
+        engine._store.write_metadata_json([f"rotation_predecessor_session:{CURRENT}"], json.dumps("elsewhere"))
+    boiler = append(engine, MONDAY + timedelta(hours=9), content="The boiler was ordered.")
+    again(engine, SENT, session="elsewhere")
+    copy = again(engine, LATER[0])
+    leaf(engine, boiler, copy)
+    build(reader, MONDAY)
+    assert named(engine, MONDAY_LABEL) == [copy] * (not linked)
+
+
 def test_a_message_that_is_listed_itself_stands_for_its_copy(reader):  # noqa: F811
     engine, _ = reader
     ids = [append(engine, MONDAY + timedelta(hours=9), content="The boiler was ordered."), again(engine, SENT)]
@@ -279,12 +326,13 @@ def test_a_message_that_is_listed_itself_stands_for_its_copy(reader):  # noqa: F
 
 
 @pytest.mark.parametrize("first", [
-    {"sent": SENT - timedelta(seconds=1)}, {"content": "The key is under the second pot."}, {"role": "assistant"},
-    {"conversation": "another chat"}, {"sent": None}], ids=["other-time", "other-text", "other-role", "other-chat", "no-time"])
+    {"sent": SENT - timedelta(seconds=1)}, {"sent": None}, {"stored": SENT - timedelta(hours=1)}, {"role": "assistant"},
+    {"conversation": "another chat"}, {"tool_name": "notes"}, {"content": LATE[:-5]}, {"content": f"{LATE}\n\nBring a lamp."},
+], ids=["other-time", "no-time", "untrusted-time", "other-role", "other-chat", "other-tool", "shortened", "joined"])
 def test_a_message_that_is_no_copy_is_named(reader, first):  # noqa: F811
     engine, _ = reader
     ids = [append(engine, MONDAY + timedelta(hours=9), content="The boiler was ordered."),
-           again(engine, SENT, **first), again(engine, LATER[0])]
+           again(engine, **{"stored": SENT, **first}), again(engine, LATER[0])]
     leaf(engine, *ids)
     build(reader, MONDAY)
     assert named(engine, MONDAY_LABEL) == ids[2:]

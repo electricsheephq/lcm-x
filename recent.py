@@ -45,7 +45,7 @@ from .rollup_periods import (
 from .retrieval_core import incomplete_sentence, lead_with_incomplete
 from .rollup_store import CATCHUP_FINGERPRINT_PREFIX, RollupStore
 from .sqlite_util import _sqlite_savepoint, _temporary_sqlite_busy_timeout
-from .store import _message_event_time_sql
+from .store import _message_event_time_sql, _message_event_time_trusted_sql
 
 if TYPE_CHECKING:
     from .engine import LCMEngine
@@ -564,9 +564,8 @@ class _DayRead:
     lead: int | None = None
     replay_uncertain: bool = False
     cut: bool = False  # The check by message time did not finish for this day.
-    # Sent on this day and stored later, in one of its summaries: (store_id, timestamp, the message it is a copy of).
-    late: tuple[tuple[int, float, Any], ...] = ()
-    told: frozenset = frozenset()  # Of these messages, the ones the day holds or lists already.
+    late: tuple[tuple[int, float], ...] = ()  # Sent on this day and stored later, in one of its summaries.
+    copies: frozenset[int] = frozenset()  # Rows sent on this day and stored later that only repeat an earlier row.
 
     @property
     def has_content(self) -> bool:
@@ -764,7 +763,7 @@ def _guard_recent_day(conn, day, family, sessions, chain_complete, conversation_
         conn.check_deadline()
         # The day's summaries hold these messages; its stored text can lack them.
         held = day.sources.other_source_ids
-        day.late = tuple((*pair, pair[0]) for pair in replay.uncovered if pair[0] in held)
+        day.late = tuple(pair for pair in replay.uncovered if pair[0] in held)
         replay = replace(replay, uncovered=tuple(pair for pair in replay.uncovered if pair[0] not in held))
         replay_uncertain = not chain_complete or replay.proof == "uncertain"
         proof = day.raw.proof
@@ -814,7 +813,7 @@ def _guard_recent_days(conn, days, family, engine, conversation_id, calendar=UTC
     # A date the zone skipped has no length; its start is the next day's start.
     days = [day for day in days if day.start < day.end and (day.has_content or day.raw.proof == "exact")]
     if not days:
-        return
+        return ()
     next_day = 0
     try:
         indexed = has_event_time_index(conn)
@@ -829,6 +828,7 @@ def _guard_recent_days(conn, days, family, engine, conversation_id, calendar=UTC
         for next_day, day in enumerate(days):
             rows = None if observed is None else observed.get(day.start.timestamp(), {})
             _guard_recent_day(conn, day, family, sessions, chain_complete, conversation_id, rows, calendar)
+        return sessions
     except _RecentQueryDeadline:
         _mark_guard_uncertain(days[next_day:])
     except sqlite3.OperationalError as exc:
@@ -837,6 +837,7 @@ def _guard_recent_days(conn, days, family, engine, conversation_id, calendar=UTC
             raise
         # A store without this schema never has the check: nothing was cut off.
         _mark_guard_uncertain(days[next_day:], cut=not missing_schema(exc))
+    return ()
 
 
 def _rollup_interval(row, calendar):
@@ -853,58 +854,51 @@ def _made_of_own_messages(rollup):
     return str(rollup.get("source_fingerprint") or "").removeprefix(CATCHUP_FINGERPRINT_PREFIX).startswith("first:")
 
 
-def _match_late_copies(conn, days, conversation_id):
-    """Find the late messages that Hermes only stored again: same chat, sending time and stored fields.
+def _find_late_copies(conn, days, sessions, conversation_id):
+    """Find the messages that Hermes only stored again later, with their old time.
 
-    Reads the index of sending times and then the matching rows. Without that index, or when half of the time left is
-    not enough, nothing is matched and every late message is named.
+    Of rows with the same chat, trusted sending time, role, text and tool fields only the first is the message. It must
+    lie in a session this answer reads. Without the index of sending times, or when half of the time left is not
+    enough, nothing counts as a copy.
     """
-    late = {row[0] for day in days for row in day.late}
-    shown = [day.sources.covered_ids.union(pair[0] for pair in day.raw.uncovered) for day in days]
-    wanted, found = late.union(*shown), []
+    later = [{store_id for store_id, stamp in (*day.late, *day.raw.uncovered) if stamp >= day.end.timestamp()} for day in days]
+    late = set().union(*later)
+    if not late or not sessions:
+        return
+    first, messages = {}, {}
     stop = (monotonic() + conn.deadline) / 2
     try:
-        rows = conn.execute(
-            "SELECT again.store_id FROM (SELECT DISTINCT observed_at FROM messages "
-            "WHERE store_id IN (SELECT value FROM json_each(?))) sent "
-            "CROSS JOIN messages again INDEXED BY idx_msg_conversation_observed "
-            "WHERE again.conversation_id IN (?, '') AND again.observed_at = sent.observed_at",
-            (json.dumps(sorted(late)), conversation_id),
-        )
-        for store_id, in rows:
-            if monotonic() >= stop:
-                return
-            if store_id in wanted:
-                found.append(store_id)
-        same = {}
-        for store_id, observed_at, *fields in conn.execute(
-            "SELECT store_id, observed_at, role, content, tool_call_id, tool_calls, tool_name FROM json_each(?) wanted "
-            "CROSS JOIN messages ON messages.store_id = wanted.value", (json.dumps(found),),
+        for store_id, *fields in conn.execute(
+            "SELECT store_id, observed_at, role, content, tool_call_id, tool_calls, tool_name FROM "
+            "(SELECT DISTINCT observed_at AS sent FROM messages WHERE store_id IN (SELECT value FROM json_each(?))) "
+            "CROSS JOIN messages INDEXED BY idx_msg_conversation_observed "
+            f"WHERE conversation_id IN (?, '') AND observed_at = sent AND {_message_event_time_trusted_sql()} "
+            "AND session_id IN (SELECT value FROM json_each(?))",
+            (json.dumps(sorted(late)), conversation_id, json.dumps(list(sessions))),
         ):
             if monotonic() >= stop:
                 return
-            same[store_id] = observed_at, content_hash(*fields)
+            message = fields[0], content_hash(*fields[1:])
+            first[message] = min(store_id, first.get(message, store_id))
+            if store_id in late:
+                messages[store_id] = message
     except (_RecentQueryDeadline, sqlite3.Error):
         return
-    for day, ids in zip(days, shown):
-        day.late = tuple((store_id, stamp, same.get(store_id, store_id)) for store_id, stamp, _ in day.late)
-        day.told = frozenset(same[store_id] for store_id in same.keys() & ids)
+    copies = frozenset(store_id for store_id, message in messages.items() if first[message] < store_id)
+    for day, ids in zip(days, later):
+        day.copies = copies & ids
 
 
 def _stored_text_coverage(days, end, rollup):
     """What a stored text of these days can lack: with a text made of their own messages also a late one stored after the end.
 
-    A late copy is left out if the days hold or list the message already, and of several copies the first stands for all.
+    A copy is neither named nor counted there.
     """
     proof = next((level for level in ("uncertain", "sampled") if any(day.raw.proof == level for day in days)), "exact")
-    late, told = [], set().union(*(day.told for day in days))
-    for store_id, stamp, message in sorted(
-        (row for day in days for row in day.late), key=lambda row: row[0],
-    ) if _made_of_own_messages(rollup) else ():
-        if stamp >= end.timestamp() and message not in told:
-            told.add(message)
-            late.append((store_id, stamp))
-    pairs = [*late, *(pair for day in days for pair in day.raw.uncovered)]
+    own = _made_of_own_messages(rollup)
+    late = [pair for day in days for pair in day.late
+            if own and pair[1] >= end.timestamp() and pair[0] not in day.copies]
+    pairs = [*late, *(pair for day in days for pair in day.raw.uncovered if not own or pair[0] not in day.copies)]
     pairs.sort(key=lambda pair: (pair[1], pair[0]), reverse=True)
     return DayCoverage(frozenset(), tuple(pairs), proof), bool(late)
 
@@ -1119,11 +1113,9 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                             days.append(day)
                         write_probes_complete = True
                         if event_time_dates:
-                            _guard_recent_days(queries, days, family, engine, conversation_id, calendar)
-                            if any(day.late for day in days) and any(
-                                _made_of_own_messages(row) for row in (*rollups, *(day.rollup or {} for day in days))
-                            ):
-                                _match_late_copies(queries, days, conversation_id)
+                            sessions = _guard_recent_days(queries, days, family, engine, conversation_id, calendar)
+                            if any(_made_of_own_messages(row) for row in (*rollups, *(day.rollup or {} for day in days))):
+                                _find_late_copies(queries, days, sessions, conversation_id)
                             legacy_bytes = _name_late_messages(
                                 queries, legacy, legacy_bytes, rollups, days, event_time_dates, calendar)
                         queries.check_deadline()
