@@ -373,6 +373,14 @@ def test_the_question_an_own_answer_and_a_summary_stand_on_one_page(engine):
     assert page["results"][0]["role"] == "user" and len(page["results"]) == 3
 
 
+def test_a_message_that_the_assistant_repeats_still_counts_as_found(engine):
+    """The model reads the words, but from the assistant: who said them first stands only in the store."""
+    repeated = dict(role="assistant", content=TEXTS[0], timestamp=40.0)
+    page = ask(engine, "invoice Marten", [repeated])
+    assert sorted(engine._store.get(hit["store_id"])["role"] for hit in page["results"]) == ["assistant", "user"]
+    assert "retried" not in page and "fts_index" not in page
+
+
 def test_the_question_behind_openais_compaction_does_not_hide_the_message(engine):
     sealed = dict(role="assistant", content="Noted.", timestamp=40.0,
                   codex_reasoning_items=[{"type": "compaction", "encrypted_content": "sealed"}])

@@ -1,6 +1,7 @@
 """Messages the model still reads stand behind every other hit of its own lcm_recall call."""
 
 import json
+import time
 from copy import deepcopy
 
 import pytest
@@ -176,3 +177,21 @@ def test_summaries_unread_rows_and_the_chat_before_a_rotation():
     kept = deepcopy(entries)
     assert window_rows_last(entries, window) == [entries[index] for index in (2, 3, 5, 6, 0, 1, 4)]
     assert entries == kept
+
+
+def test_the_assistants_words_of_today_do_not_push_back_what_the_person_said_yesterday(engine):
+    """The live list holds the same text, but as the assistant's repetition: the person's own message is not in it."""
+    said, now = "Deploy the kiln on Friday", time.time()
+    mine = engine._store.append("now", {"role": "user", "content": said}, conversation_id="now")
+    weaker = [engine._store.append("now", {"role": "user", "content": f"Note {number}: the kiln was mentioned in passing, "
+                                           "in a much longer message about the garden, the shed and the weather."},
+                                   conversation_id="now") for number in range(8)]
+    with engine._store._conn as conn:
+        conn.execute("UPDATE messages SET timestamp = ?", (now - 86_400,))
+    live = [*LIVE, {"role": "assistant", "content": said}]
+    engine.handle_tool_call("lcm_status", {}, messages=deepcopy(live))
+    ids = lambda messages: [hit["store_id"] for hit in recall(engine, messages, query=said, time_to=now - 3600)]  # noqa: E731
+    before = ids(None)
+    assert before[0] == mine and len(before) == 8 and set(before[1:]) < {*weaker, 1, 2}
+    assert ids(live) == before
+    assert mine not in ids([*LIVE, {"role": "user", "content": said}])[:7], "her own message in the list still stands last"
