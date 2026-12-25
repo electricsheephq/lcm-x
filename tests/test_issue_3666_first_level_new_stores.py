@@ -404,10 +404,32 @@ def test_passes_that_only_look_for_work_end_after_a_compaction(world, monkeypatc
     assert not world.calls and "ready" not in status()
 
 
-def test_the_work_after_a_compaction_ends_when_the_model_only_hangs(world, monkeypatch):
+@pytest.mark.parametrize("old", [True, False], ids=["old store", "new store"])
+@pytest.mark.parametrize("fallbacks", [0, 1, 2])
+def test_the_work_after_a_compaction_ends_when_every_model_only_hangs(world, monkeypatch, old, fallbacks):
+    """With several models a paused one is allowed again while the last one still hangs, so the pause can't end this."""
+    if old:
+        world.old_release()
+    world.config.summary_fallback_models = ["second", "third"][:fallbacks]
     world.plan, status = [10_000], _closed_days(world, monkeypatch, 5)
-    assert _chain(world) <= 3 and len(world.calls) <= 4
-    assert "ready" not in status()
+    assert _chain(world) == 1 and len(world.calls) <= 2 * (1 + fallbacks) + 1
+    assert old or "ready" not in status()  # The older way stores a very short day as it is.
+
+
+@pytest.mark.parametrize("old", [True, False], ids=["old store", "new store"])
+def test_the_work_goes_on_when_one_of_two_models_hangs(world, monkeypatch, old):
+    if old:
+        world.old_release()
+    world.config.summary_fallback_models = ["second"]
+    model, status = escalation._invoke_summary_llm, _closed_days(world, monkeypatch, 5)
+
+    def first_hangs(*args, **kwargs):
+        world.plan = [20 if kwargs.get("model") == "second" else 10_000]
+        return model(*args, **kwargs)
+
+    monkeypatch.setattr(escalation, "_invoke_summary_llm", first_hangs)
+    _chain(world)
+    assert status() == ["ready"] * 5
 
 
 def test_the_longest_calls_of_a_build_fit_into_the_claim():
