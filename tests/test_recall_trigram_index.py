@@ -366,7 +366,7 @@ def test_more_than_5000_messages_with_the_same_words(engine, way, monkeypatch):
     fill(engine._store, *["服务器在大阪"] * 4, *["大阪的服务器很旧"] * 2, *["大阪"] * 5)
     assert ids(engine._store, "服务器 OR 大阪", limit=60)[:12] == [49, 48, 47, 46, 45, 44, 42, 54, 53, 52, 51, 50]
     assert len(ids(engine._store, "服务器 OR 大阪", limit=60)) == 54
-    assert ids(engine._store, "服务器 OR 大阪", limit=60, sort="recency")[:3] == [54, 53, 52]
+    assert ids(engine._store, "服务器 OR 大阪", limit=3, sort="recency") == [54, 53, 52]
 
 
 def test_a_message_that_says_the_word_often_is_not_lost_behind_500_newer_ones(engine, way):
