@@ -12573,6 +12573,13 @@ class LCMEngine(
     def _select_threshold_sweep_condensation_group(self) -> List[SummaryNode]:
         return self._select_sweep_condensation_group(self._summary_frontier_nodes())
 
+    def _prepared_sweep_condensation_group(self) -> List[SummaryNode]:
+        """#3439: with a depth target, a step that takes prepared merges only takes any that fits, not just the next in line."""
+        if self._config.depth_target_ratio <= 0:
+            return []
+        return leaf_prep._LEAF_PREP.any_prepared_group(
+            self._store.db_path, self._conversation_id, self._summary_frontier_nodes(), self._config)
+
     def _select_sweep_condensation_group(self, frontier: List[SummaryNode]) -> List[SummaryNode]:
         """Prefer the shallowest routine depth (heaviest under prefix pressure), then bounded pressure condensation."""
         frontier = [node for node in frontier if not is_cover_note(node.summary)]
@@ -12667,7 +12674,8 @@ class LCMEngine(
             if not cached and stop_at_entry:
                 return passes, stop_at_entry
             try:
-                group = self._select_threshold_sweep_condensation_group()
+                group = (cached_only and self._prepared_sweep_condensation_group()
+                         or self._select_threshold_sweep_condensation_group())
                 if not group:
                     reason = stop_without_group() if cached else ""
                     return passes, reason or "no_same_depth_condensation_group"
