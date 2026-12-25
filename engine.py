@@ -38,6 +38,7 @@ from .compaction_policy import (
 from .config import (
     LCMConfig, _disabled_tool_names, _parse_float_env, containment_base_dir, host_message_uid_mode,
     identity_anchor_enabled, ingest_ledger_mode, lcm_env_get, profile_bound, uid_recognition_enabled,
+    warn_removed_settings,
 )
 from .dag import CondensationPublicationRejected, SummaryDAG, SummaryNode
 from . import ingest_ledger, sender_capture, survival_codec
@@ -1162,6 +1163,7 @@ class LCMEngine(
                 "LCM_LARGE_OUTPUT_TRANSCRIPT_GC_ENABLED is no longer supported (removed in v0.30.0) and is ignored; "
                 "summarized tool rows are no longer rewritten"
             )
+        warn_removed_settings(self._config)
         self._hermes_home = hermes_home
         self._stable_use_lock = threading.Lock()
         self._compaction_gate = threading.Condition()

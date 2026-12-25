@@ -643,6 +643,8 @@ removal (#1246), and `LCM_DEFERRED_MAINTENANCE_MAX_PASSES` only applies while it
 is on. The cache-friendly condensation and transcript GC keys were removed in
 v0.30.0; they are parsed and ignored, with one logger warning per process when
 each flag is true and no deprecation entry in `config_source_warnings`.
+A setting removed in v0.36.0 or later is still read and has no effect; the log says
+so once per process, naming the setting.
 
 `compression.target_ratio` and the host's other built-in-compressor ratios belong
 to the host's built-in compressor and are not read by LCM-X. How much one LCM-X

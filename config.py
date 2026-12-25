@@ -1130,11 +1130,13 @@ def _warn_env_choice(name: str, raw: str, warnings: list[str]) -> None:
 @dataclass(frozen=True)
 class _EnvFieldSpec:
     """One scalar ``LCM_*`` environment override: which config field it sets,
-    its environment variable, and the Python type used to parse it."""
+    its environment variable, and the Python type used to parse it. ``removed``
+    names the release that took the setting out: still parsed, and ignored."""
 
     name: str
     env_key: str
     py_type: type
+    removed: str = ""
 
 
 # Single source of truth for the scalar LCM_* env overrides. ``from_env`` applies
@@ -2054,6 +2056,18 @@ class LCMConfig:
         else:
             _record("recall_min_sessions", floor_source)
 
+        for spec in ENV_FIELD_SPECS:  # A removed setting that config.yaml could hold is still read from there.
+            if not spec.removed or spec.name not in _SUPPORTED_LCM_CONFIG_YAML_KEYS:
+                continue
+            value, source = getattr(c, spec.name), "default"
+            if isinstance(prefix_yaml, dict) and type(prefix_yaml.get(spec.name)) is spec.py_type:
+                value, source = prefix_yaml[spec.name], f"config_yaml:lcm.{spec.name}"
+            if env.get(spec.env_key, "").strip():
+                value, source = _PARSER_BY_TYPE[spec.py_type](spec.env_key, value), f"env:{spec.env_key}"
+            setattr(c, spec.name, value)
+            if source != "default" or spec.py_type is int:  # The numbers always had an entry in the status.
+                _record(spec.name, source)
+
         c.ignored_config_yaml_lcm_keys = _ignored_lcm_config_yaml_keys(cfg_yaml, env=env)
 
         for name in ("large_output_active_replay_stub_threshold_tokens",
@@ -2353,3 +2367,15 @@ class LCMConfig:
         c.config_sources = config_sources
         c.config_source_warnings = config_source_warnings
         return c
+
+
+_REMOVED_SETTINGS_WARNED: set[str] = set()
+
+
+def warn_removed_settings(config: LCMConfig) -> None:
+    """One log line per process for each removed setting that is not at its default; the value is ignored."""
+    for spec in ENV_FIELD_SPECS:
+        default = getattr(LCMConfig, spec.name, None)
+        if spec.removed and spec.env_key not in _REMOVED_SETTINGS_WARNED and getattr(config, spec.name, default) != default:
+            _REMOVED_SETTINGS_WARNED.add(spec.env_key)
+            logger.warning("%s was removed in %s and has no effect", spec.env_key, spec.removed)
