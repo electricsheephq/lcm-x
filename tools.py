@@ -574,6 +574,7 @@ _LCM_RECENT_HARD_LIMIT_CAP = 200
 _LCM_RECENT_FRONTIER_WORK_LIMIT = 4096
 _LCM_GREP_HYBRID_CANDIDATE_CAP = 500
 _LCM_GREP_SEMANTIC_SNIPPET_CHARS = 300
+_LCM_GREP_WORD_FORMS_S = 1.0  # the most that the search for other forms of the words may add
 _LCM_GREP_RRF_K = 60
 # -- lcm_recall (cross-conversation forever-memory recall) --
 _LCM_RECALL_DEFAULT_LIMIT = 8
@@ -3048,7 +3049,8 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
                           "_allow_operators": True, "_grep_any_term": True, "_reader_default_payloads": False,
                           "_messages_only": True}  # summaries have no stemmed index: the tries above have searched them
             forms_args.pop("externalized_refs", None)
-            if _add_word_forms(payload, json.loads(_lcm_grep_full_text(forms_args, **kwargs))):
+            if _add_word_forms(payload, _lcm_grep_full_text_with_deadline(
+                    forms_args, engine=engine, deadline=time.monotonic() + _LCM_GREP_WORD_FORMS_S)):
                 payload["sort"], payload["retried"] = normalize_search_sort(retry_sort), "any_term"
         return json.dumps(payload)
 

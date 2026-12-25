@@ -94,6 +94,24 @@ def test_an_index_that_is_not_ready_leaves_the_plain_answer(engine, monkeypatch)
     assert engine.handle_tool_call("lcm_grep", {"query": "zzqx"}) == before
 
 
+def test_a_search_for_forms_that_takes_too_long_leaves_the_plain_answer(engine, monkeypatch):
+    search, query = tools._lcm_grep_full_text, "Which invoices did we lose in March?"
+    with monkeypatch.context() as patch:
+        patch.setattr(tools, "_add_word_forms", lambda _payload, _forms: False)
+        plain = engine.handle_tool_call("lcm_grep", {"query": query})
+
+    def slow(args, **kwargs):
+        if args.get("_messages_only"):
+            # An endless statement on the connection of the search: only the deadline ends it.
+            kwargs["engine"]._store._conn.execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT COUNT(*) FROM n").fetchone()
+        return search(args, **kwargs)
+
+    monkeypatch.setattr(tools, "_lcm_grep_full_text", slow)
+    monkeypatch.setattr(tools, "_LCM_GREP_WORD_FORMS_S", 0.2)
+    assert engine.handle_tool_call("lcm_grep", {"query": query}) == plain
+
+
 def test_a_page_with_room_for_one_hit_is_not_marked(engine):
     page = grep(engine, "Which invoices did we lose?", limit=1)
     assert len(page["results"]) == 1 and "fts_index" not in page
