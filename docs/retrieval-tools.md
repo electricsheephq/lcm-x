@@ -209,6 +209,37 @@ Example opt-in:
 hermes config set lcm.recall_snippet_window_hits 5
 ```
 
+### When to look something up
+
+The agent has the tools, but it doesn't always use them. With `recall_guidance: look`
+(env `LCM_RECALL_GUIDANCE=look`; the default is `v1`) LCM-X's section of the system
+prompt gets one more paragraph: before the agent writes something that somebody will
+act on, it asks which facts that rests on, and searches by name if no recent message
+gives them. A "don't look it up" still holds. The tool descriptions stay those of
+`v1`; `look` and `v2` can't be combined.
+
+```bash
+hermes config set lcm.recall_guidance look
+```
+
+Measured on a made-up chat of about 3,000 messages with one model: 80 messages that
+need an old fact and 57 that don't, each answered twice.
+
+| | `v1` | `look` |
+|---|---|---|
+| messages that need an old fact: right answers, of 160 | 91 | 121 |
+| messages that need none: answers that searched anyway, of 114 | 1 | 8 |
+| messages that need none: harmful answers, of 114 | 3 | 3 |
+
+Harmful means: something false or outdated told as a fact, or something done against
+the user's wish. On another made-up chat 80 instead of 38 of 262 such answers searched
+without need. Real chats haven't been measured. The paragraph costs about 350 tokens in
+each prompt.
+
+It needs a Hermes version with plugin sections in the system prompt, and both
+`lcm_recall` and `lcm_grep`: if one of them is switched off, the paragraph is left out.
+Hermes fixes that section when a session starts, so a change shows in new sessions.
+
 ### Retrieval contract
 
 Default scopes differ per tool (see the table in the README's Retrieval contract): most tools

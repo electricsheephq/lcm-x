@@ -119,7 +119,7 @@ def test_v2_served_identically_on_every_path(monkeypatch, unit):
     monkeypatch.setattr(engine_module, 'LCMEngine', lambda **kw: shim)
     monkeypatch.setattr(config_module.LCMConfig, 'from_env', classmethod(lambda cls: cfg))
     monkeypatch.setattr(plugin, '_engine_took_slot', lambda *a: True)
-    for variant in ('v1', 'v2'):
+    for variant in ('v1', 'look', 'v2'):  # look changes the prompt section only
         cfg.recall_guidance = variant
         engine = LCMEngine.get_tool_schemas(shim)
         captured = []
@@ -128,8 +128,8 @@ def test_v2_served_identically_on_every_path(monkeypatch, unit):
                               register_tool=lambda **kw: captured.append(kw['schema']))
         plugin.register(ctx)
         # Default invocation remains a backwards-compatible reader API.
-        reader = mcp_reader.tool_definitions(set(), cfg) if variant == 'v2' or unit == 'session' else mcp_reader.tool_definitions(set())
-        if variant == 'v1' and unit == 'hits':
+        reader = mcp_reader.tool_definitions(set(), cfg) if variant != 'v1' or unit == 'session' else mcp_reader.tool_definitions(set())
+        if variant != 'v2' and unit == 'hits':
             assert json.dumps(engine) == golden['engine_schemas']
             assert json.dumps(captured) == golden['engine_schemas']
             assert json.dumps(reader) == golden['reader_schemas']

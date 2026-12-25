@@ -310,14 +310,14 @@ def test_invalid_recall_guidance_and_hints_yaml(monkeypatch, guidance, hints):
         assert name not in cfg.ignored_config_yaml_lcm_keys
 
 
-@pytest.mark.parametrize("raw", ["V2", " v2 "])
+@pytest.mark.parametrize("raw", ["V2", " v2 ", "look", " LOOK "])
 @pytest.mark.parametrize("yaml", [False, True])
 def test_recall_guidance_normalizes_case_and_spaces(monkeypatch, raw, yaml):
     if yaml:
         monkeypatch.setattr(config, "_load_hermes_config_yaml", lambda *a: {"lcm": {"recall_guidance": raw}})
     else:
         monkeypatch.setenv("LCM_RECALL_GUIDANCE", raw)
-    assert config.LCMConfig.from_env().recall_guidance == "v2"
+    assert config.LCMConfig.from_env().recall_guidance == raw.strip().lower()
 
 
 @pytest.mark.parametrize("name,yaml_value,default", [
@@ -338,6 +338,7 @@ def test_recall_guidance_and_hints_empty_invalid_env(monkeypatch, name, yaml_val
     assert bool(warnings) is invalid
     if invalid:
         assert "invalid env " + key in warnings[0]
+        assert warnings[0].endswith("expected v1, v2 or look" if name == "recall_guidance" else "expected bool")
 
 
 @pytest.fixture(scope="module")
