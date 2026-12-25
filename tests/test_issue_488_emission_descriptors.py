@@ -19,6 +19,7 @@ from tests.test_issue_488_emission_proof import (
     _phase1_compacted_engine,
     _real_hermes_merge,
 )
+from tests.old_joined_row import old_joined_rows  # noqa: F401  (a fixture, asked for by name)
 
 
 def _record(engine, before, returned):
@@ -90,6 +91,7 @@ def _scoped_proof(kind, span, suffix, *, output=None, retained_source=None):
     }
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 def test_descriptor_exactness_for_carrier_and_system_layouts(tmp_path):
     engine, compacted, tail, tail_ids = _summary_carrier_fixture(tmp_path)
     try:
@@ -141,6 +143,7 @@ def test_descriptor_exactness_for_objective_and_cap_trimmed_output(tmp_path):
         engine.shutdown()
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 def test_projection_is_deterministic_copy_safe_and_merge_safe(tmp_path):
     engine, compacted, tail, _tail_ids = _summary_carrier_fixture(tmp_path)
     try:
@@ -162,6 +165,7 @@ def test_projection_is_deterministic_copy_safe_and_merge_safe(tmp_path):
         engine.shutdown()
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 def test_projection_is_monotonic_one_to_one_and_slice_preserves_entries(tmp_path):
     engine, compacted, tail, _tail_ids = _summary_carrier_fixture(tmp_path)
     try:
@@ -762,6 +766,7 @@ def test_append_after_remember_keeps_live_original_generated_provenance(tmp_path
         engine.shutdown()
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 def test_projection_retained_source_is_immutable_and_detached(tmp_path):
     engine, compacted, tail, _tail_ids = _summary_carrier_fixture(tmp_path)
     try:
@@ -892,6 +897,7 @@ def test_folded_carrier_durable_proof_carries_v0240_and_projection_digests(tmp_p
         resumed.shutdown()
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 def test_carry_forward_rebinds_witness_to_the_current_carrier_suffix(tmp_path):
     """A carrier that absorbed a Hermes-appended turn is carried into the next proof with a witness
     of its CURRENT full suffix, so a later replacement of the appended turn (turn A -> turn B) is

@@ -78,7 +78,8 @@ summarises chunks of stored rows between turns, so that a later pass can
 publish them without a model call. A prepared leaf is used only when the pass
 would have built the same leaf itself. Otherwise the whole prepared chain is
 dropped and the pass summarises that range in the foreground, as it does with
-preparation off.
+preparation off. A pass with an explicit topic uses no prepared leaf or merge and
+leaves them in the cache, because they were written without that topic.
 Before choosing a chunk, the worker restores saved lists and objects when
 the file marks their form. It reads unmarked media files as text unless the
 text has the form of a saved list or object. Then it stops before the row
@@ -215,6 +216,7 @@ run for a window whose preparation line is at or below 30% of the window.
 | `LCM background leaf preparation quota stop: ... leaf=N backoff_seconds=...` | The provider refused the call for quota or billing. Preparation pauses for the whole profile for `summary_spend_backoff_seconds` |
 | `LCM summary spend guard tripped: N calls within ...` | A spend guard reached its limit and backs off for `summary_spend_backoff_seconds`. Background preparation's own guard no longer writes this line (#3443): at its limit it is a rate limit and writes the next line instead |
 | `LCM background preparation held by its spend guard: ... max_calls=N window_seconds=W` | A preparation job asked its own guard for a call and was refused (`background_leaf_prep_max_calls` calls already inside `background_leaf_prep_window_s`); a full window alone writes nothing, and the last permitted call can finish a job with no such line. The job returns, and once the oldest call has left the window the next job can try again; no backoff starts. Written at most once per window per profile; the `lcm_status` tool counts every held job as `held_by_spend_guard` (under `background_leaf_prep`). Foreground summaries are not affected |
+| `LCM background leaf preparation brake on: ... refused_passes=2 ...` | Prepared leaves of this chat were refused or passed over twice in a row, with none used in between. From now on one leaf at a time is prepared for it (`brake_trips` in the status). `... brake released` follows when a pass uses one |
 | `LCM promoted N prepared leaves: tokens_freed=...` | The pass published N prepared leaves |
 | `LCM prepared leaf promotion rejected: reason=... leaves=N` | A chain of N prepared leaves was dropped |
 | `LCM prepared leaf refusal detail: site=... slice=... tried=... first_diff=...` | The row at which the chain was refused and, where the line can tell, the check that failed (`site=match` for the probe, `site=input` for the real leaf input). For `site=match`, `tried` names the check. For `site=input`, `tried` is `na` and `empty_reason` names only the tool-group check (`removed_tool_group`) or an empty summary input (`empty_summary_input`); for the other two checks it is `none`, and `first_diff` gives the first row that differs, if one does |
@@ -240,3 +242,14 @@ only: nothing is removed from the store, and the foreground summarises the same
 rows. A conflict found while a prepared leaf is being published also drops the
 chain, but the pass then ends through its publication-failure exit, and a later
 pass handles those rows.
+
+When a chat's prepared leaves are lost twice in a row and none is used in
+between, the worker keeps at most one leaf ready for that chat, so a chat whose
+leaves never fit costs one finished summary for each pass. Lost means that a
+pass refused them, or that passes moved the frontier over the whole chain
+without looking at it, as a forced overflow pass does (`frontier_moved`, found
+by the next lookup). The first pass that uses a leaf ends this, and so does a
+restart. Leaves dropped as `stale_evicted` do not count, and a pass that leaves
+the chain ready changes nothing.
+Prepared merges are not limited by it: they do not depend on the rows the host
+shows.

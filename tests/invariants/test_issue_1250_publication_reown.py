@@ -825,11 +825,12 @@ def test_previously_claimed_provisional_row_still_refuses(open_engine):
     covered = sorted(_coverage(engine))
     _bind_gateway(engine)
     before = _rows(engine)
+    assert _frontier(engine) == covered[-1]  # behind the summary that the session has under its own id
     with pytest.raises(LifecyclePublicationConflictError, match="^Compaction publication source ownership changed$"):
         _stage_leaf(engine, covered)
     assert _rows(engine) == before
     assert _coverage(engine) == set(covered)
-    assert _frontier(engine) == 0
+    assert _frontier(engine) == covered[-1]
 
 
 def test_provisional_proof_does_not_skip_same_text_with_a_new_stamp(open_engine):
@@ -911,7 +912,7 @@ def test_rollback_restores_ownership_nodes_and_both_frontiers(open_engine, monke
         host = _seed_mixed(engine)
         moved_id = _rows(engine)[0]["store_id"]
     before = _rows(engine)
-    coverage = _coverage(engine)
+    coverage, frontier = _coverage(engine), _frontier(engine)
     old = engine._lifecycle.get_by_conversation(SESSION)
     real = engine._lifecycle.stage_compaction_publication
     key = reowned_session_rows_key(SESSION)
@@ -941,4 +942,4 @@ def test_rollback_restores_ownership_nodes_and_both_frontiers(open_engine, monke
     assert engine._store.read_metadata_json(key) is None
     assert all(engine._store.read_metadata_json(emission_key) is None for emission_key in emission_keys)
     assert engine._lifecycle.get_by_conversation(SESSION) == old
-    assert _frontier(engine) == 0 and _coverage(engine) == coverage
+    assert _frontier(engine) == frontier == max(coverage, default=0) and _coverage(engine) == coverage

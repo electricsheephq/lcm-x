@@ -2283,6 +2283,7 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
                 period_start,
                 circuit_breaker=engine._summary_circuit_breaker,
                 spend_guard=engine._rollup_spend_guard,  # #605 D3: rollups count on their own guard
+                **({"hermes_home": str(getattr(engine, "_hermes_home", "") or "")} if period_kind == "day" else {}),
             )
             row, moved = readback(period_kind, period_key)
             outcome, detail = _classify_rollup_build_outcome(result, row)
@@ -5931,6 +5932,7 @@ def _chunk_backfill_run(
     built_batches = 0
     lease_lost = False
     identity_superseded = False
+    lease_released_by_publish = False
     budget_exhausted = False
     privacy_revision: str | None = None
     privacy_transformed = 0
@@ -6303,6 +6305,7 @@ def _chunk_backfill_run(
                                 break
                             if publish_outcome is EmbeddingPublishOutcome.IDENTITY_SUPERSEDED:
                                 identity_superseded = True
+                                lease_released_by_publish = True
                                 stop_reason = "identity_superseded"
                                 failed.append(
                                     (item[0], "identity_superseded_after_remote_acceptance")
@@ -6526,7 +6529,7 @@ def _chunk_backfill_run(
                     logging.getLogger("hermes_lcm").warning("Partial-message prune failed: %s", exc)
                     partial_messages = True
                     error = f"{error}; partial-message prune failed: {exc}" if error else str(exc)
-            if lease is not None and not lease_lost and not identity_superseded:
+            if lease is not None and not lease_lost and not lease_released_by_publish:
                 try:
                     lease.release()
                 except Exception as exc:

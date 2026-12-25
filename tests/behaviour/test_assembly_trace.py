@@ -54,6 +54,7 @@ def test_assembly_golden(case: Scenario, tmp_path: Path) -> None:
     # #2293 M5: ingest's BEGIN IMMEDIATE moves to its first write and savepoints of scopes that close before it are
     # never issued; compress-scaffold also records prelock=True, atomic(immediate=False), and two
     # write_generation call/return pairs. The other 84 scenarios match after SQL control normalization.
+    # #1250: compress-scaffold reads the session's proven route names twice, once per lookup of the rows a leaf may take over.
     expected = json.loads(GOLDEN.read_text())[case.name]
     actual = observe(case, tmp_path.resolve())
     difference = first_difference(expected, actual)
@@ -62,7 +63,7 @@ def test_assembly_golden(case: Scenario, tmp_path: Path) -> None:
 
 def test_assembly_defers_prior_cycle_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     vectors = importlib.import_module('hermes_lcm.vector_store')
-    original = vectors.VectorStore._binary_fully_synced
+    original = vectors.VectorStore._has_binary
     prior = dag_module.SummaryDAG(tmp_path / 'prior.db')
     prior.close()
     prior.cycle = prior
@@ -80,12 +81,13 @@ def test_assembly_defers_prior_cycle_cleanup(tmp_path: Path, monkeypatch: pytest
         gc.set_threshold(*threshold)
         return original(store, *args, **kwargs)
 
-    monkeypatch.setattr(vectors.VectorStore, '_binary_fully_synced', pressure)
+    monkeypatch.setattr(vectors.VectorStore, '_has_binary', pressure)
     case = next(case for case in SCENARIOS if case.name == 'recall-on')
     try:
         actual = observe(case, tmp_path.resolve())
     finally:
         gc.set_threshold(*threshold)
+    assert not pending  # The search ran the hook.
     assert gc.isenabled() == enabled
     difference = first_difference(json.loads(GOLDEN.read_text())[case.name], actual)
     assert difference is None, f'{case.name}: first divergence: {difference}\n' + TRACE_GUIDANCE

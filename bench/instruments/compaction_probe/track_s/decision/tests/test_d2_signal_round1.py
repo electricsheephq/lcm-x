@@ -105,9 +105,10 @@ def test_double_signal_finishes_every_group(tmp_path, first, second, trial):
     try:
         assert wait_until(lambda: ready_groups(tmp_path)), "fake producers must create six real groups"
         os.kill(process.pid, first)
+        # The second signal must hit the cleanup of the first: two signals that wait together have no order.
+        assert wait_until(lambda: (tmp_path / "cleanup").exists())
         time.sleep(.005 + (trial % 3) * .005)
         os.kill(process.pid, second)
-        assert wait_until(lambda: (tmp_path / "cleanup").exists())
         assert_clean_interrupt(process, tmp_path, first)
     finally:
         cleanup_cell(process, log, tmp_path)
