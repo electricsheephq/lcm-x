@@ -379,15 +379,27 @@ class SurvivalFitMixin:
         window = int(getattr(self, "context_length", 0) or 0)
         return min(window // 2, previous[1]) if window > 0 else previous[1]
 
+    def _count_pass_over_threshold(self, observed_tokens, stored_summary) -> bool:
+        """#3448: the host allows a turn three compactions and gives them back only when the provider's count falls
+        below the threshold; without one left it closes the chat at the next refusal and does not ask the engine.
+        True from the second pass of a turn that stored no summary, unless a count below it came in between."""
+        threshold = int(getattr(self, "threshold_tokens", 0) or 0)
+        if stored_summary or self.last_prompt_tokens <= 0 or not 0 < threshold <= (observed_tokens or 0):
+            return False
+        self._passes_over_threshold += 1
+        return self._passes_over_threshold >= 2
+
     def _survival_fit_args(self, messages, observed_tokens, reason: str, recovery: bool, *,
-                           automatic: bool = False, attempt: Optional[int] = None) -> Dict[str, Any]:
+                           automatic: bool = False, attempt: Optional[int] = None,
+                           drop_steps: bool = False) -> Dict[str, Any]:
         """#608: the fit's reason and caps. A recovery attempt (the host's ``bypass_cooldown``) fits under the
         rejected request's size (``observed_tokens``, else the input's measure) and under the threshold."""
         threshold = int(getattr(self, "threshold_tokens", 0) or 0)
         if not recovery:
             # #668: normal threshold exits leave headroom; exceptions and below-threshold cleanup do not.
             if automatic and threshold > 0 and (observed_tokens or 0) >= threshold and self._config.survival_fit:
-                return {"reason": f"exit_fit:{reason}", "request_cap": int(threshold * _RECOVERY_THRESHOLD_SHARE)}
+                return {"reason": f"exit_fit:{reason}", "request_cap": int(threshold * _RECOVERY_THRESHOLD_SHARE),
+                        **({"drop_steps": True} if drop_steps else {})}
             return {"reason": reason}
         return {"reason": f"recovery_attempt:{reason}",
                 "window_cap": observed_tokens if _positive_int(observed_tokens) else self._survival_measure(messages),
@@ -425,7 +437,8 @@ class SurvivalFitMixin:
 
     def _survival_fit(self, messages, result, observed_tokens, reason: str, *, after_exception: bool = False,
                       window_cap: Optional[int] = None, request_cap: Optional[int] = None,
-                      summary_failure: str = "", fit_cause: str = "", refit_without_omission=None, retry=None):
+                      summary_failure: str = "", fit_cause: str = "", refit_without_omission=None, retry=None,
+                      drop_steps: bool = False):
         """``result``, or the fitted list when ``result`` is over the survival budget."""
         if not self._session_id or self._bypasses_lcm_context_management():
             return result
@@ -447,6 +460,8 @@ class SurvivalFitMixin:
             plan, persisted = self._plan_survival_fit(
                 messages, result, observed_tokens, before, budget, reason, exit_fit=True,
                 after_exception=after_exception, window_cap=window_cap, request_cap=request_cap, log_skip=False)
+            if plan is None and drop_steps:
+                plan, persisted = self._plan_step_cut(messages, result, observed_tokens, before, budget, reason, request_cap)
             if plan is None:
                 return self._survival_fit(messages, result, observed_tokens, reason,
                                           after_exception=after_exception, summary_failure=summary_failure, fit_cause=fit_cause,
@@ -471,6 +486,9 @@ class SurvivalFitMixin:
                         retry = None
                 else:
                     retry = None
+            if plan is None and exit_fit and drop_steps:
+                reason, exit_fit = reason[len("exit_fit:"):], False
+                plan, persisted = self._plan_step_cut(messages, result, observed_tokens, before, budget, reason, request_cap)
         if plan is None:
             return result
         if refit_without_omission is not None and (restored := refit_without_omission(plan.fitted)) is not None:
@@ -487,6 +505,12 @@ class SurvivalFitMixin:
                               and self._is_verified_replay_scaffold_message(row)]
             _stamp_generated_model_only(fitted, generated_rows, copy_rows=True)
         return fitted
+
+    def _plan_step_cut(self, messages, result, observed_tokens, before: int, budget: int, reason: str, request_cap):
+        """#3448: headroom from inside one long turn: a first retry's cut (whole older turns, then the oldest finished
+        steps of the running turn), but nothing is shortened and a summary head stays. None if that is not enough."""
+        return self._plan_survival_fit(messages, result, observed_tokens, before, budget, reason, exit_fit=True,
+                                       request_cap=request_cap, log_skip=False, retry=(1, None))
 
     def _plan_survival_fit(self, messages, result, observed_tokens, before: int, budget: int, reason: str, *,
                            exit_fit: bool, after_exception: bool = False, window_cap: Optional[int] = None,
@@ -513,7 +537,7 @@ class SurvivalFitMixin:
                 self._survival_scaffold(result[prefix], store_ids)
                 or self._generated_context_carrier_remainder(result[prefix]) is not None):
             prefix += 1
-        keep_from = self._fresh_tail_start(result) if exit_fit else None
+        keep_from = self._fresh_tail_start(result) if exit_fit and not retry else None  # a step cut reaches into the tail
         cut = None
         if exit_fit or prefix > system:
             cut = self._survival_cut(result, prefix, budget, persisted, reason, store_ids, True,

@@ -765,6 +765,7 @@ def register(ctx):
                     or ""
                 )
                 def prepare(active_engine):
+                    getattr(active_engine, "note_turn_started", lambda: None)()
                     create_pending(active_engine, payload)
                     return _pre_llm_context(active_engine, payload)
 
