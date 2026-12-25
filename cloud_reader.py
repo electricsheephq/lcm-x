@@ -452,15 +452,15 @@ class Merger:
     def refresh(self, digest=None):
         for replica in self.replicas.values():
             replica.status = 'unavailable'
-        if digest is None:
-            try:
+        try:
+            if digest is None:
                 _, digest = forgotten(self.database)
-            except Exception:
-                return
+            days_zone = own_days(self.database)
+        except Exception:
+            return
         root = self.home / 'cloud' / 'replicas'
         if not root.exists():
             return
-        days_zone = own_days(self.database)
         for copy_folder in sorted(root.iterdir()):
             if not COPY.fullmatch(copy_folder.name) or copy_folder.is_symlink() or not copy_folder.is_dir():
                 continue

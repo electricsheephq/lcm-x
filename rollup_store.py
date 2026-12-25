@@ -123,7 +123,7 @@ class RollupStore:
             self._conn.execute(
                 "INSERT OR IGNORE INTO metadata(key, value) VALUES (?, '1')", (FIRST_LEVEL_STORE_KEY,),
             )
-        if opening_config is not None:  # The engine opens the store: the one place that writes the store's own zone.
+        if opening_config is not None and str(self.db_path) != ":memory:":  # The engine opens the store for use.
             empty = new and not self._conn.execute("SELECT 1 FROM messages LIMIT 1").fetchone()
             note_day_zone(self._conn, opening_config, self.db_path, new=empty)
         self._conn.commit()

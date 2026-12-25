@@ -7,7 +7,7 @@ import os
 import re
 import sqlite3
 from calendar import monthrange
-from contextlib import closing
+from contextlib import closing, suppress
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from pathlib import Path
@@ -384,12 +384,10 @@ def _machine_zone() -> str:
     """The name of the zone this process's clock runs in, or an empty string."""
     now = datetime.now(timezone.utc)
     for read in (lambda: os.environ["TZ"], lambda: os.readlink("/etc/localtime").partition("zoneinfo/")[2]):
-        try:
+        with suppress(Exception):
             name = read()
             if now.astimezone(ZoneInfo(name)).utcoffset() == now.astimezone().utcoffset():
                 return name
-        except Exception:
-            continue
     return ""
 
 
@@ -397,11 +395,10 @@ def host_zone(config) -> tuple[str, str]:
     """The zone of Hermes' clock and its source; only the sources in ``SET_ZONE_SOURCES`` were set by somebody."""
     name, source = getattr(config, "summary_time_zone", "UTC"), SET_ZONE_SOURCES[0]
     if name == "UTC" and "summary_time_zone" not in (getattr(config, "config_sources", None) or {}):
-        try:
+        name = None
+        with suppress(Exception):  # Hermes is not there, or an older one.
             import hermes_time
             name, source = getattr(hermes_time.get_timezone(), "key", None), SET_ZONE_SOURCES[1]
-        except Exception:
-            name = None
     if not name:
         name, source = _machine_zone() or "UTC", "this machine"
     return "UTC" if name.upper().removeprefix("ETC/") in _UTC_NAMES else name, source
@@ -449,16 +446,14 @@ def unopened_calendar(path, config, *, opens: bool = True) -> RollupCalendar:
     """The days a store will have once it is open, from a read-only look; without ``opens``, those it has now."""
     if getattr(config, "local_days", None) is None:
         from .readonly_store import wal_sidecars_missing
-        try:
-            noted, new = None, not Path(path).exists()
+        with suppress(Exception):  # Then the text without local days, as ever.
+            noted, new = None, str(path) != ":memory:" and not Path(path).exists()
             if not new:
                 # A stopped store has no -wal and -shm files, and a look must not make them.
                 still = "&immutable=1" if wal_sidecars_missing(path) else ""
                 with closing(sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro{still}", uri=True)) as conn:
                     noted = stored_day_zone(conn)
             return _own_calendar(_own_zone(noted, config, path, new=new) if opens else noted, config)
-        except Exception:
-            pass  # The text without local days, as ever.
     return RollupCalendar.from_config(config)
 
 

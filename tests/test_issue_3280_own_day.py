@@ -253,6 +253,17 @@ def test_a_process_moves_a_store_once(host, opened, tmp_path):
     assert _metadata(path)[NOTE] == TYO and engine.tool_calendar() == RollupCalendar(TYO, True)
 
 
+def test_an_engine_in_memory_opens_and_counts_in_utc(host):
+    host.process(hermes=BKK)
+    engine = LCMEngine(config=LCMConfig(database_path=":memory:", embeddings_enabled=False))
+    try:
+        assert _described(engine) == {"UTC"}
+        engine._ensure_storage()
+        assert engine.tool_calendar() == UTC_CALENDAR
+    finally:
+        engine.shutdown()
+
+
 def test_a_store_that_exists_already_never_asks_hermes(host, opened, tmp_path):
     path = tmp_path / "home" / "lcm.db"
     path.parent.mkdir()
