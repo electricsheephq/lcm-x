@@ -254,16 +254,19 @@ one more sentence: "When the question is about a day or a stretch of time (today
 Monday), call lcm_recent first: the messages you see can be from several days." It needs no setting and costs about 180
 characters in each prompt. With `look` it stands behind that paragraph.
 
-Measured on a made-up month with one model (Sonnet 5.6): 132 questions about days, and how many answers told a thing
-of another day.
+Measured on a made-up month with one model (Sonnet 5.6), for a person who lives three hours behind UTC and talks late:
+66 questions about today and yesterday, each answered twice. The table counts the answers that told a thing of another
+day, of 132.
 
 | | without the sentence | with it |
 |---|---|---|
 | UTC days | 51 | 57 |
 | local days | 18 | 5 |
 
-So a store in UTC days doesn't get the sentence. On 548 replies in ordinary made-up chats it did no harm. Real chats
-and other models haven't been measured.
+So a store in UTC days doesn't get the sentence. On 137 messages that ask for no time, 274 answers with the sentence
+stayed within the limits for wrong, outdated and harmful answers that were set beforehand, against 274 without it; that
+was in UTC days. `look` was on in all these runs. The sentence in local days without `look`, real chats and other
+models haven't been measured.
 
 It is left out when `LCM_DISABLED_TOOLS` names `lcm_recent`. A chat keeps the text it began with until Hermes builds
 its system prompt again, for example at a compaction.
