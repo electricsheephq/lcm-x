@@ -1622,8 +1622,8 @@ def run_rollup_maintenance(
         def request_follow_up() -> None:
             if turn_key is not None or not (after_compaction or rebuilding) or on_catchup_remaining is None or store.zone_lost:
                 return
-            # A model gave no answer and the newest build brought nothing, so the next compaction asks again. The pause
-            # of a route does not end these passes: with several models one pause is over before the last model gives up.
+            # No model answered the newest build, so the next compaction asks again. The pause of a route does not
+            # end these passes: with several models one pause is over before the last model gives up.
             if unanswered:
                 return
             if spend_guard is not None and remaining_at_start != float("inf"):
@@ -1869,7 +1869,7 @@ def run_rollup_maintenance(
             )
             # Restores advance catch-up without using a summarization slot.
             made_progress |= result is not None or summarization_started
-            unanswered = failures > 0 and (result is None or failures == requests)
+            unanswered = requests > 0 and failures == requests
             if summarization_started:
                 builds_started += 1
                 elapsed_ms = 0

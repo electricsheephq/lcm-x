@@ -8,5 +8,4 @@
   pause the model for five minutes, but the failures stayed counted after the pause, and each later day then got one
   call instead of two. A slow model that writes a day only with its second, shorter call wrote no more days until
   a first call worked or Hermes was restarted. Now every day, week or month that is tried gets both of its calls,
-  unless the provider can't serve the model or the limit of calls is reached. If a call gets no answer and nothing is
-  stored, the work after this compaction ends, and the next compaction goes on with it.
+  unless the provider can't serve the model or the limit of calls is reached.
