@@ -854,10 +854,15 @@ It takes the first of these that it finds:
 
 `/lcm rollups` shows the zone and where it comes from, for example ``days: Asia/Bangkok (from Hermes' `timezone`)``.
 
-**To change it,** set `timezone` in Hermes' `config.yaml`, for example `timezone: Asia/Bangkok`, and restart Hermes.
-If you have set `LCM_SUMMARY_TIME_ZONE`, change that instead, because it goes first. The store takes the new zone when Hermes opens it, once per start. All processes that use the store then count in the
-new days, also those that still run with the old setting. A new zone costs about one model call for each day, week and
-month with content, because the rollups are built again. A zone that LCM-X only found on the machine never changes the
+**To change it,** set `timezone` in Hermes' `config.yaml`, for example `timezone: Asia/Bangkok`. If you have set
+`LCM_SUMMARY_TIME_ZONE`, change that instead, because it goes first. Then restart everything of Hermes that runs with
+this profile: the gateway, open terminals and the desktop app. The store takes the new zone when a restarted process
+opens it. A new zone costs about one model call for each day, week and month with content, because the rollups are
+built again.
+
+A gateway that keeps running hands the old zone to the processes it starts, such as cron jobs (`HERMES_TIMEZONE`).
+Each of them moves the store back to the old zone, the next start with the new setting moves it forward again, and
+every move builds the rollups again. If the zone in `/lcm rollups` changes back, restart the gateway. A zone that LCM-X only found on the machine never changes the
 store: a laptop that travels keeps its days. For UTC days set `LCM_LOCAL_DAYS=false`.
 
 **A store that existed before this release stays as it is** and counts in UTC days; `/lcm rollups` says so in one line.
@@ -867,7 +872,7 @@ A store made with rollups off counts in UTC days, too. To use your own days ther
 **`LCM_LOCAL_DAYS` wins on every store.** `true` means the days of `LCM_SUMMARY_TIME_ZONE`, `false` means UTC days. A
 store that is made while it is set gets no zone of its own; without the setting it counts in UTC.
 
-One store has one zone. If two processes start with two different zones set, each start moves the store once. If this
+One store has one zone. If processes start with two different zones set, each start moves the store once. If this
 machine does not know the store's zone, `lcm_recent` answers in UTC days from summaries, says so in `time_zone_note`,
 and no rollup is built or changed. The zone of the store does not change the times that `LCM_SUMMARY_INPUT_STAMPS` and
 the coverage lines show; those follow `LCM_SUMMARY_TIME_ZONE`.
