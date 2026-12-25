@@ -945,3 +945,16 @@ def test_generated_prepared_publication_preserves_rows(tmp_path, monkeypatch, ui
     if shape == "inside":
         assert promotions > 0, (uid_mode, shape)
     assert not failures, (uid_mode, shape, failures)
+
+
+def test_a_paste_that_looks_like_very_deep_json_is_refused_without_an_error(tmp_path):
+    _home(tmp_path)
+    deep = "[" * 100_000
+    with _session(tmp_path, large_output_externalization_enabled=True,
+                  large_output_externalization_threshold_chars=50_000) as engine:
+        marker = _payload_marker(engine, {"content": deep, "role": "user"})
+        engine.ingest([_message(0), _message(1)])
+        engine._store.connection.execute("UPDATE messages SET content = ? WHERE store_id = 2", (marker,))
+        engine._store.connection.commit()
+        assert engine._text_prepared_from(engine._store.get(2)) == deep
+        assert engine._marker_text_is_represented({"role": "user", "content": deep + "!"}, 2, {2}) is False

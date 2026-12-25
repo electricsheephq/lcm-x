@@ -2569,16 +2569,14 @@ class CompactionMixin:
             words = normalize_content_value(row.get("content"))
         if stored.get("content") == words:
             return True
-        from .engine import LeafPrepUnavailable, restore_saved_media
-
-        try:
-            read = normalize_content_value(restore_saved_media(
-                dict(stored), config=self._config, hermes_home=self._hermes_home, session_id=self._session_id)["content"])
-        except LeafPrepUnavailable:
+        read = self._text_prepared_from(stored)
+        if read is None or extract_externalized_ref(words) or extract_externalized_ref(read):
             return False
-        return (not extract_externalized_ref(words) and not extract_externalized_ref(read)
-                and self._message_replay_identity(dict(row, content=words), strip_carrier=False)
-                == self._message_replay_identity(dict(stored, content=read), stored_row=True))
+        try:
+            return (self._message_replay_identity(dict(row, content=words), strip_carrier=False)
+                    == self._message_replay_identity(dict(stored, content=read), stored_row=True))
+        except RecursionError:  # a pasted text that looks like very deep JSON
+            return False
 
     def _prepared_rows_represented(self, removed, anchored, dependents, coverage, witnesses):
         """Check each removed host row against the prepared leaf's sources."""
