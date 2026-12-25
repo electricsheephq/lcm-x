@@ -8,7 +8,7 @@ including the `v1.0.0-beta.*` prereleases, have none. GitHub Releases are publis
 
 ## v0.34.3 (summaries work again with a Codex sign-in; `hermes send` into a working chat is stored)
 
-A patch release on `release/v0.34.0`. Two fixes; no setting, default, table or column changes. It needs Hermes 1.0.3 or newer, as v0.34.2 does; the rollback target is v0.34.2.
+A patch release on `release/v0.34.0`. Three fixes; no setting, default, table or column changes. It needs Hermes 1.0.3 or newer, as v0.34.2 does; the rollback target is v0.34.2.
 
 - Fix: On a Codex sign-in, OpenAI no longer compacts the chats LCM-X runs, apart from the one closing request when a turn reaches its limit
   of model calls (#1068). Hermes 1.0.3 and newer asks OpenAI to do so by default, a little before LCM-X would, so LCM-X made almost no
@@ -26,6 +26,11 @@ A patch release on `release/v0.34.0`. Two fixes; no setting, default, table or c
   chat is next compacted. A message sent after a compaction and before your next message can be stored twice too. After going back to
   v0.34.2, sent messages still in the list are stored a second time. Two messages sent in a row with no reply or tool call beside
   them are still stored only at the next restart, as before.
+- Fix: the agent no longer loses its whole summary when one line of it says "confirm shutdown", "confirm reboot" or one of
+  nine similar phrases, or part of it when it quotes a `<memory-context>` tag or the first line of Hermes' task list. Hermes
+  removes such text from user messages, and the summary message is one. It also stopped using prepared summaries in these chats.
+  The summary message now shows "confirm-shutdown (expired: ask again)" and `<memory context>`; the stored summary is
+  unchanged (#3854, for #3890).
 
 ## v0.34.2 (long chats: a compaction no longer reads the whole chat again and again)
 
