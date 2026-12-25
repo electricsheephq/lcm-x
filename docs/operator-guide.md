@@ -84,16 +84,21 @@ Restart Hermes after changing plugin or context-engine config.
 
 ## Update
 
+Stop Hermes first, every process that uses the profile: one that handles a turn while the files change
+mixes old and new modules. Then check out the release that the
+[releases page](https://github.com/electricsheephq/lcm-x/releases/latest) marks **Latest**, and start Hermes
+again. `git pull` would follow `main`, the development line, and it fails in a clone that stands on a release.
+
 If you cloned directly into the plugin directory:
 
 ```bash
-cd "${HOME}/.hermes/plugins/hermes-lcm-x" && git pull --ff-only
+cd "${HOME}/.hermes/plugins/hermes-lcm-x" && git fetch --tags && git checkout <tag>
 ```
 
 For a profile-specific install:
 
 ```bash
-cd "${HOME}/.hermes/profiles/myprofile/plugins/hermes-lcm-x" && git pull --ff-only
+cd "${HOME}/.hermes/profiles/myprofile/plugins/hermes-lcm-x" && git fetch --tags && git checkout <tag>
 ```
 
 A clone from v0.23.x or earlier still lives at `plugins/hermes-lcm`. Stop
@@ -103,16 +108,16 @@ directory), then make the config change in
 starting Hermes again:
 
 ```bash
-cd "${HOME}/.hermes/plugins/hermes-lcm" && git pull --ff-only
+cd "${HOME}/.hermes/plugins/hermes-lcm" && git fetch --tags && git checkout <tag>
 # profile-specific:
-cd "${HOME}/.hermes/profiles/myprofile/plugins/hermes-lcm" && git pull --ff-only
+cd "${HOME}/.hermes/profiles/myprofile/plugins/hermes-lcm" && git fetch --tags && git checkout <tag>
 ```
 
 If you installed a symlink from a separate checkout, update that checkout and
 rerun the installer (it is idempotent):
 
 ```bash
-git -C /path/to/lcm-x pull --ff-only && /path/to/lcm-x/scripts/install.sh
+git -C /path/to/lcm-x fetch --tags && git -C /path/to/lcm-x checkout <tag> && /path/to/lcm-x/scripts/install.sh
 ```
 
 A catalog install (`hermes plugins install hermes-lcm-x`) updates only through
@@ -262,8 +267,9 @@ manifest name, not the install directory, so a config that enables only
 change the config while Hermes is stopped:
 
 1. Stop Hermes (every process that uses this profile).
-2. Update the code: `git pull --ff-only` in the existing clone (it may stay at
-   `plugins/hermes-lcm`), or install a new checkout with `scripts/install.sh`.
+2. Update the code: `git fetch --tags && git checkout <tag>` in the existing clone
+   (it may stay at `plugins/hermes-lcm`), or install a new checkout with
+   `scripts/install.sh`.
 3. Config: in `plugins.enabled`, replace `hermes-lcm` with `hermes-lcm-x`, and
    set `context.engine: lcm-x`.
    - With a separate older copy still installed (for example v0.23.x at
@@ -638,7 +644,7 @@ raw value limited to 40 characters, and the value used. Empty or whitespace-only
 values in that loader keep the default without a warning.
 Range warnings (`LCM_CONTEXT_THRESHOLD`, `LCM_SURVIVAL_RESERVE`, `LCM_LEAF_CHUNK_TOKENS`, `LCM_SUMMARY_TIMEOUT_MS`), choice warnings (`LCM_EMBEDDING_PROVIDER`, `LCM_PREANSWER_EVIDENCE_MODE`, `LCM_EMBEDDING_STORAGE_DTYPE`, `LCM_SURVIVAL_FIT_NOTICE`), and dropped-input warnings (`LCM_EMPTY_LIFECYCLE_GC_MAX_AGE_HOURS`, `LCM_RECALL_ARM_WEIGHTS`, `LCM_MODEL_THRESHOLDS`) use the same channel without changing values or consumer fallbacks.
 `LCM_DEFERRED_MAINTENANCE_ENABLED` adds one deprecation warning on the same
-channel when enabled; it will be removed in v0.33.0. Its behavior is unchanged until
+channel when enabled; it will be removed in v0.36.0. Its behavior is unchanged until
 removal (#1246), and `LCM_DEFERRED_MAINTENANCE_MAX_PASSES` only applies while it
 is on. The cache-friendly condensation and transcript GC keys were removed in
 v0.30.0; they are parsed and ignored, with one logger warning per process when
@@ -1112,8 +1118,8 @@ messages per session, so a larger day waits the 24 hours. Until a ready daily su
 Automatic attempts use the
 rollup spend guard and a 60-minute cooldown per row. With the default
 `LCM_ROLLUP_BUILDS_PER_TURN=0`, after compaction,
-maintenance runs additional bounded passes for the remaining closed days and
-the eligible early retries. It requests another pass only while the rollup
+maintenance runs additional bounded passes for the remaining closed days, weeks
+and months and the eligible early retries. It requests another pass only while the rollup
 spend guard has more calls left than twice the larger of the calls this pass
 spent and the builds-per-pass setting; an unlimited guard always allows it. A
 positive guard budget of at most twice the builds-per-pass setting therefore
@@ -1121,9 +1127,7 @@ allows no follow-up pass, and above that the number of follow-ups depends on
 the calls each pass spends. After a build whose calls all failed because no model
 answered, a pass requests no other one. A follow-up pass makes a summary call only while the guard has more calls left than twice the builds-per-pass setting; a build it interrupts for that reason is not stored, is logged as "LCM rollup not stored: continuation spend reserve reached", and stays stale for a later pass. A first pass that runs out of time before it builds
 anything is retried once, and a follow-up pass that makes no progress ends the
-chain. Where rollups are not built from first-level summaries, a pass that
-stops with only weeks and months left, other than early retries, requests no
-follow-up; they wait for a later pass, such as a session bind, a later
+chain. What is left then waits for a later pass, such as a session bind, a later
 compaction or a reader's request. Rows marked failed still wait for the
 cooldown, while deferred or reclaimed builds leave rows stale and may use their
 one early retry. A matching source fingerprint lets the worker restore the
@@ -1370,6 +1374,15 @@ It does wait when:
 
 One worker builds the rollups of all chats of a process, so a hanging week holds up
 the other chats' rollups for as long.
+
+**When calls fail.** Failed calls for rollups are counted apart from those of
+compactions. After `LCM_SUMMARY_CIRCUIT_BREAKER_FAILURE_THRESHOLD` failures without a
+success between them the model is paused for the rollups of that chat, for
+`LCM_SUMMARY_CIRCUIT_BREAKER_COOLDOWN_SECONDS`. Refused answers are counted in the same
+way, up to `LCM_SUMMARY_CIRCUIT_BREAKER_REJECTION_THRESHOLD`. After the pause each day,
+week or month that is tried gets both of its calls, the normal one and the shorter one, as
+far as the limit of calls allows. An error that says the provider can't serve the model
+pauses it at once, and it gets no second call.
 
 `/lcm rollups rebuild` uses the same limits and prints its result only when it has
 finished. It can therefore keep the command busy for that long, once for each period

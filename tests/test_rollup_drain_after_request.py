@@ -243,7 +243,7 @@ def test_drain_finishes_closed_days_after_a_pass_spends_its_time_budget(tmp_path
         assert result["mode"] == "rollup", (states, result.get("fallback_reason"))
 
 
-def test_post_compaction_timeout_leaves_pending_week_for_a_later_pass(tmp_path, monkeypatch, drain_clock):
+def test_post_compaction_timeout_goes_on_with_the_pending_week(tmp_path, monkeypatch, drain_clock):
     session = "rollup-week-timeout"
     closed_day = drain_clock - timedelta(weeks=2)
     week_start = closed_day.date() - timedelta(days=closed_day.weekday())
@@ -288,9 +288,51 @@ def test_post_compaction_timeout_leaves_pending_week_for_a_later_pass(tmp_path, 
             "SELECT period_kind, status FROM lcm_rollups WHERE scope=? AND period_kind IN ('day', 'week')",
             (session,),
         ))
-        assert passes == 1
-        assert states == {"day": "ready", "week": "stale"}
-        assert follow_ups == 0
+        assert states == {"day": "ready", "week": "ready"}
+        assert (passes, follow_ups) == (2, 1)
+
+
+@pytest.mark.parametrize("after_compaction, weeks, ready, calls", [
+    (True, 6, 6, None),  # Two builds a pass: 6 days, 6 weeks and their closed months take several passes.
+    (True, 12, None, 20),  # Weeks and months leave the same four calls as days do.
+    (False, 6, 0, 2),  # Without a compaction one pass builds two days, as before.
+])
+def test_weeks_and_months_ask_for_the_next_pass_like_days(
+    tmp_path, monkeypatch, drain_clock, after_compaction, weeks, ready, calls,
+):
+    session = "rollup-weeks-chain"
+    made = []
+
+    def summarize(text, *, spend_guard, **_kwargs):
+        assert spend_guard.try_record_call()
+        made.append(text)
+        return "rollup fixture", 4
+
+    pin_char_counter(monkeypatch)
+    monkeypatch.setattr(rollup_builder, "monotonic", lambda: 0.0)
+    monkeypatch.setattr(rollup_builder, "summarize_with_escalation", summarize)
+
+    scheduler = maintenance_scheduler._ROLLUP_MAINTENANCE_SCHEDULER
+    with engine_context(tmp_path, embeddings_enabled=False) as engine:
+        with scheduler._condition:
+            for week in range(2, 2 + weeks):
+                _add_leaf(engine, monkeypatch, session, drain_clock - timedelta(weeks=week), f"leaf {week}")
+            engine.on_session_start(session, conversation_id=session, context_length=32_768)
+            engine._schedule_rollup_maintenance(session, after_compaction=after_compaction)
+        assert engine.drain_rollup_maintenance(10)
+
+        rows = engine._dag.connection.execute(
+            "SELECT period_kind, status, COUNT(*) FROM lcm_rollups WHERE scope=? GROUP BY 1, 2", (session,),
+        ).fetchall()
+        counts = {(kind, status): count for kind, status, count in rows}
+        if ready is not None:
+            assert counts.get(("week", "ready"), 0) == ready, rows
+            closed_months = {(drain_clock - timedelta(weeks=week)).date().replace(day=1) for week in range(2, 2 + weeks)}
+            closed_months.discard(drain_clock.date().replace(day=1))
+            assert counts.get(("month", "ready"), 0) == (len(closed_months) if ready else 0), rows
+        if calls is not None:
+            assert len(made) == calls
+        assert engine._rollup_spend_guard.remaining() == 24 - len(made) >= 4
 
 
 def _daily_rollup(engine, session, when):

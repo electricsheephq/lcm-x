@@ -6,16 +6,14 @@ including the `v1.0.0-beta.*` prereleases, have none. GitHub Releases are publis
 
 ## Unreleased
 
-- New for everybody: type `/lcm status`, `/lcm map` or `/lcm doctor` right after the install; no setting is needed any
-  more. They change nothing. In a chat app, also in a group, status and doctor give a short form without folders, chat
-  keys or other chats, and without the check that would make other chats wait; Hermes' terminal and desktop app show
-  the full one. All other `/lcm` commands stay locked until
-  `LCM_ENABLE_SLASH_COMMAND=1`, which works as before. `LCM_ENABLE_SLASH_COMMAND=0` takes `/lcm` away. `/lcm doctor`
-  now also answers in a chat whose agent Hermes has not started yet.
-- New for everybody: a summary that `lcm_recall` finds says when its messages were written (`event_time_start`,
-  `event_time_end`), not only when LCM-X stored them. That matters for chats that are older than the install: LCM-X
-  stores them all on one day. `recall_summary_event_time` is on by default now;
-  `LCM_RECALL_SUMMARY_EVENT_TIME=false` leaves the two fields out (#2351).
+## v0.34.2 (long chats: a compaction no longer reads the whole chat again and again)
+
+A patch release on `release/v0.34.0`. One fix; no setting, default, table or column changes. It needs Hermes 1.0.3 or newer, as v0.34.1 does; the rollback target is v0.34.1.
+
+- Fix: a compaction no longer reads the whole stored chat again for each stored-away tool output in the list. In a chat with tens of thousands
+  of stored messages these reads could take minutes before the first summary and use up the compaction's time limit, so that the list stayed
+  long. `LCM_IGNORE_MESSAGE_PATTERNS` drops the same messages as before; with it set,
+  some of these reads remain, for the tool outputs a pattern matches (#3800, for #3799).
 
 ## v0.34.1 (ONNX Runtime's usage reports are switched off)
 
