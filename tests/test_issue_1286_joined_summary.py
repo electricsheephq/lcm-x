@@ -1,0 +1,352 @@
+"""#1286: a compaction that is held back shortens the list and joins the first kept message to our summary. The engine that
+comes next does not know that list, and the look before the write passed the joined row over: our summary was stored as
+something the person said.
+
+It is known now when everything behind the summary is a message that is stored already. A message whose text the store
+does not hold under its own id must never stay out: those tests come first."""
+import json
+import re
+import sys
+import time
+from copy import deepcopy
+from types import SimpleNamespace
+
+import pytest
+
+from hermes_lcm.config import LCMConfig
+from hermes_lcm.engine import LCMEngine
+from hermes_lcm.tokens import count_messages_tokens
+from tests.test_host_uid_shadow import _state_db
+from tests.test_issue_1674_known_ids import (  # noqa: F401 (fixtures)
+    Chat, default_mode, keys, lived, loaded, opened, started, stored, summaries)
+from tests.test_issue_581_582_store_complete_survival import _covered
+
+pytestmark = pytest.mark.issue(1286)
+
+
+def joined(block, *messages, **more):
+    """``messages`` behind our summary in one row, as ``_emit_summary_carrier`` and Hermes write it."""
+    return {**deepcopy(block), "content": "\n\n".join([block["content"], *(row["content"] for row in messages)]),
+            "_absorbed_message_uids": [row["message_uid"] for row in messages], **more}
+
+
+@pytest.fixture
+def cut(tmp_path, summaries):  # noqa: F811
+    """A stored chat whose list was cut: our summary, the question of a later turn, and what follows it."""
+    chat = Chat()
+    lived(tmp_path / "home", chat)
+    chat.rows = chat.rows[:-2]  # without the turn that broke off at a call
+    at = next(i for i, row in enumerate(chat.rows) if row["message_uid"] == "t6-question")
+    chat.path, chat.block, chat.question, chat.rest = tmp_path / "home", chat.rows[0], chat.rows[at], chat.rows[at + 1:]
+    assert chat.block["content"].startswith("[Recent Summary (d0, node 1)]")
+    return chat
+
+
+def start(chat, head, **config):
+    """An engine that knows nothing of the cut gets the list and a new turn; the texts that it stored before that turn."""
+    turn = chat.turn("new")
+    got = [row[:3] for row in started(chat.path, [head, *loaded(chat.rest), *turn], **config)]
+    assert got[-len(turn):] == keys(turn)
+    return got[:-len(turn)]
+
+
+# ---- what must be stored
+
+@pytest.mark.parametrize("change", [
+    lambda text: text + " and a word more", lambda text: text + " ", lambda text: text + "\n", lambda text: " " + text,
+    lambda text: text[:-1], lambda text: text.replace("amber", "Amber", 1), lambda text: text + "\n\nand a line more",
+    lambda text: "a line before\n\n" + text, lambda text: text + "\n\n" + text, lambda text: text + "\n\n",
+    lambda text: text + "\n\n---\n\n"], ids=range(11))
+def test_a_changed_message_is_stored(cut, change):
+    changed = {**cut.question, "content": change(cut.question["content"])}
+    head = joined(cut.block, changed)
+    assert start(cut, head) == keys([head])
+
+
+@pytest.mark.parametrize("order", ["known-new", "new-known"])
+def test_a_new_message_beside_a_known_one_is_stored(cut, order):
+    new = cut.row("just-now", "user", "ok")
+    head = joined(cut.block, *((cut.question, new) if order == "known-new" else (new, cut.question)))
+    assert start(cut, head) == keys([head])
+
+
+@pytest.mark.parametrize("behind_the_first", [False, True])
+def test_the_same_words_said_again_are_stored(cut, behind_the_first):
+    """The text is in the store, but under the id of the first time."""
+    again = cut.row("said-again", "user", cut.question["content"])
+    head = joined(cut.block, *([cut.question] if behind_the_first else []), again)
+    assert start(cut, head) == keys([head])
+
+
+@pytest.mark.parametrize("ids", [None, [], ["unknown"], [""], [7], "t6-question", ["t6-answer"], ["t6-result"], ["t5-question"],
+                                 ["t6-question", "unknown"], ["t6-question", "t6-question"], ["t6-question", "t5-question"]], ids=str)
+def test_without_the_message_s_own_id_it_is_stored(cut, ids):
+    head = {**joined(cut.block, cut.question), "_absorbed_message_uids": ids}
+    assert start(cut, head) == keys([head])
+
+
+@pytest.mark.parametrize("which", ["answer", "result"])
+def test_words_that_are_not_the_person_s_prove_nothing(cut, which):
+    """Our row is the person's: the same words of the agent or of a tool are another message."""
+    head = joined(cut.block, next(row for row in cut.rest if row["message_uid"] == f"t6-{which}"))
+    assert start(cut, head) == keys([head])
+
+
+def test_a_message_of_another_chat_in_the_store_proves_nothing(cut):
+    _state_db(cut.path, [("other", None, None)])
+    foreign = cut.row("foreign", "user", "words from another chat")
+    started(cut.path, [foreign], session="other")
+    head = joined(cut.block, foreign)
+    assert start(cut, head) == keys([head])
+
+
+@pytest.mark.parametrize("quote", ["whole", "with-words", "words-first"])
+def test_a_quoted_summary_is_stored(cut, quote):
+    """The person quotes our summary; the quote itself is new."""
+    text = {"whole": "{}", "with-words": "{}\n\nIs this right?", "words-first": "Is this right?\n\n{}"}[quote]
+    head = joined(cut.block, cut.row("quote", "user", text.format(cut.block["content"])))
+    assert start(cut, head) == keys([head])
+
+
+@pytest.mark.parametrize("change", ["role", "summary", "other-id"])
+def test_only_our_own_untouched_summary_counts(cut, change):
+    head = joined(cut.block, cut.question)
+    if change == "role":
+        head["role"] = "assistant"
+    elif change == "summary":
+        head["content"] = head["content"].replace("node 1)", "node 7)", 1)
+    else:
+        head["message_uid"] = "not-given-out-by-us"
+    assert start(cut, head)[:1] == keys([head])
+
+
+def test_a_fault_stores_it(cut, monkeypatch):
+    from hermes_lcm.store import MessageStore
+    real = MessageStore.get_batch
+
+    def broken(self, ids):
+        if len(ids) == 1:
+            raise RuntimeError("a fault")
+        return real(self, ids)
+
+    head = joined(cut.block, cut.question)
+    with opened(cut.path) as engine:
+        before = len(stored(engine))
+        with monkeypatch.context() as patch:
+            patch.setattr(MessageStore, "get_batch", broken)
+            engine.ingest([deepcopy(head), *loaded(cut.rest)])
+        assert head["content"] in [row[1] for row in stored(engine)[before:]]
+
+
+# ---- what is known
+
+@pytest.mark.parametrize("time", ["none", "its-own", "later"])
+def test_our_summary_with_a_stored_message_is_not_stored(cut, time):
+    head = joined(cut.block, cut.question)
+    head.pop("timestamp", None)
+    if time != "none":
+        head["timestamp"] = cut.question["timestamp"] if time == "its-own" else 1_795_000_000.0
+    assert start(cut, head) == []
+
+
+def test_two_stored_messages_behind_it(cut):
+    """Hermes joins the next message to our row when no answer stands between them."""
+    with opened(cut.path) as engine:
+        two = [cut.row("first", "user", "one more thing"), cut.row("second", "user", "and another")]
+        engine.ingest([*deepcopy(cut.rows), two[0]])
+        engine.ingest([*deepcopy(cut.rows), *two])
+    cut.rest = []
+    assert start(cut, joined(cut.block, *two)) == []
+
+
+@pytest.mark.parametrize("text", ["ok", "  ok  ", "a\n\nb\n\n---\n\nc", "[Recent Summary (d0, node 1)]\nNot ours."])
+def test_odd_texts_that_are_stored_under_their_id(cut, text):
+    with opened(cut.path) as engine:
+        odd = cut.row("odd", "user", text)
+        engine.ingest([*deepcopy(cut.rows), odd])
+        assert stored(engine)[-1][1] == text
+    cut.rest = []
+    assert start(cut, joined(cut.block, odd)) == []
+
+
+def test_a_long_message_that_is_stored_in_a_file_is_stored_as_before(cut):
+    """Its row holds only a reference, so nothing proves the words here."""
+    with opened(cut.path) as engine:
+        long = cut.row("long", "user", "many words of a pasted log " * 6000)
+        engine.ingest([*deepcopy(cut.rows), long])
+        assert stored(engine)[-1][1].startswith("[Externalized payload")
+    cut.rest = []
+    assert [row[1][:21] for row in start(cut, joined(cut.block, long))] == ["[Externalized payload"]
+
+
+def test_a_long_message_that_the_list_shows_as_a_reference_is_known(cut):
+    """LCM-X puts the reference into the list, too, so the joined row holds just what the store holds."""
+    with opened(cut.path) as engine:
+        long = cut.row("long", "user", "many words of a pasted log " * 6000)
+        engine.ingest([*deepcopy(cut.rows), long])
+        long["content"] = stored(engine)[-1][1]
+    cut.rest = []
+    assert start(cut, joined(cut.block, long)) == []
+
+
+def test_long_summaries_stay_in_view(cut):
+    """Above 100,000 characters our row was moved to a file as a message of the person, and the agent saw a reference
+    where its summaries stood. It is known before that."""
+    text = cut.block["content"]
+    much = "The person and the agent looked at the garden again. " * 2_500
+    with opened(cut.path) as engine:
+        (summary,), = engine._dag.connection.execute("SELECT summary FROM summary_nodes WHERE node_id = 1").fetchall()
+        assert text.count(summary) == 1
+        with engine._dag.connection as db:
+            db.execute("UPDATE summary_nodes SET summary = ? WHERE node_id = 1", (much,))
+    head = joined({**cut.block, "content": text.replace(summary, much)}, cut.question)
+    with opened(cut.path) as engine:
+        before = len(stored(engine))
+        view = engine._ingest_messages([deepcopy(head), *loaded(cut.rest)])
+        assert view[0]["content"] == head["content"]
+        assert stored(engine)[before:] == []
+
+
+@pytest.mark.parametrize("text", ["   ", "\n"])
+def test_a_message_of_spaces_never_vanishes(cut, text):
+    """Known only if the store holds just these characters under its id."""
+    with opened(cut.path) as engine:
+        blank = cut.row("blank", "user", text)
+        engine.ingest([*deepcopy(cut.rows), blank])
+        held = text in [row[1] for row in stored(engine)]
+    cut.rest = []
+    head = joined(cut.block, blank)
+    assert start(cut, head) == ([] if held else keys([head]))
+
+
+@pytest.mark.parametrize("mode", ["off", "on"])
+def test_the_other_modes(cut, monkeypatch, mode):
+    """``off`` reads no id. ``on`` decides before this look, and a joined row is new text there."""
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+    head = joined(cut.block, cut.question)
+    assert head["content"] in [row[1] for row in start(cut, head)]
+
+
+# ---- the chat goes on
+
+@pytest.mark.parametrize("starts", ["each-turn", "once"])
+def test_later_compactions_pass_it_and_cover_the_message_once(cut, starts):
+    chat, config = cut, dict(fresh_tail_count=4, leaf_chunk_tokens=200)
+    rows, said = [joined(chat.block, chat.question), *loaded(chat.rest)], [chat.question, *chat.rest]
+    engine_of, held = None, None
+    for number in range(6):
+        turn = chat.turn(f"later-{number}")
+        rows, said = [*rows, *turn], [*said, *turn]
+        if engine_of is None:
+            engine_of = opened(chat.path, **config)
+            engine = engine_of.__enter__()
+        out = engine.compress(deepcopy(rows), current_tokens=40_000, force=True)
+        assert engine._last_compression_status == "compacted", (number, engine._last_compression_noop_reason)
+        rows = [row if row.get("message_uid") else chat.row(f"head-{number}-{at}", row["role"], row["content"])
+                for at, row in enumerate(out)]
+        engine.on_session_start("S", boundary_reason="compression", old_session_id="S", platform="telegram",
+                                context_length=48_000, conversation_id="conv")
+        covered, held = _covered(engine), stored(engine)
+        if starts == "each-turn":
+            engine_of.__exit__(None, None, None)
+            engine_of, rows = None, loaded(rows)
+    if engine_of is not None:
+        engine_of.__exit__(None, None, None)
+    assert not [row for row in held if "Summary (d" in row[1][:40]]
+    shown = "\n".join(row["content"] for row in rows)
+    for text in {row["content"] for row in said if row["content"]}:
+        twins = [sid for _, content, _, sid in held if content == text]
+        assert len(twins) == 1 and (twins[0] in covered) + (text in shown) == 1, (text[:20], twins)
+    assert len(covered) == len(set(covered)), json.dumps(covered)
+
+
+# ---- both ways a chat gets there, with LCM-X's own lists and the default settings
+
+class Hermes:
+    """Hermes' part: it stores the list a compaction returns, reads it again for every message, and makes a new engine after a restart."""
+
+    def __init__(self, folder, monkeypatch, length):
+        self.folder, self.now, self.said, self.chat, self.cuts, self.away = folder, 1_790_000_000.0, [], [], 0, None
+        self.text, self.ahead = "The plumber came and the boiler was looked at again. " * length, 0.0
+        real = time.monotonic
+        monkeypatch.setattr(time, "monotonic", lambda: real() + self.ahead)
+        monkeypatch.setitem(sys.modules, "agent.auxiliary_client", SimpleNamespace(call_llm=self.model))
+        _state_db(folder, [("S", None, None)])
+        self.restart()
+
+    def model(self, messages, **_):
+        if self.away:
+            self.ahead += 60 if self.away == "slow" else 0
+            raise TimeoutError("Request timed out.")
+        nonce = re.search(r'<lcm-summary nonce="([^"]+)"', messages[0]["content"])[1]
+        text = f'<lcm-summary nonce="{nonce}">\n{"The plumber was here. " * 40}\nExpand for details about: the plumber.\n</lcm-summary>'
+        return SimpleNamespace(choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content=text))])
+
+    def restart(self):
+        self.engine = LCMEngine(config=LCMConfig(database_path=str(self.folder / "lcm.db")), hermes_home=str(self.folder))
+        self.engine.on_session_start("S", platform="telegram", model="made-up", context_length=200_000, conversation_id="conv",
+                                     hermes_home=str(self.folder))
+
+    def say(self, view, role):
+        self.now += 60
+        row = {"role": role, "content": f"{len(self.said):05d} {self.text}".strip(), "message_uid": f"uid-{len(self.said):05d}",
+               "timestamp": self.now}
+        self.said.append((role, row["content"]))
+        self.chat.append(dict(row))
+        view.append(row)
+
+    def store(self, view):
+        times = {row["message_uid"]: row["timestamp"] for row in self.chat}
+        for number, row in enumerate(view):
+            row.setdefault("message_uid", f"{self.now:.0f}-{number}")
+            row.setdefault("timestamp", times.get(row["message_uid"], self.now + number * 1e-6))
+        self.chat = [{key: value for key, value in row.items() if key[0] != "_" or key == "_absorbed_message_uids"} for row in view]
+
+    def turn(self):
+        view = [{key: value for key, value in row.items() if key != "timestamp" or row["role"] == "user"} | {"_db_persisted": True}
+                for row in self.chat]
+        self.say(view, "user")
+        tokens = 25_000 + count_messages_tokens(view)
+        if self.engine.should_compress(tokens):
+            after = self.engine.compress(view, current_tokens=tokens)
+            if after != view:
+                self.cuts += bool(self.away)
+                self.engine.on_session_end("S", view)
+                self.store(after)
+                view = after
+                self.engine.on_session_start("S", boundary_reason="compression", old_session_id="S", platform="telegram",
+                                             conversation_id="conv")
+        self.say(view, "assistant")
+        self.engine.ingest(view)
+        self.engine.on_turn_complete([dict(row) for row in view])
+
+    def until(self, reached):
+        for _ in range(150):
+            if reached():
+                return
+            self.turn()
+        raise AssertionError("the play did not get there")
+
+    def joined(self):
+        """The messages behind our summary, and None without a summary."""
+        ours = [row for row in self.chat if (row["role"], row["content"]) not in self.said]
+        return ours[0].get("_absorbed_message_uids", []) if ours else None
+
+
+@pytest.mark.parametrize("away", ["gone", "slow"])
+@pytest.mark.parametrize("length, first", [(116, True), (112, False)], ids=["joined-by-the-first-summary", "joined-by-a-cut"])
+def test_a_restart_after_an_emergency_cut(tmp_path, monkeypatch, default_mode, length, first, away):  # noqa: F811
+    """The summary model stays away, so the list is only cut. A restart follows each cut."""
+    host = Hermes(tmp_path, monkeypatch, length)
+    host.until(lambda: host.joined() is not None)
+    assert bool(host.joined()) == first
+    host.away, seen = away, set()
+    for cut in range(1, 4):
+        host.until(lambda: host.cuts >= cut)
+        seen.update(host.joined())
+        host.restart()
+        host.turn()
+        texts = [(role, content) for role, content, *_ in stored(host.engine)]
+        assert [text[:40] for _, text in set(texts) - set(host.said)] == []
+        assert sorted(texts) == sorted(host.said)  # every message once
+    assert len(seen) >= 2  # each cut joined another message

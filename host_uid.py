@@ -519,14 +519,23 @@ class HostUidShadowMixin:
         return any(content == text or text and content.startswith(text + "\n\n")
                    and _WHOLE_TASK_LIST_RE.fullmatch(content, len(text) + 2) for text in texts)
 
-    def _host_uid_own_block(self, message) -> bool:
-        """LCM's own summary block and nothing else: no row of the host in it, no summary twice (then one is quoted).
-        Only as a user row: a compaction cannot pass over an assistant one that has no stored row (#3425)."""
-        text = message.get("content")
-        if message.get("role") != "user" or message.get("_absorbed_message_uids") or not isinstance(text, str):
+    def _host_uid_own_block(self, message, bound=None) -> bool:
+        """LCM's own summary block, with nothing behind it but messages that are stored: what each joined id names says
+        literally the next part of the text (#1286). No summary twice (then one is quoted). Only as a user row: a
+        compaction cannot pass over an assistant one that has no stored row (#3425)."""
+        text, joined = message.get("content"), message.get("_absorbed_message_uids") or ()
+        if message.get("role") != "user" or not isinstance(text, str):
             return False
         end, nodes = self._verified_lcm_summary_prefix(text)
-        return end == len(text) and len(set(nodes)) == len(nodes)
+        if end is None or len(set(nodes)) != len(nodes):
+            return False
+        for uid in joined:
+            rows = self._store.get_batch([sid for sid, _kind in (bound or {}).get(uid, ())]).values()
+            said = [row["content"] for row in rows if row["role"] == "user" and text.startswith(f"\n\n{row['content']}", end)]
+            if not said:
+                return False
+            end += 2 + len(said[0])
+        return end == len(text)
 
     def _host_uid_known_rows(self, messages, identities, rows, remainders=()) -> set:
         """#1674, last look before the write, in the default ``shadow`` mode too: which of ``rows``, the (index, row) pairs
@@ -546,6 +555,8 @@ class HostUidShadowMixin:
             if mode == "on" and not joined:
                 return set()
             wanted.update(uid for uids in joined.values() for uid in uids)
+            wanted.update(uid for idx, _row in rows if messages[idx].get("role") == "user"
+                          for uid in messages[idx].get("_absorbed_message_uids") or () if _valid_uid(uid))
             if not wanted or (lineage := self._host_uid_lineage_key()[0]) is None:
                 return set()
             pending = self.__dict__.get("_engine_uids_pending", {})
@@ -555,7 +566,7 @@ class HostUidShadowMixin:
             if not (ours or bound) or not self._uid_recognition_allowed():
                 return set()
             known = {idx for idx, _row in rows if mode == "shadow"
-                     and messages[idx].get("message_uid") in ours and self._host_uid_own_block(messages[idx])}
+                     and messages[idx].get("message_uid") in ours and self._host_uid_own_block(messages[idx], bound)}
             if not bound:
                 return known
             token = _UID_RECOGNITION.set((self._uid_recognition_binding(), True))
