@@ -9,6 +9,7 @@ import threading
 
 import pytest
 
+from tests.conftest import _MAINTENANCE_SCHEDULERS, _wait_scheduler_idle
 from tests.test_packaging_install import (
     _ensure_agent_context_engine_importable,
     _load_plugin_entrypoint_module,
@@ -62,6 +63,7 @@ def plugin(tmp_path, monkeypatch):
     module = _load_plugin_entrypoint_module("hermes_lcm_issue_900")
     # As conftest.py does it for hermes_lcm: else the tests would see the zone of the machine they run on.
     monkeypatch.setattr(importlib.import_module("hermes_lcm_issue_900.rollup_periods"), "host_zone", lambda config: ("UTC", "this machine"))
+    schedulers = importlib.import_module("hermes_lcm_issue_900.maintenance_scheduler")
     contexts = []
 
     def register(ctx):
@@ -73,6 +75,10 @@ def plugin(tmp_path, monkeypatch):
     for ctx in contexts:
         if ctx.engine is not None:
             ctx.engine.shutdown()
+    # conftest.py waits for the threads of hermes_lcm only. One of this copy that outlives its test would make a store in the
+    # folder of the next, which can have the same path: a store without a zone of its own.
+    for name in _MAINTENANCE_SCHEDULERS:
+        assert _wait_scheduler_idle(getattr(schedulers, name), 60), f"{name} is still at work"
 
 
 def test_u1_registers_one_callable_section(plugin):
