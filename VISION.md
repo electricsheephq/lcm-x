@@ -75,6 +75,7 @@ This page states what we are building and how we will know it works. The [roadma
 - **Improve what we depend on.** When the limit between users and the objective sits in something LCM-X depends on (the storage engine, a host, the models we measure with), working on that dependency itself is in scope, not only working around it inside LCM-X.
 - **Proven quality ships on, and only what is on ships.**
   - A feature is released when it is on by default. What is not good enough for that stays out of the release: it waits as a draft or it is removed. It is not shipped behind a switch. A switch may stay as the way back.
+  - Features that earlier releases shipped switched off are decided the same way after v0.35.0: each becomes the default or comes out. No stored data is deleted for it.
   - Three kinds of settings stay a person's own choice: those that cost the user money (a paid provider), those that delete data, and those that leave private text out of the store on purpose.
   - A feature becomes the default when it passes one pre-declared, paired measurement on held-out questions, read by a frontier model.
   - The measurement must show a significant gain in evidence or answer quality.
