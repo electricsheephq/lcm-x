@@ -184,6 +184,7 @@ LCM_RECALL = {
         "original content: verbatim excerpts get lcm_expand(store_id=...), current-session summary hits get "
         "lcm_expand(node_id=...), and cross-session summary hits get lcm_expand(node_id=..., session_id=...). "
         "A hit without event_time has stored: the day this message was stored; for imported chats the day it was written. "
+        "For a summary, stored is the day of its last message. "
         "Not for retrieving exact/verbatim text within a known time range — "
         "use lcm_grep(mode='full_text') for that. "
         + RECALL_SAVED_OUTPUTS_DESCRIPTION +
@@ -1417,6 +1418,8 @@ def local_day_schemas(schemas, calendar):
                     "description": bound["description"]
                     + f" A plain YYYY-MM-DD uses the {edge} of that day in {calendar.name}.",
                 }
-            schema = {**schema, "parameters": {**params, "properties": properties}}
+            stored = "the day this message was stored"  # In lcm_recall, also when it delivers whole sessions.
+            schema = {**schema, "description": schema["description"].replace(stored, f"{stored}, in {calendar.name} days"),
+                      "parameters": {**params, "properties": properties}}
         selected.append(schema)
     return selected
