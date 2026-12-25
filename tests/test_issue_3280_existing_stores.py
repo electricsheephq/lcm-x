@@ -121,8 +121,10 @@ def test_readers_move_nothing_and_the_descriptions_say_what_the_opening_will_do(
 
 def test_a_move_costs_at_most_45_calls_and_older_days_come_when_asked_for(older):
     h = older(120)
-    h.update()
+    engine = h.update()
     h.settle()
+    engine._session_id = days.SCOPE
+    assert "moving" not in _own_days_line(engine)  # The days that wait for a question do not count as left over.
     written = sorted(start for kind, start in _texts(h) if kind == "day")
     assert 34 <= len(written) == len(h.calls) and len(_texts(h)) <= 45 and written[0] > "2026-05-01"
     # Nothing more by itself, also after a new summary in a week that lacks days.
@@ -150,6 +152,19 @@ def test_a_move_costs_at_most_45_calls_and_older_days_come_when_asked_for(older)
     assert len(h.calls) == 7 and ("week", "2026-04-06") in _texts(h)
 
 
+def test_a_day_that_never_had_a_row_waits_for_a_question_too(older):
+    """Rollups were turned on late: without this an old week would bring its days, they the next week, and so on."""
+    h = older(60)
+    with h.store.connection as conn:
+        conn.execute("DELETE FROM lcm_rollups WHERE period_kind='day' AND period_start<'2026-05-27'")
+    h.update()
+    h.settle()
+    assert min(start for kind, start in _texts(h) if kind == "day") == "2026-05-27" and len(h.calls) < 20
+    h.recent("date:2026-05-10")
+    h.run(seed=h.seeds.pop())
+    assert ("day", "2026-05-10") in _texts(h)
+
+
 def test_going_back_to_utc_days_costs_no_more_than_the_way_there(older):
     h = older(120)
     h.update()
@@ -162,7 +177,7 @@ def test_going_back_to_utc_days_costs_no_more_than_the_way_there(older):
 
 
 def test_the_limit_is_one_of_the_store_and_the_busiest_chat_comes_first(older):
-    h = older(4, scopes=[f"short-{n}" for n in range(30)])
+    h = older(4, scopes=[f"a-short-one-{n}" for n in range(30)])
     for n in range(20):
         h.leaf(days._ts(LAST - timedelta(days=n + 1)), "Entry.", scope=days.SCOPE)
     h.settle()
@@ -187,6 +202,10 @@ def test_beside_an_older_version_a_store_moves_once_in_24_hours(older):
     h.calls.clear()
     for hour in (2, 12, 23):
         h.clock.current = datetime.fromisoformat(first) + timedelta(hours=hour)
+        with h.patch.context() as patch:  # A pass in this time does not even ask for the right to write.
+            patch.setattr(h.store, "_write_transaction", None)
+            h.store.calendar = store_calendar(h.dag.connection, h.config)
+            h.store.reconcile_calendar()
         assert h.run() == 0 and zone() == "UTC"
         rollup_builder.mark_stale_for_published_summary(
             h.dag, days.SCOPE, None, None, calendar=store_calendar(h.dag.connection, h.config))
