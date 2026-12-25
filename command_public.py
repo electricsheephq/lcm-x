@@ -31,7 +31,8 @@ _SHARED_LINES = {
     "doctor": frozenset({"status", "plugin_version", "database_size", "messages_total", "compaction stuck", "issues"}),
 }
 # LCM-X's warning in the chat says that /lcm doctor reports why older messages left the view (survival_fit.py).
-_WHY = "- survival_fit: "
+# The advice further down starts with the same name and stays out.
+_WHY = ("- survival_fit: applied ", "- survival_fit: attempted ")
 _SHORT = ("This is the short form for chats. The full answer names folders and other chats: type the same command in "
           "Hermes' terminal or desktop app.")
 _LEFT_OUT = ("Left out here: whether the word index matches every message. That check makes other chats wait; LCM-X runs it "

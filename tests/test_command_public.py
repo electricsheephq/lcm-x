@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import inspect
 from pathlib import Path
 import sqlite3
 import sys
@@ -12,7 +13,6 @@ import types
 import pytest
 
 from hermes_lcm import command, command_public, db_bootstrap
-from hermes_lcm.command_auth import Decision
 from hermes_lcm.command_router import ROUTES
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.diagnostics import DAMAGED_STORE
@@ -50,11 +50,17 @@ def engine(tmp_path):
     e.shutdown()
 
 
+def typed(answer):
+    """Call *answer* as Hermes does: it gets the platform only when it names one."""
+    named = "platform" in inspect.signature(answer).parameters
+    return lambda raw, platform="": answer(raw, platform=platform) if named else answer(raw)
+
+
 def handler(plugin, monkeypatch, engine, *, resolved=True, unlocked=False, profile=""):
     context = {"HERMES_SESSION_ID": "group-session", "HERMES_SESSION_KEY": GROUP_KEY, "HERMES_SESSION_PROFILE": profile}
     monkeypatch.setattr(plugin, "_session_context_value", lambda key: context.get(key, ""))
-    return plugin._make_command_handler(command.handle_lcm_command, engine, lambda **_: engine if resolved else None,
-                                        unlocked=unlocked)
+    return typed(plugin._make_command_handler(command.handle_lcm_command, engine, lambda **_: engine if resolved else None,
+                                              unlocked=unlocked))
 
 
 def rows(engine):
@@ -200,7 +206,7 @@ def test_the_doctor_reports_why_as_the_warning_in_the_chat_says(plugin, monkeypa
         assert "/lcm doctor reports " in warning and ("in time" in warning) is bool(summary_failure)
         answer = ask("doctor", platform="telegram")
         assert f" time(s); last reason window_overflow; last cause {summary_failure or cause}\n" in answer, answer
-        assert "rollback" not in answer and "lcm.db" not in answer
+        assert answer.count("survival_fit") == 1 and "rollback" not in answer and "lcm.db" not in answer
     for count, private in ((3, "in /Users/real.name"), (4, "chat 20261201 refused")):
         engine._survival_record("window_overflow", 3, [1, 2, 3], 900, 100, 500, 0, None, fit_cause=private)
         answer = ask("doctor", platform="telegram")
@@ -258,7 +264,7 @@ def test_the_setting_unlocks_or_takes_away(plugin, monkeypatch, tmp_path, value,
     plugin.register(ctx)
     assert ("lcm" in commands) is there
     if there:
-        ask, hint = commands["lcm"]
+        ask, hint = typed(commands["lcm"][0]), commands["lcm"][1]
         assert ("doctor" in hint) and not hint.startswith("<")  # Telegram leaves a command with a needed argument off its menu
         monkeypatch.setattr(plugin, "_session_context_value", lambda key: "")
         assert ("- /lcm backup" in ask("help", platform="telegram")) is unlocked

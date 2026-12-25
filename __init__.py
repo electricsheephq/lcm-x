@@ -126,13 +126,10 @@ def _env_flag_enabled(name: str, default: bool = False) -> bool:
     return _parse_bool_env(name, default, unknown=False, false_values=())
 
 
-def _slash_command_on() -> bool:
-    return _env_flag_enabled("LCM_ENABLE_SLASH_COMMAND", default=True)
-
-
-def _slash_command_unlocked() -> bool:
-    """Only the operator's own yes opens the commands that write, copy, delete or list (command_public.py)."""
-    return _env_flag_enabled("LCM_ENABLE_SLASH_COMMAND", default=False)
+def _slash_command_on(*, unlocked: bool = False) -> bool:
+    """Unset gives the reading commands. *unlocked*: only the operator's own yes opens the ones that write, copy,
+    delete or list (command_public.py)."""
+    return _env_flag_enabled("LCM_ENABLE_SLASH_COMMAND", default=not unlocked)
 
 
 def _disabled_tool_names() -> set[str]:
@@ -891,7 +888,7 @@ def register(ctx):
         )
 
     register_command = getattr(ctx, "register_command", None)
-    slash_enabled, unlocked = _slash_command_on(), _slash_command_unlocked()
+    slash_enabled, unlocked = _slash_command_on(), _slash_command_on(unlocked=True)
     if callable(register_command) and slash_enabled:
         from .command import handle_lcm_command
 
