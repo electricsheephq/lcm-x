@@ -1,0 +1,1 @@
+- Fix: In a messenger, `lcm_recall` now weighs every chat you had in the same place alike. Until now the chat you closed last counted as "this conversation", so a decision from there could stand above a newer one from any other chat.
