@@ -6,7 +6,7 @@ including the `v1.0.0-beta.*` prereleases, have none. GitHub Releases are publis
 
 ## Unreleased
 
-## v0.34.3 (summaries work again with a Codex sign-in; `hermes send` into a working chat is stored)
+## v0.34.3 (summaries work again with a Codex sign-in; `hermes send` into a working chat is stored; the summary survives certain words)
 
 A patch release on `release/v0.34.0`. Three fixes; no setting, default, table or column changes. It needs Hermes 1.0.3 or newer, as v0.34.2 does; the rollback target is v0.34.2.
 
