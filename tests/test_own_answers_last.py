@@ -157,8 +157,9 @@ def test_own_answers_come_when_nothing_else_does_and_when_asked_for(engine, quer
         assert {hit["store_id"] for hit in ask(engine, tool, query)} == set(own)
     loaded = json.loads(engine.handle_tool_call("lcm_load_session", {"session_id": "now"}))
     assert set(own) <= {row["store_id"] for row in loaded["messages"]}
-    engine._store.append("now", {"role": "tool", "tool_name": "terminal", "content": f"terminal: {text}"})
-    newer = crowd(engine, 300, text)  # more than one fetch holds
+    engine._store.append_batch("now", [
+        {"role": "tool", "tool_name": "terminal", "content": f"terminal {number}: {text}"} for number in range(300)])
+    newer = crowd(engine, 12, text)  # behind more than one fetch holds, if they went last
     assert [hit["store_id"] for hit in ask(engine, "lcm_grep", query, role="tool")] == newer[:-11:-1]
 
 
@@ -292,6 +293,8 @@ def test_saved_outputs_of_the_first_try_stay_and_own_ones_go_last(archive):  # n
     assert result["retried"] == "any_term" and [hit["tool_name"] for hit in payload_hits(result)] == ["lcm_load_session"]
     saved("own-two", f"{TOKEN} gamma", **own)
     saved("other-one", "gamma")
+    result = archive.call(query=f"{TOKEN} gamma delta", limit=1)["results"]
+    assert [hit["session_id"] for hit in result] == ["other-one"]
     archive.store.append("asked", {"role": "tool", "tool_name": "lcm_grep", "content": TOKEN})
     message = archive.store.append("asked", {"role": "user", "content": f"{TOKEN} is here."})
     result = archive.call(query=f"{TOKEN} gamma delta")["results"]
