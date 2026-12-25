@@ -132,6 +132,14 @@ def cloud_bad_requests(db_path: str | Path, identity: str, rejected=()) -> froze
         return frozenset(active)
 
 
+def held_rejection_times(db_path: str | Path, identity: str) -> dict[str, float]:
+    """Rows this process still holds for the database and embedding identity, with the wall-clock end of each hold."""
+    with _STATE_LOCK:
+        now, wall = time.monotonic(), time.time()
+        held = _CLOUD_REJECTED_UNTIL.get((database_identity(db_path), identity), {})
+        return {row: wall + until - now for row, until in held.items() if now < until}
+
+
 def incremental_embedding_state(db_path: str | Path) -> tuple[tuple[float, str] | None, int]:
     """Return this database's last pass ``(time, outcome)`` and its failure count."""
     with _STATE_LOCK:

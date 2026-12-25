@@ -275,3 +275,6 @@ A missing or malformed catch-up record is `null`, including records with wrong
 field types. The estimate reads `"unknown"` when it is unavailable, exceeds
 the status tool's per-profile time bound, or the in-flight count cannot be read.
 An unreadable profile can appear as `{"behind": "unknown"}` alone.
+`held_chunks` (`embedding_held_chunks` in `/lcm status`) is present only while this process's automatic
+passes hold chunks after a rejected request: their number, when the first is tried again, and the manual
+command that skips the wait.

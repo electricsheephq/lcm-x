@@ -418,7 +418,10 @@ still have ahead of them, counted over at most 2,000 messages and shown as `N+` 
 passes skipped inside the embedded range is not counted, and a dry run of
 `/lcm embed backfill --corpus chunks` gives the exact total), the time and outcome
 of the last incremental pass (`embedding_incremental_last_pass`) and the process's skipped-pass
-count (`embedding_incremental_failures`). `/lcm embed backfill --apply` is still the way to embed
+count (`embedding_incremental_failures`). While automatic passes hold chunks after a rejected request,
+`embedding_held_chunks` adds how many, when the first is tried again, and the manual command that skips
+the wait. The holds live in the memory of the process that runs the passes: a status read from another
+process, or after a restart, does not show them. `/lcm embed backfill --apply` is still the way to embed
 an existing history in one go. When the regular backlog drains or stops making progress,
 active cloud catch-up retries uncertain rows in successive bounded passes while each
 retry pass writes vectors. A retry pass that writes none delays automatic uncertain retries
