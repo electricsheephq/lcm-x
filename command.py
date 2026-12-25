@@ -88,7 +88,7 @@ from .level3_repair import repair_level3_fragments, scan_level3_fragments
 from .assertion_rebuild import rebuild_assertions
 from .assertion_store import AssertionSchemaUnavailableError, AssertionStore
 from . import rollup_builder
-from .rollup_periods import RollupCalendar, resolve_first_level, stored_rollup_zone
+from .rollup_periods import SET_ZONE_SOURCES, engine_calendar, host_zone, resolve_first_level, stored_rollup_zone
 from .rollup_store import RollupStore
 from .sqlite_util import _sqlite_savepoint
 from .sidecar_ingest import SIDECAR_SESSION_PREFIX
@@ -521,7 +521,7 @@ def _fmt_size(num_bytes: int) -> str:
 
 
 def _lcm_help_text(_tokens, engine) -> str:
-    calendar = RollupCalendar.from_config(getattr(engine, "_config", None))
+    calendar = engine.tool_calendar() if hasattr(engine, "tool_calendar") else engine_calendar(engine)
     if not calendar.enabled:
         return _help_text()
     return _help_text().replace("a bounded UTC target set", f"a bounded {calendar.name} target set")
@@ -2067,6 +2067,18 @@ def _preset_text(tokens: list[str], engine) -> str:
     return _help_text("`/lcm preset` supports `show`, `suggest`, and `apply`.")
 
 
+def _own_days_line(engine) -> str:
+    calendar, (zone, source) = engine_calendar(engine), host_zone(engine._config)
+    noted = calendar.noted
+    if calendar.unknown:
+        return f"note: {calendar.unknown} No rollup is built here."
+    if noted and (noted != "UTC" or source in SET_ZONE_SOURCES):
+        return f"days: {noted} (from {source if zone == noted else 'an earlier start of Hermes'})"
+    return "note: Days are UTC days. To use your own: set " + (
+        "`timezone` in Hermes' config.yaml (for example Asia/Bangkok) and restart Hermes" if noted else
+        "LCM_LOCAL_DAYS=true and LCM_SUMMARY_TIME_ZONE (for example Asia/Bangkok) in the profile's .env and restart Hermes")
+
+
 def _rollups_status_text(engine) -> str:
     # Import lazily to avoid making the slash-command module part of the tool
     # module's import path while still guaranteeing both surfaces use one shape.
@@ -2086,11 +2098,14 @@ def _rollups_status_text(engine) -> str:
         lines.append(
             f"note: these rollups are days of {status['time_zone']}; the configured zone is "
             f"{status['time_zone_configured']}"
-            + ("" if "automatic_builds" in status else "; the next maintenance pass rebuilds them")
+            + ("" if "automatic_builds" in status or engine_calendar(engine).unknown else "; the next maintenance pass rebuilds them")
         )
+    if status["enabled"] and getattr(engine._config, "local_days", False) is None:
+        lines.append(_own_days_line(engine))
     if "automatic_builds" in status:
+        lines.append(f"automatic_builds: {status['automatic_builds']}")
+    if "automatic_builds" in status and not engine_calendar(engine).unknown:  # There even a rebuild writes nothing.
         lines.extend([
-            f"automatic_builds: {status['automatic_builds']}",
             "note: Hermes allows one compression call at a time here, so a background rollup build would make a "
             "compaction wait; no rollup is built by itself",
             "note: if the model can serve two requests at once, set auxiliary.compression.max_concurrency to 2 or more "
@@ -2181,7 +2196,7 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
     kind = tokens[0].lower()
     if kind not in {"day", "week", "month", "all"}:
         return _help_text("`/lcm rollups rebuild` period must be one of: day, week, month, all.")
-    calendar = RollupCalendar.from_config(engine._config)
+    calendar = engine_calendar(engine)
     if len(tokens) == 2:
         try:
             target_date = date.fromisoformat(tokens[1])

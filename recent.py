@@ -31,20 +31,21 @@ from .day_sources import (
     observed_rows_by_day,
 )
 from .lifecycle_state import LifecycleStateStore
+from .message_copy import content_hash
 from .rollup_periods import (
     CoverageNode,
     RecentPeriodWindow,
-    RollupCalendar,
     UTC_CALENDAR,
+    engine_calendar,
     canonical_frontier,
     load_source_lineage,
     parse_recent_period,
     stored_rollup_zone,
 )
 from .retrieval_core import incomplete_sentence, lead_with_incomplete
-from .rollup_store import RollupStore
+from .rollup_store import CATCHUP_FINGERPRINT_PREFIX, RollupStore
 from .sqlite_util import _sqlite_savepoint, _temporary_sqlite_busy_timeout
-from .store import _message_event_time_sql
+from .store import _message_event_time_sql, _message_event_time_trusted_sql
 
 if TYPE_CHECKING:
     from .engine import LCMEngine
@@ -481,7 +482,7 @@ def lcm_recent(args: Dict[str, Any], **kwargs: Any) -> str:
     try:
         # The parser intentionally validates missing/untyped tool input.
         now = datetime.now(timezone.utc)
-        calendar = RollupCalendar.from_config(engine._config)
+        calendar = engine_calendar(engine)
         window = parse_recent_period(args.get("period"), now=now, calendar=calendar)
     except ValueError as exc:
         return json.dumps({"error": str(exc)})
@@ -528,6 +529,8 @@ def _legacy_response(engine, window, requested_limit, limit, rollups, fallback_r
     }
     if window.calendar.enabled:
         response["time_zone"] = window.calendar.name
+    if window.calendar.unknown:
+        response["time_zone_note"] = window.calendar.unknown
     if fallback_reason is not None:
         response["fallback_reason"] = fallback_reason
     if requested_limit > _tools._LCM_RECENT_HARD_LIMIT_CAP:
@@ -549,7 +552,7 @@ _READ_SECONDS = 0.5
 _MAX_PREDECESSOR_HOPS = 256
 _UTC = timezone.utc
 _DAY = timedelta(days=1)
-_ROLLUP_COLUMNS = ("rollup_id", "period_kind", "period_start", "status", "token_count", "summary")
+_ROLLUP_COLUMNS = ("rollup_id", "period_kind", "period_start", "status", "token_count", "summary", "source_fingerprint")
 
 
 @dataclass
@@ -563,6 +566,8 @@ class _DayRead:
     lead: int | None = None
     replay_uncertain: bool = False
     cut: bool = False  # The check by message time did not finish for this day.
+    late: tuple[tuple[int, float], ...] = ()  # Sent on this day and stored later, in one of its summaries.
+    copies: frozenset[int] = frozenset()  # Rows sent on this day and stored later that only repeat an earlier row.
 
     @property
     def has_content(self) -> bool:
@@ -703,7 +708,7 @@ def _rollup_for_interval(conn, scope, kind, start, end, days, calendar=UTC_CALEN
         if day.raw.proof != "exact":
             return None, day.raw.proof, None
     rows = _optional_select(conn, """
-        SELECT rollup_id, period_kind, period_start, status, token_count, summary
+        SELECT rollup_id, period_kind, period_start, status, token_count, summary, source_fingerprint
         FROM lcm_rollups WHERE scope = ? AND period_kind = ? AND period_start = ?
     """, (scope, kind, calendar.day(start).isoformat()))
     if not rows:
@@ -753,11 +758,15 @@ def _guard_recent_day(conn, day, family, sessions, chain_complete, conversation_
                       calendar=UTC_CALENDAR):
     if day.has_content:
         replay = mixed_day_replays(
-            conn, sessions, day.start.timestamp(), day.end.timestamp(), day.sources.other_source_ids,
+            conn, sessions, day.start.timestamp(), day.end.timestamp(), (),
             sample=_DAY_SAMPLE, conversation_id=conversation_id, check_deadline=conn.check_deadline,
             observed_rows=observed_rows, calendar=calendar,
         )
         conn.check_deadline()
+        # The day's summaries hold these messages; its stored text can lack them.
+        held = day.sources.other_source_ids
+        day.late = tuple(pair for pair in replay.uncovered if pair[0] in held)
+        replay = replace(replay, uncovered=tuple(pair for pair in replay.uncovered if pair[0] not in held))
         replay_uncertain = not chain_complete or replay.proof == "uncertain"
         proof = day.raw.proof
         if replay_uncertain:
@@ -838,6 +847,87 @@ def _rollup_interval(row, calendar):
 def _rollup_has_full_coverage(days, scope):
     return all(day.raw.proof == "exact" and not day.raw.uncovered
                and not day.has_other_session(scope) for day in days)
+
+
+def _made_of_own_messages(rollup):
+    """A text of the older form is made of whole summaries, and these hold the late message."""
+    return str(rollup.get("source_fingerprint") or "").removeprefix(CATCHUP_FINGERPRINT_PREFIX).startswith("first:")
+
+
+def _find_late_copies(conn, days, conversation_id):
+    """Find the messages that Hermes only stored again later, with their old time.
+
+    A copy has the same chat, trusted sending time, role, text and tool fields as an earlier row that the day it was
+    sent on holds in a summary or lists. Another row doesn't count: that day's answer gives no way to it.
+    On a day that was not read to the end, without the index of sending times, or when half of the time left is not
+    enough, nothing counts as a copy.
+    """
+    later = [{store_id for store_id, stamp in (*day.late, *day.raw.uncovered) if stamp >= day.end.timestamp()}
+             if day.raw.proof == "exact" else set() for day in days]
+    if not any(later):
+        return
+    first, messages = {}, {}
+    stop = (monotonic() + conn.deadline) / 2
+    try:
+        for day, ids in zip(days, later):  # Day by day, so that the time is checked in between.
+            if not ids:
+                continue
+            shown = ids.union(day.sources.covered_ids, (pair[0] for pair in day.raw.uncovered))
+            for store_id, *fields in conn.execute(
+                "SELECT store_id, observed_at, role, content, tool_call_id, tool_calls, tool_name FROM "
+                "(SELECT DISTINCT observed_at AS sent FROM messages WHERE store_id IN (SELECT value FROM json_each(?))) "
+                "CROSS JOIN messages INDEXED BY idx_msg_conversation_observed "
+                f"WHERE conversation_id IN (?, '') AND observed_at = sent AND {_message_event_time_trusted_sql()}",
+                (json.dumps(sorted(ids)), conversation_id),
+            ):
+                if monotonic() >= stop:
+                    return
+                if store_id not in shown:
+                    continue
+                message = fields[0], content_hash(*fields[1:])
+                first[message] = min(store_id, first.get(message, store_id))
+                if store_id in ids:
+                    messages[store_id] = message
+    except (_RecentQueryDeadline, sqlite3.Error):
+        return
+    copies = frozenset(store_id for store_id, message in messages.items() if first[message] < store_id)
+    for day, ids in zip(days, later):
+        day.copies = copies & ids
+
+
+def _stored_text_coverage(days, end, rollup):
+    """What a stored text of these days can lack: with a text made of their own messages also a late one stored after the end.
+
+    A copy is neither named nor counted there, and a row that two days list counts once.
+    """
+    proof = next((level for level in ("uncertain", "sampled") if any(day.raw.proof == level for day in days)), "exact")
+    own = _made_of_own_messages(rollup)
+    copies = frozenset().union(*(day.copies for day in days)) if own else frozenset()
+    late = [pair for day in days for pair in day.late if own and pair[1] >= end.timestamp() and pair[0] not in copies]
+    pairs = {*late, *(pair for day in days for pair in day.raw.uncovered if pair[0] not in copies)}
+    pairs = sorted(pairs, key=lambda pair: (pair[1], pair[0]), reverse=True)
+    return DayCoverage(frozenset(), tuple(pairs), proof), bool(late)
+
+
+def _name_late_messages(conn, legacy, legacy_bytes, rollups, days, event_time_dates, calendar):
+    """Name the late messages beside the stored texts of a stored-section answer; without any, keep its bytes."""
+    named, rows = False, {row["rollup_id"]: row for row in rollups}
+    for section in legacy["sections"]:
+        if section["kind"] != "rollup":
+            continue
+        start, end = _rollup_interval(section, calendar)
+        raw, late = _stored_text_coverage(
+            [day for day in days if start <= day.start < end], end, rows[section["rollup_id"]])
+        if not late:
+            continue
+        named = True
+        section["uncovered"] = _format_uncovered(raw)
+        if raw.proof != "exact":
+            section["coverage_proof"] = raw.proof
+        rest = _RecentSection(start, end, section, [], [], raw.uncovered)
+        _recent_load_rest(conn, [rest], event_time_dates)
+        section["uncovered"].update(rest.load_rest or {})
+    return _shorten_legacy(legacy) if named else legacy_bytes
 
 
 def _day_count(calendar, start, end):
@@ -977,7 +1067,7 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                 family, rollup_family_error = _snapshot_family(store, engine, scope) if enabled else ([scope], None)
                 # Read the zone note in the rollups' snapshot. Rollups of another
                 # zone are missing for every path below, the legacy one included.
-                mismatch = enabled and (stored_rollup_zone(conn) or "UTC") != calendar.name
+                mismatch = enabled and (calendar.unknown or (stored_rollup_zone(conn) or "UTC") != calendar.name)
                 if mismatch:
                     rollups, reason = [], "time_zone"
                     enabled = False
@@ -1030,6 +1120,10 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                         write_probes_complete = True
                         if event_time_dates:
                             _guard_recent_days(queries, days, family, engine, conversation_id, calendar)
+                            if any(_made_of_own_messages(row) for row in (*rollups, *(day.rollup or {} for day in days))):
+                                _find_late_copies(queries, days, conversation_id)
+                            legacy_bytes = _name_late_messages(
+                                queries, legacy, legacy_bytes, rollups, days, event_time_dates, calendar)
                         queries.check_deadline()
                         floor = len(legacy_bytes) <= _tools._LCM_RECENT_MAX_RESPONSE_CHARS and _use_legacy_floor(
                             queries, legacy, frontier_count, rollups, days, now, scope, enabled, count > visits, calendar,
@@ -1122,7 +1216,10 @@ def _recent_incomplete(window, days, newest, count, failure, *, rollups=False):
 
 def _lead_legacy(payload, sentence):
     """Put the sentence before a stored-section answer and shorten its text to fit."""
-    result = lead_with_incomplete(json.loads(payload), sentence)
+    return _shorten_legacy(lead_with_incomplete(json.loads(payload), sentence))
+
+
+def _shorten_legacy(result):
     for section in reversed(result["sections"]):
         excess = len(_encode_recent(result)) - result["char_limit"]
         if excess <= 0:
@@ -1181,6 +1278,8 @@ def _composed_response(window, now, days, newest, count, requested_limit, limit,
     }, _recent_incomplete(window, days, newest, count, failure))
     if window.calendar.enabled:
         result["time_zone"] = window.calendar.name
+    if window.calendar.unknown:
+        result["time_zone_note"] = window.calendar.unknown
     if requested_limit != limit:
         result["limit_clamped_from"] = requested_limit
     return result
@@ -1305,13 +1404,14 @@ def _summary_parts(days, label):
 def _rollup_section(day, scope, label):
     fields = _recent_rollup_sections([day.rollup])[0]
     content = fields.pop("content")
-    fields.update(period=label, source="rollup", omitted=max(0, len(day.raw.uncovered) - _RAW_HANDLES))
-    if day.raw.proof != "exact":
-        fields["coverage_proof"] = day.raw.proof
-    if day.raw.uncovered:
-        fields["uncovered"] = _format_uncovered(day.raw)
+    raw, _ = _stored_text_coverage([day], day.end, day.rollup)
+    fields.update(period=label, source="rollup", omitted=max(0, len(raw.uncovered) - _RAW_HANDLES))
+    if raw.proof != "exact":
+        fields["coverage_proof"] = raw.proof
+    if raw.uncovered:
+        fields["uncovered"] = _format_uncovered(raw)
     nodes = [(scope, day.lead)] if day.lead is not None else []
-    return _RecentSection(day.start, day.end, fields, [content], nodes, day.raw.uncovered)
+    return _RecentSection(day.start, day.end, fields, [content], nodes, raw.uncovered)
 
 
 def _compose_sections(days, window, scope):
@@ -1448,7 +1548,7 @@ def _coarsen_recent(conn, window, now, days, legacy_sections, scope, enabled,
             if rollup is None:
                 continue
             label = _period_label(kind, calendar.day(start))
-            aggregate = _DayRead(start, end, DaySources((), frozenset()), DayCoverage(frozenset(), (), "exact"),
+            aggregate = _DayRead(start, end, DaySources((), frozenset()), _stored_text_coverage(included, end, rollup)[0],
                                  rollup, miss, lead)
             replacement = _rollup_section(aggregate, scope, label)
             replacement.nodes.extend(key for section in daily if start <= section.start < end

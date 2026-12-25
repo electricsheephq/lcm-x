@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import copy
+import os
 import re
 import sqlite3
 from calendar import monthrange
-from dataclasses import dataclass
+from contextlib import closing, suppress
+from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone, tzinfo
+from pathlib import Path
+from threading import RLock
 from typing import Any, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
+from .config import lcm_env_get
 from .sqlite_util import _sqlite_savepoint
 
 
@@ -303,12 +308,20 @@ class RollupCalendar:
 
     name: str = "UTC"
     enabled: bool = False
+    # The store's own zone this calendar was read from; empty when it comes from the settings.
+    noted: str = field(default="", compare=False)
 
     @classmethod
     def from_config(cls, config):
         if not getattr(config, "local_days", False):
             return UTC_CALENDAR
         return cls(config.summary_time_zone, enabled=True)
+
+    @property
+    def unknown(self) -> str:
+        """What to say when this machine does not know the store's own zone and counts in UTC; else empty."""
+        return "" if self.noted in ("", self.name) else (
+            f"This machine does not know {self.noted}, the time zone of the stored days. These are UTC days.")
 
     @property
     def zone(self) -> tzinfo:
@@ -339,6 +352,12 @@ ROLLUP_ZONE_KEY = "rollup_time_zone"
 # Noted just before the rollup tables are first created: this store never had a
 # rollup of the older form.
 FIRST_LEVEL_STORE_KEY = "rollup_first_level_store"
+# The store's own time zone. ROLLUP_ZONE_KEY says what its rollups were built for.
+LOCAL_DAY_ZONE_KEY = "local_day_zone"
+_UTC_NAMES = {"UTC", "UCT", "ZULU", "UNIVERSAL", "GREENWICH", "GMT", "GMT0", "GMT+0", "GMT-0"}
+SET_ZONE_SOURCES = ("LCM_SUMMARY_TIME_ZONE", "Hermes' `timezone`")
+# Stores this process has opened, and their zones then: a later open must not bring an old setting back.
+_opened_stores: dict[str, str | None] = {}
 
 
 def _stored_note(connection, key: str) -> str | None:
@@ -356,6 +375,103 @@ def _stored_note(connection, key: str) -> str | None:
 def stored_rollup_zone(connection) -> str | None:
     """The zone the store's rollups were built for; ``None`` means UTC days."""
     return _stored_note(connection, ROLLUP_ZONE_KEY)
+
+
+def stored_day_zone(connection) -> str | None:
+    """The store's own time zone; ``None`` for a store that keeps none."""
+    return None if connection is None else _stored_note(connection, LOCAL_DAY_ZONE_KEY)
+
+
+def _machine_zone() -> str:
+    """The name of the zone this process's clock runs in, or an empty string."""
+    now = datetime.now(timezone.utc)
+    for read in (lambda: os.environ["TZ"].removeprefix(":"), lambda: os.readlink("/etc/localtime").partition("zoneinfo/")[2]):
+        with suppress(Exception):
+            name = read()
+            if now.astimezone(ZoneInfo(name)).utcoffset() == now.astimezone().utcoffset():
+                return name
+    return ""
+
+
+def host_zone(config) -> tuple[str, str]:
+    """The zone of Hermes' clock and its source; only the sources in ``SET_ZONE_SOURCES`` were set by somebody."""
+    name, source = getattr(config, "summary_time_zone", "UTC"), SET_ZONE_SOURCES[0]
+    if name == "UTC" and lcm_env_get("LCM_SUMMARY_TIME_ZONE", "").strip() != "UTC":  # Not set, or a wrong name.
+        name = None
+        with suppress(Exception):  # Hermes is not there, or an older one.
+            import hermes_time
+            name, source = getattr(hermes_time.get_timezone(), "key", None), SET_ZONE_SOURCES[1]
+    if not name:
+        name, source = _machine_zone() or "UTC", "this machine"
+    return "UTC" if name.upper().removeprefix("ETC/") in _UTC_NAMES else name, source
+
+
+def _own_zone(noted, config, path, *, new: bool) -> str | None:
+    """The store's own zone once this process has opened the store."""
+    if (getattr(config, "local_days", None) is not None or not getattr(config, "temporal_rollups_enabled", False)
+            or (os.path.realpath(path) in _opened_stores if noted else not new)):
+        return noted
+    zone, source = host_zone(config)
+    return zone if not noted or source in SET_ZONE_SOURCES else noted
+
+
+def note_day_zone(connection, config, path, *, new: bool) -> None:
+    """Give an empty store its own zone; a zone somebody set moves a store that has one, once per process."""
+    noted = stored_day_zone(connection)
+    zone = _own_zone(noted, config, path, new=new)
+    if zone != noted:
+        # An empty store has nothing to move: its rollups count as built for its zone. No note there means UTC.
+        for key in (LOCAL_DAY_ZONE_KEY, *([ROLLUP_ZONE_KEY] if not noted and zone != "UTC" else ())):
+            connection.execute("INSERT OR REPLACE INTO metadata(key, value) VALUES (?, ?)", (key, zone))
+    _opened_stores[os.path.realpath(path)] = zone
+
+
+def _own_calendar(noted, config) -> RollupCalendar:
+    if getattr(config, "local_days", None) is not None or not noted:
+        return RollupCalendar.from_config(config)
+    try:
+        ZoneInfo(noted)
+    except Exception:
+        return RollupCalendar(enabled=True, noted=noted)
+    return RollupCalendar(noted, noted != "UTC", noted)
+
+
+def store_calendar(connection, config) -> RollupCalendar:
+    """The days of this store: those of its own zone, unless ``local_days`` is set or it keeps no zone."""
+    return _own_calendar(stored_day_zone(connection), config)
+
+
+def engine_calendar(engine) -> RollupCalendar:
+    """The days of the engine's store. Never waits: while the connection is busy, closed or broken, the last reading counts."""
+    dag = getattr(engine, "_dag", None)
+    connection, lock = getattr(dag, "connection", None), getattr(dag, "_db_lock", None) or RLock()
+    if connection is not None and lock.acquire(timeout=0):
+        try:
+            engine._day_zone = stored_day_zone(connection)
+        except sqlite3.Error:
+            pass
+        finally:
+            lock.release()
+    noted = getattr(engine, "_day_zone", None) or _opened_stores.get(os.path.realpath(getattr(dag, "db_path", "")))
+    return _own_calendar(noted, getattr(engine, "_config", None))
+
+
+def unopened_calendar(path, config, *, opens: bool = True) -> RollupCalendar:
+    """The days a store will have once it is open, from a read-only look; without ``opens``, those it has now."""
+    if getattr(config, "local_days", None) is None:
+        from .readonly_store import wal_sidecars_missing
+        with suppress(Exception):  # Then the text without local days, as ever.
+            noted, new = None, str(path) != ":memory:" and not Path(path).exists()
+            if not new:
+                # A stopped store has no -wal and -shm files, and a look must not make them.
+                still = "&immutable=1" if wal_sidecars_missing(path) else ""
+                with closing(sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro{still}", uri=True)) as conn:
+                    noted = stored_day_zone(conn)
+                    tables = {name for name, in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                    new = not tables or "lcm_rollups" not in tables and not conn.execute(
+                        "SELECT 1 FROM messages LIMIT 1").fetchone()
+            return _own_calendar(_own_zone(noted, config, path, new=new) if opens else noted, config)
+    return RollupCalendar.from_config(config)
 
 
 def resolve_first_level(connection, config):

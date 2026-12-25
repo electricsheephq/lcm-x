@@ -6,6 +6,8 @@ import json
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -99,6 +101,20 @@ def test_exposure_bytes_and_registration_sequence(plugin, monkeypatch, flags, di
     finally:
         if ctx.engine is not None:
             ctx.engine.shutdown()
+
+
+def test_registered_tools_name_the_stores_own_zone(plugin, monkeypatch):
+    """#3280: both ways a host learns the tools say the same days."""
+    calls = []
+    monkeypatch.setitem(sys.modules, "hermes_time", SimpleNamespace(get_timezone=lambda: ZoneInfo("Asia/Bangkok")))
+    ctx = SimpleNamespace(context_engine_tool_handlers_receive_messages=True, engine=None,
+                          register_tool=lambda **call: calls.append(call["schema"]))
+    ctx.register_context_engine = lambda engine: setattr(ctx, "engine", engine)
+    plugin.register(ctx)
+    try:
+        assert "that day in Asia/Bangkok." in json.dumps(calls) and calls == ctx.engine.get_tool_schemas()
+    finally:
+        ctx.engine.shutdown()
 
 
 @pytest.mark.parametrize("enabled", [False, True])

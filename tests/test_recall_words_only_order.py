@@ -13,6 +13,7 @@ from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.mcp_reader import StoreReader
 from hermes_lcm.retrieval_core import fuse_candidates
+from hermes_lcm.rollup_periods import RollupCalendar
 from tests.test_adaptive_retrieval import _identity, _requirements
 from tests.test_lcm_recall import (  # noqa: F401 - recall_engine is a fixture
     CURRENT,
@@ -186,6 +187,13 @@ def test_a_summary_and_a_failed_look_at_the_event_date_say_when_they_were_stored
 @pytest.mark.parametrize("timestamp", [None, 0, 100, "soon", float("inf"), 1.8e12])
 def test_a_stored_time_that_is_no_date_gives_no_field(timestamp):
     assert tools._lcm_recall_stored_date({"timestamp": timestamp}) == {}
+    assert tools._lcm_recall_stored_date({"timestamp": timestamp}, RollupCalendar("Asia/Bangkok", True)) == {}
+
+
+def test_the_last_moment_of_utc_has_a_date_in_utc_only():
+    last = {"timestamp": 253_402_300_799}
+    assert tools._lcm_recall_stored_date(last) == {"stored": "9999-12-31"}
+    assert tools._lcm_recall_stored_date(last, RollupCalendar("Asia/Bangkok", True)) == {}
 
 
 @pytest.mark.parametrize("room, dated", [(0, 0), (23, 0), (24, 1), (49, 2), (999, 3)])
