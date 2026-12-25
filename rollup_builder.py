@@ -45,6 +45,8 @@ _NO_ANSWER = {escalation.SummaryOutcomeKind.FAILURE.name, escalation.SummaryOutc
 _AGGREGATE_SECOND_FORM_TOKENS = 4_000
 # A period's own text up to this size is stored without a call, as a small first-level source is (#605).
 _OWN_TEXT_MAX_TOKENS = 512
+# The second request of a day that has nothing but messages from shared summaries gives them cut to this size.
+_CUT_DAY_TOKENS = 4_000
 # A complete answer up to this size is stored even if it is not shorter than what the model was given.
 _ACCEPTED_ANSWER_TOKENS = 5_000
 _FRONTIER_WORK_LIMIT = 4_096
@@ -704,20 +706,19 @@ def day_text_messages(connection, config, scope, day, rollup_id, mark, calendar,
         return frozenset()  # Nothing can be proved, and no build would bring another text.
     nodes = {node for node, in connection.execute(
         "SELECT node_id FROM lcm_rollup_sources WHERE rollup_id = ?", (rollup_id,))}
-    first = ":".join((mark or "").removeprefix(CATCHUP_FINGERPRINT_PREFIX).split(":")[:2])
-    if not first.startswith("first:") or not nodes <= {source[0] for source in sources} or (
-            _mark(first, sources, nodes) != mark.removeprefix(CATCHUP_FINGERPRINT_PREFIX)):
+    mark = (mark or "").removeprefix(CATCHUP_FINGERPRINT_PREFIX)
+    if not nodes <= {source[0] for source in sources} or _mark(":".join(mark.split(":")[:2]), sources, nodes) != mark:
         return None
     return frozenset(message for node, *_, own in sources if node in nodes for message in own)
 
 
-def _own_day_text(dag, config, scope, sources, hermes_home):
+def _own_day_text(dag, config, scope, sources, hermes_home, limit):
     """The day's input with its own messages in place of each summary that also holds others.
 
     They read as in the input of a first-level summary. A tool call whose result came on another day is kept.
-    Such a summary is left out if its messages can't be read, or don't fit beside the rest into the length that one
-    first-level summary may read; ``lcm_recent`` names them beside the text.
-    Also returns the summaries in the input, and the day's own text, oldest first: None if something is missing in it.
+    Such a summary is left out if its messages can't be read or don't fit beside the rest into ``limit`` tokens. If the
+    day has nothing else, they are cut to it. Also returns the summaries that stand in the input uncut
+    (``lcm_recent`` names the messages of the others), and the day's own text, oldest first: None if it isn't complete.
     """
     from .engine import LeafPrepUnavailable, _serialize_leaf_input, restore_saved_media
     from .leaf_prep import _ROW_COLUMNS, _decode_row, _summary_input
@@ -750,7 +751,7 @@ def _own_day_text(dag, config, scope, sources, hermes_home):
         return not end or bool(content[end:].strip())
 
     parts = {node: f"[Summary node {node}]\n{header}\n{body}" for node, header, body, own in sources if not own}
-    whole, room = True, config.leaf_chunk_tokens - count_tokens("\n\n".join(parts.values()))
+    held, whole, room = set(parts), True, limit - count_tokens("\n\n".join(parts.values()))
     for node, header, body, own in sources:
         if own:
             rows, answered = _read_first(dag, lambda connection: read(connection, node, own))
@@ -775,7 +776,7 @@ def _own_day_text(dag, config, scope, sources, hermes_home):
             try:
                 body, clipped = _serialize_leaf_input(
                     messages, config=config, hermes_home=hermes_home, session_id=owner,
-                    externalize_write=False, saved_tool_payloads=saved,
+                    externalize_write=False, saved_tool_payloads=saved, budget_tokens=limit,
                 )
             except LeafPrepUnavailable:  # A long tool result without its saved file.
                 whole = False
@@ -786,9 +787,10 @@ def _own_day_text(dag, config, scope, sources, hermes_home):
                 continue
             room -= size
             whole = whole and not clipped
+            held |= set() if clipped else {node}
             parts[node] = f"[Summary node {node}]\n{header.partition('; whole ')[0]}\n{body}"
     texts = [parts[node] for node, *_ in sources if node in parts]
-    return "\n\n".join(texts), parts.keys(), "\n\n".join(reversed(texts)) if whole else None
+    return "\n\n".join(texts), held, "\n\n".join(reversed(texts)) if whole else None
 
 
 def _rollup_retry_policy(config):
@@ -875,14 +877,15 @@ def build_day(
         if attempt_cutoff is not None and token.source_fingerprint == park_key:
             store.park_refused(token, _PARK_REASON, park_key)
             return None
-        stored, stored_ids = fingerprint, source_ids
-        if any(own for *_, own in first_sources) and day_text_messages(
-                store.connection, config, scope, day, token.rollup_id, token.source_fingerprint, store.calendar) is not None:
-            # The text is right; unless a source changed, it stays with the summaries that it was made of.
+        stored, stored_ids, right = fingerprint, source_ids, True
+        if any(own for *_, own in first_sources):
+            # A text of the day alone stays with the summaries that it was made of, unless one of them changed.
             stored_ids = [node for node, in store.connection.execute(
                 "SELECT node_id FROM lcm_rollup_sources WHERE rollup_id = ?", (token.rollup_id,))]
             stored = _mark(fingerprint, first_sources, stored_ids)
-        if attempt_cutoff is not None and (restored := _restore_unchanged_rollup(
+            right = day_text_messages(
+                store.connection, config, scope, day, token.rollup_id, token.source_fingerprint, store.calendar) is not None
+        if attempt_cutoff is not None and right and (restored := _restore_unchanged_rollup(
             store, token, stored_ids, stored, max_tokens=max_tokens, **publication,
         )) is not False:
             return store.get_rollup("day", day.isoformat(), scope, **page) if restored else None
@@ -903,26 +906,30 @@ def build_day(
                 **options,
             )
 
-        summary = own_text = None
+        summary = None
         if any(own for *_, own in first_sources):
-            home, whole = hermes_home or str(Path(dag.db_path).parent), [source for source in first_sources if not source[3]]
+            def own_input(sources, limit=config.leaf_chunk_tokens):
+                return _own_day_text(dag, config, scope, sources, hermes_home or str(Path(dag.db_path).parent), limit)
+
+            whole = [source for source in first_sources if not source[3]]
+            alone, held, _ = own_input(whole)
             try:
-                text, nodes, own_text = _own_day_text(dag, config, scope, first_sources, home)
+                text, held, own_text = own_input(first_sources)
             except Exception:
-                logger.warning("LCM rollup day %s: own messages not readable", day, exc_info=True)
-                text, nodes, _ = _own_day_text(dag, config, scope, whole, home)
-            if len(nodes) > len(whole) > 0:
+                logger.warning("LCM rollup day %s: own messages not readable, using its summaries", day, exc_info=True)
+                text = alone
+            if text != alone:
                 try:
                     summary, token_count = summarize_day(text, own_text=own_text, one_try=True)
                 except escalation.LargeSummaryInputRejected as exc:  # Whatever else is raised ends the build.
-                    logger.info("LCM rollup day %s: no text with its own messages (%s), using its summaries", day, exc)
-                    text, nodes, _ = _own_day_text(dag, config, scope, whole, home)
-            if not nodes:
+                    logger.info("LCM rollup day %s: no text from its own messages (%s), using less of them", day, exc)
+                    text, held, _ = own_input(whole or first_sources, min(_CUT_DAY_TOKENS, config.leaf_chunk_tokens))
+            if not text:
                 store.defer_incomplete(token, f"incomplete: own messages of {day} not readable")
                 return None
-            source_ids, fingerprint = sorted(nodes), _mark(fingerprint, first_sources, nodes)
+            source_ids, fingerprint = sorted(held), _mark(fingerprint, first_sources, held)
         if summary is None:
-            summary, token_count = summarize_day(text, own_text=own_text)
+            summary, token_count = summarize_day(text)
         published = store.mark_ready(token, summary, token_count, source_ids, fingerprint, **publication)
         if not published and (publication or store.calendar.enabled or store.noted):
             return None

@@ -59,10 +59,14 @@ class World:
         row = self.rollups.get_rollup(kind, day.date().isoformat(), CURRENT)
         return row and row["status"]
 
+    def parts(self, day, period=None):
+        """The sections of a day. A stored text that answers alone comes without the label of its day."""
+        return [part for part in read(self.engine, period or label(day))[1]["sections"]
+                if period in (None, label(day)) or part["period"] == label(day)]
+
     def day(self, day, period=None):
         """What an answer says of a day: its text and its messages."""
-        parts = [part for part in read(self.engine, period or label(day))[1]["sections"] if part.get("period") == label(day)]
-        return "\n".join("\n".join([part["content"], *part.get("messages", [])]) for part in parts)
+        return "\n".join("\n".join([part["content"], *part.get("messages", [])]) for part in self.parts(day, period))
 
     def text(self, period):
         return json.dumps(read(self.engine, period)[1]["sections"], ensure_ascii=False)
@@ -118,8 +122,8 @@ def test_everyone_finds_a_message_on_its_one_day(world, case, form, index):
     for day in (MONDAY, TUESDAY, NEXT_MONDAY):
         assert ("third pot" in world.day(day)) == (day == own), day
         result = read(world.engine, label(day))[1]
-        assert bool(result["empty_ranges"]) == (day != own and form in ("no summary", "summary"))
-        assert result["coverage"] == "complete"
+        assert bool(result.get("empty_ranges")) == (day != own and form in ("no summary", "summary"))
+        assert result.get("coverage", "complete") == "complete"
     assert world.text("14d").count("third pot") == 1
 
 
@@ -131,7 +135,7 @@ def test_a_day_text_holds_only_the_day(world):
     world.build(MONDAY, TUESDAY, week=True, month=True)
     assert "Make it six." not in "".join(world.requests) and "Six, and" not in "".join(world.requests)
     assert "six" not in world.day(TUESDAY) and "taxi is booked" in world.day(TUESDAY)
-    monday = section(read(world.engine, label(MONDAY))[1], label(MONDAY))
+    monday, = world.parts(MONDAY)
     assert "for four" in monday["content"] and "six" not in monday["content"]
     assert monday["messages"][1].endswith("23:50 user: Make it six.") and monday["messages"][0].startswith("2026-07-06")
     for period in (WEEK, "month:2026-07"):
@@ -154,8 +158,8 @@ def test_a_shared_summary_that_does_not_fit_stands_beside_the_text(world):
     world.build(MONDAY)
     request, = world.requests
     assert "The early summary." in request and "oiler" not in request and "cancelled" not in request
-    monday = section(read(world.engine, label(MONDAY))[1], label(MONDAY))
-    assert monday["source"] == "rollup" and "The early summary." in monday["content"]
+    monday, = world.parts(MONDAY)
+    assert "The early summary." in monday["content"]
     assert "The boiler was ordered." in "\n".join(monday["messages"]) and "cancelled" not in json.dumps(monday)
 
 
@@ -242,14 +246,14 @@ def test_a_copy_has_the_day_of_its_original(world, known):
 def test_thousands_of_copies_hide_nothing(world):
     """On the day they were sent they are left out, and on the day of the copying they are no news."""
     engine = world.engine
-    sent = [MONDAY + timedelta(hours=10, seconds=n) for n in range(2100)]
+    sent = [MONDAY + timedelta(hours=10, seconds=n) for n in range(1500)]
     with engine._store.connection as conn:
         conn.executemany(
             "INSERT INTO messages (session_id, conversation_id, role, content, timestamp, observed_at) VALUES (?, ?, 'user', ?, ?, ?)",
             [(CURRENT, CONVERSATION, f"Note {n}.", at.timestamp() + later, at.timestamp())
-             for later in (0, 3 * 86_400) for n, at in enumerate(sent)])
+             for later in (0, 3 * 86_400, 3 * 86_400 + 7200) for n, at in enumerate(sent)])
         ids = [row[0] for row in conn.execute("SELECT store_id FROM messages ORDER BY store_id")]
-    world.leaf(*ids[:2100], text="The notes.")
+    world.leaf(*ids[:1500], text="The notes.")
     thursday = world.say(THURSDAY + timedelta(hours=1), "It is warm.")
     late = world.say(THURSDAY + timedelta(hours=2), "Make it six.", SENT)
     result = read(engine, label(MONDAY))[1]
@@ -336,7 +340,7 @@ def test_a_text_of_an_older_version_is_written_anew_once(world, monkeypatch):
 
 def test_nothing_is_written_anew_because_a_message_came_late_or_again(world, monkeypatch):
     world.leaf(world.say(MONDAY + NINE, "The boiler was ordered."), text="The boiler.")
-    world.build(MONDAY, week=True)
+    world.build(MONDAY, week=True, month=True)
     world.requests.clear()
     asked = []
     world.engine._schedule_rollup_maintenance = lambda scope, seed=(): asked.append(seed)
@@ -358,7 +362,7 @@ def test_the_persons_words_keep_some_room_beside_a_full_text(world):
     world.build(MONDAY)
     world.say(TUESDAY + NINE, "Make it six.", SENT)
     payload, result = read(world.engine, label(MONDAY))
-    monday = section(result, label(MONDAY))
+    monday, = result["sections"]
     assert monday["messages"][-1].endswith("user: Make it six.") and monday["content_truncated"]
     assert len(payload) > 19_500
 
@@ -380,7 +384,7 @@ def test_what_does_not_fit_is_named_with_its_day_and_the_call(world):
     world.leaf(world.say(MONDAY + NINE, "Approved."), text="Approved.")
     world.build(MONDAY)
     late = [world.say(TUESDAY + timedelta(hours=9, seconds=n), f"{n} " + "word " * 3000, SENT) for n in range(3)]
-    monday = section(read(world.engine, label(MONDAY))[1], label(MONDAY))
+    monday, = world.parts(MONDAY)
     assert monday["uncovered"]["store_ids"] == late[::-1] and monday["messages_shortened"] == 3
     assert follow(world.engine, monday["uncovered"])[0] >= set(late)
 

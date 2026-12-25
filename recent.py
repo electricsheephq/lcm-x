@@ -743,6 +743,7 @@ def _rollup_for_interval(conn, scope, kind, start, end, days, calendar=UTC_CALEN
 def _text_messages(conn, config, scope, day, calendar):
     """The messages of the day that its stored text holds; None if the text holds another day's words."""
     sources, mark = day.sources, str(day.rollup["source_fingerprint"] or "")
+    config = resolve_first_level(conn, config)
     first = mark.removeprefix(CATCHUP_FINGERPRINT_PREFIX).startswith("first:")
     if not (first or config.rollup_from_first_level):  # Made of whole summaries, and this store builds no other.
         return sources.covered_ids.union(sources.other_source_ids, (pair[0] for pair in sources.mixed))
@@ -961,8 +962,7 @@ def _request_recent_seeds(engine, scope, days, calendar=UTC_CALENDAR):
         ("day", calendar.day(day.start).isoformat()) for day in days
         if day.miss in {"absent", "stale", "failed", "time_zone", "other_day"}
         and not day.sources.uncertain
-        and (day.miss == "other_day" or day.sources.mixed
-             or any(node.session_id == scope for node in day.sources.nodes))
+        and (day.miss == "other_day" or any(node.session_id == scope for node in day.sources.nodes) or day.sources.mixed)
     )[:_MAX_SEEDS]
     if not seed:
         return
@@ -1068,11 +1068,10 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                 legacy = json.loads(legacy_bytes)
                 legacy_sections = legacy["sections"]
                 queries = _RecentDayQueries(conn, deadline)
-                sessions, chain_complete, own, config, span = (), True, None, None, None
+                sessions, chain_complete, own, span = (), True, None, None
                 if event_time_dates:
                     sessions, chain_complete = _snapshot_raw_sessions(conn, family, engine)
                     own = own_times(conn, calendar, str(conversation_id or ""), sessions)
-                    config = resolve_first_level(conn, engine._config)
                     first_day, last_day = (calendar.bounds("day", calendar.day(at)) for at in (
                         window.start, window.end - timedelta(microseconds=1)))
                     window_span = first_day[0].timestamp(), last_day[1].timestamp()
@@ -1094,7 +1093,7 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                             else:
                                 day = _probe_recent_day(
                                     queries, family, max(window.start, start), min(now, end),
-                                    end <= now, enabled, family_known, own, calendar, config, span,
+                                    end <= now, enabled, family_known, own, calendar, engine._config, span,
                                 )
                             if mismatch:
                                 day.miss = "time_zone"
