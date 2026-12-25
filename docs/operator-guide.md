@@ -1115,11 +1115,11 @@ rollup spend guard and a 60-minute cooldown per row. With the default
 maintenance runs additional bounded passes for the remaining closed days and
 the eligible early retries. It requests another pass only while the rollup
 spend guard has more calls left than twice the larger of the calls this pass
-spent and the builds-per-pass setting; an unlimited guard always allows it. After
-a build whose calls all failed because no model answered, it requests none. A
+spent and the builds-per-pass setting; an unlimited guard always allows it. A
 positive guard budget of at most twice the builds-per-pass setting therefore
 allows no follow-up pass, and above that the number of follow-ups depends on
-the calls each pass spends. A follow-up pass makes a summary call only while the guard has more calls left than twice the builds-per-pass setting; a build it interrupts for that reason is not stored, is logged as "LCM rollup not stored: continuation spend reserve reached", and stays stale for a later pass. A first pass that runs out of time before it builds
+the calls each pass spends. After a build whose calls all failed because no model
+answered, a pass requests no other one. A follow-up pass makes a summary call only while the guard has more calls left than twice the builds-per-pass setting; a build it interrupts for that reason is not stored, is logged as "LCM rollup not stored: continuation spend reserve reached", and stays stale for a later pass. A first pass that runs out of time before it builds
 anything is retried once, and a follow-up pass that makes no progress ends the
 chain. Where rollups are not built from first-level summaries, a pass that
 stops with only weeks and months left, other than early retries, requests no
@@ -1325,9 +1325,9 @@ the older text stays readable.
 then that limit applies to all of them. A compaction keeps its 120 seconds. Exactly 120
 in the Hermes profile counts as not set, because older Hermes versions often saved that
 default into it. To get 120 seconds for all calls, set `LCM_SUMMARY_TIMEOUT_MS=120000`.
-With a model that writes 25 to 40 tokens a second, for example a local one, that is too
-few for the weeks of a busy chat, and at 25 to 30 tokens a second for most days of a
-very busy one; they then stay without a text. A still slower model may need more than
+With a model that writes 25 to 40 tokens a second, for example a local one, that can be
+too few for the weeks of a busy chat, and at 25 to 30 tokens a second also for most days
+of a very busy one; they then stay without a text. A still slower model may need more than
 the default. A build makes a second
 call when the first one fails, and each fallback model adds two more. The second call
 asks for a shorter text. For a week or month built from first-level summaries that is at
@@ -1347,9 +1347,9 @@ longer when Hermes falls back to
 another provider inside the same call, when an answer keeps streaming, or when an answer
 is too long and is summarised again. On some routes Hermes sets no upper limit of its own. With a
 fallback model, a hanging week, month or first-level day can outlive its claim of 25
-minutes, and with two of them any day can. With one model that takes a limit of your own
-above 500 seconds. Another process may then take the period over, and the late text is
-dropped.
+minutes, and with two of them any day can. With one model it takes a limit of your own:
+above 500 seconds for a first-level day, above 750 for the others. Another process may
+then take the period over, and the late text is dropped.
 
 **Who waits for a build.** A build holds no database lock during a call, and a
 compaction does not wait for it as long as the model takes both requests at once.
