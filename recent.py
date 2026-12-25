@@ -563,6 +563,7 @@ class _DayRead:
     lead: int | None = None
     replay_uncertain: bool = False
     cut: bool = False  # The check by message time did not finish for this day.
+    late: tuple[tuple[int, float], ...] = ()  # Sent on this day and stored later, in one of its summaries.
 
     @property
     def has_content(self) -> bool:
@@ -753,11 +754,15 @@ def _guard_recent_day(conn, day, family, sessions, chain_complete, conversation_
                       calendar=UTC_CALENDAR):
     if day.has_content:
         replay = mixed_day_replays(
-            conn, sessions, day.start.timestamp(), day.end.timestamp(), day.sources.other_source_ids,
+            conn, sessions, day.start.timestamp(), day.end.timestamp(), (),
             sample=_DAY_SAMPLE, conversation_id=conversation_id, check_deadline=conn.check_deadline,
             observed_rows=observed_rows, calendar=calendar,
         )
         conn.check_deadline()
+        # The day's summaries hold these messages; its stored text, made of the messages stored on the day, does not.
+        held = day.sources.other_source_ids
+        day.late = tuple(pair for pair in replay.uncovered if pair[0] in held)
+        replay = replace(replay, uncovered=tuple(pair for pair in replay.uncovered if pair[0] not in held))
         replay_uncertain = not chain_complete or replay.proof == "uncertain"
         proof = day.raw.proof
         if replay_uncertain:
@@ -838,6 +843,35 @@ def _rollup_interval(row, calendar):
 def _rollup_has_full_coverage(days, scope):
     return all(day.raw.proof == "exact" and not day.raw.uncovered
                and not day.has_other_session(scope) for day in days)
+
+
+def _stored_text_coverage(days, end):
+    """What a stored text of these days does not hold: a late message is in it only if it was stored before the end."""
+    proof = next((level for level in ("uncertain", "sampled") if any(day.raw.proof == level for day in days)), "exact")
+    late = [pair for day in days for pair in day.late if pair[1] >= end.timestamp()]
+    pairs = [*late, *(pair for day in days for pair in day.raw.uncovered)]
+    pairs.sort(key=lambda pair: (pair[1], pair[0]), reverse=True)
+    return DayCoverage(frozenset(), tuple(pairs), proof), bool(late)
+
+
+def _name_late_messages(conn, legacy, legacy_bytes, days, event_time_dates, calendar):
+    """Name the late messages beside the stored texts of a stored-section answer; without any, keep its bytes."""
+    named = False
+    for section in legacy["sections"]:
+        if section["kind"] != "rollup":
+            continue
+        start, end = _rollup_interval(section, calendar)
+        raw, late = _stored_text_coverage([day for day in days if start <= day.start < end], end)
+        if not late:
+            continue
+        named = True
+        section["uncovered"] = _format_uncovered(raw)
+        if raw.proof != "exact":
+            section["coverage_proof"] = raw.proof
+        rest = _RecentSection(start, end, section, [], [], raw.uncovered)
+        _recent_load_rest(conn, [rest], event_time_dates)
+        section["uncovered"].update(rest.load_rest or {})
+    return _shorten_legacy(legacy) if named else legacy_bytes
 
 
 def _day_count(calendar, start, end):
@@ -1030,6 +1064,8 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                         write_probes_complete = True
                         if event_time_dates:
                             _guard_recent_days(queries, days, family, engine, conversation_id, calendar)
+                            legacy_bytes = _name_late_messages(
+                                queries, legacy, legacy_bytes, days, event_time_dates, calendar)
                         queries.check_deadline()
                         floor = len(legacy_bytes) <= _tools._LCM_RECENT_MAX_RESPONSE_CHARS and _use_legacy_floor(
                             queries, legacy, frontier_count, rollups, days, now, scope, enabled, count > visits, calendar,
@@ -1122,7 +1158,10 @@ def _recent_incomplete(window, days, newest, count, failure, *, rollups=False):
 
 def _lead_legacy(payload, sentence):
     """Put the sentence before a stored-section answer and shorten its text to fit."""
-    result = lead_with_incomplete(json.loads(payload), sentence)
+    return _shorten_legacy(lead_with_incomplete(json.loads(payload), sentence))
+
+
+def _shorten_legacy(result):
     for section in reversed(result["sections"]):
         excess = len(_encode_recent(result)) - result["char_limit"]
         if excess <= 0:
@@ -1305,13 +1344,14 @@ def _summary_parts(days, label):
 def _rollup_section(day, scope, label):
     fields = _recent_rollup_sections([day.rollup])[0]
     content = fields.pop("content")
-    fields.update(period=label, source="rollup", omitted=max(0, len(day.raw.uncovered) - _RAW_HANDLES))
-    if day.raw.proof != "exact":
-        fields["coverage_proof"] = day.raw.proof
-    if day.raw.uncovered:
-        fields["uncovered"] = _format_uncovered(day.raw)
+    raw, _ = _stored_text_coverage([day], day.end)
+    fields.update(period=label, source="rollup", omitted=max(0, len(raw.uncovered) - _RAW_HANDLES))
+    if raw.proof != "exact":
+        fields["coverage_proof"] = raw.proof
+    if raw.uncovered:
+        fields["uncovered"] = _format_uncovered(raw)
     nodes = [(scope, day.lead)] if day.lead is not None else []
-    return _RecentSection(day.start, day.end, fields, [content], nodes, day.raw.uncovered)
+    return _RecentSection(day.start, day.end, fields, [content], nodes, raw.uncovered)
 
 
 def _compose_sections(days, window, scope):
@@ -1448,7 +1488,7 @@ def _coarsen_recent(conn, window, now, days, legacy_sections, scope, enabled,
             if rollup is None:
                 continue
             label = _period_label(kind, calendar.day(start))
-            aggregate = _DayRead(start, end, DaySources((), frozenset()), DayCoverage(frozenset(), (), "exact"),
+            aggregate = _DayRead(start, end, DaySources((), frozenset()), _stored_text_coverage(included, end)[0],
                                  rollup, miss, lead)
             replacement = _rollup_section(aggregate, scope, label)
             replacement.nodes.extend(key for section in daily if start <= section.start < end

@@ -188,7 +188,9 @@ conversation ID. Other rows use stored time. For days with content, a row
 counts as a replay of a day when its trusted host time falls in that day and
 it was stored at least five minutes (300 seconds) after the day ended.
 The reader lists these rows as handles with their stored timestamps unless a
-summary for that day already represents them.
+summary for that day, shown in the answer, already represents them. The stored
+text of a day, week or month is made of the messages stored in it, so a message
+sent in it and stored after it is listed beside that text.
 A replay stored less than five minutes into the next day is listed only on its
 stored day when the event day already has content. A live row seen before
 midnight and stored at least five minutes after midnight (a long turn) is
@@ -204,7 +206,7 @@ stored-time content already found.
 A deadline during the stored-time pass reports `deadline` in `incomplete_reasons`,
 and dates already read but not yet event-checked read `uncertain`. A deadline
 during the event-time checks reports `uncertain` only.
-A complete legacy response retains its bytes.
+A complete legacy response retains its bytes, unless such a message has to be named.
 A composed response also carries the legacy rollup sections unchanged (with `kind`,
 `period_kind` and `period_start` instead of `period` and `source`). When a
 composed section serves the same ready rollup, for example with an uncovered tail,

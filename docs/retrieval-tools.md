@@ -751,7 +751,9 @@ blank conversation ID. Other rows use stored time. For days with content, a
 row counts as a replay of a day when its trusted host time falls in that day
 and it was stored at least five minutes (300 seconds) after the day ended.
 The reader lists these rows as uncovered handles with their stored timestamps
-unless a summary for that day already represents them.
+unless a summary for that day, shown in the answer, already represents them.
+The stored text of a day, week or month is made of the messages stored in it, so
+a message sent in it and stored after it is listed beside that text.
 A replay stored less than five minutes into the next day is listed only on its
 stored day when the event day already has content. A live row seen before
 midnight and stored at least five minutes after midnight (a long turn) is
