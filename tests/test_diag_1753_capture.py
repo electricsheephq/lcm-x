@@ -16,14 +16,20 @@ def test_failure_capture(tmp_path, mode):
 import logging
 import pytest
 
+@pytest.fixture
+def own_patch():
+    # The test's own monkeypatch must start, and so end, inside the fixtures of conftest.py.
+    with pytest.MonkeyPatch.context() as patch:
+        yield patch
+
 @pytest.fixture(autouse=True)
-def inject(request, monkeypatch):
+def inject(request, own_patch):
     from hermes_lcm.store import MessageStore
     module = request.module
     turn = module.turn
     def planted(history, text):
         turn(history, text + "SYNTHETIC_1753_CONTENT_SENTINEL" if text == "before-one" else text)
-    monkeypatch.setattr(module, "turn", planted)
+    own_patch.setattr(module, "turn", planted)
     original = MessageStore._append_protected_batch
     def append(self, *args, **kwargs):
         messages = args[1] if len(args) > 1 else kwargs["messages"]
@@ -37,7 +43,7 @@ def inject(request, monkeypatch):
             with self.connection:
                 self.connection.executemany("DELETE FROM messages WHERE store_id = ?", [(i,) for i in ids])
         return ids
-    monkeypatch.setattr(MessageStore, "_append_protected_batch", append)
+    own_patch.setattr(MessageStore, "_append_protected_batch", append)
     yield
     if MODE == "fail":
         logging.getLogger("hermes_lcm").error("SYNTHETIC_1753_CONTENT_SENTINEL")
