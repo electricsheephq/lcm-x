@@ -223,6 +223,7 @@ from .message_content import (
     canonical_value,
     decode_canonical_content,
     normalize_content_value,
+    own_letters,
     stored_text_content_for_pattern_matching,
     text_content_for_pattern_matching,
 )
@@ -7436,7 +7437,7 @@ class LCMEngine(
                 if answer is None:
                     raise
                 return json.dumps({"error": answer})
-            return canonical_text(result)
+            return own_letters(canonical_text(result))
         return json.dumps({"error": f"Unknown LCM tool: {name}"})
 
     def resolve_message_key(self, key: str) -> str | None:
@@ -12479,9 +12480,11 @@ class LCMEngine(
             merge_key = (self._store.db_path, self._conversation_id)
             if leaf_prep._LEAF_PREP.has_cached_merge(*merge_key):
                 try:
-                    prepared = leaf_prep._LEAF_PREP.matching_merge(
-                        *merge_key, nodes, self._summary_frontier_nodes(), self._config,
-                    )
+                    frontier = self._summary_frontier_nodes()
+                    prepared = leaf_prep._LEAF_PREP.matching_merge(*merge_key, nodes, frontier, self._config)
+                    if (prepared is not None and self._config.depth_target_ratio > 0
+                            and not leaf_prep.oldest_of_their_depth(prepared, frontier)):
+                        prepared = None  # #3439: left for later
                 except Exception as exc:
                     if lookup_stop_reason and _is_sqlite_locked_error(exc):
                         raise SweepBudgetExhausted(reason=lookup_stop_reason) from exc
@@ -12678,6 +12681,11 @@ class LCMEngine(
     def _select_threshold_sweep_condensation_group(self) -> List[SummaryNode]:
         return self._select_sweep_condensation_group(self._summary_frontier_nodes())
 
+    def _prepared_sweep_condensation_group(self) -> List[SummaryNode]:
+        """#3439: the sources of a prepared merge at any depth, not only at the depth that is next in line."""
+        return leaf_prep._LEAF_PREP.prepared_group(
+            self._store.db_path, self._conversation_id, self._summary_frontier_nodes(), self._config)
+
     def _select_sweep_condensation_group(self, frontier: List[SummaryNode]) -> List[SummaryNode]:
         """Prefer the shallowest routine depth (heaviest under prefix pressure), then bounded pressure condensation."""
         frontier = [node for node in frontier if not is_cover_note(node.summary)]
@@ -12761,6 +12769,7 @@ class LCMEngine(
         on_stored: Callable[[int, int], None] | None = None,
         on_cached_merge: Callable[[], None] | None = None,
         cached_only: bool = False,
+        any_depth: bool = False,
         count_as_progress: bool = True,
         allow_prepared: bool = True,
     ) -> tuple[int, str]:
@@ -12796,7 +12805,8 @@ class LCMEngine(
             if not cached and stop_at_entry:
                 return passes, stop_at_entry
             try:
-                group = self._select_threshold_sweep_condensation_group()
+                group = (any_depth and self._prepared_sweep_condensation_group()
+                         or self._select_threshold_sweep_condensation_group())
                 if not group:
                     reason = stop_without_group() if cached else ""
                     return passes, reason or "no_same_depth_condensation_group"

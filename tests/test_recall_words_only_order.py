@@ -139,11 +139,15 @@ def test_the_stored_dates_are_all_that_changes_and_stay_under_the_size_limit(fro
     monkeypatch.setattr(tools, "_LCM_RECALL_RESPONSE_CHAR_CAP", 9_999)  # the answer prints it: keep four digits
     args = {"query": QUESTION, "detail": detail}
     plain = tools.lcm_recall(args, engine=frozen)
-    full = len(frozen.handle_tool_call("lcm_recall", args))
+
+    def counted(answer):  # snippets count a \uXXXX code for a letter that is sent as itself
+        return len(json.dumps(json.loads(answer), ensure_ascii=detail == "snippets"))
+
+    full = counted(frozen.handle_tool_call("lcm_recall", args))
     for cap in (full, full - 1, full - 100, len(plain)):
         monkeypatch.setattr(tools, "_LCM_RECALL_RESPONSE_CHAR_CAP", cap)
         own = frozen.handle_tool_call("lcm_recall", args)
-        assert len(own) <= cap and own.count('"stored"') == 8 - (full - cap + 23) // 24
+        assert len(own) <= counted(own) <= cap and own.count('"stored"') == 8 - (full - cap + 23) // 24
         assert json.loads(bare(own))["hits"] == json.loads(plain)["hits"]
 
 
