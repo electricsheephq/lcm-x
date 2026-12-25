@@ -143,6 +143,10 @@ _THRESHOLD_FULL_SWEEP_PARTIAL_STOP_REASONS = frozenset({
     "source_wrong_depth",
     "source_already_claimed",
 })
+# #3439: a pass that takes prepared merges only still reports that storing one failed.
+_CACHED_MERGE_FAILURES = frozenset({
+    "condensation_error", "source_missing", "source_wrong_depth", "source_already_claimed", "shutdown",
+})
 
 
 def _has_embedded_payload_marker(content):
@@ -4083,6 +4087,7 @@ class CompactionMixin:
                                    force: bool = False,
                                    recovery_attempt: bool = False) -> tuple[Literal["next", "return"], Optional[List[Dict[str, Any]]]]:
         """Prepare sweep views, budget and pass limits, or take the free exit."""
+        leaf_prep.restore(self)  # the end of another chat's engine empties the memory for the whole database
         # #651: an automatic threshold pass that stores no leaf is a no-progress
         # candidate; compress() arms the hold if neither rows nor tokens fell.
         self._no_progress_candidate = bool(
@@ -5147,9 +5152,11 @@ class CompactionMixin:
                         condensation_reason == "time_budget_exhausted"
                         or (not state.condensation_passes and condensation_reason == "summary_prefix_target_reached")
                     )
-                    if cached_only:
-                        state.sweep_stop_reason = (
-                            "depth_target_reached" if self._depth_target_reached(state) else "prepared_leaves_promoted")
+                    target_reached = self._depth_target_reached(state)
+                    if target_reached:  # also by merges that were stored before the leaves were counted
+                        self._last_threshold_full_sweep["depth_target_met"] = True
+                    if cached_only and condensation_reason not in _CACHED_MERGE_FAILURES:
+                        state.sweep_stop_reason = "depth_target_reached" if target_reached else "prepared_leaves_promoted"
                     elif not preserve_depth_stop:
                         state.sweep_stop_reason = condensation_reason
             else:

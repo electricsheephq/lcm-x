@@ -5806,6 +5806,7 @@ class LCMEngine(
                 self._cold_compress_binding = False
             self._on_session_start_unlocked(session_id, **kwargs)
             self._pending_host_session_id = ""
+            leaf_prep.restore(self)
             if not self._cold_compress_binding:
                 self._enqueue_host_row_recovery(session_id, kwargs)
                 self._enqueue_unended_catchup(session_id, kwargs)
