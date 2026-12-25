@@ -9,6 +9,7 @@ the sweep-on and the non-exit cells are pinned to their v0.24.9-rc1 bytes."""
 
 from __future__ import annotations
 
+from tests.old_form import old_form
 import hashlib
 import json
 import re
@@ -120,7 +121,7 @@ def _digest(engine, outputs: list) -> str:
     """The returned lists and the stored nodes (depth, sources, summary): the bytes a pin compares."""
     nodes = [(node.depth, list(node.source_ids), node.summary)
              for node in engine._dag.get_session_nodes("S", limit=100_000)]
-    payload = {"outputs": outputs, "nodes": nodes, "status": [engine._last_compression_status,
+    payload = {"outputs": [old_form(rows) for rows in outputs], "nodes": nodes, "status": [engine._last_compression_status,
                                                               engine._last_compression_noop_reason]}
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
 

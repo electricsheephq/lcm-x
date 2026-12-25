@@ -24,6 +24,7 @@ from tests.test_issue_1286_cleanup_rewrite_proof import (
     _stub_summarizer as _rekey_summarizer,
     _turns,
 )
+from tests.old_joined_row import old_joined_rows  # noqa: F401  (a fixture, asked for by name)
 
 
 @pytest.fixture
@@ -244,6 +245,7 @@ def test_refused_cleanup_only_pass_keeps_the_ingested_input(committed_host):
     assert resumed_descriptors is descriptors
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 def test_refused_stub_first_pass_leaves_the_accepted_proof(host_for, caplog):  # noqa: F811
     host = host_for("carrier")
     committed_session(host, "carrier")
