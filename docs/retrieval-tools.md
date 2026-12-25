@@ -274,8 +274,12 @@ instead of 9.
 On 137 messages that ask for no time, 274 answers with the sentence stayed within the limits for wrong, outdated and
 harmful answers that were set beforehand, against 274 without it; that was in UTC days and with `look`.
 
-`lcm_recent` knows what was said and done on a day, not what is planned for it. In a new chat it finds nothing of earlier
-chats, with or without the sentence; the measurements were made in one chat that runs on. Real chats and other models haven't been measured. A local day is the day of the time zone that the store has
+`lcm_recent` knows what was said and done on a day, not what is planned for it. Asked "what's on today?" and the like, the
+agent named the plan in 23 of 42 answers with the sentence and in 21 of 42 without it. Once the plan was out of view, it
+missed it mostly in both: 10 and 7 of 28 named it.
+
+In a new chat `lcm_recent` finds nothing of earlier chats, with or without the sentence; the measurements were made in one
+chat that runs on. Real chats and other models haven't been measured. A local day is the day of the time zone that the store has
 noted: Hermes' `timezone`, otherwise the machine's. On a server in another zone it is the server's.
 
 It is left out when `LCM_DISABLED_TOOLS` names `lcm_recent`. A chat keeps the text it began with until Hermes builds
