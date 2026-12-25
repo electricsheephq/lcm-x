@@ -271,11 +271,14 @@ def test_a_linked_database_and_a_write_that_a_crash_cut_off(tmp_path):
         prep_file.save(link, "c", [], [merge])
         path = prep_file._file(link, "c")
         assert path.exists() and path == prep_file._file(real, "c") and path.parent.parent == real.parent
-        old, new = path.with_suffix(".1.tmp"), path.with_suffix(".2.tmp")
-        old.write_text("half"), new.write_text("half")
-        os.utime(old, (1, 1))
+        old, new, foreign = (path.with_suffix(f".{name}.tmp") for name in ("1", "2", "notes"))
+        for file in (old, new, foreign):
+            file.write_text("half")
+        os.utime(old, (1, 1)), os.utime(foreign, (1, 1))
         prep_file.load(link, "c")
         assert not old.exists() and new.exists()  # another process may just be writing the new one
+        assert foreign.exists()
+        foreign.unlink()
         prep_file._purge(connection, "SELECT ?", ("S",))
         assert not list(path.parent.iterdir())
 
@@ -444,6 +447,55 @@ def test_what_could_not_be_saved_stays_and_is_saved_later(prepared, monkeypatch)
         prep.save_changed()
     prep.save_changed()
     assert replace is os.replace and _state(restart(engine, monkeypatch)) == engine_state
+
+
+@pytest.mark.parametrize("unsaved", [False, True])
+def test_a_chat_whose_merges_left_the_memory_reads_its_file_again(prepared, unsaved):
+    """The 65th chat with merges pushes the oldest one out. What this one has used or refused meanwhile stays gone."""
+    ready, _ = prepared
+    engine, _ = ready()
+    prep, key = leaf_prep._LEAF_PREP, (str(engine._store.db_path), "conv")
+    with prep._condition:
+        del prep._cache[key]
+        prep._changed[key] = True
+    prep.save_changed()
+    leaf_prep.restore(engine)
+    _, merges = _state(engine)
+    with prep._condition:
+        if unsaved:
+            del prep._merges[key][merges[0].source_ids]
+            prep._changed[key] = True
+        for number in range(64):
+            prep._touch_merge_state_locked((key[0], f"chat {number}"))
+    assert merges and _state(engine) == ([], [])
+    leaf_prep.restore(engine)
+    assert _state(engine) == ([], [] if unsaved else merges)
+
+
+def test_a_file_is_read_after_the_write_that_has_begun(prepared, monkeypatch):
+    """A leaf is refused, and the chat leaves the memory while the file still holds the old state."""
+    ready, _ = prepared
+    engine, _ = ready()
+    prep, key, save = leaf_prep._LEAF_PREP, (str(engine._store.db_path), "conv"), prep_file.save
+    leaves, _ = _state(engine)
+    readers = []
+
+    def slow(*args):
+        with prep._condition:  # the mark is gone, the file is not written yet
+            prep._make_room_locked((key[0], "another"))
+        readers.append(threading.Thread(target=leaf_prep.restore, args=(engine,)))
+        readers[0].start()
+        readers[0].join(0.5)
+        return save(*args)
+
+    monkeypatch.setattr(leaf_prep, "_LEAVES_PER_PROCESS", 1)
+    monkeypatch.setattr(prep_file, "save", slow)
+    with prep._condition:
+        prep._remove_locked(key, leaves[4:], "fence_conflict")
+    prep.save_changed()
+    monkeypatch.setattr(prep_file, "save", save)
+    readers[0].join(10)
+    assert _state(engine)[0] == leaves[:4]
 
 
 def test_no_file_without_preparation(sweep, provider):

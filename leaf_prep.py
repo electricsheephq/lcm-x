@@ -589,7 +589,10 @@ class _LeafPrep:
         self._merge_recency[key] = None
         self._merge_recency.move_to_end(key)
         if len(self._merge_recency) > _MERGE_CONVERSATIONS_PER_PROCESS:
-            self._drop_merge_state_locked(next(iter(self._merge_recency)))
+            oldest = next(iter(self._merge_recency))
+            self._drop_merge_state_locked(oldest)
+            if oldest not in self._changed:  # a file behind the memory still holds what was used or refused
+                self._restored.discard(oldest)  # it is read again when nothing of this chat is in the memory
 
     def _remove_empty_merges_locked(self, key: tuple) -> None:
         del self._merges[key]
@@ -1811,7 +1814,8 @@ def restore(engine) -> bool:
     if not _LEAF_PREP.restore_once((db_path, conversation_id)):
         return True
     try:
-        saved_leaves, saved_merges = prep_file.load(db_path, conversation_id)
+        with _LEAF_PREP._files:  # a write that has begun ends first, or what it takes out would come back
+            saved_leaves, saved_merges = prep_file.load(db_path, conversation_id)
     except OSError as exc:
         logger.warning("LCM could not read its prepared summaries: %s", type(exc).__name__)
         with _LEAF_PREP._condition:  # the next turn looks again
