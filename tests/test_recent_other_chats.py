@@ -353,6 +353,26 @@ def test_a_ready_day_text_is_used(chats, monkeypatch):
     assert "The day text about herons." in content and "a plain summary" not in content
 
 
+@pytest.mark.parametrize("period", ["7d", "date"])
+def test_a_message_stored_after_its_day_stands_beside_the_day_text(chats, period):
+    """The summary holds it, the day text doesn't: that is made of the messages stored on the day."""
+    from hermes_lcm import rollup_builder
+
+    chats.engine._store._ensure_identity_anchor_schema()
+    day = NOON - timedelta(days=3)
+    ids = chats.say("old", "rawone", "rawtwo", at=day)
+    (late,) = chats.say("old", "a late word", at=day + timedelta(hours=1), stored=day + timedelta(hours=14))
+    ids += [late, *chats.say("old", "the next day", at=day + timedelta(hours=15))]
+    chats.engine._dag.add_node(SummaryNode(
+        session_id="old", summary="a summary over midnight", source_ids=ids, source_type="messages", depth=0, token_count=9,
+        source_token_count=90, created_at=day.timestamp() + 54_100, earliest_at=day.timestamp(), latest_at=day.timestamp() + 54_000))
+    for _ in range(6):
+        rollup_builder.run_rollup_maintenance(chats.engine._dag, chats.config, "old")
+    chats.start()
+    content = chats.ask(f"date:{day.date()}" if period == "date" else period)["other_chats"][0]["content"]
+    assert "[USER]: rawone" in content and f"#{late} user: a late word" in content and "a summary over midnight" not in content
+
+
 def test_the_last_finished_session_shows_the_words_no_summary_has(chats):
     chats.start("first", **WINDOW)
     ids = chats.say("first", "rawone", "rawtwo", **WINDOW)

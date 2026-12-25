@@ -2088,7 +2088,7 @@ def _chat_entry(rows):
 
 def _read_chat_text(conn, chat, parts, window, now, family, enabled, event_time_dates, sections):
     """Day by day: day texts or summaries, then the messages they do not cover."""
-    calendar, summaries, known = window.calendar, {}, set()
+    calendar, summaries, known, late = window.calendar, {}, set(), set()
     for rows in parts:
         covering, reads = list(dict.fromkeys(row[0] for row in rows)), []
         for day in sorted({row[7] for row in rows}, reverse=True):
@@ -2099,6 +2099,8 @@ def _read_chat_text(conn, chat, parts, window, now, family, enabled, event_time_
             read = _probe_recent_day(conn, list(dict.fromkeys((*covering, *family))) if given else covering, max(window.start, start),
                                      min(now, end), end <= now, enabled, True, event_time_dates, calendar)
             known |= read.sources.covered_ids | read.sources.other_source_ids
+            if read.rollup and _made_of_own_messages(read.rollup):  # Such a day text lacks what was stored after its day.
+                late |= {row[1] for row in rows if row[7] == day and row[1] in read.sources.other_source_ids}
             if not given:
                 reads.append(read)
                 continue
@@ -2109,7 +2111,7 @@ def _read_chat_text(conn, chat, parts, window, now, family, enabled, event_time_
         for section in _compose_sections(reads, window, covering[0]):
             for text in section.parts:
                 summaries.setdefault(text, (calendar.day(section.start), 0, text))
-    fresh = sorted((row for rows in parts for row in rows if row[6] and row[1] not in known), key=lambda row: (row[5], row[1]))
+    fresh = sorted((row for rows in parts for row in rows if row[6] and (row[1] not in known or row[1] in late)), key=lambda row: (row[5], row[1]))
     chat.left_out, fresh = max(0, len(fresh) - _TEXT_MESSAGES), fresh[-_TEXT_MESSAGES:]
     texts = dict(conn.execute("SELECT store_id, CASE WHEN content GLOB '[[]*' THEN content ELSE substr(content, 1, ?) END "
                               "FROM json_each(?) source CROSS JOIN messages ON store_id = source.value",
