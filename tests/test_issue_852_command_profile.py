@@ -168,7 +168,7 @@ def test_resolver_legacy_return_stays_an_engine(plugin, engines, monkeypatch):
     "doctor repair apply", "doctor repair level3", "doctor repair level3 apply",
     "doctor repair stuck-window", "doctor repair stuck-window apply",
     "doctor repair schema-stamp", "doctor repair schema-stamp apply", "doctor source apply",
-    "backup", "rotate apply", "rollups rebuild day", "assertions rebuild --apply",
+    "backup", "rotate apply", "rollups rebuild day", 
     "preset apply codex_gpt_long_context --dry-run", "embed backfill", "future-command",
 ])
 def test_other_write_paths_fail_closed(plugin, engines, monkeypatch, raw_args):

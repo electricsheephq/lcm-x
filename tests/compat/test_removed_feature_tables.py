@@ -120,7 +120,7 @@ def test_the_older_release_opens_the_store_again_with_its_facts(tmp_path, old_st
     assert family(tmp_path / "lcm.db") == before
 
 
-@pytest.mark.parametrize("damage", ["", "DROP TABLE lcm_entity_aliases"])
+@pytest.mark.parametrize("damage", ["", "DROP TABLE lcm_assertion_relations", "DROP TABLE lcm_entity_aliases"])
 def test_resetting_an_interim_version_stamp_never_drops_old_facts(tmp_path, old_store, damage):
     path = tmp_path / "lcm.db"
     with closing(sqlite3.connect(path)) as conn, conn:
@@ -135,7 +135,7 @@ def test_resetting_an_interim_version_stamp_never_drops_old_facts(tmp_path, old_
 
 
 def test_the_registry_records_the_removal():
-    for name in ("entity", "memory"):
+    for name in ("entity", "memory", "assertion"):
         row = COMPAT_REGISTRY[name]
         assert row.removal_version == "v0.36.0" and row.prefix in db._KNOWN_FEATURE_TABLE_PREFIXES
         assert row.prefix not in db._PRESERVED_FEATURE_FAMILIES

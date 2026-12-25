@@ -471,7 +471,7 @@ def _resolve_candidate(
 
 def _ground_pack_evidence(resolved, *, engine, as_of):
     """Apply the lower-bound and independent occurrence cutoffs in one indexed pass."""
-    options = dict(messages=engine._store, assertions=getattr(engine, "_assertions", None),
+    options = dict(messages=engine._store,
                    session_dates=getattr(engine, "_session_occurrence_dates", None))
     return ground_evidence([item.operand for item in resolved], as_of=as_of, **options)
 

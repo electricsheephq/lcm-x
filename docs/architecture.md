@@ -19,10 +19,10 @@ runtime evidence.
 - **SQLite message store** - preserves raw messages by default before compaction
 - **Summary DAG** - compacts older context into depth-aware summary nodes
 - **Bounded recovery** - pages raw messages, child summaries, and externalized payloads without flooding the main context
-- **Agent tools** - 15 declared schemas spanning retrieval, session/provenance,
+- **Agent tools** - 14 declared schemas spanning retrieval, session/provenance,
   query/evidence, computation, status, inspection, and doctor workflows; 13 are
-  advertised by default, with `lcm_query_state` and `lcm_retrieve` hidden until
-  their assertion/adaptive-retrieval flags are on. `LCM_DISABLED_TOOLS` can hide any tool.
+  advertised by default, with `lcm_retrieve` hidden until
+  its adaptive-retrieval flag is on. `LCM_DISABLED_TOOLS` can hide any tool.
 - **Source-aware retrieval** - filters raw rows and summaries by descendant source lineage
 - **Session controls** - ignore noisy sessions or keep sessions read-only with glob patterns
 - **Large payload controls** - optional ingest-time externalization for oversized tool/media/raw payloads, with read compatibility for legacy transcript GC placeholders
@@ -61,7 +61,7 @@ claim that Hermes core has no persisted record of pre-compression history.
 ## Derived vectors and cloud privacy
 
 Raw messages remain source truth. Summaries, FTS indexes, embeddings, temporal
-rollups, query views, and assertions are derived layers and must retain explicit
+rollups, and query views are derived layers and must retain explicit
 source/provenance relationships.
 
 Known cloud embedding dispatch follows a separate provider-input privacy path (v0.23.1

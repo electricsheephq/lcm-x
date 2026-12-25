@@ -7,6 +7,12 @@ ENTITY_TABLES = ("lcm_entities", "lcm_entity_aliases", "lcm_entity_keys",
                  "lcm_memory_notes", "lcm_memory_events", "lcm_memory_host_file_revisions")
 
 
+def add_assertion_tables(conn):
+    """Create the three empty tables of the stored typed facts."""
+    conn.executescript((FIXTURES / "assertion_store_v1.sql").read_text(encoding="utf-8"))
+    conn.commit()
+
+
 def add_entity_tables(conn, *, cites=()):
     """Create the six tables; with message ids in ``cites``, also one entity, alias, note and event."""
     conn.executescript((FIXTURES / "entity_memory_v1.sql").read_text(encoding="utf-8"))

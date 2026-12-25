@@ -558,18 +558,6 @@ def test_large_shown_row_keeps_the_normal_selection_and_prompt(make_engine):
     assert observed[0] == observed[1]
 
 
-def test_extraction_keeps_the_normal_leaf_size(make_engine, monkeypatch):
-    make, prompts = make_engine
-    engine = make(assertion_extraction_enabled=True)
-    extract = Mock()
-    monkeypatch.setattr(engine, "_schedule_pre_compaction_assertions", extract)
-    host, ids = _seed(engine, _rows(125), hidden=84)
-    _compress(engine, host)
-    assert _prompt_sizes(prompts) == [24]
-    assert _sources(engine) == [ids[:24]]
-    assert len(extract.call_args.args[0]) == 24
-
-
 def test_all_routes_unavailable_leaves_no_larger_refusal(make_engine):
     make, prompts = make_engine
     engine = make()

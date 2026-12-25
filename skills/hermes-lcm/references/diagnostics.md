@@ -85,7 +85,7 @@ In `engine.py`, `_ensure_storage` opens storage lazily;
 connections per bound engine). `clone_for_agent` creates a separate runtime engine,
 so count clones that actually opened storage, not unused prototypes. The core
 stores open their handles through `sqlite_session.py`
-`open_connection`. An optional assertion store adds one; query views and
+`open_connection`. Query views and
 adaptive retrieval share a query-view connection. Vector stores and temporary
 rollup, tool, integrity and embedding work can add more. Pending tails can retain
 engines or detached stores; a compaction still running at shutdown can delay close.

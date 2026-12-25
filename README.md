@@ -171,7 +171,7 @@ Core capabilities:
 - **Summary DAG** - builds depth-aware summary nodes over compacted history
 - **Bounded recovery** - pages raw messages, child summaries, and externalized
   payloads instead of dumping everything into the prompt
-- **Agent tools** - `lcm_grep`, `lcm_recall`, `lcm_query_state`, `lcm_compute`, `lcm_compile_evidence`, `lcm_evidence_pack`, `lcm_retrieve`, `lcm_recent`, `lcm_load_session`,
+- **Agent tools** - `lcm_grep`, `lcm_recall`, `lcm_compute`, `lcm_compile_evidence`, `lcm_evidence_pack`, `lcm_retrieve`, `lcm_recent`, `lcm_load_session`,
   `lcm_describe`, `lcm_expand`, `lcm_expand_query`, `lcm_status`, `lcm_inspect`,
   and `lcm_doctor`
 - **Source-aware retrieval** - filters raw rows and summaries by descendant
@@ -220,9 +220,8 @@ installed stable product.
 
 Releases are cut from a `release/*` branch, so the version a `main` checkout reports
 (`plugin.yaml`) can be older than the latest release. Verify a release by its tag and commit.
-The manifest declares 15 tools; runtime discovery advertises 13 by default.
-`LCM_ASSERTIONS_ENABLED` adds `lcm_query_state` and `LCM_ADAPTIVE_RETRIEVAL_ENABLED`
-adds `lcm_retrieve`: 15 with both on,
+The manifest declares 14 tools; runtime discovery advertises 13 by default.
+`LCM_ADAPTIVE_RETRIEVAL_ENABLED` adds `lcm_retrieve`: 14 with it on,
 unless `LCM_DISABLED_TOOLS` hides tools.
 
 Every compaction LCM-X starts today runs on the turn thread, so the user waits
@@ -394,7 +393,7 @@ On the `main` line, output with all three opt-in flags enabled is:
 
 ```text
 Plugins (1):
-  ✓ hermes-lcm-x v0.30.0 (15 tools)
+  ✓ hermes-lcm-x v0.30.0 (14 tools)
 
 Provider Plugins:
   Context Engine: lcm-x
@@ -601,17 +600,15 @@ Use these tools for recall after compaction; their default scopes differ
 (see [Retrieval contract](#retrieval-contract)). Use Hermes `session_search`
 for cross-session history outside the LCM database.
 
-Both host paths hide `lcm_query_state` until `LCM_ASSERTIONS_ENABLED=true`
-and `lcm_retrieve` until `LCM_ADAPTIVE_RETRIEVAL_ENABLED=true`. The other 13
+Both host paths hide `lcm_retrieve` until `LCM_ADAPTIVE_RETRIEVAL_ENABLED=true`. The other 13
 schemas remain advertised by default. `LCM_DISABLED_TOOLS` hides any named
 tool, including a flag-enabled tool. Restart after changing the loaded flags.
-The manifest still declares all 15 tools.
+The manifest still declares all 14 tools.
 
 | Tool | Use |
 |------|-----|
 | `lcm_grep` | Search current-session raw messages and summaries. Opt into `content_scope='externalized'|'both'` for bounded payload search, or `session_scope='all'|'session'` for bounded archive recovery; broader scopes return raw-message hits and, when no message of another chat holds all the words, saved tool outputs. |
 | `lcm_recall` | Search the entire memory across ALL conversations and all time by meaning. Fuses full-text, summary-vector, and chunk-vector arms with RRF, then applies a soft current-conversation (`scope_bias`) and recency prior. Returns bounded summary and verbatim-excerpt hits with `lcm_expand` handles; uses full text with visible coverage/reason while local semantic recall prepares or is unavailable, and when embeddings are disabled. |
-| `lcm_query_state` | Query the opt-in V4 assertion sidecar for bounded current or historical facts, preferences, recommendations, commitments, actions, and status. Every result carries an exact message ref/span/quote; conflicts stay visible. |
 | `lcm_compute` | Execute supported dates, distinct counts, compatible-unit sums, directed/absolute differences, ordering, and latest-state operations over exact cited evidence. Planning, arithmetic, and trace verification are dependency-free and provider-neutral; ambiguous or incomplete inputs fail closed. |
 | `lcm_compile_evidence` | Validate one bounded provider-neutral semantic proposal against exact stored refs and return a compact evidence brief with explicit sufficiency state and an optional canonical computation. It never returns final prose or treats model claims as finite-coverage proof. |
 | `lcm_evidence_pack` | Hydrate and validate bounded baseline exact refs in the same `lcm.db`, repair only unique in-window quote spans, preserve occurrence/observation time separation, and optionally emit an immutable canonical computation trace without prose. |
@@ -1237,7 +1234,6 @@ Default scopes in Hermes (all reads stay within this profile's local LCM store):
 | `lcm_describe` | Current-session DAG or payload; explicit `session_id` selects another DAG. |
 | `lcm_expand` | Current-session node or payload; explicit `session_id` selects another session, while `store_id` works across sessions. |
 | `lcm_expand_query` | Current session; explicit `session_ids` selects up to 20 sessions. |
-| `lcm_query_state` (opt-in) | This profile's assertions for the required subject; optional `scope_key` filters them. |
 | `lcm_compute` | Supplied exact evidence refs. |
 | `lcm_compile_evidence`, `lcm_evidence_pack` | Baseline exact refs; any retrieval probe uses cross-conversation `lcm_recall`. |
 | `lcm_retrieve` (opt-in) | Uses the scope of each retrieval tool it dispatches. |

@@ -69,9 +69,6 @@ def _two_passes(engine, view, summarize, caplog):
     frontier = engine._store_complete_frontier()
     rows = engine._store.get_session_messages(engine._session_id)
     calls = summarize.call_count
-    extraction = Mock()
-    engine._schedule_pre_compaction_assertions = extraction
-    engine._config.assertion_extraction_enabled = True
     # The warning reads the pass's own store-id map, which the pass restores on exit (#2344); keep what it saw.
     warned_maps = []
     warn = engine._warn_unattributed_leaf
@@ -93,7 +90,6 @@ def _two_passes(engine, view, summarize, caplog):
         ]
         assert engine._store_complete_frontier() == frontier
         assert engine._store.get_session_messages(engine._session_id) == rows
-    extraction.assert_not_called()
     warnings = [record.getMessage() for record in caplog.records if record.getMessage().startswith(WARNING)]
     assert len(warnings) == 1
     assert f"frontier={frontier} rows=" in warnings[0]

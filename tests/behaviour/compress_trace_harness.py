@@ -521,7 +521,6 @@ OBSERVED_ATTRIBUTES = (
     "_retained_escape_enabled",
     "_run_threshold_sweep_condensation",
     "_sanitize_active_context_messages",
-    "_schedule_pre_compaction_assertions",
     "_select_oldest_leaf_chunk",
     "_serialize_messages_with_clip",
     "_session_id",

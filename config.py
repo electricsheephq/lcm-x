@@ -1119,6 +1119,11 @@ REMOVED_ENV_FIELDS: dict[str, str] = {
     "extraction_model": "v0.36.0",
     "extraction_output_path": "v0.36.0",
     "entities_enabled": "v0.36.0",
+    "assertions_enabled": "v0.36.0",
+    "assertion_extraction_enabled": "v0.36.0",
+    "assertion_extraction_model": "v0.36.0",
+    "assertion_extraction_max_sources_per_pass": "v0.36.0",
+    "assertion_extraction_timeout_seconds": "v0.36.0",
 }
 
 # Deprecation/removal versions shared by the loader and generated reference.
@@ -1485,9 +1490,7 @@ class LCMConfig:
     # Removed in v0.36.0; parsed and ignored (#1246). Its six tables stay in stores that have them.
     entities_enabled: bool = False
 
-    # -- V4 assertion sidecar --
-    # Materializes the rebuildable assertion tables in the same profile lcm.db.
-    # This does not enable extraction or backfill; it only binds schema/read APIs.
+    # Removed in v0.36.0; parsed and ignored (#1246). Its three tables stay in stores that have them.
     assertions_enabled: bool = False
     # Materializes demand-shaped query evidence views in the same profile DB.
     # Default off; enabling this store does not invoke a model or retrieval provider.
@@ -1496,14 +1499,10 @@ class LCMConfig:
     # binds the same-database query-view store needed for warm evidence reuse.
     # The controller itself never invokes a model or provider.
     adaptive_retrieval_enabled: bool = False
-    # Enables the separate structured exact-row extractor. Default off: merely
-    # enabling the assertion store never performs a model/provider call.
+    # Removed in v0.36.0; parsed and ignored (#1246)
     assertion_extraction_enabled: bool = False
-    # Empty falls back to summary_model.
     assertion_extraction_model: str = ""
-    # Per pre-compaction batch. Runtime clamps to [1, 8].
     assertion_extraction_max_sources_per_pass: int = 4
-    # Per exact source provider call. Runtime clamps to [0.1, 120] seconds.
     assertion_extraction_timeout_seconds: float = 30.0
 
     # -- Sensitive-pattern handling ---

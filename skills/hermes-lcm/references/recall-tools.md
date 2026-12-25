@@ -20,7 +20,6 @@ following contracts and exceptions:
 - `externalized_refs` is optional, and an empty list is the same as omitting it;
   explicit invalid, missing, symlinked, or out-of-scope refs are rejected
   rather than silently widened
-- `lcm_query_state(kinds=[])` uses the default kinds, without a kind filter.
 - `lcm_expand_query(session_ids=[])` uses the current session.
 - `seen_refs=[]` behaves like omission outside `detail='answer_ready'`. With
   `detail='answer_ready'`, supplying `seen_refs` opts into the exact-ref delta
@@ -253,7 +252,6 @@ Use only over exact cited evidence validated by the compiler for supported date 
 
 ## Default-off advanced paths
 
-- `lcm_query_state` is hidden until `LCM_ASSERTIONS_ENABLED=true`, then queries the same-database assertion sidecar.
 - `lcm_retrieve` is hidden until `LCM_ADAPTIVE_RETRIEVAL_ENABLED=true`. It is the default-off bounded adaptive controller, is not required for ordinary recall, and must not replace the stable workflow above without measured benefit.
 - Its searches through `lcm_recent` answer with single summaries, which can be opened with `lcm_expand`, also when a ready day, week or month summary exists. A direct `lcm_recent` call still uses those.
 

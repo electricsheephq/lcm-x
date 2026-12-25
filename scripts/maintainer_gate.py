@@ -96,10 +96,6 @@ NON_TURN_PATH_FILES = {
     "recorder_read.py",  # Offline recording reader (#2243): imports nothing from the plugin.
     "adaptive_retrieval.py",  # Default-off adaptive retrieval controller.
     "answer_contract.py",  # Default-off pre-answer requirements.
-    "assertion_extraction.py",  # Default-off structured extraction.
-    "assertion_rebuild.py",  # Explicit opt-in assertion rebuild.
-    "assertion_state.py",  # Default-off assertion query state.
-    "assertion_store.py",  # Default-off assertion persistence.
     "chunking.py",  # Explicit chunk backfill or default-off embeddings.
     "claude_code_audit.py",  # Claude Code capture audit; reads a capture store only, never on the turn path.
     "claude_code_capture.py",  # Claude Code transcript projection; not imported by the Hermes turn path.

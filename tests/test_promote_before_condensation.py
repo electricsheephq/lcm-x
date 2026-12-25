@@ -257,25 +257,6 @@ def test_promotions_do_not_open_pre_leaf_depth_catchup(sweep, monkeypatch, provi
     assert events[:3] == ["promote", "promote", "condense"]
 
 
-def test_prioritized_leaves_still_schedule_assertions(sweep, monkeypatch, provider, clock):
-    engine = sweep(assertion_extraction_enabled=True)
-    view = _view(110)
-    chain = _prepare(engine, view, 3)
-    events = _trace(monkeypatch, provider, clock, seconds=(25, 40))
-    _seed_estimate(engine, 25)
-    scheduled = []
-
-    def schedule(messages):
-        events.append("schedule")
-        scheduled.append(engine._get_store_ids_for_messages(messages))
-
-    monkeypatch.setattr(engine, "_schedule_pre_compaction_assertions", schedule)
-    engine.compress(view, current_tokens=55_000)
-
-    assert events == ["schedule", "promote"] * 3 + ["condense", "condense"]
-    assert scheduled == [list(leaf.covered_store_ids) for leaf in chain]
-
-
 def test_pre_leaf_warning_still_includes_condensation_after_promotions(
     sweep, monkeypatch, provider, clock, caplog,
 ):

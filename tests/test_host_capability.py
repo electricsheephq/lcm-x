@@ -146,18 +146,15 @@ class TestRegistrationGating:
         assert registered_tools == []
         assert {schema["name"] for schema in ctx.engine.get_tool_schemas()} == EXPECTED_LCM_TOOLS
 
-    @pytest.mark.parametrize(("assertions", "adaptive", "disabled"), [
-        (False, False, ""),
-        (True, False, ""),
-        (False, True, ""),
-        (True, True, ""),
-        (False, False, "lcm_compute"),
-        (True, True, "lcm_compute,lcm_query_state,lcm_retrieve"),
+    @pytest.mark.parametrize(("adaptive", "disabled"), [
+        (False, ""),
+        (True, ""),
+        (False, "lcm_compute"),
+        (True, "lcm_compute,lcm_retrieve"),
     ])
     def test_registers_tools_when_host_explicitly_supports_message_forwarding(
-        self, monkeypatch, assertions, adaptive, disabled
+        self, monkeypatch, adaptive, disabled
     ):
-        monkeypatch.setenv("LCM_ASSERTIONS_ENABLED", str(assertions).lower())
         monkeypatch.setenv("LCM_ADAPTIVE_RETRIEVAL_ENABLED", str(adaptive).lower())
         monkeypatch.setenv("LCM_DISABLED_TOOLS", disabled)
         module = _load_plugin_module("hermes_lcm_gating_register")
@@ -180,8 +177,6 @@ class TestRegistrationGating:
 
         assert ctx.engine is not None
         expected = EXPECTED_LCM_TOOLS.copy()
-        if assertions:
-            expected.add("lcm_query_state")
         if adaptive:
             expected.add("lcm_retrieve")
         expected.difference_update(filter(None, disabled.split(",")))

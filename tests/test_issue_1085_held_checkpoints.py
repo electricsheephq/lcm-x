@@ -77,7 +77,7 @@ def test_fixed_sqlite_keeps_its_own_checkpoints(tmp_path, monkeypatch):
         assert events == ["PRAGMA wal_checkpoint(PASSIVE)"]
 
 
-@pytest.mark.parametrize("kind", [*CORE, "assertion", "trajectory"])
+@pytest.mark.parametrize("kind", [*CORE, "trajectory"])
 def test_every_store_writes_and_closes_under_the_rule(tmp_path, affected, checkpoints, kind):
     path = tmp_path / "lcm.db"
     for base in ("store", "dag"):

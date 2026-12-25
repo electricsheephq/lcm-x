@@ -45,7 +45,6 @@ def exposed_tool_schemas(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(hermes_home))
     monkeypatch.setenv("LCM_DATABASE_PATH", str(hermes_home / "lcm.db"))
     # Validate every declared schema, including the opt-in tools.
-    monkeypatch.setenv("LCM_ASSERTIONS_ENABLED", "true")
     monkeypatch.setenv("LCM_ADAPTIVE_RETRIEVAL_ENABLED", "true")
 
     repo_root = Path(__file__).resolve().parent.parent
@@ -104,7 +103,6 @@ def test_missing_proposal_in_proposal_mode_is_selector_schema_invalid(tmp_path, 
     engine = SimpleNamespace(
         _config=config,
         _store=store,
-        _assertions=None,
         _session_occurrence_dates={},
     )
     content = "You need 15 points to redeem the reward."

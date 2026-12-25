@@ -999,65 +999,6 @@ class TestCodexModelRouteConsumers:
         assert "model" not in seen
         assert "base_url" not in seen
 
-    # -- structured assertion extraction (assertion_extraction) ---------------
-
-    @pytest.mark.parametrize(
-        "override, expected_provider, expected_model", _CODEX_ROUTE_CASES
-    )
-    def test_structured_assertion_call_routes_codex_provider_and_stripped_model(
-        self, monkeypatch, override, expected_provider, expected_model
-    ):
-        from hermes_lcm.assertion_extraction import _call_structured_assertion_llm
-
-        seen = {}
-        payload = '{"assertions": [], "relations": []}'
-
-        def fake_call_llm(**kwargs):
-            seen.update(kwargs)
-            return self._fake_response(
-                payload, usage=SimpleNamespace(input_tokens=110, output_tokens=24)
-            )
-
-        self._install_fake_auxiliary_client(monkeypatch, fake_call_llm)
-        self._install_codex_registry(monkeypatch)
-
-        content, input_tokens, output_tokens = _call_structured_assertion_llm(
-            "extract exact assertions from this snapshot", override, 4.0
-        )
-
-        assert content == payload
-        assert (input_tokens, output_tokens) == (110, 24)
-        assert seen["task"] == "assertion_extraction"
-        assert seen["timeout"] == 4.0
-        assert seen["provider"] == expected_provider
-        assert seen["model"] == expected_model
-        assert "base_url" not in seen
-
-    def test_structured_assertion_call_without_override_keeps_task_default_route(
-        self, monkeypatch
-    ):
-        from hermes_lcm.assertion_extraction import _call_structured_assertion_llm
-
-        seen = {}
-        payload = '{"assertions": [], "relations": []}'
-
-        def fake_call_llm(**kwargs):
-            seen.update(kwargs)
-            return self._fake_response(payload)
-
-        self._install_fake_auxiliary_client(monkeypatch, fake_call_llm)
-        self._install_codex_registry(monkeypatch)
-
-        content, input_tokens, output_tokens = _call_structured_assertion_llm(
-            "extract exact assertions from this snapshot", "", 4.0
-        )
-
-        assert content == payload
-        assert (input_tokens, output_tokens) == (0, 0)
-        assert "provider" not in seen
-        assert "model" not in seen
-        assert "base_url" not in seen
-
     # -- selective evidence selector (selective_compiler) ----------------------
 
     @pytest.mark.parametrize(

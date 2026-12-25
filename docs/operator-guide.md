@@ -13,6 +13,11 @@ Removed in v0.36.0 (#1246), ignored if set, with one WARNING in the log for each
   summaries keep decisions, and `lcm_grep`, `lcm_recall` and `lcm_expand` find the messages themselves.
 - `LCM_ENTITIES_ENABLED`: the tool `lcm_memory` (what was said about a person or thing). `lcm_grep` with the name finds
   the same messages. The six tables it created stay in the database; nothing reads or changes them.
+- `LCM_ASSERTIONS_ENABLED`, `LCM_ASSERTION_EXTRACTION_ENABLED`, `LCM_ASSERTION_EXTRACTION_MODEL`,
+  `LCM_ASSERTION_EXTRACTION_MAX_SOURCES_PER_PASS` and `LCM_ASSERTION_EXTRACTION_TIMEOUT_SECONDS`: facts a model wrote down
+  from each message, the tool `lcm_query_state` that read them, and `/lcm assertions rebuild`. `lcm_recall` and `lcm_grep`
+  find the messages those facts came from. The three tables stay in the database. A message that changes or goes away still
+  takes its stored facts along.
 
 ## Requirements
 
@@ -346,7 +351,7 @@ Chunk pages use the same apply command with `--corpus chunks` and
 `--confirm-raw-text`; `--corpus both --apply` likewise requires
 `--confirm-raw-text` on every apply command. Until every selected corpus
 finishes, semantic coverage is degraded and FTS remains the fallback.
-Assertion, query-view, trajectory, and embedding families remain
+Query-view, trajectory, and embedding families remain
 additive/default-off and create derived state only when their workflows are
 invoked. Temporal rollups are on by default from v0.27.0: the first session
 bind creates the rollup tables and schedules background maintenance; set
@@ -394,16 +399,16 @@ Expected signals:
   `lcm_evidence_pack`, `lcm_recent`, `lcm_load_session`,
   `lcm_describe`, `lcm_expand`, `lcm_expand_query`, `lcm_status`, `lcm_inspect`,
   and `lcm_doctor`
-- `lcm_query_state` and `lcm_retrieve` appear only with their backing flags on;
+- `lcm_retrieve` appears only with its backing flag on;
   `LCM_DISABLED_TOOLS` can hide any of these tools
 - ordinary skill discovery includes `hermes-lcm`; plugin-qualified explicit
   loading is `hermes-lcm-x:hermes-lcm` on hosts that support plugin skills
 
-On the `main` line, output with both opt-in flags enabled is:
+On the `main` line, output with the opt-in flag enabled is:
 
 ```text
 Plugins (1):
-  ✓ hermes-lcm-x v0.30.0 (15 tools)
+  ✓ hermes-lcm-x v0.30.0 (14 tools)
 
 Provider Plugins:
   Context Engine: lcm-x
@@ -506,7 +511,7 @@ See [`engine.py`](../engine.py) (`_ensure_storage`, `_bind_storage`, `clone_for_
 and [`sqlite_session.py`](../sqlite_session.py) (`open_connection`), which opens
 the handles for the core stores.
 
-An enabled assertion store adds a connection; query views and
+Query views and
 adaptive retrieval share one `QueryViewStore`. Vector stores, tool reads,
 integrity scans, stem backfill and embedding passes can add connections.
 Rollup maintenance opens a private DAG and rollup stores; a slow summarizer can
@@ -1029,8 +1034,6 @@ until their backing flag is on in the loaded process config:
 - `lcm_compute`, `lcm_compile_evidence`, and `lcm_evidence_pack` are bounded,
   provider-neutral operations over caller-supplied exact refs. Calling them does
   not enable a store, run an extractor, or activate an answering model.
-- `lcm_query_state` is advertised only when `LCM_ASSERTIONS_ENABLED=true`
-  creates/binds the rebuildable assertion sidecar.
 - `lcm_retrieve` is advertised only when
   `LCM_ADAPTIVE_RETRIEVAL_ENABLED=true`. The controller itself has no model or
   provider client, but retrieval calls it dispatches retain their existing
@@ -1040,15 +1043,10 @@ until their backing flag is on in the loaded process config:
 flag is on, and refuses direct calls to it. A host calling a cached dormant
 schema still receives the handler's existing `status: disabled` response.
 Restart after changing the loaded flags. `plugin.yaml` continues to declare
-all 15 tools for manifest checks.
+all 14 tools for manifest checks.
 
 | Variable | Default | Use |
 |----------|---------|-----|
-| `LCM_ASSERTIONS_ENABLED` | `false` | Create and bind the same-DB assertion sidecar so `lcm_query_state` can return typed, source-cited state. This alone performs no extraction or backfill. |
-| `LCM_ASSERTION_EXTRACTION_ENABLED` | `false` | With assertions enabled, run bounded structured extraction over exact persisted rows before compaction. This may send source text to the configured extraction or summary model. |
-| `LCM_ASSERTION_EXTRACTION_MODEL` | empty | Extraction-model override; otherwise uses the summary model. |
-| `LCM_ASSERTION_EXTRACTION_MAX_SOURCES_PER_PASS` | `4` | Maximum exact source rows per extraction pass; runtime clamps to 1-8. |
-| `LCM_ASSERTION_EXTRACTION_TIMEOUT_SECONDS` | `30` | Timeout for each exact-source extraction call; runtime clamps to 0.1-120 seconds. |
 | `LCM_QUERY_VIEWS_ENABLED` | `false` | Create and bind demand-shaped evidence views without invoking a model or retrieval provider. |
 | `LCM_ADAPTIVE_RETRIEVAL_ENABLED` | `false` | Enable `lcm_retrieve` and bind query views for evidence reuse. Episodes are bounded to existing retrieval tools and store evidence/traces, never final prose. |
 | `LCM_PREANSWER_EVIDENCE_ENABLED` | `false` | Enable the automatic pre-answer evidence hook. Disabled preserves the ordinary hook context and performs no retrieval or computation. |
@@ -1062,11 +1060,11 @@ the configured embedding provider and may send the current question to that
 provider. Disabling the selective compiler prevents its selector and answering
 model calls; it does not disable this retrieval path.
 
-Privacy boundary: assertion and query-view records live in the selected
+Privacy boundary: query-view records live in the selected
 profile's existing `lcm.db` and may include exact quotes, spans, and dependency
 refs. Provider-neutral evidence tools do not upload them by themselves.
 Embedding-backed retrieval, including automatic pre-answer baseline retrieval,
-assertion extraction, and the optional selective compiler can send configured
+and the optional selective compiler can send configured
 content to their selected providers. Review those provider and redaction settings before opting in. Durable sensitive-pattern
 redaction is default-off and forward-only. The separate experimental cloud embedding
 filter is opt-in and applies only to provider input.
@@ -1829,7 +1827,6 @@ What the main knobs do:
   successful leaf summaries to size the request for the time left. Each larger
   block gets one model request. If it brings no summary for any reason, this
   model gets the normal size in all chats for a day, or until Hermes restarts.
-  Larger blocks are disabled when fact or assertion extraction is enabled.
 - `LCM_DYNAMIC_LEAF_CHUNK_ENABLED=true` changes leaf passes into chunk-sized
   work. In that mode `LCM_LEAF_CHUNK_TOKENS` is the base target and
   `LCM_DYNAMIC_LEAF_CHUNK_MAX` is the upper bound for a dynamic chunk target.
@@ -2198,7 +2195,7 @@ When a session has cover notes, `lcm_status` reports their node and message coun
 
 Cover notes contain counts and dates. Use `lcm_expand` on a note or `lcm_grep` to read the stored messages. A message covered by a note leaves the prompt if the host sends it again. It stays stored and reachable through both tools. Daily rollups omit stretches covered by notes. Retention preview counts those stretches as covered and can list a session consisting entirely of notes as an archive candidate. Review that behavior before enabling archive apply or making notes the default.
 
-Forced overflow can write notes. Extraction or assertion extraction disables note creation for the chat. The note path still requires an available summary route. The #628 level-3 merge restriction concerns model summaries. Cover notes contain only metadata and stay out of merges.
+Forced overflow can write notes. The note path still requires an available summary route. The #628 level-3 merge restriction concerns model summaries. Cover notes contain only metadata and stay out of merges.
 
 An older LCM-X version can merge a cover note as a regular leaf. After an upgrade back, a note merged by the older version can appear in daily rollup wording. The stored messages remain accessible.
 

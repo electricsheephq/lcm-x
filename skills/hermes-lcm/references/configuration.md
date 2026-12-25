@@ -269,19 +269,18 @@ Range warnings (`LCM_CONTEXT_THRESHOLD`, `LCM_SURVIVAL_RESERVE`, `LCM_LEAF_CHUNK
 
 `LCM_CACHE_FRIENDLY_CONDENSATION_ENABLED`, `LCM_CACHE_FRIENDLY_MIN_DEBT_GROUPS`, and `LCM_LARGE_OUTPUT_TRANSCRIPT_GC_ENABLED` were removed in v0.30.0 (#1246); they are parsed and ignored. Each true flag logs one warning per process; summarized tool rows are no longer rewritten. They add no deprecation entry to `config_source_warnings`, and existing GC placeholders remain readable.
 
-`LCM_EXTRACTION_ENABLED`, `LCM_EXTRACTION_MODEL` and `LCM_EXTRACTION_OUTPUT_PATH` (daily Markdown notes before a compaction) were removed in v0.36.0 (#1246); they are parsed and ignored. Notes already written stay on disk. `LCM_ENTITIES_ENABLED` (the tool `lcm_memory`) was removed in v0.36.0 too; search the name with `lcm_grep` instead. Its six tables stay in stores that have them, unread. Each removed setting that is not at its old default logs one warning per process.
+`LCM_EXTRACTION_ENABLED`, `LCM_EXTRACTION_MODEL` and `LCM_EXTRACTION_OUTPUT_PATH` (daily Markdown notes before a compaction) were removed in v0.36.0 (#1246); they are parsed and ignored. Notes already written stay on disk. `LCM_ENTITIES_ENABLED` (the tool `lcm_memory`) was removed in v0.36.0 too; search the name with `lcm_grep` instead. Its six tables stay in stores that have them, unread. `LCM_ASSERTIONS_ENABLED` and the four `LCM_ASSERTION_EXTRACTION_*` settings (model-written facts, `lcm_query_state`, `/lcm assertions rebuild`) were removed with them; `lcm_recall` and `lcm_grep` find the source messages, and the three tables stay. Each removed setting that is not at its old default logs one warning per process.
 
 `LCM_DEFERRED_MAINTENANCE_ENABLED` is deprecated in v0.30.0 and will be removed in v0.33.0 (#1246); `LCM_DEFERRED_MAINTENANCE_MAX_PASSES` only applies while it is on. Enabling it adds one `config_source_warnings` entry without changing behavior; false or unset values and direct `LCMConfig(...)` construction add no deprecation warning. These flags are environment-only; their `lcm.*` YAML keys are ignored and shipped presets do not set them.
 
 ### Tool exposure
 
 Both native context-engine schemas and plugin-registry registration advertise
-13 tools by default. `LCM_ASSERTIONS_ENABLED=true` exposes `lcm_query_state`;
-`LCM_ADAPTIVE_RETRIEVAL_ENABLED=true` exposes `lcm_retrieve`. Restart after
+13 tools by default. `LCM_ADAPTIVE_RETRIEVAL_ENABLED=true` exposes `lcm_retrieve`. Restart after
 changing these loaded process flags. `LCM_DISABLED_TOOLS` (comma-separated
 names) hides any tool, including a flag-enabled one, and refuses direct calls.
 Calls through a cached dormant schema retain the existing disabled response.
-The manifest continues to declare all 15 tools.
+The manifest continues to declare all 14 tools.
 
 ### Raw-message dates
 
@@ -426,13 +425,13 @@ without changing its behavior until removal.
 | `LCM_EXTRACTION_MODEL` | `str` | `""` | — | Removed v0.36.0; ignored |
 | `LCM_EXTRACTION_OUTPUT_PATH` | `str` | `""` | — | Removed v0.36.0; ignored |
 | `LCM_ENTITIES_ENABLED` | `bool` | `false` | — | Removed v0.36.0; ignored |
-| `LCM_ASSERTIONS_ENABLED` | `bool` | `false` | — | — |
+| `LCM_ASSERTIONS_ENABLED` | `bool` | `false` | — | Removed v0.36.0; ignored |
 | `LCM_QUERY_VIEWS_ENABLED` | `bool` | `false` | — | — |
 | `LCM_ADAPTIVE_RETRIEVAL_ENABLED` | `bool` | `false` | — | — |
-| `LCM_ASSERTION_EXTRACTION_ENABLED` | `bool` | `false` | — | — |
-| `LCM_ASSERTION_EXTRACTION_MODEL` | `str` | `""` | — | — |
-| `LCM_ASSERTION_EXTRACTION_MAX_SOURCES_PER_PASS` | `int` | `4` | — | — |
-| `LCM_ASSERTION_EXTRACTION_TIMEOUT_SECONDS` | `float` | `30.0` | — | — |
+| `LCM_ASSERTION_EXTRACTION_ENABLED` | `bool` | `false` | — | Removed v0.36.0; ignored |
+| `LCM_ASSERTION_EXTRACTION_MODEL` | `str` | `""` | — | Removed v0.36.0; ignored |
+| `LCM_ASSERTION_EXTRACTION_MAX_SOURCES_PER_PASS` | `int` | `4` | — | Removed v0.36.0; ignored |
+| `LCM_ASSERTION_EXTRACTION_TIMEOUT_SECONDS` | `float` | `30.0` | — | Removed v0.36.0; ignored |
 | `LCM_SENSITIVE_PATTERNS_ENABLED` | `bool` | `false` | — | — |
 | `LCM_EMBEDDING_PRIVACY_ENABLED` | `bool` | `null` | — | — |
 | `LCM_LARGE_OUTPUT_EXTERNALIZATION_ENABLED` | `bool` | `true` | — | — |

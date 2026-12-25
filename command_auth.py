@@ -20,7 +20,7 @@ WRITE_LCM_SUBCOMMANDS = frozenset({
     "doctor repair level3 apply", "doctor repair stuck-window",
     "doctor repair stuck-window apply", "doctor repair schema-stamp",
     "doctor repair schema-stamp apply", "doctor source apply", "backup",
-    "rotate apply", "rollups rebuild", "assertions rebuild", "preset apply",
+    "rotate apply", "rollups rebuild", "preset apply",
     "embed warmup", "embed backfill",
 })
 

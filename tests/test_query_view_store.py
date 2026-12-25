@@ -8,7 +8,6 @@ import threading
 
 import pytest
 
-from hermes_lcm.assertion_store import AssertionCandidate, AssertionStore
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.maintenance import backup_database, rotate_backup_database
@@ -374,50 +373,6 @@ def test_exact_positive_source_mutation_fails_closed(view_db, mutation):
     assert result.status == "delta_required"
     assert "positive_source" in result.reason or "dependency source" in result.reason
     assert result.view["status"] == "stale"
-
-
-def test_assertion_dependency_invalidation_fails_closed_without_raw_mutation(tmp_path):
-    db_path = tmp_path / "assertion-dependency.db"
-    messages = MessageStore(db_path)
-    assertions = AssertionStore(db_path)
-    views = QueryViewStore(db_path)
-    try:
-        content = "I prefer tea."
-        store_id = _append(messages, content)
-        start = content.index("tea")
-        published = assertions.publish_source(
-            assertions.snapshot_source(store_id),
-            [
-                AssertionCandidate(
-                    source_span_start=start,
-                    source_span_end=start + len("tea"),
-                    subject_key="user:self",
-                    predicate_key="drink.preference",
-                    object_value="tea",
-                    value_text="tea",
-                    kind="preference",
-                )
-            ],
-        )
-        dependency = views.snapshot_dependency(
-            store_id,
-            start,
-            start + len("tea"),
-            "tea",
-            assertion_id=published.assertion_ids[0],
-        )
-        identity = _identity()
-        _publish(views, identity, [dependency])
-        assert views.lookup(identity, record_hit=False).status == "hit"
-
-        assert assertions.invalidate_source(store_id, reason="test invalidation") == 1
-        stale = views.lookup(identity, record_hit=False)
-        assert stale.status == "delta_required"
-        assert "assertion" in stale.reason
-    finally:
-        views.close()
-        assertions.close()
-        messages.close()
 
 
 def test_correction_reversal_and_cancellation_are_bounded_delta_events(view_db):

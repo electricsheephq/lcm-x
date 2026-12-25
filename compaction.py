@@ -5340,15 +5340,6 @@ class CompactionMixin:
                     state.sweep_stop_reason = "summary_route_unavailable"
                     return "break", None
             promoting = state.preparing_promotion and leaf.prepared is not None
-            if bool(
-                getattr(
-                    self._config,
-                    "assertion_extraction_enabled",
-                    False,
-                )
-            ):
-                self._schedule_pre_compaction_assertions(leaf.summary_input_chunk)
-
             if not promoting:
                 self._end_pre_leaf_phase(state.budget, "first_leaf")
             step_started = time.monotonic() if state.threshold_full_sweep_active else 0.0
@@ -5773,7 +5764,6 @@ class CompactionMixin:
         if not getattr(self._config, "cover_notes_enabled", False):
             return None
         if (state.no_call_only or (state.window_reset is not None and state.window_reset.masked)
-                or self._config.assertion_extraction_enabled
                 or state.cover_notes_written >= _MAX_COVER_NOTES_PER_PASS or not self._summary_route_available()):
             return None
         full_map = self._compress_run.store_ids_by_message_id
@@ -6217,8 +6207,7 @@ class CompactionMixin:
             budget = (self._working_leaf_chunk_tokens(0) if self._stamp_budget_enabled()
                       else max(1, int(self._config.leaf_chunk_tokens)))
         hidden_budget = None
-        if (leaf.prepared is None and not (state.window_reset is not None and state.window_reset.masked)
-                and not self._config.assertion_extraction_enabled):
+        if (leaf.prepared is None and not (state.window_reset is not None and state.window_reset.masked)):
             sizing = _hidden_leaf_sizing.set(leaf)
             try:
                 target = self._larger_hidden_leaf_tokens(budget)

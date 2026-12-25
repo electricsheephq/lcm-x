@@ -21,10 +21,10 @@ import sys
 import tempfile
 import time
 from types import ModuleType
-# This is an all-tools subject (15), not the stock default exposure (13).
+# This is an all-tools subject (14), not the stock default exposure (13).
 # _engine() opts into all dormant tools so their live scenarios remain covered.
 SCENARIOS = {
-    "lcm_grep", "lcm_recall", "lcm_query_state", "lcm_compute", "lcm_compile_evidence", "lcm_evidence_pack", "lcm_retrieve", "lcm_recent",
+    "lcm_grep", "lcm_recall", "lcm_compute", "lcm_compile_evidence", "lcm_evidence_pack", "lcm_retrieve", "lcm_recent",
     "lcm_load_session", "lcm_describe", "lcm_expand", "lcm_expand_query", "lcm_status", "lcm_inspect", "lcm_doctor",
     "lcm_doctor (prepared)",  # Additional local scenario, not a registry tool.
 }
@@ -151,7 +151,7 @@ def _load_inner(worktree, hermes_repo, release, snapshot, inserted_path):
             del sys.modules[name]
     package = importlib.util.module_from_spec(importlib.util.spec_from_file_location("hermes_lcm", worktree / "__init__.py", submodule_search_locations=[str(worktree)]))
     sys.modules["hermes_lcm"] = package
-    names = ("assertion_store", "command", "config", "dag", "embedding_provider", "engine", "ingest_protection", "tools")
+    names = ("command", "config", "dag", "embedding_provider", "engine", "ingest_protection", "tools")
     modules = {name: importlib.import_module(f"hermes_lcm.{name}") for name in names}
     if (worktree / "maintenance_scheduler.py").is_file():
         # Trees from the scheduler move on keep the process-wide schedulers there.
@@ -181,7 +181,7 @@ def _engine(
         database_path=str(state / "lcm.db"), embeddings_enabled=True,
         embedding_provider=provider, embedding_model=model,
         sensitive_patterns_enabled=patterns,
-        embedding_privacy_enabled=embedding_privacy, assertions_enabled=True,
+        embedding_privacy_enabled=embedding_privacy,
         adaptive_retrieval_enabled=True, proactive_recall_enabled=True,
     )
     if manual_cloud:
@@ -224,14 +224,6 @@ def _seed(mod, engine):
     context["finance"] = rows[0]
     atlas = engine._store.search("Atlas", session_id="gauntlet-a")[0]
     context["atlas"] = atlas
-    snapshot = engine._assertions.snapshot_source(int(atlas["store_id"]))
-    quote = "Atlas decision is approved"
-    start = snapshot.content.index(quote)
-    candidate = mod["assertion_store"].AssertionCandidate(
-        start, start + len(quote), "project:atlas", "release.decision",
-        "approved", "approved", "status",
-    )
-    engine._assertions.publish_source(snapshot, [candidate])
     return context
 def _payload(engine, tool, args):
     value = json.loads(engine.handle_tool_call(tool, args))
@@ -261,8 +253,6 @@ def _scenario(engine, tool, ctx, *, patterns, posture):
         assert "Constellation anchor" in json.dumps(_payload(engine, tool, {"query": "Constellation anchor"})["results"])
     elif tool == "lcm_recall":
         assert "Constellation anchor" in json.dumps(_payload(engine, tool, {"query": "Constellation anchor"})["hits"]).replace(">>>", "").replace("<<<", "")
-    elif tool == "lcm_query_state":
-        assert "approved" in json.dumps(_payload(engine, tool, {"subject_key": "project:atlas"})["assertions"])
     elif tool == "lcm_compute":
         value = _payload(engine, tool, {"question": "What is the difference between the taxi and train fares?", "operands": operands})
         assert value["status"] == "computed" and value["trace"]["result"] == "$40" and value["trace"]["result_value"] == 40 and value["answer"].startswith("$40 ")

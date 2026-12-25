@@ -1,7 +1,7 @@
 """Typed verifier findings and the measured embedding compatibility boundary.
 
 DDL remains owned by db_bootstrap; registry tuples are checked against it by A5.
-The entity and memory families have no DDL any more: v0.36.0 removed the feature, and older stores keep the tables.
+The entity, memory and assertion families have no DDL any more: v0.36.0 removed the feature, and older stores keep the tables.
 """
 
 from dataclasses import dataclass
@@ -68,3 +68,11 @@ for _name, _prefix, _tables in (
                  else ("idx_lcm_memory_host_file_rev_content",)),
         oldest_reader="v0.25.0-rc1", removal_version="v0.36.0",
     )
+
+COMPAT_REGISTRY["assertion"] = SchemaFamily(
+    name="assertion", prefix="lcm_assertion", marker="assertion_store_v1",
+    tables=("lcm_assertion_sources", "lcm_assertions", "lcm_assertion_relations"),
+    indexes=("idx_lcm_assertion_sources_current", "idx_lcm_assertions_source", "idx_lcm_assertions_state",
+             "idx_lcm_assertion_relations_source", "idx_lcm_assertion_relations_from", "idx_lcm_assertion_relations_to"),
+    oldest_reader="v0.25.0-rc1", removal_version="v0.36.0",
+)

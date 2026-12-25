@@ -594,9 +594,6 @@ _LCM_RECALL_LIMIT_CAP = 25
 _LCM_RECALL_DEFAULT_SCOPE_BIAS = 0.5
 _LCM_RECALL_SNIPPET_CHARS = 300
 _LCM_RECALL_RESPONSE_CHAR_CAP = 64_000
-_LCM_QUERY_STATE_DEFAULT_LIMIT = 25
-_LCM_QUERY_STATE_LIMIT_CAP = 50
-_LCM_QUERY_STATE_RESPONSE_CHAR_CAP = 64_000
 _LCM_COMPUTE_RESPONSE_CHAR_CAP = 64_000
 _LCM_RECALL_VALID_INCLUDE = frozenset({"all", "summaries", "verbatim"})
 # A slow first FTS arm must not consume the whole shared recall deadline when a
@@ -642,11 +639,6 @@ _LCM_INSPECT_REF_SCAN_MESSAGE_LIMIT = 10_000
 _LCM_INSPECT_PAYLOAD_METADATA_READ_BYTES = 16_384
 _LCM_INSPECT_MAX_RESPONSE_CHARS = 20_000
 _OPERATOR_TEXT_FIELD_MAX_CHARS = 1_000
-
-
-def lcm_query_state(args: Dict[str, Any], **kwargs) -> str:
-    """Return bounded typed assertion state with exact source provenance."""
-    return _evidence_tools.lcm_query_state(args, **kwargs)
 
 
 def lcm_compute(args: Dict[str, Any], **kwargs) -> str:

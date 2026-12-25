@@ -150,17 +150,13 @@ def test_tools_facade_does_not_reexport_recent_private_helpers(
 
     # Keep this existing guard's ID while characterizing the next facade family.
     for handler in (
-        tools.lcm_query_state, tools.lcm_compute, tools.lcm_evidence_pack,
+        tools.lcm_compute, tools.lcm_evidence_pack,
         tools.lcm_compile_evidence, tools.lcm_retrieve,
     ):
         assert handler({}) == '{"error": "LCM engine not initialized"}'
         assert handler.__module__ == "hermes_lcm.tools"
 
     engine = SimpleNamespace()
-    assert tools.lcm_query_state({}, engine=engine) == json.dumps({
-        "status": "disabled",
-        "error": "V4 assertions are not enabled for this profile",
-    })
     assert tools.lcm_compile_evidence({"mode": "invalid"}, engine=engine) == (
         '{"error": "mode must be one of: proposal, auto"}'
     )
