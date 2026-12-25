@@ -727,6 +727,7 @@ def _retrieve_expand_query_matches(
                         "type": "message",
                         "role": row.get("role"),
                         "tool_name": row.get("tool_name"),
+                        "content": row.get("content"),
                         "_sort_rank": row.get("search_rank"),
                         "_sort_directness": row.get("_directness_score"),
                         "_sort_ts": row.get("timestamp"),

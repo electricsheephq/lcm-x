@@ -3021,6 +3021,11 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
                     retried_payload["total_results"] += len(hits)
                     retried_payload["results"] = sorted(
                         retried_payload["results"] + hits, key=is_own_answer)[:retried_payload["limit"]]
+            page = retried_payload.get("results")
+            if only_own and isinstance(page, list) and retried_payload["limit"] > 1 and not any(map(is_own_answer, page)):
+                # The best row with every word keeps the last place: what it was copied from may be out of this search's reach.
+                page[retried_payload["limit"] - 1:] = first_hits[:1]
+                retried_payload["total_results"] = max(retried_payload["total_results"], len(page))
             payload = retried_payload
             payload["query"] = query
             payload["retried"] = "any_term"

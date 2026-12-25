@@ -129,6 +129,7 @@ def ledger_digest(salt: bytes, *parts) -> bytes:
 
 _MESSAGE_ROLE_BIAS_SQL = "CASE m.role WHEN 'user' THEN 0 WHEN 'assistant' THEN 1 WHEN 'tool' THEN 2 ELSE 1 END"
 _OWN_TOOL_NAMES = frozenset(spec.name for spec in TOOL_REGISTRY)
+_OPENED_OUTPUT = '{"externalized_ref":'  # how an answer begins that opens a saved output
 _MESSAGE_TIME_COLUMNS = ("ingested_at", "observed_at", "observed_at_source")
 _MESSAGE_SELECT_COLUMNS = (
     "store_id, session_id, source, role, content, tool_call_id, "
@@ -145,19 +146,23 @@ _EVENT_REFRESH_KEY_PREFIX = "r3a_event_refresh:"
 def is_own_answer(row: Mapping[str, Any]) -> bool:
     """Whether ``row`` holds what one of LCM-X's own tools answered: a copy of what it found.
 
-    Hermes stores the tool's name, ``mcp_<server>_<name>`` or ``mcp__<server>__<name>`` when MCP served it."""
+    Hermes stores the tool's name, ``mcp_<server>_<name>`` or ``mcp__<server>__<name>`` when MCP served it.
+    A saved output opened with ``lcm_expand`` is no copy: the store holds its text in no other row."""
     name = row.get("tool_name") or ""
     return row.get("role", "tool") == "tool" and (
-        name in _OWN_TOOL_NAMES or name.startswith("mcp_") and any(name[4:].endswith(f"_{own}") for own in _OWN_TOOL_NAMES))
+        name in _OWN_TOOL_NAMES or name.startswith("mcp_") and any(name[4:].endswith(f"_{own}") for own in _OWN_TOOL_NAMES)
+    ) and not (row.get("content") or "").startswith(_OPENED_OUTPUT)
 
 
 def _own_answer_sql(prefix: str = "") -> str:
-    """``is_own_answer`` in SQL. The role stands before the text in a row, the name behind it: read it for tools only."""
+    """``is_own_answer`` in SQL. The role stands before the text in a row, the name behind it: read it for tools only,
+    and the text for own answers only."""
     name = f"{prefix}tool_name"
     names, served = sorted(_OWN_TOOL_NAMES), f"{name} GLOB 'mcp_*_"
     return (f"CASE WHEN {prefix}role IS NOT 'tool' OR {name} IS NULL THEN 0 "
-            f"WHEN {name} GLOB 'mcp_*' THEN {' OR '.join(served + own + chr(39) for own in names)} "
-            f"ELSE {name} IN ({', '.join(repr(own) for own in names)}) END")
+            f"WHEN NOT ({name} IN ({', '.join(repr(own) for own in names)}) "
+            f"OR {name} GLOB 'mcp_*' AND ({' OR '.join(served + own + chr(39) for own in names)})) THEN 0 "
+            f"ELSE substr({prefix}content, 1, {len(_OPENED_OUTPUT)}) IS NOT '{_OPENED_OUTPUT}' END")
 
 
 def _message_event_time_trusted_sql(prefix: str = "") -> str:
@@ -3873,7 +3878,7 @@ class MessageStore:
                     LIMIT ? OFFSET ?""", [*fetch_args, candidate_cap, 0]).fetchall()
 
             rows = page()
-            own = [row for row in rows if role is None and is_own_answer({"role": row[3], "tool_name": row[7]})]
+            own = [row for row in rows if role is None and is_own_answer({"role": row[3], "content": row[4], "tool_name": row[7]})]
             if own and len(rows) == candidate_cap and len(rows) - len(own) < limit:
                 # Own answers fill the window: read it once more without them, and keep them for what stays free.
                 add_rows(own)
