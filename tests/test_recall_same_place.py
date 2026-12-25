@@ -103,8 +103,9 @@ def order(*entries, bias=0.5, **options):
 def test_only_newer_and_better_messages_of_the_place_go_before_a_preferred_hit():
     hits = (entry("here", 0.030, 6), entry("a", 0.034, 3), entry("b", 0.033, 2), entry("c", 0.040, 9), entry("d", 0.020, 1),
             entry("elsewhere", 0.035, 1))
-    assert order(*hits) == [30, 40, 35, 33, 34, 20]
-    assert order(*hits, same_place={34, 33, 40, 20}) == [33, 34, 30, 40, 35, 20]
+    assert order(*hits) == [30, 35, 40, 34, 33, 20]
+    # 40 is older than the preferred hit, 20 is worse by itself, 35 is from another place
+    assert order(*hits, same_place={34, 33, 40, 20}) == [34, 33, 30, 35, 40, 20]
 
 
 def test_a_summary_and_a_hit_without_a_time_change_nothing():
