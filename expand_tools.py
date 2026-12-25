@@ -187,6 +187,44 @@ def _branch_origin_payload(engine: Any, ref: str, origins: list[tuple[list[str],
     return payload if named else None
 
 
+def _shown_tool_calls(stored: dict[str, Any], max_tokens: int | None = None, content: str = "") -> tuple[dict[str, Any], int]:
+    """The message's tool calls as fields for its answer, and the tokens of ``content``, names and arguments (#2519).
+
+    With ``max_tokens``, the calls share what ``content`` leaves of it, in their order, but each gets at least 200
+    characters of its arguments; without it, each gets 400. No fields for a message without calls. A form that is not
+    the usual one is shown as text. The hint stands beside the list: the cloud reader rewrites ids only there."""
+    calls = stored.get("tool_calls")
+    if not calls:
+        return {}, 0
+    from .tokens import count_tokens
+
+    def text(value: Any) -> str:
+        return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
+
+    wanted: list[tuple[str, str]] = []
+    for call in calls if isinstance(calls, list) else [calls]:
+        fields = call if isinstance(call, dict) else {}
+        fields = fields["function"] if isinstance(fields.get("function"), dict) else fields
+        name = fields.get("name")
+        wanted.append(("" if name is None else text(name), text(fields.get("arguments", call))))
+    least = 400 if max_tokens is None else 200
+    used = count_tokens(content) + sum(count_tokens(name) + count_tokens(arguments[:least]) for name, arguments in wanted)
+    shown: list[dict[str, Any]] = []
+    for name, arguments in wanted:
+        part = arguments[:least]
+        if max_tokens is not None and used < max_tokens and len(part) < len(arguments):
+            before = count_tokens(part)
+            part = max(part, _tools._truncate_text_to_token_budget(arguments, before + max_tokens - used)[0], key=len)
+            used += count_tokens(part) - before
+        shown.append({"name": name, "arguments": part, "arguments_chars": len(arguments),
+                      **({"arguments_truncated": True} if len(part) < len(arguments) else {})})
+    result: dict[str, Any] = {"tool_calls": shown}
+    if stored.get("session_id") and any("arguments_truncated" in call for call in shown):
+        result["session_hint"] = (f"lcm_load_session(session_id={stored['session_id']!r}, "
+                                  f"after_store_id={stored['store_id'] - 1}, limit=1)")
+    return result, used
+
+
 def lcm_describe(args: Dict[str, Any], **kwargs: Any) -> str:
     """Inspect a summary node's subtree or get session DAG overview."""
     engine = _tools._require_engine(kwargs)
@@ -442,6 +480,7 @@ def lcm_expand(args: Dict[str, Any], **kwargs: Any) -> str:
             "next_content_offset": sliced["next_content_offset"],
             "has_more": sliced["has_more"],
         }
+        result.update(_shown_tool_calls(stored, max_tokens, sliced["content"])[0])
         if include_exact_ref and sliced["content_returned_chars"] > 0:
             exact_start = sliced["content_offset"]
             exact_end = exact_start + sliced["content_returned_chars"]
@@ -528,6 +567,7 @@ def lcm_expand(args: Dict[str, Any], **kwargs: Any) -> str:
             source_offset=source_offset,
             source_limit=source_limit,
             content_offset=content_offset,
+            show_tool_calls=True,
         )
         result = {
             "node_id": node_id,
