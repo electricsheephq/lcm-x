@@ -2,9 +2,10 @@
 
 import pytest
 
-from hermes_lcm import leaf_prep
+from hermes_lcm import escalation, leaf_prep
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.escalation import SummarySpendGuard, SweepBudgetExhausted
+from hermes_lcm.summary_prefix import COVER_NOTE_PREFIX
 from tests.test_787_slice1_background_leaf_prep import SUMMARY, _crossing_view, _turn_end, _view
 from tests.test_787_slice1_background_leaf_prep import _isolated as _isolated
 from tests.test_787_slice1_background_leaf_prep import provider as provider
@@ -44,6 +45,17 @@ def test_the_worker_keeps_more_merges_with_a_depth_target(make_engine, worker, p
     worker(engine)
     assert prep.status()["cached_merges"] == prep.status()["prepared_merges"] == kept
     assert prep.status()["dropped_merges"] == 0
+
+
+@pytest.mark.parametrize(("ratio", "groups"), [(0.0, 4), (0.3, 8)])
+def test_a_merge_that_comes_back_too_long_is_not_asked_again(make_engine, worker, prep, monkeypatch, ratio, groups):
+    engine = make_engine(summary_prefix_target_tokens=1, depth_target_ratio=ratio, background_leaf_prep_max_calls=64)
+    _add_nodes(engine, 20)
+    asked = []
+    monkeypatch.setattr(escalation, "summarize_with_escalation", lambda *, text, **_: asked.append(text) or (text, 3))
+    for _turn in range(3):
+        worker(engine)
+    assert len(asked) == len(set(asked)) == groups
 
 
 @pytest.mark.parametrize(("first", "limit", "merges"), [
@@ -88,6 +100,8 @@ def test_merges_first_wastes_no_calls(sweep, provider, clock, change):
     _turn_end(engine, view, tokens_now=55_000)
     clock.offset += 700
     asked.clear()
+    if change == "merge fails":
+        engine._config.background_leaf_prep_max_calls = 64  # room for a second try, which must not come
     if change == "route changed":
         engine._config.custom_instructions = "Write in French."
     _turn_end(engine, view, tokens_now=55_000)
@@ -128,6 +142,14 @@ def test_a_later_prepared_merge_never_overtakes_an_older_group(make_engine, mode
     assert _take_prepared(engine, any_depth=True) == (2, "no_prepared_merge") and model == []
     merged = [node.source_ids for node in engine._summary_frontier_nodes() if node.depth == 1]
     assert merged == [list(_ids(nodes[:2])), list(_ids(nodes[2:4]))]
+
+
+def test_a_cover_note_is_no_older_summary():
+    note, *nodes = [SummaryNode(node_id=index, summary=text, token_count=1) for index, text in enumerate(
+        (COVER_NOTE_PREFIX + " rows 1-2", "a", "b", "c"), 1)]
+    merge = leaf_prep.PreparedMerge(_ids(nodes[:2]), 0, "digest", "route", "text", 1, "model")
+    assert leaf_prep.oldest_of_their_depth(merge, [note, *nodes])
+    assert not leaf_prep.oldest_of_their_depth(merge, [nodes[2], *nodes[:2]])
 
 
 @pytest.mark.parametrize("change", ["text", "route", "gone"])

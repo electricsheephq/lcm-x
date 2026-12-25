@@ -162,6 +162,34 @@ def test_a_time_stop_keeps_its_own_reason(ready, monkeypatch, clock):
     assert leaf_prep.ready_chain(engine._store.db_path, "conv", _frontier(engine)) == chain[7:]
 
 
+@pytest.mark.parametrize(("change", "expected"), [
+    ({}, True), ({"forced": True}, False), ({"explicit_focus_topic": True}, False), ({"promoted_leaves": 0}, False),
+    ({"prep_enabled": False}, False), ({"depth_target_tokens": 0}, False),
+])
+def test_which_passes_the_rule_is_for(ready, change, expected):
+    engine, *_ = ready()
+    state = compaction._CompressionState(**{"promoted_leaves": 1, "prep_enabled": True, "depth_target_tokens": 1, **change})
+    assert engine._runs_on_prepared_work(state) is expected
+
+
+@pytest.mark.parametrize(("chain", "force"), [(True, False), (True, True), (False, False)])
+def test_where_merges_of_any_depth_are_taken(ready, monkeypatch, chain, force):
+    engine, view, prepared, events = ready()
+    if not chain:
+        leaf_prep.reject(engine._store.db_path, "conv", prepared, "host_unit_split")
+    run, enough, steps, savings = engine._run_threshold_sweep_condensation, engine._prepared_work_is_enough, [], []
+    monkeypatch.setattr(engine, "_run_threshold_sweep_condensation", lambda **options: (
+        options.get("cached_only") and steps.append(options.get("any_depth", False))) or run(**options))
+    monkeypatch.setattr(engine, "_prepared_work_is_enough", lambda state, saved=0: (
+        savings.append(saved) or enough(state, saved=saved)))
+    nodes = engine._summary_frontier_nodes()
+    _seed(engine, nodes[:2])
+    _compress(engine, view, force=force)
+    assert steps and set(steps) == {chain and not force}
+    assert len(steps) == (2 if chain and not force else 1)
+    assert max(savings) > 0  # what the prepared merge saved counts before the estimate has it
+
+
 def test_a_compaction_with_a_topic_goes_on(ready):
     engine, view, chain, events = ready()
     _compress(engine, view, focus_topic="the plan")
