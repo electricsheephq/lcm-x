@@ -678,7 +678,8 @@ While FastEmbed still builds its index, recall uses the vectors that exist
 together with the word search, for every `include` but `summaries`. While more
 than 200 messages are missing, or more than are indexed, the answer begins with `indexed`: `search by meaning covers 12,400 of 50,000 messages so far`.
 It counts the stored messages of the part that has no gap, from its oldest to its
-newest one, tool results included. In that state the page the word search alone
+newest one, tool results included; a message that the model fails on every time
+holds that part where it is. In that state the page the word search alone
 would give stands, and its last quarter (2 of 8 places) goes to
 what only the search by meaning found: a message without a vector can be found by
 its words only, and the usual order would push it off the page. With fewer
