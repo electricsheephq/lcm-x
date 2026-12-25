@@ -28,6 +28,7 @@ from tests.test_host_uid_shadow import _state_db
 from tests.test_overflow_reserves_sanitizer_stubs import (
     OBJECTIVE, add_summaries, assemble, assistant_calls, full_cap, result,
 )
+from tests.old_joined_row import old_joined_rows  # noqa: F401  (a fixture, asked for by name)
 
 
 def _host(monkeypatch, key="model_only"):
@@ -501,6 +502,7 @@ def _r2_survival_fit_standalone_summary(engine, monkeypatch, key, path):
     return fitted
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 @pytest.mark.parametrize("key", ["model_only"])
 @pytest.mark.parametrize("path", ["direct", "normal-compress", "exception-compress"])
 def test_r2_survival_fit_stamps_standalone_summary(engine, monkeypatch, key, path):
@@ -593,6 +595,7 @@ def test_t2_stamp_needs_no_host_constant(engine, monkeypatch, missing):
     assert output[1] == following
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 @pytest.mark.parametrize("shape", ["retained-fold", "retained-structured", "user-carrier"])
 def test_t3_human_carriers_stay_visible(engine, shape):
     _seed(engine)
