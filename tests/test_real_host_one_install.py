@@ -146,7 +146,7 @@ def fact_in_other_words(week: dict[str, Any]) -> bool:
 def fact_in_other_words_later(week: dict[str, Any]) -> bool:
     """The same question, asked again once every message is read for the search by meaning."""
     answers = week["last"]["answers"]
-    assert week["last"]["vectors"], "the background did not read every message within 120 seconds: nothing is said about the search"
+    assert week["last"]["vectors"], f"the background did not read every message in 120 s: this says nothing about the search\n{REPEAT}"
     return _place(answers.get("meaning later"), life.VET) is not None and _place(answers["meaning by words"], life.VET) is None
 
 
