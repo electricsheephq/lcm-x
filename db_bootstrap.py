@@ -154,6 +154,9 @@ class ExternalContentFtsSpec:
         indexed_column: str,
         trigger_sqls: Sequence[str],
         tokenize: str = "",
+        state_key: str = "fts_stem",
+        partial: bool = False,
+        setup_sql: str = "",
     ) -> None:
         self.table_name = table_name
         self.content_table = content_table
@@ -161,6 +164,11 @@ class ExternalContentFtsSpec:
         self.indexed_column = indexed_column
         self.trigger_sqls = tuple(trigger_sqls)
         self.tokenize = tokenize
+        # The optional indexes built in the background (stem, trigram): the prefix of their metadata keys, whether
+        # ``content_table`` holds only some of the messages, and what must exist before the index.
+        self.state_key = state_key
+        self.partial = partial
+        self.setup_sql = setup_sql
 
 
 def _is_sqlite_lock_error(exc: BaseException) -> bool:
@@ -995,8 +1003,8 @@ def classify_version_mismatch(conn: sqlite3.Connection) -> str:
     # The feature table's *internal* shape is intentionally NOT checked here — an
     # early-variant feature table is still an interim stamp, repaired on apply.
     allowed = set(_V5_CORE_TABLE_COLUMNS) | set(_V5_CORE_PRESENCE_ONLY)
-    allowed.add("messages_fts_stem")
-    for fts in (*_V5_CORE_PRESENCE_ONLY, "messages_fts_stem"):
+    allowed.update(("messages_fts_stem", "messages_fts_tri"))
+    for fts in (*_V5_CORE_PRESENCE_ONLY, "messages_fts_stem", "messages_fts_tri"):
         allowed.update(get_fts_shadow_table_names(fts))
     for table in tables:
         if table in allowed:
@@ -3788,9 +3796,11 @@ def _fts_tokenize_clause(spec: ExternalContentFtsSpec) -> str:
 
 
 def _create_stem_fts(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> None:
+    if spec.setup_sql:
+        conn.execute(spec.setup_sql)
     conn.execute(
         f"CREATE VIRTUAL TABLE IF NOT EXISTS {spec.table_name} USING fts5("
-        f"content, content='messages', content_rowid='store_id'{_fts_tokenize_clause(spec)})"
+        f"content, content='{spec.content_table}', content_rowid='store_id'{_fts_tokenize_clause(spec)})"
     )
     for sql in spec.trigger_sqls:
         conn.execute(sql)
@@ -3803,14 +3813,14 @@ def _stem_metadata(conn: sqlite3.Connection, key: str, value: str | None = None)
     return str(row[0]) if row else ""
 
 
-def _mark_stem_ready(conn: sqlite3.Connection) -> None:
-    _stem_metadata(conn, "fts_stem_state", "ready")
+def _mark_stem_ready(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> None:
+    _stem_metadata(conn, f"{spec.state_key}_state", "ready")
     if not get_existing_table_names(conn, ["lcm_migration_state"]):
-        logger.warning("Stem index ready; migration history table missing, skipping marker")
+        logger.warning("%s ready; migration history table missing, skipping marker", spec.table_name)
         return
     conn.execute(
         "INSERT OR IGNORE INTO lcm_migration_state(step_name, completed_at) "
-        "VALUES('fts_stem_v1', strftime('%s','now'))"
+        "VALUES(?, strftime('%s','now'))", (f"{spec.state_key}_v1",),
     )
 
 
@@ -3821,7 +3831,7 @@ def ensure_message_stem_fts(conn: sqlite3.Connection, spec: ExternalContentFtsSp
     read the stem index on this handle, whose state may claim ``ready`` over missing triggers."""
     if conn.execute("PRAGMA query_only").fetchone()[0]:
         return True
-    state = _stem_metadata(conn, "fts_stem_state")
+    state = _stem_metadata(conn, f"{spec.state_key}_state")
     if (state in ("ready", "backfilling")
             and get_existing_table_names(conn, [spec.table_name])
             and not _fts_missing_triggers(conn, spec)):
@@ -3842,99 +3852,142 @@ def ensure_message_stem_fts(conn: sqlite3.Connection, spec: ExternalContentFtsSp
                 conn.execute("BEGIN IMMEDIATE")
             finally:
                 conn.execute(f"PRAGMA busy_timeout={previous_timeout}")
-            state = _stem_metadata(conn, "fts_stem_state")
+            state = _stem_metadata(conn, f"{spec.state_key}_state")
             table_existed = bool(get_existing_table_names(conn, [spec.table_name]))
             missing = not table_existed or _fts_missing_triggers(conn, spec)
             _create_stem_fts(conn, spec)
             if missing and (state or table_existed):
                 # Writes skipped the index while a trigger was absent, whatever the prior state; an
                 # unreset backfill would skip those rows (their docsize exists) and still go ready.
-                _stem_metadata(conn, "fts_stem_reset", "1")
-                _stem_metadata(conn, "fts_stem_state", "backfilling")
-            elif (state != "ready" and _stem_metadata(conn, "fts_stem_reset") != "1"
+                _stem_metadata(conn, f"{spec.state_key}_reset", "1")
+                _stem_metadata(conn, f"{spec.state_key}_state", "backfilling")
+            elif (state != "ready" and _stem_metadata(conn, f"{spec.state_key}_reset") != "1"
                   and not conn.execute("SELECT 1 FROM messages LIMIT 1").fetchone()):
-                _mark_stem_ready(conn)
+                _mark_stem_ready(conn, spec)
             elif not state:
-                _stem_metadata(conn, "fts_stem_state", "backfilling")
+                _stem_metadata(conn, f"{spec.state_key}_state", "backfilling")
     except sqlite3.OperationalError as exc:
         if _is_sqlite_lock_error(exc):
-            logger.warning("Database busy: stem index initialization deferred to the next open")
+            logger.warning("Database busy: %s initialization deferred to the next open", spec.table_name)
+            return False
+        if "is full" in str(exc).lower():
+            logger.warning("Disk full: %s initialization deferred to the next open", spec.table_name)
             return False
         if "readonly" not in str(exc).lower() and "read-only" not in str(exc).lower():
             raise
-        logger.info("Read-only database: skipping optional stem index initialization")
+        logger.info("Read-only database: skipping optional %s initialization", spec.table_name)
         return True
-    if _stem_metadata(conn, "fts_stem_state") == "backfilling":
+    if _stem_metadata(conn, f"{spec.state_key}_state") == "backfilling":
         dispatch_background_stem_backfill(conn, spec)
     return True
 
 
-_stem_threads: dict[str, threading.Thread] = {}
+def ensure_message_trigram_fts(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> bool:
+    """``ensure_message_stem_fts`` for the trigram index, which SQLite before 3.34 cannot write.
+
+    There a store that a newer SQLite gave the triggers must lose them, or no message could be stored. The
+    next open under a newer SQLite finds them missing and fills the index anew."""
+    if trigram_supported():
+        return ensure_message_stem_fts(conn, spec)
+    if not conn.execute("PRAGMA query_only").fetchone()[0] and conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ?", (_extract_trigger_name(spec.trigger_sqls[0]),)
+    ).fetchone():
+        try:
+            with conn:
+                _drop_fts_triggers(conn, spec.trigger_sqls)
+                _stem_metadata(conn, f"{spec.state_key}_state", "backfilling")  # for a newer SQLite still at work
+        except sqlite3.OperationalError as exc:
+            logger.warning("%s triggers not dropped, the next open tries again: %s", spec.table_name, exc)
+    return False
+
+
+def trigram_supported() -> bool:
+    return sqlite3.sqlite_version_info >= (3, 34)
+
+
+_stem_threads: dict[tuple[str, str], threading.Thread] = {}
 _stem_lock = threading.Lock()
 
 
 def _run_stem_backfill(db_path: str, spec: ExternalContentFtsSpec, stamp: str) -> None:
+    table, key = spec.table_name, spec.state_key
+    missing = (f"FROM {spec.content_table} WHERE store_id > ? AND store_id <= ? "
+               f"AND NOT EXISTS (SELECT 1 FROM {table}_docsize WHERE id=store_id)")
     try:
         with closing(writer_connection(db_path, timeout=30)) as conn:
             def disk_available() -> bool:
                 if _check_disk_space(db_path):
                     return True
-                logger.warning("Low disk space: stem backfill skipped")
+                logger.warning("Low disk space: %s backfill skipped", table)
                 return False
 
             if not disk_available():
                 return
             conn.execute("BEGIN IMMEDIATE")
-            if _stem_metadata(conn, "fts_stem_reset") == "1":
-                conn.execute("INSERT INTO messages_fts_stem(messages_fts_stem) VALUES('delete-all')")
-                conn.execute("DELETE FROM metadata WHERE key='fts_stem_reset'")
+            if _stem_metadata(conn, f"{key}_reset") == "1":
+                conn.execute(f"INSERT INTO {table}({table}) VALUES('delete-all')")
+                conn.execute("DELETE FROM metadata WHERE key=?", (f"{key}_reset",))
             conn.commit()
             for _ in range(2):
                 # Page by key, 1000 existing rows at a time: sparse or imported store_ids cost no
                 # empty batches, so the run scales with the message count, not the id span.
-                last = conn.execute("SELECT COALESCE(MIN(store_id), 1) - 1 FROM messages").fetchone()[0]
+                last, page = conn.execute("SELECT COALESCE(MIN(store_id), 1) - 1 FROM messages").fetchone()[0], 1000
                 while True:
                     end = conn.execute(
                         "SELECT MAX(store_id) FROM (SELECT store_id FROM messages WHERE store_id > ? "
-                        "ORDER BY store_id LIMIT 1000)", (last,),
+                        "ORDER BY store_id LIMIT ?)", (last, page),
                     ).fetchone()[0]
                     if end is None:
                         break
+                    if spec.partial:
+                        # Rows an index leaves out cost a read, never the write lock. For the others the trigram
+                        # index takes about three times as long as the word index, so it takes 100 at a time.
+                        if not conn.execute(f"SELECT 1 {missing} LIMIT 1", (last, end)).fetchone():
+                            last, page = end, 1000
+                            continue
+                        if page == 1000:
+                            page = 100
+                            continue
                     if not disk_available():
                         return
                     conn.execute("BEGIN IMMEDIATE")
-                    conn.execute(
-                        "INSERT INTO messages_fts_stem(rowid, content) "
-                        "SELECT store_id, content FROM messages WHERE store_id > ? AND store_id <= ? "
-                        "AND NOT EXISTS (SELECT 1 FROM messages_fts_stem_docsize WHERE id=store_id)",
-                        (last, end),
-                    )
+                    conn.execute(f"INSERT INTO {table}(rowid, content) SELECT store_id, content {missing}", (last, end))
+                    if spec.partial:  # it can take longer than a claim lasts
+                        renewed = str(time.time())
+                        conn.execute("UPDATE metadata SET value=? WHERE key=? AND value=?", (renewed, f"{key}_claim", stamp))
+                        stamp = renewed
                     conn.commit()
-                    time.sleep(0.03)
+                    # A waiting writer looks again every 100 ms at the latest.
+                    time.sleep(0.15 if spec.partial else 0.03)
                     last = end
                 if not disk_available():
                     return
                 conn.execute("BEGIN IMMEDIATE")
-                indexed = conn.execute("SELECT COUNT(*) FROM messages_fts_stem_docsize").fetchone()[0]
-                total = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
-                if indexed == total and _stem_metadata(conn, "fts_stem_reset") != "1":
-                    _mark_stem_ready(conn)
+                if spec.partial:
+                    # Counting the wanted rows would read every message under the write lock. The pages covered
+                    # every id up to ``last``, and the triggers every message stored or changed since the start.
+                    complete = conn.execute(f"SELECT 1 {missing} LIMIT 1", (last, 2**63 - 1)).fetchone() is None
+                else:
+                    complete = (conn.execute(f"SELECT COUNT(*) FROM {table}_docsize").fetchone()
+                                == conn.execute("SELECT COUNT(*) FROM messages").fetchone())
+                if complete and _stem_metadata(conn, f"{key}_reset") != "1":
+                    _mark_stem_ready(conn, spec)
                     conn.commit()
                     return
                 conn.commit()
-            logger.warning("Stem backfill count mismatch; leaving state backfilling")
+            logger.warning("%s backfill incomplete; leaving state backfilling", table)
     except Exception:
-        logger.exception("Background stem backfill failed; leaving state backfilling")
+        logger.exception("Background %s backfill failed; leaving state backfilling", table)
     finally:
         try:
             with closing(writer_connection(db_path, timeout=0.05)) as cleanup:
-                cleanup.execute("DELETE FROM metadata WHERE key='fts_stem_claim' AND value=?", (stamp,))
+                cleanup.execute("DELETE FROM metadata WHERE key=? AND value=?", (f"{key}_claim", stamp))
                 cleanup.commit()
         except sqlite3.Error:
-            logger.warning("Could not clear stem backfill claim; it will expire")
+            logger.warning("Could not clear %s backfill claim; it will expire", table)
         with _stem_lock:
-            if _stem_threads.get(db_path) is threading.current_thread():
-                _stem_threads.pop(db_path, None)
+            if _stem_threads.get((db_path, table)) is threading.current_thread():
+                _stem_threads.pop((db_path, table), None)
 
 
 def dispatch_background_stem_backfill(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> None:
@@ -3942,22 +3995,23 @@ def dispatch_background_stem_backfill(conn: sqlite3.Connection, spec: ExternalCo
     if not db_path or db_path == ":memory:":
         return
     with _stem_lock:
-        if db_path in _stem_threads and _stem_threads[db_path].is_alive():
+        running = _stem_threads.get((db_path, spec.table_name))
+        if running is not None and running.is_alive():
             return
         stamp = str(time.time())
         try:
             with closing(writer_connection(db_path, timeout=INTEGRITY_SCAN_CLAIM_BUSY_TIMEOUT_MS / 1000)) as claim:
                 claim.execute("BEGIN IMMEDIATE")
-                previous = _stem_metadata(claim, "fts_stem_claim")
+                previous = _stem_metadata(claim, f"{spec.state_key}_claim")
                 if previous and float(stamp) - float(previous) < INTEGRITY_SCAN_STALE_SECONDS:
                     return
-                _stem_metadata(claim, "fts_stem_claim", stamp)
+                _stem_metadata(claim, f"{spec.state_key}_claim", stamp)
                 claim.commit()
         except sqlite3.Error:
-            logger.warning("Stem backfill claim locked; skipped for this open")
+            logger.warning("%s backfill claim locked; skipped for this open", spec.table_name)
             return
         thread = threading.Thread(target=_run_stem_backfill, args=(db_path, spec, stamp), daemon=True)
-        _stem_threads[db_path] = thread
+        _stem_threads[(db_path, spec.table_name)] = thread
         thread.start()
 
 
@@ -3969,13 +4023,17 @@ def join_background_stem_backfills(timeout: float | None = None) -> None:
 
 
 def stem_index_status(conn: sqlite3.Connection | None) -> str:
+    """The word-form index's state, with the trigram index's behind it while that one is being filled."""
     try:
-        state = _stem_metadata(conn, "fts_stem_state")
+        state = _stem_metadata(conn, "fts_stem_state") or "absent"
         if state == "backfilling":
             indexed = conn.execute("SELECT COUNT(*) FROM messages_fts_stem_docsize").fetchone()[0]
             total = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
-            return f"backfilling {indexed}/{total}"
-        return state or "absent"
+            state = f"backfilling {indexed}/{total}"
+        if _stem_metadata(conn, "fts_tri_state") == "backfilling":
+            indexed = conn.execute("SELECT COUNT(*) FROM messages_fts_tri_docsize").fetchone()[0]
+            state += f"; for Arabic, Thai, Korean, Japanese and Chinese: backfilling, {indexed} messages so far"
+        return state
     except (sqlite3.Error, AttributeError, TypeError):
         return "absent"
 

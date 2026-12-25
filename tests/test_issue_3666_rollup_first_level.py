@@ -222,6 +222,7 @@ def test_off_equals_main_over_a_month(parts, monkeypatch, zone):
         "fts_integrity_checked_at:messages_fts": "1796644800.0",
         "fts_integrity_checked_at:nodes_fts": "1796644800.0",
         "fts_stem_state": "ready",
+        "fts_tri_state": "ready",  # the trigram index is newer than that dump
         "rollup_first_level_store": "1",
         "schema_version": "5",
     }

@@ -34,7 +34,7 @@ for _name in ('lcm_chunk_meta', 'lcm_chunk_vectors', 'lcm_chunk_binary'):
 for _name in ('lcm_entities', 'lcm_entity_aliases', 'lcm_entity_keys', 'lcm_memory_notes',
               'lcm_memory_events', 'lcm_memory_host_file_revisions'):
     TABLES[_name] = 'unsupported'
-for _index in ('messages_fts', 'messages_fts_stem', 'nodes_fts'):
+for _index in ('messages_fts', 'messages_fts_stem', 'messages_fts_tri', 'nodes_fts'):
     TABLES[_index] = 'full-text'
     for _suffix in ('data', 'idx', 'content', 'docsize', 'config'):
         TABLES[f'{_index}_{_suffix}'] = 'full-text'

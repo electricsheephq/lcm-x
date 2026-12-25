@@ -34,6 +34,7 @@ from .db_bootstrap import (
     configure_connection,
     ensure_external_content_fts,
     ensure_message_stem_fts,
+    ensure_message_trigram_fts,
     held_checkpoint,
     mark_migration_step_complete,
     hold_store_locks,
@@ -64,6 +65,9 @@ from .search_query import (
     sanitize_like_query,
     AGE_DECAY_RATE,
     should_apply_directness_rank_adjustment,
+    TRIGRAM_SCRIPT_RANGES,
+    is_spaced_word,
+    trigram_terms,
     widen_cyrillic_terms,
 )
 from .message_content import canonical_value, count_surrogates
@@ -565,6 +569,41 @@ def build_message_stem_fts_spec() -> ExternalContentFtsSpec:
                 SELECT 'delete', old.store_id, old.content
                 WHERE EXISTS (SELECT 1 FROM messages_fts_stem_docsize WHERE id=old.store_id);
                 INSERT INTO messages_fts_stem(rowid, content) VALUES(new.store_id, new.content);
+            END;""",
+        ),
+    )
+
+
+def build_message_trigram_fts_spec() -> ExternalContentFtsSpec:
+    """Pieces of three characters of the messages written in Arabic, Thai, Korean, Japanese or Chinese.
+
+    A word of two characters is found as the beginning of a piece, so the view adds a space: the last word of a
+    message begins a piece too."""
+    script = f"GLOB '*[{TRIGRAM_SCRIPT_RANGES}]*'"
+    return ExternalContentFtsSpec(
+        table_name="messages_fts_tri", content_table="messages_tri_text",
+        content_rowid="store_id", indexed_column="content", tokenize="trigram",
+        state_key="fts_tri", partial=True,
+        setup_sql="CREATE VIEW IF NOT EXISTS messages_tri_text AS "
+                  f"SELECT store_id, content || ' ' AS content FROM messages WHERE content {script}",
+        trigger_sqls=(
+            f"""CREATE TRIGGER IF NOT EXISTS msg_fts_tri_insert AFTER INSERT ON messages
+                WHEN new.content {script} BEGIN
+                INSERT INTO messages_fts_tri(rowid, content) VALUES(new.store_id, new.content || ' ');
+            END;""",
+            f"""CREATE TRIGGER IF NOT EXISTS msg_fts_tri_delete AFTER DELETE ON messages
+                WHEN old.content {script} BEGIN
+                INSERT INTO messages_fts_tri(messages_fts_tri, rowid, content)
+                SELECT 'delete', old.store_id, old.content || ' '
+                WHERE EXISTS (SELECT 1 FROM messages_fts_tri_docsize WHERE id=old.store_id);
+            END;""",
+            f"""CREATE TRIGGER IF NOT EXISTS msg_fts_tri_update AFTER UPDATE OF content ON messages
+                WHEN old.content {script} OR new.content {script} BEGIN
+                INSERT INTO messages_fts_tri(messages_fts_tri, rowid, content)
+                SELECT 'delete', old.store_id, old.content || ' '
+                WHERE EXISTS (SELECT 1 FROM messages_fts_tri_docsize WHERE id=old.store_id);
+                INSERT INTO messages_fts_tri(rowid, content)
+                SELECT new.store_id, new.content || ' ' WHERE new.content {script};
             END;""",
         ),
     )
@@ -1237,6 +1276,7 @@ class MessageStore:
         self._conn.commit()
         # False: a busy writer deferred stem init, so this handle reads only the plain index.
         self._stem_usable = ensure_message_stem_fts(self._conn, build_message_stem_fts_spec())
+        self._trigram_usable = ensure_message_trigram_fts(self._conn, build_message_trigram_fts_spec())
 
     def _ensure_source_column(self) -> None:
         columns = {
@@ -3402,10 +3442,11 @@ class MessageStore:
         )
 
     def _stem_state(self) -> str:
-        if not getattr(self, "_stem_usable", True):
-            return ""
+        return self._index_state("fts_stem_state") if getattr(self, "_stem_usable", True) else ""
+
+    def _index_state(self, key: str) -> str:
         try:
-            row = self._conn.execute("SELECT value FROM metadata WHERE key='fts_stem_state'").fetchone()
+            row = self._conn.execute("SELECT value FROM metadata WHERE key=?", (key,)).fetchone()
         except sqlite3.Error:
             return ""
         return str(row[0]) if row else ""
@@ -3419,10 +3460,90 @@ class MessageStore:
         not answer as complete, so the plain index answers instead."""
         if term_notes is not None:
             kwargs["term_notes"] = term_notes
+        if stemmed and kwargs.get("allow_operators") and not kwargs.get("agent_operators"):
+            results = self._search_trigrams(query, *args, **kwargs)
+            if results is not None:
+                return results
         results = self._search_fts(query, *args, stemmed=stemmed, **kwargs)
         if self._last_fts_index == "stem" and self._stem_state() != "ready":
             results = self._search_fts(query, *args, stemmed=False, **kwargs)
         return results
+
+    def _search_trigrams(self, query: str, *args: Any, **kwargs: Any) -> List[Dict[str, Any]] | None:
+        """Recall's question with Arabic, Thai, Korean, Japanese or Chinese in it, from the trigram index.
+
+        Words of another script in it are asked of the word index as well, and the two rankings are merged by place,
+        since their scores have no common scale. None: not such a question, or no complete index; ``search`` goes on."""
+        pieces, pairs, words = trigram_terms(query)
+        if not (pieces or pairs) or not getattr(self, "_trigram_usable", True) or self._index_state("fts_tri_state") != "ready":
+            return None
+        results: List[Dict[str, Any]] = []
+        for most in (400, 4000):
+            try:
+                asked, all_asked = self._indexed_pieces(pieces, pairs, most)
+            except sqlite3.Error as exc:
+                if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
+                    raise
+                logger.warning("Trigram index not readable, searching without it: %s", exc)
+                return None
+            if asked:
+                match = " OR ".join(f'"{piece}"' for piece in asked)
+                results = self._search_fts(query, *args, _trigram_match=match, **kwargs)
+                if self._last_fts_index != "trigram":
+                    return results  # the index failed; the character scan answered
+            if all_asked or len(results) >= kwargs.get("limit", 20):
+                break  # else a rare piece left out may be the only one inside the asked time or session
+        if self._index_state("fts_tri_state") != "ready":
+            return None
+        if words:
+            merged: dict[int, Dict[str, Any]] = {}
+            for ranking in (results, self._search_fts(" OR ".join(words), *args, stemmed=True, **kwargs)):
+                for place, hit in enumerate(ranking, 1):
+                    first = merged.setdefault(hit["store_id"], {**hit, "search_rank": 0.0})
+                    first["search_rank"] -= 1 / (60 + place)
+            results = sorted(merged.values(), key=lambda hit: hit["search_rank"])[:kwargs.get("limit", 20)]
+        self._last_fts_index = "trigram"
+        return results
+
+    def _indexed_pieces(self, pieces: list[str], pairs: list[str], most: int) -> tuple[list[str], bool]:
+        """What to ask the trigram index: the pieces, and for each pair the pieces that begin with it, the most
+        common first and about ``most`` in all. And whether that is every piece there is for the pairs.
+
+        A long question is asked with its 48 rarest pieces only: they tell the messages apart, and hundreds of common
+        ones would not be done in time in a big store. Of a pasted text the beginning and the end count, where the
+        question itself stands."""
+        if len(pieces) <= 48 and not pairs:
+            return pieces, True
+        read_only = self._conn.execute("PRAGMA query_only").fetchone()[0]
+        try:
+            if read_only:  # a list of the index's pieces in this connection's own temporary space, nothing in the store
+                self._conn.execute("PRAGMA query_only=OFF")
+            self._conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS temp.messages_fts_tri_pieces "
+                               "USING fts5vocab(main, messages_fts_tri, row)")
+        finally:
+            if read_only:
+                self._conn.execute("PRAGMA query_only=ON")
+        if len(pieces) > 48:
+            messages: dict[str, int] = {}
+            for piece in dict.fromkeys(pieces[:150] + pieces[-150:]):
+                row = self._conn.execute(
+                    "SELECT doc FROM temp.messages_fts_tri_pieces WHERE term = ?", (piece.lower(),)).fetchone()
+                if row:  # a longer word is no single piece; the word index is asked for it
+                    messages[piece] = row[0]
+            return sorted(messages, key=messages.__getitem__)[:48], True
+        found: list[list[tuple[str, int]]] = []
+        for pair in pairs:
+            rows = self._conn.execute(
+                "SELECT term, doc FROM temp.messages_fts_tri_pieces WHERE term >= ? AND term < ? ORDER BY doc DESC",
+                (pair.lower(), pair.lower() + "\U0010ffff")).fetchall()
+            found.append([row for row in rows if not is_spaced_word(row[0][2:])] if is_spaced_word(pair) else rows)
+        # FTS5 looks at every piece for every row that holds one of them, so rare words can have all theirs.
+        if sum(map(len, found)) * sum(doc for rows in found for _, doc in rows) > 20_000_000:
+            each = max(8, min(most // 2, most // len(pairs)))
+        else:
+            each = 100_000
+        asked = [*pieces, *(piece for rows in found for piece, _ in rows[:each])]
+        return list(dict.fromkeys(asked)), all(len(rows) <= each for rows in found)
 
     @_search_with_head_copy_filter
     def _search_fts(self, query: str, session_id: str | None = None,
@@ -3437,7 +3558,7 @@ class MessageStore:
                     agent_operators: bool = False,
                     stemmed: bool = False,
                     matching_names: Collection[str] | None = None,
-                    _include_like_excerpt: bool = False, _memory=None, *, hide_copies: bool = False,
+                    _include_like_excerpt: bool = False, _memory=None, *, _trigram_match: str = "", hide_copies: bool = False,
                     hide_copies_same_observed_at: bool = False, _copy_ids=None,
                     term_notes: dict | None = None) -> List[Dict[str, Any]]:
         """FTS5 search across raw messages.
@@ -3462,11 +3583,13 @@ class MessageStore:
         syntax_retried = False
         terms = extract_search_terms(safe_query)
         phrases = extract_quoted_phrases(safe_query)
+        if _trigram_match:
+            fts_table, safe_query, terms, phrases = "messages_fts_tri", _trigram_match, [], []
         # LIKE is the fallback for text sanitization LOSES (CJK/emoji) and for a
         # query with no term left after it. A raw natural-language question is
         # NOT one of those: it sanitizes to a term form the index answers, so it
         # stays on the FTS path (F31 §3).
-        if requires_like_fallback(query, safe_query):
+        elif requires_like_fallback(query, safe_query):
             return self._search_like(
                 query,
                 session_id=session_id,
@@ -3485,9 +3608,9 @@ class MessageStore:
                 _include_excerpt=_include_like_excerpt, _memory=_memory,
             )
         widened = widen_cyrillic_terms(safe_query) if allow_operators and not agent_operators else safe_query
-        # FTS5 gathers all matches of a prefix again for every row it looks up, so a widened query walks its
-        # matches once and picks the page's rows out of them.
-        walk_matches, safe_query = widened != safe_query, widened
+        # FTS5 gathers all matches of a prefix or phrase again for every row it looks up, so a widened query and one
+        # for the trigram index walk their matches once and pick the page's rows out of them.
+        walk_matches, safe_query = bool(_trigram_match) or widened != safe_query, widened
 
         missing_time_columns = (
             self._search_missing_time_columns() if time_from is not None or time_to is not None else set()
@@ -3575,7 +3698,7 @@ class MessageStore:
                               m.tool_calls, m.tool_name, m.timestamp, m.token_estimate, m.pinned, m.conversation_id,
                               {ingested_at}, {observed_at}, {observed_at_source},
                               keys.search_rank,
-                              snippet({fts_table}, 0, '>>>', '<<<', '...', 40) as snippet
+                              snippet({fts_table}, 0, '>>>', '<<<', '...', {40 if not _trigram_match else 64}) as snippet
                        FROM {sources[0]}
                        CROSS JOIN {sources[1]}
                        CROSS JOIN messages m
@@ -3619,7 +3742,7 @@ class MessageStore:
                 if _memory is not None and offset == 0:
                     _memory['rows'] = [dict(zip(('store_id', 'session_id', 'timestamp', 'observed_at'), r))
                                        for r in memory_rows]
-                self._last_fts_index = "stem" if fts_table == "messages_fts_stem" else "plain"
+                self._last_fts_index = {"messages_fts_stem": "stem", "messages_fts_tri": "trigram"}.get(fts_table, "plain")
                 scanned_rows += len(rows)
             except sqlite3.Error as exc:
                 if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
@@ -3660,6 +3783,10 @@ class MessageStore:
                 base_columns = _MESSAGE_SELECT_COLUMN_COUNT
                 d["search_rank"] = r[base_columns] if len(r) > base_columns else None
                 d["snippet"] = r[base_columns + 1] if len(r) > (base_columns + 1) else ""
+                if fts_table == "messages_fts_tri":
+                    # The last space is the view's own, not the message's.
+                    mark = "<<<" if d["snippet"].endswith("<<<") else ""
+                    d["snippet"] = d["snippet"].removesuffix(mark).removesuffix(" ") + mark
                 d["_directness_score"] = _message_directness_score(d.get("role"), d.get("content"), terms, phrases)
                 if apply_directness_adjustment and d["search_rank"] is not None:
                     rank_adjustment = max(float(d["_directness_score"]), 0.0)

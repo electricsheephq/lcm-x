@@ -122,8 +122,8 @@ def _observe(tmp_path, monkeypatch, live, enabled):
         temporal_rollups_enabled=False,
         **overrides,
     ) as engine:
-        # A background stem rebuild may finish at different times across exports.
-        engine._store._stem_usable = False
+        # A background stem or trigram rebuild may finish at different times across exports.
+        engine._store._stem_usable = engine._store._trigram_usable = False
         with monkeypatch.context() as clock:
             clock.setattr(time, "time", NOW.timestamp)
             _seed_switch_store(engine, monkeypatch, live)

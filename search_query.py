@@ -32,6 +32,36 @@ _CYRILLIC_WORD_RE = re.compile(
     r"\u0400-\u052f"
     r"]+"
 )
+# Arabic, Thai, Korean, Japanese and Chinese. Thai, Japanese and Chinese have no spaces between words, Arabic and
+# Korean write small words together with the next or last one, so the word index misses most of their questions.
+# The ranges are used inside regular expressions here and inside the GLOB that chooses the trigram index's rows.
+_ARABIC_RANGES = (
+    "\u0600-\u06ff"
+    "\u0750-\u077f"
+    "\u08a0-\u08ff"
+    "\ufb50-\ufdff"
+    "\ufe70-\ufefc"
+)
+_PAIR_RANGES = (
+    "\u3005"  # the sign that repeats a character
+    "\u3040-\u30ff"
+    "\u3400-\u4dbf"
+    "\u4e00-\u9fff"
+    "\uac00-\ud7a3"
+)
+TRIGRAM_SCRIPT_RANGES = _ARABIC_RANGES + _PAIR_RANGES + (
+    "\u0e00-\u0e7f"  # Thai
+    "\u1100-\u11ff"  # Hangul in parts
+    "\u3130-\u318f"
+    "\u31f0-\u31ff"  # small and half-width katakana
+    "\uff66-\uff9f"
+    "\uf900-\ufaff"  # rare Chinese characters
+    "\U00020000-\U0003ffff"
+)
+_TRIGRAM_SCRIPT_RE = re.compile(f"[{TRIGRAM_SCRIPT_RANGES}]")
+# Two characters are a word in Chinese, Japanese and Korean. Two hiragana are nearly always an ending.
+_PAIR_RE = re.compile("(?![\u3040-\u309f]{2})" f"(?=([{_PAIR_RANGES}]{{2}}))")
+_SPACED_WORD_RE = re.compile(f"[A-Za-z0-9{_ARABIC_RANGES}]+")
 _QUOTED_PHRASE_RE = re.compile(r'"([^"]+)"')
 _BOOLEAN_OPERATORS = {"AND", "OR", "NOT", "NEAR"}
 _ASCII_CASE_FOLD = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
@@ -391,6 +421,42 @@ def widen_cyrillic_terms(match: str) -> str:
     again = [word[:max(min(5, len(word) - 1), len(word) - 2 - len(word) // 6)] + "*"
              if len(word) > 4 and _CYRILLIC_WORD_RE.fullmatch(word) else word for word in words]
     return " OR ".join([match, *again]) if again != words else match
+
+
+def trigram_terms(match: str) -> tuple[list[str], list[str], list[str]]:
+    """Split recall's OR query for the trigram index: (pieces, pairs, words). Three empty lists: not a question for it.
+
+    A run of Arabic, Thai, Korean, Japanese or Chinese becomes its overlapping pieces of three characters. ``pairs``
+    are its overlapping words of two characters and every term of up to two, which that index can only look up as
+    the beginning of a piece. What another script spells stays whole, as a piece and in ``words``, the part for the
+    word index. More terms than the character scan takes go there, which says how many it leaves out.
+    """
+    terms = [term for term in re.findall(r'"[^"]*"|[^\s"]+', match) if term != "OR"]
+    if len(terms) > LIKE_TERM_LIMIT or not _TRIGRAM_SCRIPT_RE.search(match):
+        return [], [], []
+    pieces: list[str] = []
+    pairs: list[str] = []
+    words: list[str] = []
+    for term in terms:
+        text = term.strip('"')
+        native = _TRIGRAM_SCRIPT_RE.search(text)
+        if not native and not requires_like_fallback(text, f'"{text}"'):
+            words.append(f'"{text}"' if text != term or text in _BOOLEAN_OPERATORS else text)
+        if len(text) < 3:
+            if len(text) == 2 or native and not is_spaced_word(text):
+                pairs.append(text)
+        elif not native or text != term:
+            pieces.append(text)
+        else:
+            pieces.extend(text[i:i + 3] for i in range(len(text) - 2))
+            pairs.extend(_PAIR_RE.findall(text))
+            words.extend(re.findall(r"[A-Za-z][A-Za-z0-9]+", text))
+    return list(dict.fromkeys(pieces)), list(dict.fromkeys(pairs)), list(dict.fromkeys(words))
+
+
+def is_spaced_word(text: str) -> bool:
+    """Whether the script of this word sets spaces between words, so that a letter behind it makes it another word."""
+    return text.isalnum() and bool(_SPACED_WORD_RE.fullmatch(text))
 
 
 def is_identifier_shaped_query(query: str) -> bool:

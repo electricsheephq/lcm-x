@@ -47,9 +47,11 @@ from .readonly_store import (
     derived_store_uuid,
     open_readonly_connection,
     probe_capabilities,
+    stem_usable,
     store_uuid_for,
 )
 from .rollup_periods import RollupCalendar
+from .store import build_message_trigram_fts_spec
 from .vector_store import _VECTOR_BYTEORDER, EmbeddingIdentity, VectorStore
 
 logger = logging.getLogger(__name__)
@@ -390,7 +392,8 @@ class StoreReader:
             engine = ReaderEngine(
                 config=config,
                 store=ReadOnlyMessageStore(self.store_path, store_conn, config=config, hermes_home=self.hermes_home,
-                                           stem_usable=caps.stem, fts_usable=caps.fts_messages),
+                                           stem_usable=caps.stem, fts_usable=caps.fts_messages,
+                                           trigram_usable=stem_usable(store_conn, build_message_trigram_fts_spec())),
                 dag=ReadOnlySummaryDAG(self.store_path, dag_conn, fts_usable=caps.fts_nodes,
                                        provenance_table=caps.summary_node_provenance,
                                        event_time_dates=config.event_time_dates),
