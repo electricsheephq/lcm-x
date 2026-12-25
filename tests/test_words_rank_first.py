@@ -222,6 +222,10 @@ def _in_range(store, session_id, time_from, time_to, event_time=True):
 ALPHA = {"event_time": True, "fts_table": "messages_fts", "match": "alpha"}
 
 
+def _old_way(conn, session_id, time_from, _time_to, **_options):
+    return sm._written_range_sql(conn, session_id, time_from)
+
+
 def _listed(store, *args, event_time=True):
     found = sm._range_ids_sql(store.connection, *args, **{**ALPHA, "event_time": event_time})
     if found is None:
@@ -326,7 +330,7 @@ def test_without_one_of_the_indexes_every_statement_stays(tmp_path, monkeypatch,
         assert missing not in {row[0] for row in store.connection.execute("SELECT name FROM sqlite_master")}
         for way in ("now", "before"):
             if way == "before":
-                monkeypatch.setattr(sm, "_range_ids_sql", lambda conn, session, start, _end, **_: sm._written_range_sql(conn, session, start))
+                monkeypatch.setattr(sm, "_range_ids_sql", _old_way)
             log = statements[way] = []
             # Without FTS5's own reads: they depend on what it keeps in memory.
             store.connection.set_trace_callback(lambda sql, log=log: None if sql.startswith("--") else log.append(sql))
@@ -375,34 +379,70 @@ def test_without_dates_no_statement_is_added(store, monkeypatch):
 @pytest.mark.usefixtures("always_a_list")
 @pytest.mark.parametrize("column", ["session_id", "conversation_id"])
 def test_many_sessions_or_conversations_keep_the_old_way(tmp_path, monkeypatch, column):
-    rows = [(f"s{i % 30}" if column == "session_id" else "s", "cli", f"c{i % 30}" if column == "conversation_id" else "c",
-             "user", "alpha", T0 + i, T0 + i) for i in range(300)]
-    store = _open(tmp_path / "many.db", monkeypatch, rows)
+    def row(name, sent):
+        return (name if column == "session_id" else "s", "cli", name if column == "conversation_id" else "c", "user", "alpha",
+                T0 + 500, sent)
+    store = _open(tmp_path / "many.db", monkeypatch, [row(f"n{i % 30}", T0 + i) for i in range(300)] + [
+        ("s", "cli", None, "user", "alpha", T0 + 500, T0 + 5)])  # Found by its sent time alone, at the end of the walk.
+    names = 30 if column == "conversation_id" else 31
     try:
-        for limit, narrowed in ((30, True), (29, False)):
+        for limit, narrowed in ((names, True), (names - 1, False)):
             monkeypatch.setattr(sm, "_RANK_FIRST_RANGE_SESSIONS", limit)
-            assert (_listed(store, None, None, T0 + 9) is not None) is narrowed
+            found = sm._range_ids_sql(store.connection, None, None, T0 + 9, **ALPHA)
+            assert (found is not None) is narrowed
+            if narrowed:  # Also with names that came after they were counted.
+                for i in range(3):
+                    store.connection.execute(
+                        "INSERT INTO messages(session_id,source,conversation_id,role,content,timestamp,observed_at) "
+                        "VALUES(?,?,?,?,?,?,?)", row(f"later{i}", T0 + 5))
+                ids = [found_id for found_id, in store.connection.execute(*found)]
+                assert sorted(ids) == sorted(_in_range(store, None, None, T0 + 9)) and len(ids) == 14
+                store.connection.rollback()
+        steps = []
+        monkeypatch.setattr(sm, "_RANK_FIRST_RANGE_SESSIONS", 3)
+        store.connection.set_progress_handler(lambda: steps.append(1), 1)
+        assert sm._range_ids_sql(store.connection, None, None, T0 + 9, **ALPHA) is None
+        assert len(steps) < 400  # About ten for each name: the walk ends at its bound.
     finally:
+        store.connection.set_progress_handler(None, 0)
         store.close()
 
 
-@pytest.mark.parametrize("matches", [499, 500, 501])
-def test_a_word_in_few_messages_needs_no_list(tmp_path, monkeypatch, matches):
-    """The rows of the matches are read then, so no walk over the sessions and no count of the range comes first."""
+@pytest.mark.parametrize("matches", [999, 1_000, 1_001])
+def test_a_word_in_few_messages_is_searched_the_old_way(tmp_path, monkeypatch, matches):
+    """Up to 1,000 matches: one small count, then the old statements. Above: the list of the range."""
     store = _open(tmp_path / "few.db", monkeypatch, _varied(matches) + [
         ("s", "cli", "c", "user", "gamma", T0 + i, None) for i in range(500)])
     store._ensure_identity_anchor_schema()
-    log = []
     try:
         for dates in ({"time_from": T0 + 100, "time_to": T0 + 600}, {"time_from": T0 + 100}, {"time_to": T0 + 600}):
             full, actual, tries = _both(store, monkeypatch, "alpha beta", limit=50, **dates)
             assert actual == full and len(actual) == 50 and tries[0]
-            log.clear()
-            store.connection.set_trace_callback(lambda sql: None if sql.startswith("--") else log.append(sql))
+            now, before = [], []
+            store.connection.set_trace_callback(lambda sql: None if sql.startswith("--") else now.append(sql))
             store.search("alpha beta", limit=50, sort="relevance", **dates)
+            with monkeypatch.context() as patch:
+                patch.setattr(sm, "_range_ids_sql", _old_way)
+                store.connection.set_trace_callback(lambda sql: None if sql.startswith("--") else before.append(sql))
+                store.search("alpha beta", limit=50, sort="relevance", **dates)
             store.connection.set_trace_callback(None)
-            assert any("RECURSIVE" in sql for sql in log) is (matches > 500)
-            assert len(log) == 2 or matches > 500
+            assert f"LIMIT {sm._RANK_FIRST_FEW_MATCHES + 1})" in now[0]
+            assert (now[1:] == before) is (matches <= 1_000)
+            assert any("talks" in sql for sql in now) is (matches > 1_000)
+    finally:
+        store.close()
+
+
+@pytest.mark.usefixtures("always_a_list")
+def test_two_long_lists_leave_the_old_one(tmp_path, monkeypatch):
+    """300 messages say they were sent long after they were written, so both new lists hold them all."""
+    store = _open(tmp_path / "late.db", monkeypatch, [
+        ("s", "cli", "c", "user", "alpha", T0 + i, T0 + i + 1e6) for i in range(300)] + [
+        ("s", "cli", "c", "user", "alpha", T0 + 5_000 + i, None) for i in range(20)])
+    store._ensure_identity_anchor_schema()
+    monkeypatch.setattr(sm, "_RANK_FIRST_RANGE_IDS", 100)
+    try:
+        assert len(_listed(store, None, T0 + 5_000, None)) == 20
     finally:
         store.close()
 
@@ -457,36 +497,38 @@ def test_too_big_for_one_value(tmp_path, monkeypatch, caplog):
         store.close()
 
 
-def test_interrupt_goes_up_and_nothing_runs_after_it(store, monkeypatch):
+@pytest.mark.parametrize("dates, step, count", [
+    ({}, "best AS MATERIALIZED", 1), ({"time_to": T0 + 9_000}, "INDEXED BY idx_msg_session_ts)", 1),
+    ({"time_to": T0 + 9_000}, "talks LIMIT", 2), ({"time_from": T0 + 9_000}, "observed_at IS NULL", 4)])
+def test_interrupt_goes_up_and_nothing_runs_after_it(store, monkeypatch, dates, step, count):
     conn, statements, stop = store.connection, [], []
 
     def trace(sql):
         if not sql.startswith("--"):  # FTS5's own reads
             statements.append(sql)
-        if "best AS MATERIALIZED" in sql:
+        if step in sql:
             stop.append(True)
 
     monkeypatch.setattr(store, "_search_like", lambda *a, **k: pytest.fail("LIKE ran after an interrupt"))
     conn.set_trace_callback(trace)
-    conn.set_progress_handler(lambda: bool(stop), 100)
+    conn.set_progress_handler(lambda: bool(stop), 1)
     try:
         with pytest.raises(sqlite3.OperationalError) as caught:
-            store.search("alpha OR filler", limit=50, sort="relevance", allow_operators=True)
+            store.search("alpha OR filler", limit=50, sort="relevance", allow_operators=True, **dates)
     finally:
         conn.set_progress_handler(None, 0)
         conn.set_trace_callback(None)
     assert caught.value.sqlite_errorcode == sqlite3.SQLITE_INTERRUPT
-    assert len(statements) == 1
+    assert len(statements) == count
 
 
-@pytest.mark.usefixtures("always_a_list")
 @pytest.mark.parametrize("options", [
     {}, {"exclude_session_ids": {"other"}}, {"session_id": "small"}, {"time_from": T0 + 1e6},
     {"time_from": T0 + 100, "time_to": T0 + 130}, {"time_to": T0 + 30}], ids=str)
 def test_message_rows_looked_up_do_not_grow_with_the_matches(tmp_path, monkeypatch, options):
     """Counted, not timed: a first filter that every row passes counts each message row the ranking looks up."""
     counts = []
-    for matches in (300, 3000):
+    for matches in (1_100, 3_000):  # Both more than the few that need no list of the range.
         late = [(*row[:5], T0 + 2e6, None) for row in _varied(40, "small")]
         store = _open(tmp_path / f"{matches}.db", monkeypatch, _varied(matches) + late)
         seen = []

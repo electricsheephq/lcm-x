@@ -269,7 +269,7 @@ def _fetch_ranked_search_rows(conn: sqlite3.Connection, sql: str, args: list[Any
 
 _RANK_FIRST_KEYS = 20_000  # Best-ranked ids kept before any message row is read.
 _RANK_FIRST_RANGE_IDS = 100_000  # A larger range passes enough of the best ids without its own set.
-_RANK_FIRST_FEW_MATCHES = 500  # Up to here, reading the row of every match costs less than a list of the range.
+_RANK_FIRST_FEW_MATCHES = 1_000  # Up to here, finding the messages of a range can cost more than it saves.
 _RANK_FIRST_RANGE_SESSIONS = 10_000  # With more sessions, finding them all costs more than the range saves.
 
 
@@ -314,8 +314,8 @@ def _range_ids_sql(
     A message's date is its ``observed_at``, or its ``timestamp`` when that is missing or not trusted. So one of the
     two lies in the range. And when the ``timestamp`` counts, ``observed_at`` is not between 2000 and ``time_from``:
     it is missing, older, or later than the write. That second list stays short on the day of an import.
-    The shorter one is taken, and none (None) for a few matches. ``_written_range_sql`` answers for one session, when
-    both lists are too long, and without idx_msg_conversation_observed, which the first host-stamped turn makes."""
+    The shorter one is taken. ``_written_range_sql`` answers for one session, for few matches, when both lists are too
+    long, and without idx_msg_conversation_observed, which the first host-stamped turn makes."""
     dates = [date for date in (time_from, time_to) if date is not None]
     if session_id is not None or not dates:
         return _written_range_sql(conn, session_id, time_from)
@@ -330,13 +330,13 @@ def _range_ids_sql(
             raise
         return _written_range_sql(conn, session_id, time_from)
     if matches <= _RANK_FIRST_FEW_MATCHES:
-        return None
+        return _written_range_sql(conn, session_id, time_from)
 
     def walk(name: str, column: str, index: str) -> str:
         """Every value of ``column``, one index seek each; it ends with NULL."""
         return f"""{name}(id) AS (SELECT min({column}) FROM messages INDEXED BY {index}
             UNION ALL SELECT (SELECT min({column}) FROM messages INDEXED BY {index} WHERE {column} > {name}.id)
-            FROM {name} WHERE {name}.id IS NOT NULL LIMIT {_RANK_FIRST_RANGE_SESSIONS + 1})"""
+            FROM {name} WHERE {name}.id IS NOT NULL)"""
 
     def between(column: str) -> str:
         return "".join(f" AND m.{column} {sign} ?" for sign, date in ((">=", time_from), ("<=", time_to)) if date is not None)
@@ -355,8 +355,8 @@ def _range_ids_sql(
             f"""WITH RECURSIVE {talks} {sent} AND m.observed_at IS NULL
                 UNION ALL {sent} AND m.observed_at < {_EVENT_TIME_FLOOR} UNION ALL {sent} AND m.observed_at >= ?""", [time_from]))
     walked = max(conn.execute(
-        f"WITH RECURSIVE {talks}, {sessions} SELECT (SELECT count(id) FROM talks), (SELECT count(id) FROM sessions)"
-    ).fetchone())
+        f"""WITH RECURSIVE {talks}, {sessions} SELECT (SELECT count(id) FROM (SELECT id FROM talks LIMIT ?)),
+            (SELECT count(id) FROM (SELECT id FROM sessions LIMIT ?))""", [_RANK_FIRST_RANGE_SESSIONS + 1] * 2).fetchone())
     best, longest = None, _RANK_FIRST_RANGE_IDS
     for sql, args in lists if walked <= _RANK_FIRST_RANGE_SESSIONS else ():
         size = conn.execute(f"SELECT count(*) FROM (SELECT 1 FROM ({sql}) LIMIT ?)", [*args, longest + 1]).fetchone()[0]
