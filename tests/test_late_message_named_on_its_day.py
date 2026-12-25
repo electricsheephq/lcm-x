@@ -162,13 +162,17 @@ def test_it_stands_beside_a_message_no_summary_holds(reader):  # noqa: F811
     assert day["uncovered"]["store_ids"] == [late, loose] and day["uncovered"]["count"] == 2
 
 
-@pytest.mark.parametrize("period, digest", [(MONDAY_LABEL, "@@DAY"), (WEEK, "@@WEEK"), ("14d", "@@LONG")])
+@pytest.mark.parametrize("period, digest", [  # The bytes of main before late messages were named.
+    (MONDAY_LABEL, "e4a3419e614c0935eb40f2e09b11a2bb38bfdc429d5e5d04e43ca7b17f1acda6"),
+    (WEEK, "82562026c88062117143d829e8b396939f0d8822cb8c48d23851e785d0293d87"),
+    ("14d", "3e8024f6716278522a511668e9c174a4655719ae78ff0a582d148f09e696ce8d")])
 def test_beside_a_text_of_the_older_form_nothing_changes(reader, period, digest):  # noqa: F811
     """It is made of whole summaries, and these hold the late message."""
     engine, _ = reader
     monday(engine, NEXT_MONDAY + timedelta(hours=9))
     append(engine, DAY, content="In no summary, so the long answer is made of days.")
-    build(reader, MONDAY, NEXT_MONDAY, week=True, own=False, model=lambda text, **kwargs: ("Dated account.", 1))
+    build(reader, *(MONDAY + timedelta(days=n) for n in range(8)), week=True, own=False,
+          model=lambda text, **kwargs: ("Dated account.", 1))
     payload, result = read(engine, period)
     assert any(part.get("kind") == "rollup" and "Dated account." in part["content"] for part in result["sections"])
     assert hashlib.sha256(payload.encode()).hexdigest() == digest
