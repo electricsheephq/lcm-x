@@ -1072,9 +1072,9 @@ def apply_prior(
 ) -> list[dict[str, Any]]:
     """Return scope/recency-ranked entries using the caller's explicit clock.
 
-    ``same_place``: the messages of the messenger place that is asked from, whatever chat there they are in. The preference
-    for ``scope_ids`` never lifts an older hit above a newer one of them that stands higher without it: a changed decision
-    would stand behind the old one.
+    ``same_place``: the messages of the messenger place that is asked from, whatever chat there they are in. One that is
+    newer than a hit of ``scope_ids``, and stands higher without that preference, goes before it: else a changed decision
+    would stand behind the old one. All other hits keep their order.
 
     Scores and order change only on fresh entry dictionaries; source hits and
     input entries are retained unchanged. No clock or store is read here.
@@ -1095,16 +1095,17 @@ def apply_prior(
         entry["_final_score"] = rank_score * (1.0 + bias * is_current) * recency
         if is_current:
             preferred.append((entry, _seconds(stamp), rank_score * recency))
-        elif hit.get("store_id") in same_place:
-            others.append((_seconds(stamp), rank_score * recency))
-    for entry, stamp, plain in sorted(preferred, key=lambda found: -found[0]["_final_score"]) if others else ():
-        newer = min((score for later, score in others if later > stamp > 0 and score > plain), default=math.inf)
-        if entry["_final_score"] >= newer:  # behind all of them, but not lower than without the preference
-            newer = math.nextafter(newer, 0.0)
-            while newer in taken:  # the preferred ones keep their order among themselves
-                newer = math.nextafter(newer, 0.0)
-            taken.add(newer)
-            entry["_final_score"] = newer
+        elif hit.get("node_id") is None and hit.get("store_id") in same_place:  # a summary carries a message's id, too
+            others.append((entry, _seconds(stamp), rank_score * recency))
+    for entry, stamp, plain in sorted(others, key=lambda found: found[2]) if preferred else ():
+        score = max((found["_final_score"] for found, earlier, by_itself in preferred
+                     if 0 < earlier < stamp and by_itself < plain), default=-math.inf)
+        if entry["_final_score"] <= score:
+            score = math.nextafter(score, math.inf)
+            while score in taken:  # the better of two such messages stands first
+                score = math.nextafter(score, math.inf)
+            taken.add(score)
+            entry["_final_score"] = score
     ordered.sort(
         key=lambda entry: (
             -float(entry["_final_score"]),
