@@ -643,6 +643,8 @@ removal (#1246), and `LCM_DEFERRED_MAINTENANCE_MAX_PASSES` only applies while it
 is on. The cache-friendly condensation and transcript GC keys were removed in
 v0.30.0; they are parsed and ignored, with one logger warning per process when
 each flag is true and no deprecation entry in `config_source_warnings`.
+A setting removed in v0.36.0 or later is still read and has no effect; the log says
+so once per process, naming the setting.
 
 `compression.target_ratio` and the host's other built-in-compressor ratios belong
 to the host's built-in compressor and are not read by LCM-X. How much one LCM-X
@@ -752,30 +754,31 @@ Useful environment variables:
 | `LCM_ENABLE_SLASH_COMMAND` | `false` | Enable the optional `/lcm` operator command surface |
 | `LCM_SENDER_CAPTURE` | `true` | Profile-aware, non-field toggle; `0` disables pending sender associations. Nullable columns remain; no historical backfill. Stores an unverified gateway session principal without changing stored or delivered text |
 | `LCM_EMBEDDINGS_ENABLED` | unset (local on) | Unset turns on local `fastembed` semantic recall; model warmup and index catch-up run in the background. `false` opts out without loading or downloading a model. Non-local providers need an explicit `true` |
-| `LCM_RERANK_WINDOW_LIMIT` | `0` | Optional positive cap on the `lcm_recall` rerank delivery window; `0` keeps the historical window unchanged, while a bound can stabilize the delivery set at `k ≤ limit` |
-| `LCM_RERANK_MARGIN` | `0.0` | Optional positive relevance-gap gate that holds the incoming rank-1 `lcm_recall` candidate unless the rerank challenger clears the margin |
+| `LCM_RERANK_WINDOW_LIMIT` | `0` | Removed in v0.36.0; still read, without effect, with one log line at start. The rerank step sees the first `limit` x 4 candidates, 50 at most. |
+| `LCM_RERANK_MARGIN` | `0.0` | Removed in v0.36.0; still read, without effect, with one log line at start. The order of the reranker is used as it is. |
 | `LCM_EMBEDDING_PROVIDER` | empty (`fastembed`) | Embedding provider: `voyage`, `ollama`, `fastembed`, or `openai-compatible` (`openai`/`siliconflow` aliases resolve to that provider identity) |
 | `LCM_EMBEDDING_MODEL` | empty | Provider model identifier. Configured cloud providers register it on session bind by default |
 | `LCM_EMBEDDING_BASE_URL` | empty | Required API root for `openai-compatible`; `/embeddings` is appended after trailing-slash normalization |
 | `LCM_EMBEDDING_API_KEY_ENV` | `LCM_EMBEDDING_API_KEY` | Name of the environment variable holding the OpenAI-compatible endpoint key; store the value in an operator secret manager, never in config/docs |
 | `LCM_EMBEDDING_STORAGE_DTYPE` | `float32` | Vector storage dtype for newly-registered embedding profiles: `float32` (byte-identical legacy path) or `int8` (per-vector quantization plus a sign-bit prescreen, a distinct profile identity). See [Vector storage scale options (v3)](#vector-storage-scale-options-v3) |
 | `LCM_EMBEDDING_STORE_DIM` | `0` | Optional Matryoshka truncation dimension for newly-registered profiles (`0` = full profile dim); truncated vectors are renormalized and are also a distinct profile identity |
-| `LCM_EMBEDDING_BINARY_PRESCREEN` | `false` | Write the sign-bit prescreen for float32 identities too (int8 identities always write it), unlocking the full-corpus two-stage KNN; flipping it on an already-populated identity mints a new, distinct identity rather than mutating the existing one |
+| `LCM_EMBEDDING_BINARY_PRESCREEN` | `false` | Removed in v0.36.0; still read, without effect, with one log line at start. An index that was built with it stays in use as it is. For a small, fast index use `LCM_EMBEDDING_STORAGE_DTYPE=int8`. |
 | `LCM_KNN_PRESCREEN_MULTIPLIER` | `4` | Stage-1 prescreen breadth for two-stage KNN: `M = multiplier × k` lowest-Hamming-distance survivors are exact-rescored |
 | `LCM_RERANK_ENABLED` | `false` | Let `lcm_recall` ask Voyage to rerank its bounded fused candidate window. Ordinary rerank failures preserve the incoming RRF order. When the embedding privacy residual detector refuses a candidate snippet, no rerank request is sent to Voyage (query embedding may already have run). The rerank stage keeps the incoming order and reports `provenance.rerank` as `skipped: privacy-withheld candidate (N of M)` (N refused snippets in a window of M); any other embedding privacy-policy error (a refused query, a policy revision mismatch, a dispatch-time check) fails the `lcm_recall` call instead. `lcm_grep` is unaffected. `LCM_EMBEDDING_PRIVACY_ENABLED` also governs the query and the candidate snippets that optional cloud rerank (`LCM_RERANK_ENABLED=true`, Voyage only, off by default) sends to Voyage. The privacy transform is off by default, so they are sent unfiltered unless it is `true`. |
 | `LCM_RERANK_MODEL` | `rerank-2.5-lite` | Voyage reranker model used by `lcm_recall`; set `rerank-2.5` for the quality-oriented model |
-| `LCM_RECALL_EXACT_RERUN_ENABLED` | `false` | Lets the recall tool retry full-text search for identifier and quoted queries whose full-text time share expired, even when semantic search returned hits. The optional rerun uses at most half the time left in the request (`recall_query_timeout_s`, default 8 s). Per-turn proactive recall and the pre-answer evidence hook skip this optional rerun. Example: `LCM_RECALL_EXACT_RERUN_ENABLED=false`. |
-| `LCM_RECALL_DELIVERY_ORDER` | `score` | Config field `recall_delivery_order`; `time` delivers the same selected hits oldest to newest by host observation time, then untimed hits and summaries in score order. Ties keep score order. Applies only to model-called hits delivery; session delivery and internal recall keep their existing order. Unknown values warn and use `score`. |
-| `LCM_RECALL_HIDE_COPIES` | `off` | Config field `recall_hide_copies`. Set `all` to group marked copies after fusion in agent-called `lcm_recall` with default delivery. Use `/lcm doctor dedupe mark` to populate markers. Grouping does not refill an arm's candidate slots. Unknown values use `off`. See [retrieval tools](retrieval-tools.md#grouping-marked-copies). |
-| `LCM_RECALL_GUIDANCE` | `v1` | `recall_guidance` (YAML `lcm.recall_guidance`; environment wins). `look` keeps the tool descriptions of `v1` and adds one paragraph to LCM-X's section of the system prompt that says when to search the store; see [when to look something up](retrieval-tools.md#when-to-look-something-up). `v2` adds guidance for questions spanning sessions and advertises `lcm_load_session` anchor parameters. With `detail="answer_ready"`, hits delivery reports `provenance.answer_ready.sessions_delivered` and `sessions_in_pool` (distinct sessions in the ranked pool plus delivered later-statement children). When fewer sessions were delivered than are in the pool, call again with `exclude_session_ids` set to the sessions already read. When a hit carries a `session_hint`, use it to read around that hit. Session delivery omits the hits-only provenance instruction. Values are stripped and lowercased; other values use `v1`. Internal recall is unchanged. See [retrieval tools](retrieval-tools.md). |
-| `LCM_RECALL_MIN_SESSIONS` | `0` | Int `recall_min_sessions` (YAML `lcm.recall_min_sessions`; environment wins), clamped 0..10. Opt-in session breadth for model-called recall; per-call `min_sessions` overrides it in either guidance mode. See [retrieval tools](retrieval-tools.md). |
-| `LCM_RECALL_SESSION_HINTS` | `false` | Bool `recall_session_hints` (YAML `lcm.recall_session_hints`; environment wins). Adds a callable `session_hint` to answer-ready hits and summary leads, using the anchor row's own session ID so it survives summary rollover. Independent of guidance version; internal recall is unchanged. See [retrieval tools](retrieval-tools.md). |
-| `LCM_RECALL_SUMMARY_EVENT_TIME` | `false` | Config field `recall_summary_event_time` (also `lcm.recall_summary_event_time` in config.yaml; the environment wins). `true` gives model-called `lcm_recall` summary hits and session-delivery summary leads `event_time_start`/`event_time_end`: the earliest and latest host `observed_at` over all their source messages, never LCM's write time, omitted when no source has one. A late or failed read omits them for every summary and sets `provenance.summary_event_time_unavailable` (`deadline` or `read_error`). Internal recall keeps its existing output. |
+| `LCM_RECALL_EXACT_RERUN_ENABLED` | `false` | Removed in v0.36.0; still read, without effect, with one log line at start. A full-text search cut short is still repeated when the search by meaning found nothing, and `incomplete` says when one was cut. |
+| `LCM_RECALL_DELIVERY_UNIT` | `hits` | Removed in v0.36.0; still read, without effect, with one log line at start. `lcm_load_session` with `after_store_id` reads on in that chat from any message. |
+| `LCM_RECALL_DELIVERY_ORDER` | `score` | Removed in v0.36.0; still read, without effect, with one log line at start. Hits come best first, and each says with `event_time` or `stored` how old it is. |
+| `LCM_RECALL_HIDE_COPIES` | `off` | Removed in v0.36.0; still read, without effect, with one log line at start. Replayed copies with the same host time are still grouped, as before. |
+| `LCM_RECALL_GUIDANCE` | `v1` | `recall_guidance` (YAML `lcm.recall_guidance`; environment wins). `look` keeps the tool descriptions of `v1` and adds one paragraph to LCM-X's section of the system prompt that says when to search the store; see [when to look something up](retrieval-tools.md#when-to-look-something-up). `v2` adds guidance for questions spanning sessions and advertises `lcm_load_session` anchor parameters. With `detail="answer_ready"`, `lcm_recall` reports `provenance.answer_ready.sessions_delivered` and `sessions_in_pool` (distinct sessions in the ranked pool). When fewer sessions were delivered than are in the pool, call again with `exclude_session_ids` set to the sessions already read. Values are stripped and lowercased; other values use `v1`. Internal recall is unchanged. See [retrieval tools](retrieval-tools.md). |
+| `LCM_RECALL_MIN_SESSIONS` | `0` | Removed in v0.36.0; still read, without effect, with one log line at start. The call's own `min_sessions` argument stays; the model is told about it with `LCM_RECALL_GUIDANCE=v2`. |
+| `LCM_RECALL_SESSION_HINTS` | `false` | Removed in v0.36.0; still read, without effect, with one log line at start. `expand_hint` opens a hit, and `lcm_load_session` with `after_store_id` reads on from it. |
+| `LCM_RECALL_SUMMARY_EVENT_TIME` | `false` | Config field `recall_summary_event_time` (also `lcm.recall_summary_event_time` in config.yaml; the environment wins). `true` gives model-called `lcm_recall` summary hits `event_time_start`/`event_time_end`: the earliest and latest host `observed_at` over all their source messages, never LCM's write time, omitted when no source has one. A late or failed read omits them for every summary and sets `provenance.summary_event_time_unavailable` (`deadline` or `read_error`). Internal recall keeps its existing output. |
 | `LCM_EVENT_TIME_DATES` | `true` | Config field `event_time_dates`. On: the raw-message date filters of `lcm_grep`, `lcm_recall` and `lcm_load_session`, and `lcm_recent`'s by-day event-time checks (the empty-day check, and the replay check on days that already have content), use a message's host time when it is on or after January 1, 2000 UTC and at most five minutes after storage, else its stored time; before verifying an empty day, `lcm_recent` also checks the family's recorded predecessor sessions; in this check a row's host time counts only if its conversation ID is the current one or blank. `false` returns all of these to stored time, and by-day coverage checks only the current conversation family. With the switch off, the opt-in summary event-time display (`LCM_RECALL_SUMMARY_EVENT_TIME`) still shows event times read from host observed times, while a time-bounded search uses stored time. So a summary can show a day that a search bounded to that day does not return. |
-| `LCM_RECALL_ADJACENT_REPLY` | `false` | Bool config field `recall_adjacent_reply` (also `lcm.recall_adjacent_reply` in YAML; environment overrides YAML). In hits delivery, place the next stored same-session, same-conversation reply from the other role (user ↔ assistant, not older than its source) after the rank-1 raw message and any question among the top three. At most three single-row reads, under the recall deadline; tool/empty/subagent replies are skipped without walking further. Keeps the candidate pool and hit limit; existing citation, session-density and character caps still apply. Session delivery and internal recall skip it. Not a tool argument. |
-| `LCM_RECALL_SNIPPET_WINDOW_HITS` | `0` | `recall_snippet_window_hits` (env `LCM_RECALL_SNIPPET_WINDOW_HITS`, YAML `lcm.recall_snippet_window_hits`) is off by default (`0`). Set N (clamped to 25) to give the first N selected message-excerpt hits in `detail="snippets"`, from chunk (vector) or keyword search, windows of up to 2,400 characters centred on the matched chunk, else the keyword match, else the query match; shorter messages come back whole. Each window carries `snippet_window` offsets, lengths and truncation metadata. Summary hits, adjacent replies and hits without hydrated content keep their existing snippets. Ranking and selection are unchanged. Larger snippets can mean fewer hits fit under `response_char_cap`; the response then sets `response_cap_truncated: true`. A skipped window read keeps the original snippets and reports `snippet_window_skipped` (`deadline` or `read_error`). Proactive recall ignores this setting. `answer_ready` and `delivery_unit="session"` are unchanged. Invalid values (including bools and negatives) warn and use `0`; environment overrides YAML. |
-| `LCM_RECALL_LATER_STATEMENTS` | `0` | Integer `recall_later_statements` (YAML `lcm.recall_later_statements`; environment overrides YAML), clamped to 5; invalid/negative values warn and use 0. After final selection, place one later lexical match after each of the first N eligible message hits (chronological with time ordering), within scope and deadline, never after the call’s wall clock. Children need an exact ref unseen by the caller in delta mode and a citable ref in reference-strict mode. They bypass the per-session limit; a full window loses its last plain hit to the undelivered tail, never a linked source, another child, or the FTS-anchored hit. Children hydrate around their own match with their own allowance; expanded counts can exceed the expanded-hit limit. `response_char_cap` still applies. Read-only; source/child store-ID links and requested/searched/found/delivered/displaced/ms provenance, plus deadline/read errors. Internal recall and session delivery skip it. Default output and schemas stay unchanged. See [retrieval tools](retrieval-tools.md). |
-| `LCM_RECALL_EXTRA_ENTRIES` | `0` | `recall_extra_entries` (env `LCM_RECALL_EXTRA_ENTRIES`, YAML `lcm.recall_extra_entries`; environment overrides YAML) is off by default (`0`). The value is a cap (clamped to 25); a call appends at most min(cap, floor(L/2)) extras from ranks L+1.. in snippets-only hits delivery, where L is the call's delivered limit (`limit` clamped to 25): at cap 25, L=20 → 10 extras and L=25 → 12. Extras are not counted in `total_results`; the candidate pool and rerank window are still sized from L. Each extra has exactly `kind`, `store_id`, `session_id`, `event_time`, `window` (up to 300 characters centred like snippet windows), and `extra=true`; `event_time` is the row's own host time, or null for summaries, missing rows and rows whose time was carried from a neighbour; summaries and missing rows use their own snippet. Duplicates of full hits (including `duplicate_store_ids`) or earlier extras are skipped without refill. Full hits and existing envelope fields stay unchanged; extras are dropped from the end to fit the response cap. A skipped read reports `extra_entries_skipped` (`deadline` or `read_error`). Response-cap truncation of full hits or exhausted ranking gives no extras or reason flag. Internal recall, `answer_ready` and session delivery ignore it. Invalid values warn and use `0`. |
+| `LCM_RECALL_ADJACENT_REPLY` | `false` | Removed in v0.36.0; still read, without effect, with one log line at start. `lcm_load_session` with `after_store_id` reads what came after a message. |
+| `LCM_RECALL_SNIPPET_WINDOW_HITS` | `0` | Removed in v0.36.0; still read, without effect, with one log line at start. `lcm_expand` with the `store_id` of a hit reads the whole message. |
+| `LCM_RECALL_LATER_STATEMENTS` | `0` | Removed in v0.36.0; still read, without effect, with one log line at start. Both statements stay findable; `event_time` and `stored` say which one is newer. |
+| `LCM_RECALL_EXTRA_ENTRIES` | `0` | Removed in v0.36.0; still read, without effect, with one log line at start. A call can ask for up to 25 hits with `limit`. |
 | `LCM_RECALL_FTS_ANCHOR` | `true` | With two or more `lcm_recall` arms, keep the full-text arm's best match in the ranked window when fusion pushed it out (at most one session displaced; the hit keeps its own score). Reported under `provenance.fts_anchor` (`fired`, `position`, `delivered`). Embeddings-off output is unchanged; an `fts` weight of `0` turns it off; `false` restores the previous order. Managed (evaOS fleet) profiles can set it only after a provisioning release adds it to the environment allowlist. See [retrieval tools](retrieval-tools.md#fts-anchor-slot-lcm_recall_fts_anchor) |
 | `LCM_EMBEDDING_BACKFILL_BATCH_SIZE` | `32` | Documents claimed per backfill batch (`/lcm embed backfill` and state/chunk backfill). Non-positive or non-integer values fall back to the default. The effective value also clamps to the provider request-item ceiling — the lower of `LCM_EMBEDDING_MAX_BATCH_ITEMS` (normalized like the provider: non-positive means 1) and 1000 — so the dry-run estimate always matches real request splits |
 | `LCM_EMBEDDING_REQUEST_FILL` | `0` | Share of Voyage's request limits (0 to 1) to target with whole messages in a manual chunk backfill. At 0, use default batches. If a filled request is rate-limited, use default batches for its unpublished documents and the remaining selection |
@@ -2484,9 +2487,6 @@ some exactness for full-corpus reach at much lower query cost:
   truncated to that many leading dimensions and renormalized before
   storage/quantization and before scoring search queries. The stored dimension is also part of the profile
   identity hash, so truncated vectors never mix with full-dimension ones.
-- `LCM_EMBEDDING_BINARY_PRESCREEN` (default `false`) writes the sign-bit
-  Hamming prescreen for float32 identities too (int8 identities always write
-  it), unlocking the two-stage KNN described below.
 - `LCM_KNN_PRESCREEN_MULTIPLIER` (default `4`) sets the two-stage KNN's stage-1
   prescreen breadth: `M = multiplier × k` lowest-Hamming-distance survivors are
   loaded and exact-rescored in stage 2. Larger values widen the approximate
@@ -2501,19 +2501,16 @@ whole corpus was reached, but stage-1 keeps only the closest `M` candidates
 before the exact rescore, so the result is an approximate top-k rather than the
 exhaustive top-k that exact-scan `coverage='full'` gives.
 
-**Safety design (flipping the prescreen flag never silently truncates a
-corpus).** `LCM_EMBEDDING_BINARY_PRESCREEN` growing a companion sign-bit table
-means a prescreen corpus must never be read as if it were a legacy
-binary-free float32 corpus. Flipping the flag on an already-populated float32
-identity therefore mints a **new, distinct profile identity** (folded into the
-identity hash) rather than adding sign-bits to the existing one in place. As a
-second, independent guard, the two-stage path only engages when the sign-bit
-table is a **complete** mirror of the vector table for that identity — every
-stored vector has a matching sign-bit row. If the two tables disagree (a
-partially-populated prescreen, or none at all), `knn` falls back to the
-existing exact bounded/full scan and reports honest `bounded`/`full` coverage
-instead of silently dropping rows the sign-bit table doesn't cover while still
-claiming `coverage='full'`.
+**An index from `LCM_EMBEDDING_BINARY_PRESCREEN`.** Up to v0.35.0 this setting wrote
+sign bits beside float32 vectors too. It was removed in v0.36.0. An index that was
+built with it stays in use, new vectors still get their sign bits, and nothing is
+embedded again. New indexes never get them. **Before going back to v0.35.0 or older,
+set it to `true` again:** without it the old version starts a new, empty index and
+embeds everything again. A
+cloud index gets no new sign bits, so it goes back to the exact scan with its first
+new vector. The two-stage path only engages when every stored vector has its
+sign-bit row; otherwise `knn` uses the exact bounded/full scan and reports honest
+`bounded`/`full` coverage.
 
 **Measured trade-offs (C1 bench, 92,997-vector real chunk archive, Voyage
 `voyage-context-3`, dim 1024):**
@@ -2521,21 +2518,19 @@ claiming `coverage='full'`.
 | Path | Coverage | Query latency (warm) | Peak RSS | recall@10 vs. exact |
 |---|---|---|---|---|
 | float32 full-scan (default) | `full` | ~195ms | ~3.3GB | — (exact) |
-| float32 + binary prescreen, two-stage | `full_approx` | ~67ms | ~279MB | 0.96 |
+| float32 with sign bits (index from before v0.36.0), two-stage | `full_approx` | ~67ms | ~279MB | 0.96 |
 | int8, two-stage | `full_approx` | ~65ms | ~279MB | 0.84 |
 
 The int8 path trades additional recall for roughly a quarter of the disk
 footprint of stored vectors (quantized bytes vs. float32), making it the option
-for installs with limited disk space; the float32+binary path keeps full-precision
-vectors on disk and gives up less recall for the same query-time and RAM win.
+for installs with limited disk space or memory.
 
-**Current limitation.** Enabling `LCM_EMBEDDING_BINARY_PRESCREEN` (or switching
-to `int8`) on an archive that is already fully embedded requires a full
+**Current limitation.** Switching to `int8` on an archive that is already fully embedded requires a full
 re-backfill under the newly-minted identity — there is no shipped operator path
-yet to derive the prescreen bits (or quantized vectors) locally from the
+yet to derive the quantized vectors locally from the
 existing float32 corpus without re-registering and re-running
 `/lcm embed backfill --apply` against the new identity. A local-derive
-migration path (computing sign-bits/quantization from already-stored float32
+migration path (computing quantization from already-stored float32
 vectors, no provider re-call) is planned but not yet built.
 
 ## Use LCM-X memory from Claude Code (read-only)

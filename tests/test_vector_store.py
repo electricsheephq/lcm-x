@@ -13,6 +13,7 @@ from hermes_lcm import db_bootstrap
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryDAG, SummaryNode
 from hermes_lcm.store import MessageStore
+from hermes_lcm.vector_store import _BINARY_PRESCREEN_REVISION_TAG as TAG
 from hermes_lcm.vector_store import EmbeddingIdentity, VectorStore
 import hermes_lcm.vector_store as vector_store_module
 
@@ -88,12 +89,13 @@ def _record_embedding(
 def test_store_dim_query_matches_caller_truncation(tmp_path, task, dtype, prescreen):
     pytest.importorskip("numpy")
     db_path = tmp_path / "store-dim.db"
-    config = LCMConfig(embedding_store_dim=2, embedding_binary_prescreen=prescreen)
+    config = LCMConfig(embedding_store_dim=2)
     dag = SummaryDAG(db_path)
     messages = MessageStore(db_path)
     store = VectorStore(db_path, config=config)
     try:
-        profile_hash = store.register_profile("reduced", "mock", 2, dtype=dtype, task=task)
+        profile_hash = store.register_profile(
+            "reduced", "mock", 2, dtype=dtype, task=task, revision=TAG if prescreen and dtype == "float32" else "")
         profile = store.connection.execute(
             "SELECT revision FROM lcm_embedding_profile WHERE identity_hash = ?", (profile_hash,)
         ).fetchone()
@@ -131,18 +133,18 @@ def test_store_dim_query_matches_caller_truncation(tmp_path, task, dtype, prescr
         dag.close()
 
 
-@pytest.mark.parametrize("prescreen", [False, True])
+@pytest.mark.parametrize("revision", ["", TAG])
 @pytest.mark.parametrize("profile", [False, True])
-def test_a_store_without_summaries_or_messages_is_empty_not_broken(tmp_path, prescreen, profile):
+def test_a_store_without_summaries_or_messages_is_empty_not_broken(tmp_path, revision, profile):
     """#3430: nothing to search is not the same as missing vectors, also without a session filter."""
     pytest.importorskip("numpy")
     db_path = tmp_path / "new.db"
     dag, messages = SummaryDAG(db_path), MessageStore(db_path)
-    store = VectorStore(db_path, config=LCMConfig(embedding_binary_prescreen=prescreen))
+    store = VectorStore(db_path, config=LCMConfig())
     try:
         if profile:  # warmup and the background pass register them before the first summary
-            store.register_profile("scope", "mock", 2)
-            store.register_profile("scope", "mock", 2, task="chunk")
+            store.register_profile("scope", "mock", 2, revision=revision)
+            store.register_profile("scope", "mock", 2, task="chunk", revision=revision)
             store.ensure_chunk_schema()
 
         def search():
@@ -162,18 +164,18 @@ def test_a_store_without_summaries_or_messages_is_empty_not_broken(tmp_path, pre
         dag.close()
 
 
-@pytest.mark.parametrize("prescreen", [False, True])
-def test_knn_scope_distinguishes_empty_sessions_and_missing_vectors(tmp_path, prescreen):
+@pytest.mark.parametrize("revision", ["", TAG])
+def test_knn_scope_distinguishes_empty_sessions_and_missing_vectors(tmp_path, revision):
     pytest.importorskip("numpy")
     db_path = tmp_path / "summary-scope.db"
     dag = SummaryDAG(db_path)
     messages = MessageStore(db_path)
-    store = VectorStore(db_path, config=LCMConfig(embedding_binary_prescreen=prescreen))
+    store = VectorStore(db_path, config=LCMConfig())
     try:
         _add_summary(dag, session_id="unembedded", created_at=1.0)
         embedded = _add_summary(dag, session_id="embedded", created_at=1.0)
-        store.register_profile("scope", "mock", 2)
-        _record_embedding(store, embedded, "summary", "scope", [1.0, 0.0])
+        store.register_profile("scope", "mock", 2, revision=revision)
+        _record_embedding(store, embedded, "summary", "scope", [1.0, 0.0], identity=store.capture_identity("scope"))
 
         def search(sessions, **kwargs):
             return store.knn([1.0, 0.0], model="scope", conversation_ids=sessions, **kwargs)

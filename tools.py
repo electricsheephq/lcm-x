@@ -14,7 +14,6 @@ import sqlite3
 import stat
 import threading
 import time
-import unicodedata
 from contextlib import closing, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from types import SimpleNamespace
@@ -121,15 +120,14 @@ from .retrieval_core import (
 )
 from .search_query import (
     AGE_DECAY_RATE, LIKE_TERM_LIMIT, build_recall_or_query, contains_emoji, is_identifier_shaped_query,
-    extract_quoted_phrases, normalize_search_sort, recall_content_terms,
+    normalize_search_sort, recall_content_terms,
     requires_like_fallback, agent_grep_operands,
 )
 from .sidecar_ingest import sidecar_session_id
-from .head_copy import _head_copy_candidate, exclude_head_copies, known_head_copies_in_rows, known_head_copy_ids
+from .head_copy import exclude_head_copies, known_head_copies_in_rows, known_head_copy_ids
 from .store import _normalize_observed_at, build_message_fts_spec, get_recall_message, is_own_answer
 from .vector_store import VectorStore, _interrupt_read_on_deadline
 from .config import effective_embedding_model, LCMConfig, embedding_provider_id, normalize_embedding_provider, profile_bound
-from .config import _recall_extra_entries, _recall_later_statements, _recall_snippet_window_hits
 
 if TYPE_CHECKING:
     from .engine import LCMEngine
@@ -607,7 +605,6 @@ _LCM_RECALL_VALID_INCLUDE = frozenset({"all", "summaries", "verbatim"})
 # budget; hybrid recall reserves the remainder for provider resolution, vector
 # arms, hydration, fusion, and optional reranking.
 _LCM_RECALL_FTS_MAX_BUDGET_FRACTION = 0.25
-_LCM_RECALL_EXACT_RERUN_TIME_SHARE = 0.5
 # Disclosure for a capped FTS expiry. Removed again when the arm is re-run (#265).
 _LCM_RECALL_FTS_CAPPED_REASON = "full-text arm capped to preserve semantic recall budget"
 # The vector-corpus preflight guards the budget split above, so its own scan
@@ -4041,7 +4038,6 @@ def _lcm_recall_answer_ready_content(
     expanded_limit: int = _LCM_RECALL_ANSWER_READY_EXPANDED_HIT_LIMIT,
     rows_by_id: dict[int, dict[str, Any]] | None = None,
     fts_arm_index: int | None = None,
-    char_cap: int = _LCM_RECALL_ANSWER_READY_CONTENT_CHARS,
 ) -> dict[tuple, dict[str, Any]]:
     """Hydrate selected exact refs with bounded reads and no retrieval search.
 
@@ -4078,7 +4074,7 @@ def _lcm_recall_answer_ready_content(
                 content,
                 match_start=0,
                 match_end=min(len(content), _LCM_RECALL_SNIPPET_CHARS),
-                char_cap=char_cap,
+                char_cap=_LCM_RECALL_ANSWER_READY_CONTENT_CHARS,
             )
             hydrated[identity] = {
                 **window,
@@ -4094,7 +4090,7 @@ def _lcm_recall_answer_ready_content(
             continue
         content = str(stored.get("content") or "")
         span = hit.get("chunk_span") or {}
-        if not span and len(content) > char_cap:
+        if not span and len(content) > _LCM_RECALL_ANSWER_READY_CONTENT_CHARS:
             # Short rows keep their legacy evidence_span and output bytes.
             # Emoji has no lexical hydration terms; use LIKE's verified span.
             for candidate in [hit, *entry.get("_alternates", [])]:
@@ -4107,8 +4103,7 @@ def _lcm_recall_answer_ready_content(
                 if like_span is not None:
                     span = {"char_start": like_span[0], "char_end": sum(like_span)}
                     break
-        if not span and (hit.get("later_statement_of") is not None or
-                         fts_arm_index is not None and fts_arm_index in entry.get("ranks", {})):
+        if not span and fts_arm_index is not None and fts_arm_index in entry.get("ranks", {}):
             # Fusion may retain a chunk preview; use the FTS representation of
             # this same row when it is available, before the literal fallback.
             for candidate in [hit, *entry.get("_alternates", [])]:
@@ -4142,7 +4137,7 @@ def _lcm_recall_answer_ready_content(
             content,
             match_start=match_start,
             match_end=match_end,
-            char_cap=char_cap,
+            char_cap=_LCM_RECALL_ANSWER_READY_CONTENT_CHARS,
         )
         hydrated[identity] = {
             **window,
@@ -4152,54 +4147,6 @@ def _lcm_recall_answer_ready_content(
             **_lcm_recall_event_time(stored),
         }
     return hydrated
-
-
-def _lcm_recall_snippet_windows(
-    engine: "LCMEngine", entries: list[dict[str, Any]], *, deadline: float,
-    extra_entries: bool = False, **kwargs,
-) -> tuple[dict[tuple, dict[str, Any]], str | None]:
-    """Optional content read on a private connection, bounded by recall's budget."""
-    if time.monotonic() >= deadline:
-        return {}, "deadline"
-    try:
-        messages = [entry for entry in entries if entry["hit"].get("kind") == "message_excerpt"
-                    and entry["hit"].get("store_id") is not None] if extra_entries else entries
-        db_path = Path(engine._store.db_path).resolve()
-        with closing(sqlite3.connect(
-            f"{db_path.as_uri()}?mode=ro", uri=True,
-            timeout=max(0.001, deadline - time.monotonic()),
-        )) if messages else nullcontext() as conn:
-            if conn is not None:
-                conn.execute("PRAGMA query_only=ON")
-                conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
-            ids = [int(entry["hit"]["store_id"]) for entry in messages]
-            columns = "content, role, source" + (", observed_at, observed_at_source" if extra_entries else "")
-            rows = conn.execute(
-                "SELECT store_id, " + columns + " FROM messages WHERE store_id IN ("
-                + ",".join("?" for _ in ids) + ")", ids,
-            ).fetchall() if conn is not None else []
-            rows_by_id = {row[0]: dict(zip(columns.split(", "), row[1:])) for row in rows}
-            # An extra shows only event_time, so a carried (borrowed) stamp is
-            # shown as no time rather than as the row's own.
-            timed = [int(sid) for sid, row in rows_by_id.items() if row.get("observed_at") is not None]
-            carried = (engine._store.get_carried_stamp_ids(timed, connection=conn)
-                       if extra_entries and timed else set())
-            for sid in carried:
-                rows_by_id[sid]["observed_at"] = None
-            content = _lcm_recall_answer_ready_content(engine, messages, rows_by_id=rows_by_id, **kwargs)
-    except Exception as exc:  # noqa: BLE001 - optional read must never fail recall
-        logger.warning("lcm_recall %s read failed: %s",
-                       "extra entries" if extra_entries else "snippet window", type(exc).__name__)
-        return {}, "deadline" if time.monotonic() >= deadline else "read_error"
-    if extra_entries:
-        for entry in entries:
-            hit = entry["hit"]
-            if _hit_identity(hit) not in content:
-                snippet = hit.get("snippet") or ""
-                content[_hit_identity(hit)] = _lcm_recall_content_window(
-                    snippet, match_start=0, match_end=len(snippet), char_cap=300,
-                )
-    return ({}, "deadline") if time.monotonic() >= deadline else (content, None)
 
 
 def _lcm_recall_bounded_reason(
@@ -4870,73 +4817,15 @@ def _lcm_recall_rerank(
     if not ranked:
         return ordered, "skipped: empty rerank result", []
 
-    rerank_margin = float(getattr(config, "rerank_margin", 0.0) or 0.0)
-    if rerank_margin <= 0:
-        # This is the historical rerank path. Keep it structurally unchanged for
-        # rerank_margin == 0.0 so the default output ordering remains byte-identical.
-        rerank_scores = [
-            [int(index), head[index]["hit"].get("session_id"), float(relevance)]
-            for index, relevance in ranked
-            if 0 <= index < len(head)
-        ]
-        reordered: list[dict[str, Any]] = []
-        seen: set[int] = set()
-        for index, _relevance in ranked:
-            if 0 <= index < len(head) and index not in seen:
-                reordered.append(head[index])
-                seen.add(index)
-        for index, entry in enumerate(head):
-            if index not in seen:
-                reordered.append(entry)
-        reordered.extend(ordered[window:])
-        return reordered, "applied", rerank_scores
-
-    # Keep score telemetry in provider order, before the positive-margin gate
-    # changes the resulting candidate order. VoyageProvider already filters
-    # invalid indices; the bounds check also keeps test doubles safe.
-    valid_ranked = [
-        (int(index), float(relevance))
-        for index, relevance in ranked
-        if 0 <= int(index) < len(head)
-    ]
     rerank_scores = [
-        [index, head[index]["hit"].get("session_id"), relevance]
-        for index, relevance in valid_ranked
+        [int(index), head[index]["hit"].get("session_id"), float(relevance)]
+        for index, relevance in ranked
+        if 0 <= index < len(head)
     ]
-
-    # If the provider did not score the incoming incumbent, fail open rather
-    # than guessing its relevance.
-    incumbent_relevance = next(
-        (relevance for index, relevance in valid_ranked if index == 0),
-        None,
-    )
-    if incumbent_relevance is None:
-        return ordered, "skipped: partial rerank result", rerank_scores
-    challenger_index, challenger_relevance = max(
-        valid_ranked,
-        key=lambda item: (item[1], -item[0]),
-    )
-    if (
-        challenger_index == 0
-        or challenger_relevance - incumbent_relevance < rerank_margin
-    ):
-        reordered = [head[0]]
-        seen = {0}
-        for index, _relevance in valid_ranked:
-            if index != 0 and index not in seen:
-                reordered.append(head[index])
-                seen.add(index)
-        for index, entry in enumerate(head):
-            if index not in seen:
-                reordered.append(entry)
-        reordered.extend(ordered[window:])
-        return reordered, "applied: rank1-held", rerank_scores
-
-    # The positive-margin override takes exactly the historical rerank order.
     reordered: list[dict[str, Any]] = []
     seen: set[int] = set()
-    for index, _relevance in valid_ranked:
-        if index not in seen:
+    for index, _relevance in ranked:
+        if 0 <= index < len(head) and index not in seen:
             reordered.append(head[index])
             seen.add(index)
     for index, entry in enumerate(head):
@@ -5151,268 +5040,6 @@ def default_semantic_cpu_limited(config) -> bool:
             and effective_cpus() <= 2)
 
 
-_LCM_RECALL_ADJACENT_SQL = (
-    "SELECT store_id, session_id, conversation_id, role, source, tool_calls, tool_call_id, tool_name, content, "
-    "timestamp, observed_at FROM messages WHERE {where} ORDER BY store_id LIMIT 1"
-)
-
-
-def _lcm_recall_next_row(conn, session_id: str, store_id: int) -> dict[str, Any] | None:
-    """The next recallable row of ``session_id`` after ``store_id``."""
-    where, args = ["session_id = ?", "store_id > ?"], [session_id, int(store_id)]
-
-    def read():
-        row = conn.execute(_LCM_RECALL_ADJACENT_SQL.format(where=" AND ".join(where)), args).fetchone()
-        return dict(row) if row is not None else None
-
-    row = read()
-    if row is not None and _head_copy_candidate(row):
-        copies = known_head_copy_ids(conn, session_id)
-        if row["store_id"] in copies:
-            exclude_head_copies(where, args, copies)
-            return read()
-    return row
-
-
-def _lcm_recall_adjacent_reply(
-    engine, ordered, source_rows, *, limit, deadline, excluded, allowed, read_next=None,
-    time_window=None,
-):
-    """Atomically place up to three same-conversation replies; never write rows.
-
-    A reply is the next stored row of the source's session when it comes from the
-    other conversational role (user/assistant) and is not older than the source.
-    Reads use a private read-only connection bounded by the recall deadline.
-    """
-    placed = list(ordered)
-    pairs = []
-    conn = None
-    try:
-        if time.monotonic() >= deadline:
-            raise TimeoutError
-        for rank, source in enumerate(ordered[:min(3, limit)]):
-            hit = source["hit"]
-            row = source_rows.get(hit.get("store_id"))
-            if (hit.get("kind") == "summary" or hit.get("node_id") is not None
-                    or row is None or row.get("role") not in ("user", "assistant")):
-                continue
-            if rank and not str(row.get("content") or "").strip().endswith("?"):
-                continue
-            session_id = row.get("session_id")
-            if (not session_id or session_id in excluded
-                    or (allowed is not None and session_id not in allowed)):
-                continue
-            if read_next is None:
-                uri = f"{Path(engine._store.db_path).resolve().as_uri()}?mode=ro"
-                conn = sqlite3.connect(uri, uri=True, timeout=max(0.001, deadline - time.monotonic()))
-                conn.row_factory = sqlite3.Row
-                conn.execute("PRAGMA query_only=ON")
-                conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
-                conn.execute("BEGIN")
-                read_next = partial(_lcm_recall_next_row, conn)
-            neighbour = read_next(session_id, int(hit["store_id"]))
-            if time.monotonic() >= deadline:
-                raise TimeoutError
-            if neighbour is None:
-                continue
-            if time_window is not None and not recall_delivery._timestamp_in_window(
-                recall_delivery._message_event_time(neighbour, enabled=engine._config.event_time_dates), time_window,
-            ):
-                continue
-            content = str(neighbour.get("content") or "")
-            sid = neighbour.get("session_id")
-            source_seen = _normalize_observed_at(row.get("observed_at"))
-            reply_seen = _normalize_observed_at(neighbour.get("observed_at"))
-            if (sid != session_id
-                    or (neighbour.get("conversation_id") or "") != (row.get("conversation_id") or "")
-                    or neighbour.get("role") not in ("user", "assistant")
-                    or neighbour.get("role") == row.get("role")
-                    or neighbour.get("tool_calls") or not content.strip()
-                    or neighbour.get("source") == _SUBAGENT_SOURCE
-                    or (source_seen is not None and reply_seen is not None
-                        and reply_seen < source_seen)):
-                continue
-            store_id = int(neighbour["store_id"])
-            # Locate the source before moving anything: an earlier reply may have
-            # moved it as a copy, so match its store_id among message entries.
-            source_index = next((i for i, item in enumerate(placed)
-                                 if item["hit"].get("kind") != "summary"
-                                 and item["hit"].get("store_id") == hit["store_id"]), None)
-            existing = next((i for i, entry in enumerate(placed)
-                             if entry["hit"].get("kind") != "summary"
-                             and (entry["hit"].get("store_id") == store_id
-                                  or store_id in entry["hit"].get("duplicate_store_ids", []))), None)
-            if source_index is None or existing == source_index:
-                continue
-            if existing is not None and existing < limit:
-                continue
-            if existing is not None:
-                # A pool entry keeps its own scores, ranks and arms; it is only moved.
-                entry = placed.pop(existing)
-                entry = {**entry, "hit": dict(entry["hit"])}
-                if existing < source_index:
-                    source_index -= 1
-            else:
-                reply = {
-                    "kind": "message_excerpt", "store_id": store_id,
-                    "session_id": sid, "role": neighbour.get("role"),
-                    "source": neighbour.get("source") or "",
-                    "timestamp": neighbour.get("timestamp") or 0,
-                    "content_offset": 0, "snippet": content[:_LCM_RECALL_SNIPPET_CHARS],
-                    "from_current_session": sid == engine.current_session_id,
-                }
-                reply["expand_hint"] = _lcm_recall_excerpt_expand_hint(reply)
-                # No arm ranks: the reply was not retrieved by any arm.
-                entry = {"hit": reply, "rrf_score": source["rrf_score"],
-                         "_final_score": source["_final_score"], "ranks": {}}
-            entry["hit"]["adjacent_to"] = hit["store_id"]
-            placed.insert(source_index + 1, entry)
-            pairs.append({"store_id": store_id, "after_store_id": hit["store_id"]})
-        if time.monotonic() >= deadline:
-            raise TimeoutError
-    except TimeoutError:
-        return ordered, [], "deadline"
-    except sqlite3.OperationalError as exc:
-        if time.monotonic() >= deadline:
-            return ordered, [], "deadline"
-        return ordered, [], f"read_failed:{type(exc).__name__}"
-    except Exception as exc:  # noqa: BLE001 - optional read must never fail recall
-        return ordered, [], f"read_failed:{type(exc).__name__}"
-    finally:
-        if conn is not None:
-            conn.close()
-    # Every placed pair; delivery publishes those whose reply the final hits carry.
-    return placed, pairs, None
-
-
-def _lcm_recall_later_statements(engine, ordered, identity_rows, *, n, limit, query, seen_refs, fts_arm_index, deadline, excluded, allowed,
-                               hydrate=None, rows_by_id=None, reference_strict=False, answer_ready_content=None,
-                               delta_requested=False, fts_anchor_identity=None, time_window=None):
-    """Place one later lexical match per source, atomically and read-only."""
-    started, now = time.monotonic(), time.time()
-    info = dict(requested=n, searched=0, found=0, delivered=0, ms=0, displaced=0)
-    placed, tail = ordered[:limit], ordered[limit:]
-    def replay_ids(hit):
-        return {hit.get("store_id"), *hit.get("duplicate_store_ids", [])}
-    seen = set().union(*(replay_ids(e["hit"]) for e in placed))
-    sources = [entry for entry in placed[:limit] if entry["hit"].get("store_id") is not None
-               and entry["hit"].get("kind") != "summary" and entry["hit"].get("node_id") is None
-               and entry["hit"].get("adjacent_to") is None]
-    def normalize(text):
-        return " ".join(unicodedata.normalize("NFKC", str(text or "")).casefold().split())
-    reason, children, child_rows, displaced, child_sources = None, [], {}, [], {}
-    try:
-        if time.monotonic() >= deadline:
-            raise TimeoutError
-        if any(s["hit"]["store_id"] not in identity_rows for s in sources):
-            raise OSError
-        for source in sources[:n]:
-            hit = source["hit"]
-            row = identity_rows.get(hit["store_id"], {})
-            if not str(row.get("content") or "").strip():
-                continue
-            observed = _normalize_observed_at(row.get("observed_at"))
-            source_time = observed or _normalize_observed_at(hit.get("timestamp"))
-            if source_time is None:
-                continue
-            info["searched"] += 1
-            candidates, error = _lcm_recall_fts_arm(
-                engine, hit.get("_fts_snippet") or hit.get("snippet") or "",
-                candidate_limit=10, deadline=deadline, excluded_session_ids=excluded,
-                **(time_window or {}),
-            )
-            if error:
-                raise TimeoutError if time.monotonic() >= deadline or error.get("timeout") else OSError
-            candidates = [c for c in candidates if c["store_id"] not in seen
-                          and c.get("session_id") not in excluded
-                          and (allowed is None or c.get("session_id") in allowed)]
-            rows, reason = _lcm_recall_event_time_rows(
-                engine, [c["store_id"] for c in candidates], deadline=deadline,
-            ) if candidates else ({}, None)
-            if reason:
-                raise TimeoutError if reason == "deadline" else OSError
-            prior = [{"hit": {"store_id": sid}, "rrf_score": 0.0, "ranks": {}} for sid in seen if sid is not None]
-            fresh = [{"hit": c, "rrf_score": 0.0, "ranks": {}} for c in candidates]
-            texts = duplicate_identity_rows(engine, prior + fresh, deadline=deadline) if candidates else {}
-            if any(c["store_id"] not in texts or c["store_id"] not in rows for c in candidates):
-                raise OSError
-            child_rows.update(texts)
-            # Replay copies of a delivered or already chosen row join its group, never a second slot.
-            candidates = [g["hit"] for g in collapse_duplicate_candidates(prior + fresh, texts)
-                          if not replay_ids(g["hit"]) & seen]
-            for candidate in candidates:
-                candidate_observed = _normalize_observed_at(rows[candidate["store_id"]].get("observed_at"))
-                if ((observed is None) != (candidate_observed is None)
-                        or normalize(texts[candidate["store_id"]]["content"]) == normalize(row.get("content"))):
-                    continue
-                stamp = candidate_observed if observed is not None else _normalize_observed_at(candidate.get("timestamp"))
-                if stamp is None or not source_time < stamp <= now:
-                    continue
-                store_id = candidate["store_id"]
-                group = replay_ids(candidate)
-                group |= set().union(*(replay_ids(e["hit"]) for e in tail if e["hit"].get("kind") != "summary" and group & replay_ids(e["hit"])))
-                if group - {store_id}:
-                    candidate = {**candidate, "duplicate_store_ids": sorted(group - {store_id})}
-                children.append({"hit": {**candidate, "later_statement_of": hit["store_id"]},
-                                 "rrf_score": source["rrf_score"], "_final_score": source["_final_score"], "ranks": {}})
-                child_sources[_hit_identity(candidate)] = _hit_identity(hit)
-                seen |= group
-                info["found"] += 1
-                break
-        _annotate_subagent_lineage(engine, [child["hit"] for child in children])
-        hydrated = hydrate(children, query=query, expanded_limit=len(children),
-                           rows_by_id={**child_rows, **(rows_by_id or {})},
-                           fts_arm_index=fts_arm_index) if hydrate and children else {}
-        for child in children:
-            hit = child["hit"]
-            ref = recall_delivery._exact_ref(hit, hydrated.get(_hit_identity(hit)))
-            source = next((e for e in placed if _hit_identity(e["hit"]) == child_sources[_hit_identity(hit)]), None)
-            if source is None or ref in seen_refs or (reference_strict or delta_requested) and ref is None:
-                continue
-            if len(placed) >= limit:
-                removable = next((e for e in reversed(placed)
-                                  if e is not source and _hit_identity(e["hit"]) != fts_anchor_identity
-                                  and not e["hit"].get("has_later_statements") and "later_statement_of" not in e["hit"]), None)
-                if removable is None:
-                    continue
-                placed.remove(removable)
-                displaced.insert(0, removable)
-                info["displaced"] += 1
-            index = placed.index(source)
-            placed[index:index + 1] = [{**source, "hit": {**source["hit"], "has_later_statements": [hit["store_id"]]}}, child]
-            tail = [e for e in tail if e["hit"].get("kind") == "summary" or not replay_ids(e["hit"]) & replay_ids(hit)]
-        placed += displaced + tail
-        if time.monotonic() >= deadline:
-            raise TimeoutError
-        if answer_ready_content is not None:
-            answer_ready_content.update(hydrated)
-    except Exception as exc:  # noqa: BLE001 - optional expansion never fails recall
-        reason = "deadline" if isinstance(exc, TimeoutError) or time.monotonic() >= deadline else "read_error"
-        placed, info["displaced"] = ordered, 0
-    info["ms"] = round((time.monotonic() - started) * 1000, 3)
-    return placed, info, reason
-
-
-def _lcm_recall_session_hint(
-    engine: "LCMEngine", hit: dict[str, Any], *, time_window: dict[str, float | None] | None = None,
-) -> str | None:
-    try:
-        store_id = hit.get("store_id")
-        if time_window is None and hit.get("node_id") is not None and (hit.get("kind") == "summary" or store_id is None):
-            sources = engine._dag.source_message_ids(hit["node_id"], limit=1)
-            store_id = sources[0] if sources else None
-        row = engine._store.get(store_id) if store_id is not None else None
-        if row and time_window is not None and not recall_delivery._timestamp_in_window(
-            recall_delivery._message_event_time(row, enabled=engine._config.event_time_dates), time_window,
-        ):
-            return None
-        session = row.get("session_id") if row else None
-        return f"lcm_load_session(session_id={session!r}, anchor_store_id={store_id})" if session else None
-    except Exception:  # Optional hints must not fail recall or suppress other hints.
-        logger.debug("LCM session hint skipped", exc_info=True)
-        return None
-
-
 def _lcm_recall_session_floor(
     ordered: list[dict[str, Any]], limit: int, requested: int,
     *, protected_entry: dict[str, Any] | None = None,
@@ -5574,14 +5201,13 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     requested_limit = parsed_limit
     limit = min(requested_limit, _LCM_RECALL_LIMIT_CAP)
 
-    floor_default = max(0, min(10, _parse_int_value(getattr(engine._config, "recall_min_sessions", 0), 0)))
     floor_arg = kwargs.get("min_sessions", args.get("min_sessions"))
     try:
-        min_sessions = (floor_default if isinstance(floor_arg, bool) or (
+        min_sessions = (0 if isinstance(floor_arg, bool) or (
             isinstance(floor_arg, float) and not floor_arg.is_integer()) else
-                        max(0, min(10, _parse_int_value(floor_arg, floor_default))))
+                        max(0, min(10, _parse_int_value(floor_arg, 0))))
     except OverflowError:
-        min_sessions = floor_default
+        min_sessions = 0
 
     scope_bias, scope_bias_error = _parse_optional_float(args.get("scope_bias"), "scope_bias")
     if scope_bias_error:
@@ -5638,9 +5264,6 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     if min_sessions:
         candidate_limit = min(_LCM_GREP_HYBRID_CANDIDATE_CAP, max(100, limit * 8))
     rerank_window = min(50, max(1, limit * 4))
-    rerank_window_limit = int(getattr(engine._config, "rerank_window_limit", 0))
-    if rerank_window_limit > 0:
-        rerank_window = min(rerank_window, rerank_window_limit)
 
     embeddings_enabled = bool(getattr(engine._config, "embeddings_enabled", False))
     provider_override = str(kwargs.get("provider_override") or "").strip()
@@ -5703,12 +5326,9 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
 
     served_fts_index = "plain"
     # -- FTS arm (the default-on value: works with embeddings disabled) --
-    def _run_fts_arm(fallback: bool = False, *, optional_rerun: bool = False) -> None:
+    def _run_fts_arm(fallback: bool = False) -> None:
         nonlocal timed_out, served_fts_index, fts_capped_expiry
         fts_deadline = deadline
-        if optional_rerun:
-            start = time.monotonic()
-            fts_deadline = min(deadline, start + (deadline - start) * _LCM_RECALL_EXACT_RERUN_TIME_SHARE)
         fts_sub_budget_applied = False
         configured_provider = provider_override or str(
             getattr(engine._config, "embedding_provider", "") or ""
@@ -5765,11 +5385,6 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                 degraded_reasons.append("full-text rerun skipped: workers busy")
             else:
                 degraded_reasons.append("full-text arm skipped: workers busy")
-            return
-        if optional_rerun and fts_error is not None and fts_error.get("timeout"):
-            coverage["fts"] = "none"
-            timing.fts_runs.append("expired")
-            degraded_reasons.append("full-text rerun expired")
             return
         if fallback and fts_capped_expiry:
             degraded_reasons.remove(_LCM_RECALL_FTS_CAPPED_REASON)
@@ -6064,28 +5679,15 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                         timing.record("chunk", arm_started)
 
     # -- Retry capped FTS once within the request deadline if the semantic arms
-    # returned no hits (#265). With exact reruns enabled, identifier and quoted
-    # queries can also retry with semantic hits in hand. Per-turn recall (proactive
-    # recall and the pre-answer evidence hook) opts out of that extension so it
-    # keeps the original per-turn behavior.
-    # The optional rerun uses at most half the remaining time, so delivery keeps the rest.
+    # returned no hits (#265).
     fts_rerun = (
         fts_capped_expiry
         and not arm_hits.get("summary")
         and not arm_hits.get("chunk")
         and time.monotonic() < deadline
     )
-    exact_rerun = (
-        fts_capped_expiry
-        and not fts_rerun
-        and kwargs.get("exact_rerun", True)
-        and getattr(engine._config, "recall_exact_rerun_enabled", False)
-        and (is_identifier_shaped_query(query) or bool(extract_quoted_phrases(query)))
-        and time.monotonic() < deadline
-    )
-    if fts_rerun or exact_rerun:
-        fts_rerun = True
-        _run_fts_arm(fallback=True, optional_rerun=exact_rerun)
+    if fts_rerun:
+        _run_fts_arm(fallback=True)
 
     # What each search did, not which reason it left: some cuts leave none. A
     # requested search counts as cut off unless it returned or could not start.
@@ -6106,34 +5708,8 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     )
     timing.arms = arm_order
     timing.timeout = timed_out
-    delivery_unit = kwargs.get("delivery_unit", getattr(engine._config, "recall_delivery_unit", "hits"))
-    delivery_order = kwargs.get("delivery_order", getattr(engine._config, "recall_delivery_order", "score"))
-    adjacent_reply = kwargs.get("adjacent_reply", getattr(engine._config, "recall_adjacent_reply", False))
-    later_n = _recall_later_statements(kwargs.get("later_statements", getattr(engine._config, "recall_later_statements", 0)))
-    copy_options = {}
-    copy_filter = None
-    folded_copies = False
-    if (getattr(engine._config, "recall_hide_copies", "off") == "all"
-            and kwargs.keys() == {"engine"} and not _reader_any_session(engine)):
-        if (delivery_unit == "hits" and delivery_order == "score"
-                and not (adjacent_reply or later_n or min_sessions or delta_requested)):
-            from .retrieval_core import RecallCopyFamilies
-
-            copy_options["copy_families"] = RecallCopyFamilies()
-        else:
-            copy_filter = {"mode": "all", "status": "skipped_delivery_mode"}
-    identity_rows = duplicate_identity_rows(
-        engine, ordered, deadline=deadline, **copy_options,
-        **((time_window or {}) if copy_options else {}),
-    )
-    ordered = collapse_duplicate_candidates(ordered, identity_rows, **copy_options)
-    if copy_options:
-        families = copy_options["copy_families"]
-        if families.canonical is None:
-            copy_filter = {"mode": "all", "status": "skipped_marker_unavailable"}
-        else:
-            folded_copies = families.grouped > 0
-            copy_filter = {"mode": "all", "status": "applied", "grouped": families.grouped}
+    identity_rows = duplicate_identity_rows(engine, ordered, deadline=deadline)
+    ordered = collapse_duplicate_candidates(ordered, identity_rows)
     fts_arm_index = arm_order.index("fts") if "fts" in arm_order else None
     now = time.time()
     scope_session_ids = set(_recent._recent_conversation_scope_session_ids(engine))
@@ -6168,15 +5744,6 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     #    Proactive recall passes ``fts_anchor=False`` (an internal keyword, not
     #    a tool argument): it filters hits by a score floor after the call, so
     #    an FTS-only anchor below that floor would displace an eligible hit. --
-    # -- Optional adjacent replies (default OFF), before the FTS anchor so the
-    #    #950 anchor guarantee still holds over the final window. --
-    adjacent_pairs, adjacent_unavailable = [], None
-    if delivery_unit != "session" and adjacent_reply:
-        ordered, adjacent_pairs, adjacent_unavailable = _lcm_recall_adjacent_reply(
-            engine, ordered, identity_rows, limit=limit, deadline=deadline,
-            excluded=excluded_session_ids, allowed=candidate_session_ids,
-            **({"time_window": time_window} if time_window else {}),
-        )
     fts_anchor_info: dict[str, Any] | None = None
     if bool(kwargs.get("fts_anchor", True)) and bool(
         getattr(engine._config, "recall_fts_anchor", True)
@@ -6186,14 +5753,13 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         )
     # -- Best summary for the lowest other one; every message keeps its place, also the anchored one and those of the window.
     #    Proactive recall keeps out with the same internal keyword: it drops hits by their own score.
-    #    Answer mode, the session floor, later statements and extra entries choose messages by what is already
+    #    Answer mode and the session floor choose messages by what is already
     #    shown (a summary counts for its chat and its first source message), so there a swap could cost one. --
-    extra_n = _recall_extra_entries(kwargs.get("extra_entries", getattr(engine._config, "recall_extra_entries", 0)))
-    if (detail == "snippets" and delivery_unit == "hits" and not (min_sessions or later_n or extra_n)
+    if (detail == "snippets" and not min_sessions
             and kwargs.get("fts_anchor", True)):
         ordered = swap_in_best_summary(ordered, arm_hits, limit)
     anchor_index = (fts_anchor_info["position"] - 1 if fts_anchor_info["fired"] else
-                    fts_anchor_index(ordered, anchor_hits, arm_order, limit, arm_weights)) if (later_n or min_sessions) and fts_anchor_info is not None else None
+                    fts_anchor_index(ordered, anchor_hits, arm_order, limit, arm_weights)) if min_sessions and fts_anchor_info is not None else None
     protected_entry = ordered[anchor_index] if anchor_index is not None else None
     session_floor_info = None
     if min_sessions:
@@ -6202,13 +5768,6 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         if fts_anchor_info is not None and fts_anchor_info["fired"]:
             fts_anchor_info["position"] = next(
                 i for i, entry in enumerate(ordered, 1) if entry is protected_entry)
-    place_later = partial(
-        _lcm_recall_later_statements, engine, identity_rows=identity_rows, n=min(later_n, limit),
-        deadline=deadline, excluded=excluded_session_ids, allowed=candidate_session_ids,
-        query=query, fts_arm_index=fts_arm_index,
-        fts_anchor_identity=_hit_identity(protected_entry["hit"]) if protected_entry is not None else None,
-        **({"time_window": time_window} if time_window else {}),
-    ) if later_n and delivery_unit != "session" else None
 
     _annotate_subagent_lineage(engine, [entry["hit"] for entry in ordered if isinstance(entry.get("hit"), dict)])
     # Only the model's own call follows config; internal callers pin it off.
@@ -6217,18 +5776,6 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         if kwargs.get("summary_event_time", getattr(engine._config, "recall_summary_event_time", False))
         else None
     )
-    session_delivery = None
-    if delivery_unit == "session":
-        from .recall_session import deliver_session
-        session_delivery = partial(
-            deliver_session, engine=engine, deadline=deadline, excluded=excluded_session_ids,
-            allowed=candidate_session_ids, seen_refs=seen_refs, delta_requested=delta_requested,
-            event_time_fields=_lcm_recall_event_time,
-            stored_date=_lcm_recall_stored_date if dispatch_timings is not None else None,
-            occurrence=include_occurrence_time,
-            summary_leads=summary_leads, elapsed_for_answer=timing.for_answer,
-            **({"summary_event_time": read_summary_event_time} if read_summary_event_time else {}),
-        )
     result = recall_delivery.deliver_recall(
         ordered,
         query=query,
@@ -6258,9 +5805,6 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         session_floor_info=session_floor_info,
         fts_rerun=fts_rerun,
         summary_leads=summary_leads,
-        session_hint=partial(
-            _lcm_recall_session_hint, engine, **({"time_window": time_window} if time_window else {}),
-        ) if kwargs.get("session_hints", getattr(engine._config, "recall_session_hints", False)) else None,
         guidance_v2=kwargs.get("recall_guidance", getattr(engine._config, "recall_guidance", "v1")) == "v2",
         limit_cap=_LCM_RECALL_LIMIT_CAP,
         snippet_chars=_LCM_RECALL_SNIPPET_CHARS,
@@ -6271,8 +5815,6 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         content_chars=_LCM_RECALL_ANSWER_READY_CONTENT_CHARS,
         strict_selector_factory=partial(_LcmRecallStrictSelector, engine=engine),
         hydrate=partial(_lcm_recall_answer_ready_content, engine),
-        read_snippet_windows=partial(_lcm_recall_snippet_windows, engine),
-        read_extra_entries=partial(_lcm_recall_snippet_windows, engine, extra_entries=True),
         read_event_time=partial(_lcm_recall_event_time_rows, engine),
         event_time_fields=_lcm_recall_event_time,
         read_occurrence_source=lambda store_id: (
@@ -6280,34 +5822,11 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             engine._store.get(store_id),
         ),
         rerank_enabled=lambda: bool(getattr(engine._config, "rerank_enabled", False)),
-        session_delivery=session_delivery,
-        adjacent_reply=adjacent_pairs,
-        adjacent_reply_unavailable=adjacent_unavailable,
-        place_later=place_later,
-        extra_entries=extra_n,
-        snippet_window_hits=_recall_snippet_window_hits(
-            kwargs.get("snippet_window_hits", getattr(engine._config, "recall_snippet_window_hits", 0)),
-        ),
-        delivery_order=delivery_order,
         **({"time_window": time_window} if time_window else {}),
         **({"time_zone": time_zone} if time_zone is not None else {}),
         **({"incomplete": incomplete} if incomplete else {}),
         **({"read_summary_event_time": read_summary_event_time} if read_summary_event_time else {}),
     )
-    if delivery_unit == "session":
-        return result
-    if copy_filter is not None:
-        # A receipt alone must not change which hits or event fields fit the cap.
-        response = json.loads(result)
-        provenance = response["provenance"]
-        provenance["copy_filter"] = copy_filter
-        if folded_copies:
-            # Preserve the grouped receipt's position immediately after ordering.
-            keys = list(provenance)
-            for key in keys[keys.index("ordering") + 1:-1]:
-                provenance[key] = provenance.pop(key)
-        encoded = json.dumps(response, ensure_ascii=detail == "snippets")
-        result = encoded if len(encoded) <= _LCM_RECALL_RESPONSE_CHAR_CAP else result
     if dispatch_timings is not None:
         result = _lcm_recall_with_stored_dates(result, ensure_ascii=detail == "snippets")
     return result
@@ -6967,7 +6486,7 @@ def _lcm_status_config(engine) -> dict[str, Any]:
         "fresh_tail_count": engine._config.fresh_tail_count,
         "fresh_tail_max_tokens": engine._config.fresh_tail_max_tokens,
         "leaf_chunk_tokens": engine._config.leaf_chunk_tokens,
-        "recall_delivery_unit": getattr(engine._config, "recall_delivery_unit", "hits"),
+        "recall_delivery_unit": "hits",
         "leaf_target_ratio": getattr(
             engine._config, "leaf_target_ratio", LCMConfig.leaf_target_ratio
         ),

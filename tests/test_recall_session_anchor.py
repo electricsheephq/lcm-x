@@ -8,8 +8,7 @@ import pytest
 
 from hermes_lcm import schemas, tools
 from hermes_lcm.config import LCMConfig
-from hermes_lcm.dag import SummaryNode
-from tests import test_lcm_recall, test_recall_session_delivery
+from tests import test_lcm_recall
 
 recall_engine = test_lcm_recall.recall_engine
 
@@ -36,11 +35,9 @@ def test_config_and_default_output_bytes(orchard, monkeypatch):
     # This control is captured on b1768887 before product edits.
     assert outputs(orchard) == json.loads(GOLDEN.read_text())['outputs']
     assert LCMConfig().recall_guidance == 'v1'
-    assert LCMConfig().recall_session_hints is False
     monkeypatch.setenv('LCM_RECALL_GUIDANCE', 'v2')
-    monkeypatch.setenv('LCM_RECALL_SESSION_HINTS', 'true')
     cfg = LCMConfig.from_env()
-    assert cfg.recall_guidance == 'v2' and cfg.recall_session_hints
+    assert cfg.recall_guidance == 'v2'
     monkeypatch.setenv('LCM_RECALL_GUIDANCE', 'invalid')
     assert LCMConfig.from_env().recall_guidance == 'v1'
 
@@ -148,89 +145,6 @@ def test_anchor_continuation_keeps_scanned_boundary(orchard, monkeypatch, mode):
     assert e._store.connection.total_changes == changes
 
 
-@pytest.mark.parametrize('failure', ['store', 'dag'])
-def test_session_hint_read_failure_preserves_other_hits(orchard, monkeypatch, failure):
-    e = orchard
-    expected = json.loads(tools.lcm_recall({'query': 'orchard', 'detail': 'answer_ready'}, engine=e))
-    broken = expected['hits'][0]['store_id']
-    e._config.recall_session_hints = True
-    original = e._store.get
-    def get(store_id):
-        if store_id == broken:
-            raise RuntimeError('hint unavailable')
-        return original(store_id)
-    if failure == 'store':
-        monkeypatch.setattr(e._store, 'get', get)
-    else:
-        hint = tools._lcm_recall_session_hint
-        monkeypatch.setattr(tools, '_lcm_recall_session_hint', lambda engine, hit:
-                            hint(engine, {'kind': 'summary', 'node_id': 999})
-                            if hit.get('store_id') == broken else hint(engine, hit))
-        def source_message_ids(*a, **kw):
-            raise RuntimeError('hint unavailable')
-        monkeypatch.setattr(e._dag, 'source_message_ids', source_message_ids)
-    changes = e._store.connection.total_changes
-    actual = json.loads(tools.lcm_recall({'query': 'orchard', 'detail': 'answer_ready'}, engine=e))
-    assert 'session_hint' not in actual['hits'][0]
-    for hit in actual['hits'][1:]:
-        assert hit.pop('session_hint')
-    assert actual == expected
-    assert e._store.connection.total_changes == changes
-
-
-@pytest.mark.parametrize('strict', [False, True])
-@pytest.mark.parametrize('ranked_count', [1, 2])
-def test_v2_later_child_counts_and_displaced_continuation(orchard, monkeypatch, strict, ranked_count):
-    e = orchard
-    e._config.recall_guidance = 'v2'
-    e._config.recall_reference_strict = strict
-    monkeypatch.setattr(tools.time, 'time', lambda: 1700000200)
-    a = e._store.append('A', {'role': 'user', 'content': 'needle My hobby is pottery.', 'timestamp': 1700000000})
-    b = e._store.append('B', {'role': 'user', 'content': 'needle I prefer cycling.', 'timestamp': 1700000000})
-    c = e._store.append('C', {'role': 'user', 'content': 'My hobby is now painting.', 'timestamp': 1700000100})
-    original = tools._lcm_recall_fts_arm
-    def ranked(engine, query, **kw):
-        hits, error = original(engine, query, **kw)
-        if query == 'needle':
-            by_id = {h['store_id']: h for h in hits}
-            hits = [by_id[sid] for sid in [a, b][:ranked_count]]
-        return hits, error
-    monkeypatch.setattr(tools, '_lcm_recall_fts_arm', ranked)
-    changes = e._store.connection.total_changes
-    result = json.loads(tools.lcm_recall(
-        {'query': 'needle', 'detail': 'answer_ready', 'limit': 2}, engine=e, later_statements=1))
-    assert [h['store_id'] for h in result['hits']] == [a, c]
-    assert result['provenance']['later_statements']['displaced'] == ranked_count - 1
-    signal = result['provenance']['answer_ready']
-    assert 'more_available' not in signal
-    assert signal['sessions_delivered'] == 2
-    assert signal['sessions_in_pool'] == ranked_count + 1
-    assert e._store.connection.total_changes == changes
-
-
-def test_v2_pool_count_refreshed_when_fitting_drops_a_child(orchard, monkeypatch):
-    e = orchard
-    e._config.recall_guidance = 'v2'
-    monkeypatch.setattr(tools.time, 'time', lambda: 1700000200)
-    a = e._store.append('A', {'role': 'user', 'content': 'needle My hobby is pottery.', 'timestamp': 1700000000})
-    c = e._store.append('C', {'role': 'user', 'content': 'My hobby is now painting.', 'timestamp': 1700000100})
-    original = tools._lcm_recall_fts_arm
-    def ranked(engine, query, **kw):
-        hits, error = original(engine, query, **kw)
-        return ([h for h in hits if h['store_id'] == a] if query == 'needle' else hits), error
-    monkeypatch.setattr(tools, '_lcm_recall_fts_arm', ranked)
-    args = {'query': 'needle', 'detail': 'answer_ready', 'limit': 2}
-    full = json.loads(tools.lcm_recall(args, engine=e, later_statements=1))
-    assert [h['store_id'] for h in full['hits']] == [a, c]
-    assert full['provenance']['answer_ready']['sessions_in_pool'] == 2
-    cap = len(json.dumps(full, ensure_ascii=False)) - len(json.dumps(full['hits'][-1], ensure_ascii=False)) + 40
-    monkeypatch.setattr(tools, '_LCM_RECALL_RESPONSE_CHAR_CAP', cap)
-    fitted = json.loads(tools.lcm_recall(args, engine=e, later_statements=1))
-    assert [h['store_id'] for h in fitted['hits']] == [a]
-    signal = fitted['provenance']['answer_ready']
-    assert signal['sessions_delivered'] == 1 and signal['sessions_in_pool'] == 1
-
-
 @pytest.mark.parametrize('strict', [False, True])
 def test_v2_delta_seen_tail_session_counts(orchard, strict):
     e = orchard
@@ -308,7 +222,7 @@ def test_v2_strict_delta_refill_keeps_session_blocked_tail(orchard, monkeypatch)
 
 
 @pytest.mark.parametrize('strict', [False, True])
-def test_v2_delta_hint_adds_no_hydration_or_store_reads(orchard, monkeypatch, strict):
+def test_v2_delta_adds_no_hydration_or_store_reads(orchard, monkeypatch, strict):
     from hermes_lcm import recall_delivery
     e = orchard
     e._config.recall_reference_strict = strict
@@ -356,42 +270,6 @@ def test_v2_continuation_and_hydration_budget(orchard, strict, count, limit):
     assert not {'sessions_delivered', 'sessions_in_pool', 'more_available'} & old.keys()
 
 
-@pytest.mark.parametrize('kind', ['excerpt', 'summary', 'lead'])
-def test_rollover_hint_uses_anchor_owner(orchard, monkeypatch, kind):
-    e = orchard
-    store_id = 1
-    node_id = e._dag.add_node(SummaryNode(session_id='a', depth=0, summary='orchard',
-        token_count=1, source_token_count=2, source_ids=[store_id], source_type='messages'))
-    e._dag.reassign_session_nodes('a', 'rollover')
-    e._config.recall_session_hints = True
-    e._config.embeddings_enabled = True
-    e._config.recall_reference_strict = kind != 'summary'
-    from types import SimpleNamespace
-    monkeypatch.setattr(tools, '_resolve_recall_provider', lambda *a, **k: SimpleNamespace(
-        provider_id='mock', model_id='mock', last_usage_tokens=0))
-    monkeypatch.setattr(tools, '_lcm_grep_embed_query', lambda *a, **k: [1.0])
-    def summary(*args, **kw):
-        if kind == 'summary':
-            return [{'kind': 'summary', 'node_id': node_id, 'session_id': 'rollover',
-                     'store_id': store_id, 'snippet': 'orchard', 'timestamp': 1}], 'full', 1, 1, [], None
-        hits, leads = tools._lcm_recall_summary_source_hits(
-            e, [(e._dag.get_node(node_id), 1.0)], current='session-cur',
-            candidate_limit=kw['candidate_limit'], lead_limit=kw['lead_limit'], deadline=kw['deadline'])
-        if kind == 'excerpt':
-            hits[0]['session_id'] = 'rollover'
-        return hits, 'full', 1, 1, leads, None
-    monkeypatch.setattr(tools, '_lcm_recall_summary_arm', summary)
-    result = json.loads(tools.lcm_recall({'query': 'orchard', 'detail': 'answer_ready',
-                                       'include': 'summaries'}, engine=e))
-    hit = result['provenance']['answer_ready']['summary_leads'][0] if kind == 'lead' else result['hits'][0]
-    hint = ast.parse(hit['session_hint'], mode='eval').body
-    args = {kw.arg: ast.literal_eval(kw.value) for kw in hint.keywords}
-    assert args == {'session_id': 'a', 'anchor_store_id': store_id}
-    assert store_id in [r['store_id'] for r in json.loads(tools.lcm_load_session(args, engine=e))['messages']]
-    assert tools._lcm_recall_session_hint(e, {'store_id': 99999}) is None
-    assert 'session_hint' not in outputs(e)['snippets']
-
-
 def test_v2_response_cap_counts_delivered_sessions(orchard, monkeypatch):
     for sid in ('a', 'b', 'c'):
         orchard._store.append(sid, {'role': 'user', 'content': 'pear ' + 'x' * 2000})
@@ -419,10 +297,29 @@ def test_guidance_selector_is_import_free_and_preserves_inputs():
                    for n in ast.walk(ast.parse(Path(schemas.__file__).read_text())))
 
 
-internal_recall = test_recall_session_delivery.internal_recall
+@pytest.fixture
+def internal_recall(recall_engine, monkeypatch):
+    import importlib.util
+    from pathlib import Path
+    from hermes_lcm.engine import LCMEngine
+    e = recall_engine
+    e._config.embeddings_enabled = False
+    for text in ("needle", "unrelated neighbor must not enter internal evidence"):
+        e._store.append("one", {"role": "user", "content": text})
+    monkeypatch.setattr(tools.time, "time", lambda: 1700000000)
+    monkeypatch.setattr(e, "_disabled_tool_names", lambda: set(), raising=False)
+    monkeypatch.setattr(e, "handle_tool_call", lambda *a, **kw:
+        LCMEngine.handle_tool_call(e, *a, **kw), raising=False)
+    spec = importlib.util.spec_from_file_location(
+        "hermes_lcm.fix4_plugin", Path(__file__).parents[1] / "__init__.py")
+    plugin = importlib.util.module_from_spec(spec)
+    plugin.__package__ = "hermes_lcm"
+    spec.loader.exec_module(plugin)
+    return e, plugin
+
 
 @pytest.mark.parametrize("consumer", ["pack", "proposal", "auto", "requirements", "adaptive"])
-def test_internal_evidence_ignores_guidance_and_hints(internal_recall, monkeypatch, consumer):
+def test_internal_evidence_ignores_guidance(internal_recall, monkeypatch, consumer):
     from types import SimpleNamespace
     from hermes_lcm import answer_contract, evidence_compiler, evidence_pack
     e, plugin = internal_recall
@@ -448,15 +345,11 @@ def test_internal_evidence_ignores_guidance_and_hints(internal_recall, monkeypat
             return tools.lcm_evidence_pack({}, engine=e)
         return json.loads(tools.lcm_compile_evidence(
             {"question": "needle", "mode": consumer}, engine=e))
-    e._config.recall_delivery_unit = "hits"
     expected = invoke()
     assert len(json.loads(expected["context"])["hits"]) == 1
     e._config.recall_guidance = "v2"
-    e._config.recall_session_hints = True
-    e._config.recall_min_sessions = 3
     assert invoke() == expected
     external = json.loads(e.handle_tool_call("lcm_recall", args))
-    assert external["hits"][0]["session_hint"]
     assert external["provenance"]["answer_ready"]["sessions_delivered"] == 1
     assert "more_available" not in external["provenance"]["answer_ready"]
 
@@ -466,8 +359,6 @@ def test_proactive_and_baseline_disable_guidance(orchard, monkeypatch):
     from hermes_lcm.engine import LCMEngine
     e = orchard
     e._config.recall_guidance = 'v2'
-    e._config.recall_session_hints = True
-    e._config.recall_min_sessions = 3
     e._config.proactive_recall_enabled = True
     e._config.embeddings_enabled = True
     captured = []
@@ -486,5 +377,5 @@ def test_proactive_and_baseline_disable_guidance(orchard, monkeypatch):
     e.handle_tool_call = lambda *a, **kw: LCMEngine.handle_tool_call(e, *a, **kw)
     plugin._answer_ready_baseline(e, 'orchard', {})
     assert len(captured) == 2
-    assert all(kw.get('min_sessions') == 0 and kw.get('session_hints') is False and kw.get('recall_guidance') == 'v1'
+    assert all(kw.get('min_sessions') == 0 and kw.get('recall_guidance') == 'v1'
                for kw in captured)

@@ -15,7 +15,7 @@ from bench.fmp.tests.test_switches import conversations
 
 REPO = Path(__file__).resolve().parents[3]
 BASE = "b1768887f9e4e717593a92ae6935b53efd92fb96"
-OPTION = ("--recall-option", "recall_later_statements=2")
+OPTION = ("--recall-option", "recall_scan_max_rows=2")
 
 
 @pytest.fixture
@@ -35,7 +35,7 @@ def cli(tmp_path, monkeypatch):
     seen, transcripts = [], []
 
     def recall(arguments, engine):
-        return json.dumps({"later": engine._config.recall_later_statements,
+        return json.dumps({"rows": engine._config.recall_scan_max_rows,
                            "provenance": {"delivery": {"unit": engine._config.recall_delivery_unit}}})
 
     monkeypatch.setattr(tools, "lcm_recall", recall)
@@ -72,9 +72,9 @@ def cli(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("option,expected", [
-    ("recall_later_statements=2", 2), ("recall_later_statements=999", 5),
-    ("recall_adjacent_reply=YES", True), ("recall_fts_anchor=off", False),
-    ("recall_delivery_order= TIME ", "time"), ("recall_scan_budget_s=0.25", 0.25),
+    ("recall_scan_max_rows=2", 2),
+    ("recall_summary_event_time=YES", True), ("recall_fts_anchor=off", False),
+    ("recall_scan_budget_s=0.25", 0.25),
     ("recall_arm_weights=fts=0.25,chunk=0", {"fts": 0.25, "summary": 1.0, "chunk": 0.0}),
 ])
 def test_recall_option_parsing(cli, option, expected):
@@ -86,10 +86,10 @@ def test_recall_option_parsing(cli, option, expected):
 
 
 @pytest.mark.parametrize("option", [
-    "recall_missing=1", "fresh_tail_count=1", "recall_later_statements=bad",
-    "recall_later_statements=-1", "recall_adjacent_reply=maybe", "recall_scan_rows=bad",
-    "recall_delivery_order=invalid", "recall_arm_weights=fts=bad", "recall_scan_rows=",
-    "recall_later_statements", "recall_query_timeout_s=bad",
+    "recall_missing=1", "fresh_tail_count=1", "recall_scan_max_rows=bad",
+    "recall_later_statements=2", "recall_summary_event_time=maybe", "recall_scan_rows=bad",
+    "recall_delivery_order=time", "recall_arm_weights=fts=bad", "recall_scan_rows=",
+    "recall_scan_max_rows", "recall_query_timeout_s=bad",
     "recall_query_timeout_s=nan", "recall_scan_budget_s=inf", "recall_delivery_unit=session",
     "recall_guidance=look",
 ])
@@ -104,16 +104,14 @@ def test_recall_option_refused_before_stores_or_backends(cli, option):
 
 @pytest.mark.parametrize("mode", ["single", "agentic"])
 def test_recall_option_answer_and_mcp(cli, tmp_path, mode):
-    args = cli.args("answer", "--delivery", mode, *OPTION, "--delivery-unit", "session")
+    args = cli.args("answer", "--delivery", mode, *OPTION)
     run.execute(args)
     config, offered, raw = cli.seen[0]
-    assert config.recall_later_statements == 2
-    assert config.recall_delivery_unit == "session"
-    assert "Session delivery" in next(s["function"]["description"] for s in offered
-                                      if s["function"]["name"] == "lcm_recall")
-    assert json.loads(raw)["later"] == 2
+    assert config.recall_scan_max_rows == 2
+    assert "lcm_recall" in {s["function"]["name"] for s in offered}
+    assert json.loads(raw)["rows"] == 2
     spec = run.server_spec(args, "dataset", cli.question)
-    expected = {"recall_later_statements": 2}
+    expected = {"recall_scan_max_rows": 2}
     assert spec["recall_options"] == expected
     manifest = json.loads((args.output / "run-manifest.json").read_text())
     assert manifest["recall_options"] == expected
@@ -126,7 +124,7 @@ def test_recall_option_build_ignores_options(cli, tmp_path, monkeypatch):
     original = MessageStore.__init__
 
     def opened(self, *a, **kwargs):
-        observed.append(kwargs["ingest_protection_config"].recall_later_statements)
+        observed.append(kwargs["ingest_protection_config"].recall_scan_max_rows)
         original(self, *a, **kwargs)
 
     monkeypatch.setattr(MessageStore, "__init__", opened)
@@ -143,7 +141,7 @@ def test_recall_option_build_ignores_options(cli, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("answer_options,judge_options", [
-    ((), OPTION), (OPTION, ()), (OPTION, ("--recall-option", "recall_later_statements=1")),
+    ((), OPTION), (OPTION, ()), (OPTION, ("--recall-option", "recall_scan_max_rows=1")),
 ])
 def test_recall_option_judge_mismatch(cli, answer_options, judge_options):
     run.execute(cli.args("answer", *answer_options))
@@ -170,12 +168,12 @@ def test_recall_option_judge_matches_and_cli_error(cli, monkeypatch, capsys):
 @pytest.mark.parametrize("cross_commit", [False, True])
 def test_recall_option_score_axis(tmp_path, cross_commit):
     paths = [arm(tmp_path, f"{i}-{j}", commit, [bool(j)], harness_tree_sha256="same",
-                 **({"recall_options": {"recall_later_statements": 2, "recall_adjacent_reply": True}} if j else {}))
+                 **({"recall_options": {"recall_scan_max_rows": 2, "recall_summary_event_time": True}} if j else {}))
              for i, commit in enumerate(COMMITS if cross_commit else COMMITS[:1]) for j in range(2)]
     report = score.score(paths, tmp_path / "score", pair_across_commits=cross_commit)
     assert len(report["arms"]) == len(paths)
     assert len(report["paired"]) == (2 if cross_commit else 1)
-    assert sum("/opt:recall_adjacent_reply=true,recall_later_statements=2" in name
+    assert sum("/opt:recall_scan_max_rows=2,recall_summary_event_time=true" in name
                for name in report["arms"]) == len(paths) // 2
     assert "recall_options" in score.IDENTITY
     manifest = paths[1] / "run-manifest.json"
@@ -230,8 +228,8 @@ def test_recall_option_default_bytes_match_main(cli, tmp_path, monkeypatch):
 
 
 def test_recall_option_repeated_key_refused(cli):
-    args = cli.args("answer", "--recall-option", "recall_later_statements=2",
-                    "--recall-option", "recall_later_statements=3")
+    args = cli.args("answer", "--recall-option", "recall_scan_max_rows=2",
+                    "--recall-option", "recall_scan_max_rows=3")
     with pytest.raises(ValueError, match="repeated --recall-option"):
         run.execute(args)
     cli.backends.assert_not_called()
@@ -250,8 +248,8 @@ def test_control_and_treatment_pair_on_one_commit(cli, tmp_path):
     control = json.loads((outputs["control"] / "run-manifest.json").read_text())
     treatment = json.loads((outputs["treatment"] / "run-manifest.json").read_text())
     assert "recall_options" not in control
-    assert treatment["recall_options"] == {"recall_later_statements": 2}
+    assert treatment["recall_options"] == {"recall_scan_max_rows": 2}
     assert {k: v for k, v in treatment.items() if k != "recall_options"}.keys() == control.keys()
     report = score.score([outputs["control"], outputs["treatment"]], tmp_path / "score")
     assert len(report["arms"]) == 2 and len(report["paired"]) == 1
-    assert any("/opt:recall_later_statements=2" in name for name in report["arms"])
+    assert any("/opt:recall_scan_max_rows=2" in name for name in report["arms"])

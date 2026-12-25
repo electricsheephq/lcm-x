@@ -210,39 +210,6 @@ def _parse_int_env(key: str, default: int, *, warnings: list[str] | None = None)
         return default
 
 
-def _recall_snippet_window_hits(
-    value: Any, *, warnings: list[str] | None = None, allow_string: bool = True,
-    source: str = "recall_snippet_window_hits", name: str = "recall_snippet_window_hits",
-    max_count: int = 25,
-) -> int:
-    """Validate the opt-in window count; match tools._LCM_RECALL_LIMIT_CAP."""
-    try:
-        if isinstance(value, bool) or not isinstance(value, (int, str) if allow_string else int):
-            raise ValueError
-        count = int(value)
-        if count < 0:
-            raise ValueError
-    except (TypeError, ValueError):
-        if warnings is not None:
-            warnings.append(f"invalid {source}={value!r} ignored; using {name}=0")
-        return 0
-    # Mirrors tools._LCM_RECALL_LIMIT_CAP (25).
-    return min(count, max_count)
-
-
-def _recall_extra_entries(value: Any, **kwargs) -> int:
-    return _recall_snippet_window_hits(value, **{
-        "source": "recall_extra_entries", "name": "recall_extra_entries", **kwargs,
-    })
-
-
-def _recall_later_statements(value: Any, **kwargs) -> int:
-    return _recall_snippet_window_hits(value, **{
-        "source": "recall_later_statements", "name": "recall_later_statements",
-        "max_count": 5, **kwargs,
-    })
-
-
 def _recall_recency_floor(
     value: Any, *, warnings: list[str], allow_string: bool, source: str,
 ) -> float:
@@ -1098,9 +1065,6 @@ def companion_command() -> str:
 
 
 _ENV_CHOICES = {
-    "recall_delivery_unit": (("hits", "session"), str.lower, "ignored; using 'hits'"),
-    "recall_delivery_order": (("score", "time"), str.lower, "ignored; using 'score'"),
-    "recall_hide_copies": (("off", "all"), str.lower, "ignored; using 'off'"),
     "embedding_provider": (
         tuple(spelling for spellings in EMBEDDING_PROVIDER_SPELLINGS.values() for spelling in spellings),
         str.lower, "provider resolution raises ProviderUnavailable when requested",
@@ -1130,11 +1094,13 @@ def _warn_env_choice(name: str, raw: str, warnings: list[str]) -> None:
 @dataclass(frozen=True)
 class _EnvFieldSpec:
     """One scalar ``LCM_*`` environment override: which config field it sets,
-    its environment variable, and the Python type used to parse it."""
+    its environment variable, and the Python type used to parse it. ``removed``
+    names the release that took the setting out: still parsed, and ignored."""
 
     name: str
     env_key: str
     py_type: type
+    removed: str = ""
 
 
 # Single source of truth for the scalar LCM_* env overrides. ``from_env`` applies
@@ -1241,22 +1207,22 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("embeddings_enabled", "LCM_EMBEDDINGS_ENABLED", bool),
     _EnvFieldSpec("rerank_enabled", "LCM_RERANK_ENABLED", bool),
     _EnvFieldSpec("rerank_model", "LCM_RERANK_MODEL", str),
-    _EnvFieldSpec("rerank_window_limit", "LCM_RERANK_WINDOW_LIMIT", int),
-    _EnvFieldSpec("rerank_margin", "LCM_RERANK_MARGIN", float),
+    _EnvFieldSpec("rerank_window_limit", "LCM_RERANK_WINDOW_LIMIT", int, "v0.36.0"),
+    _EnvFieldSpec("rerank_margin", "LCM_RERANK_MARGIN", float, "v0.36.0"),
     _EnvFieldSpec("recall_scan_rows", "LCM_RECALL_SCAN_ROWS", int),
     _EnvFieldSpec("recall_scan_max_rows", "LCM_RECALL_SCAN_MAX_ROWS", int),
     _EnvFieldSpec("recall_scan_budget_s", "LCM_RECALL_SCAN_BUDGET_S", float),
     _EnvFieldSpec("recall_reference_strict", "LCM_RECALL_REFERENCE_STRICT", bool),
-    _EnvFieldSpec("recall_delivery_unit", "LCM_RECALL_DELIVERY_UNIT", str),
-    _EnvFieldSpec("recall_delivery_order", "LCM_RECALL_DELIVERY_ORDER", str),
-    _EnvFieldSpec("recall_hide_copies", "LCM_RECALL_HIDE_COPIES", str),
+    _EnvFieldSpec("recall_delivery_unit", "LCM_RECALL_DELIVERY_UNIT", str, "v0.36.0"),
+    _EnvFieldSpec("recall_delivery_order", "LCM_RECALL_DELIVERY_ORDER", str, "v0.36.0"),
+    _EnvFieldSpec("recall_hide_copies", "LCM_RECALL_HIDE_COPIES", str, "v0.36.0"),
     _EnvFieldSpec("recall_summary_event_time", "LCM_RECALL_SUMMARY_EVENT_TIME", bool),
-    _EnvFieldSpec("recall_adjacent_reply", "LCM_RECALL_ADJACENT_REPLY", bool),
-    _EnvFieldSpec("recall_snippet_window_hits", "LCM_RECALL_SNIPPET_WINDOW_HITS", int),
-    _EnvFieldSpec("recall_extra_entries", "LCM_RECALL_EXTRA_ENTRIES", int),
-    _EnvFieldSpec("recall_later_statements", "LCM_RECALL_LATER_STATEMENTS", int),
-    _EnvFieldSpec("recall_min_sessions", "LCM_RECALL_MIN_SESSIONS", int),
-    _EnvFieldSpec("recall_session_hints", "LCM_RECALL_SESSION_HINTS", bool),
+    _EnvFieldSpec("recall_adjacent_reply", "LCM_RECALL_ADJACENT_REPLY", bool, "v0.36.0"),
+    _EnvFieldSpec("recall_snippet_window_hits", "LCM_RECALL_SNIPPET_WINDOW_HITS", int, "v0.36.0"),
+    _EnvFieldSpec("recall_extra_entries", "LCM_RECALL_EXTRA_ENTRIES", int, "v0.36.0"),
+    _EnvFieldSpec("recall_later_statements", "LCM_RECALL_LATER_STATEMENTS", int, "v0.36.0"),
+    _EnvFieldSpec("recall_min_sessions", "LCM_RECALL_MIN_SESSIONS", int, "v0.36.0"),
+    _EnvFieldSpec("recall_session_hints", "LCM_RECALL_SESSION_HINTS", bool, "v0.36.0"),
     _EnvFieldSpec("recall_guidance", "LCM_RECALL_GUIDANCE", str),
     _EnvFieldSpec("recall_fts_anchor", "LCM_RECALL_FTS_ANCHOR", bool),
     _EnvFieldSpec("recall_recency_floor", "LCM_RECALL_RECENCY_FLOOR", float),
@@ -1272,7 +1238,7 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("embedding_bounded_scan_rows", "LCM_EMBEDDING_BOUNDED_SCAN_ROWS", int),
     _EnvFieldSpec("embedding_storage_dtype", "LCM_EMBEDDING_STORAGE_DTYPE", str),
     _EnvFieldSpec("embedding_store_dim", "LCM_EMBEDDING_STORE_DIM", int),
-    _EnvFieldSpec("embedding_binary_prescreen", "LCM_EMBEDDING_BINARY_PRESCREEN", bool),
+    _EnvFieldSpec("embedding_binary_prescreen", "LCM_EMBEDDING_BINARY_PRESCREEN", bool, "v0.36.0"),
     _EnvFieldSpec("knn_prescreen_multiplier", "LCM_KNN_PRESCREEN_MULTIPLIER", int),
     _EnvFieldSpec("embedding_provider", "LCM_EMBEDDING_PROVIDER", str),
     _EnvFieldSpec("embedding_model", "LCM_EMBEDDING_MODEL", str),
@@ -1313,7 +1279,7 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("background_leaf_prep_max_calls", "LCM_BACKGROUND_LEAF_PREP_MAX_CALLS", int),
     _EnvFieldSpec("background_leaf_prep_window_s", "LCM_BACKGROUND_LEAF_PREP_WINDOW_S", float),
     _EnvFieldSpec("background_merge_prep_enabled", "LCM_BACKGROUND_MERGE_PREP_ENABLED", bool),
-    _EnvFieldSpec("recall_exact_rerun_enabled", "LCM_RECALL_EXACT_RERUN_ENABLED", bool),
+    _EnvFieldSpec("recall_exact_rerun_enabled", "LCM_RECALL_EXACT_RERUN_ENABLED", bool, "v0.36.0"),
     _EnvFieldSpec("rollup_paged_read_enabled", "LCM_ROLLUP_PAGED_READ_ENABLED", bool),
     _EnvFieldSpec("rollup_from_first_level", "LCM_ROLLUP_FROM_FIRST_LEVEL", bool),
     _EnvFieldSpec("local_days", "LCM_LOCAL_DAYS", bool),
@@ -1590,12 +1556,8 @@ class LCMConfig:
     # a non-default value is a NEW declared config owing its own A/A' run
     # (architect ruling, eval-queue #252).
     rerank_model: str = "rerank-2.5-lite"
-    # Optional product clamp for the lcm_recall rerank window. Zero preserves
-    # the historical ``min(50, max(1, limit * 4))`` window byte-for-byte.
-    rerank_window_limit: int = 0
-    # Optional rank-1 margin gate for the lcm_recall rerank stage. Zero
-    # preserves the historical rerank ordering byte-for-byte.
-    rerank_margin: float = 0.0
+    rerank_window_limit: int = 0  # Removed in v0.36.0; read and ignored.
+    rerank_margin: float = 0.0  # Removed in v0.36.0; read and ignored.
     embedding_bounded_scan_rows: int = 2_000
     # Vector storage dtype for NEWLY-registered embedding profiles: float32
     # (default; a stock install keeps summary vectors byte-identical) or int8
@@ -1609,13 +1571,7 @@ class LCMConfig:
     # Also a profile-identity component (the stored dim is hashed), so truncated
     # vectors never mix with full-dim ones.
     embedding_store_dim: int = 0
-    # Write the sign-bit prescreen for float32 identities too (int8 always writes
-    # it). float32-vec + prescreen = the full-corpus two-stage KNN with EXACT
-    # float rescore of survivors (highest recall, ~10x less query RAM than a full
-    # float32 scan). Default-off keeps stock float32 identities byte-identical and
-    # binary-free (legacy bounded path); enable it on a DISTINCT identity so
-    # prescreen rows never mix into a legacy float32 identity.
-    embedding_binary_prescreen: bool = False
+    embedding_binary_prescreen: bool = False  # Removed in v0.36.0; read and ignored.
     # Stage-1 prescreen breadth for the two-stage (binary Hamming -> int8/float
     # rescore) KNN: M = knn_prescreen_multiplier x k survivors are rescored.
     # Larger widens the approximate prescreen toward exact recall at more cost.
@@ -1657,17 +1613,17 @@ class LCMConfig:
     # that renders recall without citations and wants summary hits back; disabled,
     # the answer_ready response is byte-identical to the pre-F35 delivery.
     recall_reference_strict: bool = True
-    recall_delivery_unit: str = "hits"
-    recall_delivery_order: str = "score"
-    recall_hide_copies: str = "off"
+    recall_delivery_unit: str = "hits"  # Removed in v0.36.0; read and ignored.
+    recall_delivery_order: str = "score"  # Removed in v0.36.0; read and ignored.
+    recall_hide_copies: str = "off"  # Removed in v0.36.0; read and ignored.
     # Opt-in: model-called lcm_recall summary hits carry event_time_start/end,
     # the MIN/MAX host observed_at over all their source messages (never write
     # time). Default-off keeps every response byte-identical.
     recall_summary_event_time: bool = False
-    recall_adjacent_reply: bool = False
-    recall_snippet_window_hits: int = 0
-    recall_extra_entries: int = 0
-    recall_later_statements: int = 0
+    recall_adjacent_reply: bool = False  # Removed in v0.36.0; read and ignored.
+    recall_snippet_window_hits: int = 0  # Removed in v0.36.0; read and ignored.
+    recall_extra_entries: int = 0  # Removed in v0.36.0; read and ignored.
+    recall_later_statements: int = 0  # Removed in v0.36.0; read and ignored.
     # Preserve today's recency prior; 1.0 disables decay, including undated hits.
     recall_recency_floor: float = 0.5
     # Opt-in Porter-index grep and relevance ordering for an implicit-sort OR query.
@@ -1677,8 +1633,8 @@ class LCMConfig:
     # Evidence (#950): frozen LongMemEval-M LOCAL replay, R@10 0.898 -> 0.905 (470 q).
     # FTS-only (embeddings-off) output is unchanged; False restores the previous order.
     recall_fts_anchor: bool = True
-    recall_min_sessions: int = 0
-    recall_session_hints: bool = False
+    recall_min_sessions: int = 0  # Removed in v0.36.0; read and ignored.
+    recall_session_hints: bool = False  # Removed in v0.36.0; read and ignored.
     recall_guidance: str = "v1"
     # -- Proactive memory injection (SPEC F, default-OFF) ---
     # At active-context assembly, embed the newest user message and run the
@@ -1849,7 +1805,7 @@ class LCMConfig:
     summary_time_zone: str = "UTC"
     summary_sender_platforms: str = DEFAULT_SUMMARY_SENDER_PLATFORMS
     # The history switches came after the summary fields; appended last for the same reason.
-    recall_exact_rerun_enabled: bool = False
+    recall_exact_rerun_enabled: bool = False  # Removed in v0.36.0; read and ignored.
     rollup_paged_read_enabled: bool = True
     # The citation-date switch came after the history switches; appended last for the same reason.
     summary_citation_dates: bool = False
@@ -1963,15 +1919,7 @@ class LCMConfig:
             if isinstance(prefix_yaml, dict) and isinstance(prefix_yaml.get(name), str):
                 setattr(c, name, prefix_yaml[name])
 
-        if isinstance(prefix_yaml, dict) and "recall_adjacent_reply" in prefix_yaml:
-            value = prefix_yaml["recall_adjacent_reply"]
-            if isinstance(value, bool):
-                c.recall_adjacent_reply = value
-            else:
-                config_source_warnings.append("invalid config.yaml lcm.recall_adjacent_reply ignored; expected bool")
-
-        for name, expected in (("recall_guidance", "v1, v2 or look"), ("recall_session_hints", "bool"),
-                               ("recall_grep_stemmed", "bool")):
+        for name, expected in (("recall_guidance", "v1, v2 or look"), ("recall_grep_stemmed", "bool")):
             key = "LCM_" + name.upper()
             raw = env.get(key, "").strip()
             value = raw or (prefix_yaml.get(name, getattr(c, name)) if isinstance(prefix_yaml, dict) else getattr(c, name))
@@ -1987,72 +1935,17 @@ class LCMConfig:
                 _record(name, source if valid else "default", None if valid else
                         f"invalid {'env ' + key if raw else 'config.yaml lcm.' + name} ignored; expected {expected}")
 
-        window_hits = prefix_yaml.get("recall_snippet_window_hits", 0) if isinstance(prefix_yaml, dict) else 0
-        window_env = env.get("LCM_RECALL_SNIPPET_WINDOW_HITS", "")
-        window_source = (
-            "env:LCM_RECALL_SNIPPET_WINDOW_HITS" if window_env.strip()
-            else "config_yaml:lcm.recall_snippet_window_hits"
-            if isinstance(prefix_yaml, dict) and "recall_snippet_window_hits" in prefix_yaml else "default"
-        )
-        warning_count = len(config_source_warnings)
-        c.recall_snippet_window_hits = _recall_snippet_window_hits(
-            window_env if window_env.strip() else window_hits, warnings=config_source_warnings,
-            allow_string=bool(window_env.strip()),
-            source="env LCM_RECALL_SNIPPET_WINDOW_HITS" if window_env.strip()
-            else "config.yaml lcm.recall_snippet_window_hits",
-        )
-        _record("recall_snippet_window_hits", window_source
-                if len(config_source_warnings) == warning_count else "default")
-
-        window_hits = prefix_yaml.get("recall_extra_entries", 0) if isinstance(prefix_yaml, dict) else 0
-        window_env = env.get("LCM_RECALL_EXTRA_ENTRIES", "")
-        window_source = (
-            "env:LCM_RECALL_EXTRA_ENTRIES" if window_env.strip()
-            else "config_yaml:lcm.recall_extra_entries"
-            if isinstance(prefix_yaml, dict) and "recall_extra_entries" in prefix_yaml else "default"
-        )
-        warning_count = len(config_source_warnings)
-        c.recall_extra_entries = _recall_extra_entries(
-            window_env if window_env.strip() else window_hits, warnings=config_source_warnings,
-            allow_string=bool(window_env.strip()),
-            source="env LCM_RECALL_EXTRA_ENTRIES" if window_env.strip()
-            else "config.yaml lcm.recall_extra_entries",
-        )
-        _record("recall_extra_entries", window_source
-                if len(config_source_warnings) == warning_count else "default")
-
-        window_hits = prefix_yaml.get("recall_later_statements", 0) if isinstance(prefix_yaml, dict) else 0
-        window_env = env.get("LCM_RECALL_LATER_STATEMENTS", "")
-        window_source = (
-            "env:LCM_RECALL_LATER_STATEMENTS" if window_env.strip()
-            else "config_yaml:lcm.recall_later_statements"
-            if isinstance(prefix_yaml, dict) and "recall_later_statements" in prefix_yaml else "default"
-        )
-        warning_count = len(config_source_warnings)
-        c.recall_later_statements = _recall_later_statements(
-            window_env if window_env.strip() else window_hits, warnings=config_source_warnings,
-            allow_string=bool(window_env.strip()),
-            source="env LCM_RECALL_LATER_STATEMENTS" if window_env.strip()
-            else "config.yaml lcm.recall_later_statements",
-        )
-        _record("recall_later_statements", window_source
-                if len(config_source_warnings) == warning_count else "default")
-
-        raw_floor = env.get("LCM_RECALL_MIN_SESSIONS", "").strip()
-        floor_value = raw_floor or (prefix_yaml.get("recall_min_sessions", 0)
-                                   if isinstance(prefix_yaml, dict) else 0)
-        floor_source = "env:LCM_RECALL_MIN_SESSIONS" if raw_floor else (
-            "config_yaml:lcm.recall_min_sessions" if isinstance(prefix_yaml, dict)
-            and "recall_min_sessions" in prefix_yaml else "default")
-        try:
-            if isinstance(floor_value, bool) or (
-                    isinstance(floor_value, float) and not floor_value.is_integer()):
-                raise ValueError
-            c.recall_min_sessions = max(0, min(10, int(floor_value)))
-        except (ValueError, TypeError, OverflowError):
-            _record("recall_min_sessions", "default", "invalid recall_min_sessions ignored; expected int")
-        else:
-            _record("recall_min_sessions", floor_source)
+        for spec in ENV_FIELD_SPECS:  # A removed setting that config.yaml could hold is still read from there.
+            if not spec.removed or spec.name not in _SUPPORTED_LCM_CONFIG_YAML_KEYS:
+                continue
+            value, source = getattr(c, spec.name), "default"
+            if isinstance(prefix_yaml, dict) and type(prefix_yaml.get(spec.name)) is spec.py_type:
+                value, source = prefix_yaml[spec.name], f"config_yaml:lcm.{spec.name}"
+            if env.get(spec.env_key, "").strip():
+                value, source = _PARSER_BY_TYPE[spec.py_type](spec.env_key, value), f"env:{spec.env_key}"
+            setattr(c, spec.name, value)
+            if source != "default" or spec.py_type is int:  # The numbers always had an entry in the status.
+                _record(spec.name, source)
 
         c.ignored_config_yaml_lcm_keys = _ignored_lcm_config_yaml_keys(cfg_yaml, env=env)
 
@@ -2284,15 +2177,6 @@ class LCMConfig:
             source = f"env:{defer_key}" if len(config_source_warnings) == warning_count else "default"
             _record("turn_start_defer_ceiling", source)
 
-        c.recall_delivery_unit = c.recall_delivery_unit.strip().lower()
-        if c.recall_delivery_unit not in ("hits", "session"):
-            c.recall_delivery_unit = "hits"
-        c.recall_delivery_order = c.recall_delivery_order.strip().lower()
-        if c.recall_delivery_order not in ("score", "time"):
-            c.recall_delivery_order = "score"
-        c.recall_hide_copies = c.recall_hide_copies.strip().lower()
-        if c.recall_hide_copies not in ("off", "all"):
-            c.recall_hide_copies = "off"
         c.survival_fit_notice = c.survival_fit_notice.strip().lower()
         if c.survival_fit_notice not in ("chat", "log"):
             c.survival_fit_notice = "chat"
@@ -2353,3 +2237,15 @@ class LCMConfig:
         c.config_sources = config_sources
         c.config_source_warnings = config_source_warnings
         return c
+
+
+_REMOVED_SETTINGS_WARNED: set[str] = set()
+
+
+def warn_removed_settings(config: LCMConfig) -> None:
+    """One log line per process for each removed setting that is not at its default; the value is ignored."""
+    for spec in ENV_FIELD_SPECS:
+        default = getattr(LCMConfig, spec.name, None)
+        if spec.removed and spec.env_key not in _REMOVED_SETTINGS_WARNED and getattr(config, spec.name, default) != default:
+            _REMOVED_SETTINGS_WARNED.add(spec.env_key)
+            logger.warning("%s was removed in %s and has no effect", spec.env_key, spec.removed)

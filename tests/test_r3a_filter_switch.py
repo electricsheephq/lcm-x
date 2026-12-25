@@ -12,7 +12,7 @@ from uuid import UUID
 
 import pytest
 
-from hermes_lcm import config, message_copy, recall_delivery, retrieval_core, store, tools, vector_store
+from hermes_lcm import config, message_copy, retrieval_core, store, tools, vector_store
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.mcp_reader import StoreReader
 from hermes_lcm.readonly_store import ReadOnlyVectorStore
@@ -92,15 +92,10 @@ def _cases(engine, monkeypatch):
                     if scope == "session":
                         args["session_id"] = OTHER
                     yield f"grep-{method}-{scope}-{copy_filter}", tools.lcm_grep, args
-    for mode in ("snippets", "fts", "adjacent", "session", "hint", "later", "exact", "binary", "summary", "copies"):
+    for mode in ("snippets", "fts", "exact", "summary"):
         config = engine._config
-        config.embeddings_enabled = mode in {"exact", "binary", "summary", "copies"}
+        config.embeddings_enabled = mode in {"exact", "summary"}
         config.recall_scan_max_rows = 100 if mode == "exact" else 0
-        config.recall_adjacent_reply = mode == "adjacent"
-        config.recall_delivery_unit = "session" if mode == "session" else "hits"
-        config.recall_session_hints = mode == "hint"
-        config.recall_later_statements = int(mode == "later")
-        config.recall_hide_copies = "all" if mode == "copies" else "off"
         args = {"query": QUERY, "limit": 25}
         if mode != "snippets":
             args["detail"] = "answer_ready"
@@ -118,7 +113,7 @@ def _observe(tmp_path, monkeypatch, live, enabled):
     results = {}
     with engine_context(
         tmp_path, window=200_000, conversation_id=SESSION, embedding_provider="mock",
-        embedding_model="mock-model", embeddings_enabled=False, embedding_binary_prescreen=True,
+        embedding_model="mock-model", embeddings_enabled=False,
         temporal_rollups_enabled=False,
         **overrides,
     ) as engine:
@@ -140,10 +135,8 @@ def _observe(tmp_path, monkeypatch, live, enabled):
                     assert "error" not in data, (case, window, data)
                     assert "message_search_error" not in data, (case, window, data)
                     assert sql, (case, window)
-                    if case in {"recall-exact", "recall-binary"} and window == "unbounded":
-                        assert data["provenance"]["coverage"]["chunk"] == (
-                            "full" if case == "recall-exact" else "full_approx"
-                        ), data
+                    if case == "recall-exact" and window == "unbounded":
+                        assert data["provenance"]["coverage"]["chunk"] == "full", data
                     results[f"{case}/{window}"] = (raw, sql)
     return results
 
@@ -208,11 +201,6 @@ def test_filter_default(monkeypatch):
 def test_filter_helpers_require_a_keyword():
     with pytest.raises(TypeError):
         store._message_event_time_sql()
-    with pytest.raises(TypeError):
-        recall_delivery._message_event_time({"timestamp": D5.timestamp()})
-    row = {"timestamp": D5.timestamp(), "observed_at": D2.timestamp()}
-    assert recall_delivery._message_event_time(row, enabled=False) == D5.timestamp()
-    assert recall_delivery._message_event_time(row, enabled=True) == D2.timestamp()
     assert store._message_event_time_sql("m.", enabled=False) == "m.timestamp"
 
 
@@ -235,8 +223,7 @@ def test_summary_publication_keeps_event_span_with_date_switch_off(tmp_path, mon
 
 def test_filter_helper_calls_are_explicit():
     expected = {
-        "dag.py": 3, "recall_session.py": 1, "recent.py": 1, "retrieval_core.py": 1,
-        "store.py": 6, "tools.py": 2, "vector_store.py": 3,
+        "dag.py": 3, "recent.py": 1, "store.py": 6, "vector_store.py": 3,
     }
     calls = {}
     for path in Path(store.__file__).parent.glob("*.py"):
@@ -244,7 +231,7 @@ def test_filter_helper_calls_are_explicit():
             if not isinstance(node, ast.Call):
                 continue
             name = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
-            if name in {"_message_event_time", "_message_event_time_sql"}:
+            if name == "_message_event_time_sql":
                 assert any(keyword.arg == "enabled" for keyword in node.keywords), (
                     path.name, node.lineno,
                 )

@@ -1,26 +1,17 @@
-"""Prescreen-flip silent blackout (SPEC C7 FIX 1) regression tests.
+"""A float32 index with sign bits, built while ``LCM_EMBEDDING_BINARY_PRESCREEN`` existed (removed in v0.36.0).
 
-Flipping ``LCM_EMBEDDING_BINARY_PRESCREEN`` on an already-populated float32
-identity used to make ``_has_binary()`` true after ONE sign-bit row, routing
-the whole identity onto the two-stage path whose INNER JOIN against
-``lcm_embedding_binary`` silently excluded every pre-flip vector while still
-reporting ``coverage='full'``. These assert the two guarantees the fix adds:
-
-  (a) flipping the flag mints a NEW identity (a fresh, backfill-trackable
-      corpus) rather than mutating the populated one in place -- the active
-      identity honestly reports its own contents ('none' when fresh, never a
-      dishonest 'full' hiding the pre-flip corpus); and
-  (b) defense-in-depth: an identity whose binary corpus is only PARTIAL never
-      takes the two-stage INNER-JOIN path (which would exclude the binary-less
-      vectors); it falls back to the exact scan so every vector is scored.
+  (a) it stays in use: warmup goes on with it, new vectors get their sign bits, nothing is embedded again;
+  (b) a new store never gets one, whatever the setting says; and
+  (c) an index whose sign bits are only PARTIAL never takes the two-stage INNER-JOIN path (which would leave out
+      the vectors without them); it falls back to the exact scan so every vector is scored.
 """
 from __future__ import annotations
-
 
 import hermes_lcm.vector_store as vector_store_module
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryDAG, SummaryNode
-from hermes_lcm.vector_store import VectorStore, _pack_sign_bits
+from hermes_lcm.vector_store import _BINARY_PRESCREEN_REVISION_TAG as TAG
+from hermes_lcm.vector_store import EmbeddingIdentity, VectorStore, _pack_sign_bits
 
 
 MODEL = "flip-model"
@@ -52,71 +43,80 @@ def _record(store: VectorStore, node_id: int, vec) -> None:
     store.record_embedding(node_id, "summary", MODEL, vec, identity=identity)
 
 
-def test_prescreen_flip_on_populated_identity_mints_new_identity(tmp_path):
+def _count(store, table):
+    return store.connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+
+
+def test_an_index_with_sign_bits_stays_in_use(tmp_path):
     db_path = tmp_path / "vectors.db"
     dag = SummaryDAG(db_path)
-
-    # Phase 1: prescreen OFF. Populate a float32 identity with three vectors
-    # (no sign-bit rows written).
-    off_config = LCMConfig(embedding_binary_prescreen=False)
-    store_off = VectorStore(db_path, config=off_config)
-    original_identity = store_off.register_profile(MODEL, PROVIDER, DIM)
-    node_x = _add_summary(dag, created_at=1.0)
-    node_diag = _add_summary(dag, created_at=2.0)
-    node_y = _add_summary(dag, created_at=3.0)
-    _record(store_off, node_x, [1.0, 0.0, 0.0])
-    _record(store_off, node_diag, [1.0, 1.0, 0.0])
-    _record(store_off, node_y, [0.0, 1.0, 0.0])
-
-    pre_flip = store_off.knn([1.0, 0.0, 0.0], k=5, model=MODEL)
-    assert pre_flip.coverage == "full"
-    assert str(node_x) in {row[0] for row in pre_flip}
-    store_off.close()
-
-    # Phase 2: operator flips prescreen ON and re-registers (e.g. warmup on
-    # restart). This must mint a NEW active identity -- NOT reactivate the
-    # populated binary-less float32 one -- so the flag change requires a fresh,
-    # backfill-trackable corpus (guarantee a).
-    on_config = LCMConfig(embedding_binary_prescreen=True)
-    store_on = VectorStore(db_path, config=on_config)
-    flipped_identity = store_on.register_profile(MODEL, PROVIDER, DIM)
-    assert flipped_identity != original_identity
-
-    # The new active identity is empty -> honest coverage='none' (the caller
-    # degrades to full_text / backfill re-embeds). The pre-flip corpus is NEVER
-    # dishonestly reported as covered.
-    result = store_on.knn([1.0, 0.0, 0.0], k=5, model=MODEL)
-    assert result.coverage == "none"
-    assert list(result) == []
-    store_on.close()
-
-    # The populated original identity is untouched: flipping the flag back off
-    # and re-registering reactivates it, and every pre-flip vector is still there
-    # (its vectors were never mutated -- no blackout, no re-backfill needed).
-    store_off_again = VectorStore(db_path, config=off_config)
+    store = VectorStore(db_path, config=LCMConfig())
     try:
-        reactivated = store_off_again.register_profile(MODEL, PROVIDER, DIM)
-        assert reactivated == original_identity
-        preserved = store_off_again.knn([1.0, 0.0, 0.0], k=5, model=MODEL)
-        assert preserved.coverage == "full"
-        assert str(node_x) in {row[0] for row in preserved}
+        old = store.register_profile(MODEL, PROVIDER, DIM, revision=TAG)  # what v0.35.0 did with the setting on
+        first = _add_summary(dag, created_at=1.0)
+        _record(store, first, [1.0, 0.0, 0.0])
+
+        assert store.register_profile(MODEL, PROVIDER, DIM) == old
+        _record(store, _add_summary(dag, created_at=2.0), [0.0, 1.0, 0.0])
+        assert _count(store, "lcm_embedding_vectors") == _count(store, "lcm_embedding_binary") == 2
+        found = store.knn([1.0, 0.0, 0.0], k=1, model=MODEL)
+        assert (found.coverage, found[0][0]) == ("full_approx", str(first))
+
+        # Another model in between does not lose it: there is no plain index of this model to go to.
+        store.register_profile("another-model", PROVIDER, DIM)
+        assert store.register_profile(MODEL, PROVIDER, DIM) == old
+        # The other corpus and the other dtype have nothing to do with it.
+        chunk = store.register_profile(MODEL, PROVIDER, DIM, task="chunk")
+        int8 = store.register_profile(MODEL, PROVIDER, DIM, dtype="int8")
+        revisions = dict(store.connection.execute("SELECT identity_hash, revision FROM lcm_embedding_profile").fetchall())
+        assert revisions[chunk] == revisions[int8] == "" and revisions[old] == TAG
     finally:
-        store_off_again.close()
-    dag.close()
+        store.close()
+        dag.close()
+
+
+def test_a_plain_index_in_use_is_not_left_for_an_older_one_with_sign_bits(tmp_path):
+    store = VectorStore(tmp_path / "vectors.db", config=LCMConfig())
+    try:
+        store.register_profile(MODEL, PROVIDER, DIM, revision=TAG)
+        plain = EmbeddingIdentity.canonical(PROVIDER, MODEL, "", DIM, "float32", "little", "summary")
+        store.connection.execute(  # v0.35.0 with the setting switched off again
+            "INSERT INTO lcm_embedding_profile(identity_hash, provider, model_name, revision, dim, dtype, byteorder, "
+            "task, registered_at, active, data_version) VALUES(?, ?, ?, '', ?, 'float32', 'little', 'summary', '2', 1, 0)",
+            (plain.identity_hash, PROVIDER, MODEL, DIM))
+        store.connection.execute("UPDATE lcm_embedding_profile SET active = 0 WHERE revision = ?", (TAG,))
+        store.connection.commit()
+        assert store.register_profile(MODEL, PROVIDER, DIM) == plain.identity_hash
+    finally:
+        store.close()
+
+
+def test_a_new_index_never_gets_sign_bits(tmp_path):
+    dag = SummaryDAG(tmp_path / "vectors.db")
+    store = VectorStore(tmp_path / "vectors.db", config=LCMConfig(embedding_binary_prescreen=True))
+    try:
+        store.register_profile(MODEL, PROVIDER, DIM)
+        assert store.capture_identity(MODEL).revision == ""
+        node = _add_summary(dag, created_at=1.0)
+        _record(store, node, [1.0, 0.0, 0.0])
+        assert _count(store, "lcm_embedding_binary") == 0
+        assert store.knn([1.0, 0.0, 0.0], k=1, model=MODEL).coverage == "full"
+    finally:
+        store.close()
+        dag.close()
 
 
 def test_partial_binary_corpus_falls_back_to_exact_scan(tmp_path):
     """A float32 identity with SOME sign-bit rows scores EVERY vector.
 
-    Directly seeds the mixed state the live-flip path can produce (writes under
-    the same identity while the flag is toggled, before any re-register) and
-    asserts the two-stage path is gated on a fully-synced binary corpus: partial
+    Directly seeds the mixed state (a cloud index of before v0.36.0 that went on without
+    sign bits) and asserts the two-stage path is gated on a fully-synced binary corpus: partial
     binary -> exact scan, so the binary-less vectors are NOT silently excluded by
     the INNER JOIN.
     """
     db_path = tmp_path / "vectors.db"
     dag = SummaryDAG(db_path)
-    config = LCMConfig(embedding_binary_prescreen=False)
+    config = LCMConfig()
     store = VectorStore(db_path, config=config)
     identity = store.register_profile(MODEL, PROVIDER, DIM)
 
@@ -125,7 +125,7 @@ def test_partial_binary_corpus_falls_back_to_exact_scan(tmp_path):
     _record(store, node_x, [1.0, 0.0, 0.0])
     _record(store, node_y, [0.0, 1.0, 0.0])
 
-    # Inject ONE sign-bit row directly, mimicking a single post-flip write into
+    # Inject ONE sign-bit row directly, mimicking a single older write into
     # the populated identity (vector-count=2, binary-count=1 -> partial).
     store.connection.execute(
         "INSERT INTO lcm_embedding_binary(embedded_id, identity_hash, bits) "
@@ -154,9 +154,9 @@ def test_scan_bounds_route_a_synced_binary_identity_to_the_exact_scan(tmp_path):
     hard bound must reach every scan path and report bounded coverage."""
     db_path = tmp_path / "bounded-prescreen.db"
     dag = SummaryDAG(db_path)
-    config = LCMConfig(embedding_binary_prescreen=True)
+    config = LCMConfig()
     store = VectorStore(db_path, config=config)
-    store.register_profile(MODEL, PROVIDER, DIM)
+    store.register_profile(MODEL, PROVIDER, DIM, revision=TAG)
     oldest = _add_summary(dag, created_at=1.0)
     _record(store, oldest, [1.0, 0.0, 0.0])
     for index in range(1, 4):
@@ -189,10 +189,10 @@ def test_deadline_bounds_a_synced_binary_summary_prescreen(tmp_path, monkeypatch
     dag = SummaryDAG(db_path)
     store = VectorStore(
         db_path,
-        config=LCMConfig(embedding_binary_prescreen=True),
+        config=LCMConfig(),
         bounded_scan_rows=1,
     )
-    store.register_profile(MODEL, PROVIDER, DIM)
+    store.register_profile(MODEL, PROVIDER, DIM, revision=TAG)
     _record(store, _add_summary(dag, created_at=1.0), [1.0, 0.0, 0.0])
     _record(store, _add_summary(dag, created_at=2.0), [0.0, 1.0, 0.0])
 

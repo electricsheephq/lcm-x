@@ -38,6 +38,7 @@ from .compaction_policy import (
 from .config import (
     LCMConfig, _disabled_tool_names, _parse_float_env, containment_base_dir, host_message_uid_mode,
     identity_anchor_enabled, ingest_ledger_mode, lcm_env_get, profile_bound, uid_recognition_enabled,
+    warn_removed_settings,
 )
 from .dag import CondensationPublicationRejected, SummaryDAG, SummaryNode
 from . import ingest_ledger, sender_capture, survival_codec
@@ -1162,6 +1163,7 @@ class LCMEngine(
                 "LCM_LARGE_OUTPUT_TRANSCRIPT_GC_ENABLED is no longer supported (removed in v0.30.0) and is ignored; "
                 "summarized tool rows are no longer rewritten"
             )
+        warn_removed_settings(self._config)
         self._hermes_home = hermes_home
         self._stable_use_lock = threading.Lock()
         self._compaction_gate = threading.Condition()
@@ -7353,9 +7355,6 @@ class LCMEngine(
     def get_tool_schemas(self) -> List[Dict[str, Any]]:
         disabled = self._omitted_tool_names()
         schemas = [spec.schema for spec in TOOL_REGISTRY]
-        if getattr(getattr(self, "_config", None), "recall_delivery_unit", "hits") == "session":
-            from .recall_session import session_schema
-            schemas = [session_schema(s) for s in schemas]
         from .schemas import local_day_schemas, recall_guidance_schemas
         schemas = recall_guidance_schemas(schemas, getattr(getattr(self, "_config", None), "recall_guidance", "v1"))
         schemas = local_day_schemas(schemas, RollupCalendar.from_config(getattr(self, "_config", None)))
@@ -7407,10 +7406,9 @@ class LCMEngine(
         if handler:
             tool_args = canonical_value(args)
             tool_kwargs = {k: v for k, v in kwargs.items() if k in {
-                "delivery_unit", "delivery_order", "adjacent_reply", "summary_event_time",
-                "snippet_window_hits", "extra_entries",
-                "later_statements", "min_sessions", "session_hints", "recall_guidance", "recency_floor",
-                "require_summary_leads", "exact_rerun",
+                "summary_event_time",
+                "min_sessions", "recall_guidance", "recency_floor",
+                "require_summary_leads",
             }}
             if name == "lcm_recall" and messages and not native_compaction.holds_item(messages):
                 tool_kwargs["live_messages"] = messages
@@ -13173,10 +13171,7 @@ class LCMEngine(
                 # relevance floor below filters the 6 hits without refill, so an
                 # FTS-only anchor under the floor would displace an eligible hit.
                 fts_anchor=False,
-                exact_rerun=False,
-                delivery_unit="hits",
-                delivery_order="score", adjacent_reply=False, later_statements=0, min_sessions=0, session_hints=False, recall_guidance="v1", recency_floor=0.5,
-                snippet_window_hits=0, extra_entries=0,
+                min_sessions=0, recall_guidance="v1", recency_floor=0.5,
                 # The block has a fixed budget: a filled piece (#2224) would leave room for fewer memories.
                 fill_snippets=False,
                 summary_event_time=False,

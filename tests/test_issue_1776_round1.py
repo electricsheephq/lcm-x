@@ -13,7 +13,7 @@ def ref(engine, sid):
     return {"exact_ref": f"lcm:{sid}:0-{len(engine._store.get(sid)['content'])}"}
 
 
-@pytest.mark.parametrize("surface", ["snippets", "answer_ready", "occurrence", "session", "pack"])
+@pytest.mark.parametrize("surface", ["snippets", "answer_ready", "occurrence", "pack"])
 def test_one_relation_batch(tmp_path, monkeypatch, surface):
     with engine_context(tmp_path, embeddings_enabled=False) as engine:
         ids = []
@@ -45,21 +45,11 @@ def test_one_relation_batch(tmp_path, monkeypatch, surface):
             payload = json.loads(tools.lcm_recall(dict(
                 query="batchprobe", include="verbatim", limit=25,
                 detail="snippets" if surface == "snippets" else "answer_ready",
-                include_occurrence_time=surface in {"occurrence", "session"}),
-                engine=engine, delivery_unit="session" if surface == "session" else "hits"))
+                include_occurrence_time=surface == "occurrence"),
+                engine=engine))
             assert len(payload["hits"]) == 25
             assert all(h.get("time_uncertain") == "carried" for h in payload["hits"])
         assert len(statements) <= 2
-
-
-def test_session_nested_all_causes(source):  # noqa: F811
-    engine, row, uncertain = source
-    payload = json.loads(tools.lcm_recall(dict(
-        query="uncertaintyprobe", include="verbatim", detail="answer_ready",
-        include_occurrence_time=True), engine=engine, delivery_unit="session"))
-    hit = next(h for h in payload["hits"] if h["store_id"] == row["store_id"])
-    for field in ("observation_time", "occurrence_time"):
-        assert hit[field].get("time_uncertain") == ("carried" if uncertain else None)
 
 
 @pytest.mark.parametrize("observed,question_date,included", [
@@ -145,10 +135,7 @@ def test_failed_batch_never_shows_carried_time_as_certain(tmp_path, monkeypatch)
                    for h in payload["hits"])
 
 
-@pytest.mark.parametrize("unit", ["hits", "session"])
-def test_marker_does_not_displace_ordinary_coverage(tmp_path, monkeypatch, unit):
-    from hermes_lcm import recall_session
-
+def test_marker_does_not_displace_ordinary_coverage(tmp_path, monkeypatch):
     with engine_context(tmp_path, embeddings_enabled=False) as engine:
         ids = [engine._store.append(f"session-{i}", dict(role="user",
             content=f"capprobe synthetic record {i}. " * 5, timestamp=1710936000 + i))
@@ -158,8 +145,7 @@ def test_marker_does_not_displace_ordinary_coverage(tmp_path, monkeypatch, unit)
 
         def read(cap):
             monkeypatch.setattr(tools, "_LCM_RECALL_RESPONSE_CHAR_CAP", cap)
-            monkeypatch.setattr(recall_session, "CHAR_BUDGET", cap)
-            return json.loads(tools.lcm_recall(args, engine=engine, delivery_unit=unit))
+            return json.loads(tools.lcm_recall(args, engine=engine))
 
         ordinary = [read(cap) for cap in caps]
         engine._store.add_message_relations([[(ids[0], "carried_stamp", None, 0, 1710936000)]])
@@ -170,9 +156,3 @@ def test_marker_does_not_displace_ordinary_coverage(tmp_path, monkeypatch, unit)
             for hit in after["hits"]:
                 if hit["store_id"] == ids[0] and hit.get("event_time"):
                     assert hit.get("time_uncertain") == "carried"
-            if unit == "session":
-                old_hints = {s["session_id"] for s in before["provenance"]["delivery"]["sessions"]
-                             if s.get("expand_hint") and s["session_id"] != "session-0"}
-                new_hints = {s["session_id"] for s in after["provenance"]["delivery"]["sessions"]
-                             if s.get("expand_hint")}
-                assert old_hints <= new_hints

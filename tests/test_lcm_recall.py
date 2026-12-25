@@ -1766,7 +1766,6 @@ def _privacy_rerank_config(**overrides):
         "embedding_privacy_enabled": True,
         "rerank_enabled": True,
         "rerank_model": "rerank-2.5-lite",
-        "rerank_margin": 0.0,
     }
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -1779,14 +1778,10 @@ def _rerank_head(*snippets):
     ]
 
 
-@pytest.mark.parametrize("rerank_margin", [0.0, 0.3])
-def test_rerank_skips_when_a_candidate_is_privacy_withheld(
-    recall_engine, monkeypatch, rerank_margin
-):
+def test_rerank_skips_when_a_candidate_is_privacy_withheld(recall_engine, monkeypatch):
     """#3122: one refused candidate skips the rerank instead of failing the recall."""
     recall_engine._config.rerank_enabled = True
     recall_engine._config.embedding_privacy_enabled = True
-    recall_engine._config.rerank_margin = rerank_margin
     refused = _add_summary(
         recall_engine,
         f"kanban deploy log\n{_REFUSED_HEX_LINES}",
@@ -1915,81 +1910,7 @@ def test_rerank_dispatch_time_residual_still_raises(monkeypatch):
     assert provider.rerank_calls == []
 
 
-def test_rerank_margin_holds_incumbent_and_reports_scores(recall_engine, monkeypatch):
-    recall_engine._config.rerank_enabled = True
-    recall_engine._config.rerank_margin = 0.3
-    nodes = [
-        _add_summary(recall_engine, f"kanban margin {name}", session_id=f"session-{name}", created_at=5.0)
-        for name in ("a", "b", "c")
-    ]
-    _seed_summary_vectors(recall_engine, [(node, [1.0, 0.0]) for node in nodes], provider="voyage")
-
-    class RerankProvider(MockProvider):
-        provider_id = "voyage"
-
-        def rerank(self, query, documents, *, top_k=None, timeout, model="rerank-2.5-lite"):
-            return [(1, 0.8), (2, 0.7), (0, 0.6)]
-
-    payload = _recall(
-        recall_engine, monkeypatch, provider=RerankProvider(), include="summaries", scope_bias=0.0, limit=5
-    )
-    assert payload["provenance"]["rerank"] == "applied: rank1-held"
-    assert [hit["node_id"] for hit in payload["hits"][:3]] == [nodes[2], nodes[1], nodes[0]]
-    # Provider-order triples [input_index, session_id, relevance]: the input
-    # index pins the EXACT incumbent item (index 0) even when a session id
-    # appears multiple times in the window — margin audits need exact gaps.
-    assert payload["provenance"]["rerank_scores"] == [
-        [1, "session-b", 0.8],
-        [2, "session-a", 0.7],
-        [0, "session-c", 0.6],
-    ]
-
-
-def test_rerank_margin_overrides_when_gap_reaches_margin(recall_engine, monkeypatch):
-    recall_engine._config.rerank_enabled = True
-    recall_engine._config.rerank_margin = 0.3
-    nodes = [
-        _add_summary(recall_engine, f"kanban margin override {name}", session_id=f"session-{name}", created_at=5.0)
-        for name in ("a", "b")
-    ]
-    _seed_summary_vectors(recall_engine, [(node, [1.0, 0.0]) for node in nodes], provider="voyage")
-
-    class RerankProvider(MockProvider):
-        provider_id = "voyage"
-
-        def rerank(self, query, documents, *, top_k=None, timeout, model="rerank-2.5-lite"):
-            return [(1, 0.9), (0, 0.6)]
-
-    payload = _recall(
-        recall_engine, monkeypatch, provider=RerankProvider(), include="summaries", scope_bias=0.0, limit=5
-    )
-    assert payload["provenance"]["rerank"] == "applied"
-    assert payload["hits"][0]["node_id"] == nodes[0]
-
-
-def test_rerank_margin_partial_result_fails_open(recall_engine, monkeypatch):
-    recall_engine._config.rerank_enabled = True
-    recall_engine._config.rerank_margin = 0.3
-    nodes = [
-        _add_summary(recall_engine, f"kanban partial margin {name}", session_id=f"session-{name}", created_at=5.0)
-        for name in ("a", "b")
-    ]
-    _seed_summary_vectors(recall_engine, [(node, [1.0, 0.0]) for node in nodes], provider="voyage")
-
-    class RerankProvider(MockProvider):
-        provider_id = "voyage"
-
-        def rerank(self, query, documents, *, top_k=None, timeout, model="rerank-2.5-lite"):
-            return [(1, 0.9)]
-
-    payload = _recall(
-        recall_engine, monkeypatch, provider=RerankProvider(), include="summaries", scope_bias=0.0, limit=5
-    )
-    assert payload["provenance"]["rerank"] == "skipped: partial rerank result"
-    assert payload["hits"][0]["node_id"] == nodes[1]
-
-
-def test_rerank_window_limit_clamps_provider_documents(recall_engine, monkeypatch):
+def test_rerank_window_clamps_provider_documents(recall_engine, monkeypatch):
     class CountingRerankProvider(MockProvider):
         provider_id = "voyage"
 
@@ -2042,13 +1963,6 @@ def test_rerank_window_limit_clamps_provider_documents(recall_engine, monkeypatc
         engine=recall_engine,
     )
     assert provider.document_counts == [50]
-
-    recall_engine._config.rerank_window_limit = 10
-    lcm_tools.lcm_recall(
-        {"query": "kanban dashboard sprint", "include": "summaries", "limit": 25},
-        engine=recall_engine,
-    )
-    assert provider.document_counts == [50, 10]
 
 
 def test_rerank_failure_falls_back_to_rrf_order(recall_engine, monkeypatch):
@@ -3477,18 +3391,6 @@ def test_rerank_model_default_and_env_override(monkeypatch):
 
     monkeypatch.setenv("LCM_RERANK_MODEL", "rerank-2.5")
     assert LCMConfig.from_env().rerank_model == "rerank-2.5"
-def test_rerank_window_limit_defaults_to_zero_and_reads_env(monkeypatch, tmp_path):
-    assert LCMConfig(database_path=str(tmp_path / "default.db")).rerank_window_limit == 0
-    monkeypatch.setenv("LCM_RERANK_WINDOW_LIMIT", "10")
-    assert LCMConfig.from_env().rerank_window_limit == 10
-
-
-def test_rerank_margin_defaults_to_zero_and_reads_env(monkeypatch, tmp_path):
-    assert LCMConfig(database_path=str(tmp_path / "default.db")).rerank_margin == 0.0
-    monkeypatch.setenv("LCM_RERANK_MARGIN", "0.25")
-    assert LCMConfig.from_env().rerank_margin == 0.25
-
-
 def test_summary_source_expansion_refuses_an_expired_deadline(recall_engine):
     node = SimpleNamespace(
         node_id=1,
@@ -4429,7 +4331,9 @@ def test_two_stage_full_approx_coverage_surfaces_as_approximate(recall_engine, m
     but ranks approximately, so it reports coverage='full_approx' and discloses
     the approximate prescreen in degraded_reason (like 'bounded' is disclosed),
     rather than passing as an exact 'full'."""
-    recall_engine._config.embedding_binary_prescreen = True
+    store = VectorStore(recall_engine._store.db_path, config=recall_engine._config)
+    store.register_profile("mock-model", "mock", 2, revision="binprescreen")  # an index of before v0.36.0
+    store.close()
     node = _add_summary(
         recall_engine, "kanban board dashboard sprint plan",
         session_id="session-a", created_at=10.0,

@@ -117,12 +117,9 @@ _INT8_MAX = 127
 # to a NumPy lookup array at query time). Indexing a uint8 XOR result into this
 # table and summing rows is the popcount without a per-element Python loop.
 _POPCOUNT_TABLE = tuple(bin(value).count("1") for value in range(256))
-# Revision tag that folds the float32 sign-bit prescreen opt-in
-# (LCM_EMBEDDING_BINARY_PRESCREEN) into the profile identity. A prescreen corpus
-# grows a companion sign-bit table that drives the two-stage KNN, so it MUST be a
-# distinct identity from a legacy binary-free float32 corpus — otherwise flipping
-# the flag on a populated identity leaves a mixed corpus the two-stage INNER JOIN
-# silently truncates. See VectorStore._prescreen_revision / FIX 1.
+# Revision of a float32 corpus built while LCM_EMBEDDING_BINARY_PRESCREEN existed (removed in v0.36.0). Such a
+# corpus has a sign-bit row beside every vector and drives the two-stage KNN. It stays in use and keeps getting
+# both; a new corpus never gets the tag. See VectorStore._keep_prescreen_corpus.
 _BINARY_PRESCREEN_REVISION_TAG = "binprescreen"
 _DEFAULT_TASK = "summary"
 _CHUNK_TASK = "chunk"
@@ -390,16 +387,6 @@ class VectorStore:
         # once at construction so a pooled store honors the configured value.
         self.knn_prescreen_multiplier = max(
             1, int(getattr(resolved_config, "knn_prescreen_multiplier", 4) or 4)
-        )
-        # Opt-in: also write the sign-bit prescreen for float32 identities (not
-        # just int8). A float32-vec identity carrying the prescreen gets the
-        # full-corpus two-stage path with EXACT float rescore of survivors — the
-        # high-recall, low-RAM config. Default-off keeps stock float32 identities
-        # byte-identical AND binary-free (legacy bounded path). Operators pick a
-        # distinct identity (e.g. via revision) so prescreen rows never mix into a
-        # legacy float32 identity.
-        self._write_binary_prescreen = bool(
-            getattr(resolved_config, "embedding_binary_prescreen", False)
         )
         self._conn: Optional[sqlite3.Connection] = None
         self._write_lock = threading.RLock()
@@ -708,27 +695,18 @@ class VectorStore:
             raise ValueError(f"embedding profile is not registered: {target}")
         return self._identity_from_profile(profile)
 
-    def _prescreen_revision(self, revision: str, *, dtype: str) -> str:
-        """Fold the float32 sign-bit prescreen opt-in into the identity via revision.
+    def _keep_prescreen_corpus(self, canonical: EmbeddingIdentity) -> EmbeddingIdentity:
+        """Go on with the float32 corpus that the removed LCM_EMBEDDING_BINARY_PRESCREEN built, if there is one.
 
-        ``LCM_EMBEDDING_BINARY_PRESCREEN`` changes a float32 identity's stored
-        corpus shape (it grows a companion sign-bit table that drives the
-        two-stage KNN), so a prescreen corpus MUST be a distinct identity from a
-        legacy binary-free one. Otherwise flipping the flag on a populated
-        float32 identity leaves a mixed corpus (a few post-flip rows with
-        sign-bits, the rest without) that the two-stage INNER JOIN silently
-        truncates while reporting coverage='full' (FIX 1).
-
-        Only the default (empty) revision is auto-tagged: an operator who set an
-        explicit revision has already taken ownership of identity separation (the
-        documented manual escape hatch), so their value is respected verbatim.
-        int8 identities always carry the prescreen and are already distinguished
-        by dtype, so the tag is float32-only — int8 identity hashes stay stable.
+        Its vectors are as good as any, so nothing is embedded a second time. It is taken when it is the
+        active corpus, or when this model has no plain one to go back to.
         """
-        base = str(revision).strip()
-        if base or str(dtype).strip().lower() == _INT8_DTYPE:
-            return base
-        return _BINARY_PRESCREEN_REVISION_TAG if self._write_binary_prescreen else base
+        tagged = replace(canonical, revision=_BINARY_PRESCREEN_REVISION_TAG + canonical.revision)
+        old = self._profile_by_identity(tagged.identity_hash)
+        if old is None:
+            return canonical
+        active = bool(old["active"]) and old["archived_at"] is None
+        return tagged if active or self._profile_by_identity(canonical.identity_hash) is None else canonical
 
     def register_profile(
         self,
@@ -752,7 +730,8 @@ class VectorStore:
         needs no re-backfill). Exactly one profile is left active. Returns the
         identity hash.
         """
-        revision = self._prescreen_revision(revision, dtype=dtype) + revision_suffix
+        plain = not str(revision).strip()
+        revision = str(revision).strip() + revision_suffix
         canonical = EmbeddingIdentity.canonical(
             provider, model_name, revision, dim, dtype, byteorder,
             task + ("+prefix" if revision_suffix else ""),
@@ -765,8 +744,10 @@ class VectorStore:
             raise ValueError("embedding dimension must be between 1 and 4096")
         _require_supported_identity(canonical)
 
-        identity = canonical.identity_hash
         with self._write_transaction():
+            if plain and canonical.dtype == _VECTOR_DTYPE:
+                canonical = self._keep_prescreen_corpus(canonical)
+            identity = canonical.identity_hash
             # rc1's revision-only profiles may contain unprefixed rollback writes.
             # Quarantine only profile metadata; never copy those derived vectors.
             for row in self._conn.execute(
@@ -1091,9 +1072,8 @@ class VectorStore:
 
         Returns ``(normalized, vec_blob, sign_bits)``. For a float32 profile the
         blob is the existing little-endian float32 wire format; ``sign_bits`` is
-        None unless the store opts into a float32 prescreen
-        (``LCM_EMBEDDING_BINARY_PRESCREEN``), which yields float32-vec + binary =
-        the two-stage path with EXACT float rescore. For an int8 profile the blob
+        None except for a corpus that already has them (``_keep_prescreen_corpus``):
+        float32-vec + binary = the two-stage path with EXACT float rescore. For an int8 profile the blob
         is the quantized ``dim`` bytes + float32 scale and ``sign_bits`` is always
         the packed prescreen row. When the incoming vector is longer than the
         profile dim (Matryoshka ``LCM_EMBEDDING_STORE_DIM``), it is truncated to
@@ -1109,8 +1089,9 @@ class VectorStore:
             )
         # Persist an explicit little-endian float32 wire format. Native
         # ``array('f')`` bytes would be mislabeled on a big-endian host. The
-        # sign-bit prescreen is written only when explicitly opted in.
-        sign_bits = _pack_sign_bits(normalized) if self._write_binary_prescreen else None
+        # sign-bit prescreen is written only to a corpus that has it.
+        prescreen = str(profile["revision"]).startswith(_BINARY_PRESCREEN_REVISION_TAG)
+        sign_bits = _pack_sign_bits(normalized) if prescreen else None
         return normalized, struct.pack(f"<{len(normalized)}f", *normalized), sign_bits
 
     def _write_embedding_row(
@@ -1843,10 +1824,9 @@ class VectorStore:
 
         Defense-in-depth for FIX 1: the two-stage path INNER JOINs the binary
         table, so it is only correct when the binary corpus is a COMPLETE mirror
-        of the vector corpus. A partial binary corpus — e.g.
-        ``LCM_EMBEDDING_BINARY_PRESCREEN`` flipped on mid-life so sign-bits exist
-        only for rows written after the flip — would silently exclude every
-        pre-flip vector while reporting coverage='full'. When the counts disagree
+        of the vector corpus. A partial binary corpus — e.g. a cloud corpus from
+        before v0.36.0 whose sign-bits stop at the update — would silently exclude every
+        vector without one while reporting coverage='full'. When the counts disagree
         (or no binary rows exist) this returns False so ``knn`` stays on the exact
         scan with honest coverage. Both tables are written/deleted in lockstep for
         a genuine prescreen identity (int8 or float32-with-prescreen), so a

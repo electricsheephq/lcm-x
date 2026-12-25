@@ -1,5 +1,9 @@
 # Exact-search rerun rehearsal
 
+LCM-X v0.36.0 took `recall_exact_rerun_enabled` out, so both arms now do the same. To measure the rerun, run
+this from a checkout of v0.35.0. The folder stays because other instruments use its safety, drawing and
+reading code.
+
 Measure what `recall_exact_rerun_enabled` changes on one LCM-X store using the
 reading rule in [RULE.md](RULE.md), fixed before any real store was read. The runner calls the host's `lcm_recall` dispatch
 with shipped time limits and changes only the rerun switch between arms. The

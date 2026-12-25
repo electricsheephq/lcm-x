@@ -86,8 +86,8 @@ def test_ingestion_or_unknown_override_refused(key):
 
 def test_recall_allowlist_matches_documented_source():
     keys = {"recall_scan_max_rows", "recall_scan_budget_s", "recall_scan_rows", "recall_reference_strict",
-        "recall_query_timeout_s", "recall_arm_weights", "recall_fts_anchor", "rerank_window_limit",
-        "rerank_enabled", "rerank_model", "rerank_margin", "embeddings_enabled"}
+        "recall_query_timeout_s", "recall_arm_weights", "recall_fts_anchor",
+        "rerank_enabled", "rerank_model", "embeddings_enabled"}
     dev.validate_overrides(dict.fromkeys(keys, 1) | {"recall_depth": 50})
     assert dev.RECALL_CONFIG_KEYS == keys
 
@@ -126,10 +126,10 @@ def test_unforced_product_caps_observed_and_readback_strict(tmp_path, monkeypatc
         "lcm_recall", {"query": "synthetic", "limit": 25}, engine)))
     @contextmanager
     def engine(q):
-        yield SimpleNamespace(_config=SimpleNamespace(rerank_window_limit=13)), None
+        yield SimpleNamespace(_config=SimpleNamespace(recall_scan_max_rows=0)), None
     (tmp_path / "speakers.json").write_text("{}")
     store = SimpleNamespace(engine=engine, directory=lambda q: tmp_path)
-    value = dev.retrieve(SimpleNamespace(question_date=""), store, {"rerank_window_limit": 13})
+    value = dev.retrieve(SimpleNamespace(question_date=""), store, {"recall_scan_max_rows": 13})
     assert value["metadata"]["observed"] == dict(limit=product_cap, candidate_pool=177,
         rerank_window=13, per_session=3, expanded=7)
     assert value["metadata"]["response_limit"] == min(25, product_cap)
