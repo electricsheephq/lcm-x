@@ -469,6 +469,30 @@ def longest_build_seconds(kind: str, config: LCMConfig) -> float:
     return (2 * routes + (kind == "day" and config.rollup_from_first_level)) * _call_seconds(kind, config)
 
 
+class _BuildRoutes:
+    """The circuit breaker while a build asks for one text: a model that was let in gets both of the text's requests.
+
+    The second asks for a shorter text if the first fails. The breaker's count of failures outlives its pause, so
+    after two failed requests every later build got one request only, and a slow model that needs the shorter form
+    wrote nothing more.
+    """
+
+    def __init__(self, breaker):
+        self._breaker, self._let_in = breaker, set()
+
+    def __getattr__(self, name):
+        return getattr(self._breaker, name)
+
+    def allows(self, key, **options) -> bool:
+        if key not in self._let_in and self._breaker.allows(key, **options):
+            self._let_in.add(key)
+        return key in self._let_in
+
+    def record_config_error(self, key, **details):
+        self._let_in.discard(key)  # The provider can't serve this model: no second request.
+        return self._breaker.record_config_error(key, **details)
+
+
 def _summarize_capped(
     text: str,
     *,
@@ -507,7 +531,8 @@ def _summarize_capped(
             source_tokens=max(1, previous_tokens),
             token_budget=target,
             l3_truncate_tokens=hard_max,
-            circuit_breaker=circuit_breaker,
+            # New for each round: a text over the cap is shortened without a model that was paused meanwhile.
+            circuit_breaker=None if circuit_breaker is None else _BuildRoutes(circuit_breaker),
             spend_guard=spend_guard,
             route_key_prefix=_ROLLUP_ROUTE_KEY_PREFIX,
             context_length_rescue=attempt_outcomes is not None,
@@ -1612,10 +1637,10 @@ def run_rollup_maintenance(
             if not one_slot():
                 on_catchup_remaining()
 
-        def time_budget_reached(*, follow_up_needed: bool = True) -> bool:
+        def time_budget_reached() -> bool:
             if within_budget():
                 return False
-            if follow_up_needed and (made_progress or not continuation):
+            if made_progress or not continuation:
                 request_follow_up()
             return True
 
@@ -1792,21 +1817,23 @@ def run_rollup_maintenance(
                     pass
 
         for kind, start, catchup, *observed_attempt in rows:
-            # A post-compaction pass can be the only pass covering a new leaf.
-            follow_up_needed = first or kind == "day" or bool(catchup_remaining) or rebuilding
+            # A post-compaction pass can be the only pass covering a new leaf, and one build can take all its time.
+            # So a closed week or month that is left asks for the next pass, as a day does. An open one doesn't.
+            if not (first or catchup) and kind != "day" and _period_end(kind, start, calendar) > now:
+                continue
             if builds_started >= limit:
-                if made_progress and follow_up_needed:
+                if made_progress:
                     request_follow_up()
                 return builds_started
             if turn_key is not None and not _remaining_turn_allowance(turn_key):
                 break
-            if time_budget_reached(follow_up_needed=follow_up_needed):
+            if time_budget_reached():
                 return builds_started
             if not catchup:
                 end = _period_end(kind, start, calendar)
                 if end > now or (kind == "day" and not _day_due(connection, scope, start, end, now, calendar)):
                     continue
-            if time_budget_reached(follow_up_needed=follow_up_needed):
+            if time_budget_reached():
                 return builds_started
             build_guard: SummarySpendGuard | _ContinuationSpendGuard | None = spend_guard
             if continuation and spend_guard is not None and remaining_at_start != float("inf"):

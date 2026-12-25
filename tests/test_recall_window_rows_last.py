@@ -90,6 +90,15 @@ def test_nothing_moves_while_openai_hides_a_part_of_the_list(engine):
     assert texts(recall(engine, LIVE)) != texts(recall(engine, None))
 
 
+def test_what_stands_behind_openais_item_is_read(engine):
+    item = {"type": "compaction", "encrypted_content": "sealed"}
+    sealed = {"role": "assistant", "content": "Noted.", "codex_reasoning_items": [item]}
+    live = [LIVE[0], sealed, {"role": "user", "content": "Go on."}, sealed, LIVE[1]]
+    engine.handle_tool_call("lcm_status", {}, messages=deepcopy(live))
+    after = texts(recall(engine, live))
+    assert after[-1] == LIVE[1]["content"] and after[:-1] == [text for text in texts(recall(engine, None)) if text != after[-1]]
+
+
 def test_other_callers_keep_their_order(engine, monkeypatch):
     engine.handle_tool_call("lcm_status", {}, messages=deepcopy(LIVE))
     seen = []

@@ -346,9 +346,9 @@ def _closed_days(world, monkeypatch, count):
     return lambda: [world.row("day", day)["status"] for day in days]
 
 
-def _chain(world, after_compaction=True, guard=None, hermes_home=""):
+def _chain(world, after_compaction=True, guard=None, hermes_home="", breaker=None):
     """One pass and the follow-up passes it asks for; returns how many passes ran."""
-    breaker, guard, asked, passes = SummaryCircuitBreaker(), guard or SummarySpendGuard(), [True], 0
+    breaker, guard, asked, passes = breaker or SummaryCircuitBreaker(), guard or SummarySpendGuard(), [True], 0
     while asked:
         asked.clear()
         run_rollup_maintenance(world.dag, world.config, SCOPE, circuit_breaker=breaker, spend_guard=guard,
@@ -417,6 +417,26 @@ def test_the_work_after_a_compaction_ends_when_every_model_only_hangs(world, mon
 
 
 @pytest.mark.parametrize("old", [True, False], ids=["old store", "new store"])
+def test_a_day_that_never_gets_its_text_holds_up_no_older_day(world, monkeypatch, old):
+    """On the newest day the first model hangs and the second says nothing. An older store starts with the newest day."""
+    if old:
+        world.old_release()
+    world.config.summary_fallback_models = ["second"]
+    model, status = escalation._invoke_summary_llm, _closed_days(world, monkeypatch, 4)
+    newest = MONDAY + timedelta(days=4)
+    world.node(newest, text="Never works. " * 10_000)
+
+    def newest_fails(prompt, *args, **kwargs):
+        fails = "Never works" in prompt
+        world.plan = [10_000 if fails else 20]
+        return "" if fails and kwargs.get("model") == "second" else model(prompt, *args, **kwargs)
+
+    monkeypatch.setattr(escalation, "_invoke_summary_llm", newest_fails)
+    _chain(world)
+    assert status() == ["ready"] * 4 and world.row("day", newest)["status"] != "ready"
+
+
+@pytest.mark.parametrize("old", [True, False], ids=["old store", "new store"])
 def test_the_work_goes_on_when_one_of_two_models_hangs(world, monkeypatch, old):
     if old:
         world.old_release()
@@ -436,6 +456,130 @@ def test_the_longest_calls_of_a_build_fit_into_the_claim():
     for first in (False, True):  # a week or month makes two, a first-level day three
         for kind in ("day", "week", "month"):
             assert rollup_builder.longest_build_seconds(kind, LCMConfig(rollup_from_first_level=first)) <= rollup_store._BUILD_LEASE_SECONDS
+
+
+_WEEK_FAILS = {  # what sets the limit, the seconds of a day's first and second call and of a week's, days needed to see it
+    "nothing set": (None, 130, 70, 200, 14), "120 seconds by hand": (120, 130, 70, 200, 14),
+    "errors": (None, "error", 70, "error", 14), "empty answers": (None, "empty", 70, "empty", 28),
+}
+
+
+@pytest.mark.parametrize("old", [True, False], ids=["old store", "new store"])
+@pytest.mark.parametrize("compactions", [1, 3])
+@pytest.mark.parametrize("case", _WEEK_FAILS)
+def test_a_week_that_fails_takes_no_day_with_it(world, monkeypatch, case, compactions, old):
+    """A slow model: the first call for a day fails, the second works, and both calls for a week fail.
+
+    The week's two failures pause the model and stay counted after the pause. Then each later day got its first call
+    only and no text. Weeks are tried after every compaction now, so that would hit every later day.
+    With nothing set the longer limits let the week work too.
+    """
+    by_hand, first, second, week, count = _WEEK_FAILS[case]
+    monkeypatch.setattr(rollup_builder, "monotonic", lambda: time.monotonic())
+    if old:
+        world.old_release()
+    if by_hand:
+        world.config.summary_timeout_ms = by_hand * 1000
+        world.config.config_sources = {**world.config.config_sources, "summary_timeout_ms": "env"}
+    model, limit, kinds = escalation._invoke_summary_llm, rollup_builder._call_seconds, []
+
+    def slow(prompt, *args, **kwargs):
+        needs = week if kinds[-1] != "day" else second if prompt.startswith("Compress") else first
+        if needs == "error":
+            raise RuntimeError("502 bad gateway")
+        if needs == "empty":
+            return ""
+        world.plan = [needs]
+        return model(prompt, *args, **kwargs)
+
+    monkeypatch.setattr(escalation, "_invoke_summary_llm", slow)
+    monkeypatch.setattr(rollup_builder, "_call_seconds", lambda kind, *args: (kinds.append(kind), limit(kind, *args))[1])
+    breaker, guard = SummaryCircuitBreaker(), SummarySpendGuard()
+    world.now = datetime(2026, 11, 2, 1, tzinfo=timezone.utc)
+    days = [MONDAY + timedelta(days=n) for n in range(count)]
+    for day in days:
+        for hour in (9, 12, 15):  # Together too long to be stored as they are when no call brings a text.
+            world.node(day, text="A dated fact about the work of that day. " * 1000, hour=hour)
+        for _ in range(compactions):
+            world.advance(24 * 3600 / compactions)
+            _chain(world, guard=guard, breaker=breaker)
+    assert [world.row("day", day)["status"] for day in days] == ["ready"] * count
+    assert {world.row("week", day)["status"] == "ready" for day in days[::7]} == {case == "nothing set"}
+
+
+@pytest.mark.parametrize("old", [True, False], ids=["old store", "new store"])
+@pytest.mark.parametrize("case", ["one day too long", "server away for a night"])
+def test_a_day_that_fails_takes_no_later_day_with_it(world, monkeypatch, case, old):
+    """The first call for a day always fails and the second works. On one day, or in one night, both fail."""
+    if old:
+        world.old_release()
+    RollupStore(world.path).close()  # a bind opens the store before any summary exists
+    days = [MONDAY + timedelta(days=n) for n in range(6)]
+    model, night = escalation._invoke_summary_llm, datetime(2026, 11, 4, tzinfo=timezone.utc)
+
+    def second_call_works(prompt, *args, **kwargs):
+        both_fail = "too long" in prompt if case == "one day too long" else abs(world.now - night) < timedelta(hours=6)
+        if both_fail or not prompt.startswith("Compress"):
+            raise RuntimeError("502 bad gateway")
+        return model(prompt, *args, **kwargs)
+
+    monkeypatch.setattr(escalation, "_invoke_summary_llm", second_call_works)
+    breaker, guard = SummaryCircuitBreaker(), SummarySpendGuard()
+    world.now = datetime(2026, 11, 2, 1, tzinfo=timezone.utc)
+    for day in days:
+        fact = "A dated fact of a day that is too long. " if day == days[1] else "A dated fact about the work of the day. "
+        for hour in (9, 12, 15):
+            world.node(day, text=fact * 1000, hour=hour)
+        for _ in range(2):
+            world.advance(12 * 3600)
+            _chain(world, guard=guard, breaker=breaker)
+    left = [day for day in days if (world.row("day", day) or {}).get("status") != "ready"]
+    assert left == ([days[1]] if case == "one day too long" else [])
+
+
+def test_a_model_that_was_let_in_gets_both_requests_of_a_build(world):
+    """The pause itself stays: no other build is let in while it lasts, and a model that can't be served gets one request."""
+    breaker, key = SummaryCircuitBreaker(), rollup_builder._ROLLUP_ROUTE_KEY_PREFIX + "m"
+    for _ in range(breaker.failure_threshold):
+        breaker.record_failure(key)
+    assert not rollup_builder._BuildRoutes(breaker).allows(key)
+    world.advance(breaker.cooldown_seconds + 1)
+    build = rollup_builder._BuildRoutes(breaker)
+    assert build.allows(key)
+    build.record_failure(key)
+    assert build.allows(key) and not rollup_builder._BuildRoutes(breaker).allows(key)
+    build.record_config_error(key)
+    assert not build.allows(key)
+    world.advance(breaker.cooldown_seconds + 1)  # That answer is old now and counts for no later build.
+    build = rollup_builder._BuildRoutes(breaker)
+    assert build.allows(key)
+    build.record_failure(key)
+    assert build.allows(key)
+
+
+def test_a_text_over_the_cap_is_shortened_without_the_model_that_was_paused_meanwhile(world, monkeypatch):
+    """Two models, the first one hangs and was paused before. In the second round it would hang once more."""
+    world.config.summary_model, world.config.summary_fallback_models = "first", ["second"]
+    world.config.rollup_daily_target_tokens, world.config.rollup_daily_max_tokens = 50, 100
+    asked, answers = [], ["Account 2026-11-02. " * 30, "Account 2026-11-02."]
+
+    def models(prompt, max_tokens, model="", timeout=None, reasoning_effort=""):
+        asked.append(model)
+        if model == "first":
+            world.advance(timeout)
+            raise TimeoutError("Request timed out.")
+        return answers.pop(0)
+
+    monkeypatch.setattr(escalation, "_invoke_summary_llm", models)
+    breaker = SummaryCircuitBreaker()
+    for _ in range(breaker.failure_threshold):
+        breaker.record_failure(rollup_builder._ROLLUP_ROUTE_KEY_PREFIX + "first")
+    world.advance(breaker.cooldown_seconds + 1)
+    world.node(MONDAY, "Dated fact. " * 400)
+    store = RollupStore(world.path)
+    assert build_day(store, world.dag, world.config, SCOPE, MONDAY, circuit_breaker=breaker)["status"] == "ready"
+    store.close()
+    assert asked == ["first", "second", "second"] and not answers
 
 
 @pytest.mark.parametrize("old", [True, False], ids=["old store", "new store"])
