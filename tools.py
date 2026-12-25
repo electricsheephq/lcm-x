@@ -4643,6 +4643,7 @@ def _lcm_recall_summary_arm(
             "session_id": node.session_id,
             "timestamp": node.latest_at or node.created_at or 0,
             "snippet": (node.summary or "")[:_LCM_RECALL_SNIPPET_CHARS],
+            "_summary": node.summary or "",
             "from_current_session": bool(current) and node.session_id == current,
         }
         hit["expand_hint"] = _lcm_recall_summary_expand_hint(hit)
