@@ -114,6 +114,14 @@ def test_words_on_both_sides_of_the_300th_character_of_a_long_line_are_shown_tog
     assert part(later, "garden fence") == later[420:][text.index(shown):][:300]
 
 
+def test_two_words_in_passing_do_not_hide_the_later_line_that_answers():
+    """Both places hold both words: what was shown before the places around a word came, stays."""
+    text = ("and on it went " * 20)[:280] + "garden, and then some of the fence " + "so it went on " * 25 + (
+        "\nGarden fence: approved budget €500.\n") + FILL * 5
+    assert text.index("garden") == 280 and text.index("fence") > 300
+    assert "approved budget €500" in part(text, "garden fence")
+
+
 def test_a_line_that_fits_is_never_cut_at_its_start_for_a_word_of_the_next_line():
     text = FILL * 6 + "- " + "x" * 240 + " in the garden.\n" + "- The fence comes later, when the ground is dry again.\n" + FILL * 5
     assert part(text, "garden fence") == text[420:720] and "fence comes later, when the ground is dry" not in text[420:720]
