@@ -230,6 +230,9 @@ def test_the_kept_place_survives_the_same_question_asked_again_and_again(engine)
     for question in ("zirconium valve failed", '"zirconium valve" failed'):
         rows = [engine._store.get(hit["store_id"]) for hit in ask(engine, "lcm_grep", question)]
         assert any(row["tool_name"] == "lcm_grep" and "failed" in row["content"] for row in rows), question
+    engine._store.append_batch("now", [{"role": "user", "content": f"The pump number {number} failed."} for number in range(12)])
+    kept = engine._store.get(ask(engine, "lcm_grep", '"zirconium valve" failed')[-1]["store_id"])
+    assert kept["tool_name"] == "lcm_grep" and "failed" in kept["content"]
 
 
 def test_an_id_that_only_an_own_answer_holds_is_searched_in_its_words(engine):
@@ -347,6 +350,7 @@ def test_saved_outputs_of_the_first_try_stay_and_own_ones_go_last(archive):  # n
     result = archive.call(query=f"{TOKEN} gamma")
     assert result["retried"] == "any_term" and [hit["tool_name"] for hit in payload_hits(result)] == ["lcm_load_session"]
     saved("own-two", f"{TOKEN} gamma", **own)
+    assert len(payload_hits(archive.call(query=f"{TOKEN} gamma"))) == 2
     saved("other-one", "gamma")
     result = archive.call(query=f"{TOKEN} gamma delta", limit=1)["results"]
     assert [hit["session_id"] for hit in result] == ["other-one"]
@@ -371,13 +375,15 @@ def test_lcm_expand_query_and_lcm_memory_take_messages_first(engine):
     for session in ("one", "two"):
         crowd(engine, 8, FACT["en"], session)
     message = engine._store.append("two", {"role": "user", "content": FACT["en"] + ". " + "More words follow. " * 30})
+    opened = engine._store.append("two", {"role": "tool", "tool_name": "lcm_expand", "content": json.dumps(
+        {"externalized_ref": "a.json", "content": FACT["en"] + ". " + "More words follow. " * 30})})
     engine.on_session_start("one", conversation_id="one", context_length=200_000)
     _, rows = expand_query_tools._retrieve_expand_query_matches(
         engine=engine, query="key shed", raw_node_ids=[], session_ids=["one", "two"], max_results=4)
-    assert rows[0]["store_id"] == message and len(rows) == 4
+    assert {row["store_id"] for row in rows[:2]} == {message, opened} and len(rows) == 4
     engine._config.entities_enabled = True
     card = json.loads(tools.lcm_memory({"action": "lookup", "name": "shed", "limit": 3}, engine=engine))
-    assert card["mention_count"] == 17
+    assert card["mention_count"] == 18
     assert message in [snippet["store_id"] for found in card["sessions"] for snippet in found["snippets"]]
 
 
