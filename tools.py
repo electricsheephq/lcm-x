@@ -90,7 +90,7 @@ from . import expand_tools as _expand_tools
 from .presets import preset_status_payload
 from . import recent as _recent
 from .retrieval_context import RetrievalContext
-from .rollup_periods import RollupCalendar
+from .rollup_periods import UTC_CALENDAR, RollupCalendar, engine_calendar
 from .summary_prefix import COVER_NOTE_PREFIX, is_cover_note
 from .retrieval_core import (
     _hit_identity,
@@ -122,8 +122,8 @@ from .retrieval_core import (
 )
 from .search_query import (
     AGE_DECAY_RATE, LIKE_TERM_LIMIT, build_recall_or_query, contains_emoji, is_identifier_shaped_query,
-    extract_quoted_phrases, normalize_search_sort, recall_content_terms,
-    requires_like_fallback, agent_grep_operands,
+    extract_quoted_phrases, extract_search_terms, normalize_search_sort, recall_content_terms,
+    requires_like_fallback, sanitize_like_query, agent_grep_operands,
 )
 from .sidecar_ingest import sidecar_session_id
 from .head_copy import _head_copy_candidate, exclude_head_copies, known_head_copies_in_rows, known_head_copy_ids
@@ -189,6 +189,12 @@ def _combined_result_sort_key(result: dict[str, Any], sort: str) -> tuple:
 def _found_every_word(answer: str, operands: list[str]) -> bool:
     """Whether an own answer holds the words, or other forms of them, in what it found, not only in the question it repeats."""
     found = re.sub(r'(?:query|prompt)\\*": \\*".*?\\*"[,}]|names_searched\\*": \[.*?\\*"\]|>>>|<<<', "", answer)
+    if start := re.match(r'[^{]*\{\s*"(?:(?:query|prompt)"|\w+":\s*(?:"\{\s*(\\+)")?)', answer):
+        # The names of the answer's own fields (session_id, limit) are no find. Inside a wrapper ({"result": "{...}"}) they have
+        # a backslash; a word in quotes in the text that was found always has more of them. An answer with another start is left as it is.
+        # A question that is JSON itself ({"query": "{...}"}) is no wrapper.
+        level = re.escape(start[1] or "")
+        found = re.sub(rf'(?<!\\){level}"\w+{level}":', " ", found)
     found += " " + re.sub(r"\\+[nrt]", " ", found)  # inside JSON a line break would become part of the next word
     with suppress(sqlite3.Error, UnicodeError), closing(sqlite3.connect(":memory:")) as scratch:
         for table, rule in (("typed", "unicode61"), ("forms", "porter unicode61")):
@@ -407,9 +413,9 @@ def _parse_optional_timestamp(value: Any, name: str) -> tuple[float | None, str 
 
 
 def _parse_search_time_bounds(
-    args: Dict[str, Any], config: Any,
+    args: Dict[str, Any], engine: Any,
 ) -> tuple[float | None, float | None, str | None, str | None]:
-    calendar = RollupCalendar.from_config(config)
+    calendar = engine_calendar(engine)
     zone = None
     bounds = []
     for name in ("time_from", "time_to"):
@@ -1560,7 +1566,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
     role, role_error = _parse_grep_role(args.get("role"))
     if role_error:
         return json.dumps({"error": role_error})
-    time_from, time_to, time_zone, time_error = _parse_search_time_bounds(args, getattr(engine, "_config", None))
+    time_from, time_to, time_zone, time_error = _parse_search_time_bounds(args, engine)
     if time_error:
         return json.dumps({"error": time_error})
     summary_filter_active = role is not None or conversation_id is not None
@@ -2640,7 +2646,7 @@ def _lcm_grep_semantic(
     role, role_error = _parse_grep_role(args.get("role"))
     if role_error:
         return {"error": role_error}
-    time_from, time_to, _, time_error = _parse_search_time_bounds(args, getattr(engine, "_config", None))
+    time_from, time_to, _, time_error = _parse_search_time_bounds(args, engine)
     if time_error:
         return {"error": time_error}
 
@@ -2801,6 +2807,9 @@ def _lcm_grep_semantic(
             vector_store_cls=_engine_vector_store_cls(engine),
         )
 
+    # Like lcm_recall: while the local index is built, the scan covers every vector there is, not every summary.
+    behind = (_recall_catchup_reason(engine, provider, "summary")
+              if embedding_provider_id(provider.provider_id) == "fastembed" else None)
     try:
         knn_results = _run_within_deadline(
             _run_knn,
@@ -2835,6 +2844,8 @@ def _lcm_grep_semantic(
                 f"summaries in {scope} have no vectors yet (run /lcm embed backfill --apply); "
                 "these are full-text matches"
             )
+    if behind:
+        return degraded(behind)
     if coverage == "none":
         return degraded("semantic vectors are unavailable (coverage=none)")
     if not ranked_rows:
@@ -3134,13 +3145,20 @@ def _lcm_grep_add_saved_outputs(payload: dict[str, Any], args: dict[str, Any], *
     question itself, nor does an earlier answer of these tools, because it repeats the question. ``payload`` comes
     back unchanged when a message was found or there was nothing to search."""
     engine = _require_engine(kwargs)
+    query = _coerce_query_arg(args.get("query"))
+    # Chinese, Japanese, Korean and emoji: this search also finds messages that hold only one of its terms.
+    any_term = requires_like_fallback(query) and not re.search(r"\b(?:OR|NOT)\b", re.sub(r'"[^"]*"', " ", query))
+    needed = [term.casefold() for term in extract_search_terms(sanitize_like_query(query))] if any_term else []
 
     def is_evidence(hit: dict[str, Any]) -> bool:
         if hit.get("type") != "message" or hit.get("from_current_session"):
             return False
-        if hit.get("role") != "tool":
+        if hit.get("role") != "tool" and not needed:
             return True
         row = engine._store.get(hit.get("store_id")) or {}
+        text = str(row.get("content") or "").casefold()
+        if any(word not in text for word in needed):
+            return False
         return not is_own_answer({"tool_name": row.get("tool_name")})  # an opened saved output ends no search either
 
     messages = payload.get("results")
@@ -3981,21 +3999,27 @@ def _lcm_recall_event_time(stored: dict[str, Any] | None) -> dict[str, str]:
     return fields
 
 
-def _lcm_recall_stored_date(row: dict[str, Any]) -> dict[str, str]:
-    """The day LCM stored a hit that shows no event date: an old value without any date reads as today's."""
+def _lcm_recall_stored_date(row: dict[str, Any], calendar: RollupCalendar = UTC_CALENDAR) -> dict[str, str]:
+    """The day LCM stored a hit that shows no event date: an old value without any date reads as today's.
+
+    It is a day of ``calendar``, as a plain date in ``time_from`` and ``time_to`` is.
+    """
     stored = _normalize_observed_at(row.get("timestamp"))
     # Before 2000: an import takes any number as a time, and a machine without a clock starts in 1970.
     if stored is None or stored < 946_684_800 or any(key in row for key in recall_delivery._EVENT_TIME_KEYS):
         return {}
-    return {"stored": datetime.fromtimestamp(stored, tz=timezone.utc).strftime("%Y-%m-%d")}
+    try:
+        return {"stored": calendar.day(stored).isoformat()}
+    except OverflowError:  # The last hours of year 9999: east of UTC they have no date any more.
+        return {}
 
 
-def _lcm_recall_with_stored_dates(encoded: str, *, ensure_ascii: bool) -> str:
+def _lcm_recall_with_stored_dates(encoded: str, calendar: RollupCalendar = UTC_CALENDAR, *, ensure_ascii: bool) -> str:
     """Add the stored dates to a finished answer, best hit first, while it has room; no hit ever leaves for them."""
     response = json.loads(encoded)
     room = (_LCM_RECALL_RESPONSE_CHAR_CAP - len(encoded)) // len(', "stored": "2026-07-03"')
     for hit in response["hits"]:
-        if room > 0 and (stored := _lcm_recall_stored_date(hit)):
+        if room > 0 and (stored := _lcm_recall_stored_date(hit, calendar)):
             hit.update(stored)
             room -= 1
     return json.dumps(response, ensure_ascii=ensure_ascii)
@@ -5689,7 +5713,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     if not query:
         return json.dumps({"error": "No query provided"})
 
-    time_from, time_to, time_zone, time_error = _parse_search_time_bounds(args, getattr(engine, "_config", None))
+    time_from, time_to, time_zone, time_error = _parse_search_time_bounds(args, engine)
     if time_error:
         return json.dumps({"error": time_error})
     time_window = (
@@ -6359,7 +6383,8 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             deliver_session, engine=engine, deadline=deadline, excluded=excluded_session_ids,
             allowed=candidate_session_ids, seen_refs=seen_refs, delta_requested=delta_requested,
             event_time_fields=_lcm_recall_event_time,
-            stored_date=_lcm_recall_stored_date if dispatch_timings is not None else None,
+            stored_date=partial(_lcm_recall_stored_date, calendar=engine_calendar(engine))
+            if dispatch_timings is not None else None,
             occurrence=include_occurrence_time,
             summary_leads=summary_leads, elapsed_for_answer=timing.for_answer,
             **({"summary_event_time": read_summary_event_time} if read_summary_event_time else {}),
@@ -6444,7 +6469,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         encoded = json.dumps(response, ensure_ascii=detail == "snippets")
         result = encoded if len(encoded) <= _LCM_RECALL_RESPONSE_CHAR_CAP else result
     if dispatch_timings is not None:
-        result = _lcm_recall_with_stored_dates(result, ensure_ascii=detail == "snippets")
+        result = _lcm_recall_with_stored_dates(result, engine_calendar(engine), ensure_ascii=detail == "snippets")
     return result
 
 
@@ -6516,6 +6541,32 @@ def _lcm_store_has_live_chunk_vectors(conn: sqlite3.Connection) -> bool:
         if "no such table" not in str(exc):
             raise
         return False
+
+
+def _kept_local_model(engine: "LCMEngine") -> str:
+    """Why the store goes on with another local model than this process's, and what helps; empty when it does not."""
+    from . import command
+    from .embedding_maintenance import _other_local_model, local_model_was_active
+
+    config = engine._config
+    try:
+        with closing(command._embedding_read_connection(engine._store.db_path)) as conn:
+            other = _other_local_model(config, command._embedding_current_profile(conn), command._chunk_current_profile(conn))
+    except Exception:  # noqa: BLE001 - the readiness line reports an unreadable store
+        return ""
+    if not other:
+        return ""
+    if not str(config.embedding_model or "").strip():
+        # The model alone would switch search by meaning off: it never selects a provider.
+        small = " and LCM_EMBEDDINGS_ENABLED=true (2 or fewer processors)" if default_semantic_cpu_limited(config) else ""
+        return (f"the store's vectors are from the local model {other}, and this process names no model, so they stay and are "
+                f"not used here; set LCM_EMBEDDING_PROVIDER=fastembed and LCM_EMBEDDING_MODEL={other}{small} to use them, or "
+                "name another model there to index the store again with that one, then restart Hermes")
+    if local_model_was_active(engine._store.db_path, config):
+        return (f"the store's vectors are from the local model {other}, which another process set after this one had started "
+                f"with {config.embedding_model}; set LCM_EMBEDDING_MODEL to the same model for every process on this store, "
+                "then restart them")
+    return ""  # the next background pass puts this process's model in its place
 
 
 def _embedding_readiness(engine: "LCMEngine", probe: dict[str, Any]) -> str:
@@ -6628,6 +6679,9 @@ def _embedding_provider_health_check(engine: "LCMEngine") -> dict[str, Any]:
     if cpu_limited:
         detail.update(cpu_limited=True, effective_cpus=effective_cpus(), cpu_limit_reason=(
             f"semantic recall limited on this host ({effective_cpus():g} effective CPUs); full-text recall is active"))
+    if "readiness" in detail and probe.get("available") and (kept := _kept_local_model(engine)):
+        detail["reason"] = kept
+        return {"check": "embedding_provider_health", "status": "warn", "detail": detail}
     readiness = str(detail.get("readiness", ""))
     if readiness.startswith("model: present;"):
         coverage = readiness.split("coverage: ", 1)[1].split(";", 1)[0].removesuffix(" summaries")

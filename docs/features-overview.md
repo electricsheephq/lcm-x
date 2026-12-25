@@ -85,7 +85,7 @@ paging. Agents that live for weeks need time-indexed memory.
 |---|---|---|
 | Temporal rollup store | Durable day/week/month rollup rows with build leases, generations, and crash-safe invalidation | Time-indexed memory that survives crashes, races, and purges without serving stale content |
 | Rollup builder | Bounded maintenance passes build rollups from the DAG; publication of a new summary stales every covered day | Rollups stay current without ever blocking the interactive turn |
-| `lcm_recent` tool | "Recent memory" by natural UTC period (`today`, `this week`, ...) served from ready rollups | One call answers "catch me up" with provenance; no grep+expand chain |
+| `lcm_recent` tool | "Recent memory" by natural period in the store's time zone (`today`, `week`, ...) served from ready rollups | One call answers "catch me up" with provenance; no grep+expand chain |
 | Transparent fallback | Missing/stale/disabled rollups fall back to time-bounded leaf summaries | The tool contract holds from day one — enabling rollups is an optimization, not a migration |
 | Operator introspection | `/lcm rollups` status + `rebuild` with transactional multi-target seeding and truthful partial status | Operators can see and repair temporal state; interrupted rebuilds never silently lose queued work |
 

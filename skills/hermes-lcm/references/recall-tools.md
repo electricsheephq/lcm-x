@@ -37,11 +37,11 @@ Use for discovery across current-session raw messages and summary nodes.
 - `query` is FTS5 text by default; it is not a regex.
 - Indexed history full-text queries AND terms by default; uppercase OR/NOT, quoted phrases, and term* prefixes (2+ alphanumeric characters) are honoured.
 - In `mode='full_text'`, indexed history zero hits (stored answers of LCM's own tools, and messages of this chat that you still read, do not count) with multiple terms retry once with any-term matching; `retried='any_term'` reports this. It also puts hits on other forms of the words (`invoices` finds `invoice`) between the hits as typed, for several words only with `sort` left out or `relevance`, and for a single word too (not with another `sort` when only messages you still read hold it); `fts_index: "stem"` says that the page holds some. Not for a query with a quoted phrase or a `term*` prefix, or for one token that is no plain lower-case or capitalized word (`config_loader.py`, `ERR_4471`, `ENOENT`). The retry ranks by relevance unless a `sort` was given. Top-level OR/NOT queries and CJK/emoji substring searches do not retry.
-- With `session_scope='all'` or `'session'` and no `content_scope`, a full-text search also searches saved tool outputs, newest first, for about half a second, unless a message of another chat holds all the words (the current chat and earlier answers of these tools do not count). Files stand first, fill the places that messages leave free, and take at most three places from the messages. `partial` says how many were searched and why it stopped; name one session to search older ones.
+- With `session_scope='all'` or `'session'` and no `content_scope`, a full-text search also searches saved tool outputs, newest first, for about half a second, unless a message of another chat holds all the words (the current chat and earlier answers of these tools do not count). Files stand first, fill the places that messages leave free, and take at most three places from the messages. `partial` says how many were searched and why it stopped; name one session to search older ones. `content_scope='history'` searches only messages and summaries.
 - `content_scope='externalized'` matches the query as typed or all its terms in any order (quoted phrases kept, uppercase OR honoured); a NOT query matches only as typed.
 - Keep `sort='recency'` for recent events, use `sort='relevance'` for the strongest older match, and use `sort='hybrid'` when both matter.
 - With `LCM_RECALL_GREP_STEMMED=true` (default false), full-text history search uses the ready Porter index (for example, `cake` matches `cakes`) and falls back to the plain index if unavailable or failing. A top-level uppercase OR query defaults to relevance unless you pass `sort`; other queries retain recency ordering.
-- `mode='semantic'` or `'hybrid'` is useful when embeddings are configured; degraded coverage is reported. In a session without summaries the hits are full-text matches and a `note` says so.
+- `mode='semantic'` or `'hybrid'` is useful when embeddings are configured; degraded coverage is reported. While the local index is still being built, the hits are full-text matches and `degraded_reason` says so. In a session without summaries the hits are full-text matches and a `note` says so.
 - Broader `session_scope='all'|'session'` is explicit, bounded, raw-message-only archive recovery inside `lcm.db`.
 - Delegated subagents are stored under their own session ids: `session_scope='current'` also searches the current session's subagents, `session_scope='session'` takes a subagent's id, and a subagent's hit carries `lineage: "subagent of <parent id>"` (also in `lcm_recall`).
 - Exact role/time/source/conversation filters apply before limiting where supported.
@@ -112,13 +112,13 @@ for byte compatibility.
 
 Use for semantic discovery across all conversations stored in the local LCM database. It fuses raw full-text, summary-vector, and verbatim-chunk arms when available and degrades honestly when embeddings are unavailable.
 
-- If an answer has `incomplete`, part of the search was cut off and the sentence says which part, so "0 results" does not mean that nothing exists: ask once more, and if it is cut off again, tell the person what was not searched. `lcm_grep` (`semantic` and `hybrid`; in `full_text` only when a wider try was cut or failed: any of the words, or other forms), `lcm_recent` and the evidence tools use the same key.
+- If an answer has `incomplete`, part of the search was cut off and the sentence says which part, so "0 results" does not mean that nothing exists: ask once more, and if it is cut off again, tell the person what was not searched. `lcm_grep` (`semantic` and `hybrid`; in `full_text` only when a wider try was cut or failed: any of the words, or other forms), `lcm_recent` and the evidence tools use the same key. A copy of another store carries it in its `other_stores` entry, with `status: "incomplete"`.
 - `scope_bias` and recency are ranking boosts, never hard filters.
 - `setup_hint` stands in one answer per store, when search by meaning is on but its Python package is not installed. Tell the person once, with the command it holds and its costs, and let them run it: do not run it yourself. Until then the search uses words only. `lcm_doctor` names the same command at any time.
 - Pass `time_from`, `time_to`, or both to apply inclusive bounds. Use Unix
   seconds (number or numeric string) or ISO 8601 with `Z` or an offset.
-  With `LCM_LOCAL_DAYS=true`, both `lcm_recall` and `lcm_grep` also accept
-  `YYYY-MM-DD` in the configured zone. A date for `time_from` starts the day
+  In a store that counts in local days, both `lcm_recall` and `lcm_grep` also accept
+  `YYYY-MM-DD` in its time zone; the tool's own description then says so. A date for `time_from` starts the day
   and a date for `time_to` includes the day through its last instant. The
   response names the zone in `time_zone`. Write `2026-11-25` for the date.
   Raw-message bounds in `lcm_recall`, `lcm_grep`, and `lcm_load_session` use the
@@ -137,7 +137,7 @@ Use for semantic discovery across all conversations stored in the local LCM data
 - Stamped message copies (same session/conversation, source, role, tool-call id, assistant tool calls and full content, with one shared recorded occurrence time) count once against delivery, per-session, expansion and response budgets. By default unstamped rows and groups with multiple recorded times remain separate. The best-ranked member represents the group at its best-ranked position with the maximum fused score and union of arms. `duplicate_store_ids` lists the sorted other IDs when non-empty. Summaries are never grouped. Raw reads and expansion can still retrieve any ID.
 - With `LCM_RECALL_HIDE_COPIES=all` (default `off`), an agent's own recall with default delivery also groups live marked message copies after fusion, including copies with different or missing host times. Only candidates can represent a family. `copy_occurrences` gives the number of live marked copies and the `latest_store_id` and `latest_timestamp` of the occurrence whose storage time is used for ranking. Ranking considers each family's latest marked copy and the candidate members, with ties going to the larger store ID. The hit keeps the representative's own timestamp and citation. Grouping does not refill an arm's candidate slots.
 - `provenance.copy_filter` reports `mode: "all"`, `status: "applied"`, and the number of folded candidates in `grouped`. It is omitted if adding the receipt would exceed the response cap. Session delivery omits the receipt entirely, while time-ordered delivery, adjacent replies, later statements, a nonzero session floor and a `seen_refs` cursor keep their hits and report `skipped_delivery_mode` when it fits. Unavailable marker reads use existing grouping and report `skipped_marker_unavailable`. The read-only reader and internal recall calls keep existing grouping.
-- In both details, a verbatim message hit carries `event_time` (ISO 8601 UTC, e.g. `2024-03-20T13:45:30Z`) when the host recorded when the message happened, plus `event_time_source` when known. A hit without `event_time` has no recorded event time (for example imported history): do not read its `timestamp` as one, since that is when LCM stored the row. It carries `stored` instead (`2024-03-20`, UTC): the day LCM stored it, or for imported chats the day it was written if the source said so, otherwise the day the chat began or the day of the import. Summary hits carry `stored` and neither event-time field. If the response has `event_time_unavailable: true`, the event time could not be read (`event_time_unavailable_reason` is `deadline`, `read_error`, or `response_cap` when the fields were dropped to fit the response size cap), so a missing `event_time` there says nothing about the row.
+- In both details, a verbatim message hit carries `event_time` (ISO 8601 UTC, e.g. `2024-03-20T13:45:30Z`) when the host recorded when the message happened, plus `event_time_source` when known. A hit without `event_time` has no recorded event time (for example imported history): do not read its `timestamp` as one, since that is when LCM stored the row. It carries `stored` instead (`2024-03-20`, in the same days as plain dates in `time_from` and `time_to`; UTC days if the tool description names no zone): the day LCM stored it, or for imported chats the day it was written if the source said so, otherwise the day the chat began or the day of the import. Summary hits carry `stored` and neither event-time field. If the response has `event_time_unavailable: true`, the event time could not be read (`event_time_unavailable_reason` is `deadline`, `read_error`, or `response_cap` when the fields were dropped to fit the response size cap), so a missing `event_time` there says nothing about the row.
 - The full-text arm matches word forms (porter stemming: `visited` finds `visit`) once the stemmed index is built; until then, or if it fails, it uses the unstemmed index. Those are English endings. Of a longer word in Cyrillic script it also searches the beginning, in either index (`серверами` finds `сервер`). `provenance.fts_index` is `stem` or `plain` and names the index that answered. `lcm_expand_query` and summary search stay unstemmed, and `lcm_grep` by default uses the stemmed index only when it finds nothing with all words as typed. `/lcm status` and `/lcm doctor` show `stem index: ready | backfilling <indexed>/<messages> | absent`.
 - With embeddings on, the full-text arm's best match is kept in the ranked window (`LCM_RECALL_FTS_ANCHOR`, default `true`). `provenance.fts_anchor = {fired, position, delivered}` reports whether it moved, its 1-based slot, and whether it is among the returned hits (`null` when it did not fire; `answer_ready` citation and per-session rules and the response cap can still drop it).
 - With `LCM_RECALL_SUMMARY_EVENT_TIME=true` (default `false`), summary hits and session-delivery summary leads carry `event_time_start` and `event_time_end`: when the summarized events happened, from the host times of their stored source messages (sources without a host time, or no longer stored, do not count), plus `time_uncertain: "carried"` when one of those times was carried. A summary without them has no recorded event time, unless the response has `event_time_unavailable: true`: spans are dropped like `event_time` to fit the response size cap, and that marker is itself left out only when it would evict a hit. In session delivery, a summary lead whose span does not fit the session budget is dropped whole, with no marker. A summary hit's `timestamp` is an LCM storage time (its newest source's, else its own creation time), never when the events happened; session leads carry no `timestamp`. `provenance.summary_event_time_unavailable` (`deadline` or `read_error`) means the span could not be read for any summary in that response.
@@ -167,8 +167,9 @@ Use Hermes `session_search` for host-tracked sessions that are not present in `l
 
 Use for `today`, `yesterday`, `Nd`, `week`, `month`, `date:YYYY-MM-DD`,
 `month:YYYY-MM`, `week:YYYY-Www` (ISO week), or `last Nh` (an exact rolling
-interval). Calendar periods use UTC. With `LCM_LOCAL_DAYS` on they use the days of
-`LCM_SUMMARY_TIME_ZONE`, and the response names that zone in `time_zone`; `window` stays in UTC. While
+interval). Calendar periods are days of the store's time zone. A store that Hermes opened empty with a recent release has the zone
+in which Hermes tells you the date, so `today` and `yesterday` mean the user's own. The response names the zone
+in `time_zone`; without that key the periods are UTC days. `window` stays in UTC. While
 the rollups are rebuilt for a new zone, the reader answers from summaries: first with the reason
 `time_zone`, then section by section with the usual ones, such as `rollups_unavailable`, until each
 period is ready.
@@ -190,6 +191,11 @@ counts as a replay of a day when its trusted host time falls in that day and
 it was stored at least five minutes (300 seconds) after the day ended.
 The reader lists these rows as handles with their stored timestamps unless a
 summary for that day already represents them.
+A stored text can be made of the day's own messages instead of whole summaries.
+Beside such a text of a day, week or month, the reader also lists a replay that
+was stored after its end, even if a summary holds it. A mere copy is left out there:
+an earlier row that the day it was sent on holds in a summary or lists has the same
+chat, sending time, role, text and tool fields.
 A replay stored less than five minutes into the next day is listed only on its
 stored day when the event day already has content. A live row seen before
 midnight and stored at least five minutes after midnight (a long turn) is
@@ -209,7 +215,9 @@ A complete legacy response retains its bytes.
 A composed response also carries the legacy rollup sections unchanged (with `kind`,
 `period_kind` and `period_start` instead of `period` and `source`). When a
 composed section serves the same ready rollup, for example with an uncovered tail,
-it serves that rollup once.
+it serves that rollup once. A replay listed beside a stored text is the one
+exception to both: it adds `uncovered` to that section, and a full answer shortens
+the text.
 With more than eight runs, a range list gives their count and first and last dates.
 `limit` is the maximum number of returned sections. `more_days` lists older periods
 with content, and `total_sections` includes them.
