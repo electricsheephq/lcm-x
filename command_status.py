@@ -328,7 +328,7 @@ def local_index_note(engine: Any, conn: sqlite3.Connection, chunk_profile: Any) 
             pass  # too slow to count on this store: the sentence stands without numbers
         finally:
             conn.set_progress_handler(None, 0)
-    return f"{what}; until this is done, lcm_recall finds messages by their words only"
+    return f"{what}; meanwhile lcm_recall finds messages by their words only"
 
 
 def _embedding_maintenance_status_lines(engine: Any) -> list[str]:

@@ -140,11 +140,13 @@ def _local_model_key(config: Any) -> tuple[str, str, int] | None:
     return FastembedProvider(model)._cache_key() if model else None
 
 
-def _local_model_changed(config: Any, *profiles: Any) -> bool:
-    """Whether one of the store's two indexes comes from another local model; another provider's are not ours to replace."""
+def _other_local_model(config: Any, *profiles: Any) -> str:
+    """The other local model one of the store's two indexes comes from, or ""; another provider's are not ours to replace."""
+    present = [profile for profile in profiles if profile is not None]
+    if any(embedding_provider_id(str(profile["provider"])) != "fastembed" for profile in present):
+        return ""
     model = effective_embedding_model(config.embedding_provider, config.embedding_model)
-    return any(profile is not None and embedding_provider_id(str(profile["provider"])) == "fastembed"
-               and profile["model_name"] != model for profile in profiles)
+    return next((profile["model_name"] for profile in present if profile["model_name"] != model), "")
 
 
 def local_model_state(config: Any) -> tuple[str, str] | None:
@@ -606,7 +608,7 @@ def _run_pass(
                     and embedding_provider_id(str(profile["provider"])) != "fastembed"):
                 return f"profile_held:{profile['provider']}", None
             chunk_profile = (command._chunk_current_profile(read_conn)
-                             if profile is not None and (local or cloud) else None)
+                             if local or (cloud and profile is not None) else None)
     if pass_state is not None:
         pass_state["cloud_active"] = cloud
     continuation_hold = None
@@ -643,29 +645,28 @@ def _run_pass(
         attempts = _PREPARE_RETRY.get(_local_model_key(config), (0, 0.0))[0]
         return ("model_prepare_exhausted" if attempts >= 6 else "model_unavailable"), None
     active = (database_identity(db_path), _local_model_key(config))
-    changed = local and _local_model_changed(config, profile, chunk_profile)
-    if changed and not str(getattr(config, "embedding_model", "") or "").strip():
+    other = _other_local_model(config, profile, chunk_profile) if local else ""
+    if other and not str(getattr(config, "embedding_model", "") or "").strip():
         # The shipped model is only the default here: it replaces no model that somebody has chosen.
-        kept = profile["model_name"]
-        return f"local_model_kept:{kept}", (
-            f"the store's vectors are from {kept} and this process names no model; set LCM_EMBEDDING_MODEL to use them")
-    if changed and active in _LOCAL_ACTIVE:
+        return f"local_model_kept:{other}", (
+            f"the store's vectors are from {other} and this process names no model; set LCM_EMBEDDING_MODEL to use them")
+    if other and active in _LOCAL_ACTIVE:
         # This process's model was the store's until another process put its own there: no back and forth.
         return "auto_register_superseded", (
-            f"another process set the store's embedding model to {profile['model_name']}; "
+            f"another process set the store's embedding model to {other}; "
             "restart this process or fix its settings")
-    if profile is None or (local and chunk_profile is None) or changed:
+    if profile is None or (local and chunk_profile is None) or other:
         if not local:
             return "no_profile", None  # `/lcm embed warmup` has not run yet
         result = command._embedding_register_profiles(config, db_path, allow_download=False)
         if isinstance(result, str):
             return "auto_register_unavailable", result
         del result  # providers are disposable; FastEmbed shares its model
-        if changed:
+        if other:
             logger.warning(
                 "LCM local embedding model changed from %s to %s; the store is indexed again in the background. "
                 "Until that is done, search finds messages by their words only",
-                profile["model_name"], effective_embedding_model(config.embedding_provider, config.embedding_model))
+                other, effective_embedding_model(config.embedding_provider, config.embedding_model))
     if local and (profile is None or embedding_provider_id(str(profile["provider"])) == "fastembed"):
         _LOCAL_ACTIVE.add(active)  # from here on another model in the store is another process's choice
     if breaker is not None and breaker.is_open():

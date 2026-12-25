@@ -144,7 +144,7 @@ def test_the_status_line_counts_until_the_index_answers(store, monkeypatch):
     run(store)
     monkeypatch.setattr(tools, "_recall_catchup_reason", lambda *_args: "chunk semantic index catching up (1 rows not yet embedded)")
     store._store.append("s", {"role": "user", "content": "one more"})
-    assert index_line(store) == [f"embedding_local_index: about 3 of 4 messages indexed with {FIRST}; until this is done, "
+    assert index_line(store) == [f"embedding_local_index: about 3 of 4 messages indexed with {FIRST}; meanwhile "
                                  "lcm_recall finds messages by their words only"]
     status = json.loads(store.handle_tool_call("lcm_status", {}))
     assert status["embeddings"]["local_index"].startswith("about 3 of 4 messages")
@@ -179,6 +179,35 @@ def test_half_a_switch_is_finished_by_the_next_pass(store, monkeypatch):
     run(store)
     assert active(store) == {SECOND}
     assert recall(store)["provenance"]["coverage"]["chunk"] == "full"
+
+
+@pytest.mark.parametrize("case", ["changed", "superseded", "no model named"])
+def test_only_the_message_index_is_there_and_from_another_model(store, monkeypatch, caplog, case):
+    use(store, FIRST)
+    run(store)
+    with sqlite3.connect(store._store.db_path) as conn:
+        conn.execute("UPDATE lcm_embedding_profile SET active=0 WHERE task LIKE 'summary%'")
+    process(monkeypatch)
+    use(store, "" if case == "no model named" else SECOND)
+    if case == "superseded":
+        maintenance._LOCAL_ACTIVE.add((maintenance.database_identity(store._store.db_path), maintenance._local_model_key(store._config)))
+    outcome, reason = maintenance._run_pass(store._store.db_path, store._config, None)[:2]
+    if case == "changed":
+        assert active(store) == {SECOND} and f"changed from {FIRST} to {SECOND}" in caplog.text
+    else:
+        assert outcome == ("auto_register_superseded" if case == "superseded" else f"local_model_kept:{FIRST}")
+        assert FIRST in reason and active(store) == {FIRST}
+
+
+def test_a_store_shared_with_another_provider_stays_as_it_is(store, monkeypatch):
+    use(store, FIRST)
+    run(store)
+    with sqlite3.connect(store._store.db_path) as conn:
+        conn.execute("UPDATE lcm_embedding_profile SET provider='voyage', model_name='voyage-4' WHERE task LIKE 'summary%'")
+    process(monkeypatch)
+    use(store, SECOND)
+    run(store)
+    assert active(store) == {"voyage-4", FIRST}
 
 
 def test_a_process_that_names_no_model_replaces_none(store, monkeypatch, caplog):
