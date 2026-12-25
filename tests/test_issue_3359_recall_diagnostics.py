@@ -1,6 +1,7 @@
 """Recall and embedding-readiness receipts on synthetic stores (#3359)."""
 
 import json
+import re
 import logging
 import sqlite3
 from contextlib import closing
@@ -427,7 +428,10 @@ def test_status_isolates_non_sqlite_embedding_errors(status_engine, monkeypatch,
 
     raw = tools.lcm_status({}, engine=engine)
     assert json.loads(raw)["embeddings"] == expected
-    assert raw.rsplit(', "embeddings": ', 1)[0] == healthy.rsplit(', "embeddings": ', 1)[0]
+    # The git facts come from a subprocess with a time limit, so one of the two answers can miss them.
+    rest, healthy_rest = (re.sub(r'("plugin_git_\w+": )(?:null|true|false|"[^"]*")', r"\1null", text.rsplit(', "embeddings": ', 1)[0])
+                          for text in (raw, healthy))
+    assert rest == healthy_rest
 
 
 @pytest.mark.parametrize(("remaining", "reason"), [
