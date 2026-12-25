@@ -115,8 +115,8 @@ def decision_new_before_old(week: dict[str, Any]) -> bool:
 def decision_dates(week: dict[str, Any]) -> bool:
     """Whoever sees both values also sees which one is from when."""
     hits = _hits(week["last"]["answers"]["decision"])
-    days = {text: str(hit.get("event_time") or hit.get("stored") or "")[:10]
-            for text in (life.OLD, life.NEW) for hit in hits if text in _shown(hit)}
+    days = {text: str(hit.get("event_time") or hit.get("stored") or "")[:10]  # of the first hit: earlier answers stand behind it
+            for text in (life.OLD, life.NEW) for hit in reversed(hits) if text in _shown(hit)}
     return days.get(life.NEW) == "2026-11-13" and days.get(life.OLD, "2026-11-10") == "2026-11-10"
 
 
