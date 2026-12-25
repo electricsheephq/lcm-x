@@ -29,7 +29,9 @@ from typing import Any, Callable
 ROOT = Path(__file__).resolve().parents[1]
 WINDOW = 64_000  # the smallest window Hermes takes
 CHAT, OTHER, LAST = "chat-garden", "chat-party", "chat-later"
-BRANCH, SIDE = "chat-garden-branch", "chat-later-branch"  # what /branch makes of CHAT and of LAST
+BRANCH, SIDE = "chat-garden-branch", "chat-later-branch"  # what /branch --here makes of CHAT, and /branch of LAST
+MAIN_KEY, TOPIC_KEY = "agent:main:telegram:dm:777", "agent:main:telegram:dm:777:9001"  # the gateway's names for the place where
+# the person writes, which LCM-X takes as the conversation: all chats share the first one, only SIDE has a topic of its own
 
 OLD = "About the summer party: we hold it in the courtyard of the old mill. Please keep that in mind."
 NEW = "About the summer party: we changed our mind. We hold it in the boathouse at the lake."
@@ -142,6 +144,7 @@ class Life:
             f"auxiliary:\n  compression:\n    {route}    model: rel/aux\n  title_generation:\n    {route}    model: rel/aux-title\n",
             encoding="utf-8")
         importlib.import_module("hermes_cli.plugins").discover_plugins(force=True)
+        self.gateway = importlib.import_module("gateway.run")
         self.db = importlib.import_module("hermes_state").SessionDB(db_path=home / "state.db")
         self.agent: Any = None
         self.history: list[dict[str, Any]] = []
@@ -161,13 +164,14 @@ class Life:
         return {"content": self.answer if isinstance(self.answer, str) else "Done."}
 
     def open(self, session: str) -> None:
-        """Hermes' gateway builds a new agent for a new chat, for one that is gone back to and after a restart."""
-        self.history = self.db.get_messages_as_conversation(session, repair_alternation=True) if self.db.get_session(session) else []
-        if session in (BRANCH, SIDE):  # as the gateway hands a loaded chat over: without the times of answers and tool results
-            self.history = importlib.import_module("gateway.run")._build_gateway_agent_history(self.history)[0]
+        """Hermes' gateway builds a new agent for a new chat, for one that is gone back to and after a restart. It hands a
+        loaded chat over without the times of answers and tool results."""
+        rows = self.db.get_messages_as_conversation(session, repair_alternation=True) if self.db.get_session(session) else []
+        self.history = self.gateway._build_gateway_agent_history(rows)[0]
         self.agent = importlib.import_module("run_agent").AIAgent(
             api_key="made-up", base_url=self.provider.base_url, model="rel/main", provider="custom", quiet_mode=True,
             session_db=self.db, session_id=session, skip_context_files=True, skip_memory=True, platform="telegram",
+            gateway_session_key=TOPIC_KEY if session == SIDE else MAIN_KEY,
             enabled_toolsets=["file", "context_engine"])
         self.agent.tool_delay, self.agent.save_trajectories = 0, False
         engine = self.agent.context_compressor
@@ -184,18 +188,22 @@ class Life:
         engine.compress = counted
 
     def leave(self) -> None:
-        """What Hermes' gateway does with the agent of a chat at /new, at /resume of another one, and when it stops."""
+        """What Hermes' gateway does with the agent of a chat at /new and when it stops: LCM-X is told that the chat ends."""
         self.agent.shutdown_memory_provider(self.history)
         self.agent.close()
+
+    def switch(self) -> None:
+        """What it does at /resume of another chat and at /branch --here (``_evict_cached_agent``): LCM-X is told nothing."""
+        self.agent.release_clients()
 
     def branch(self, chat: str, new: str) -> dict[str, str]:
         """/branch as Hermes' gateway does it (``_handle_branch_command``), with its own reading and copying: a new session
         that names the first one, and the list as the model reads it, summaries included, as new rows. LCM-X is told nothing."""
-        importlib.import_module("gateway.run")  # Hermes loads it before its parts
         copy = importlib.import_module("gateway.slash_commands_session")._branch_message
         kind = importlib.import_module("persistence.conversation.sessions").SessionLineageKind.BRANCH  # writes `_branched_from`
         rows = self.db.get_messages_as_conversation(chat, repair_alternation=True)
         self.db.create_session(new, "telegram", model="rel/main", parent_session_id=chat, lineage_kind=kind,
+                               session_key=TOPIC_KEY if new == SIDE else MAIN_KEY,
                                system_prompt=self.db.get_session(chat).get("system_prompt"))
         self.db._store.messages.append_batch(new, [copy(row) for row in rows], chunk_rows=500)
         texts = {True: "", False: ""}
@@ -233,7 +241,7 @@ class Life:
         except ValueError:
             return {"not json": given}
 
-    def vectors_ready(self, seconds: float = 40.0) -> bool:
+    def vectors_ready(self, seconds: float = 120.0) -> bool:
         """The person comes back later: by then the background has read every message for the search by meaning, and its
         last pass has noted that nothing remains (LCM-X goes by that note, not by the messages)."""
         until = time.monotonic() + seconds
@@ -246,7 +254,6 @@ class Life:
                         return True
             time.sleep(0.25)
         return False
-
 
     def day_ready(self, chat: str, day: str, seconds: float = 40.0) -> bool:
         """The background has written the summary of a day that is over."""
@@ -277,7 +284,6 @@ def first_day(life: Life) -> dict[str, Any]:
 
 def second_day(life: Life) -> dict[str, Any]:
     life.open(CHAT)
-    restored = len(life.history)
     life.small_talk("B")
     life.leave()
     life.open(OTHER)  # /new
@@ -285,14 +291,14 @@ def second_day(life: Life) -> dict[str, Any]:
     new_chat = json.dumps(life.sent)
     life.say(NEW)
     life.small_talk("C")
-    life.leave()
+    life.switch()
     life.open(CHAT)  # /resume
     life.small_talk("D")
     back = json.dumps(life.sent)
     answers = {"before": life.ask("Where does the spare key hang?", "lcm_grep", query="spare key")}
     ready = life.vectors_ready()
     life.leave()
-    return {"restored": restored, "new_chat": new_chat, "back": back, "answers": answers, "vectors": ready}
+    return {"new_chat": new_chat, "back": back, "answers": answers, "vectors": ready}
 
 
 def last_day(life: Life) -> dict[str, Any]:
@@ -320,20 +326,24 @@ def last_day(life: Life) -> dict[str, Any]:
 
 def branch_day(life: Life) -> dict[str, Any]:
     """A long talk in the first chat, until its list holds the summaries and else only messages of this day. So all older
-    talk that the branch gets is in the copied summaries. Then /branch, and the talk goes on there until it is compacted."""
-    life.open(CHAT)
-    first = talk("E", 0)[0]
-    life.talk_until("E", lambda: not any(first in str(m.get("content")) and SUMMARY not in str(m.get("content")) for m in life.history))
-    copied = life.branch(CHAT, BRANCH)
-    life.leave()  # behind the copying, as the gateway does it
-    life.open(BRANCH)
-    life.talk_until("F", lambda: any(chat == BRANCH and status == "compacted" for chat, status, *_ in life.compactions))
-    life.leave()
+    talk that the branch gets is in the copied summaries. Then /branch --here, and the talk goes on there until it is
+    compacted. Before that, /branch opens a topic of its own for the chat of the day before; its agent stays until the evening."""
     life.branch(LAST, SIDE)
     life.open(SIDE)
     life.say("Thank you, that is all for today.")
+    side = life.agent, life.history
+    life.open(CHAT)  # /resume
+    first = talk("E", 0)[0]
+    life.talk_until("E", lambda: not any(first in str(m.get("content")) and SUMMARY not in str(m.get("content")) for m in life.history))
+    copied = life.branch(CHAT, BRANCH)
+    life.switch()
+    life.open(BRANCH)
+    life.talk_until("F", lambda: any(chat == BRANCH and status == "compacted" for chat, status, *_ in life.compactions))
+    knows = talk_in("".join(str(m.get("content")) for m in life.history))
     life.leave()
-    return {"copied": copied}
+    life.agent, life.history = side
+    life.leave()
+    return {"copied": copied, "knows": knows}
 
 
 def day_after(life: Life) -> dict[str, Any]:

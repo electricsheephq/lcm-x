@@ -8,6 +8,8 @@ A real Hermes loads LCM-X. No setting of LCM-X is changed. Within two made-up we
 - goes on in the first chat on another day, branches it (/branch) and talks there until the branch is compacted too;
 - asks in the branch, some days later, what was said on that day.
 
+The chats share the gateway's name for the place where the person writes, as they do with /new, /resume and /branch --here.
+
 Every line of ``STEPS`` is one test. A question counts as answered when LCM-X's tool hands over the right message: no model
 judges. What is made up, and why, stands at the top of ``one_install_probe.py``. Of the days of a chat only the day of the
 branch is asked for; weeks and months are not.
@@ -36,11 +38,19 @@ _REPO = Path(__file__).resolve().parents[1]
 DAYS = {"first": 1_794_301_200, "second": 1_794_560_400, "last": 1_794_819_600,  # 10, 13 and 16 November 2026, 09:00 UTC
         "branch": 1_795_078_800, "after": 1_795_338_000}  # the 19th and the 22nd
 
+TIME = 900  # seconds for all days together: the job of real-host.yml has 30 minutes, for everything
+REPEAT = """To repeat this run (another Hermes: see bench/instruments/reliability/hosts.ci.json):
+python -m bench.instruments.reliability.ci prep --host upstream-v1.0.7 --root "$PWD/hosts" --out hosts.json
+export LCM_REAL_HERMES_PYTHON="$PWD/hosts/upstream-v1.0.7/venv/bin/python" LCM_REAL_HERMES_SRC="$PWD/hosts/upstream-v1.0.7/src"
+PYTHONPATH="$PWD:$LCM_REAL_HERMES_SRC" python -m pytest tests/test_real_host_one_install.py -q -s -rA"""
+
+# Older single messages that are copied into a branch are told as that day's talk too. The first step does not look at them
+# (branch_dates does, for one answer): a repair of the copied summaries alone turns it green.
 KNOWN = {  # step: what is known about it, how the fault looks
     "branch_day_is_its_own": ("#3809, a named limit of v0.35.0: the day of a branch also tells what the copied summaries tell",
-                              lambda week: bool(set(_told(week)) & set("ABD"))),
+                              lambda week: bool(set(_told(week)) & set("ABD") and set(_told(week)) & set("EF")) and "C" not in _told(week)),
     "branch_dates": ("#3809, a named limit of v0.35.0: a copied answer shows the day of the branch as `stored`",
-                     lambda week: "2026-11-19" in _plumber_days(week)),
+                     lambda week: {"2026-11-16", "2026-11-19"} <= set(_plumber_days(week))),
 }
 KNOWN_AT_TIMES = {  # step: the answer, what it says when the fault is there, since when
     "fact_in_other_words": ("meaning", "catching up", "since #1956: right after another question the search by meaning is off for "
@@ -49,6 +59,14 @@ KNOWN_AT_TIMES = {  # step: the answer, what it says when the fault is there, si
 # Both together; may only go down. It rose from 1 to 3 once, when the two steps for a branched chat came in: they are new
 # steps for faults that were there before, not new faults.
 MOST_KNOWN = 3
+
+
+class Week(dict[str, Any]):
+    """The days that were played. A step that needs one that is missing says which day broke off."""
+    broke_off = ""
+
+    def __missing__(self, day: str) -> Any:
+        raise AssertionError(f"this step needs the day {day!r}, but {self.broke_off}\n{REPEAT}")
 
 
 def _hits(answer: Any) -> list[dict[str, Any]]:
@@ -81,16 +99,18 @@ def _plumber_days(week: dict[str, Any]) -> list[str]:
 
 def every_turn_is_answered(week: dict[str, Any]) -> bool:
     """No turn is refused because the chat no longer fits the window of the model."""
-    return all(day["answered"] and not day["refused"] for day in week.values())
+    return all(week[day]["answered"] and not week[day]["refused"] for day in DAYS)
 
 
 def compacted(week: dict[str, Any]) -> bool:
-    done = Counter(chat for day in week.values() for chat, status, *_ in day["compactions"] if status == "compacted")
-    return done[life.CHAT] >= 1 and done[life.OTHER] >= 1
+    """Also the first chat after /new, /resume and two restarts, when other chats have used the same place (#1250)."""
+    done = {(day, chat) for day in DAYS for chat, status, *_ in week[day]["compactions"] if status == "compacted"}
+    return {("first", life.CHAT), ("second", life.OTHER), ("branch", life.CHAT), ("branch", life.BRANCH)} <= done
 
 
 def stored_once(week: dict[str, Any]) -> bool:
-    """Every word of the person and of the agent is stored exactly once, under the chat in which it was said."""
+    """What the script said on the first three days is stored exactly once, under the chat in which it was said. Tool results
+    and the days after that are not looked at."""
     said = [(life.CHAT, text) for text in (life.FIRST, life.OLD, life.VET)] + [(life.OTHER, life.NEW)]
     for chat, tag, turns in life.SMALL_TALK:
         said += [(chat, text) for number in range(turns) for text in life.talk(tag, number)]
@@ -99,13 +119,15 @@ def stored_once(week: dict[str, Any]) -> bool:
 
 
 def new_chat_is_empty(week: dict[str, Any]) -> bool:
-    return life.talk("A", 40)[0] not in week["second"]["new_chat"] and life.FIRST not in week["second"]["new_chat"]
+    """No message of the old chat, no turn of it that a summary names, and no summary at all."""
+    new_chat = week["second"]["new_chat"]
+    return life.talk_in(new_chat) == "" and life.FIRST not in new_chat and life.SUMMARY not in new_chat
 
 
 def goes_on_where_it_was(week: dict[str, Any]) -> bool:
     """Back in the old chat its last messages stand in the prompt, behind the summary of the older ones."""
     back = week["second"]["back"]
-    return life.talk("B", 1)[0] in back and "Recent Summary" in back and life.NEW not in back
+    return life.talk("B", 1)[0] in back and "Recent Summary" in back and life.NEW not in back and "C" not in life.talk_in(back)
 
 
 def said_before_the_compaction(week: dict[str, Any]) -> bool:
@@ -124,6 +146,7 @@ def fact_in_other_words(week: dict[str, Any]) -> bool:
 def fact_in_other_words_later(week: dict[str, Any]) -> bool:
     """The same question, asked again once every message is read for the search by meaning."""
     answers = week["last"]["answers"]
+    assert week["last"]["vectors"], "the background did not read every message within 120 seconds: nothing is said about the search"
     return _place(answers.get("meaning later"), life.VET) is not None and _place(answers["meaning by words"], life.VET) is None
 
 
@@ -155,9 +178,16 @@ def saved_output_opened(week: dict[str, Any]) -> bool:
     return life.VALVE in opened and life.FURTHER_ON in opened
 
 
+def branch_keeps_the_older_talk(week: dict[str, Any]) -> bool:
+    """The older talk came into the branch only through the copied summaries, and it is still in the list after the branch's
+    own compaction (#3809, repaired on main)."""
+    day = week["branch"]
+    return "A" in day["copied"]["summaries"] and day["copied"]["messages"] == "E" and "A" in day["knows"]
+
+
 def branch_day_is_its_own(week: dict[str, Any]) -> bool:
-    """Asked for the day of the branch, LCM-X tells of that day only. The older talk reached the branch in the copied summaries."""
-    return bool(_told(week)) and set(_told(week)) <= set("EF")
+    """Asked for the day of the branch, LCM-X tells of that day only. A branch that has lost the older talk proves nothing."""
+    return branch_keeps_the_older_talk(week) and bool(_told(week)) and set(_told(week)) <= set("EF")
 
 
 def branch_dates(week: dict[str, Any]) -> bool:
@@ -171,7 +201,7 @@ STEPS = {  # and the answers that a step looks at
     fact_in_other_words: ("meaning", "meaning by words"), fact_in_other_words_later: ("meaning later", "meaning by words"),
     decision_new_value: ("decision",), decision_new_before_old: ("decision",), decision_dates: ("decision",),
     saved_output_found: ("output",), saved_output_opened: ("output", "output opened"),
-    branch_day_is_its_own: ("branch day",), branch_dates: ("plumber",),
+    branch_keeps_the_older_talk: (), branch_day_is_its_own: ("branch day",), branch_dates: ("plumber",),
 }
 
 
@@ -182,36 +212,39 @@ def week(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     host = _hermes_python()
     assert host is not None
     root = tmp_path_factory.mktemp("one-install")
-    # each day is a process of its own: a restart lies between them
-    days = {day: _live(*host, root, day, at) for day, at in DAYS.items()}
-    print(_what_happened(root, days))
-    if days["first"]["refused"]:  # is it the made-up clock? The same day once more with the real one.
-        again = tmp_path_factory.mktemp("one-install-real-clock")
-        print("THE FIRST DAY WITH THE REAL CLOCK", _what_happened(again, {"first": _live(*host, again, "first", time.time())}))
+    days, until = Week(), time.monotonic() + TIME
+    for day, at in DAYS.items():  # each day is a process of its own: a restart lies between them
+        try:
+            days[day] = _live(*host, root, day, at, until)
+        except (AssertionError, subprocess.TimeoutExpired) as broken:  # the steps of the days before are still judged
+            days.broke_off = f"the day {day!r} broke off: {str(broken)[-6_000:]}"
+            break
+    print(_what_happened(root, days), days.broke_off)
     return days
 
 
-def _live(python: str, source: str | None, root: Path, day: str, at: float) -> dict[str, Any]:
+def _live(python: str, source: str | None, root: Path, day: str, at: float, until: float) -> dict[str, Any]:
     home, out = root / "hermes-home", root / f"{day}.json"
     if not home.exists():
         (home / "plugins").mkdir(parents=True)
         (home / "plugins" / "hermes-lcm-x").symlink_to(_REPO)
     run = subprocess.run(
         [python, "-B", str(_REPO / "tests/one_install_probe.py"), day, str(at), str(out)], cwd=source or None,
-        capture_output=True, text=True, timeout=480, check=False,
+        capture_output=True, text=True, timeout=max(1.0, until - time.monotonic()), check=False,
         env={"HOME": str(root), "PATH": "/usr/bin:/bin", "HERMES_HOME": str(home), "TMPDIR": str(root), "TZ": "UTC",
              "HERMES_DISABLE_LAZY_INSTALLS": "1", "FASTEMBED_CACHE_PATH": str(root / "no-models")})
-    assert run.returncode == 0, f"the {day} day broke off: {run.stdout[-2_000:]}{run.stderr[-4_000:]}"
+    assert run.returncode == 0, f"{run.stdout[-2_000:]}{run.stderr[-4_000:]}"
     return json.loads(out.read_text(encoding="utf-8"))
 
 
 def _what_happened(root: Path, days: dict[str, Any]) -> str:
     """For whoever reads a red run: turns, refusals, compactions and what LCM-X and Hermes logged about them."""
-    log = (root / "hermes-home" / "compaction.log").read_text(encoding="utf-8").splitlines()
+    file = root / "hermes-home" / "compaction.log"
+    log = file.read_text(encoding="utf-8").splitlines() if file.exists() else []
     lines = ["(chat, status, reason, turns answered, messages and tokens before, messages and tokens after)"]
     for day, found in days.items():
         lines += [f"{day}: {found['answered']} turns answered, {len(found['refused'])} refused {found['refused'][:3]}"]
-        lines += [f"  {key}: {found[key]}" for key in ("copied", "day ready") if key in found]
+        lines += [f"  {key}: {found[key]}" for key in ("copied", "knows", "day ready") if key in found]
         lines += [f"  {compaction}" for compaction in found["compactions"][:40]]
     return "\n".join([*lines, "LOG", *(line[:400] for line in log[:120])])
 
@@ -226,11 +259,13 @@ def test_step(week: dict[str, Any], step: Any) -> None:
             pytest.xfail(issue)
     seen = [f"{key}: {json.dumps(answers.get(key), ensure_ascii=False)[:7_000]}" for key in STEPS[step]]
     seen += [f"{day}: vectors ready {found.get('vectors')}, compactions {found['compactions'][-4:]}" for day, found in week.items()]
+    seen += [REPEAT]
     if name in KNOWN:
         issue, fault = KNOWN[name]
+        seen.insert(0, told := f"told for the 19th: {_told(week)}, days of the plumber: {_plumber_days(week)}, {week['branch']['copied']}")
         assert not works, f"{name} works now: take it out of KNOWN and lower MOST_KNOWN"
         assert fault(week), "\n".join([f"{name} fails, but not as known ({issue})", *seen])
-        pytest.xfail(issue)
+        pytest.xfail(f"{issue}; {told}")
     assert works, "\n".join([name, *seen])
 
 
@@ -245,17 +280,31 @@ def test_a_week_without_answers_passes_no_step(step: Any) -> None:
     wrong = {"hits": [{"snippet": "Something else was said.", "event_time": "2026-11-13T09:00:00Z"}]}
     answers = {name: wrong for names in STEPS.values() for name in names}
     full = life.talk("A", 40)[0] + life.FIRST
-    days = {"answered": 0, "refused": [], "compactions": [], "answers": answers, "rows": [], "new_chat": full, "back": full}
+    days = {"answered": 0, "refused": [], "compactions": [], "answers": answers, "rows": [], "new_chat": full, "back": full,
+            "vectors": True, "copied": {"summaries": "", "messages": ""}, "knows": ""}
     assert not step(dict.fromkeys(DAYS, days))
 
 
 def test_the_branch_steps_tell_right_from_wrong() -> None:
-    """Without a Hermes: each step is green for the right answer, and its known fault is seen only in the wrong one."""
-    def week(told: str, *stored: str) -> dict[str, Any]:
+    """Without a Hermes: each step is green for the right answer, and its known fault is seen only in the wrong one. A branch
+    that has lost the older talk, or an answer of which only the copy is left, is neither repaired nor the known fault."""
+    def week(told: str, *stored: str, older: str = "ABDE") -> dict[str, Any]:
         hits = [{"snippet": f">>>{life.PLUMBER[:3]}<<<{life.PLUMBER[3:]}", "stored": day} for day in stored]
-        return {"after": {"answers": {"branch day": {"sections": [{"content": told}]}, "plumber": {"hits": hits}}}}
+        answers = {"branch day": {"sections": [{"content": told}]}, "plumber": {"hits": hits}}
+        return {"branch": {"copied": {"summaries": older, "messages": "E"}, "knows": older + "F"}, "after": {"answers": answers}}
 
     right, wrong = week("[E03] [F11]", "2026-11-16", "2026-11-16"), week("[A07] [E03]", "2026-11-16", "2026-11-19")
+    lost = week("[E03] [F11]", "2026-11-19", older="")
+    assert branch_keeps_the_older_talk(right) and branch_keeps_the_older_talk(wrong) and not branch_keeps_the_older_talk(lost)
     for step in (branch_day_is_its_own, branch_dates):
         fault = KNOWN[step.__name__][1]
         assert step(right) and not fault(right) and not step(wrong) and fault(wrong)
+        assert not step(lost) and not fault(lost)
+
+
+def test_a_day_that_broke_off_is_named() -> None:
+    days = Week(first={"answered": 1, "refused": [], "compactions": []})
+    days.broke_off = "the day 'second' broke off: reason"
+    for step in (every_turn_is_answered, compacted, new_chat_is_empty, branch_dates):
+        with pytest.raises(AssertionError, match="the day 'second' broke off: reason"):
+            step(days)
