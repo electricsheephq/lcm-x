@@ -60,6 +60,8 @@ PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 def _reader_grep_schema(schema: dict[str, Any]) -> dict[str, Any]:
     """lcm_grep as the reader serves it (#2225): no history default, payload search in any session scope."""
     schema = copy.deepcopy(schema)
+    # READER_NOTE and content_scope below say when the reader searches saved outputs; Hermes' own rule differs.
+    schema["description"] = schema["description"].replace(schemas.SAVED_OUTPUTS_DESCRIPTION, "")
     properties = schema["parameters"]["properties"]
     properties["content_scope"].pop("default", None)
     properties["content_scope"]["description"] = (

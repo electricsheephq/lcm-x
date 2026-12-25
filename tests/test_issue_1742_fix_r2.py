@@ -202,7 +202,8 @@ def test_copy_subtraction_requires_complete_scan(tmp_path, monkeypatch, filler, 
             connection.execute("UPDATE messages SET (role,content,tool_call_id,tool_calls,tool_name)="
                                "(SELECT role,content,tool_call_id,tool_calls,tool_name FROM messages WHERE store_id=?) "
                                "WHERE store_id=?", (src, dst))
-        for ids in ([1, 2, 3], list(range(6, 6 + filler))):
+        # The newest summary says where the chat goes on (#1250): here behind row 3, so the scan meets the copies.
+        for ids in (list(range(6, 6 + filler)), [1, 2, 3]):
             connection.execute("INSERT INTO summary_nodes(session_id,summary,source_ids,source_type,created_at) "
                                "VALUES ('S','summary',?,'messages',0)", (json.dumps(ids),))
     result = _inspect(path, tail, leaf_chunk_tokens=60, fresh_tail_count=2, effective_trigger=20)

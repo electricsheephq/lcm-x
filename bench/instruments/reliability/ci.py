@@ -20,6 +20,7 @@ import sys
 import tempfile
 import time
 import tomllib
+import xml.etree.ElementTree as ET
 from collections import defaultdict
 from pathlib import Path
 from typing import NamedTuple
@@ -617,17 +618,39 @@ def alarm_messages(result: dict, run_url: str) -> list[str]:
     return [*messages, body]
 
 
+def failed_tests(junit: Path) -> list[str]:
+    """Names of the failed tests, without their parameters, error text and output."""
+    # A file that cannot be imported is reported with an empty classname.
+    failed = {f"{case.get('classname')}.{case.get('name', '').partition('[')[0]}".lstrip(".")
+              for case in ET.parse(junit).iter("testcase")
+              if case.find("failure") is not None or case.find("error") is not None}
+    return sorted(failed)
+
+
+def run_url() -> str:
+    return "{GITHUB_SERVER_URL}/{GITHUB_REPOSITORY}/actions/runs/{GITHUB_RUN_ID}".format_map(os.environ)
+
+
 def post_alarm(result: dict, scratch: Path) -> None:
     if not result["new"] and result["missing"]:
         return
-    repo = os.environ["GITHUB_REPOSITORY"]
-    run_url = f"{os.environ['GITHUB_SERVER_URL']}/{repo}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
     issue = open_alarm()
     if issue is None and not result["new"]:
         return
+    post_messages(alarm_messages(result, run_url()), issue, scratch)
+
+
+def post_latency(failed: list[str], scratch: Path) -> None:
+    names = "\n".join(f"- `{name}`" for name in failed) or "The job ended without naming a failed test; see its log."
+    body = f"[Reliability nightly run]({run_url()})\n\n### Failed latency tests\n\n{names}\n"
+    post_messages([body], open_alarm(), scratch)
+
+
+def post_messages(messages: list[str], issue: dict | None, scratch: Path) -> None:
+    repo = os.environ["GITHUB_REPOSITORY"]
     with tempfile.TemporaryDirectory(dir=scratch) as tmp:
         body_file = Path(tmp) / "body.md"
-        for body in alarm_messages(result, run_url):
+        for body in messages:
             body_file.write_text(body)
             if issue is None:
                 labels = json.loads(gh("label", "list", "--search", ALARM_LABEL, "--json", "name"))
@@ -636,6 +659,8 @@ def post_alarm(result: dict, scratch: Path) -> None:
                        "--description", "Reliability nightly found a new failing cell")
                 issue = open_alarm()
                 if issue is None:
+                    if ALARM_MARKER not in body:  # alarm_state needs a block here; in a comment it would replace the cells
+                        body_file.write_text(f"{body}\n{ALARM_MARKER}[]\n```\n")
                     print(gh("issue", "create", "--title", ALARM_TITLE, "--label", ALARM_LABEL,
                              "--body-file", str(body_file)).strip())
                     issue = open_alarm()
@@ -677,7 +702,10 @@ def main(argv=None) -> int:
     operations = alarm.add_mutually_exclusive_group(required=True)
     operations.add_argument("--read", type=Path)
     operations.add_argument("--post", type=Path)
+    operations.add_argument("--post-latency", type=json.loads, help="JSON list of the failed latency tests")
     alarm.add_argument("--scratch", type=Path)
+    failed = sub.add_parser("failed-tests", help="print the failed tests of a JUnit report as a JSON list")
+    failed.add_argument("junit", type=Path)
     a = ap.parse_args(argv)
     if a.cmd == "prep":
         prep(a.host, Path(a.root).resolve(), Path(a.out))
@@ -705,9 +733,14 @@ def main(argv=None) -> int:
             print("validate-tables: unreadable bootstrap candidate tables", file=sys.stderr)
             return 2
         return 0
+    if a.cmd == "failed-tests":
+        print(json.dumps(failed_tests(a.junit)))
+        return 0
     if a.cmd == "alarm":
         if a.read:
             a.read.write_text(json.dumps(pack_known(alarm_state())) + "\n")
+        elif a.post_latency is not None:
+            post_latency(a.post_latency, a.scratch)
         else:
             post_alarm(json.loads(a.post.read_text()), a.scratch)
         return 0

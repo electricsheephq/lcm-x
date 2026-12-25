@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hermes_lcm import command, evidence_compiler, evidence_pack, recall_session, tokens, tools
+from hermes_lcm import command, evidence_compiler, evidence_pack, recall_session, tokens, tools, vector_store
 from hermes_lcm.__init__ import _make_wrapped_handler, _preanswer_recall
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.vector_store import KNNResult, VectorStore
@@ -27,6 +27,7 @@ def timed_recall(recall_engine, monkeypatch):  # noqa: F811 - pytest fixture
     engine._config.recall_query_timeout_s = 8.0
     clock = [100.0]
     monkeypatch.setattr(tools.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(vector_store, "_monotonic", lambda: clock[0])  # the store reads the same deadline
     monkeypatch.setattr(tools.time, "time", lambda: 1700000000)
     monkeypatch.setattr(tools, "_lcm_recall_has_usable_vector_corpus", lambda *a, **k: True)
     provider = SimpleNamespace(provider_id="mock", model_id="mock-model")
