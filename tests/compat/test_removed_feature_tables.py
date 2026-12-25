@@ -18,7 +18,7 @@ PREFIXES = ("lcm_entit", "lcm_memory_", "lcm_assertion")
 MARKERS = ("entity_memory_v1", "assertion_store_v1")
 OLD_WRITE = r'''
 options.update(entities_enabled=True, assertions_enabled=True)
-from hermes_lcm.assertion_store import AssertionCandidate
+from hermes_lcm.assertion_store import AssertionCandidate, AssertionRelationCandidate
 engine = LCMEngine(config=LCMConfig(**options), hermes_home=home)
 try:
     engine.on_session_start("S", platform="cli", context_length=200000, conversation_id="S")
@@ -32,10 +32,15 @@ try:
     entities.add_note("synthetic cited fact", entity_id=entity, cites=ids[:1], cites_file_revisions=[revision])
     with entities.transaction():
         entities.add_key("person:synthetic", entity, "alias_match", ids[:1])
+    earlier = None
     for store_id in ids:
         source = facts.snapshot_source(store_id)
         start = source.content.index("painted blue")
-        facts.publish_source(source, [AssertionCandidate(start, start + 12, "object:shed", "colour", "blue", "blue", "fact")])
+        fact = AssertionCandidate(start, start + 12, "object:shed", "colour", "blue", "blue", "fact")
+        fact_id = facts.assertion_id_for(source, fact)
+        facts.publish_source(source, [fact], relations=[
+            AssertionRelationCandidate(start, start + 12, fact_id, "confirms", earlier)] if earlier else [])
+        earlier = fact_id
     print(json.dumps({"ids": ids}))
 finally:
     engine.shutdown()
@@ -46,7 +51,7 @@ engine = LCMEngine(config=LCMConfig(**options), hermes_home=home)
 try:
     engine.on_session_start("S", platform="cli", context_length=200000, conversation_id="S")
     print(json.dumps({
-        "facts": [row["source_store_id"] for row in engine._assertions.query_assertions(subject_key="object:shed")],
+        "facts": sorted(row["source_store_id"] for row in engine._assertions.query_assertions(subject_key="object:shed")),
         "card": json.loads(engine.handle_tool_call("lcm_memory", {"action": "lookup", "name": "Synthetic fact 6"}))["mention_count"],
         "messages": len(engine._store.get_session_messages("S")),
         "integrity": engine._store.connection.execute("PRAGMA integrity_check").fetchone()[0]}))
@@ -97,18 +102,19 @@ def test_old_facts_survive_opening_doctor_and_new_messages(tmp_path, old_store):
 
 
 def test_messages_under_old_facts_still_change_and_go_away(tmp_path, old_store):
-    """The old triggers stay in the file: a changed or deleted message still takes its facts along."""
+    """The old triggers stay in the file: they still mark the facts of a changed or deleted message as no longer valid."""
     engine = open_now(tmp_path)
     try:
         with engine._store.connection as conn:
             conn.execute("UPDATE messages SET content = 'Synthetic change.' WHERE store_id = ?", (old_store[0],))
             conn.execute("DELETE FROM messages WHERE store_id = ?", (old_store[1],))
-        left = {row[0] for row in conn.execute("SELECT source_store_id FROM lcm_assertions")}
+        invalid = conn.execute("SELECT source_store_id, invalidation_reason FROM lcm_assertion_sources "
+                               "WHERE invalidated_at IS NOT NULL ORDER BY source_store_id").fetchall()
         assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         assert conn.execute("SELECT count(*) FROM messages").fetchone()[0] == 5
     finally:
         engine.shutdown()
-    assert left == set(old_store[2:])
+    assert [tuple(row) for row in invalid] == [(old_store[0], "source_updated"), (old_store[1], "source_deleted")]
 
 
 def test_the_older_release_opens_the_store_again_with_its_facts(tmp_path, old_store, old_tree, host_root):
@@ -126,6 +132,7 @@ def test_resetting_an_interim_version_stamp_never_drops_old_facts(tmp_path, old_
     path = tmp_path / "lcm.db"
     with closing(sqlite3.connect(path)) as conn, conn:
         conn.execute(damage or "SELECT 1")
+        conn.execute("DROP TABLE IF EXISTS message_relations")  # the stamp repair knows no store that has it
         db.set_schema_version(conn, db.SCHEMA_VERSION + 1)
     before = family(path)
     with closing(sqlite3.connect(path)) as conn:

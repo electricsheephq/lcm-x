@@ -380,7 +380,7 @@ at the rc tag) — never a developer working tree. Two configurations, both driv
 
 Matrix: EVERY registered `lcm_*` tool (enumerate from the tool registry at run time — currently
 lcm_recall, lcm_status, lcm_doctor, lcm_expand, lcm_expand_query, lcm_describe, lcm_grep,
-lcm_inspect, lcm_recent, lcm_retrieve, lcm_load_session, lcm_query_state, lcm_compute,
+lcm_inspect, lcm_recent, lcm_retrieve, lcm_load_session, lcm_compute,
 lcm_compile_evidence, lcm_evidence_pack — the runner FAILS if it finds a registered tool with no
 matrix row, so new tools cannot ship untested) × both postures. Each row asserts a real
 post-condition (hits returned, status fields present, doctor clean), never just "no exception".

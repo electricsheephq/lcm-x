@@ -16,8 +16,8 @@ Removed in v0.36.0 (#1246), ignored if set, with one WARNING in the log for each
 - `LCM_ASSERTIONS_ENABLED`, `LCM_ASSERTION_EXTRACTION_ENABLED`, `LCM_ASSERTION_EXTRACTION_MODEL`,
   `LCM_ASSERTION_EXTRACTION_MAX_SOURCES_PER_PASS` and `LCM_ASSERTION_EXTRACTION_TIMEOUT_SECONDS`: facts a model wrote down
   from each message, the tool `lcm_query_state` that read them, and `/lcm assertions rebuild`. `lcm_recall` and `lcm_grep`
-  find the messages those facts came from. The three tables stay in the database. A message that changes or goes away still
-  takes its stored facts along.
+  find the messages those facts came from. The three tables stay in the database. When a message changes
+  or goes away, its stored facts are marked as no longer valid, as before; their text stays in the tables.
 
 ## Requirements
 

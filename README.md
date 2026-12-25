@@ -389,7 +389,7 @@ Expected signals:
 - the normal available-skills index includes `hermes-lcm`; current hosts can
   also resolve the explicit plugin-qualified skill `hermes-lcm-x:hermes-lcm`
 
-On the `main` line, output with all three opt-in flags enabled is:
+On the `main` line, output with `LCM_ADAPTIVE_RETRIEVAL_ENABLED=true` is:
 
 ```text
 Plugins (1):
