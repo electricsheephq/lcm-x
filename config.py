@@ -229,12 +229,6 @@ def _recall_snippet_window_hits(
     return min(count, 25)
 
 
-def _recall_extra_entries(value: Any, **kwargs) -> int:
-    return _recall_snippet_window_hits(value, **{
-        "source": "recall_extra_entries", "name": "recall_extra_entries", **kwargs,
-    })
-
-
 def _recall_recency_floor(
     value: Any, *, warnings: list[str], allow_string: bool, source: str,
 ) -> float:
@@ -1244,7 +1238,7 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("recall_summary_event_time", "LCM_RECALL_SUMMARY_EVENT_TIME", bool),
     _EnvFieldSpec("recall_adjacent_reply", "LCM_RECALL_ADJACENT_REPLY", bool, "v0.36.0"),
     _EnvFieldSpec("recall_snippet_window_hits", "LCM_RECALL_SNIPPET_WINDOW_HITS", int),
-    _EnvFieldSpec("recall_extra_entries", "LCM_RECALL_EXTRA_ENTRIES", int),
+    _EnvFieldSpec("recall_extra_entries", "LCM_RECALL_EXTRA_ENTRIES", int, "v0.36.0"),
     _EnvFieldSpec("recall_later_statements", "LCM_RECALL_LATER_STATEMENTS", int, "v0.36.0"),
     _EnvFieldSpec("recall_min_sessions", "LCM_RECALL_MIN_SESSIONS", int, "v0.36.0"),
     _EnvFieldSpec("recall_session_hints", "LCM_RECALL_SESSION_HINTS", bool, "v0.36.0"),
@@ -1647,7 +1641,7 @@ class LCMConfig:
     recall_summary_event_time: bool = False
     recall_adjacent_reply: bool = False  # Removed in v0.36.0; read and ignored.
     recall_snippet_window_hits: int = 0
-    recall_extra_entries: int = 0
+    recall_extra_entries: int = 0  # Removed in v0.36.0; read and ignored.
     recall_later_statements: int = 0  # Removed in v0.36.0; read and ignored.
     # Preserve today's recency prior; 1.0 disables decay, including undated hits.
     recall_recency_floor: float = 0.5
@@ -1975,23 +1969,6 @@ class LCMConfig:
             else "config.yaml lcm.recall_snippet_window_hits",
         )
         _record("recall_snippet_window_hits", window_source
-                if len(config_source_warnings) == warning_count else "default")
-
-        window_hits = prefix_yaml.get("recall_extra_entries", 0) if isinstance(prefix_yaml, dict) else 0
-        window_env = env.get("LCM_RECALL_EXTRA_ENTRIES", "")
-        window_source = (
-            "env:LCM_RECALL_EXTRA_ENTRIES" if window_env.strip()
-            else "config_yaml:lcm.recall_extra_entries"
-            if isinstance(prefix_yaml, dict) and "recall_extra_entries" in prefix_yaml else "default"
-        )
-        warning_count = len(config_source_warnings)
-        c.recall_extra_entries = _recall_extra_entries(
-            window_env if window_env.strip() else window_hits, warnings=config_source_warnings,
-            allow_string=bool(window_env.strip()),
-            source="env LCM_RECALL_EXTRA_ENTRIES" if window_env.strip()
-            else "config.yaml lcm.recall_extra_entries",
-        )
-        _record("recall_extra_entries", window_source
                 if len(config_source_warnings) == warning_count else "default")
 
         for spec in ENV_FIELD_SPECS:  # A removed setting that config.yaml could hold is still read from there.

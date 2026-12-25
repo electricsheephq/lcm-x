@@ -11,7 +11,6 @@ from collections.abc import Callable
 from copy import deepcopy
 from datetime import datetime, timezone
 import json
-import logging
 import re
 from typing import Any
 
@@ -167,8 +166,6 @@ def deliver_recall(
     read_summary_event_time: Callable[..., tuple[dict[int, dict[str, str]], str | None]] | None = None,
     snippet_window_hits: int = 0,
     read_snippet_windows: Callable[..., tuple[dict, str | None]] | None = None,
-    extra_entries: int = 0,
-    read_extra_entries: Callable[..., tuple[dict, str | None]] | None = None,
     fill_snippets: bool = True,
     time_window: dict[str, float | None] | None = None,
     time_zone: str | None = None,
@@ -332,7 +329,7 @@ def deliver_recall(
     response_cap_truncated = False
     words = question_words(query) if detail == "snippets" else frozenset()
     unreferenced_omitted = 0
-    for consumed, entry in enumerate(selected_entries, 1):
+    for entry in selected_entries:
         hit = entry["hit"]
         arms = sorted({arm_order[index] for index in entry["ranks"].keys()})
         item: dict[str, Any] = {
@@ -651,50 +648,6 @@ def deliver_recall(
             delta_requested=delta_requested, arm_hits=arm_hits,
             ranked_hits=[e["hit"] for e in ordered] if guidance_v2 else None,
         )
-    if extra_entries <= 0:
-        return json.dumps(response)
-    if (len(hits_out) == limit
-            and not response_cap_truncated and not response.get("response_cap_truncated")):
-        seen = {hit["store_id"] for hit in hits_out if hit.get("store_id") is not None}
-        seen.update(sid for hit in hits_out for sid in hit.get("duplicate_store_ids", []))
-        candidates = []
-        for entry in selected_entries[consumed:consumed + min(extra_entries, limit // 2)]:
-            sid = entry["hit"].get("store_id")
-            if sid is not None and sid in seen:
-                continue
-            if sid is not None:
-                seen.add(sid)
-            candidates.append(entry)
-        if candidates:
-            try:
-                content, skipped = read_extra_entries(
-                    candidates, query=query, expanded_limit=len(candidates),
-                    fts_arm_index=fts_arm_index, deadline=deadline, char_cap=300,
-                ) if read_extra_entries is not None else ({}, "read_error")
-                extras = []
-                for entry in candidates if skipped is None else []:
-                    hit = entry["hit"]
-                    window = content[_hit_identity(hit)]
-                    extras.append({
-                        "kind": hit.get("kind"), "store_id": hit.get("store_id"),
-                        "session_id": hit.get("session_id"), "event_time": window.get("event_time"),
-                        "window": window["content"], "extra": True,
-                    })
-            except Exception as exc:  # noqa: BLE001 - optional extras must never fail recall
-                logging.getLogger(__name__).warning("lcm_recall extra entries read failed: %s", type(exc).__name__)
-                skipped = "read_error"
-            if skipped is not None:
-                response["extra_entries_skipped"] = skipped
-                if len(json.dumps(response)) > response_char_cap:
-                    response.pop("extra_entries_skipped")
-            else:
-                hits_out.extend(extras)
-                while len(hits_out) > limit:
-                    if len(json.dumps(response)) <= response_char_cap:
-                        break
-                    hits_out.pop()
-            # Extras are not window hits: session_floor.delivered keeps the full-hit count.
-            return json.dumps(response)
     return json.dumps(response)
 
 
