@@ -3851,7 +3851,7 @@ def _lcm_recall_event_time(stored: dict[str, Any] | None) -> dict[str, str]:
 def _lcm_recall_stored_date(row: dict[str, Any], calendar: RollupCalendar = UTC_CALENDAR) -> dict[str, str]:
     """The day LCM stored a hit that shows no event date: an old value without any date reads as today's.
 
-    It is a day of ``calendar``, as a plain date in ``time_from`` and ``time_to`` is, so a search for it finds the hit.
+    It is a day of ``calendar``, as a plain date in ``time_from`` and ``time_to`` is.
     """
     stored = _normalize_observed_at(row.get("timestamp"))
     # Before 2000: an import takes any number as a time, and a machine without a clock starts in 1970.

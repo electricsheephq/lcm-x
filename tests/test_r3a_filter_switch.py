@@ -176,9 +176,13 @@ def _assert_event_time_sql(actual, *, enabled):
 def test_filter_switch_bytes(tmp_path, monkeypatch, live, enabled):
     actual = _observe(tmp_path, monkeypatch, live, enabled)
     _assert_event_time_sql(actual, enabled=enabled is not False)
-    look = "SELECT value FROM metadata WHERE key="  # The store's own day (#3280): one more read of a call with dates.
-    actual = {cell: (raw, [without_own_answer_key(statement) for statement in sql
-                           if not (statement.startswith(look) and LOCAL_DAY_ZONE_KEY in statement)])
+
+    def zone_read(statement):  # The store's own day (#3280): a call asks for it up to three times, not once per hit.
+        return statement.startswith("SELECT value FROM metadata WHERE key=") and LOCAL_DAY_ZONE_KEY in statement
+
+    zone_reads = {cell: sum(map(zone_read, sql)) for cell, (_raw, sql) in actual.items()}
+    assert max(zone_reads.values()) <= 3, zone_reads
+    actual = {cell: (raw, [without_own_answer_key(statement) for statement in sql if not zone_read(statement)])
               for cell, (raw, sql) in actual.items()}
     for index, kind in enumerate(("response", "sql")):
         observed = {cell: value[index] for cell, value in actual.items()}
@@ -192,16 +196,18 @@ def test_filter_switch_bytes(tmp_path, monkeypatch, live, enabled):
 # The SQL was re-pinned after main moved, for the word search that ranks first (#3003), and for full scans that
 # read in pieces (#2748). Without those two and the fixed join order of a summary's dated messages, all eight
 # pins from before still match. The sort key for answers of LCM-X's own tools and the look at the store's own day are
-# taken out before the comparison.
+# taken out before the comparison. The four SQL pins were written anew when SQLite's own reads of the word index's
+# settings left the trace (#3280). With this trace main at da462b54f and the change gave the same fingerprints on one
+# machine.
 BASELINES = {
     ("off", "replay", "response"): "6c128982bb07518ba23ce8180c82459c901a2b127199985eb1b8bd3f8568063d",
-    ("off", "replay", "sql"): "5d2eee082d639ae7b07c7ebd62647644863009de0f10068e37e725036334417a",
+    ("off", "replay", "sql"): "453357ba05ff2112c2ad104caefd46fef8e9d269e6f7012dc060eedc7896a85a",
     ("off", "live", "response"): "0d3c05408c04c81565171d9f918d92d91390fea156a38416c29425d7208c2d98",
-    ("off", "live", "sql"): "07551e46a450cdde534648e0e175577f36ed0b735a5d2261d995fd629aaa79fd",
+    ("off", "live", "sql"): "4a748ddf97d2d19d37d95cc205eede35266cc55d95e79461b422ea98ae810859",
     ("on", "replay", "response"): "cfc90e55353b4fe0097357b54bfbf02e325a50153406eb180154c24e8972a4f9",
-    ("on", "replay", "sql"): "6a5d9be5237c7d157db82882e1459048010bfd5047b40ca7f067a6d9739c9ed8",
+    ("on", "replay", "sql"): "6ebd7edfe263f3db60500cb8dbc7734ba8767e68262377f3c44168970a0a0358",
     ("on", "live", "response"): "0d3c05408c04c81565171d9f918d92d91390fea156a38416c29425d7208c2d98",
-    ("on", "live", "sql"): "9f60c9c1d8cc52e5257daf8f87d4adb9aa1a8303d600184d9edebca400077601",
+    ("on", "live", "sql"): "5296fe676e56274788b833224c4538d1be49c3b311424be1f78890a8176c9562",
 }
 
 
