@@ -113,8 +113,8 @@ def test_unusual_source_ids_are_asked_in_the_store(engine, source_ids):
 def test_a_list_read_halfway_leaves_no_trace(engine):
     _node(engine, [3])
     assert engine._store_complete_node_covered(ASKED) == {3}
-    odd = _node(engine, [5, "6"])
-    assert engine._store_complete_node_covered(ASKED) == {3, 5}
+    odd = _node(engine, [5, 4.0])
+    assert engine._store_complete_node_covered(ASKED) == {3, 4, 5}
     _delete_elsewhere(engine, odd)
     assert engine._store_complete_node_covered(ASKED) == {3}
 
