@@ -1610,7 +1610,8 @@ class IdentityAnchorMixin:
 
     def _identity_anchor_note_media(self, messages) -> None:
         """A cold list is first compared with the stored rows in order, and without host ids only that recognises the answers
-        behind a picture: record the picture's saved form before it. The pre-match does the same for a list that goes on."""
+        behind a picture: record the picture's saved form before it. The pre-match does the same for a list that goes on.
+        Also where an older version stored that form as a row of its own: the message then stands for its first row again."""
         if not identity_anchor_enabled() or not self._session_id:
             return
         asked = {}
@@ -1624,10 +1625,9 @@ class IdentityAnchorMixin:
                 str(self._conversation_id or ""), [str(self._session_id), *self._identity_anchor_chain()], sorted(asked))
             self._load_host_rewrite_overrides(rows)
             for stamp, message in asked.items():
-                held = [(row, self._stored_row_forms(row)) for row in rows if row.get("observed_at") == stamp]
                 identity = self._message_replay_identity(message, strip_carrier=False)
-                if any(identity in forms for _row, forms in held):
-                    continue
+                held = [(row, forms) for row in rows if row.get("observed_at") == stamp
+                        and identity not in (forms := self._stored_row_forms(row))]
                 if row := self._identity_anchor_media_row(identity, message, held, ()):
                     with self._ingest_evidence():
                         self._record_ws_host_rewrite(row, message)
