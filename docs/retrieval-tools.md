@@ -128,19 +128,11 @@ lead that does not fit, and this sets no marker. Over budget, summary leads are
 dropped before any evidence group, so a span never displaces evidence. Internal
 recall consumers keep their existing output.
 
-All `detail="snippets"` responses enforce the 64,000-character `response_char_cap` on the whole serialized JSON, including the query echo, envelope, provenance and JSON escaping. This applies with snippet windows off or on, and after skipped window reads. Full hits are dropped from the end in rank order when needed, setting `response_cap_truncated: true`. With windows off or a skipped window read, an over-cap whole response cuts a query longer than 4,096 characters to its first 4,096 characters before stripping optional event-time fields or dropping hits. After a successful window read, the query is cut only if the no-hit envelope, including every marker the fit can add, exceeds the cap. A query cut adds top-level `query_truncated: true`; otherwise that key is absent. On the successful windows path, the envelope fit budgets the time-order marker and can evict hits to make room for it; it does not strip event-time fields first. On plain snippets and skipped window reads, optional event-time fields give way before hits, and the time-order marker is included only if it fits without evicting a hit; snippets fall back to score order if it does not fit. An optional `event_time_unavailable` marker is included only when it fits. Responses that already fit stay unchanged; stored rows are never changed.
+All `detail="snippets"` responses enforce the 64,000-character `response_char_cap` on the whole serialized JSON, including the query echo, envelope, provenance and JSON escaping. Full hits are dropped from the end in rank order when needed, setting `response_cap_truncated: true`. An over-cap response first cuts a query longer than 4,096 characters to its first 4,096 characters, then strips optional event-time fields, then drops hits. A query cut adds top-level `query_truncated: true`; otherwise that key is absent. An optional `event_time_unavailable` marker is included only when it fits. Responses that already fit stay unchanged; stored rows are never changed.
 
 A message hit found by word search starts from the piece SQLite's search picks: about 40 words, with `>>>` and `<<<` around the matches. When that piece already holds the whole message, recall shows it as it is. Otherwise, with `detail="snippets"`, recall shows up to 300 characters of the message around that piece, as plain text without marks, so a message of at most 300 characters is always whole. If the message itself holds such marks near the match, the marked piece stays. `lcm_grep` and the short text of `detail="answer_ready"` hits keep SQLite's piece. Proactive recall shows the word search's own short piece for a message found only by its words, because its block has a fixed token budget. A message hit found by meaning shows the start of its matched chunk.
 
 A summary hit with `detail="snippets"` shows the 300 characters of the summary that hold the most different words of the question. They begin at the start of a line, unless the line is longer than 300 characters or the summary ends sooner. A word counts only where its whole line fits into the 300 characters, and the closing line "Expand for details about: ..." doesn't count. Ties go to the earlier place, and without a place that holds more words than the beginning, the first 300 characters stay. A question in a script without spaces between words usually keeps the beginning. `detail="answer_ready"` keeps the first 300 characters, and so does the text the reranker reads.
-
-`recall_snippet_window_hits` (env `LCM_RECALL_SNIPPET_WINDOW_HITS`, YAML `lcm.recall_snippet_window_hits`) is off by default (`0`). Set N (clamped to 25) to give the first N selected message-excerpt hits in `detail="snippets"`, from chunk (vector) or keyword search, windows of up to 2,400 characters centred on the matched chunk, else the keyword match, else the query match; shorter messages come back whole. Each window carries `snippet_window` offsets, lengths and truncation metadata. Summary hits and hits without hydrated content keep their existing snippets. Ranking and selection are unchanged. Larger snippets can mean fewer hits fit under `response_char_cap`; the response then sets `response_cap_truncated: true`. A skipped window read keeps the original snippets and reports `snippet_window_skipped` (`deadline` or `read_error`). Proactive recall ignores this setting. `answer_ready` is unchanged. Invalid values (including bools and negatives) warn and use `0`; environment overrides YAML.
-
-Example opt-in:
-
-```bash
-hermes config set lcm.recall_snippet_window_hits 5
-```
 
 ### When to look something up
 
@@ -539,8 +531,8 @@ read-only MCP reader. The response includes `provenance.elapsed_ms` only for
 a request timeout (including one while a vector arm hydrates its hits), a
 full-text time cap, or a vector scan deadline, including a scan stopped by
 `recall_scan_budget_s`. A vector row cap alone leaves the field absent. So does
-a deadline confined to answer-ready hydration, reranking, or reads for snippet
-windows or event times.
+a deadline confined to answer-ready hydration, reranking, or reads for event
+times.
 A hydration read interrupted after its scan completed also leaves it absent.
 The integer milliseconds cover `total`, `scope` (session
 scope and vector-corpus availability), `provider` (local provider fallback),

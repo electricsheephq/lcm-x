@@ -7407,7 +7407,6 @@ class LCMEngine(
             tool_args = canonical_value(args)
             tool_kwargs = {k: v for k, v in kwargs.items() if k in {
                 "summary_event_time",
-                "snippet_window_hits",
                 "min_sessions", "recall_guidance", "recency_floor",
                 "require_summary_leads",
             }}
@@ -13173,7 +13172,6 @@ class LCMEngine(
                 # FTS-only anchor under the floor would displace an eligible hit.
                 fts_anchor=False,
                 min_sessions=0, recall_guidance="v1", recency_floor=0.5,
-                snippet_window_hits=0,
                 # The block has a fixed budget: a filled piece (#2224) would leave room for fewer memories.
                 fill_snippets=False,
                 summary_event_time=False,

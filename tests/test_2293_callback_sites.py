@@ -75,7 +75,6 @@ ALLOWLIST = (
     ('retrieval_core.py', 'duplicate_identity_rows', 'set_progress_handler', 'local conn from sqlite3.connect(mode=ro) in this function; separate from MessageStore._conn'),
     ('tools.py', '_lcm_recall_event_time_rows', 'set_progress_handler', 'local conn from sqlite3.connect(mode=ro) in this function; separate from MessageStore._conn'),
     ('tools.py', '_lcm_recall_summary_event_time_rows', 'set_progress_handler', 'local conn from sqlite3.connect(mode=ro) in this function; separate from MessageStore._conn'),
-    ('tools.py', '_lcm_recall_snippet_windows', 'set_progress_handler', 'local conn from sqlite3.connect(mode=ro) in this function; separate from MessageStore._conn'),
     ('tools.py', '_lcm_recall_summary_source_hits', 'set_progress_handler', 'local conn from sqlite3.connect(mode=ro) in this function; separate from MessageStore._conn'),
     ('tools.py', '_lcm_recall_has_usable_vector_corpus', 'set_progress_handler', 'local conn from sqlite3.connect(mode=ro) in this function; separate from MessageStore._conn'),
     ('tools.py', '_lcm_status_embeddings', 'set_progress_handler', 'local read-only conn from command._embedding_read_connection; separate from MessageStore._conn'),

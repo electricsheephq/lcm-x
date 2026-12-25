@@ -1,6 +1,5 @@
 """Whole-envelope snippets caps, with fitting responses pinned to unchanged main."""
 from copy import deepcopy
-import hashlib
 import json
 from pathlib import Path
 from unittest.mock import Mock
@@ -8,63 +7,10 @@ from unittest.mock import Mock
 import pytest
 
 from hermes_lcm import tools
-from tests.test_recall_snippet_windows import make_delivery, recall_engine as recall_engine
+from tests.test_recall_default_pins import make_delivery, recall_engine as recall_engine
 
 
 GOLDEN = Path(__file__).parent / "fixtures/recall_snippets_envelope_main.json"
-MODES = ("plain", "windows", "window-deadline", "window-error")
-
-
-MAIN_BASE = "9d9f0e8c97b1b6e408300f8cfe64227b3e2afe6c"
-# Main's windows outputs at MAIN_BASE, pinned as sha256 and length. Regenerate from the repo root with
-#   python -m pytest -p no:cacheprovider tests/fixtures/capture_recall_snippets_envelope_main_windows.py
-MAIN_WINDOWS = Path(__file__).parent / "fixtures/recall_snippets_envelope_main_windows_9d9f0e8c.json"
-
-
-def pinned(raw):
-    return {"sha256": hashlib.sha256(raw.encode()).hexdigest(), "chars": len(raw)}
-
-
-def windows_cases(invoke):
-    """The windows inputs whose main outputs MAIN_WINDOWS pins; invoke(delivery, **kwargs) runs one."""
-    cases = {}
-    for query_chars in (5000, 4097):
-        d = make_delivery((1300,) * 6)
-        kwargs = dict(query="q" * query_chars, snippet_window_hits=5)
-        cap = len(invoke(d, **kwargs)) - 1
-        cases[f"tail-{query_chars}-score"] = invoke(d, **kwargs, response_char_cap=cap)
-    d = dated_delivery()
-    cases["cut-55000-score"] = invoke(d, query="q" * 55_000, **cut_kwargs(d, "windows"))
-    return cases
-
-
-@pytest.fixture(scope="module")
-def main_windows():
-    # A missing or unreadable pin fails the test; it never skips.
-    return json.loads(MAIN_WINDOWS.read_text())["cases"]
-
-
-@pytest.mark.parametrize("query_chars", [5000, 4097])
-def test_windows_tail_drop_preserves_main_query_bytes(main_windows, query_chars):
-    cases = windows_cases(lambda d, **kwargs: d.invoke(**kwargs))
-    assert set(cases) == set(main_windows)
-    expected = cases[f"tail-{query_chars}-score"]
-    assert pinned(expected) == main_windows[f"tail-{query_chars}-score"]
-    result = json.loads(expected)
-    assert result["total_results"] == 5
-    assert result["query"] == "q" * query_chars
-    assert len(expected) == 14_044 + query_chars - 5000
-
-
-def options(d, mode):
-    if mode == "windows":
-        return dict(snippet_window_hits=5)
-    if mode.startswith("window-"):
-        reason = "deadline" if mode == "window-deadline" else "read_error"
-        return dict(snippet_window_hits=5, read_snippet_windows=Mock(return_value=({}, reason)))
-    return {}
-
-
 
 def dated_delivery():
     d = make_delivery((1300,) * 12)
@@ -75,34 +21,28 @@ def dated_delivery():
     return d
 
 
-def cut_kwargs(d, mode):
-    return dict(limit=8, snippet_chars=1300, **options(d, mode))
-
 @pytest.mark.parametrize("guidance", [False, True])
-@pytest.mark.parametrize("mode", MODES)
-def test_fitting_responses_match_main_bytes(guidance, mode):
+def test_fitting_responses_match_main_bytes(guidance):
     d = make_delivery((1300,) * 6)
-    raw = d.invoke(limit=4, guidance_v2=guidance, **options(d, mode))
-    assert raw == json.loads(GOLDEN.read_text())[f"{guidance}-score-{mode}"]
+    raw = d.invoke(limit=4, guidance_v2=guidance)
+    assert raw == json.loads(GOLDEN.read_text())[f"{guidance}-score-plain"]
     assert "query_truncated" not in json.loads(raw)
 
 
 @pytest.mark.parametrize("guidance", [False, True])
-@pytest.mark.parametrize("mode", MODES)
-def test_fitting_5000_character_query_matches_main_bytes(guidance, mode):
+def test_fitting_5000_character_query_matches_main_bytes(guidance):
     d = make_delivery((1300,) * 6)
-    expected = json.loads(json.loads(GOLDEN.read_text())[f"{guidance}-score-{mode}"])
+    expected = json.loads(json.loads(GOLDEN.read_text())[f"{guidance}-score-plain"])
     expected["query"] = "q" * 5000
-    raw = d.invoke(query=expected["query"], limit=4, guidance_v2=guidance, **options(d, mode))
+    raw = d.invoke(query=expected["query"], limit=4, guidance_v2=guidance)
     assert len(raw) < 64_000
     assert raw == json.dumps(expected)
     assert "query_truncated" not in json.loads(raw)
 
 
-@pytest.mark.parametrize("mode", MODES)
-def test_query_cut_precedes_event_time_strip_and_hit_drop(mode, main_windows):
+def test_query_cut_precedes_event_time_strip_and_hit_drop():
     d = dated_delivery()
-    kwargs = cut_kwargs(d, mode)
+    kwargs = dict(limit=8, snippet_chars=1300)
     # Main's full response exceeds the cap, but its no-hit envelope fits.
     full = d.invoke(query="q" * 55_000, response_char_cap=100_000, **kwargs)
     assert len(full) > 64_000
@@ -112,16 +52,6 @@ def test_query_cut_precedes_event_time_strip_and_hit_drop(mode, main_windows):
     raw = d.invoke(query="q" * 55_000, **kwargs)
     result = json.loads(raw)
     assert len(raw) <= 64_000
-    if mode == "windows":
-        # Main already fitted windows by dropping the ranked tail. Preserve its
-        # query and dates whenever the no-hit envelope (with markers) fits.
-        assert pinned(raw) == main_windows["cut-55000-score"]
-        assert result["query"] == "q" * 55_000
-        assert "query_truncated" not in result
-        assert result["response_cap_truncated"] is True
-        assert 0 < len(result["hits"]) < 8
-        assert all("event_time" in hit for hit in result["hits"])
-        return
     assert result["query"] == "q" * 4096
     assert result.pop("query_truncated") is True
     expected = json.loads(full)
@@ -131,14 +61,13 @@ def test_query_cut_precedes_event_time_strip_and_hit_drop(mode, main_windows):
     assert "response_cap_truncated" not in result
 
 
-@pytest.mark.parametrize("mode", MODES)
-def test_emoji_query_cut_still_fits_when_hits_must_be_dropped(mode):
+def test_emoji_query_cut_still_fits_when_hits_must_be_dropped():
     d = make_delivery((1300,) * 25)
     for entry in d.entries:
         entry["hit"]["snippet"] = d.rows[entry["hit"]["store_id"]]["content"]
     query = "🌿" * 55_000
     assert len(json.dumps(query[:4096])) == 49_154  # Quotes plus 12 chars/code point.
-    raw = d.invoke(query=query, snippet_chars=1300, **options(d, mode))
+    raw = d.invoke(query=query, snippet_chars=1300)
     result = json.loads(raw)
     assert len(raw) <= 64_000
     assert result["query"] == query[:4096] and result["query_truncated"] is True
@@ -147,16 +76,14 @@ def test_emoji_query_cut_still_fits_when_hits_must_be_dropped(mode):
     assert [hit["store_id"] for hit in result["hits"]] == list(range(1, len(result["hits"]) + 1))
 
 
-@pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("character", ["q", "🌿"])
-def test_long_query_fits_all_snippets_paths(mode, character):
+def test_long_query_fits_all_snippets_paths(character):
     d = make_delivery((1300,) * 12)
     for row in d.rows.values():
         row.update(observed_at=1_700_000_000, observed_at_source="host_message_timestamp")
-    kwargs = options(d, mode)
     query = character * 70_000
     original_entries, original_rows = deepcopy(d.entries), deepcopy(d.rows)
-    raw = d.invoke(query=query, limit=8, **kwargs)
+    raw = d.invoke(query=query, limit=8)
     result = json.loads(raw)
     assert len(raw) <= 64_000
     assert result["query"] == query[:4096]
@@ -177,11 +104,10 @@ def test_long_query_without_hits():
     assert result["hits"] == [] and result["total_results"] == 0
 
 
-@pytest.mark.parametrize("mode", ["plain", "windows", "window-error"])
 @pytest.mark.parametrize("deficit", [0, 1])
-def test_exact_boundary_and_one_character_over(mode, deficit):
+def test_exact_boundary_and_one_character_over(deficit):
     d = make_delivery((1300,) * 4)
-    kwargs = dict(query="q" * 4000, **options(d, mode))
+    kwargs = dict(query="q" * 4000)
     baseline = d.invoke(**kwargs)
     cap = len(baseline) - deficit
     raw = d.invoke(**kwargs, response_char_cap=cap)
@@ -225,17 +151,6 @@ def test_hit_bodies_just_below_production_cap_still_budget_the_envelope():
     assert result["query"] == "q" * 1000 and "query_truncated" not in result
 
 
-@pytest.mark.parametrize("mode", ["plain", "window-error"])
-def test_optional_extra_marker_never_evicts_a_hit(mode):
-    d = make_delivery((1300,) * 6)
-    kwargs = dict(limit=4, **options(d, mode))
-    baseline = json.loads(d.invoke(**kwargs))
-    cap = len(json.dumps(baseline))
-    raw = d.invoke(**kwargs, response_char_cap=cap)
-    assert len(raw) <= cap
-    assert json.loads(raw) == baseline
-
-
 @pytest.mark.parametrize("reason", ["deadline", "read_error"])
 def test_optional_event_time_marker_never_evicts_a_hit(reason):
     d = make_delivery((1300,) * 3)
@@ -272,19 +187,17 @@ def test_nonfinite_limit_uses_unparseable_default(recall_engine, monkeypatch, ra
     assert tools._parse_int_value(json.loads(raw_limit), 17) == 17
 
 
-@pytest.mark.parametrize("mode", ["plain", "windows", "window-deadline", "window-error"])
 @pytest.mark.parametrize("slack", [0, 1, 31])
 @pytest.mark.parametrize("observed", [False, True])
-def test_no_hit_envelope_reserves_truncation_markers(mode, slack, observed):
+def test_no_hit_envelope_reserves_truncation_markers(slack, observed):
     d = make_delivery((1300,) * 3)
     if observed:
         for row in d.rows.values():
             row.update(observed_at=1_700_000_000, observed_at_source="host_message_timestamp")
-    kwargs = options(d, mode)
-    envelope = json.loads(d.invoke(query="", **kwargs))
+    envelope = json.loads(d.invoke(query=""))
     envelope.update(hits=[], total_results=0)
     query = "q" * (64_000 - slack - len(json.dumps(envelope)))
-    raw = d.invoke(query=query, **kwargs)
+    raw = d.invoke(query=query)
     result = json.loads(raw)
     assert len(raw) <= 64_000
     assert result["query_truncated"] is True
@@ -292,29 +205,11 @@ def test_no_hit_envelope_reserves_truncation_markers(mode, slack, observed):
     assert len(result["hits"]) == 3
 
 
-def test_windows_boundary_matches_main_bytes():
-    d = make_delivery((1300,) * 3)
-    for row in d.rows.values():
-        row.update(observed_at=1_700_000_000, observed_at_source="host_message_timestamp")
-    kwargs = dict(snippet_window_hits=5)
-    full = json.loads(d.invoke(**kwargs))
-    # Main drops the ranked tail without an
-    # envelope-level event-time strip. Pin the complete resulting JSON bytes.
-    cap = len(json.dumps(full)) - 1
-    expected = deepcopy(full)
-    expected["hits"].pop()
-    expected.update(total_results=2, response_cap_truncated=True)
-    assert d.invoke(**kwargs, response_char_cap=cap) == json.dumps(expected)
-    assert all("event_time" in hit for hit in expected["hits"])
-    assert "event_time_unavailable" not in expected
-
-
-@pytest.mark.parametrize("mode", ["plain", "window-deadline", "window-error"])
-def test_plain_item_loop_drop_reports_truncation(mode):
+def test_plain_item_loop_drop_reports_truncation():
     d = make_delivery((1300,) * 2)
     d.entries[1]["hit"]["expand_hint"] += "x" * 5000
-    cap = len(d.invoke(limit=1, **options(d, mode))) + len(', "response_cap_truncated": true')
-    raw = d.invoke(limit=2, response_char_cap=cap, **options(d, mode))
+    cap = len(d.invoke(limit=1)) + len(', "response_cap_truncated": true')
+    raw = d.invoke(limit=2, response_char_cap=cap)
     result = json.loads(raw)
     assert len(raw) <= cap
     assert [hit["store_id"] for hit in result["hits"]] == [1]
