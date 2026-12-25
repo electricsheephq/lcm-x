@@ -249,7 +249,7 @@ def test_dev_posture_covers_every_tool_despite_disabled_tools_env(tmp_path):
     assert "Registry coverage: `COMPLETE`" in receipt
     assert "Missing matrix rows: `none`" in receipt
     assert "Unexpected scenario rows: `none`" in receipt
-    assert receipt.count("| local | `lcm_") == 17
+    assert receipt.count("| local | `lcm_") == 15
     assert "| local | `lcm_doctor` | PASS |" in receipt
     prepared_result = "PASS" if importlib.util.find_spec("fastembed") else "SKIP"
     assert f"| local | `lcm_doctor (prepared)` | {prepared_result} |" in receipt
@@ -477,7 +477,7 @@ def test_cloud_posture_blocks_non_product_cloud_provider(
 def test_cloud_default_matrix_and_privacy_batteries_use_separate_engines(tmp_path, monkeypatch):
     import json
 
-    from hermes_lcm import assertion_store, command, config, dag, embedding_provider, engine
+    from hermes_lcm import command, config, dag, embedding_provider, engine
     from hermes_lcm import ingest_protection, tools
     from tests.test_embedding_provider import _voyage_success
 
@@ -499,7 +499,7 @@ def test_cloud_default_matrix_and_privacy_batteries_use_separate_engines(tmp_pat
 
     monkeypatch.setattr(embedding_provider, "_default_http_transport", offline_transport)
     modules = {module.__name__.rsplit(".", 1)[-1]: module for module in (
-        assertion_store, command, config, dag, embedding_provider, engine, ingest_protection, tools,
+        command, config, dag, embedding_provider, engine, ingest_protection, tools,
     )}
     matrix_calls, battery_calls = [], []
     payload, privacy_corpus = phase_a._payload, phase_a._privacy_corpus

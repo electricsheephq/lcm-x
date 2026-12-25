@@ -32,3 +32,6 @@ TOOL_REGISTRY = (
     ToolSpec("lcm_inspect", schemas.LCM_INSPECT, "lcm_inspect", "🧭", None),
     ToolSpec("lcm_doctor", schemas.LCM_DOCTOR, "lcm_doctor", "🏥", None),
 )
+
+# Tools that were removed (#1246). A stored answer of one is still a copy of what it found, not a message of its own.
+REMOVED_TOOL_NAMES = ("lcm_memory", "lcm_query_state")

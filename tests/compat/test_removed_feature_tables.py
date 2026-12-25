@@ -30,7 +30,8 @@ try:
     entities.add_alias(entity, "synthetic", source_store_ids=ids[:1])
     revision = entities.insert_host_file_revision("/fixture/MEMORY.md", "sha", "hash")
     entities.add_note("synthetic cited fact", entity_id=entity, cites=ids[:1], cites_file_revisions=[revision])
-    entities.add_key("person:synthetic", entity, "alias_match", ids[:1])
+    with entities.transaction():
+        entities.add_key("person:synthetic", entity, "alias_match", ids[:1])
     for store_id in ids:
         source = facts.snapshot_source(store_id)
         start = source.content.index("painted blue")

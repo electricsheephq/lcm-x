@@ -423,7 +423,8 @@ def test_lcm_expand_query_takes_messages_first(engine):
 
 
 NAMES = [None, "", "terminal", "lcm_recall", "lcm_status", "lcm_of", "xlcm_recall", "LCM_RECALL", "mcp__lcm__lcm_recall",
-         "mcp_lcm_lcm_grep", "mcp__lcm-x__lcm_expand", "mcp__lcm__other", "mcp__math__lcm_gcd", "mcp_lcm_recall", "mcp__lcm_grep"]
+         "mcp_lcm_lcm_grep", "mcp__lcm-x__lcm_expand", "mcp__lcm__other", "mcp__math__lcm_gcd", "mcp_lcm_recall", "mcp__lcm_grep",
+         "lcm_memory", "mcp__lcm-x__lcm_memory", "lcm_query_state"]  # removed in v0.36.0; older chats hold their answers
 
 
 def test_the_rule_in_sql_and_in_python_is_one(engine):
@@ -438,6 +439,7 @@ def test_the_rule_in_sql_and_in_python_is_one(engine):
                 f"SELECT {_own_answer_sql(prefix)} FROM (SELECT ? AS role, ? AS tool_name, ? AS content) m", tuple(row.values())).fetchone()[0]
             assert in_sql == is_own_answer(row), row
     assert {row["tool_name"] for row in rows if is_own_answer(row)} == {
-        "lcm_recall", "lcm_status", "mcp__lcm__lcm_recall", "mcp_lcm_lcm_grep", "mcp__lcm-x__lcm_expand", "mcp__lcm_grep", *served}
+        "lcm_recall", "lcm_status", "mcp__lcm__lcm_recall", "mcp_lcm_lcm_grep", "mcp__lcm-x__lcm_expand", "mcp__lcm_grep",
+        "lcm_memory", "mcp__lcm-x__lcm_memory", "lcm_query_state", *served}
     assert not any(is_own_answer(row) for row in rows if row["content"] in (opened, wrapped))
     assert all(is_own_answer({"role": "tool", "tool_name": spec.name}) for spec in TOOL_REGISTRY)
