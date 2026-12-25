@@ -741,7 +741,7 @@ Useful environment variables:
 | `LCM_ROLLUP_BUILDS_PER_PASS` | `2` | Maximum rollups built by one automatic pass or `/lcm rollups rebuild` command |
 | `LCM_ROLLUP_BUILDS_PER_TURN` | `0` | A positive value enables turn-end requests and sets the session's build-start allowance. Zero and negative values keep the default behavior. |
 | `LCM_ROLLUP_FROM_FIRST_LEVEL` | by store | Unset or invalid: on for a store whose rollup tables this release made, off for every store that already had them. `true` or `false` wins on every store. See [Which stores build from first-level summaries](#first-level-stores). When on, build UTC day rollups from dated first-level summaries, weeks from ready days, and months from ready whole weeks and edge days. Existing rows stay readable. To replace older rows for a month, rebuild its content days first, its whole weeks second, and the month last. Each `/lcm rollups rebuild` command takes one UTC date. |
-| `LCM_LOCAL_DAYS` | by store | Unset or invalid: a new store counts in its own time zone, a store that existed before in UTC days. `true`: the days of `LCM_SUMMARY_TIME_ZONE` on every store. `false`: UTC days on every store. See [Local days](#local-days). |
+| `LCM_LOCAL_DAYS` | by store | Unset or invalid: a store that Hermes opens empty counts in its own time zone, every other store in UTC days. `true`: the days of `LCM_SUMMARY_TIME_ZONE` on every store. `false`: UTC days on every store. See [Local days](#local-days). |
 | `LCM_COVER_NOTES_ENABLED` | `false` | If hidden stored messages exceed the threshold (80,000 tokens at defaults), write cover notes so compaction can reach the visible chat sooner. A note records the date range and message count. Each pass writes up to eight notes. |
 | `LCM_ROLLUP_LOOKBACK_DAYS` | `90` | With per-turn builds on, bounds how far back automatic catch-up looks, measured from today's date in the store's days. Zero or negative removes the limit. |
 | `LCM_EXPANSION_TIMEOUT_MS` | `120000` | Timeout for one `lcm_expand_query` synthesis call |
@@ -840,8 +840,8 @@ Set `LCM_SUMMARY_TIME_ZONE=Asia/Tokyo` to display times in that zone. The defaul
 
 ### Local days
 
-Hermes tells your agent the date in your time zone. A new store counts in the same days: "yesterday" is
-your yesterday, and what you said at one in the morning stands under the day it was for you.
+Hermes tells your agent the date in your time zone. A store that Hermes opens empty counts in the same days:
+"yesterday" is your yesterday, and what you said at one in the morning stands under the day it was for you.
 
 **A new store has its own time zone.** When LCM-X opens an empty store with rollups on, it notes one zone in it.
 It takes the first of these that it finds:
@@ -862,11 +862,13 @@ built again.
 
 A gateway that keeps running hands the old zone to the processes it starts, such as cron jobs (`HERMES_TIMEZONE`).
 Each of them moves the store back to the old zone, the next start with the new setting moves it forward again, and
-every move builds the rollups again. If the zone in `/lcm rollups` changes back, restart the gateway. A zone that LCM-X only found on the machine never changes the
-store: a laptop that travels keeps its days. For UTC days set `LCM_LOCAL_DAYS=false`.
+every move builds the rollups again. If the zone in `/lcm rollups` changes back, restart the gateway. A zone that
+LCM-X only found on the machine never changes the store: a laptop that travels keeps its days. For UTC days set
+`LCM_LOCAL_DAYS=false`.
 
 **A store that existed before this release stays as it is** and counts in UTC days; `/lcm rollups` says so in one line.
-A store made with rollups off counts in UTC days, too. To use your own days there, set both `LCM_LOCAL_DAYS=true` and
+So does a store made with rollups off, and one that something else filled before Hermes opened it, such as an import
+script or the Claude Code adapter. To use your own days there, set both `LCM_LOCAL_DAYS=true` and
 `LCM_SUMMARY_TIME_ZONE`, for example to `Asia/Bangkok`, in the profile's `.env`, and restart Hermes. The cost is the same.
 
 **`LCM_LOCAL_DAYS` wins on every store.** `true` means the days of `LCM_SUMMARY_TIME_ZONE`, `false` means UTC days. A

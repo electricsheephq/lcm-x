@@ -679,8 +679,8 @@ even when the sources still belong to the previous session.
 
 `lcm_recent` accepts `today`, `yesterday`, `Nd`, `week`, `month`,
 `date:YYYY-MM-DD`, `month:YYYY-MM`, `week:YYYY-Www` (ISO week), and
-`last Nh`. Days, weeks and months are those of the [store's time zone](operator-guide.md#local-days): in a new
-store the zone in which Hermes tells the agent the date, in an older one UTC. The response names the zone in
+`last Nh`. Days, weeks and months are those of the [store's time zone](operator-guide.md#local-days): in a store
+that Hermes opened empty the zone in which it tells the agent the date, in every other one UTC. The response names the zone in
 `time_zone`; without that key they are UTC days. `window` gives UTC instants with an exclusive end. `last Nh` keeps the exact
 rolling interval, with summaries and uncovered-message handles in one section.
 Omit `scope` or pass `"conversation"` to read the active conversation.

@@ -160,7 +160,7 @@ Use Hermes `session_search` for host-tracked sessions that are not present in `l
 
 Use for `today`, `yesterday`, `Nd`, `week`, `month`, `date:YYYY-MM-DD`,
 `month:YYYY-MM`, `week:YYYY-Www` (ISO week), or `last Nh` (an exact rolling
-interval). Calendar periods are days of the store's time zone. A store made by a recent release has the zone
+interval). Calendar periods are days of the store's time zone. A store that Hermes opened empty with a recent release has the zone
 in which Hermes tells you the date, so `today` and `yesterday` mean the user's own. The response names the zone
 in `time_zone`; without that key the periods are UTC days. `window` stays in UTC. While
 the rollups are rebuilt for a new zone, the reader answers from summaries: first with the reason
