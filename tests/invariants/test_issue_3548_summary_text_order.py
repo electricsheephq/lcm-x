@@ -85,6 +85,26 @@ def test_chat_goes_on_compacting(tmp_path, monkeypatch, summaries, lines, form, 
 
 
 @pytest.mark.parametrize("mode", ["shadow", "on", "off"])
+@pytest.mark.parametrize("copies", [5, 10])
+def test_the_number_of_late_copies_does_not_matter(tmp_path, monkeypatch, summaries, lines, copies, mode):  # noqa: F811
+    """A text that was stored again at every restart."""
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+    monkeypatch.setattr(store_complete, "_SCAN_LIMIT", 2)
+    engine, head, waiting, late = _chat(tmp_path)
+    try:
+        for _ in range(copies - 1):
+            _late_row(engine, TEXT)
+        view = [head, *deepcopy(waiting)]
+        for _ in range(3):
+            before = _covered(engine)
+            view, _seen = _pass(engine, view, lines)
+            after = _covered(engine)
+            assert len(after) > len(before) and sorted(after) == list(range(1, len(after) + 1)) and late not in after
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("mode", ["shadow", "on", "off"])
 def test_a_first_choice_that_works_is_kept(tmp_path, monkeypatch, summaries, mode):  # noqa: F811
     """Here one summary reaches the late row. The pass covers it with everything before it, as without this change."""
     monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
@@ -108,6 +128,37 @@ def test_order_rule_takes_the_late_row_away_and_gives_the_others_theirs(tmp_path
         mapped = engine._get_store_id_map_for_messages(view, head_in_order=True)
         assert id(view[0]) not in mapped
         assert [mapped.get(id(m)) for m in view[1:]] == [stored[m["content"]] for m in waiting]
+    finally:
+        engine.shutdown()
+
+
+def test_an_equal_message_does_not_take_the_row_of_a_late_one(tmp_path, monkeypatch):
+    """Two messages say "ok" and one uncovered row holds it, behind the chat. When the later one is late, the earlier one
+    must not take that row, or the messages between them find none (#1162)."""
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "shadow")
+    engine, head, waiting, _late = _chat(tmp_path)
+    try:
+        _late_row(engine, "ok")
+        first, second = {"role": "user", "content": "ok"}, {"role": "user", "content": "ok"}
+        shown = deepcopy(waiting)
+        view = [head, first, *shown[:20], second, *shown[20:]]
+        mapped = engine._get_store_id_map_for_messages(view, head_in_order=True, late_messages={id(head), id(second)})
+        assert id(first) not in mapped and [mapped.get(id(m)) for m in shown] == list(range(5, 45))
+    finally:
+        engine.shutdown()
+
+
+def test_a_late_message_takes_no_row_when_it_names_a_file(tmp_path, monkeypatch):
+    """A message that stands for a large text in a file is matched on another path (#1162)."""
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "shadow")
+    engine, head, waiting, late = _chat(tmp_path)
+    try:
+        named = {"role": "user", "content": "[Externalized tool output: call_id=c; chars=9; ref=late.json]"}
+        row = _late_row(engine, named["content"])
+        view = [head, named, *deepcopy(waiting)]
+        assert engine._get_store_id_map_for_messages(view, exclude_store_ids={late})[id(named)] == row
+        mapped = engine._get_store_id_map_for_messages(view, head_in_order=True, late_messages={id(head), id(named)})
+        assert not {id(head), id(named)} & mapped.keys() and len(mapped) == len(waiting)
     finally:
         engine.shutdown()
 

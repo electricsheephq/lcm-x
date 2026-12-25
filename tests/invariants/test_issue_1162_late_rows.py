@@ -14,6 +14,7 @@ from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.tokens import count_messages_tokens
 
+from tests.invariants.test_issue_3548_summary_text_order import _late_row
 from tests.test_host_uid_shadow import _state_db
 
 pytestmark = pytest.mark.issue(1162)
@@ -112,6 +113,19 @@ def _nothing_lost_or_doubled(chat):
     assert [row["content"][:12] for row in rows if row["content"] not in texts and row["content"] not in view] == [], shown
 
 
+def _late_ones(monkeypatch):
+    """The names of the messages that each second choice left out."""
+    asked, choose = [], LCMEngine._late_messages
+
+    def watch(self, state, leaf):
+        late = choose(self, state, leaf)
+        asked.append([str(m["content"])[1:].split("]")[0] for m in state.working_messages if id(m) in late])
+        return late
+
+    monkeypatch.setattr(LCMEngine, "_late_messages", watch)
+    return asked
+
+
 SHAPES = {
     "one-first": lambda c: [(0, [c.message("user", "late0")])],
     "one-inside": lambda c: [(5, [c.message("user", "late0")])],
@@ -142,9 +156,7 @@ def test_a_chat_with_late_rows_goes_on(tmp_path, monkeypatch, shape, mode):
 def test_with_host_ids_on_nothing_changes(tmp_path, monkeypatch, mode):
     """With ids on more tool results would leave the chat without a summary (#2934), so the pass still stops there."""
     monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
-    chat, asked = Chat(tmp_path, monkeypatch, **SMALL), []
-    choose = LCMEngine._late_rows
-    monkeypatch.setattr(LCMEngine, "_late_rows", lambda *a: asked.append(choose(*a)) or asked[-1])
+    chat, asked = Chat(tmp_path, monkeypatch, **SMALL), _late_ones(monkeypatch)
     try:
         chat.ingest(chat.turns(0, 20))
         _late(chat, *SHAPES["one-first"](chat))
@@ -152,7 +164,7 @@ def test_with_host_ids_on_nothing_changes(tmp_path, monkeypatch, mode):
         if mode == "on":
             assert not asked and not chat.leaves() and not chat.read, reason
         else:
-            assert asked[0] == {chat.row("late0")} and chat.leaves(), reason
+            assert asked[0] == ["late0"] and chat.leaves(), reason
     finally:
         chat.engine.shutdown()
 
@@ -176,19 +188,38 @@ def test_a_late_row_waits_for_one_later_summary(tmp_path, monkeypatch):
         chat.engine.shutdown()
 
 
+@pytest.mark.parametrize("mode", ["shadow", "off"])
+@pytest.mark.parametrize("copies", [5, 10])
+@pytest.mark.parametrize("place", [0, 5])
+def test_the_number_of_late_copies_does_not_matter(tmp_path, monkeypatch, place, copies, mode):
+    """A message can be stored again at every restart."""
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+    chat = Chat(tmp_path, monkeypatch, **SMALL)
+    try:
+        chat.ingest(chat.turns(0, 20))
+        late = chat.message("user", "late0")
+        _late(chat, (place, [late]))
+        for _ in range(copies - 1):
+            _late_row(chat.engine, late["content"])
+        reason = chat.compact()
+        assert len(chat.leaves()) == 1 and chat.leaves()[0] == list(range(1, len(chat.leaves()[0]) + 1)), reason
+        _go_on(chat)
+        _nothing_lost_or_doubled(chat)
+    finally:
+        chat.engine.shutdown()
+
+
 def test_only_a_row_behind_later_ones_is_left_out(tmp_path, monkeypatch):
     """One late row at the top, and one early message that the host shows further down: only the first is left out."""
     monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "shadow")
-    chat, asked = Chat(tmp_path, monkeypatch, **SMALL), []
-    choose = LCMEngine._late_rows
-    monkeypatch.setattr(LCMEngine, "_late_rows", lambda *a: asked.append(choose(*a)) or asked[-1])
+    chat, asked = Chat(tmp_path, monkeypatch, **SMALL), _late_ones(monkeypatch)
     try:
         chat.ingest(chat.turns(0, 20))
         _late(chat, (0, [chat.message("user", "late0")]))
         chat.view.insert(30, chat.view.pop(12))
         chat.engine._ingest_cursor = len(chat.view)
         chat.compact()
-        assert asked[0] == {chat.row("late0")} and chat.leaves() and chat.row("late0") not in chat.leaves()[0]
+        assert asked[0] == ["late0"] and chat.leaves() and chat.row("late0") not in chat.leaves()[0]
     finally:
         chat.engine.shutdown()
 
@@ -231,9 +262,7 @@ def test_at_the_settings_we_ship(tmp_path, monkeypatch, shape):
 
 def test_no_late_row_no_second_choice(tmp_path, monkeypatch):
     """A list in the order of the store never gets one: same passes, and no row is left out."""
-    chat, asked = Chat(tmp_path, monkeypatch, **SMALL), []
-    choose = LCMEngine._late_rows
-    monkeypatch.setattr(LCMEngine, "_late_rows", lambda *a: asked.append(choose(*a)) or asked[-1])
+    chat, asked = Chat(tmp_path, monkeypatch, **SMALL), _late_ones(monkeypatch)
     try:
         chat.ingest(chat.turns(0, 20))
         _go_on(chat)
