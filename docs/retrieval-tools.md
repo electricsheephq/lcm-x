@@ -829,31 +829,35 @@ Hermes' `/branch` copied counts once, in the first chat, on the day it was said.
 not fit, or was not read. If the time was over before all chats were looked at, the days without messages so far are in
 `unknown_ranges` with the reason `other_chats`.
 
-`content` holds what a chat has for the window: for each day its ready day text or its summaries, then the messages they
-do not cover, as `#<store_id> user: ...`. Open one with `lcm_expand(store_id=...)`. A text of more than one day has a line
-`[YYYY-MM-DD]` before each day. Tool results are not in it. Long texts are shortened first, the agent's answers
-most; if that is not enough, single messages are left out, the oldest first, and `left_out` says how many. Both set `content_truncated`. A chat without
-`content` has nothing but tool results there, or no room was left. `summaries: "in sections"` means that the running
-chat's `sections` have its summaries, because it is that chat's last finished session.
+`content` holds what a chat has for the window: for each day its ready day text or its summaries, then the messages
+they do not cover, as `#<store_id> user: ...`. Open one with `lcm_expand(store_id=...)`. A text of more than one day
+has a line `[YYYY-MM-DD]` before each day. Tool results are not in it. Long texts are shortened first, the agent's
+answers most; if that is not enough, single messages are left out, the oldest first, and `left_out` says how many.
+Both set `content_truncated`. A chat without `content` has nothing but tool results there, or no room was left.
+`in_sections` means that the running chat's `sections` hold its summaries or some of its words, because it is that
+chat's last finished session; they are not repeated.
 
-The running chat's sections keep every character; the other chats use the room left in the same 20,000 characters. If
-less than about 800 are left, the note says only that they did not fit; an answer that is full to the last characters
-says nothing about them. `limit` counts only the running chat's
-sections. `LCM_RECENT_OTHER_CHATS=false` brings back the answer and the cost of before: `lcm_recent` reads the running chat
-only and says nothing about others.
+All of it shares the 20,000 characters. The summaries and day texts of the running chat keep every character. What
+they leave goes half to that chat's own `messages` and half to the other chats, at least 2,000 characters if there are
+so many; each side also gets what the other does not need. Both reads share one time limit, and the running chat is
+read first. If less than about 800 are left, the note says only that they did not fit; an answer that is full to the
+last characters says nothing about them. `limit` counts only the running chat's sections.
+`LCM_RECENT_OTHER_CHATS=false` brings back the answer and the cost of before: `lcm_recent` reads the running chat only
+and says nothing about others.
 
 Whose chats count:
 
 - At the computer (command line, Desktop): all other local chats of the store. Of the chats from messengers and
   other apps the note says only how many the store holds for the period, that it does not know whose they are, and
   the `lcm_grep` call that searches them.
-- In a direct chat of a messenger: other direct chats there in which only the same recorded sender wrote, and earlier
-  sessions of the same conversation. Not a group or a thread, even if this person wrote in it.
+- In a direct chat of a messenger: its earlier sessions and its topics, if only the same recorded sender wrote in them.
+  Not a group or a thread, even if this person wrote in it.
 - Everywhere else, that conversation only: a group, a channel, a thread, a hosted room, another agent's question, an
   app LCM-X does not know, and a direct chat without a recorded sender or with two of them.
 
 In the last two cases the note says in one fixed sentence what the answer covers, and nothing about any other chat. A day
-in `empty_ranges`, and `coverage`, then speak only of the chats looked at.
+in `empty_ranges`, and `coverage`, then speak only of the chats looked at. No other chat is stepped over on the way, and if
+the time runs out, the note gives no number.
 
 Scheduled jobs, subagents, `/background` runs and sessions on the ignore or stateless lists never count.
 
