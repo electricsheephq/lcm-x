@@ -1619,8 +1619,11 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                     )
                     if role is None and is_own_answer(hit):
                         results[-1]["tool_name"] = hit["tool_name"]
-                    if args.get("mode") == "recall" and "_like_excerpt" in hit:
-                        results[-1]["_like_excerpt"] = hit["_like_excerpt"]
+                    if args.get("mode") == "recall":
+                        if "_like_excerpt" in hit:
+                            results[-1]["_like_excerpt"] = hit["_like_excerpt"]
+                        results[-1]["_filled_snippet"] = _lcm_recall_filled_snippet(
+                            results[-1]["snippet"], hit.get("content"))
         except Exception as exc:
             # Grep degrades to whatever the other stages produce, but the
             # failure must reach the PAYLOAD, not just the log: lcm_recall's
@@ -3638,6 +3641,28 @@ def _lcm_recall_content_window(
     }
 
 
+def _lcm_recall_filled_snippet(snippet: Any, content: Any) -> str | None:
+    """Return the word search's piece filled up on both sides from its own row.
+
+    SQLite cuts 40 words, often half of the characters recall may show, and the
+    answer can stand just outside (#2224). The window is centred on the part of
+    the piece recall would show, so nothing of that part is lost. ``None`` keeps
+    the piece: it already shows the whole row, or it is not in the row as it
+    stands (for example because the row holds the marks itself).
+    """
+    content, snippet = str(content or ""), str(snippet or "")
+    shown = snippet[:_LCM_RECALL_SNIPPET_CHARS].replace(">>>", "").replace("<<<", "")
+    if shown == content:
+        return None
+    shown = shown.strip(".<> \n")
+    start = content.find(shown) if shown else -1
+    if start < 0:
+        return None
+    return _lcm_recall_content_window(
+        content, match_start=start, match_end=start + len(shown), char_cap=_LCM_RECALL_SNIPPET_CHARS,
+    )["content"]
+
+
 def _lcm_recall_event_time(stored: dict[str, Any] | None) -> dict[str, str]:
     """Return a message hit's event-time fields from its stored host observation.
 
@@ -4123,6 +4148,8 @@ def _lcm_recall_fts_arm(
             hit["tool_name"] = row["tool_name"]
         if "_like_excerpt" in row:
             hit["_like_excerpt"] = row["_like_excerpt"]
+        if row.get("_filled_snippet"):
+            hit["_filled_snippet"] = row["_filled_snippet"]
         hit["expand_hint"] = _lcm_recall_excerpt_expand_hint(hit)
         hits.append(hit)
     return hits, None
