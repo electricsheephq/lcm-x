@@ -1756,6 +1756,13 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
             "rejected_invalid_or_unreadable": 0,
             "rejected_session_mismatch": 0,
         }
+        own_refs = set()
+        if session_scope == "session" and not reader_mode and externalized_refs is None:
+            # The chat's messages name its files, so they come first and other chats' files cannot use up the caps.
+            try:
+                own_refs = engine._store.externalized_refs_of_session(explicit_session_id)
+            except sqlite3.Error as exc:  # only the order depends on it
+                logger.warning("Could not read the chat's saved-output names: %s", exc)
         if externalized_refs is None or wide_payloads:
             discovered_refs = []
             try:
@@ -1767,7 +1774,8 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                     # by the cap), then capped below. Path.iterdir is never called here: from 3.13 it lists eagerly.
                     with os.scandir(storage_dir) as entries:
                         paths = [storage_dir / name for name in heapq.nlargest(
-                            _LCM_GREP_EXTERNALIZED_DISCOVERY_CAP + 1, (entry.name for entry in entries))]
+                            _LCM_GREP_EXTERNALIZED_DISCOVERY_CAP + 1, (entry.name for entry in entries),
+                            key=(lambda name: (name in own_refs, name)) if own_refs else None)]
                 else:
                     paths = storage_dir.iterdir()
                 for entries_seen, path in enumerate(paths, start=1):
@@ -1838,14 +1846,6 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
         else:
             candidate_refs = externalized_refs
         if wide_payloads:
-            own_refs = set()
-            if session_scope == "session" and not reader_mode and externalized_refs is None:
-                # The chat's messages name its files, so they are read first and other chats' files cannot use up the time.
-                try:
-                    own_refs = engine._store.externalized_refs_of_session(explicit_session_id)
-                except sqlite3.Error as exc:  # only the order depends on it
-                    logger.warning("Could not read the chat's saved-output names: %s", exc)
-
             def newest(ref):
                 try:
                     return (ref in own_refs, 1, ref, ref) if re.match(r"^\d{8}_\d{6}_", ref) else (
@@ -3037,11 +3037,11 @@ def _lcm_grep_add_saved_outputs(payload: dict[str, Any], args: dict[str, Any], *
         return not is_own_answer(engine._store.get(hit.get("store_id")) or {})
 
     messages = payload.get("results")
-    if "error" in payload or payload.get("message_search_error") or not isinstance(messages, list) or (
-        payload.get("retried") is None and any(map(is_evidence, messages))
-    ):
+    if "error" in payload or payload.get("message_search_error") or not isinstance(messages, list):
         return payload
     try:
+        if payload.get("retried") is None and any(map(is_evidence, messages)):
+            return payload
         found = json.loads(_lcm_grep_full_text({**args, "content_scope": "externalized", "_skip_own_answers": True}, **kwargs))
     except Exception as exc:  # the messages are the answer the person had before; a failed extra look must not cost it
         logger.warning("Saved-output search failed: %s", exc)

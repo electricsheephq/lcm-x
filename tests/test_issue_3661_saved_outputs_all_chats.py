@@ -296,3 +296,30 @@ def test_the_readers_text_does_not_name_hermes_rule():
     reader = next(tool for tool in mcp_reader.tool_definitions(set()) if tool["name"] == "lcm_grep")
     assert schemas.SAVED_OUTPUTS_DESCRIPTION in schemas.LCM_GREP["description"]
     assert schemas.SAVED_OUTPUTS_DESCRIPTION not in reader["description"]
+
+
+def test_naming_the_chat_reaches_its_files_behind_the_folder_cap(archive, monkeypatch):
+    ref, _ = archive.save("old", output(), created_at=1.0)
+    for index in range(4):
+        archive.save(f"newer-{index}", output("nothing"), name=f"20990101_00000{index}_x.json")
+    monkeypatch.setattr(tools, "_LCM_GREP_EXTERNALIZED_DISCOVERY_CAP", 2)
+    assert not payload_hits(grep(archive))
+    result = grep(archive, session_scope="session", session_id="old")
+    assert payload_hits(result)[0]["ref"] == ref and result["partial"]["reasons"] == ["discovery_cap"]
+
+
+def test_a_failing_look_at_a_tool_row_keeps_the_messages(archive, monkeypatch):
+    row = archive.store.append("another", {"role": "tool", "tool_name": "terminal", "content": f"exit 1: {ASK}",
+                                           "tool_call_id": "c1"})
+    archive.save("old", output())
+
+    def fail(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+    monkeypatch.setattr(archive.store, "get", fail)
+    assert [hit["store_id"] for hit in grep(archive)["results"]] == [row]
+
+
+def test_a_caller_cannot_set_the_private_switch(archive):
+    archive.store.append("another", {"role": "tool", "tool_name": "lcm_grep", "tool_call_id": "c1",
+                                     "content": json.dumps({"query": ASK, "results": ["x " * 7000]})})
+    assert payload_hits(grep(archive, content_scope="externalized", _skip_own_answers=True))
