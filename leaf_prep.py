@@ -469,6 +469,7 @@ class _LeafPrep:
         self._turns: dict[tuple[str, str], float] = {}
         self._compressing = 0
         self._changed: dict[tuple, bool] = {}  # chats whose file beside the database is behind the memory
+        self._unsaved: set[tuple] = set()  # those whose last save failed
         self._restored: set[tuple] = set()  # chats whose file this process has read
         self._job: Optional[_Job] = None  # the running job
         self._expected: list[tuple] = []  # chats that have looked for their file and are about to wait for a job
@@ -566,6 +567,7 @@ class _LeafPrep:
             self._generations[db_path] = self._generations.get(db_path, 0) + 1
             self._restored = {key for key in self._restored if key[0] != db_path}
             self._changed = {key: True for key in self._changed if key[0] != db_path}  # the files stay for the next start
+            self._unsaved = {key for key in self._unsaved if key[0] != db_path}
             for key in [key for key in self._jobs if key[0] == db_path]:
                 del self._jobs[key]
             for key in [key for key in self._cache if key[0] == db_path]:
@@ -817,10 +819,12 @@ class _LeafPrep:
                            for key in self._changed]
                 self._changed.clear()
             for key, leaves, merges in changed:
-                if not prep_file.save(*key, leaves, merges):
-                    with self._condition:  # it stays in the memory and is saved again, unless its engine has ended meanwhile
-                        if key in self._cache or key in self._merges:
-                            self._changed[key] = True
+                saved = prep_file.save(*key, leaves, merges, quiet=bool(self._unsaved))  # one warning for failures in a row
+                with self._condition:  # it stays in the memory and is saved again, unless its engine has ended meanwhile
+                    self._unsaved.discard(key)
+                    if not saved and (key in self._cache or key in self._merges):
+                        self._unsaved.add(key)
+                        self._changed[key] = True
 
     def forget(self, real_path: str) -> None:
         """Drop what is prepared for this database, in memory and on disk; no write that has begun brings it back."""
@@ -1557,17 +1561,23 @@ class _LeafPrep:
 
     def _make_room_locked(self, key: tuple) -> None:
         """Too many leaves for the process: the oldest chats leave the memory, not their files, and read them again at their
-        next turn or compaction. Not a chat whose file is behind the memory, or whose coming, waiting or running job counts on
-        what is there."""
-        busy = {key, *self._changed, *self._expected, *self._jobs, *([self._job.key] if self._job else [])}
+        next turn or compaction. Not a chat whose coming, waiting or running job counts on what is there, nor one whose file is
+        behind the memory; but if nobody else can go and its file can't be written, it is lost."""
+        busy = {key, *self._expected, *self._jobs, *([self._job.key] if self._job else [])}
         while sum(len(cached) for cached in self._cache.values()) > _LEAVES_PER_PROCESS:
-            oldest = next((chat for chat in self._cache if chat not in busy), None)
+            free = [chat for chat in self._cache if chat not in busy]
+            oldest = next((chat for chat in free if chat not in self._changed), None) or next(
+                (chat for chat in free if chat in self._unsaved), None)
             if oldest is None:
                 break
             self.counters["rejected_stale_evicted"] += len(self._cache.pop(oldest))
             if oldest in self._merge_recency:
                 self._drop_merge_state_locked(oldest)
-            self._restored.discard(oldest)
+            if oldest in self._unsaved:
+                self._unsaved.discard(oldest)
+                self._changed.pop(oldest, None)  # its old file is not read again: it holds what was used or refused
+            else:
+                self._restored.discard(oldest)
 
 
 @dataclass

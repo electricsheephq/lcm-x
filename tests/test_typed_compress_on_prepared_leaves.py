@@ -239,6 +239,24 @@ def test_at_most_one_merge_and_only_over_twice_the_target(quiet_chat, provider, 
         assert engine._summary_frontier_tokens() == block
 
 
+def test_an_earlier_refusal_is_not_reported_again(quiet_chat, caplog):
+    engine, view, _ = quiet_chat()
+    engine._last_condensation_suppressed_reason = "summary_result_rejected"  # by the pass before
+    _compress(engine, view, force=True)
+    assert engine._last_condensation_suppressed_reason == "" and "summary result rejected" not in caplog.text
+
+
+@pytest.mark.parametrize("prepared", [False, True])
+def test_an_earlier_refusal_is_not_reported_again_after_a_call(quiet_chat, caplog, prepared):
+    engine, view, events = quiet_chat(prepared=prepared, incremental_max_depth=3)
+    if prepared:
+        _keep_ready(engine, 1)
+    engine._last_condensation_suppressed_reason = "summary_result_rejected"
+    _compress(engine, view, force=True)
+    assert "leaf" in events
+    assert engine._last_condensation_suppressed_reason == "" and "summary result rejected" not in caplog.text
+
+
 @pytest.mark.parametrize("ends_first", [False, True])
 def test_the_short_lived_agent_of_a_typed_compress_finds_them(quiet_chat, ends_first):
     """Hermes gives a /compress in Telegram or Desktop an engine of its own for the same session."""
