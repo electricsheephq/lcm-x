@@ -386,7 +386,7 @@ def test_many_sessions_or_conversations_keep_the_old_way(tmp_path, monkeypatch, 
         store.close()
 
 
-@pytest.mark.parametrize("matches", [1_000, 1_001])
+@pytest.mark.parametrize("matches", [499, 500, 501])
 def test_a_word_in_few_messages_needs_no_list(tmp_path, monkeypatch, matches):
     """The rows of the matches are read then, so no walk over the sessions and no count of the range comes first."""
     store = _open(tmp_path / "few.db", monkeypatch, _varied(matches) + [
@@ -401,8 +401,8 @@ def test_a_word_in_few_messages_needs_no_list(tmp_path, monkeypatch, matches):
             store.connection.set_trace_callback(lambda sql: None if sql.startswith("--") else log.append(sql))
             store.search("alpha beta", limit=50, sort="relevance", **dates)
             store.connection.set_trace_callback(None)
-            assert any("RECURSIVE" in sql for sql in log) is (matches > 1_000)
-            assert len(log) == 2 or matches > 1_000
+            assert any("RECURSIVE" in sql for sql in log) is (matches > 500)
+            assert len(log) == 2 or matches > 500
     finally:
         store.close()
 

@@ -269,7 +269,7 @@ def _fetch_ranked_search_rows(conn: sqlite3.Connection, sql: str, args: list[Any
 
 _RANK_FIRST_KEYS = 20_000  # Best-ranked ids kept before any message row is read.
 _RANK_FIRST_RANGE_IDS = 100_000  # A larger range passes enough of the best ids without its own set.
-_RANK_FIRST_FEW_MATCHES = 1_000  # Up to here, reading the row of every match costs less than a list of the range.
+_RANK_FIRST_FEW_MATCHES = 500  # Up to here, reading the row of every match costs less than a list of the range.
 _RANK_FIRST_RANGE_SESSIONS = 10_000  # With more sessions, finding them all costs more than the range saves.
 
 
