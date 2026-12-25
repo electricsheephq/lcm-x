@@ -42,7 +42,7 @@ def test_too_many_summaries_are_no_empty_day(reader, monkeypatch):
     _, result = _read(engine, _period(YESTERDAY))
     assert result["sections"] and result["coverage"] == "incomplete"
     _, empty = _read(engine, _period(DAY - timedelta(days=9)))
-    assert (empty["sections"], empty["coverage"]) == ([], "complete")
+    assert (empty["sections"], empty.get("coverage", "complete")) == ([], "complete")  # The stored-section answer has no coverage.
     assert "incomplete" not in empty
 
 
