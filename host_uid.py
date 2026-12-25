@@ -374,12 +374,13 @@ class HostUidShadowMixin:
             return source
 
     def _host_uid_resolve(self, messages, identities=None, *, excluded=(), prefix_only=False, fetched=None,
-                          bound_uids=None, held=None, avoid=(), reowned=(), defer_tool_segments=False):
+                          bound_uids=None, held=None, avoid=(), reowned=(), defer_tool_segments=False, call_names=False):
         """Resolve durable occurrences and optionally report placeholder versions superseded by their source.
 
         The receipt replay and the session-id window's UID prefix and post-cursor resolves pass validated
         ``reowned`` IDs. Those rows must still belong to this session's lineage.
         Receipt replay defers the tool segment check until it combines UID and stamp matches.
+        ``call_names``: ``_host_uid_named``.
         """
         if not self._uid_recognition_enabled():
             return {}
@@ -400,7 +401,9 @@ class HostUidShadowMixin:
             conversation = {"", str(self._conversation_id or "")}
             owned = {sid: row for sid, row in fetched.items() if row and self._identity_anchor_owned(row, carry)
                      and (str(row.get("conversation_id") or "").strip() in conversation or sid in reowned)}
+            owner = 0  # the last row that is no result
             for idx, (uid, message) in enumerate(zip(uids, messages)):
+                owner = owner if message.get("role") == "tool" else idx
                 if _valid_uid(uid) and not message.get("_absorbed_message_uids"):
                     identity = (identities if identities is not None else messages)[idx]
                     if uid in engine:
@@ -418,7 +421,10 @@ class HostUidShadowMixin:
                         placeholder_versions[idx] = {sid: hit for sid, _ in candidates
                                                      if owned[sid].get("content") == _HERMES_PRUNED_TOOL_PLACEHOLDER}
                     if hit is None and candidates:
-                        hit = self._host_uid_bytes_match([sid for sid, _ in candidates], identity, owned, lossless=True)
+                        ids = [sid for sid, _ in candidates]
+                        hit = self._host_uid_bytes_match(
+                            ids, identity, self._host_uid_named(message, resolved.get(owner), {sid: owned[sid] for sid in ids})
+                            if call_names else owned, lossless=True)
                     if hit is None and avoid:
                         hit = next((sid for sid, kind in candidates if kind == "canonical" and sid in avoid
                                     and self._uid_placeholder_source(message, owned[sid])), None)
@@ -443,6 +449,15 @@ class HostUidShadowMixin:
         except Exception:
             logger.debug("LCM host UID recognition unavailable", exc_info=True)
             return {}
+
+    def _host_uid_named(self, message, call, rows) -> dict:
+        """#2886: ``rows`` ({store id: tool row}), a row stored without its tool's name with the name that the stored ``call``
+        gives it. Only where Hermes says the same name, and only for the look before the write in ``shadow`` mode, which compares
+        a message with its own row. Nothing is written: with a name in the store, a later call that comes under the same call id
+        after a compaction would be taken for this one by its text, and lost."""
+        name = message.get("tool_name") or message.get("name")
+        return {sid: {**row, "tool_name": name} if name and call and self._missing_tool_name_matches(
+            [call, row], 1, message.get("tool_call_id"), name) else row for sid, row in rows.items()}
 
     def _host_uid_restored(self, row, key, hermes_home=None):
         """A stored row's content or tool calls with their ingest placeholders restored."""
@@ -562,7 +577,7 @@ class HostUidShadowMixin:
             try:
                 # A joined call row is proven below: only then is its tool segment whole or not.
                 resolved = self._host_uid_resolve(messages, identities, reowned=self._reowned_receipt_store_ids(),
-                                                  defer_tool_segments=bool(joined))
+                                                  defer_tool_segments=bool(joined), call_names=mode == "shadow")
             finally:
                 _UID_RECOGNITION.reset(token)
             about = dict(rows)
