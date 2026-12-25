@@ -281,6 +281,7 @@ def _fetch_ranked_search_rows(conn: sqlite3.Connection, sql: str, args: list[Any
 
 _RANK_FIRST_KEYS = 20_000  # Best-ranked ids kept before any message row is read.
 _RANK_FIRST_RANGE_IDS = 100_000  # A larger range passes enough of the best ids without its own set.
+_RANK_FIRST_FEW_MATCHES = 1_000  # Up to here, finding the messages of a range can cost more than it saves.
 _RANK_FIRST_RANGE_SESSIONS = 10_000  # With more sessions, finding them all costs more than the range saves.
 
 
@@ -316,9 +317,70 @@ def _written_range_sql(
     return (sql, args) if size <= _RANK_FIRST_RANGE_IDS else None
 
 
+def _range_ids_sql(
+    conn: sqlite3.Connection, session_id: str | None, time_from: float | None, time_to: float | None, *,
+    event_time: bool, fts_table: str, match: str,
+) -> tuple[str, list[Any]] | None:
+    """Select every id that ``session_id`` and the dates can pass, from the time indexes alone.
+
+    A message's date is its ``observed_at``, or its ``timestamp`` when that is missing or not trusted. So one of the
+    two lies in the range. And when the ``timestamp`` counts, ``observed_at`` is not between 2000 and ``time_from``:
+    it is missing, older, or later than the write. That second list stays short on the day of an import.
+    The shorter one is taken. ``_written_range_sql`` answers for one session, for few matches, when both lists are too
+    long, and without idx_msg_conversation_observed, which the first host-stamped turn makes."""
+    dates = [date for date in (time_from, time_to) if date is not None]
+    if session_id is not None or not dates:
+        return _written_range_sql(conn, session_id, time_from)
+    try:  # It names both indexes, so without one of them it fails before it reads anything.
+        matches = conn.execute(
+            f"""SELECT count(*) FROM (SELECT 1 FROM {fts_table} WHERE {fts_table} MATCH ? LIMIT ?)
+                WHERE EXISTS (SELECT 1 FROM messages INDEXED BY idx_msg_conversation_observed)
+                  AND EXISTS (SELECT 1 FROM messages INDEXED BY idx_msg_session_ts)""",
+            (match, _RANK_FIRST_FEW_MATCHES + 1)).fetchone()[0]
+    except sqlite3.OperationalError as exc:
+        if not str(exc).startswith("no such index: "):
+            raise
+        return _written_range_sql(conn, session_id, time_from)
+    if matches <= _RANK_FIRST_FEW_MATCHES:
+        return _written_range_sql(conn, session_id, time_from)
+
+    def walk(name: str, column: str, index: str) -> str:
+        """Every value of ``column``, one index seek each; it ends with NULL."""
+        return f"""{name}(id) AS (SELECT min({column}) FROM messages INDEXED BY {index}
+            UNION ALL SELECT (SELECT min({column}) FROM messages INDEXED BY {index} WHERE {column} > {name}.id)
+            FROM {name} WHERE {name}.id IS NOT NULL)"""
+
+    def between(column: str) -> str:
+        return "".join(f" AND m.{column} {sign} ?" for sign, date in ((">=", time_from), ("<=", time_to)) if date is not None)
+
+    talks = walk("talks", "conversation_id", "idx_msg_conversation_observed")
+    sessions = walk("sessions", "session_id", "idx_msg_session_ts")
+    # IS: the NULL at the end of the walk stands for the messages without a conversation.
+    sent = """SELECT m.store_id FROM talks CROSS JOIN messages m INDEXED BY idx_msg_conversation_observed
+        WHERE m.conversation_id IS talks.id"""
+    lists: list[tuple[str, list[Any]]] = [(
+        f"""WITH RECURSIVE {talks}, {sessions} {sent}{between("observed_at")}
+            UNION ALL SELECT m.store_id FROM sessions CROSS JOIN messages m INDEXED BY idx_msg_session_ts
+            WHERE m.session_id = sessions.id{between("timestamp")}""", [*dates, *dates])]
+    if event_time and time_from is not None:
+        lists.append((
+            f"""WITH RECURSIVE {talks} {sent} AND m.observed_at IS NULL
+                UNION ALL {sent} AND m.observed_at < {_EVENT_TIME_FLOOR} UNION ALL {sent} AND m.observed_at >= ?""", [time_from]))
+    walked = max(conn.execute(
+        f"""WITH RECURSIVE {talks}, {sessions} SELECT (SELECT count(id) FROM (SELECT id FROM talks LIMIT ?)),
+            (SELECT count(id) FROM (SELECT id FROM sessions LIMIT ?))""", [_RANK_FIRST_RANGE_SESSIONS + 1] * 2).fetchone())
+    best, longest = None, _RANK_FIRST_RANGE_IDS
+    for sql, args in lists if walked <= _RANK_FIRST_RANGE_SESSIONS else ():
+        size = conn.execute(f"SELECT count(*) FROM (SELECT 1 FROM ({sql}) LIMIT ?)", [*args, longest + 1]).fetchone()[0]
+        if size <= longest:
+            best, longest = (sql, args), size - 1
+    return best or _written_range_sql(conn, session_id, time_from)
+
+
 def _fetch_rank_first_rows(
     conn: sqlite3.Connection, *, fts_table: str, match: str, session_id: str | None, time_from: float | None,
-    filters: list[str], filter_args: list[Any], page_sql: str, limit: int, fetch_limit: int, max_rank_bonus: float,
+    time_to: float | None, event_time: bool, filters: list[str], filter_args: list[Any], page_sql: str,
+    limit: int, fetch_limit: int, max_rank_bonus: float,
 ) -> list[list[Any]] | None:
     """Rank a relevance search inside the words index, and read message rows only for the best ids.
 
@@ -328,7 +390,7 @@ def _fetch_rank_first_rows(
     One statement, so ranks, filters and texts come from one snapshot."""
     where = " AND ".join(filters) or "1"
     try:
-        written = _written_range_sql(conn, session_id, time_from)
+        written = _range_ids_sql(conn, session_id, time_from, time_to, event_time=event_time, fts_table=fts_table, match=match)
         written_sql, written_args = written or ("SELECT NULL AS store_id", [])
         # The bounds let FTS5 seek; ``+`` keeps the exact set and the order out of its own query plan.
         in_range = "" if written is None else """
@@ -3598,6 +3660,7 @@ class MessageStore:
                 if offset == 0 and _memory is None and normalize_search_sort(sort) == "relevance":
                     rows = _fetch_rank_first_rows(
                         self._conn, fts_table=fts_table, match=safe_query, session_id=session_id, time_from=time_from,
+                        time_to=time_to, event_time=self._event_time_dates and has_observed_at,
                         filters=where[1:], filter_args=args[1:], page_sql=page_sql, limit=limit, fetch_limit=fetch_limit,
                         # A little more than the bonus: the adjusted ranks below are rounded.
                         max_rank_bonus=max_rank_bonus + 1e-9 if apply_directness_adjustment else 0.0,
