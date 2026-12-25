@@ -44,7 +44,7 @@ from .rollup_periods import (
 from .retrieval_core import incomplete_sentence, lead_with_incomplete
 from .rollup_store import RollupStore
 from .sqlite_util import _sqlite_savepoint, _temporary_sqlite_busy_timeout
-from .store import _message_event_time_sql
+from .store import _EVENT_TIME_LATE_TOLERANCE_S, _message_event_time_sql
 
 if TYPE_CHECKING:
     from .engine import LCMEngine
@@ -961,6 +961,7 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
     floor = False
     failure = None
     legacy_bytes = None
+    others = None
     lock = engine._dag._db_lock
     if not lock.acquire(timeout=max(0, deadline - monotonic())):
         return _unread_recent(window, now, newest, count, requested_limit, limit, "contention")
@@ -1049,6 +1050,8 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                             day for day in days if day.has_content or day.raw.proof == "exact"
                         )
                     failure = "deadline"
+                if not require_summary_leads:
+                    others = _read_other_chats(conn, engine, window, now, family, event_time_dates)
             finally:
                 if owns_transaction and conn.in_transaction:
                     conn.rollback()
@@ -1058,7 +1061,8 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
         if floor:
             payload = legacy_bytes
         else:
-            result = _composed_response(window, now, days, newest, count, requested_limit, limit, failure)
+            result = _composed_response(window, now, days, newest, count, requested_limit, limit, failure,
+                                        other_days=others.days if others else ())
             if mismatch:
                 result["fallback_reason"] = "time_zone"
             if sections is None:
@@ -1072,6 +1076,7 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                     break
             if payload == legacy_bytes and "incomplete" in result:
                 payload = _lead_legacy(legacy_bytes, result["incomplete"])
+        payload = _add_other_chats(payload, others)
     except Exception as exc:
         logger.debug("LCM recent snapshot or composition failed", exc_info=True)
         if legacy_bytes is not None:
@@ -1132,7 +1137,7 @@ def _lead_legacy(payload, sentence):
     return _encode_recent(result)
 
 
-def _composed_response(window, now, days, newest, count, requested_limit, limit, failure):
+def _composed_response(window, now, days, newest, count, requested_limit, limit, failure, *, other_days=()):
     empty_ranges, unknown_ranges = [], []
     reasons = []
     unvisited = 0 if failure == "contention" else count - min(count, MAX_DAY_PROBES)
@@ -1158,6 +1163,8 @@ def _composed_response(window, now, days, newest, count, requested_limit, limit,
         if proof != "exact" and proof not in reasons and not empty_guard_cut:
             reasons.append(proof)
         if not has_content and proof == "exact":
+            if when in other_days:
+                continue
             if when != window.calendar.day(now) and (day.start, day.end) != window.calendar.bounds("day", when):
                 continue
             if empty_ranges and empty_ranges[-1]["end"] == (when - _DAY).isoformat():
@@ -1616,3 +1623,189 @@ def _fit_recent(result, sections, now, limit, legacy_sections, scope, legacy_byt
     _section_metadata(result, fields, total, truncated)
     payload = _encode_recent(result)
     return payload if len(payload) <= cap else legacy_bytes
+
+
+# The other chats of the same person (#3280): find them, decide who may see them, add them to the answer.
+_LOCAL_PLATFORMS = frozenset({"cli", "desktop", "tui", "acp", "local", "gui"})
+_HELPER_PLATFORMS = frozenset({"cron", "subagent"})
+_HELPER_IDS = ("cron_", "bg_", "lcm-sidecar:")
+_SHARED_DIRECT_PLATFORMS = frozenset({"matrix", "ntfy", "raft", "a2a"})  # Their "dm" key can hold more people.
+_SENDER = "CASE sender_source WHEN 'gateway_principal' THEN sender_id END"
+_NAMED_CHATS = 10
+_NOTE_ROOM, _OTHER_ROOM, _CHAT_ROOM = 800, 2000, 800  # Characters. A full answer gives up _OTHER_ROOM of its own text.
+
+
+class _OtherChats:
+    def __init__(self):
+        self.owner, self.search, self.cut = "of this person", "", False
+        self.chats, self.unclear, self.days = [], [], set()
+
+
+def _chat_kind(conversation, platform):
+    """local, direct (one person) or group; empty when neither the conversation key nor the platform says it."""
+    key = str(conversation or "").split(":")
+    if key[0] != "agent" or len(key) < 4:
+        return "local" if platform in _LOCAL_PLATFORMS else ""
+    if key[2] in _LOCAL_PLATFORMS:
+        return "local" if key[3] == "dm" else "group"
+    # A Slack group message is keyed "dm" too, but only the channel id of a direct chat starts with D.
+    alone = any(part[:1] == "D" for part in key[4:6]) if key[2] == "slack" else key[2] not in _SHARED_DIRECT_PLATFORMS
+    return "direct" if key[3] == "dm" and len(key) > 4 and alone else "group"
+
+
+def _recorded_senders(conn, conversation):
+    return {row[0] for row in conn.execute(
+        f"SELECT DISTINCT {_SENDER} FROM (SELECT sender_id, sender_source FROM messages WHERE conversation_id = ? "
+        "ORDER BY session_id DESC, store_id DESC LIMIT 200)", (conversation,))} - {None}
+
+
+def _every(column, index):
+    """Every value of an indexed column, one seek each instead of a scan. It ends with NULL."""
+    return f"""WITH RECURSIVE every(id) AS (SELECT min({column}) FROM messages INDEXED BY {index}
+        UNION ALL SELECT (SELECT min({column}) FROM messages INDEXED BY {index} WHERE {column} > every.id)
+        FROM every WHERE every.id IS NOT NULL) """
+
+
+def _one_person_store(conn):
+    """Whether every messenger chat in the store is a direct chat with the same recorded sender."""
+    senders = set()
+    for conversation, session, platform in conn.execute(
+        _every("conversation_id", "idx_msg_conversation_session") + "SELECT every.id, session_id, source FROM every JOIN "
+        "messages ON store_id = (SELECT store_id FROM messages WHERE conversation_id IS every.id LIMIT 1)",
+    ).fetchall():
+        kind = _chat_kind(conversation, platform) if conversation else ""
+        if kind == "local" or platform in _HELPER_PLATFORMS or session.startswith(_HELPER_IDS):
+            continue
+        found = _recorded_senders(conn, conversation) if kind == "direct" else ()
+        senders.update(found)
+        if not found or len(senders) > 1:
+            return False
+    return True
+
+
+def _may_see(conn, viewer, session, rows, one_person):
+    """True, False, or None when the store does not say whose chat it is. When in doubt, a chat is not shown."""
+    conversation, kind, sender = viewer
+    kinds = {_chat_kind(*row[:2]) for row in rows}
+    own = conversation.split(":")
+    if own[0] == "agent" and any(key[0] == "agent" and key[1] != own[1] for key in (str(row[0]).split(":") for row in rows)):
+        return False  # Another Hermes profile in the same store.
+    if kind == "local" and kinds == {"local"}:
+        return True
+    if sender and conn.execute(f"SELECT 1 FROM messages WHERE session_id = ? AND {_SENDER} = ? LIMIT 1",
+                               (session, sender)).fetchone():
+        return True
+    if not conn.execute("SELECT 1 FROM messages WHERE session_id = ? AND conversation_id IS NOT ? LIMIT 1",
+                        (session, conversation)).fetchone():
+        return True
+    if kind == "local" or (sender and kinds <= {"local", ""}):
+        return True if "" not in kinds and one_person() else None
+    return False
+
+
+def _other_sessions(conn, lo, hi, late):
+    """(session, end of its write times) for sessions with messages of the window, newest first."""
+    found = {row[0]: (row[1], hi) for row in conn.execute(
+        _every("session_id", "idx_msg_session_ts") + "SELECT * FROM (SELECT id, (SELECT max(timestamp) FROM messages INDEXED BY "
+        "idx_msg_session_ts WHERE session_id = every.id AND timestamp >= ? AND timestamp < ?) AS last FROM every) "
+        "WHERE last IS NOT NULL", (lo, hi))}
+    if late and has_event_time_index(conn):  # Messages of the window that were stored after it, such as imported ones.
+        found.update((row[0], (row[1], float("inf"))) for row in conn.execute(
+            _every("conversation_id", "idx_msg_conversation_observed") + "SELECT session_id, max(observed_at) FROM every CROSS JOIN "
+            "messages INDEXED BY idx_msg_conversation_observed WHERE conversation_id IS every.id AND observed_at >= ? "
+            "AND observed_at < ? AND timestamp >= ? GROUP BY session_id", (lo, hi, hi)))
+    return [(session, end) for session, (_, end) in sorted(found.items(), key=lambda item: item[1][0], reverse=True)]
+
+
+def _read_other_chats(conn, engine, window, now, family, event_time_dates):
+    """The chats with messages in the window that the running chat may see, or None when it is no person's chat."""
+    conn = _RecentDayQueries(conn, monotonic() + _READ_SECONDS)
+    others, calendar = _OtherChats(), window.calendar
+    scope, conversation = str(engine.current_session_id or ""), str(getattr(engine, "current_conversation_id", None) or "")
+    kind = "" if scope.startswith(_HELPER_IDS) else _chat_kind(conversation, getattr(engine, "current_session_platform", ""))
+    lo, hi = window.start.timestamp(), min(window.end, now).timestamp()
+    if not kind or lo >= hi:
+        return None
+    event = _message_event_time_sql(enabled=event_time_dates)
+    where = ("FROM messages INDEXED BY idx_msg_session_ts WHERE session_id = ? AND timestamp >= ? AND timestamp < ? "
+             f"AND {event} >= ? AND {event} < ?")
+    try:
+        senders = _recorded_senders(conn, conversation) if kind == "direct" else ()
+        viewer = conversation, kind, next(iter(senders)) if len(senders) == 1 else None
+        one_person = lru_cache(None)(lambda: _one_person_store(conn))
+        if kind == "local":
+            others.search = (" If the person agrees, search them with lcm_grep: query=words to look for, session_scope='all', "
+                             f"time_from='{_recent_iso(window.start)}', time_to='{_recent_iso(window.end)}'.")
+        elif not viewer[2]:
+            others.owner = "of this same conversation"
+        running = {scope, *_snapshot_raw_sessions(conn, family[:1], engine)[0]}
+        for session, end in _other_sessions(conn, lo, hi, event_time_dates and window.end <= now):
+            params = (session, lo - _EVENT_TIME_LATE_TOLERANCE_S, end, lo, hi)
+            # Every time zone starts its days on a quarter hour.
+            rows = [] if session in running or session.startswith(_HELPER_IDS) else conn.execute(
+                f"SELECT conversation_id, source, COUNT(*), MIN({event}), MAX({event}) {where} "
+                f"GROUP BY 1, 2, CAST({event} / 900 AS INTEGER)", params).fetchall()
+            platforms = {str(row[1] or "") for row in rows}
+            if not rows or not _HELPER_PLATFORMS.isdisjoint(platforms) or _optional_select(
+                conn, "SELECT 1 FROM session_lineage WHERE child_session_id = ? AND child_role IS NOT 'fork'", (session,),
+            ) or any(engine._session_id_matches_lcm_bypass_filters(session, platform=platform) for platform in platforms):
+                continue
+            seen = _may_see(conn, viewer, session, rows, one_person)
+            if seen is False:
+                continue
+            days, count = {calendar.day(row[3]) for row in rows}, sum(row[2] for row in rows)
+            others.days |= days
+            if seen is None:
+                others.unclear.append(count)
+                continue
+            first, last = min(row[3] for row in rows), max(row[4] for row in rows)
+            others.chats.append({
+                "platform": " and ".join(sorted(platforms)), "start": _span_timestamp(int(first)),
+                "end": _span_timestamp(int(last)), "messages": count, "load_rest": [{
+                    "tool": "lcm_load_session", "session_id": session, "time_from": floor(first), "time_to": ceil(last)}]})
+    except (_RecentQueryDeadline, sqlite3.Error, AttributeError):
+        logger.debug("LCM recent read of the other chats was cut off", exc_info=True)
+        others.cut = True
+    return others
+
+
+def _other_chats_note(others, named, unlisted):
+    def chats(counts):
+        return f"{len(counts)} other chat{'s' * (len(counts) != 1)} ({sum(counts)} message{'s' * (sum(counts) != 1)})"
+
+    counts = [chat["messages"] for chat in others.chats]
+    note = f"This window also has {chats(counts)} {others.owner}, newest first in other_chats." if counts else ""
+    if named:
+        note += f" Call the tool in load_rest to read {'it' if named == 1 else 'them'}."
+    if unlisted:
+        note += f" {unlisted} more did not fit" + (": ask for fewer days." if len(others.days) > 1 else ".")
+    if others.unclear:
+        note += (f" Not listed: {chats(others.unclear)}, because the store does not say whose {'it is' if len(others.unclear) == 1 else 'they are'}."
+                 + others.search)
+    if others.cut:
+        note += " Not every other chat was read: ask once more, or for fewer days."
+    return note.strip()
+
+
+def _add_other_chats(payload, others):
+    if others is None or not (others.chats or others.unclear or others.cut):
+        return payload
+    result = json.loads(payload)
+    wanted = min(_OTHER_ROOM, _NOTE_ROOM + _CHAT_ROOM * len(others.chats))
+    for section in reversed(result["sections"]):
+        excess = len(_encode_recent(result)) + wanted - result["char_limit"]
+        if excess > 0 and section["content"]:
+            section.update(content=section["content"][:-excess], content_truncated=True)
+            result["truncated"] = True
+    room = result["char_limit"] - len(_encode_recent(result)) - _NOTE_ROOM
+    entries = others.chats[:_NAMED_CHATS]
+    while entries and len(_encode_recent(entries)) > room:
+        entries.pop()
+    named, unlisted = len(entries), len(others.chats) - len(entries)
+    if "coverage" in result and (named or unlisted or others.unclear or others.cut):
+        result["coverage"] = "incomplete"
+        result["incomplete_reasons"].append("other_chats")
+    first = {"incomplete": result.pop("incomplete")} if "incomplete" in result else {}
+    result = {**first, "other_chats_note": _other_chats_note(others, named, unlisted), **result, "other_chats": entries}
+    answer = _encode_recent(result)
+    return answer if len(answer) <= result["char_limit"] else payload

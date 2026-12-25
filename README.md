@@ -1234,7 +1234,7 @@ Default scopes in Hermes (all reads stay within this profile's local LCM store):
 |------|---------------|
 | `lcm_grep` | Active session and its delegated descendants; `session_scope='all'` or `'session'` opts into broader archive search. |
 | `lcm_recall` | All conversations and all time; the current conversation gets a soft ranking boost, not a scope restriction. |
-| `lcm_recent` | Active conversation; leaf fallback includes its last-finalized session. |
+| `lcm_recent` | Active conversation and its last-finalized session, and the names of the same person's other chats of the window. A group sees only its own earlier sessions. |
 | `lcm_load_session` | Requires an explicit `session_id`; no implicit scope. |
 | `lcm_describe` | Current-session DAG or payload; explicit `session_id` selects another DAG. |
 | `lcm_expand` | Current-session node or payload; explicit `session_id` selects another session, while `store_id` works across sessions. |

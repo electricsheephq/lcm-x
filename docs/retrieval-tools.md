@@ -44,7 +44,7 @@ tool, even when its flag is enabled. The manifest retains all 16 declarations.
 | `lcm_compile_evidence` | Turn one bounded semantic proposal into an exact-source-grounded evidence brief. The proposal may name facets and operands, but product code validates refs, quotes, spans, entities, dates, values, units, distinct keys, roles, and sources; finite coverage is never accepted from the proposal alone. |
 | `lcm_evidence_pack` | Build a bounded, same-`lcm.db` packet from baseline exact refs. It resolves only unique quote spans inside declared windows, validates facets and occurrence time, deduplicates refs, and may emit an immutable canonical computation trace. It returns no prose and never accepts caller-asserted open-cardinality completeness as proof. |
 | `lcm_retrieve` | With `LCM_ADAPTIVE_RETRIEVAL_ENABLED=true`, coordinate one bounded retrieval episode inside the existing answerer turn. Named evidence requirements close only against exact observed refs; at most three calls to `lcm_recall`, `lcm_recent`, `lcm_query_state`, `lcm_load_session`, or `lcm_expand` are allowed. Warm reuse validates exact positive dependencies and the corpus coverage watermark. Final prose is never cached. |
-| `lcm_recent` | Read recent UTC days from ready rollups, summaries, and uncovered-message handles. |
+| `lcm_recent` | Read recent UTC days from ready rollups, summaries, and uncovered-message handles, and name the person's other chats of those days. |
 | `lcm_load_session` | Load one ordered raw-message transcript page for an explicit `session_id`. This is not search: it returns raw rows in `store_id` order, bounded by `limit`, with per-message content bounded by `max_content_chars`, and continues with `after_store_id` from `next_cursor`. Set `include_exact_ref=true` when rows will feed exact citation or computation; the default response stays byte-compatible. |
 | `lcm_describe` | Inspect the current-session DAG by default, or pass `session_id` to inspect a known node/DAG in another LCM session; a node must belong to the requested session. Previews an `externalized_ref` without loading full content; `externalized_ref` reads a payload of the current session or of a session it replaced at a compression-boundary rotation, and cannot be combined with `session_id`. |
 | `lcm_expand` | Recover source messages, child summaries, or externalized payloads with pagination. `node_id` lookup defaults to the current session; cross-session DAG expansion requires a matching explicit `session_id` (also accepted with `externalized_ref`, rejected with `store_id`). Use `store_id` to fetch a single raw message regardless of session, suitable for drilling into a cross-session `lcm_grep` result; in `store_id` mode, `include_exact_ref=true` adds the exact returned slice without changing default bytes. `externalized_ref` reads a payload of the current or explicitly requested session, or of a session it replaced at a compression-boundary rotation. Cross-session `store_id` rows referencing a payload carry `externalized_expand_hint` with the exact call. |
@@ -802,6 +802,26 @@ Complete legacy answers
 keep their original bytes. A composed answer also carries, unchanged, every rollup
 section the legacy answer returned (fields `kind`, `period_kind`, `period_start`)
 unless it serves the same rollup itself.
+
+#### Other chats of the same person
+
+When chats besides the running one hold messages of the window, the answer starts with `other_chats_note`,
+which says how many chats and messages. `other_chats` lists them, newest first, each with `platform`, `start`,
+`end`, `messages` and a `load_rest` call that reads it. Such a day is not in `empty_ranges`. `coverage` is
+`incomplete`, with the reason `other_chats`, while a chat stands there without content, does not fit, or was not read.
+
+Whose chats count:
+
+- From a group, a channel or a thread: earlier sessions of that same conversation only.
+- From a direct chat of a messenger: sessions in which the same recorded sender wrote. If no sender is
+  recorded, or more than one is: the same conversation only.
+- From a local chat (command line, Desktop): the other local chats of the store.
+- Between messenger and local chats only when every messenger chat of the store is a direct chat with one
+  and the same recorded sender.
+
+Scheduled jobs, subagents, `/background` runs, other Hermes profiles and sessions on the ignore or stateless
+lists never count. When the store does not say whether a chat belongs to this person, `other_chats_note` gives
+only its number and its message count.
 
 ```json
 {"period": "today"}

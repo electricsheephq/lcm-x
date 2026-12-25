@@ -237,6 +237,26 @@ A sampled count is a lower bound. For exact raw-message windows, use `lcm_grep` 
 explicit `time_from` and `time_to`. With local days enabled, pass the same
 plain date for both bounds to search the whole day.
 
+#### Other chats of the same person
+
+When chats besides the running one hold messages of the window, the answer starts with `other_chats_note`,
+which says how many chats and messages. `other_chats` lists them, newest first, each with `platform`, `start`,
+`end`, `messages` and a `load_rest` call that reads it. Such a day is not in `empty_ranges`. `coverage` is
+`incomplete`, with the reason `other_chats`, while a chat stands there without content, does not fit, or was not read.
+
+Whose chats count:
+
+- From a group, a channel or a thread: earlier sessions of that same conversation only.
+- From a direct chat of a messenger: sessions in which the same recorded sender wrote. If no sender is
+  recorded, or more than one is: the same conversation only.
+- From a local chat (command line, Desktop): the other local chats of the store.
+- Between messenger and local chats only when every messenger chat of the store is a direct chat with one
+  and the same recorded sender.
+
+Scheduled jobs, subagents, `/background` runs, other Hermes profiles and sessions on the ignore or stateless
+lists never count. When the store does not say whether a chat belongs to this person, `other_chats_note` gives
+only its number and its message count.
+
 ## Exact evidence and computation
 
 ### `lcm_compile_evidence`

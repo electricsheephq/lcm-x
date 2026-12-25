@@ -164,6 +164,8 @@ def test_recent_bytes(engine, monkeypatch, live, event_time_dates):
     monkeypatch.setattr(recent, "datetime", FrozenDateTime)
     monkeypatch.setattr(recent, "parse_recent_period", lambda period, **_: parse_period(period, now=NOW))
     monkeypatch.setattr(recent, "monotonic", lambda: 0.0)
+    # The digests pin what the running chat gets; the other session of this store is named beside it (#3280).
+    monkeypatch.setattr(recent, "_read_other_chats", lambda *args: None)
     responses = [tools.lcm_recent({"period": period}, engine=engine) for period in PERIODS]
     assert all("error" not in json.loads(raw) for raw in responses), responses
     expected = {

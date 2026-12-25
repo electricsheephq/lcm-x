@@ -959,6 +959,7 @@ LCM_RECENT = {
         "Coverage reports probe completeness, and ranges identify verified empty days or days without a "
         "coverage result. When uncovered.load_rest is present, call the named tool with those values, "
         "and follow next_cursor, to read the rest. "
+        "other_chats are the person's other chats of the period: read one with its load_rest. "
         "If the answer has `incomplete`, some days were not read: ask once more, or for fewer days. "
         "If it is cut off again, tell the person which days are missing."
     ),
