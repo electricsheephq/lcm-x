@@ -275,11 +275,13 @@ On 137 messages that ask for no time, 274 answers with the sentence stayed withi
 harmful answers that were set beforehand, against 274 without it; that was in UTC days and with `look`.
 
 `lcm_recent` knows what was said and done on a day, not what is planned for it. Asked "what's on today?" and the like, the
-agent named the plan in 23 of 42 answers with the sentence and in 21 of 42 without it. Once the plan was out of view, it
-missed it mostly in both: 10 and 7 of 28 named it.
+agent named the plan in 23 of 42 answers with the sentence and in 21 of 42 without it. It said that nothing is planned,
+without naming the plan, in 6 answers with the sentence and in 2 without. Once the plan was out of view, both mostly
+missed it: 10 and 7 of 28 named it, too few to judge the sentence there.
 
-In a new chat `lcm_recent` finds nothing of earlier chats, with or without the sentence; the measurements were made in one
-chat that runs on. Real chats and other models haven't been measured. A local day is the day of the time zone that the store has
+All of this was measured in one chat that runs on, and the 36 questions and the plans come from made-up months that had
+been used in earlier tests. In a new chat `lcm_recent` finds nothing of earlier chats, except after `/new` in the same
+messenger conversation the one before it. Real chats and other models haven't been measured. A local day is the day of the time zone that the store has
 noted: Hermes' `timezone`, otherwise the machine's. On a server in another zone it is the server's.
 
 It is left out when `LCM_DISABLED_TOOLS` names `lcm_recent`. A chat keeps the text it began with until Hermes builds
