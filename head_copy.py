@@ -56,7 +56,7 @@ def _head_copy_candidate(row) -> bool:
     )
 
 
-def _verify_marked_head_copy(conn, row, *, load_coverage=None) -> tuple[int, int | None, list[int]] | None:
+def _verify_marked_head_copy(conn, row, *, load_coverage=None, find_original=True) -> tuple[int, int | None, list[int]] | None:
     content = row["content"]
     session_id = row["session_id"]
 
@@ -92,7 +92,7 @@ def _verify_marked_head_copy(conn, row, *, load_coverage=None) -> tuple[int, int
     end, node_ids = verify_summary_prefix(content, get_node, owns_node)
     if end is None:
         return None
-    if end == len(content):
+    if end == len(content) or not find_original:
         return end, None, node_ids
     suffix = content[end:]
     for separator in ("\n\n---\n\n", "\n\n"):
@@ -166,7 +166,7 @@ def _recorded_carrier_emission(conn, row):
         return False
 
 
-def known_head_copy_parts(conn, row, *, load_coverage=None) -> tuple[int, int | None, list[int]] | None:
+def known_head_copy_parts(conn, row, *, load_coverage=None, find_original=True) -> tuple[int, int | None, list[int]] | None:
     """Prove a stored copy and return its prefix end, optional original row id and node ids."""
     if conn is None or not _head_copy_candidate(row):
         return None
@@ -175,7 +175,7 @@ def known_head_copy_parts(conn, row, *, load_coverage=None) -> tuple[int, int | 
     )
     if relation is None or relation.fetchone() is None:
         return None
-    return _verify_marked_head_copy(conn, row, load_coverage=load_coverage)
+    return _verify_marked_head_copy(conn, row, load_coverage=load_coverage, find_original=find_original)
 
 
 def is_known_head_copy(conn, row, *, load_coverage=None) -> bool:
@@ -217,6 +217,20 @@ def known_head_copy_ids(conn, session_id=None, *, store_ids=None) -> set[int]:
     columns = [column[0] for column in candidates.description]
     return {row["store_id"] for raw in candidates if _head_copy_candidate(row := dict(zip(columns, raw)))
             and _verify_marked_head_copy(conn, row)}
+
+
+def text_behind_head(conn, row) -> str | None:
+    """Return what stands behind the verified summary head of a marked row, "" for a head alone, else None.
+
+    Only the nodes the head names are read. Unlike ``known_head_copy_parts`` it neither searches the
+    session for the original message nor claims that there is one.
+    """
+    parts = known_head_copy_parts(conn, row, find_original=False)
+    if parts is None:
+        return None
+    suffix = row["content"][parts[0]:]
+    separator = next((part for part in ("\n\n---\n\n", "\n\n") if suffix.startswith(part)), "")
+    return suffix.removeprefix(separator) if separator or not suffix else None
 
 
 def exclude_head_copies(where, args, copies, column="store_id"):

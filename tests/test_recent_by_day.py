@@ -211,6 +211,8 @@ def test_sparse_week_rollup_keeps_uncovered_tail_and_empty_days(reader, monkeypa
     ]
     assert result["unknown_ranges"] == []
     assert _read(engine, period, limit=1)[0] == _legacy(engine, period, limit=1)
+    monkeypatch.setattr(recent, "_recent_read_messages", lambda *_: None)
+    payload, _ = _read(engine, period)
     monkeypatch.setattr(tools, "_LCM_RECENT_MAX_RESPONSE_CHARS", len(payload) - 100)
     assert _read(engine, period)[0] == _legacy(engine, period)
 
@@ -906,9 +908,13 @@ def test_alternating_ranges_and_long_session_leads_fit_cap(reader):
     assert result["returned_sections"] > 0
 
 
-def test_omitted_raw_handles_set_truncated(reader):
+def test_omitted_raw_handles_set_truncated(reader, monkeypatch):
     engine, _ = reader
     _raw_batch(engine, DAY, 4)
+    _, result = _read(engine, "today")
+    assert result["sections"][0]["omitted"] == 0  # Their words stand in the answer.
+    assert not result["truncated"]
+    monkeypatch.setattr(recent, "_recent_read_messages", lambda *_: None)
     _, result = _read(engine, "today")
     assert result["sections"][0]["omitted"] == 1
     assert result["truncated"]
