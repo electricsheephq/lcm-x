@@ -26,11 +26,11 @@ A patch release on `release/v0.34.0`. Three fixes; no setting, default, table or
   chat is next compacted. A message sent after a compaction and before your next message can be stored twice too. After going back to
   v0.34.2, sent messages still in the list are stored a second time. Two messages sent in a row with no reply or tool call beside
   them are still stored only at the next restart, as before.
-- Fix: the agent no longer loses its whole summary when one line of it says "confirm shutdown", "confirm reboot" or one of
-  nine similar phrases, or part of it when it quotes a `<memory-context>` tag or the first line of Hermes' task list. Hermes
-  removes such text from user messages, and the summary message is one. It also stopped using prepared summaries in these chats.
-  The summary message now shows "confirm-shutdown (expired: ask again)" and `<memory context>`; the stored summary is
-  unchanged (#3854, for #3890).
+- Fix: the agent no longer loses its whole summary when it contains one of eleven confirmation phrases of Hermes (the word "confirm"
+  directly followed by "shutdown" is one), or part of it when it quotes Hermes' memory tag, its memory note or the first line of its task
+  list. Hermes removes such text from user messages, and the summary message is one. LCM-X also stopped using prepared summaries in these
+  chats. The summary message now shows these words in another form, for example "confirm-shutdown (expired: ask again)"; the stored
+  summary is unchanged (#3854, for #3890).
 
 ## v0.34.2 (long chats: a compaction no longer reads the whole chat again and again)
 
