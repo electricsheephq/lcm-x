@@ -148,6 +148,15 @@ class ForegroundEstimates:
         """max(5 s, p90 of the last finalize walls), at most 20 s."""
         return min(20.0, max(5.0, _p90(self.finalize, 0.0)))
 
+    def copy(self) -> ForegroundEstimates:
+        """The same numbers, which go their own way from here on."""
+        new = ForegroundEstimates()
+        vars(new).update(vars(self), calls=dict(self.calls), finalize=list(self.finalize), leaf_seconds_per_token={
+            route: list(rates) for route, rates in dict(self.leaf_seconds_per_token).items()})
+        if self.merges_waiting is not None:
+            new.merges_waiting = dict(self.merges_waiting)
+        return new
+
 
 # Hermes lets the agent of an idle chat go after an hour, and its next message gets a new engine. An engine that starts
 # without the pace of a slow model spends its first pass on a merge that can't finish; with an hour between the messages
@@ -158,12 +167,12 @@ _kept_estimates_lock = threading.Lock()
 
 
 def kept_estimates(chat: str, route: tuple, own: ForegroundEstimates) -> ForegroundEstimates:
-    """The estimates of ``chat`` on ``route``: those that an engine left here, else the engine's ``own``, unless they
-    belong to another route."""
+    """The estimates of ``chat`` on ``route``: those that an engine left here, else the engine's ``own``. When those
+    belong to another chat already, this one starts with a copy; when they belong to another route, with nothing."""
     with _kept_estimates_lock:
         found = _kept_estimates.get((chat, route))
         if found is None:
-            found = own if own.route in (None, route) else ForegroundEstimates()
+            found = own if own.route is None else own.copy() if own.route == route else ForegroundEstimates()
             found.route = route
         _kept_estimates[chat, route] = found
         _kept_estimates.move_to_end((chat, route))

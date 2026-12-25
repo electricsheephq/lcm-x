@@ -5,6 +5,7 @@ so a merge went first with 85 seconds and was cut, the route counted as silent, 
 pass, because the next engine did not know it either. The provider here only moves a fake clock.
 """
 
+import copy
 from pathlib import Path
 
 import pytest
@@ -84,13 +85,28 @@ def test_another_chat_of_the_store_is_not_steered_by_it(idle_chat):
     assert c.new_engine()._new_foreground_budget().estimates is known and known.calls
 
 
-def test_an_engine_that_goes_on_with_another_chat_keeps_what_it_knows(idle_chat):
-    """/new in a running agent, as before."""
+def test_an_engine_that_goes_on_with_another_chat_keeps_what_it_knows_and_the_chats_part(idle_chat):
+    """The other chat starts with the engine's numbers, as before. From then on each has its own, also in new engines."""
     c = idle_chat()
-    c.next_message()
-    known, e = c.engine._foreground_estimates, c.engine
+    for _ in range(3):
+        c.next_message()
+    first, e = c.engine._foreground_estimates, c.engine
+    first.merges_waiting, first.leaf_seconds_per_token = {"conv": 2}, {"": [0.1]}
+    first.record_finalize(1.0)
+    before = copy.deepcopy(vars(first))
     e.on_session_start("T", context_length=200_000, conversation_id="another")
-    assert e._hold_conversation_key() == "another" and e._new_foreground_budget().estimates is known
+    second = e._new_foreground_budget().estimates
+    assert e._hold_conversation_key() == "another" and second is not first and vars(second) == before
+    second.record_call("", 1.0)
+    second.record_finalize(9.0)
+    second.merges_waiting["conv"], second.merge_wall = 5, 7.0
+    second.leaf_seconds_per_token[""].append(9.0)
+    assert vars(first) == before
+    assert c.new_engine()._new_foreground_budget().estimates is first and vars(first) == before
+    assert c.new_engine(session="T", conversation="another")._new_foreground_budget().estimates is second
+    after = copy.deepcopy(vars(second))
+    first.record_call("", 90.0)
+    assert vars(second) == after != before
 
 
 def _home(engine):
@@ -195,5 +211,6 @@ def test_what_is_kept_has_a_limit_and_a_chat_in_use_stays():
         escalation.kept_estimates(f"chat {n}", ("route",), new())
         assert escalation.kept_estimates("used", ("route",), new()) is used
     assert len(kept) == escalation._ESTIMATES_KEPT and ("chat 0", ("route",)) not in kept
-    kept.clear()  # an engine whose entry had to go keeps its own
-    assert escalation.kept_estimates("used", ("route",), used) is used
+    used.record_call("", 90.0)
+    kept.clear()  # an engine whose entry had to go keeps its numbers
+    assert vars(escalation.kept_estimates("used", ("route",), used)) == vars(used)
