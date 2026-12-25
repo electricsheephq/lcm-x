@@ -44,18 +44,21 @@ def test_an_earlier_search_answer_does_not_push_the_message_out(tmp_path, langua
     assert after["context_truncated"] is True
 
 
-def test_one_long_message_is_cut_and_goes_on_where_it_stopped(tmp_path):
-    said = "lighthouse " + " ".join(f'word {n} "quoted"\n' for n in range(4000))
+@pytest.mark.parametrize("before", ["", "an early word " * 900], ids=["at-the-start", "in-the-middle"])
+def test_one_long_message_is_cut_and_goes_on_where_it_stopped(tmp_path, before):
+    said = before + "lighthouse " + " ".join(f'word {n} "quoted"\n' for n in range(4000))
     with engine_context(tmp_path, window=128000, conversation_id="conv", embeddings_enabled=False) as engine:
         engine.ingest([dict(role="user", content=said), dict(role="assistant", content="Noted.")])
         page = evidence(engine, "lighthouse", 2000)
         message, = page["evidence"][0]["messages"]
         assert page["context_tokens"] > 1950 and message["content_truncated"] is True
-        assert message["content_returned_chars"] == len(message["content"])
+        assert message["content_returned_chars"] == len(message["content"]) and message["has_more"] is True
+        start, stop = message["content_offset"], message["content_offset"] + len(message["content"])
+        assert bool(start) is bool(before) and "lighthouse" in message["content"]
         go_on, = page["context_pagination"]
-        assert go_on["expand_args"] == {"store_id": message["store_id"], "content_offset": len(message["content"])}
+        assert go_on["expand_args"] == {"store_id": message["store_id"], "content_offset": stop}
         rest = json.loads(engine.handle_tool_call("lcm_expand", {**go_on["expand_args"], "max_tokens": 60000}))
-    assert message["content"] + rest["content"] == said
+    assert message["content"] + rest["content"] == said[start:]
 
 
 def test_every_page_is_the_longest_that_fits():
@@ -75,10 +78,11 @@ def test_every_page_is_the_longest_that_fits():
             "has_more": False, "returned_sources": len(messages), "total_sources": len(messages), "next_store_id": None}}
         before = json.dumps(block)
         blocks = [{"type": "summary", "summary": "s" * rng.randrange(200)}] * rng.randrange(2)
-        budget = rng.randrange(1, count([*blocks, block]) + 20)
+        whole_page = count([*blocks, block])
+        budget = rng.randrange(1, whole_page + 20) if turn % 5 else whole_page - 1
         page = expansion_evidence._raw_block_within(blocks, block, budget)
         assert json.dumps(block) == before
-        if count([*blocks, block]) <= budget:
+        if whole_page <= budget:
             assert page is block
             continue
         if page is block:  # not even one character of the first match fits
@@ -89,21 +93,23 @@ def test_every_page_is_the_longest_that_fits():
         *whole, last = page["messages"]
         kept = len(last["content"])
         assert count([*blocks, page]) <= budget and kept
-        assert whole == messages[:len(whole)]
+        assert whole == messages[:len(whole)] and page["messages"] != messages  # a page with everything never says "more"
         assert messages[len(whole)]["content"].startswith(last["content"])
         assert page["pagination"]["has_more"] is True and page["pagination"]["returned_sources"] == len(page["messages"])
-        if len(page["messages"]) < len(messages):
+        gone = len(page["messages"]) < len(messages)
+        if gone:
             dropped += 1
             assert page["pagination"]["next_store_id"] == len(page["messages"]) + 1
         if last["content_truncated"]:
             cut += 1
             assert last["next_content_offset"] == last["content_returned_chars"] == kept
             full = messages[len(whole)]
-            longer = full if kept + 1 == len(full["content"]) else {
-                **last, "content": full["content"][:kept + 1], "content_returned_chars": kept + 1, "next_content_offset": kept + 1}
-            assert count([*blocks, {**page, "messages": [*whole, full]}]) > budget  # a message that fits is never cut
+            uncut = {**page, "messages": [*whole, full]} if gone else block
+            longer = uncut if kept + 1 == len(full["content"]) else {**page, "messages": [*whole, {
+                **last, "content": full["content"][:kept + 1], "content_returned_chars": kept + 1, "next_content_offset": kept + 1}]}
+            assert count([*blocks, uncut]) > budget  # a message that fits is never cut
             # Only for plain text does the estimate grow with every character.
-            assert turn % 2 or count([*blocks, {**page, "messages": [*whole, longer]}]) > budget
+            assert turn % 2 or count([*blocks, longer]) > budget
     assert min(cut, dropped, empty) > 20
 
 

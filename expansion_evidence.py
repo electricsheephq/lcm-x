@@ -725,16 +725,17 @@ def _raw_block_within(blocks: list[dict[str, Any]], raw_block: dict[str, Any], m
     if _serialized_context_token_count([*blocks, raw_block]) <= max_tokens:
         return raw_block
     messages = list(raw_block["messages"])
-    pagination = {**raw_block["pagination"], "has_more": True}
+    pagination = dict(raw_block["pagination"])
 
     def page(kept: int) -> dict[str, Any]:
         """All matches left, the last one with its first *kept* characters."""
-        last = messages[-1]
+        last, more = messages[-1], {}
         if kept < len(last["content"]):
+            more = {"has_more": True}
             last = {**last, "content": last["content"][:kept], "content_returned_chars": kept, "content_truncated": True,
-                    "next_content_offset": last["content_offset"] + kept, "has_more": True}
+                    "next_content_offset": last["content_offset"] + kept, **more}
         return {**raw_block, "messages": [*messages[:-1], last],
-                "pagination": {**pagination, "returned_sources": len(messages)}}
+                "pagination": {**pagination, "returned_sources": len(messages), **more}}
 
     while messages:
         fits, most = 0, len(messages[-1]["content"])
@@ -748,7 +749,7 @@ def _raw_block_within(blocks: list[dict[str, Any]], raw_block: dict[str, Any], m
                 most = middle - 1
         if fits:
             return page(fits)
-        pagination["next_store_id"] = messages.pop()["store_id"]
+        pagination.update(has_more=True, next_store_id=messages.pop()["store_id"])
     return raw_block
 
 
