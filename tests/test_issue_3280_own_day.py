@@ -300,6 +300,7 @@ def test_a_store_that_exists_already_never_asks_hermes(host, opened, tmp_path):
 def test_every_surface_counts_in_the_stores_days(host, opened, tmp_path, zone):
     host.process(hermes=zone)
     engine = opened()
+    engine._schedule_rollup_maintenance = lambda *args, **kwargs: None  # A pass under way refuses the rebuild below.
     engine.on_session_start("s", conversation_id="c", platform="cli", hermes_home=str(tmp_path / "home"))
     midnight = datetime(2026, 6, 1, tzinfo=ZoneInfo(zone))
     for text, stamp in (("kiln before", midnight - timedelta(minutes=1)), ("kiln after", midnight)):
