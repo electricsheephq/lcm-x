@@ -8,6 +8,7 @@ import pytest
 
 from hermes_lcm import command, embedding_maintenance as maintenance, embedding_provider as providers, tools
 from hermes_lcm.config import LCMConfig
+from hermes_lcm.dag import SummaryNode
 from hermes_lcm.engine import LCMEngine
 
 FIRST, SECOND, TYPO = "fixture-first", "fixture-second", "fixture-tpyo"
@@ -148,6 +149,33 @@ def test_the_status_line_counts_until_the_index_answers(store, monkeypatch):
                                  "lcm_recall finds messages by their words only"]
     status = json.loads(store.handle_tool_call("lcm_status", {}))
     assert status["embeddings"]["local_index"].startswith("about 3 of 4 messages")
+
+
+@pytest.mark.parametrize("mode", ["semantic", "hybrid"])
+def test_grep_by_meaning_leaves_a_half_built_index_to_the_words(store, monkeypatch, mode):
+    def grep():
+        return json.loads(store.handle_tool_call("lcm_grep", {"query": "lighthouse", "mode": mode}))
+
+    for number in range(40):  # the newest are indexed first, so the only match comes last
+        store._dag.add_node(SummaryNode(session_id="s", depth=0, summary=f"note {number}" if number else "The lighthouse",
+                                        created_at=number + 1.0, latest_at=number + 1.0))
+    use(store, FIRST)
+    run(store)
+    assert grep()["coverage"] == "full" and not grep()["degraded_to_fts"]
+    process(monkeypatch)
+    use(store, SECOND)
+    maintenance.run_incremental_embedding_pass(store._store.db_path, store._config, slice_state={})
+
+    answer = grep()
+
+    assert answer["degraded_to_fts"] is True and answer["coverage"] == "none"
+    assert answer["degraded_reason"] == "summary semantic index catching up (8 rows not yet embedded)"
+    assert [hit["snippet"] for hit in answer["results"]] == ["The lighthouse"]
+    store._session_id = "without-summaries"
+    assert "no summaries yet" in grep()["note"]  # nothing is missing here
+    store._session_id = "s"
+    run(store)
+    assert grep()["coverage"] == "full" and not grep()["degraded_to_fts"]
 
 
 def test_vectors_of_another_provider_are_not_replaced(store):

@@ -404,7 +404,8 @@ The same deadline covers provider resolution, query embedding, optional NumPy
 import, bounded KNN, result hydration, FTS fallback, both hybrid arms, and
 fusion. A disabled/missing provider or transient semantic failure degrades to
 the existing full-text result when one is available, adding
-`degraded_to_fts: true`, `degraded_reason`, and `coverage: 'none'`. A session without any
+`degraded_to_fts: true`, `degraded_reason`, and `coverage: 'none'`. So does a local FastEmbed index
+that is still being built, for example after a change of the model. A session without any
 summary yet is no failure: the answer holds full-text hits, with `degraded_to_fts: false`,
 `coverage: 'full'` and a `note` that says so. In both cases only the first full-text search runs,
 without the second try with any of the words that `mode='full_text'` makes when nothing holds all of them. Fallback

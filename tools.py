@@ -2775,6 +2775,9 @@ def _lcm_grep_semantic(
             vector_store_cls=_engine_vector_store_cls(engine),
         )
 
+    # Like lcm_recall: while the local index is built, the scan covers every vector there is, not every summary.
+    behind = (_recall_catchup_reason(engine, provider, "summary")
+              if embedding_provider_id(provider.provider_id) == "fastembed" else None)
     try:
         knn_results = _run_within_deadline(
             _run_knn,
@@ -2809,6 +2812,8 @@ def _lcm_grep_semantic(
                 f"summaries in {scope} have no vectors yet (run /lcm embed backfill --apply); "
                 "these are full-text matches"
             )
+    if behind:
+        return degraded(behind)
     if coverage == "none":
         return degraded("semantic vectors are unavailable (coverage=none)")
     if not ranked_rows:
