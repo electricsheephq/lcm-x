@@ -1,5 +1,5 @@
 {
-  "digest": "d841957b6423c0defc91c7eea1d85165134b78c87c86e5bac078f3697f58304e",
+  "digest": "c71303401fdd5ee62ba230b547c010a01bc3da612d9e47a370d8312802fe2f5a",
   "objects": {
     "idx_lcm_chunk_meta_identity_embedded_at": {
       "digest": "c8877e89d3f3d13676f5d3f9f635d01429723b2248b05975a93868e1f107f512",
@@ -196,6 +196,36 @@
       "table": "messages_fts_stem_idx",
       "type": "table"
     },
+    "messages_fts_tri": {
+      "digest": "ba5893b273df4a101fe80074917596d4200367111c301f126ed7a4a015c4180a",
+      "table": "messages_fts_tri",
+      "type": "table"
+    },
+    "messages_fts_tri_config": {
+      "digest": "f1d9ae2a3fa5321915bfc1f707258b583ccddf06bd01ee4029f4663fe3f4762b",
+      "table": "messages_fts_tri_config",
+      "type": "table"
+    },
+    "messages_fts_tri_data": {
+      "digest": "c7c2b0b08374029cf06edbad71dbebbce45b28a33b193c627d7a870f0208da55",
+      "table": "messages_fts_tri_data",
+      "type": "table"
+    },
+    "messages_fts_tri_docsize": {
+      "digest": "6f5091a12be4da7ab51e69b17c00ad4fffc8f0746f80a7f1af77ec6f8d875aed",
+      "table": "messages_fts_tri_docsize",
+      "type": "table"
+    },
+    "messages_fts_tri_idx": {
+      "digest": "1e4450d7e73a4fd4993bfd1aea1fde075a02ef2eca0f341f773c532d3aa7f891",
+      "table": "messages_fts_tri_idx",
+      "type": "table"
+    },
+    "messages_tri_text": {
+      "digest": "45a02525bd1d4a6b15a2dd2827d40dac919c7d905647d3c49da2f06896170754",
+      "table": "messages_tri_text",
+      "type": "view"
+    },
     "metadata": {
       "digest": "4e3659150cdd1d2fbf9d917ec9509d5082b50d0cd32719a9ba43821ff3b03fbc",
       "table": "metadata",
@@ -223,6 +253,21 @@
     },
     "msg_fts_stem_update": {
       "digest": "1817398856e66bf182847f75fa0707dab65fdff32a88d77d1e2424ace45cb64b",
+      "table": "messages",
+      "type": "trigger"
+    },
+    "msg_fts_tri_delete": {
+      "digest": "5dc978f2723ecef260f9329f6c439fca52b5a1b5b31bafaf26125cdb53b54e2f",
+      "table": "messages",
+      "type": "trigger"
+    },
+    "msg_fts_tri_insert": {
+      "digest": "54f51f19c5e809b7bd746291a04a9c2197f9c9c33e924b2a2273cda5b7a6b044",
+      "table": "messages",
+      "type": "trigger"
+    },
+    "msg_fts_tri_update": {
+      "digest": "2fadc7d816281c93296293534d90cf114d4bf6e997554bd47b72ff60c4d69479",
       "table": "messages",
       "type": "trigger"
     },
@@ -436,11 +481,11 @@
     },
     "lcm_migration_state": {
       "columns": {
-        "completed_at": "55c3a003ea543ca5812cc58b6f4ffa3b08817f5781c1cb8163154dbc7e65ed2a",
-        "step_name": "1ceb5b4aba0d5a7dd566994330f9640fe24e630ceb7d455753917ca509312c58"
+        "completed_at": "c682384ebb7853d6304c76aacec21c72b0e810124335da9c3bcf3ed5518e127c",
+        "step_name": "0d079b5fb7b92a2d9c9a943c12356226d5490ffddd1002dd4222fae99a2d2171"
       },
-      "digest": "b648a53c5a2072306fbd3464ff303e0ac08c2e01f83034db0d8c1dab3f11df35",
-      "rows": 8
+      "digest": "2c815776c18a20c10e4e10ff43e3ab4631032e3ad90f5143502d3451086efc02",
+      "rows": 9
     },
     "messages": {
       "columns": {
@@ -545,13 +590,53 @@
       "digest": "7abd7e43d2067a6a00da2f358aeb948bef5a316b15f100e5ec30c748e7b269b5",
       "rows": 8
     },
+    "messages_fts_tri": {
+      "columns": {
+        "content": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "rows": 0
+    },
+    "messages_fts_tri_config": {
+      "columns": {
+        "k": "2d43f816fea01ef7c5c349b1973d0fd4e7be9ce0cb74fe4f7c41424db3371e1e",
+        "v": "9d1f4e3a2170ce5f947bcdfa249a77885875b0d9d7af88ad3fbc7f7cd7a224fa"
+      },
+      "digest": "7d6af8d5f3a5b7959afb40dd2dcc5bb8a3f5737f06e0e5f0b9b4fda81e65f1f5",
+      "rows": 1
+    },
+    "messages_fts_tri_data": {
+      "columns": {
+        "block": "6b77c670925bbccbc3c4bfeee767b63900be2cffbf16ebe360aada1961352faa",
+        "id": "7ef948d2f879b23c41757c7670683b26921c2ccebb142872fc17f9f4ac69e88a"
+      },
+      "digest": "506570b39200e2c056785710763bef360733400c4acce2409f9a455ae3697098",
+      "rows": 2
+    },
+    "messages_fts_tri_docsize": {
+      "columns": {
+        "id": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "sz": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "rows": 0
+    },
+    "messages_fts_tri_idx": {
+      "columns": {
+        "pgno": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "segid": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "term": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "rows": 0
+    },
     "metadata": {
       "columns": {
-        "key": "d9e12d0c3e9bc5c8892bfbe50a088767cbd4386d622267e7a22bacd0d23c5eaa",
-        "value": "d506bc1d379fc825315ea075246c5827ddecab4c2553ddcc5dda2a99d2000487"
+        "key": "24ffeb4a04929b5690dfe1ec053c19392fa74a1be092ec8fa1101a7a9e887e52",
+        "value": "b70988c81f9c8550685691be45fd31744734346b7f3d8066f686ab35afc1a1ad"
       },
-      "digest": "cce2d541c87a566ac5d6986193ef289ae4e1066deef56ea54765aa1d93be319e",
-      "rows": 4
+      "digest": "fe60bcde396779b55a8f04ebb4b22c9effa6b6296b843e542855171708d827e0",
+      "rows": 5
     },
     "nodes_fts": {
       "columns": {

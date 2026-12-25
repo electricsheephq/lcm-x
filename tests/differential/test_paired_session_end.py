@@ -466,6 +466,48 @@ def test_schema_delta_allows_only_the_exact_tool_call_index(change, accepted):
 
 
 @pytest.mark.parametrize('change, error', (
+    ('exact', None), ('trigger missing', 'schema changed'), ('extra trigger', 'schema changed'),
+    ('unfinished', 'tables changed'), ('message changed', 'tables changed'),
+))
+def test_schema_delta_allows_only_the_whole_trigram_index(tmp_path, change, error):
+    from hermes_lcm.store import MessageStore
+    db = tmp_path / 'lcm.db'
+    store = MessageStore(db)
+    conn = store.connection
+    try:
+        store.append('s', {'role': 'user', 'content': 'plain'})
+        if change == 'trigger missing':
+            conn.execute('DROP TRIGGER msg_fts_tri_update')
+        if change == 'extra trigger':
+            conn.execute('CREATE TRIGGER msg_fts_tri_more AFTER INSERT ON messages BEGIN SELECT 1; END')
+        if change == 'unfinished':
+            conn.execute("UPDATE metadata SET value='backfilling' WHERE key='fts_tri_state'")
+        conn.commit()
+        after_schema, after_tables = session_end_contract.database(db)
+        for trigger in ('insert', 'delete', 'update'):
+            conn.execute(f'DROP TRIGGER IF EXISTS msg_fts_tri_{trigger}')
+        conn.execute('DROP TRIGGER IF EXISTS msg_fts_tri_more')
+        conn.execute('DROP TABLE messages_fts_tri')
+        conn.execute('DROP VIEW messages_tri_text')
+        conn.execute("DELETE FROM metadata WHERE key='fts_tri_state'")
+        conn.execute("DELETE FROM lcm_migration_state WHERE step_name='fts_tri_v1'")
+        if change == 'message changed':
+            conn.execute("UPDATE messages SET role='assistant'")
+        conn.commit()
+        before_schema, before_tables = session_end_contract.database(db)
+    finally:
+        store.close()
+    main = dict(canonical={}, schema={'lcm.db': before_schema}, tables={'lcm.db': before_tables},
+                payload={}, pending={}, ledger={}, lifecycle={})
+    candidate = dict(main, schema={'lcm.db': after_schema}, tables={'lcm.db': after_tables})
+    if error is None:
+        judge(main, candidate, 'seed')
+    else:
+        with pytest.raises(AssertionError, match=f'seed: {error}'):
+            judge(main, candidate, 'seed')
+
+
+@pytest.mark.parametrize('change, error', (
     ('exact', None), ('extra-column', 'schema changed'), ('extra-index', 'schema changed'),
     ('changed-index', 'schema changed'), ('changed-column', 'schema changed'),
     ('changed-row', 'tables changed'),
