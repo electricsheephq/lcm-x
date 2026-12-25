@@ -88,7 +88,7 @@ from .level3_repair import repair_level3_fragments, scan_level3_fragments
 from .assertion_rebuild import rebuild_assertions
 from .assertion_store import AssertionSchemaUnavailableError, AssertionStore
 from . import rollup_builder
-from .rollup_periods import SET_ZONE_SOURCES, engine_calendar, host_zone, resolve_first_level, stored_day_zone, stored_rollup_zone
+from .rollup_periods import SET_ZONE_SOURCES, engine_calendar, host_zone, resolve_first_level, stored_rollup_zone
 from .rollup_store import RollupStore
 from .sqlite_util import _sqlite_savepoint
 from .sidecar_ingest import SIDECAR_SESSION_PREFIX
@@ -2068,7 +2068,8 @@ def _preset_text(tokens: list[str], engine) -> str:
 
 
 def _own_days_line(engine) -> str:
-    noted, calendar, (zone, source) = stored_day_zone(engine._dag.connection), engine_calendar(engine), host_zone(engine._config)
+    calendar, (zone, source) = engine_calendar(engine), host_zone(engine._config)
+    noted = calendar.noted
     if calendar.unknown:
         return f"note: {calendar.unknown} No rollup is built here."
     if noted and (noted != "UTC" or source in SET_ZONE_SOURCES):

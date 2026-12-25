@@ -467,6 +467,8 @@ def unopened_calendar(path, config, *, opens: bool = True) -> RollupCalendar:
                 still = "&immutable=1" if wal_sidecars_missing(path) else ""
                 with closing(sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro{still}", uri=True)) as conn:
                     noted = stored_day_zone(conn)
+                    new = not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='lcm_rollups' "
+                                           "UNION ALL SELECT 1 FROM messages LIMIT 1").fetchone()
             return _own_calendar(_own_zone(noted, config, path, new=new) if opens else noted, config)
     return RollupCalendar.from_config(config)
 

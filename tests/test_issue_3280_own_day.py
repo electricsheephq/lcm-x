@@ -203,7 +203,7 @@ def test_the_zone_is_noted_before_the_tables(host, tmp_path, monkeypatch):
         patch.setattr(rollup_store, "ensure_temporal_rollup_tables", crash)
         with pytest.raises(RuntimeError, match="crash"):
             RollupStore(path, opening_config=LCMConfig())
-    assert _metadata(path)[NOTE] == BKK
+    assert _metadata(path)[NOTE] == _metadata(path)["rollup_time_zone"] == BKK
     host.process(machine=TYO)
     RollupStore(path, opening_config=LCMConfig()).close()
     assert _metadata(path)[NOTE] == BKK
@@ -414,9 +414,20 @@ def test_a_reading_that_fails_leaves_the_days_as_they_were(host, opened, closed)
     else:
         host.patch.setattr(rollup_periods, "stored_day_zone", fail)
     assert rollup_periods.engine_calendar(engine).noted == BKK
+    assert command._own_days_line(engine) == f"days: {BKK} (from Hermes' `timezone`)"
     for tool in () if closed else ("lcm_recent", "lcm_grep", "lcm_recall"):
         answer = json.loads(engine.handle_tool_call(tool, {"period": "today", "query": "kiln", "time_from": "2026-06-01"}))
         assert answer["time_zone"] == BKK
+
+
+def test_a_change_of_profile_forgets_the_zone_of_the_store_before(host, opened):
+    host.process(hermes=BKK)
+    engine = opened()
+    assert rollup_periods.engine_calendar(engine).noted == BKK
+    engine._reset_profile_runtime_state()
+    host.process(hermes=BKK)
+    engine._dag.close()  # The next store can't be read yet: then no zone counts, not the one before.
+    assert rollup_periods.engine_calendar(engine).noted is None
 
 
 # -- tool descriptions, which Hermes asks for before the store is open ------------------------------------------------
@@ -448,6 +459,23 @@ def test_the_descriptions_know_the_zone_before_the_store_is_open(host, opened, t
     assert _metadata(path)[NOTE] == TYO
     host.patch.setattr(rollup_periods.sqlite3, "connect", None)  # An open store is asked itself, not from outside.
     assert late.tool_calendar() == RollupCalendar(TYO, True)
+
+
+@pytest.mark.parametrize("then", ["empty", "a message", "rollups on"])
+def test_an_empty_store_is_described_as_it_will_count_once_it_is_open(host, opened, tmp_path, then):
+    """Made with rollups off and never used. It counts as new when it is opened with rollups on, so its text says so."""
+    path = tmp_path / "home" / "lcm.db"
+    maker = opened(path, temporal_rollups_enabled=False)
+    if then == "a message":
+        _say(maker)
+    maker.shutdown()
+    if then == "rollups on":
+        RollupStore(path).close()
+    host.process(hermes=BKK)
+    engine = opened(path, use=False)
+    before = engine.tool_calendar()
+    engine._ensure_storage()
+    assert before == engine.tool_calendar() and before.noted == (BKK if then == "empty" else None)
 
 
 def test_a_look_that_fails_gives_the_old_text(host, opened, tmp_path):
