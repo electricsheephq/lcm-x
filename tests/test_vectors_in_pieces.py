@@ -6,6 +6,7 @@ import random
 import sqlite3
 import threading
 import time
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -864,10 +865,11 @@ def test_a_list_that_takes_too_long_leaves_the_best_found_so_far(tmp_path, monke
     store.close()
 
 
-@pytest.mark.parametrize("k, steps", [(3, 1), (10, 2)])
-def test_time_over_in_the_second_scoring_keeps_the_hits_in_the_range(tmp_path, monkeypatch, k, steps):
+@pytest.mark.parametrize("k, lookups, steps", [(3, 12_000, 1), (10, 12_000, 2), (4, 250, 1)],
+                         ids=["enough found", "all looked up", "list"])
+def test_time_over_in_the_second_scoring_keeps_the_hits_in_the_range(tmp_path, monkeypatch, k, lookups, steps):
     """The rows between the best three lie outside the range, so the second scoring reads more than ``k`` rows."""
-    store, inside = _open(tmp_path / "lcm.db"), (3, 90, 200, 700, 1_500)
+    store, inside = _open(tmp_path / "lcm.db"), (3, 90, 200, 400, 450, 700, 1_500)
     with store._write_transaction():
         for number in range(1, 2_001):
             vector = np.eye(DIM)[0] * np.cos(number / 2_000) + np.eye(DIM)[1] * np.sin(number / 2_000)
@@ -878,23 +880,34 @@ def test_time_over_in_the_second_scoring_keeps_the_hits_in_the_range(tmp_path, m
     endless = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT max(i), 1, 0 FROM n"
     late, clock, scorings = [0.0], time.monotonic, []
 
-    def first_is_endless(_step, sql):
+    def no_time_left():
+        late[0] = 94.0
+
+    def first_is(statement, _step, sql):
+        if "SELECT json_group_array(v.rowid) FROM lcm_chunk_meta" in sql:
+            no_time_left()
         if "'chunk')), CAST" not in sql:
             return sql
         scorings.append(sql)
-        return endless if len(scorings) <= 2 else sql  # ``_dated`` asks twice for a statement it changes.
+        return statement if len(scorings) <= 2 else sql  # ``_dated`` asks twice for a statement it changes.
 
-    # Of 100 s the last 40 are the reserve. After the lookups 6 s are left, and 5 of them must stay after the cut.
+    # Of 100 s the last 40 are the reserve. After the lookups or the list 6 s are left, and 5 of them must stay.
     monkeypatch.setattr(vsm, "_PIECE_RESERVE_S", 40.0)
     monkeypatch.setattr(vsm, "_monotonic", lambda: clock() + late[0])
-    with _dated(monkeypatch, spoil=first_is_endless, on_lookup=lambda count: late.__setitem__(0, 94.0 * (count == steps))
-                ) as seen, _no_leftovers(monkeypatch):
+    with _dated(monkeypatch, lookups, spoil=partial(first_is, endless),
+                on_lookup=lambda count: no_time_left() if count == steps and lookups > 250 else None) as seen, _no_leftovers(monkeypatch):
         end = clock() + 100
         result = _search(store, "knn_chunks", np.eye(DIM)[0], k, deadline=end, **dates)
         assert vsm._monotonic() < end - 1
-    assert (result.coverage, len(seen[0].looked_up), len(scorings)) == ("bounded", steps, 3)
+    assert (result.coverage, len(seen[0].looked_up), seen[0].lists, len(scorings)) == ("bounded", steps, int(lookups == 250), 3)
     assert [row[0] for row in result] == [f"{number}:0" for number in inside[:k]] == [row[0] for row in whole]
     assert [row[1] for row in result] == pytest.approx([row[1] for row in whole], abs=1e-6)
+    # Another fault of that statement: the way with a list first answers.
+    late[0] = 0.0
+    scorings.clear()
+    with _dated(monkeypatch, lookups, spoil=partial(first_is, "SELECT * FROM nowhere")) as seen:
+        result = _search(store, "knn_chunks", np.eye(DIM)[0], k, deadline=clock() + 200, **dates)
+    assert (list(result), result.coverage, seen[0].found) == (list(whole), "full", None)
     store.close()
 
 
