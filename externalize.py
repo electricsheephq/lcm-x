@@ -27,10 +27,10 @@ from typing import Any, BinaryIO, Dict
 
 try:
     from .config import containment_base_dir
-    from .message_content import _TEXT_PART_TYPES, _part_type, canonical_text, normalize_content_value
+    from .message_content import canonical_text
 except ImportError:  # Standalone reliability scorer / older bench imports.
     from config import containment_base_dir
-    from message_content import _TEXT_PART_TYPES, _part_type, canonical_text, normalize_content_value
+    from message_content import canonical_text
 
 DEFAULT_LARGE_OUTPUT_DIRNAME = "lcm-large-outputs"
 _EXTERNALIZED_OPENER_RE = re.compile(r"\[(?:Externalized|GC'd externalized) (?:tool output|payload):")
@@ -942,30 +942,23 @@ def _is_standalone_externalized_placeholder(text: str) -> bool:
             and _EXTERNALIZED_OPENER_RE.search(stripped, 1) is None)
 
 
-def _has_embedded_payload_marker(content):
-    # Replay identity extracts the ref from the whole serialized content.
-    replay_text = content if isinstance(content, str) else normalize_content_value(content)
-    if not extract_externalized_ref(replay_text or ""):
-        return False
-    if isinstance(content, list) and len(content) == 1:
-        content = content[0]
-        if (isinstance(content, dict) and content.keys() <= {"type", "text", "cache_control"}
-                and _part_type(content) in _TEXT_PART_TYPES):
-            content = content.get("text")
-    return not (isinstance(content, str) and _is_standalone_externalized_placeholder(content))
-
-
 def _mark_stands_alone(content: str) -> bool:
-    """Whether a stored or shown text, or the only text of a message in parts, is one file mark and nothing else."""
+    """Whether a text is one file mark and nothing else, or a message in parts (as stored: JSON) holds one text part with no
+    other text than the mark, in any shape in which LCM-X's own note for a large tool result keeps its host's part."""
     if _is_standalone_externalized_placeholder(content):
         return True
     if len(content) > 4 * _PLACEHOLDER_MAX_CHARS or not content.startswith(('[{"', '["')):
         return False
     try:
         parts = json.loads(content)
-    except ValueError:
+    except (ValueError, RecursionError):
         return False
-    return isinstance(parts, list) and not _has_embedded_payload_marker(parts)
+    part = parts[0] if len(parts) == 1 else None
+    if isinstance(part, dict) and str(part.get("type")).lower() in ("text", "input_text", "output_text"):
+        part = {key: value for key, value in part.items() if key not in ("type", "cache_control")}
+        while isinstance(part, dict) and len(part) == 1:
+            part = next(iter(part.values()))
+    return isinstance(part, str) and _is_standalone_externalized_placeholder(part)
 
 
 def load_externalized_payload(ref: str, *, config, hermes_home: str = "") -> Dict[str, Any] | None:

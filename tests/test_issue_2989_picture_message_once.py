@@ -440,29 +440,91 @@ def test_messages_that_quote_one_file_mark_stay_different_messages(tmp_path, ses
         assert [ids.get(id(message)) for message in messages] == list(range(1, 18))
 
 
-def test_a_store_from_before_with_a_quoted_mark_goes_on_without_second_rows(tmp_path, monkeypatch, summaries):
+@pytest.mark.parametrize("then", ["goes on", "quotes it again", "sent again", "another reply"])
+def test_a_store_from_before_with_a_quoted_mark_goes_on_without_second_rows(tmp_path, monkeypatch, summaries, then):
     """An older version took a text that quotes a mark for the file, in the proof of its last compaction too. The first start
-    after an update still accepts that proof. Hermes hands the replies of a saved chat over without a time."""
+    after an update still accepts that proof. Hermes hands the replies of a saved chat over without a time. A message
+    that was taken back and sent again, or a reply that quotes the same mark in other words, is new."""
+    settings = {**SMALL, "fresh_tail_count": 4}
     with monkeypatch.context() as older:
         older.setattr(reconcile, "_mark_stands_alone", lambda text: True)
         older.setattr(IdentityAnchorMixin, "_identity_anchor_media_row", lambda *args: None)
         payload = CompactionMixin._compress_commit_proof_payload
         older.setattr(CompactionMixin, "_compress_commit_proof_payload",
                       lambda self, *args: {k: v for k, v in payload(self, *args).items() if k != "quoted_marks"})
-        with opened(tmp_path, **SMALL) as engine:
+        with opened(tmp_path, **settings) as engine:
             turn(engine, OPENING, row(3, asked("look", 1)), ANSWER)
             mark = stored(engine)[2]
-            quoting = [row(15, f"what is {mark} there?"), row(16, "a dog", "assistant")]
+            quote = f"what is {mark} there?"
+            quoting = [row(15, quote), row(16, "a dog", "assistant"), row(17, "yes"), row(18, "good", "assistant")]
             messages = turn(engine, OPENING, row(3, asked("look", 1)), ANSWER, *TALK, *quoting)
             engine.note_turn_complete()
             history = engine.compress(messages, current_tokens=engine.threshold_tokens + 1)
-            assert engine._dag.get_session_nodes("S", limit=10) and any(mark in str(m["content"]) for m in history)
-            history = turn(engine, history, row(17, "and now?"), row(18, "a bird", "assistant"))
+            assert engine._dag.get_session_nodes("S", limit=10) and any(quote in str(m["content"]) for m in history)
+            assert not engine._durable_commit_proof_payload().get("quoted_marks")
+            if then != "sent again":
+                history = turn(engine, history, row(27, "and now?" if then == "goes on" else quote), row(28, f"a bird, see {mark}", "assistant"))
             before = stored(engine)
     bare = [{k: v for k, v in m.items() if k != "timestamp"} if m["role"] == "assistant" else m for m in history]
+    if then == "sent again":
+        bare = [row(29, "yes") if m["content"] == "yes" else m for m in bare]
+    if then == "another reply":
+        bare[-1] = {**bare[-1], "content": f"{mark} is a bird"}
+    with opened(tmp_path, **settings) as engine:
+        turn(engine, bare, row(39, "thanks"))
+        now = stored(engine)
+        assert now[:len(before)] == before and now[-1] == "thanks"
+        assert now.count("yes") == (2 if then == "sent again" else 1)
+        assert then in ("sent again", "another reply") or len(now) == len(before) + 1
+        assert then != "another reply" or f"{mark} is a bird" in now
+
+
+def test_a_proof_says_when_its_output_quotes_a_mark(tmp_path, summaries):
     with opened(tmp_path, **SMALL) as engine:
-        turn(engine, bare, row(19, "thanks"))
-        assert stored(engine) == [*before, "thanks"]
+        for quote in (False, True):
+            at = 40 if quote else 15
+            messages = turn(engine, OPENING, *TALK, row(at, f"what is {QUOTED} there?" if quote else "what is there?"), row(at + 1, "a dog", "assistant"))
+            engine.note_turn_complete()
+            engine.compress(messages, current_tokens=engine.threshold_tokens + 1)
+            assert engine._durable_commit_proof_payload().get("quoted_marks", False) is quote
+
+
+@pytest.mark.parametrize("shape, alone", [
+    (lambda mark: [mark], True),
+    (lambda mark: [{"type": "text", "text": mark}], True),
+    (lambda mark: [{"type": "text", "text": mark, "cache_control": {"type": "ephemeral"}}], True),
+    (lambda mark: [{"type": "text", "content": mark}], True),
+    (lambda mark: [{"type": "output_text", "text": {"value": mark}}], True),
+    (lambda mark: [{"type": "text", "content": {"content": mark}}], True),
+    (lambda mark: [{"type": "output_text", "text": {"value": mark, "note": "new"}}], False),
+    (lambda mark: [{"type": "output_text", "text": mark, "extra": "new"}], False),
+    (lambda mark: [{"type": "text", "text": mark}, {"type": "text", "text": "new"}], False),
+    (lambda mark: [{"type": "text", "text": f"see {mark}"}], False),
+    (lambda mark: [{"type": "input_audio", "text": mark}], False),
+])
+def test_a_note_in_parts_is_its_file_only_where_nothing_else_stands(tmp_path, shape, alone):
+    """LCM-X's own note for a large tool result keeps the shape of the part the host sent (``_active_tool_stub_content``)."""
+    with opened(tmp_path) as engine:
+        turn(engine, OPENING, row(3, asked("look", 1)), ANSWER)
+        mark = stored(engine)[2]
+        whole = engine._message_replay_identity({"role": "tool", "tool_call_id": "c", "content": mark})
+        shown = engine._message_replay_identity({"role": "tool", "tool_call_id": "c", "content": shape(mark)})
+        assert mark not in whole[1] and (shown == whole) is alone
+
+
+def test_a_quoting_message_without_its_last_blank_keeps_its_one_row(tmp_path):
+    """Hermes trims a text's edges when it saves it. LCM-X keeps the stored text for that form, no second file."""
+    with opened(tmp_path) as engine:
+        turn(engine, OPENING, row(3, asked("look", 1)), ANSWER)
+        text = f"what is {stored(engine)[2]} there?"
+        view = [*OPENING, row(3, saved("look", 1)), ANSWER]
+        turn(engine, view, row(5, text + "\n"), row(6, "a dog", "assistant"))
+        view += [row(5, text), row(6, "a dog", "assistant")]
+        turn(engine, view, row(7, "thanks"), row(8, "sure", "assistant"))
+        own = engine._store.get_session_messages("S", limit=9)[4]
+        engine._load_host_rewrite_overrides([own])
+        assert engine._message_replay_identity(view[4]) in engine._stored_row_forms(own)
+        assert len(stored(engine)) == 8
 
 
 def test_two_pictures_with_the_same_words_stay_two(tmp_path):

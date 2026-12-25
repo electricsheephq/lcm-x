@@ -1357,7 +1357,7 @@ class ReconcileMixin:
             self._pruned_tool_source_store, self._pruned_tool_source_identities = store, {}
             self._pruned_tool_source_generation = generation
         known = {} if target else self._pruned_tool_source_identities
-        key = (session, conversation, call_id, tool_name)
+        key = (session, conversation, call_id, tool_name, _QUOTED_MARKS_AS_FILES.get())
         if key not in known:
             try:
                 rows = store.find_session_tool_rows(session, call_id, conversation_id=conversation,
@@ -1653,6 +1653,8 @@ class ReconcileMixin:
         # Only a mark that stands alone is the file it names. A text or a message in parts that quotes a mark is its own
         # message: read as the file, it would share one identity with every other message that quotes the same mark.
         ref = extract_externalized_ref(content)
+        if strip_payload and ref and not _mark_stands_alone(content):
+            content = content.strip()  # the reused text of a row whose edges Hermes trimmed
         if ref and "quarantined_assistant_output" not in content and (_mark_stands_alone(content) or _QUOTED_MARKS_AS_FILES.get()):
             payload = load_externalized_payload(
                 ref,
@@ -3367,7 +3369,9 @@ class ReconcileMixin:
         self, messages, allow_replaced_tail: Optional[list] = None, *, payload=None, **options
     ) -> Optional[int]:
         """``_walk_durable_commit_proof``; where that proves nothing, the digests of a proof without ``quoted_marks`` are read
-        once more as an older version wrote them. Else the first start after an update stores untimed replies again."""
+        once more as an older version wrote them. Else the first start after an update stores untimed replies again. Which
+        proof it was is kept for ``_remapped_output_metadata``, which reads its digests too."""
+        self._proof_read_with_marks_as_files = None
         try:
             payload = self._durable_commit_proof_payload() if payload is None else payload
         except Exception:
@@ -3381,6 +3385,8 @@ class ReconcileMixin:
                 if allow_replaced_tail:
                     allow_replaced_tail.clear()
                 cursor = self._walk_durable_commit_proof(messages, allow_replaced_tail, payload=payload, **options)
+                if cursor is not None:
+                    self._proof_read_with_marks_as_files = payload.get("created_at")
             finally:
                 _QUOTED_MARKS_AS_FILES.reset(token)
         return cursor

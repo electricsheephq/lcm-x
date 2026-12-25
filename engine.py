@@ -184,7 +184,7 @@ from . import aux_session as _aux_session
 from .aux_session import _DELEGATE_SOURCE, AuxiliarySessionMixin, DelegateChildMixin, drain_live_child_stores
 from .placeholder_ledger import PlaceholderLedgerMixin
 from .reconcile import _COMPACTION_COMMIT_PROOF_METADATA_PREFIX, ReconcileMixin, _PRESERVED_OBJECTIVE_CONTEXT_PREFIX
-from .reconcile import _HERMES_PRUNED_TOOL_PLACEHOLDER, _emission_identity, _strip_volatile_host_scaffolding
+from .reconcile import _HERMES_PRUNED_TOOL_PLACEHOLDER, _QUOTED_MARKS_AS_FILES, _emission_identity, _strip_volatile_host_scaffolding
 from .reconcile import _hermes_salvage_protected_positions
 from .reconcile import (
     _OOB_MESSAGE_BLOCK_MARKER, _commit_proof_identity_digest, _emitted_user_replay_digest,
@@ -8767,7 +8767,13 @@ class LCMEngine(
         if not target:
             return {}
         result, matched = {}, 0
-        projection, identities = self._occurrence_replay_identities(messages[:cursor], proof, restore_objective=True)
+        # In the reading in which the walk proved these digests.
+        known = getattr(self, "_proof_read_with_marks_as_files", None)
+        reading = _QUOTED_MARKS_AS_FILES.set(known is not None and proof.get("created_at") == known)
+        try:
+            projection, identities = self._occurrence_replay_identities(messages[:cursor], proof, restore_objective=True)
+        finally:
+            _QUOTED_MARKS_AS_FILES.reset(reading)
         for index, identity in enumerate(identities):
             if identity is None:
                 continue
