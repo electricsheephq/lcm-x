@@ -125,7 +125,9 @@ def test_an_invalid_argument_counts_as_none(ranked, value, via_keyword):
     assert e._store.connection.total_changes == changes
 
 
-def test_real_anchor_receipt_after_floor(recall_engine, monkeypatch):
+@pytest.mark.parametrize('inside', [False, True])
+def test_real_anchor_receipt_after_floor(recall_engine, monkeypatch, inside):
+    """``inside``: the best word hit is on the page already and must not make room for another chat."""
     from hermes_lcm import tokens
 
     e = recall_engine
@@ -156,7 +158,8 @@ def test_real_anchor_receipt_after_floor(recall_engine, monkeypatch):
         assert arms['fts'][0]['store_id'] == 7
         assert arms['summary']
         ordered, names, weights = original_fuse(arms, weights)
-        return sorted(ordered, key=lambda entry: entry['hit']['store_id']), names, weights
+        place = lambda sid: 3.5 if inside and sid == 7 else sid  # noqa: E731
+        return sorted(ordered, key=lambda entry: place(entry['hit']['store_id'])), names, weights
 
     monkeypatch.setattr(tools, 'fuse_candidates', fuse)
     # Keep the real anchor, floor and delivery.
@@ -173,9 +176,11 @@ def test_real_anchor_receipt_after_floor(recall_engine, monkeypatch):
         {'query': 'needle', 'limit': 4, 'min_sessions': 4}, engine=e))
     assert result['provenance']['arms_run'] == ['fts', 'summary']
     assert 7 in [hit['store_id'] for hit in result['hits']]
+    assert sorted(entry['hit']['store_id'] for entry in captured) == ids
+    assert e._store.connection.total_changes == changes
+    assert result['provenance']['fts_anchor']['fired'] is not inside
+    if inside:
+        return
     assert result['provenance']['fts_anchor']['delivered'] is True
     position = next(i for i, entry in enumerate(captured, 1) if entry['hit']['store_id'] == 7)
     assert result['provenance']['fts_anchor']['position'] == position
-    assert result['provenance']['fts_anchor']['fired'] is True
-    assert sorted(entry['hit']['store_id'] for entry in captured) == ids
-    assert e._store.connection.total_changes == changes
