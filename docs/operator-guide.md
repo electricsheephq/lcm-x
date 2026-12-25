@@ -767,7 +767,7 @@ Useful environment variables:
 | `LCM_RECALL_EXACT_RERUN_ENABLED` | `false` | Lets the recall tool retry full-text search for identifier and quoted queries whose full-text time share expired, even when semantic search returned hits. The optional rerun uses at most half the time left in the request (`recall_query_timeout_s`, default 8 s). Per-turn proactive recall and the pre-answer evidence hook skip this optional rerun. Example: `LCM_RECALL_EXACT_RERUN_ENABLED=false`. |
 | `LCM_RECALL_DELIVERY_ORDER` | `score` | Config field `recall_delivery_order`; `time` delivers the same selected hits oldest to newest by host observation time, then untimed hits and summaries in score order. Ties keep score order. Applies only to model-called hits delivery; session delivery and internal recall keep their existing order. Unknown values warn and use `score`. |
 | `LCM_RECALL_HIDE_COPIES` | `off` | Config field `recall_hide_copies`. Set `all` to group marked copies after fusion in agent-called `lcm_recall` with default delivery. Use `/lcm doctor dedupe mark` to populate markers. Grouping does not refill an arm's candidate slots. Unknown values use `off`. See [retrieval tools](retrieval-tools.md#grouping-marked-copies). |
-| `LCM_RECALL_GUIDANCE` | `v1` | `recall_guidance` (YAML `lcm.recall_guidance`; environment wins). `v2` adds guidance for questions spanning sessions and advertises `lcm_load_session` anchor parameters. With `detail="answer_ready"`, hits delivery reports `provenance.answer_ready.sessions_delivered` and `sessions_in_pool` (distinct sessions in the ranked pool plus delivered later-statement children). When fewer sessions were delivered than are in the pool, call again with `exclude_session_ids` set to the sessions already read. When a hit carries a `session_hint`, use it to read around that hit. Session delivery omits the hits-only provenance instruction. Values are stripped and lowercased; other values use `v1`. Internal recall is unchanged. See [retrieval tools](retrieval-tools.md). |
+| `LCM_RECALL_GUIDANCE` | `v1` | `recall_guidance` (YAML `lcm.recall_guidance`; environment wins). `look` keeps the tool descriptions of `v1` and adds one paragraph to LCM-X's section of the system prompt that says when to search the store; see [when to look something up](retrieval-tools.md#when-to-look-something-up). `v2` adds guidance for questions spanning sessions and advertises `lcm_load_session` anchor parameters. With `detail="answer_ready"`, hits delivery reports `provenance.answer_ready.sessions_delivered` and `sessions_in_pool` (distinct sessions in the ranked pool plus delivered later-statement children). When fewer sessions were delivered than are in the pool, call again with `exclude_session_ids` set to the sessions already read. When a hit carries a `session_hint`, use it to read around that hit. Session delivery omits the hits-only provenance instruction. Values are stripped and lowercased; other values use `v1`. Internal recall is unchanged. See [retrieval tools](retrieval-tools.md). |
 | `LCM_RECALL_MIN_SESSIONS` | `0` | Int `recall_min_sessions` (YAML `lcm.recall_min_sessions`; environment wins), clamped 0..10. Opt-in session breadth for model-called recall; per-call `min_sessions` overrides it in either guidance mode. See [retrieval tools](retrieval-tools.md). |
 | `LCM_RECALL_SESSION_HINTS` | `false` | Bool `recall_session_hints` (YAML `lcm.recall_session_hints`; environment wins). Adds a callable `session_hint` to answer-ready hits and summary leads, using the anchor row's own session ID so it survives summary rollover. Independent of guidance version; internal recall is unchanged. See [retrieval tools](retrieval-tools.md). |
 | `LCM_RECALL_SUMMARY_EVENT_TIME` | `false` | Config field `recall_summary_event_time` (also `lcm.recall_summary_event_time` in config.yaml; the environment wins). `true` gives model-called `lcm_recall` summary hits and session-delivery summary leads `event_time_start`/`event_time_end`: the earliest and latest host `observed_at` over all their source messages, never LCM's write time, omitted when no source has one. A late or failed read omits them for every summary and sets `provenance.summary_event_time_unavailable` (`deadline` or `read_error`). Internal recall keeps its existing output. |
@@ -1416,9 +1416,10 @@ the other chats' rollups for as long.
 **When calls fail.** Failed calls for rollups are counted apart from those of
 compactions. After `LCM_SUMMARY_CIRCUIT_BREAKER_FAILURE_THRESHOLD` failures without a
 success between them the model is paused for the rollups of that chat, for
-`LCM_SUMMARY_CIRCUIT_BREAKER_COOLDOWN_SECONDS`. Failures of weeks and months pause only
-weeks and months: a slow model that can't finish a week still writes the days. Failures
-of days pause all of them. A success ends both pauses and clears both counts.
+`LCM_SUMMARY_CIRCUIT_BREAKER_COOLDOWN_SECONDS`. Refused answers are counted in the same
+way, up to `LCM_SUMMARY_CIRCUIT_BREAKER_REJECTION_THRESHOLD`. After the pause each day,
+week or month that is tried gets both of its calls, the normal one and the shorter one. An
+error that says the provider can't serve the model pauses it at once.
 
 `/lcm rollups rebuild` uses the same limits and prints its result only when it has
 finished. It can therefore keep the command busy for that long, once for each period
@@ -1726,9 +1727,19 @@ branch does not find them unless it covers other sessions too
 ([#3809](https://github.com/electricsheephq/lcm-x/issues/3809)).
 
 The summary a branch starts with stays in view and goes into the branch's own
-next summary, unless one of your `ignore_message_patterns` matches its text. It
-still belongs to the first chat: `lcm_expand` cannot open its number from the
-branch.
+next summary, unless one of your `ignore_message_patterns` matches its text.
+From the branch, `lcm_expand` opens that summary's number, and then the large
+tool results named in the opened messages, up to the message where you branched.
+The answers name that message (`branch_point_store_id`) and the session that
+holds the summary: the first chat's, or a later one of that chat if a compaction
+started a new session there (`compression.in_place: false`). `/new` in the first
+chat changes nothing for the branch. If LCM-X stored some of the first chat's
+messages late, that message can lie a little earlier. With the first chat's
+session id, `lcm_load_session` reads all of it, later messages included. LCM-X
+reads Hermes' database at the moment of the call, so this also works in branches
+made before the update. If the first chat was deleted in Hermes, or was stored
+by an LCM-X version that kept no message times, the answer only names the first
+chat; `lcm_load_session` still reads it.
 
 With Hermes' `compression.in_place: false` (the default is `true`), every
 compaction starts a new session, and the same happens there: messages that

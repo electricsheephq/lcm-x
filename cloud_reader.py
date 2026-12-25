@@ -59,7 +59,7 @@ PLAIN = set('''active_session_only best_rank byte_position candidate_files char_
     source_limit source_offset source_token_count source_type store_message_count summary_truncated
     termination_reason time_zone timestamp token_budget token_count tool_call_id tool_name total_messages
     total_results total_source_tokens total_sources total_tokens truncated type unit
-    time_from time_to time_uncertain observed_at ingested_at date stored_at occurred_at event_at event_date precision
+    time_from time_to time_uncertain observed_at ingested_at date stored stored_at occurred_at event_at event_date precision
     unreferenced_dropped_count unreferenced_omitted_count partial payloads_searched payloads_total prefix_bytes'''.split())
 CONTAINERS = set('''adjacent_reply answer_ready arm_weights arms arms_run children coverage delivery delta depths
     embedding_queries evidence_span expanded externalized externalized_payloads externalized_scan hits

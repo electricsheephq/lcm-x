@@ -74,6 +74,21 @@ def parse_bool(tree: Path, key: str, value: str) -> tuple[bool, str]:
     return bool(ns["_parse_bool_env"](key, False)), f"config.py:{fn.lineno}"
 
 
+def shown_summary_part(tree: Path):
+    """The plugin's OWN change to a summary part when it puts it into the host's list, at this tree
+    (summary_prefix.py ``_without_host_triggers`` and the constants it reads). A tree without it shows the stored text."""
+    path = Path(tree) / "summary_prefix.py"
+    body = ast.parse(path.read_text()).body if path.is_file() else []
+    fn = next((n for n in body if isinstance(n, ast.FunctionDef) and n.name == "_without_host_triggers"), None)
+    if fn is None:
+        return lambda text: text
+    constants = [n for n in body if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name)
+                 and n.targets[0].id.lstrip("_").startswith(("HOST_", "EXPIRED_"))]
+    ns = {"re": re}
+    exec(compile(ast.Module(body=[*constants, fn], type_ignores=[]), str(path), "exec"), ns)  # noqa: S102 - the plugin's own text
+    return ns["_without_host_triggers"]
+
+
 def recovery_prefixes(tree: Path) -> tuple[str, ...]:
     """Literal prefixes before formatting fields, from the scored tree's recovery constants."""
     return tuple(ast.literal_eval(n.value).split("{", 1)[0]

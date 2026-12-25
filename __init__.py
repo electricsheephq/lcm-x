@@ -47,6 +47,33 @@ def lcm_system_prompt_note(disabled: set[str]) -> str:
     return note.rstrip()
 
 
+# LCM_RECALL_GUIDANCE=look puts this paragraph behind the note. Its words are the ones that were measured, so a
+# change here is a change of what the agent does (tests/test_issue_900_note_prompt_section.py holds its digest).
+LCM_WHEN_TO_LOOK_NOTE = (
+    "When to look. "
+    "Only the latest part of what you know about this person stands here; the rest is stored and can be "
+    "searched. "
+    "Before you write something that somebody will act on (a message, booking, payment, instructions, a "
+    "plan), ask which facts it rests on: a name, address, time, price, code or setting, or what was "
+    "tried before. "
+    "If a recent message here (not only a summary) gives them, or if the text only passes on what the "
+    "person just said, write it without a search. "
+    "Otherwise search by name, even if nobody asks: a fact may have changed, somebody may still go by "
+    "the old one, or it failed before. "
+    'Search too when the person points to something that does not stand here ("as last time", "the '
+    'usual"), and when they plan the day or ask what they should know: look for what you promised and '
+    "what is due. "
+    "No search for small talk. "
+    "A \"don't look it up\" holds for the whole reply: write it without a search and leave open what is "
+    "missing. "
+    'One or two are enough: lcm_recall for what is known, lcm_grep with session_scope="all" for an exact '
+    "name. "
+    "If results differ, the newest counts; say so if somebody may go by the old one. "
+    "Leave out what is not needed. "
+    "If nothing is found, say so."
+)
+
+
 # Hermes' plugin load deadline (plugins.load_timeout_seconds) covers import plus
 # register(); measure the load from here (#622).
 _MODULE_IMPORTED_AT = time.monotonic()
@@ -666,7 +693,12 @@ def register(ctx):
                     session_id, platform=resolved._lcm_session_last_platform.get(session_id, ""),
                 ):
                     return ""
-                return lcm_system_prompt_note(_disabled_tool_names())
+                disabled = _disabled_tool_names()
+                note = lcm_system_prompt_note(disabled)
+                if (getattr(resolved._config, "recall_guidance", "v1") == "look"
+                        and not disabled & {"lcm_recall", "lcm_grep"}):  # the paragraph names both
+                    note += "\n\n" + LCM_WHEN_TO_LOOK_NOTE
+                return note
             except Exception:
                 return ""
 

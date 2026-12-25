@@ -53,6 +53,13 @@ def test_no_header_in_any_file_raises(tmp_path: Path) -> None:
         plugin_tree.carrier_markers(_tree(tmp_path, None))
 
 
+def test_the_shown_form_of_a_summary_part(tmp_path: Path) -> None:
+    here = plugin_tree.shown_summary_part(Path(__file__).resolve().parents[3])
+    assert here("Confirm Shutdown") == "Confirm-Shutdown (expired: ask again)" and here("an ordinary line") == "an ordinary line"
+    older = plugin_tree.shown_summary_part(_tree(tmp_path, "summary_prefix.py"))
+    assert older("Confirm Shutdown") == "Confirm Shutdown"
+
+
 def test_this_repository_tree_still_reads() -> None:
     header, prefixes = plugin_tree.carrier_markers(Path(__file__).resolve().parents[3])
     assert header.pattern and prefixes
