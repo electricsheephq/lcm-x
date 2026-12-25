@@ -84,14 +84,15 @@ switching to the local model with `/lcm embed warmup`; no automatic takeover occ
 Set `LCM_EMBEDDINGS_ENABLED=false` to opt out without loading/downloading a model.
 To use another local model, set `LCM_EMBEDDING_PROVIDER=fastembed` and `LCM_EMBEDDING_MODEL`, then restart Hermes. The
 worker prepares the model, registers it and indexes the store again in the background. Until that is complete,
-`lcm_recall` finds messages by their words only; `lcm_status` (`embeddings.local_index`) and `/lcm status`
+`lcm_recall` finds the messages not yet done by their words only; `lcm_status` (`embeddings.local_index`) and `/lcm status`
 (`embedding_local_index`) show how many are done. The former model's vectors are kept. To go back to the shipped model,
 name it (`BAAI/bge-small-en-v1.5`): a process that names no model never replaces the store's. A model that cannot be
 loaded changes nothing in the store; the status names the model and the reason. If two processes on one store name
 different models, the one that started later wins, and `lcm_recall` in the other finds messages by their words only
 until its restart.
-Preparation and catch-up run in the background; until ready, recall uses full
-text with `degraded=true`, the reason and actual coverage, including summaries-only requests.
+Preparation and catch-up run in the background. Until the model is ready, recall uses full
+text with `degraded=true`, the reason and actual coverage. During catch-up it uses the finished
+part of the index together with full text; summaries-only requests wait for the whole index.
 Local embeddings enabled by the product default adapt `lcm_recall` to full-text
 immediately on hosts with at most 2 effective CPUs (affinity and cgroup quotas).
 This includes summaries-only fallback, reports `cpu_limited`, and keeps background

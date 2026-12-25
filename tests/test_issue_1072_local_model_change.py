@@ -145,7 +145,7 @@ def test_the_status_line_counts_until_the_index_answers(store, monkeypatch):
     monkeypatch.setattr(tools, "_recall_catchup_reason", lambda *_args: "chunk semantic index catching up (1 rows not yet embedded)")
     store._store.append("s", {"role": "user", "content": "one more"})
     assert index_line(store) == [f"embedding_local_index: about 3 of 4 messages indexed with {FIRST}; meanwhile "
-                                 "lcm_recall finds messages by their words only"]
+                                 "lcm_recall finds the others by their words only"]
     status = json.loads(store.handle_tool_call("lcm_status", {}))
     assert status["embeddings"]["local_index"].startswith("about 3 of 4 messages")
 

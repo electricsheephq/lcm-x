@@ -674,6 +674,20 @@ clears the marker and only `--retry-uncertain` resends uncertain rows.
 Recall uses a keyed metadata
 lookup, without counting corpus rows; coverage enums still describe the kNN scan.
 
+While FastEmbed still builds its index, recall uses the vectors that exist
+together with the word search, for every `include` but `summaries`. While more
+than 200 messages are missing, the answer begins with `indexed`: `search by meaning covers 12,400 of 50,000 messages so far`.
+It counts the stored messages between the oldest and the newest one the index has
+reached, tool results included. In that state the page the word search alone
+would give stands, and its last quarter (2 of 8 places) goes to
+what only the search by meaning found: a message without a vector can be found by
+its words only, and the usual order would push it off the page. With 200 or fewer
+missing only `degraded_reason` says so, and the usual order stands, except that messages of the current conversation
+that the word search alone would show, and that the agent no longer has in view, stay on the page. With a complete
+index nothing about the answers changes. A backlog whose record names no
+range yet (written by an earlier version) leaves recall to the words until the
+next pass.
+
 `lcm_status.embeddings` is `{"enabled": false}` when embeddings are off.
 When enabled, it includes an entry for each active `summary` or `chunk` profile,
 with `provider`, `model`, `catchup`, and `behind`. `catchup` is the recorded

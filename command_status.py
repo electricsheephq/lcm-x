@@ -310,7 +310,9 @@ def local_index_note(engine: Any, conn: sqlite3.Connection, chunk_profile: Any) 
             f"is set to {model}" if str(config.embedding_model or "").strip() else "names no model; set LCM_EMBEDDING_MODEL")
     else:
         provider = SimpleNamespace(provider_id="fastembed", model_id=model, identity_revision_suffix="")
-        waiting = [task for task in ("chunk", "summary") if tools._recall_catchup_reason(engine, provider, task)]
+        reasons = {task: reason for task in ("chunk", "summary")
+                   if (reason := tools._recall_catchup_reason(engine, provider, task))}
+        waiting = list(reasons)
         if not waiting:
             return ""
         what = f"the {'messages' if 'chunk' in waiting else 'summaries'} are being indexed with {model}"
@@ -328,6 +330,9 @@ def local_index_note(engine: Any, conn: sqlite3.Connection, chunk_profile: Any) 
             pass  # too slow to count on this store: the sentence stands without numbers
         finally:
             conn.set_progress_handler(None, 0)
+        if all(map(tools._index_still_filling, reasons.values())):
+            return what + ("; meanwhile lcm_recall finds the others by their words only" if "chunk" in waiting
+                           else "; lcm_recall already uses the finished ones")
     return f"{what}; meanwhile lcm_recall finds messages by their words only"
 
 

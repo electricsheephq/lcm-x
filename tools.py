@@ -97,10 +97,12 @@ from .retrieval_core import (
     _lcm_recall_excerpt_expand_hint,
     _lcm_recall_recency_boost as _lcm_recall_recency_boost,  # re-export for direct imports; the prior runs it in retrieval_core
     apply_prior,
+    _LCM_RECALL_RRF_K,
     _LCM_RECALL_WORDS_ONLY_RRF_K,
     fuse_candidates,
     rows_in_window,
     window_rows_last,
+    words_then_meaning,
     swap_in_best_summary,
     collapse_duplicate_candidates,
     collapse_duplicate_hits,
@@ -115,6 +117,8 @@ from .retrieval_core import (
     hydrate_chunk_hits,
     hydrate_semantic_nodes,
     incomplete_sentence,
+    indexed_sentence,
+    keep_word_hits,
     lead_with_incomplete,
     rrf_fuse,
     run_chunk_knn,
@@ -4738,6 +4742,41 @@ def _lcm_recall_catchup_reason(engine, provider, task: str) -> str | None:
     return None
 
 
+def _index_still_filling(reason: str) -> bool:
+    """A certified backlog of the right index: its vectors are good, only the rest is missing."""
+    return "semantic index catching up" in reason and "coverage not certified" not in reason
+
+
+# Up to so many missing messages the usual order stands and the answer names no numbers: that is somebody's last
+# turns, not a history.
+_LCM_RECALL_INDEX_LAG_ROWS = 200
+
+
+def _recall_index_reach(engine, deadline: float) -> tuple[int, int, int, int] | None:
+    """Oldest and newest message the local message index has reached, how many lie between them, and all messages.
+
+    Counts on an index of ``messages``, so it stays fast in a big store. Tool results count like every other
+    message. ``None`` when the last pass left no bounds or the read fails: then recall keeps to words only.
+    """
+    from . import command
+
+    try:
+        with closing(command._embedding_read_connection(engine._store.db_path)) as conn:
+            conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+            profile = command._chunk_current_profile(conn)
+            record = json.loads(conn.execute(
+                "SELECT value FROM metadata WHERE key = ?", (f"embedding_catchup:chunk:{profile['identity_hash']}",)
+            ).fetchone()[0])
+            low, high = int(record["indexed_from"]), int(record["indexed_through"])
+            reached, total = conn.execute(
+                "SELECT COUNT(CASE WHEN store_id BETWEEN ? AND ? THEN 1 END), COUNT(*) FROM messages", (low, high),
+            ).fetchone()
+        return low, high, reached, total
+    except Exception:
+        logger.debug("Could not read how far the message index reaches", exc_info=True)
+        return None
+
+
 def _recall_vector_scan_cut(engine: "LCMEngine", knn_results) -> bool:
     if knn_results.coverage != "bounded":
         return False
@@ -5790,6 +5829,8 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     run_chunk = include in {"all", "verbatim"}
     selected_provider = provider_override or getattr(engine._config, "embedding_provider", "")
     local_fallback_reasons = []
+    still_filling = False
+    index_reach: tuple[int, int, int, int] | None = None
     if embeddings_enabled and embedding_provider_id(normalize_embedding_provider(selected_provider)) == "fastembed":
         with timing.measure("provider"):
             from .embedding_maintenance import local_model_state, start_local_model_prepare
@@ -5811,6 +5852,15 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             elif state and state[0] != "present":
                 local_fallback_reasons = [f"local semantic recall {state[0]}; using full-text recall"]
             run_fts = run_fts or bool(local_fallback_reasons)
+            if run_chunk and local_fallback_reasons and all(map(_index_still_filling, local_fallback_reasons)):
+                # The vectors that exist are used together with the word search. Each arm names the backlog itself.
+                if any(reason.startswith("chunk ") for reason in local_fallback_reasons):
+                    index_reach = _recall_index_reach(engine, deadline)
+                    still_filling = index_reach is not None
+                else:
+                    still_filling = True
+                if still_filling:
+                    local_fallback_reasons = []
 
     arm_hits: dict[str, list[dict[str, Any]]] = {}
     # Node handles from the summary arm. Reference-strict delivery routes summary
@@ -5854,6 +5904,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             not fallback
             and embeddings_enabled
             and not local_fallback_reasons
+            and not still_filling  # the word search still carries most of the answer: no smaller budget
             and (run_summary or run_chunk)
             # A timed-out scope resolution drops the vector arms (fail closed)
             # and an empty whitelist leaves them nothing eligible to return;
@@ -6277,15 +6328,31 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             scope_session_ids.update(engine._store.session_lineage_descendants(str(engine.current_session_id or "")))
     except Exception as exc:
         logger.debug("LCM subagent scope read failed: %s", exc)
-    ordered = apply_prior(
-        ordered, scope_session_ids, now, scope_bias,
-        recency_floor=kwargs.get("recency_floor", getattr(engine._config, "recall_recency_floor", 0.5)),
-    )
+    fused = ordered
     window = rows_in_window(identity_rows, scope_session_ids, live_messages)
     # An own answer is only a copy, so it goes behind the messages of the window too.
-    own = {store_id for hit in (entry["hit"] for entry in ordered) if (store_id := hit.get("store_id")) is not None
+    own = {store_id for hit in (entry["hit"] for entry in fused) if (store_id := hit.get("store_id")) is not None
            and is_own_answer(identity_rows.get(store_id, hit))}
-    ordered = window_rows_last(window_rows_last(ordered, window), own)
+
+    def _placed(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        entries = apply_prior(
+            entries, scope_session_ids, now, scope_bias,
+            recency_floor=kwargs.get("recency_floor", getattr(engine._config, "recall_recency_floor", 0.5)),
+        )
+        return window_rows_last(window_rows_last(entries, window), own)
+
+    ordered = _placed(fused)
+    # -- While the message index is being built, the page the word search alone would give stands (index_reach). --
+    word_order: list[dict[str, Any]] = []
+    history_missing = index_reach is not None and index_reach[3] - index_reach[2] > _LCM_RECALL_INDEX_LAG_ROWS
+    if index_reach is not None and fts_arm_index is not None and len(arm_order) > 1 and arm_weights[fts_arm_index] > 0:
+        k = _LCM_RECALL_WORDS_ONLY_RRF_K if dispatch_timings is not None else _LCM_RECALL_RRF_K
+        word_order = _placed([{**entry, "rrf_score": arm_weights[fts_arm_index] / (k + entry["ranks"][fts_arm_index])}
+                              for entry in fused if fts_arm_index in entry["ranks"]])
+        if history_missing:
+            chunk = arm_order.index("chunk") if "chunk" in arm_order else -1
+            nearest = sorted((entry for entry in ordered if chunk in entry["ranks"]), key=lambda entry: entry["ranks"][chunk])
+            ordered = words_then_meaning(word_order, window_rows_last(window_rows_last(nearest, window), own), ordered, limit)
     # The #950 anchor is for a message the model does not have: it must not bring one of the window or an own answer back.
     behind = window | own
     anchor_hits = {
@@ -6315,10 +6382,21 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     fts_anchor_info: dict[str, Any] | None = None
     if bool(kwargs.get("fts_anchor", True)) and bool(
         getattr(engine._config, "recall_fts_anchor", True)
-    ):
+    ) and not (word_order and history_missing):  # that page is the word search's own
         ordered, fts_anchor_info = place_fts_anchor(
             ordered, anchor_hits, arm_order, limit, arm_weights=arm_weights
         )
+    # -- A few messages missing: the page a complete index gives, except that this chat's own newest messages stay on it.
+    #    Proactive recall keeps out as with the anchor: it drops hits by their own score. --
+    if word_order and not history_missing and kwargs.get("fts_anchor", True):
+        anchored = ordered[fts_anchor_info["position"] - 1] if fts_anchor_info and fts_anchor_info["fired"] else None
+        ordered = keep_word_hits(ordered, [
+            entry for entry in word_order[:limit] if entry["hit"].get("node_id") is None
+            and not index_reach[0] <= entry["hit"]["store_id"] <= index_reach[1]
+            and entry["hit"].get("session_id") in scope_session_ids and entry["hit"]["store_id"] not in behind
+        ], limit, anchor=anchored)
+        if anchored is not None:
+            fts_anchor_info["position"] = next(i for i, entry in enumerate(ordered, 1) if entry is anchored)
     # -- Best summary for the lowest other one; every message keeps its place, also the anchored one and those of the window.
     #    Proactive recall keeps out with the same internal keyword: it drops hits by their own score.
     #    Answer mode, the session floor, later statements and extra entries choose messages by what is already
@@ -6427,6 +6505,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         **({"time_window": time_window} if time_window else {}),
         **({"time_zone": time_zone} if time_zone is not None else {}),
         **({"incomplete": incomplete} if incomplete else {}),
+        **({"indexed": indexed_sentence(*index_reach[2:])} if index_reach and history_missing else {}),
         **({"read_summary_event_time": read_summary_event_time} if read_summary_event_time else {}),
     )
     if delivery_unit == "session":
