@@ -1,0 +1,59 @@
+"""#2989: the forms in which Hermes shows a message with pictures or sound later, made by Hermes' own functions and compared
+with LCM-X's copy. A host that changes a form turns this red.
+
+Runs only when a real Hermes runtime is available (the rule of ``test_real_plugin_manager_compaction.py``).
+"""
+from __future__ import annotations
+
+import json
+import subprocess
+import textwrap
+
+import pytest
+
+from hermes_lcm.identity_anchor import _host_media_forms
+from hermes_lcm.message_content import normalize_content_value
+from tests.test_real_host_bypass_cooldown_wire import HERMES
+
+pytestmark = [pytest.mark.skipif(HERMES is None, reason="no real Hermes runtime available"), pytest.mark.issue(2989)]
+
+_PROBE = textwrap.dedent(
+    """
+    import json, sys
+    from pathlib import Path
+    try:
+        from session_rules.turns import _durable_content
+        from agent.image_routing import build_native_content_parts
+        from tui_gateway.session_history import _build_persist_user_message
+    except ImportError as error:
+        print(json.dumps({"missing": str(error)})); raise SystemExit
+    folder = Path(sys.argv[1]); out = []
+    for words, names in (("look", ["a.png"]), ("look at\\nthese", ["a.png", "b c.png"]), ("", ["a.png"])):
+        paths = []
+        for name in names:
+            (folder / name).write_bytes(b"\\x89PNG\\r\\n\\x1a\\n" + name.encode() * 50); paths.append(str(folder / name))
+        parts, skipped = build_native_content_parts(words, paths)
+        assert not skipped
+        desktop = _build_persist_user_message(words, paths, parts)
+        out.append([parts, [_durable_content(parts), desktop, _durable_content(desktop)]])
+    first = [{"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD", "detail": "high"}}, {"type": "text", "text": "look"}]
+    sound = [{"type": "text", "text": "listen"}, {"type": "input_audio", "input_audio": {"data": "QUJD", "format": "wav"}}]
+    out += [[first, [_durable_content(first)]], [sound, [_durable_content(sound)]]]
+    print(json.dumps({"forms": out}))
+    """
+)
+
+
+def test_every_later_form_is_known(tmp_path):
+    python, src = HERMES
+    completed = subprocess.run(
+        [python, "-c", _PROBE, str(tmp_path)], cwd=src or None, capture_output=True, text=True, timeout=300, check=False,
+        env={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin", "HERMES_HOME": str(tmp_path), "PYTHONDONTWRITEBYTECODE": "1"},
+    )
+    assert completed.returncode == 0, completed.stderr[-4000:]
+    result = json.loads(completed.stdout.strip().splitlines()[-1])
+    if "missing" in result:
+        pytest.skip(f"this Hermes has no such function: {result['missing']}")
+    for parts, later in result["forms"]:
+        known = [normalize_content_value(form) for form in _host_media_forms(normalize_content_value(parts))]
+        assert [normalize_content_value(form) for form in later if normalize_content_value(form) not in known] == []

@@ -27,6 +27,7 @@ import hashlib
 import json
 import os
 import logging
+import re
 import sqlite3
 from collections import Counter, defaultdict
 from contextlib import suppress
@@ -74,6 +75,53 @@ _ROTATION_LINEAGE_UNRECORDED: set[tuple[str, str]] = set()  # store file and ses
 def _ws_equivalent(stored, identity) -> bool:
     return (identity[0] == "user" and bool(identity[1].strip()) and stored != identity
             and stored[1].strip() == identity[1].strip() and tuple(stored[2:]) == tuple(identity[2:]))
+
+
+_IMAGE_PARTS, _SOUND_PARTS = ("image", "image_url", "input_image"), ("audio", "input_audio")
+_IMAGE_HINTS_RE = re.compile(r"\n\n((?:\[Image attached at: [^\n]+\]\n?)+)\Z")
+_DEFAULT_IMAGE_ASK = "What do you see in this image?"
+
+
+def _host_saved_text(parts) -> str:
+    """The text Hermes saves for a user message in parts (its ``_durable_content``): a mark stands for a picture or a sound."""
+    lines = []
+    for part in parts:
+        kind = part.get("type") if isinstance(part, dict) else None
+        if kind == "text":
+            lines.append(str(part.get("text", "")))
+        elif kind in _IMAGE_PARTS:
+            url = part.get("image_url")
+            detail = part.get("detail") or (url.get("detail") if isinstance(url, dict) else None)
+            lines.append(f"[screenshot detail={detail}]" if detail in ("low", "high", "auto") else "[screenshot]")
+        elif kind in _SOUND_PARTS:
+            lines.append("[audio omitted: not kept in saved history]")
+    return "\n".join(lines)
+
+
+def _host_media_forms(content: str) -> list:
+    """The other forms in which Hermes hands over the user message stored as ``content``, [] if it holds no picture and no
+    sound. Everybody's: its saved text. Hermes Desktop's: at the end of the turn it writes ``@image:<path>`` for each
+    ``[Image attached at: <path>]`` (``_build_persist_user_message``), pictures kept, and saves the text of that."""
+    if not content.startswith("[{"):
+        return []
+    try:
+        parts = json.loads(content)
+    except (ValueError, RecursionError):
+        return []
+    kinds = [part.get("type") if isinstance(part, dict) else None for part in parts]
+    if not all(isinstance(kind, str) for kind in kinds) or not any(kind in _IMAGE_PARTS + _SOUND_PARTS for kind in kinds):
+        return []
+    forms = [_host_saved_text(parts)]
+    text = str(parts[0].get("text", "")) if kinds[0] == "text" and all(kind in _IMAGE_PARTS for kind in kinds[1:]) else ""
+    if hints := _IMAGE_HINTS_RE.search(text):
+        refs = "\n".join("@image:" + (path if not re.search(r"""[\s()\[\]{}<>"'`]""", path) else next(
+            (f"{quote}{path}{quote}" for quote in "`\"'" if quote not in path), path))
+            for path in re.findall(r"\[Image attached at: ([^\n]+)\]", hints[1]))
+        asked = text[:hints.start()]
+        for typed in (asked, "")[:1 + (asked == _DEFAULT_IMAGE_ASK)]:  # Hermes asks this for a picture sent without a word
+            shown = [{"type": "text", "text": f"{typed}\n{refs}" if typed else refs}, *parts[1:]]
+            forms += [shown, _host_saved_text(shown)]
+    return forms
 
 
 _HOST_REWRITE_PRESENCE_ROWS = 10_000
@@ -412,6 +460,11 @@ class IdentityAnchorMixin:
                     continue
                 row = self._identity_anchor_ws_row(identity, stamps[idx], [r for r, _f in by_stamp[stamps[idx]]], consumed)
                 if row is not None:  # R1-ws: the host persisted this occurrence without its edge whitespace
+                    plan.setdefault("ws", []).append((row, identity_messages[idx]))
+                    self._identity_anchor_take(idx, [row], consumed, matched, plan)
+                    continue
+                row = self._identity_anchor_media_row(identity, messages[idx], by_stamp[stamps[idx]], consumed)
+                if row is not None:  # a picture or sound message in the form Hermes keeps of it
                     plan.setdefault("ws", []).append((row, identity_messages[idx]))
                     self._identity_anchor_take(idx, [row], consumed, matched, plan)
                     continue
@@ -1525,6 +1578,39 @@ class IdentityAnchorMixin:
                     and _normalize_observed_at(row.get("observed_at")) == stamp and _ws_equivalent(stored, identity)):
                 return row
         return None
+
+    def _identity_anchor_media_row(self, identity, message, rows, consumed) -> Optional[dict]:
+        """The unconsumed user row at the SAME host stamp that holds this message's pictures or sound: nothing differs but the
+        marks Hermes puts in their place. Never a row that Hermes knows under other ids only."""
+        if identity[0] != "user" or not identity[1].strip():
+            return None
+        from .reconcile import _proof_user_identity
+
+        for row, forms in rows:
+            if row.get("role") != "user" or int(row["store_id"]) in consumed:
+                continue
+            shown = {_proof_user_identity(self._message_replay_identity({"role": "user", "content": form}, strip_carrier=False))
+                     for stored in forms for form in _host_media_forms(stored[1])}
+            if _proof_user_identity(identity) in shown and self._identity_anchor_same_uid(message, row):
+                return row
+        return None
+
+    def _identity_anchor_same_uid(self, message, row) -> bool:
+        """False only when both sides have host ids and they differ."""
+        from .config import host_message_uid_mode
+        from .host_uid import _valid_uid
+
+        uid = message.get("message_uid")
+        if not _valid_uid(uid) or host_message_uid_mode() == "off":
+            return True
+        try:
+            lineage, _problem = self._host_uid_lineage_key()
+            bound = self._store.host_uid_uids_of_stores(lineage, [row["store_id"]]) if lineage is not None else {}
+        except Exception as exc:
+            self._raise_ingest_busy(exc)
+            logger.warning("LCM picture message: its ids could not be read (%s); storing it as before", type(exc).__name__)
+            return False
+        return uid in bound.get(int(row["store_id"]), {uid})
 
     def _identity_anchor_carrier_group(self, message, consumed) -> Optional[list]:
         """D-D plan (ii): H1 merged LCM's DAG-verified carrier (R8) with user rows: the remainder's one exact

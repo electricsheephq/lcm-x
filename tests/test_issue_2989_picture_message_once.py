@@ -1,0 +1,152 @@
+"""#2989: a message with pictures or sound is one stored row, in whatever form the host shows it later.
+
+Hermes hands LCM-X the parts first. Its own database keeps text, with a mark in place of each picture, and the next turn or
+the next start shows that text; Hermes Desktop also writes the path in another way. The other tests name what stays two."""
+import json
+from contextlib import contextmanager
+from copy import deepcopy
+
+import pytest
+
+from hermes_lcm import host_uid_emit
+from hermes_lcm.config import LCMConfig
+from hermes_lcm.engine import LCMEngine
+from hermes_lcm.identity_anchor import _host_media_forms
+from tests.test_host_uid_shadow import _state_db
+
+pytestmark = pytest.mark.issue(2989)
+START = 1_790_000_000.0
+
+
+@pytest.fixture(autouse=True, params=["off", "shadow", "on"])
+def id_mode(request, monkeypatch, tmp_path):
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", request.param)
+    _state_db(tmp_path, [("S", None, None)])
+    monkeypatch.setattr(host_uid_emit, "_host_uid_capability", True)
+    return request.param
+
+
+@contextmanager
+def opened(path):
+    engine = LCMEngine(config=LCMConfig(database_path=str(path / "lcm.db"), embeddings_enabled=False), hermes_home=str(path))
+    engine.on_session_start("S", platform="telegram", context_length=200_000, conversation_id="conv")
+    try:
+        yield engine
+    finally:
+        engine.shutdown()
+
+
+def picture(number, size=30_000):
+    return {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{str(number) * size}"}}
+
+
+def asked(text, *names, pictures=None):
+    """As ``build_native_content_parts`` makes it."""
+    pictures = names if pictures is None else pictures
+    return [{"type": "text", "text": text + "\n\n" + "\n".join(f"[Image attached at: /m/{n}.png]" for n in names)},
+            *[picture(p) for p in pictures]]
+
+
+def saved(text, *names):
+    return text + "\n\n" + "\n".join(f"[Image attached at: /m/{n}.png]" for n in names) + "\n[screenshot]" * len(names)
+
+
+def row(at, content, role="user", uid=None):
+    return {"role": role, "content": content, "timestamp": START + at, "message_uid": uid or f"uid-{at:04d}"}
+
+
+def stored(engine):
+    return [r["content"] for r in engine._store.get_session_messages("S", limit=1000)]
+
+
+def turn(engine, history, *new):
+    messages = deepcopy([*history, *new])
+    engine._ingest_messages(messages)
+    return messages
+
+
+OPENING = [row(1, "hello"), row(2, "hi", "assistant")]
+ANSWER = row(4, "two cats", "assistant")
+SOUND = [{"type": "text", "text": "listen\n\n[Audio attached at: /m/1.wav | 3 s]"},
+         {"type": "input_audio", "input_audio": {"data": "QUJD" * 9000, "format": "wav"}}]
+FORMS = {
+    "one picture": (asked("look", 1), saved("look", 1)),
+    "two pictures": (asked("look", 1, 2), saved("look", 1, 2)),
+    "a small picture": ([asked("look", 1)[0], picture(1, 40)], saved("look", 1)),
+    "picture first, with a detail": ([{"type": "image_url", "image_url": {**picture(1)["image_url"], "detail": "low"}}, asked("look", 1)[0]],
+                                     "[screenshot detail=low]\nlook\n\n[Image attached at: /m/1.png]"),
+    "sound": (SOUND, "listen\n\n[Audio attached at: /m/1.wav | 3 s]\n[audio omitted: not kept in saved history]"),
+    "desktop, later in the turn": (asked("look", 1), [{"type": "text", "text": "look\n@image:/m/1.png"}, picture(1)]),
+    "desktop, after a restart": (asked("look", 1), "look\n@image:/m/1.png\n[screenshot]"),
+    "desktop, no words": (asked("What do you see in this image?", 1), "@image:/m/1.png\n[screenshot]"),
+    "desktop, a path with a space": (asked("look", "a b"), "look\n@image:`/m/a b.png`\n[screenshot]"),
+}
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["next turn", "after a restart"])
+@pytest.mark.parametrize("form", FORMS)
+def test_the_later_form_is_the_same_row(tmp_path, form, restart):
+    first, later = FORMS[form]
+    history = [*OPENING, row(3, later), ANSWER]
+    with opened(tmp_path) as engine:
+        turn(engine, OPENING, row(3, first), ANSWER)
+        before = stored(engine)
+        if not restart:
+            turn(engine, history, row(5, "and now?"))
+            turn(engine, history, row(5, "and now?"), row(6, "a dog", "assistant"))
+            assert stored(engine) == [*before, "and now?", "a dog"]
+    with opened(tmp_path) as engine:
+        messages = turn(engine, history, row(5, "and now?"), row(6, "a dog", "assistant"))
+        assert stored(engine) == [*before, "and now?", "a dog"]
+        # The list's message stands for the first row, so a summary covers it there.
+        ids = engine._get_store_id_map_for_messages(messages)
+        assert [ids.get(id(m)) for m in messages] == [1, 2, 3, 4, 5, 6]
+
+
+def test_two_pictures_with_the_same_words_stay_two(tmp_path):
+    with opened(tmp_path) as engine:
+        turn(engine, OPENING, row(3, asked("look", 1)), ANSWER)
+        turn(engine, [*OPENING, row(3, saved("look", 1)), ANSWER], row(5, asked("look", 2)), row(6, "a dog", "assistant"))
+        turn(engine, [*OPENING, row(3, saved("look", 1)), ANSWER, row(5, saved("look", 2)), row(6, "a dog", "assistant")],
+             row(7, asked("look", 1)), row(8, "cats again", "assistant"))  # the first picture, really sent again
+        assert len(stored(engine)) == 8
+    with opened(tmp_path) as engine:
+        turn(engine, [*OPENING, row(3, saved("look", 1)), ANSWER, row(5, saved("look", 2)), row(6, "a dog", "assistant"),
+                      row(7, saved("look", 1)), row(8, "cats again", "assistant")])
+        assert len(stored(engine)) == 8
+
+
+@pytest.mark.parametrize("name, later", {
+    "other words": row(3, saved("look here", 1)),
+    "another picture": row(3, saved("look", 2)),
+    "a picture less": row(3, "look\n\n[Image attached at: /m/1.png]"),
+    "more words behind it": row(3, saved("look", 1) + "\nand another thing"),
+    "another time": row(3.5, saved("look", 1), uid="uid-0003b"),
+}.items(), ids=lambda value: value if isinstance(value, str) else "")
+def test_any_other_difference_is_stored(tmp_path, name, later):
+    with opened(tmp_path) as engine:
+        turn(engine, OPENING, row(3, asked("look", 1)), ANSWER)
+        turn(engine, [*OPENING, later, ANSWER], row(5, "and now?"))
+        assert later["content"] in stored(engine) and len(stored(engine)) == 6
+
+
+def test_another_id_at_the_same_time_is_another_message(tmp_path, id_mode):
+    with opened(tmp_path) as engine:
+        turn(engine, OPENING, row(3, asked("look", 1)), ANSWER)
+        turn(engine, [*OPENING, row(3, saved("look", 1), uid="uid-other"), ANSWER], row(5, "and now?"))
+        assert len(stored(engine)) == (5 if id_mode == "off" else 6)
+
+
+def test_the_picture_stays_stored_and_the_list_unchanged(tmp_path):
+    with opened(tmp_path) as engine:
+        turn(engine, OPENING, row(3, asked("look", 1)), ANSWER)
+        before = engine._store.get_session_messages("S", limit=10)
+        history = [*OPENING, row(3, saved("look", 1)), ANSWER, row(5, "and now?")]
+        assert turn(engine, history) == history
+        assert engine._store.get_session_messages("S", limit=4) == before
+        assert engine._message_replay_identity(before[2], stored_row=True)[1] == json.dumps(asked("look", 1), sort_keys=True)
+
+
+@pytest.mark.parametrize("content", ["", "look", "[1, 2]", "[{", '[{"type": "text", "text": "a list, no picture"}]', '[{"type": ["image"]}]'])
+def test_a_message_without_pictures_has_no_other_form(content):
+    assert _host_media_forms(content) == []

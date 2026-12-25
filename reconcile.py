@@ -1276,7 +1276,9 @@ class ReconcileMixin:
     def _capture_host_rewrite(self, store_id, identity, stored, message) -> None:
         """Record one override; drop the watch only once it is durable or refused."""
         watch, overrides = self._host_rewrite_state()
-        reuse = bool(extract_externalized_ref(stored))  # reuse the raw payload: no second file
+        # Reuse the raw payload, no second file, when only edge whitespace differs (not for a picture's saved text).
+        reuse = bool(extract_externalized_ref(stored)) and (
+            _proof_user_identity(self._message_replay_identity(message)) == _proof_user_identity(identity))
         protected = {"content": stored} if reuse else protect_messages_for_ingest(
             [message], config=self._config, hermes_home=self._hermes_home, session_id=self._session_id,
             context_window_tokens=self._publish_ingest_context_window(),
