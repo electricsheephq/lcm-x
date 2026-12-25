@@ -864,6 +864,68 @@ def test_a_list_that_takes_too_long_leaves_the_best_found_so_far(tmp_path, monke
     store.close()
 
 
+@pytest.mark.parametrize("k, steps", [(3, 1), (10, 2)])
+def test_time_over_in_the_second_scoring_keeps_the_hits_in_the_range(tmp_path, monkeypatch, k, steps):
+    """The rows between the best three lie outside the range, so the second scoring reads more than ``k`` rows."""
+    store, inside = _open(tmp_path / "lcm.db"), (3, 90, 200, 700, 1_500)
+    with store._write_transaction():
+        for number in range(1, 2_001):
+            vector = np.eye(DIM)[0] * np.cos(number / 2_000) + np.eye(DIM)[1] * np.sin(number / 2_000)
+            _add(store.connection, number, vector, written=T0 + 7_000, observed=T0 if number in inside else T0 - 5_000)
+    _pieces(monkeypatch, 500, 2)
+    dates = {"since": T0 - 1, "until": T0 + 1}
+    whole = _row_by_row(store, "knn_chunks", np.eye(DIM)[0], k, **dates)
+    endless = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT max(i), 1, 0 FROM n"
+    late, clock, scorings = [0.0], time.monotonic, []
+
+    def first_is_endless(_step, sql):
+        if "'chunk')), CAST" not in sql:
+            return sql
+        scorings.append(sql)
+        return endless if len(scorings) <= 2 else sql  # ``_dated`` asks twice for a statement it changes.
+
+    # Of 100 s the last 40 are the reserve. After the lookups 6 s are left, and 5 of them must stay after the cut.
+    monkeypatch.setattr(vsm, "_PIECE_RESERVE_S", 40.0)
+    monkeypatch.setattr(vsm, "_monotonic", lambda: clock() + late[0])
+    with _dated(monkeypatch, spoil=first_is_endless, on_lookup=lambda count: late.__setitem__(0, 94.0 * (count == steps))
+                ) as seen, _no_leftovers(monkeypatch):
+        end = clock() + 100
+        result = _search(store, "knn_chunks", np.eye(DIM)[0], k, deadline=end, **dates)
+        assert vsm._monotonic() < end - 1
+    assert (result.coverage, len(seen[0].looked_up), len(scorings)) == ("bounded", steps, 3)
+    assert [row[0] for row in result] == [f"{number}:0" for number in inside[:k]] == [row[0] for row in whole]
+    assert [row[1] for row in result] == pytest.approx([row[1] for row in whole], abs=1e-6)
+    store.close()
+
+
+def test_the_first_vector_written_during_a_dated_search_is_found(tmp_path, monkeypatch):
+    """Only archived vectors, and a second connection stores the first live one before the candidates are listed."""
+    path = tmp_path / "lcm.db"
+    store, rng = _open(path), np.random.default_rng(19)
+    with store._write_transaction():
+        for number in range(1, 301):
+            _add(store.connection, number, _unit(rng), archived=1)
+    question, dates, whole_corpus = _unit(rng), {"until": T0 + 5_000}, VectorStore._search_whole_corpus
+    writes = []
+
+    def then_write(self, *args, **kwargs):
+        found = whole_corpus(self, *args, **kwargs)
+        if writes:
+            with contextlib.closing(sqlite3.connect(path)) as conn, conn:
+                writes.pop()(conn)
+        return found
+
+    monkeypatch.setattr(VectorStore, "_search_whole_corpus", then_write)
+    with _dated(monkeypatch) as seen:
+        result = _search(store, "knn_chunks", question, **dates)
+        assert (list(result), result.coverage, result.reason) == ([], "none", None)
+        writes.append(lambda conn: _add(conn, 301, question))
+        result = _search(store, "knn_chunks", question, **dates)
+    assert ([row[0] for row in result], result.coverage) == (["301:0"], "full")
+    assert [one.found for one in seen] == [None, None]
+    store.close()
+
+
 def test_a_list_comes_first_for_other_filters_and_in_a_small_store(corpus, monkeypatch):
     with _dated(monkeypatch) as seen:
         for options in ({"conversation_ids": ["s3"]}, {"source": "cli"}, {"hide_copies": True}):
@@ -875,6 +937,23 @@ def test_a_list_comes_first_for_other_filters_and_in_a_small_store(corpus, monke
             corpus._search_whole_corpus(np, _identity("knn_chunks"), DIM, np.eye(DIM)[0], 10, chunk=True,
                                         deadline=None, dates=(T0 + 700, None))
         assert [one.found for one in seen] == [None] and len(connections) == opened
+
+
+@pytest.mark.parametrize("own, read", [(200, False), (201, True)])
+def test_only_the_vectors_of_the_searched_model_make_a_store_large(tmp_path, monkeypatch, own, read):
+    """An older model left 1,000 vectors below those of the new one."""
+    store, rng = _open(tmp_path / "lcm.db"), np.random.default_rng(20)
+    with store._write_transaction():
+        for number in range(1, 1_001):
+            _add(store.connection, number, _unit(rng), model="other")
+        for number in range(1, own + 1):
+            _add(store.connection, number, _unit(rng))
+    question, dates = _unit(rng), {"since": T0 + 50, "until": T0 + 150}
+    with _dated(monkeypatch, small_bytes=200 * DIM * 4) as seen:
+        result = _search(store, "knn_chunks", question, deadline=time.monotonic() + 60, **dates)
+        _assert_same(result, store, "knn_chunks", question, 10, **dates)
+    assert len(result) == 10 and (seen[0].found is not None) == read
+    store.close()
 
 
 def test_a_damaged_vector_outside_the_range_does_not_change_a_dated_answer(tmp_path, monkeypatch, caplog):

@@ -2625,7 +2625,12 @@ class VectorStore:
                         f"SELECT (SELECT min(rowid) FROM {table}), (SELECT max(rowid) FROM {table})").fetchone()
                     rows = 0 if low is None else high - low + 1
                     if dates is not None:
-                        if rows * dim * 4 <= _TWO_READERS_BYTES:
+                        few = _TWO_READERS_BYTES // (dim * 4)
+                        # Those of an older model and archived ones do not count, although they are read past.
+                        if rows <= few or first.execute(
+                            """SELECT count(*) FROM (SELECT 1 FROM lcm_chunk_meta
+                                WHERE identity_hash = ? AND archived = 0 LIMIT ?)""", (identity, few + 1),
+                        ).fetchone()[0] <= few:
                             return None
                         recent = self._recent_messages_sql(first, dates[0])
                         if recent is not None:
@@ -2764,6 +2769,8 @@ class VectorStore:
         exact_query = numpy.asarray(query, dtype=numpy.float64)
         take = first_look = max(4 * k, 200)
         all_checked = True
+        passed: list[int] = []  # Rows looked up and found between the dates.
+        scoring_end: float | None = None
 
         def list_shown() -> list[int]:
             return json.loads(conn.execute(
@@ -2781,10 +2788,10 @@ class VectorStore:
             lookups = len(scores) if written is not None else min(_DATED_LOOKUPS, len(scores))
             top = numpy.argpartition(scores, len(scores) - lookups)[len(scores) - lookups:]
             top = rowids[top[numpy.argsort(-scores[top])]].tolist()
-            passed: list[int] = []
             place, enough, all_checked = 0, False, False
             # In steps, up to the last quarter of the reserve: those found so far are still the best ones.
             late = None if deadline is None or stop_at is None else (stop_at + 3 * deadline) / 4
+            scoring_end = None if deadline is None or late is None else (late + deadline) / 2
             try:
                 with _interrupt_read_on_deadline(conn, late):
                     while place < lookups and not enough and (late is None or _monotonic() < late):
@@ -2810,11 +2817,22 @@ class VectorStore:
             edge = -numpy.inf if everything else numpy.partition(scores, len(scores) - take)[len(scores) - take]
             near = rowids[scores >= edge - _SCORE_MARGIN].tolist()
             best: list[tuple[int, str, float, str]] = []
-            for start in range(0, len(near), piece_rows):
-                heads, vectors = self._read_piece(
-                    numpy, conn, head, source + shown, (json.dumps(near[start:start + piece_rows]), identity, *bounds), dim)
-                exact = (vectors.astype(numpy.float64) * exact_query).sum(axis=1)
-                best.extend((int(row[0]), str(row[1]), float(score), str(row[2])) for row, score in zip(heads, exact))
+            try:
+                with _interrupt_read_on_deadline(conn, scoring_end):
+                    for start in range(0, len(near), piece_rows):
+                        heads, vectors = self._read_piece(
+                            numpy, conn, head, source + shown,
+                            (json.dumps(near[start:start + piece_rows]), identity, *bounds), dim)
+                        exact = (vectors.astype(numpy.float64) * exact_query).sum(axis=1)
+                        best.extend((int(row[0]), str(row[1]), float(score), str(row[2])) for row, score in zip(heads, exact))
+            except sqlite3.Error as exc:
+                if scoring_end is None or not _is_interrupt(exc):
+                    raise
+                # No time for all of them. The rest goes to the best ``k`` known to lie between the dates.
+                rowids, scores = keep(passed)
+                first_k = numpy.lexsort((-rowids, -scores))[:k]
+                rowids, scores, all_checked, scoring_end = rowids[first_k], scores[first_k], False, None
+                continue
             inside = set(rowids[scores >= edge].tolist())
             if everything or sum(row[0] in inside for row in best) >= k:
                 best.sort(key=self._rank_key)
