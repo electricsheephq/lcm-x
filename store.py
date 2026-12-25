@@ -3739,8 +3739,10 @@ class MessageStore:
         return looks > 0
 
     def _messages_with_piece(self, piece: str, first: int, last: int, *, every_place: bool = False) -> list[int]:
-        """The messages between two ids that hold this text, from the trigram index, each once or once a place. Up to two characters are the beginning of a piece:
-        one walk over all of these takes a few milliseconds for 10,000 messages, asking for each of them far longer."""
+        """The messages between two ids that hold this text, from the trigram index: each once, or once a place.
+
+        Up to two characters are the beginning of a piece. One walk over all of these takes a few milliseconds for
+        10,000 messages, asking for each of them far longer."""
         if len(piece) > 2:
             sql = "SELECT json_group_array(rowid) FROM messages_fts_tri WHERE messages_fts_tri MATCH ? AND rowid BETWEEN ? AND ?"
             return json.loads(self._conn.execute(sql, (f'"{piece}"', first, last)).fetchone()[0])

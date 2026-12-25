@@ -1,5 +1,5 @@
 {
-  "digest": "c71303401fdd5ee62ba230b547c010a01bc3da612d9e47a370d8312802fe2f5a",
+  "digest": "48ccdcfd60ed69c487db6f8823fb3fafc8011ec84abf89cf9db327c044e0ee7c",
   "objects": {
     "idx_lcm_chunk_meta_identity_embedded_at": {
       "digest": "c8877e89d3f3d13676f5d3f9f635d01429723b2248b05975a93868e1f107f512",
@@ -222,7 +222,7 @@
       "type": "table"
     },
     "messages_tri_text": {
-      "digest": "45a02525bd1d4a6b15a2dd2827d40dac919c7d905647d3c49da2f06896170754",
+      "digest": "fe7ce583b34c615836b906e7f1b71e6b20f4c25c99bea3673201e8442494b0ea",
       "table": "messages_tri_text",
       "type": "view"
     },
@@ -257,17 +257,17 @@
       "type": "trigger"
     },
     "msg_fts_tri_delete": {
-      "digest": "5dc978f2723ecef260f9329f6c439fca52b5a1b5b31bafaf26125cdb53b54e2f",
+      "digest": "0ac286f6ac6a2e7c306e1867572bcc8729b956ff6d9e801eb278197629dbc37a",
       "table": "messages",
       "type": "trigger"
     },
     "msg_fts_tri_insert": {
-      "digest": "54f51f19c5e809b7bd746291a04a9c2197f9c9c33e924b2a2273cda5b7a6b044",
+      "digest": "67be4dbcaa84f4b01249a1a4ad3d7c03309a30620740d3524f8e210c5df644d3",
       "table": "messages",
       "type": "trigger"
     },
     "msg_fts_tri_update": {
-      "digest": "2fadc7d816281c93296293534d90cf114d4bf6e997554bd47b72ff60c4d69479",
+      "digest": "20a0e37b06000dde7259eee74ae80647cdff9ba272cb6f1870e7bfc330dd5cfa",
       "table": "messages",
       "type": "trigger"
     },

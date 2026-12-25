@@ -23,13 +23,13 @@ SHAPES = ("no-origin", "no-source", "column", "nullable", "indexed")
 # #2975 adds the partial tool-call index to each shape with schema_version still 5.
 # The trigram index adds its table, view and triggers to each shape with schema_version still 5.
 SCHEMA_HASHES = {
-    "no-origin": "003337509b79c354fd8aaba11132acf88411ef5c61411cf469fc18af5f53ac13",
-    "no-source": "f86906e6df08362974d7868a17f925f5f052bb0c50b3bff35f4945c08db9c131",
-    "column": "c3807bfbdbd7b21853a14a9bfa8639487bbc026199501d2564fbad73984fce1d",
-    "nullable": "1104603fb06b6adccac429346b86c6d59ba45ac7c3a1b1ccd2093d0ec989a9d7",
-    "indexed": "c3807bfbdbd7b21853a14a9bfa8639487bbc026199501d2564fbad73984fce1d",
-    "fresh": "1a2eda23ed3ac5fc8c6cc47442b50a29fc677e278a0c345817c8a602281eee38",
-    "v0.26.2": "78b67ec5c43a9f9bca30178780056c9477f3d48c6ad5022db66a8f32dd620287",
+    "no-origin": "ff9f1878c8791206d444ee27aa31cd429a15b8bc1aa031e46ec7c5c8a99e8386",
+    "no-source": "a50322bcc7febcfee45f70296784da1d3822814c98b47e738a016dfd48bc123d",
+    "column": "7bcd32333b0f97f09145d52688a3204084412813d983ffe856b024188f58d871",
+    "nullable": "a5c444d51910cbf669a87f03665770c78f0ce69d6e26010eafaddde257d9888e",
+    "indexed": "7bcd32333b0f97f09145d52688a3204084412813d983ffe856b024188f58d871",
+    "fresh": "1310a2a45093c2f2f8f53ca73a7ce247ef6bd6ea5a732c2cb77d8c38ce8d35a0",
+    "v0.26.2": "47b0198675d501b8799df96adecc6a2c191dfe8e90a72b649dc20a1c11b2cb01",
 }
 
 
