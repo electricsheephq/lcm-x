@@ -651,6 +651,13 @@ def register_session_purge(name: str, purge: Callable[[sqlite3.Connection, str, 
     _SESSION_PURGES[name] = purge  # keyed by name: a reloaded module replaces its purge
 
 
+def session_purges_committed(conn: sqlite3.Connection) -> None:
+    """Both delete paths call this once the deletion is stored: only now does no other process see the rows any more.
+    A purge with something left to do then has it as its ``after_commit``."""
+    for purge in tuple(_SESSION_PURGES.values()):
+        getattr(purge, "after_commit", lambda _conn: None)(conn)
+
+
 def run_session_purges(
     conn: sqlite3.Connection, sessions_sql: str, args: tuple = (), *, preserve_summary_nodes: bool = False,
 ) -> None:
@@ -1512,7 +1519,8 @@ class MessageStore:
                 (session_id,),
             )
             deleted = cur.rowcount if cur.rowcount is not None else 0
-            return deleted
+        session_purges_committed(self._conn)
+        return deleted
 
     def gc_externalized_tool_result(
         self,

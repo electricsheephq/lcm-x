@@ -540,7 +540,7 @@ def test_cached_group_is_kept_when_later_siblings_fill_cache(make_engine, worker
     assert list(prep._merges[job.key]) == list(map(_ids, job.merge_plan))
 
 
-@pytest.mark.parametrize("movement", ["frontier", "generation"])
+@pytest.mark.parametrize("movement", ["session", "generation"])
 def test_moved_during_call_is_not_cached(make_engine, worker, prep, model, monkeypatch, movement):
     engine = make_engine()
     _add_nodes(engine)
@@ -552,7 +552,7 @@ def test_moved_during_call_is_not_cached(make_engine, worker, prep, model, monke
             prep.discard(path)
         else:
             with sqlite3.connect(path) as conn:
-                conn.execute("UPDATE lcm_lifecycle_state SET current_frontier_store_id = 42 WHERE conversation_id = 'conv'")
+                conn.execute("UPDATE lcm_lifecycle_state SET current_session_id = 'T' WHERE conversation_id = 'conv'")
         return invoke(*args, **kwargs)
 
     monkeypatch.setattr(escalation, "_invoke_summary_llm", move)
