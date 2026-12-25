@@ -190,9 +190,8 @@ class RollupStore:
         """Move the store's rollups to this calendar; report whether the store has a zone note."""
         noted = stored_rollup_zone(self._conn)
         self.noted = noted is not None
-        lost = self._own_zone_differs()
-        if self._calendar_settled(noted) or lost or not self.moves_zone:
-            self.zone_lost |= lost or not self._calendar_settled(noted)
+        if self._calendar_settled(noted) or not self.moves_zone:
+            self.zone_lost |= not self._calendar_settled(noted)
             return noted is not None
         with self._write_transaction():
             self._conn.execute("BEGIN IMMEDIATE")
