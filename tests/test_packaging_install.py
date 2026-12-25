@@ -136,7 +136,7 @@ def _register_plugin_with_command(
         def register_context_engine(self, engine):
             self.engine = engine
 
-        def register_command(self, name, handler, description=""):
+        def register_command(self, name, handler, description="", args_hint=""):
             self.commands[name] = handler
 
     ctx = _Ctx()
@@ -637,7 +637,8 @@ def test_lcm_grep_declares_opt_in_externalized_content_scope():
     schema = next(item for item in engine.get_tool_schemas() if item["name"] == "lcm_grep")
     properties = schema["parameters"]["properties"]
 
-    assert properties["content_scope"]["default"] == "history"
+    # Left out it means more than 'history' over other chats, so no default is declared.
+    assert "default" not in properties["content_scope"]
     assert properties["content_scope"]["enum"] == ["history", "externalized", "both"]
     assert properties["externalized_refs"]["maxItems"] == 256
 

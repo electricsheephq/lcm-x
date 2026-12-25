@@ -1073,6 +1073,37 @@ def test_integrity_check_malformed_error_is_fail(tmp_path, monkeypatch):
     conn.close()
 
 
+def test_a_message_stored_during_the_background_check_leaves_no_flag(tmp_path, monkeypatch):
+    """#3941: the flag would stay in the store, and every doctor would report it until the next check passes."""
+    from hermes_lcm.store import MessageStore, build_message_fts_spec
+
+    store, spec, stored = MessageStore(tmp_path / "lcm.db"), build_message_fts_spec(), []
+    db_bootstrap.join_background_integrity_scans(timeout=30)
+    store.append("s", {"role": "user", "content": "first"})
+    db_bootstrap._record_integrity_checked(store.connection, spec, now=1.0)  # the first open had already set it
+    store.connection.commit()
+    real = db_bootstrap.writer_connection
+
+    def between(sql):
+        if sql.startswith("SELECT COUNT(*)") and "messages_fts_docsize" in sql and not stored:
+            stored.append(store.append("other", {"role": "user", "content": "second"}))
+
+    def watched(*args, **kwargs):
+        conn = real(*args, **kwargs)
+        conn.set_trace_callback(between)
+        return conn
+
+    monkeypatch.setattr(db_bootstrap, "writer_connection", watched)
+    try:
+        assert db_bootstrap._dispatch_background_integrity_scan(store.connection, spec)
+        db_bootstrap.join_background_integrity_scans(timeout=30)
+        assert stored and store.get(stored[0])["content"] == "second"
+        assert db_bootstrap.load_integrity_failed(store.connection, spec) is None
+        assert db_bootstrap._load_integrity_checked_at(store.connection, spec) > 1.0  # the check did finish, and passed
+    finally:
+        store.close()
+
+
 def test_fts_repair_lock_budget_propagates_without_destructive_repair(tmp_path, monkeypatch):
     """A bounded ownership failure is not reclassified as FTS corruption."""
     conn = _make_conn(tmp_path)

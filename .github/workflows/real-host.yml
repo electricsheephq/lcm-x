@@ -80,6 +80,7 @@ jobs:
             tests/test_real_host_persistence_handle.py \
             tests/test_real_host_config_resolution.py \
             tests/test_real_host_import_resolution.py \
+            tests/test_real_host_lcm_command.py \
             tests/test_real_host_message_key.py \
             tests/test_real_host_native_compaction.py \
             tests/test_real_host_recovery_attempts.py \

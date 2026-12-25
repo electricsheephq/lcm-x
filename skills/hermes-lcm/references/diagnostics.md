@@ -33,7 +33,7 @@ backups include an existing `<database filename>.records` as `<backup filename>.
 restore both together. Recorder snapshots exclude records. See
 [the records container](https://github.com/electricsheephq/lcm-x/blob/main/docs/records.md).
 
-If optional slash commands are enabled, `/lcm status` and `/lcm doctor` expose the corresponding operator views.
+The user can type `/lcm status`, `/lcm map` and `/lcm doctor` for the corresponding views: in a chat app a short form, in Hermes' terminal or desktop app the full one. The other `/lcm` commands are locked until the operator sets `LCM_ENABLE_SLASH_COMMAND=1`.
 
 From the first missing-lineage refusal, `compaction stuck` shows the streak, when it began and how many tokens are waiting, when those details are available.
 
@@ -130,7 +130,7 @@ Cleanup apply is separately feature-gated. Never infer permission to enable it f
   Genuine repeated messages without a stamp or host UID can also be counted. See the v0.30.5 known issue
   in [Session lifecycle](session-lifecycle.md).
   The check scans at most 20,000 in-scope rows, the most recently written sessions first, and reports a partial count past that limit.
-- LOCAL catch-up: `/lcm status` exposes `embedding_incremental_last_pass`; doctor readiness includes the database's maintenance outcome. `model_preparing`, `model_unavailable`, `lease_held`, `circuit_open` and `row_backoff` describe deferred work; `no_progress`, `model_prepare_exhausted`, refusal/error or `queue_capacity_exhausted` need inspection. Summary coverage alone does not certify chunk coverage. Full-text recall remains available while semantic coverage is incomplete.
+- LOCAL catch-up: `/lcm status` exposes `embedding_incremental_last_pass`; doctor readiness includes the database's maintenance outcome. `model_preparing`, `model_unavailable`, `lease_held`, `circuit_open` and `row_backoff` describe deferred work; `no_progress`, `model_prepare_exhausted`, refusal/error or `queue_capacity_exhausted` need inspection. `local_model_kept` and `auto_register_superseded` are no failures: the store holds another local model's vectors, and the doctor says which `LCM_EMBEDDING_MODEL` to set, with `LCM_EMBEDDING_PROVIDER=fastembed`; do not run `/lcm embed warmup` for it, which replaces that model. Summary coverage alone does not certify chunk coverage. Full-text recall remains available while semantic coverage is incomplete.
 - Unbound status after restart: send a normal message, then check again.
 - `LCM shutdown drain timed out ... child=<12 hex> has up to N handed-over row(s) not yet stored ... (#2483)`: a delegated
   child's early store was still waiting on a busy database when the engine shut down. Those rows are lost only if

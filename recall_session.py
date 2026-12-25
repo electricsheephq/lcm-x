@@ -8,7 +8,7 @@ from pathlib import Path
 import sqlite3
 import time
 
-from . import tokens
+from . import schemas, tokens
 from .message_analysis import _tool_call_id
 from .reasoning import resolve_occurrence_time
 from .recall_delivery import _message_event_time, _timestamp_in_window, _without_event_time
@@ -29,7 +29,8 @@ def session_schema(schema):
         "within 16,000 estimated tokens and 64,000 JSON characters. Both details return full source rows. "
         "limit bounds seeds; total_results can exceed limit. include selects seed arms; "
         "even summary seeds expand to raw source messages. Explicit exclusions remain hard filters. "
-        "A hit without event_time has stored: the day this message was stored; for imported chats the day it was written."
+        "A hit without event_time has stored: the day this message was stored; for imported chats the day it was written. "
+        + schemas.RECALL_SAVED_OUTPUTS_DESCRIPTION.rstrip() + schemas._INCOMPLETE_DESCRIPTION
     )
     props = schema["parameters"]["properties"]
     props["limit"]["description"] = "Ranked seed limit (default 8, maximum 25), not delivered message count."
