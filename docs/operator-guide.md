@@ -1120,7 +1120,7 @@ positive guard budget of at most twice the builds-per-pass setting therefore
 allows no follow-up pass, and above that the number of follow-ups depends on
 the calls each pass spends. A follow-up pass makes a summary call only while the guard has more calls left than twice the builds-per-pass setting; a build it interrupts for that reason is not stored, is logged as "LCM rollup not stored: continuation spend reserve reached", and stays stale for a later pass. A first pass that runs out of time before it builds
 anything is retried once, and a follow-up pass that makes no progress ends the
-chain. Where rollups are not built from first-level summaries, a pass that
+chain. So does a build whose calls all failed because no model answered. Where rollups are not built from first-level summaries, a pass that
 stops with only weeks and months left, other than early retries, requests no
 follow-up; they wait for a later pass, such as a session bind, a later
 compaction or a reader's request. Rows marked failed still wait for the
@@ -1324,9 +1324,10 @@ the older text stays readable.
 then that limit applies to all of them. A compaction keeps its 120 seconds. Exactly 120
 in the Hermes profile counts as not set, because older Hermes versions often saved that
 default into it. To get 120 seconds for all calls, set `LCM_SUMMARY_TIMEOUT_MS=120000`.
-With a model that writes 20 to 40 tokens a second, for example a local one, that is too
-few for a busy day or week, and most of them then stay without a text; a still slower
-model needs more than the default. A build makes a second
+With a model that writes 25 to 40 tokens a second, for example a local one, that is too
+few for the weeks of a busy chat, and at 25 to 30 tokens a second for most days of a
+very busy one; they then stay without a text. A still slower model may need more than
+the default. A build makes a second
 call when the first one fails, and each fallback model adds two more. The second call
 asks for a shorter text. For a week or month built from first-level summaries that is at
 most 4,000 tokens, whatever `LCM_L2_BUDGET_RATIO` says, with at most 8,000 reserved for
@@ -1338,13 +1339,16 @@ first-level summaries can make one more before these, with its own messages.
 
 So a build takes minutes, sometimes much longer. With one summary model, and every
 call running into its limit, it is about 10 minutes for a day, about 15 for a first-level
-day, and about 20 for a week or month. It gets longer when Hermes falls back to
+day, and about 20 for a week or month. Each fallback model that hangs too adds 10 minutes
+for a day and 20 for a week or month. LCM-X then ends the work that this compaction
+started, and the next compaction or session start takes it up again. A build also gets
+longer when Hermes falls back to
 another provider inside the same call, when an answer keeps streaming, or when an answer
 is too long and is summarised again. On some routes Hermes sets no upper limit of its own. With a
-fallback model, a hanging week or month can outlive its claim of 25
-minutes. So can a hanging first-level day if your limit is above 500 seconds with one
-model, or above 300 seconds with one fallback model. Another process may then take the
-period over, and the late text is dropped.
+fallback model, a hanging week, month or first-level day can outlive its claim of 25
+minutes, and with two of them any day can. With one model that takes a limit of your own
+above 500 seconds. Another process may then take the period over, and the late text is
+dropped.
 
 **Who waits for a build.** A build holds no database lock during a call, and a
 compaction does not wait for it as long as the model takes both requests at once.
@@ -1354,13 +1358,14 @@ It does wait when:
   and any two rollup builds or background preparations run at once. A rebuild by
   hand counts too.
 - The model server takes one request at a time and Hermes does not know it. The
-  compaction's calls can then run out of time in the queue, and it stores cut text
-  instead of a summary. Set `auxiliary.compression.max_concurrency: 1` there (then
+  compaction's calls can then run out of time in the queue. It usually ends without a
+  new summary then and tries again later. Set `auxiliary.compression.max_concurrency: 1` there (then
   [no rollup is built by itself](#rollups-one-compression-call), and only a rebuild by
   hand can hold up a compaction), or
   `LCM_SUMMARY_TIMEOUT_MS=120000`, which makes the wait for a rollup call
   shorter but does not end it. A day, week or month that needs longer then fails,
-  and LCM-X tries it again after an hour, later after up to a day.
+  and LCM-X tries it again after an hour. In a store that builds from first-level
+  summaries the wait then grows, up to a day.
 
 One worker builds the rollups of all chats of a process, so a hanging week holds up
 the other chats' rollups for as long.
