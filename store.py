@@ -331,7 +331,7 @@ def _written_range_sql(
 
 def _range_ids_sql(
     conn: sqlite3.Connection, session_id: str | None, time_from: float | None, time_to: float | None, *,
-    event_time: bool, fts_table: str, match: str,
+    event_time: bool, fts_table: str = "", match: str | None = None,
 ) -> tuple[str, list[Any]] | None:
     """Select every id that ``session_id`` and the dates can pass, from the time indexes alone.
 
@@ -339,21 +339,23 @@ def _range_ids_sql(
     two lies in the range. And when the ``timestamp`` counts, ``observed_at`` is not between 2000 and ``time_from``:
     it is missing, older, or later than the write. That second list stays short on the day of an import.
     The shorter one is taken. ``_written_range_sql`` answers for one session, for few matches, when both lists are too
-    long, and without idx_msg_conversation_observed, which the first host-stamped turn makes."""
+    long, and without idx_msg_conversation_observed, which the first host-stamped turn makes.
+    Without ``match`` None in all these cases. An id can come twice."""
     dates = [date for date in (time_from, time_to) if date is not None]
     if session_id is not None or not dates:
         return _written_range_sql(conn, session_id, time_from)
     try:  # It names both indexes, so without one of them it fails before it reads anything.
+        found = "SELECT 1" if match is None else f"SELECT 1 FROM {fts_table} WHERE {fts_table} MATCH ? LIMIT ?"
         matches = conn.execute(
-            f"""SELECT count(*) FROM (SELECT 1 FROM {fts_table} WHERE {fts_table} MATCH ? LIMIT ?)
+            f"""SELECT count(*) FROM ({found})
                 WHERE EXISTS (SELECT 1 FROM messages INDEXED BY idx_msg_conversation_observed)
                   AND EXISTS (SELECT 1 FROM messages INDEXED BY idx_msg_session_ts)""",
-            (match, _RANK_FIRST_FEW_MATCHES + 1)).fetchone()[0]
+            () if match is None else (match, _RANK_FIRST_FEW_MATCHES + 1)).fetchone()[0]
     except sqlite3.OperationalError as exc:
         if not str(exc).startswith("no such index: "):
             raise
-        return _written_range_sql(conn, session_id, time_from)
-    if matches <= _RANK_FIRST_FEW_MATCHES:
+        return None if match is None else _written_range_sql(conn, session_id, time_from)
+    if match is not None and matches <= _RANK_FIRST_FEW_MATCHES:
         return _written_range_sql(conn, session_id, time_from)
 
     def walk(name: str, column: str, index: str) -> str:
@@ -386,7 +388,7 @@ def _range_ids_sql(
         size = conn.execute(f"SELECT count(*) FROM (SELECT 1 FROM ({sql}) LIMIT ?)", [*args, longest + 1]).fetchone()[0]
         if size <= longest:
             best, longest = (sql, args), size - 1
-    return best or _written_range_sql(conn, session_id, time_from)
+    return best if best or match is None else _written_range_sql(conn, session_id, time_from)
 
 
 def _fetch_rank_first_rows(
@@ -3604,22 +3606,25 @@ class MessageStore:
 
     def _trigram_range(self, first_filter: str | None = None, *_: Any, session_id: str | None = None,
                        time_from: float | None = None, time_to: float | None = None, **__: Any) -> tuple[int, int, float]:
-        """(first id, last id, how many) of the messages that a session and a time range let through; without either all."""
-        where, args = [], []
-        if (session_id := first_filter if session_id is None else session_id) is not None:
-            where.append("session_id = ?")
-            args.append(session_id)
-        if time_from is not None or time_to is not None:
-            event_time = _message_event_time_sql(
-                enabled=self._event_time_dates, has_observed_at="observed_at" not in self._search_missing_time_columns())
+        """(first id, last id, how many) of the messages that a session and a time range let through; without either all.
+        Counted in the time indexes where these can, which may give a few more."""
+        if (session_id := first_filter if session_id is None else session_id) is None and time_from is None and time_to is None:
+            return 0, 2**63 - 1, math.inf
+        has_observed_at = "observed_at" not in self._search_missing_time_columns()
+        listed = None if session_id is not None else _range_ids_sql(
+            self._conn, None, time_from, time_to, event_time=self._event_time_dates and has_observed_at)
+        each = "DISTINCT store_id"
+        if listed is None:
+            each = "*"
+            where, args = ["session_id = ?"] if session_id is not None else [], [session_id] if session_id is not None else []
+            event_time = _message_event_time_sql(enabled=self._event_time_dates, has_observed_at=has_observed_at)
             for limit, compare in ((time_from, ">="), (time_to, "<=")):
                 if limit is not None:
                     where.append(f"{event_time} {compare} ?")
                     args.append(limit)
-        if not where:
-            return 0, 2**63 - 1, math.inf
+            listed = f"SELECT store_id FROM messages WHERE {' AND '.join(where)}", args
         count, first, last = self._conn.execute(
-            f"SELECT count(*), min(store_id), max(store_id) FROM messages WHERE {' AND '.join(where)}", args).fetchone()
+            f"SELECT count({each}), min(store_id), max(store_id) FROM ({listed[0]})", listed[1]).fetchone()
         return first or 0, last or 0, count
 
     def _scan_for_pieces(self, query: str, scanned: tuple[list[str], int, int], *args: Any, **kwargs: Any) -> List[Dict[str, Any]]:
@@ -3638,7 +3643,7 @@ class MessageStore:
         pieces = [piece.lower() for piece in scanned[0]]
         ends = {piece: re.compile(re.escape(piece) + SPACED_WORD_END) for piece in pieces if len(piece) < 3 and is_spaced_word(piece)}
         holds: Counter[str] = Counter()
-        found: dict[tuple[str, ...], list[tuple[float, str, int]]] = {}  # which pieces -> its newest messages
+        found: dict[tuple[tuple[str, ...], str], list[tuple[float, int]]] = {}  # its pieces and its role -> messages
         count, last = 0, scanned[1] - 1
         deadline = getattr(self, "search_deadline", None)
         stop = math.inf if deadline is None else deadline - 0.2 * max(0.0, deadline - time.monotonic())
@@ -3662,20 +3667,20 @@ class MessageStore:
                 held = tuple(piece for piece in pieces if piece in text and (piece not in ends or ends[piece].search(text)))
                 if held:
                     holds.update(held)
-                    found.setdefault(held, []).append((timestamp, role, store_id))
+                    found.setdefault((held, role), []).append((timestamp, store_id))
             count += len(rows)
             if len(rows) < _SCAN_PAGE:
                 break
             last = rows[-1][0]
         weight = {piece: math.log(1 + (count - held + 0.5) / (held + 0.5)) for piece, held in holds.items()}
         best = []
-        for held, messages in found.items():
+        for (held, role), messages in found.items():
             score = sum(map(weight.__getitem__, held))
-            best += [(score, held, message) for message in heapq.nlargest(limit, messages)]
+            best += [(score, held, role, *message) for message in heapq.nlargest(limit, messages)]
         best.sort(key=lambda row: (*_fallback_result_sort_key(
-            {"_fallback_score": row[0], "timestamp": row[2][0], "role": row[2][1]}, sort), -row[2][2]))
+            {"_fallback_score": row[0], "timestamp": row[3], "role": row[2]}, sort), -row[4]))
         return {store_id: (score, sorted(held, key=weight.__getitem__, reverse=True))
-                for score, held, (_, _, store_id) in best[:limit]}
+                for score, held, _, _, store_id in best[:limit]}
 
     def _indexed_pieces(self, pieces: list[str], pairs: list[str]) -> tuple[list[str], bool]:
         """What to ask the trigram index: the pieces, and for each pair the most common pieces that begin with it,

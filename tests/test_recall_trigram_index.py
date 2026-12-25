@@ -356,6 +356,40 @@ def test_the_index_is_asked_between_the_ends_of_the_range(many, monkeypatch):
     assert asked and all("BETWEEN 491 AND 501" in sql for sql in asked)
 
 
+def test_the_range_is_counted_in_the_time_indexes(many, monkeypatch):
+    """No message is read for it. A chat's own message has both times in the range, and counts once."""
+    many._store.append_batch("late", [{"role": "user", "content": "小明", "timestamp": boot.time.time()}] * 3, [9] * 3,
+                             conversation_id="chat")
+    many._store.connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_msg_conversation_observed ON messages(conversation_id, observed_at)")
+    today, statements = {"time_from": boot.time.time() - 3600, "time_to": boot.time.time() + 3600}, []
+    many._store.connection.set_trace_callback(statements.append)
+    assert many._store._trigram_range(**today) == (502, 504, 3)
+    counted = [sql for sql in statements if sql.lstrip().startswith("SELECT count(DISTINCT store_id)")]
+    assert len(counted) == 1
+    plan = " ".join(row[3] for row in many._store.connection.execute(f"EXPLAIN QUERY PLAN {counted[0]}"))
+    assert "COVERING INDEX idx_msg_conversation_observed" in plan and "SCAN m" not in plan
+
+
+@pytest.mark.parametrize("sort", ["relevance", "hybrid", "recency"])
+def test_the_scan_shows_a_person_before_newer_tool_lines(engine, sort):
+    store = engine._store
+    rows = [{"role": role, "content": "服务器在地下室", "timestamp": 1_750_000_000.0 + (i if sort != "recency" else 0)}
+            for i, role in enumerate(["user", *["tool"] * 300])]
+    store.append_batch("earlier", rows, [9] * len(rows))
+    store.connection.execute("UPDATE messages SET timestamp = 1750000000")
+    hits = store.search("服务器", session_id="earlier", allow_operators=True, stemmed=True, sort=sort, limit=8)
+    assert store._last_fts_index == "plain" and [hit["role"] for hit in hits] == ["user", *["tool"] * 7]
+
+
+def test_the_scan_leaves_a_stored_copy_of_a_summary_out(engine, monkeypatch):
+    fill(engine._store, "服务器一", "服务器二")
+    monkeypatch.setattr("hermes_lcm.store._could_be_head_copy", lambda role, content: "一" in content)
+    monkeypatch.setattr("hermes_lcm.store.known_head_copy_ids", lambda *a: {1})
+    hits = engine._store.search("服务器", session_id="earlier", allow_operators=True, stemmed=True, sort="relevance")
+    assert [hit["store_id"] for hit in hits] == [2] and engine._store._last_fts_index == "plain"
+
+
 def test_the_scan_ranks_a_rare_word_before_common_ones(engine):
     fill(engine._store, "大阪", *["天气"] * 5)
     hits = engine._store.search("大阪 OR 天气", session_id="earlier", allow_operators=True, stemmed=True, sort="relevance")
