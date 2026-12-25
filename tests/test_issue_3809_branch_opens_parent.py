@@ -167,6 +167,7 @@ def _made_after_six(tmp_path, *stored):
     ((1, 2, 3, 4, 9, 10, 11, 12, 5, 6, 7, 8), 4),  # some messages were missed and came later
     ((1, -2, 3, -4, 5, -6, 7, -8, 2, 4, 6, 8, 9), 5),  # replies came again with their times after a restart
     ((9, 1, 2, 3, 4, 5, 6), None),
+    ((-1, -2, -3, -4, -5, -6, -7, -8, 4, 5, 6, 7, 8, 9), -6),  # an older version kept no times, then a restart
 ])
 def test_messages_that_were_stored_late_do_not_open_later_ones(tmp_path, stored, point):
     first, branch, ids = _made_after_six(tmp_path, *stored)
@@ -175,6 +176,19 @@ def test_messages_that_were_stored_late_do_not_open_later_ones(tmp_path, stored,
         opens = "expanded" in _expand(branch, node_id=_node(first, "first", [ids[number]]))
         assert opens == (point is not None and ids[number] <= ids[point]), number
         assert not (opens and abs(number) > 6)
+
+
+def test_a_clock_that_was_ahead_once_does_not_open_later_messages(tmp_path):
+    host = Host(tmp_path)
+    rows = _rows("first", 1, 9)
+    rows[2]["timestamp"] = 5000.0
+    host.session("first")
+    host.say("first", rows)
+    first = _engine(tmp_path, "first")
+    ids = [first._store.append("first", rows[n - 1]) for n in (1, 2, 3, 4, 5, 7, 8, 6)]
+    host.session("branch", "first")
+    host.say("branch", rows[:6])
+    assert _point(_engine(tmp_path, "branch")) == ids[4]
 
 
 def test_a_later_message_of_the_same_second_stays_shut(tmp_path):

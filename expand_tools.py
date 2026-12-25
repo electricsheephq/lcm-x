@@ -87,19 +87,23 @@ def _copied_rows(host: sqlite3.Connection, child: str, parents: list[str]) -> li
 
 def _last_stored(host: sqlite3.Connection, ids: list[str], copied: list[tuple[float, str]]) -> int | None:
     """The newest of these messages that LCM-X holds. If it was stored late, behind messages that the branch doesn't have:
-    the newest one stored before those, so that the point is too early rather than too late."""
+    an older one stored before those, so that the point is too early rather than too late."""
     stored = host.execute("SELECT store_id, observed_at, role FROM lcm.messages WHERE session_id IN (SELECT value FROM json_each(?)) "
                           "ORDER BY store_id", (json.dumps(ids),)).fetchall()
     place = {row: n for n, row in enumerate(copied)}
-    held = [(place[row[1:]], row[0], row[1]) for row in stored if row[1:] in place]
+    held = [(place[row[1:]], row[0]) for row in stored if row[1:] in place]
     if not held:
         return None
-    end, last = max(when for _, _, when in held), max(held)[0]
-    later = next((store_id for store_id, when, _ in stored if when is not None and when > end), None)
-    newest = min(store_id for n, store_id, _ in held if n == last)
-    if later is None or newest < later:
-        return int(newest)
-    return max((store_id for _, store_id, _ in held if store_id < later), default=None)
+    last = max(held)[0]
+    later = next((row[0] for row in stored if row[1] is not None and row[1] > copied[last][0] and row[1:] not in place), None)
+    point = min(store_id for n, store_id in held if n == last)
+    if later is not None and point > later:
+        point = max((store_id for _, store_id in held if store_id < later), default=0)
+    first = host.execute(  # the same message, stored before without its time: what lies between can be later
+        "SELECT MIN(m.store_id) FROM lcm.messages m, lcm.messages p WHERE p.store_id = ? AND m.role = p.role AND m.content = p.content "
+        "AND m.observed_at IS NULL AND m.store_id < p.store_id AND m.session_id IN (SELECT value FROM json_each(?))",
+        (point, json.dumps(ids))).fetchone()[0]
+    return first or point or None
 
 
 def _origin_rows(origins: list[tuple[list[str], int | None]]) -> str:
