@@ -663,12 +663,25 @@ def _host_loaded_text(content: str) -> str:
     return sanitize_context(content).strip() or content
 
 
+_TOOL_PARTS_RE = re.compile(r'\[\{"(?:text|type|detail|image_url|input_audio)"|\{"(?:_multimodal|content|meta|text_summary)"')
+
+
 def _host_saved_tool_text(content: str) -> str:
-    """A tool result with a picture, as the text Hermes saves for it (#3907). The call id tells two pictures apart."""
-    if '"image' not in content and '"input_image' not in content:
+    """A tool result in parts (text, pictures, sound), as the text Hermes saves for it (#3907). Only for a result with a call
+    id: that tells two of them apart."""
+    if not _TOOL_PARTS_RE.match(content):
         return content
     from .host_uid import _hermes_durable_image_text
+    from .identity_anchor import _host_saved_text
 
+    try:
+        parts = json.loads(content)
+    except (ValueError, RecursionError):
+        return content
+    if isinstance(parts, list) and all(isinstance(part, dict) and (
+            part.get("type") in ("image", "image_url", "input_image", "audio", "input_audio")
+            or part.get("type") == "text" and isinstance(part.get("text"), str)) for part in parts):
+        return _host_saved_text(parts) or content
     return next(iter(_hermes_durable_image_text(content)), content)
 
 
@@ -1679,7 +1692,7 @@ class ReconcileMixin:
             )
             if payload is not None and isinstance(payload.get("content"), str):
                 content = payload["content"].strip() if strip_payload else payload["content"]
-        if role == "tool":
+        if role == "tool" and msg.get("tool_call_id"):
             content = _host_saved_tool_text(content)
         tool_calls_identity = self._stable_tool_calls_identity(tool_calls)
         # WHICH TOOL RAN is part of a tool row's identity. A tool result

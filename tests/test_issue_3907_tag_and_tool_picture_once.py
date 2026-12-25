@@ -118,6 +118,36 @@ def test_a_picture_from_a_tool_is_one_row(tmp_path, size, restart):
         assert [ids.get(id(m)) for m in messages] == list(range(1, 10))
 
 
+TEXT = {"type": "text", "text": "a result"}
+SOUND = {"type": "input_audio", "input_audio": {"data": "AAAA" * 10, "format": "wav"}}
+
+
+@pytest.mark.parametrize("parts, saved_as", [
+    ([TEXT], "a result"),
+    ([TEXT, {"type": "text", "text": "and a note"}], "a result\nand a note"),
+    ([TEXT, SOUND], "a result\n[audio omitted: not kept in saved history]"),
+    ([TEXT, picture(1), SOUND], "a result\n[screenshot]\n[audio omitted: not kept in saved history]"),
+], ids=["one text", "two texts", "sound", "picture and sound"])
+def test_a_tool_result_in_parts_is_one_row(tmp_path, parts, saved_as):
+    first = [*OPENING, row(3, "look"), shot_call(4, "c1"), shot(5, "c1", parts), row(6, "done", "assistant")]
+    with opened(tmp_path) as engine:
+        turn(engine, first)
+        before = stored(engine)
+        messages = turn(engine, [*first[:4], shot(5, "c1", saved_as), first[5]], row(7, "and now?"))
+        assert stored(engine) == [*before, "and now?"]
+        ids = engine._get_store_id_map_for_messages(messages)
+        assert [ids.get(id(m)) for m in messages] == list(range(1, 8))
+
+
+def test_a_result_with_more_or_other_words_is_not_the_stored_one(tmp_path):
+    first = [*OPENING, row(3, "look"), shot_call(4, "c1"), shot(5, "c1", [TEXT, picture(1)]), row(6, "done", "assistant")]
+    with opened(tmp_path) as engine:
+        turn(engine, first)
+        for words in ("a result\n[screenshot]\nand something new", "a result", "[screenshot]"):
+            other = shot(5, "c1", words)
+            assert engine._get_store_id_map_for_messages([*first[:4], other, first[5]]).get(id(other)) is None
+
+
 def test_a_tag_in_the_words_of_a_picture(tmp_path):
     words = f"what is {OPEN} here?"
     sent = [{"type": "text", "text": f"{words}\n\n[Image attached at: /m/1.png]"}, picture(1)]
