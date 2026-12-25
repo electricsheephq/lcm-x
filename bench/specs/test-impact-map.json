@@ -153,6 +153,7 @@
   "command_router.py",
   "command_status.py",
   "command_map.py",
+  "command_public.py",
   "cpu_capacity.py",
   "doctor_dedupe.py",
   "engine_registry.py",
