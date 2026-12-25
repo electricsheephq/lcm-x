@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import wraps
 from pathlib import Path
-from typing import Any, Callable, Collection, Dict, Iterable, List, Optional
+from typing import Any, Callable, Collection, Dict, Iterable, List, Mapping, Optional
 
 from .db_bootstrap import (
     owned_conversation_clause,
@@ -86,6 +86,7 @@ from .head_copy import (
     known_head_copy_ids,
 )
 from .tokens import count_message_tokens
+from .tool_registry import TOOL_REGISTRY
 
 logger = logging.getLogger(__name__)
 
@@ -128,6 +129,7 @@ def ledger_digest(salt: bytes, *parts) -> bytes:
 
 
 _MESSAGE_ROLE_BIAS_SQL = "CASE m.role WHEN 'user' THEN 0 WHEN 'assistant' THEN 1 WHEN 'tool' THEN 2 ELSE 1 END"
+_OWN_TOOL_NAMES = frozenset(spec.name for spec in TOOL_REGISTRY)
 _MESSAGE_TIME_COLUMNS = ("ingested_at", "observed_at", "observed_at_source")
 _MESSAGE_SELECT_COLUMNS = (
     "store_id, session_id, source, role, content, tool_call_id, "
@@ -139,6 +141,15 @@ _UNKNOWN_SOURCE = "unknown"
 _EVENT_TIME_FLOOR = 946684800
 _EVENT_TIME_LATE_TOLERANCE_S = 300
 _EVENT_REFRESH_KEY_PREFIX = "r3a_event_refresh:"
+
+
+def is_own_answer(row: Mapping[str, Any]) -> bool:
+    """Whether ``row`` holds what one of LCM-X's own tools answered: a copy of what it found.
+
+    Hermes stores the tool's name, ``mcp_<server>_<name>`` or ``mcp__<server>__<name>`` when MCP served it."""
+    name = row.get("tool_name") or ""
+    return row.get("role", "tool") == "tool" and (
+        name in _OWN_TOOL_NAMES or name.startswith("mcp_") and any(name[4:].endswith(f"_{own}") for own in _OWN_TOOL_NAMES))
 
 
 def _message_event_time_trusted_sql(prefix: str = "") -> str:

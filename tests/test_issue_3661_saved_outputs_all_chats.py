@@ -171,19 +171,24 @@ def test_the_question_itself_in_the_current_chat_does_not_end_the_search(archive
     assert result["total_results"] == 2 and result["content_scope"] == "both"
 
 
-@pytest.mark.parametrize("row", [
-    {"role": "tool", "content": json.dumps({"query": ASK, "sort": "recency", "results": []}), "tool_call_id": "c1"},
-    {"role": "tool", "tool_name": "lcm_recall", "content": f"nothing about {ASK}", "tool_call_id": "c1"},
-], ids=["by-its-form", "by-its-name"])
-def test_an_earlier_answer_of_these_tools_does_not_end_the_search(archive, row):
+@pytest.mark.parametrize("name", ["lcm_grep", "mcp_memory_lcm_recall"])
+def test_an_earlier_answer_of_these_tools_does_not_count(archive, name):
+    """Not as a message that ends the search, and not as a saved output of its own that takes the places."""
     ref, _ = archive.save("old", output())
-    archive.store.append("another", row)
-    assert payload_hits(grep(archive))[0]["ref"] == ref
+    archive.store.append("another", {"role": "tool", "tool_name": name, "tool_call_id": "c1",
+                                     "content": json.dumps({"query": ASK, "results": []})})
+    for index in range(12):
+        archive.store.append("another", {"role": "tool", "tool_name": name, "tool_call_id": f"d{index}",
+                                         "content": json.dumps({"query": ASK, "results": [index, "x " * 7000]})})
+    assert len(list(archive.storage.iterdir())) == 13
+    assert [hit["ref"] for hit in payload_hits(grep(archive))] == [ref]
+    assert len(payload_hits(grep(archive, content_scope="externalized", limit=20))) == 13
 
 
 def test_another_tools_answer_does_end_the_search(archive):
     archive.save("old", output())
-    archive.store.append("another", {"role": "tool", "content": f"exit 1: {ASK}", "tool_call_id": "c1"})
+    archive.store.append("another", {"role": "tool", "tool_name": "terminal", "content": f"exit 1: {ASK}",
+                                     "tool_call_id": "c1"})
     assert not payload_hits(grep(archive))
 
 

@@ -868,7 +868,7 @@ lcm_grep(
 
 Over other chats (`session_scope="all"` or `"session"`), a full-text `lcm_grep` without `content_scope` also searches
 the files, unless a message of another chat holds all the words. The current chat does not count, because it holds the
-question itself, and earlier answers of LCM's own tools do not count either. Files that hold all the words come first in
+question itself, and earlier answers of LCM's own tools do not count either, neither as messages nor as saved files. Files that hold all the words come first in
 the answer. When messages fill it, the files take at most three of their places. A search that finds such a message reads
 no file; to search both then, pass `content_scope="both"`. `content_scope="history"` never reads the files.
 

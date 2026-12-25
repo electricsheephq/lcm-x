@@ -122,7 +122,7 @@ from .search_query import (
 )
 from .sidecar_ingest import sidecar_session_id
 from .head_copy import _head_copy_candidate, exclude_head_copies, known_head_copies_in_rows, known_head_copy_ids
-from .store import _normalize_observed_at, build_message_fts_spec, get_recall_message
+from .store import _normalize_observed_at, build_message_fts_spec, get_recall_message, is_own_answer
 from .vector_store import VectorStore, _interrupt_read_on_deadline
 from .config import effective_embedding_model, LCMConfig, embedding_provider_id, normalize_embedding_provider, profile_bound
 from .config import _recall_extra_entries, _recall_later_statements, _recall_snippet_window_hits
@@ -1389,6 +1389,7 @@ def _reader_payload_search(path: Path, budget: int, in_scope,
                     try:
                         content = json.loads(b'"' + raw[:len(raw) - trim] + b'"')
                         return {**result, "status": "ok", **fields, "content": content,
+                                "tool_name": document.get("tool_name"),
                                 "created_at": created if math.isfinite(created) else 0,
                                 "original_content_bytes": document.get("content_bytes"),
                                 "original_content_chars": document.get("content_chars"),
@@ -1951,6 +1952,8 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                     partial_reasons.append("unreadable")  # a payload this reader could not parse was not searched
                 continue
             scan_counts["scanned_files"] += 1
+            if args.get("_skip_own_answers") and is_own_answer({"tool_name": payload.get("tool_name")}):
+                continue  # a saved answer of these tools repeats the question and what it found elsewhere
             if not payload_in_scope(payload.get("session_id")):
                 scan_counts["rejected_session_mismatch"] += 1
                 if externalized_refs is not None:
@@ -3031,9 +3034,7 @@ def _lcm_grep_add_saved_outputs(payload: dict[str, Any], args: dict[str, Any], *
             return False
         if hit.get("role") != "tool":
             return True
-        row = engine._store.get(hit.get("store_id")) or {}
-        return not (str(row.get("tool_name") or "").startswith("lcm_")
-                    or str(row.get("content") or "").lstrip().startswith('{"query": '))
+        return not is_own_answer(engine._store.get(hit.get("store_id")) or {})
 
     messages = payload.get("results")
     if "error" in payload or payload.get("message_search_error") or not isinstance(messages, list) or (
@@ -3041,7 +3042,7 @@ def _lcm_grep_add_saved_outputs(payload: dict[str, Any], args: dict[str, Any], *
     ):
         return payload
     try:
-        found = json.loads(_lcm_grep_full_text({**args, "content_scope": "externalized"}, **kwargs))
+        found = json.loads(_lcm_grep_full_text({**args, "content_scope": "externalized", "_skip_own_answers": True}, **kwargs))
     except Exception as exc:  # the messages are the answer the person had before; a failed extra look must not cost it
         logger.warning("Saved-output search failed: %s", exc)
         found = {"partial": {"payloads_searched": 0, "payloads_total": 0, "reasons": ["unreadable"],
@@ -3081,6 +3082,7 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
     parsed_args.pop("_stemmed", None)
     parsed_args.pop("_payload_any_term_stash", None)
     parsed_args.pop("_payload_any_term_sort", None)
+    parsed_args.pop("_skip_own_answers", None)
     parsed_args["_agent_operators"] = True
     parsed_args["_reader_default_payloads"] = _reader_any_session(engine) and mode == "full_text" and "content_scope" not in args
     # Hermes outside the current session: one search of the saved outputs per call, as in the reader.
