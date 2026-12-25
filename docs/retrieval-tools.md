@@ -691,7 +691,7 @@ of it, those of other conversations on up to a quarter (2 of 8 places). With a c
 index nothing about the answers changes. A backlog whose record names no
 range yet (written by an earlier version) leaves recall to the words until the
 next pass, and so does a count that takes more than a quarter of the time. With
-`LCM_EMBEDDING_CONTENT_POLICY=full` no range is proven, so recall uses words only
+`LCM_EMBED_CONTENT_POLICY=full` no range is proven, so recall uses words only
 until the index is complete.
 
 `lcm_status.embeddings` is `{"enabled": false}` when embeddings are off.

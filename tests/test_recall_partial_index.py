@@ -495,6 +495,44 @@ def test_hits_by_meaning_that_the_agent_still_sees_come_last(engine):
     assert "indexed" in result and shown(result)[6] == fact
 
 
+def six_hits_that_go_last(engine, kind):
+    """The best word hits of all: messages the agent still sees, or earlier answers of this tool."""
+    if kind == "seen":
+        live = [{"role": "user", "content": f"At how many degrees does the kiln fire? Seen {number}."} for number in range(6)]
+        engine.handle_tool_call("lcm_status", {}, messages=live)
+        return [row["store_id"] for row in engine._store.get_session_messages("now")], live
+    rows = [{"role": "tool", "tool_name": "lcm_recall", "content": f"At how many degrees does the kiln fire? Copy {number}."}
+            for number in range(6)]
+    return engine._store.append_batch("other", rows), None
+
+
+@pytest.mark.parametrize("limit", [4, 8])
+@pytest.mark.parametrize("kind", ["seen", "own answers"])
+def test_with_the_history_missing_what_the_agent_sees_stands_behind_the_rest(engine, kind, limit):
+    engine.on_session_start("now", conversation_id="now", context_length=200_000)
+    history(engine)
+    meant = say(engine, "older", *(f"{SAME_MEANING} Day {number}." for number in range(8)), age_days=1)
+    index(engine, limit=7)
+    last, live = six_hits_that_go_last(engine, kind)
+    assert len(last) == 6 and set(words_only(engine)) <= set(last)
+
+    result = ask(engine, messages=live, limit=limit)
+
+    assert "indexed" in result and len(result["hits"]) == limit
+    assert set(shown(result)) <= set(meant)
+    longer = shown(ask(engine, messages=live, limit=12))
+    assert set(longer[:8]) == set(meant) and set(longer[8:]) <= set(last)
+
+
+def test_with_the_history_missing_what_the_agent_sees_is_shown_when_nothing_else_is_found(engine):
+    engine.on_session_start("now", conversation_id="now", context_length=200_000)
+    history(engine)
+    last, live = six_hits_that_go_last(engine, "seen")
+    index(engine, limit=5)
+    result = ask(engine, messages=live)
+    assert "indexed" in result and sorted(shown(result)) == last
+
+
 def test_a_word_search_without_weight_gets_no_page(engine):
     engine._config.recall_arm_weights = {"fts": 0.0, "summary": 1.0, "chunk": 1.0}
     history(engine)

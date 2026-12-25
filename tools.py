@@ -6380,6 +6380,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             chunk = arm_order.index("chunk") if "chunk" in arm_order else -1
             nearest = sorted((entry for entry in ordered if chunk in entry["ranks"]), key=lambda entry: entry["ranks"][chunk])
             ordered = words_then_meaning(word_order, window_rows_last(window_rows_last(nearest, window), own), ordered, limit)
+            ordered = window_rows_last(window_rows_last(ordered, window), own)
     # The #950 anchor is for a message the model does not have: it must not bring one of the window or an own answer back.
     behind = window | own
     anchor_hits = {
