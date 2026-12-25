@@ -6324,13 +6324,15 @@ class CompactionMixin:
             *map(_tool_call_id, message.get("tool_calls") or ()), str(message.get("tool_call_id") or "").strip()))
         if calls != results or any(used[tool_id] > 2 for tool_id in calls) or order == list(range(end)):
             return None
-        waiting: Counter = Counter()  # calls of the slice without their result: a late message would come between the two
-        for message in candidate[:end]:
-            waiting.update(_tool_call_id(call) for call in message.get("tool_calls") or ())
-            waiting -= Counter([str(message.get("tool_call_id") or "").strip()] if message.get("role") == "tool" else ())
-        if any(message.get("role") == "tool" and waiting[str(message.get("tool_call_id") or "").strip()]
-               for message in state.working_messages[start + end:]):
-            return None
+        called = {_tool_call_id(call) for message in candidate[:end] for call in message.get("tool_calls") or ()}
+        behind: Counter = Counter()  # calls behind the slice that still wait for their result
+        for message in state.working_messages[start + end:]:
+            behind.update(_tool_call_id(call) for call in message.get("tool_calls") or ())
+            if message.get("role") == "tool":
+                tool_id = str(message.get("tool_call_id") or "").strip()
+                if not behind[tool_id] and tool_id in called:  # a late message would come between it and its call
+                    return None
+                behind[tool_id] -= 1
         working, pressure = (
             [*messages[:start], *(messages[start + i] for i in order), *messages[start + end:]]
             for messages in (state.working_messages, state.pressure_messages))
