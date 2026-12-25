@@ -103,6 +103,13 @@ def test_an_old_chat_that_is_stored_late_does_not_look_new(engine, sent):
     assert ask_in(engine, "today", closed_last="party")[0] == "party"
 
 
+def test_an_old_chat_closed_last_does_not_look_new_either(engine):
+    """Resumed today and closed last, so it is preferred; it is known to be older than the change."""
+    say(engine, "party", LAKE, 1)
+    say(engine, "garden", MILL, 0, sent=90)
+    assert ask_in(engine, "today", closed_last="garden")[0] == "party"
+
+
 def test_without_a_known_time_nothing_changes(engine):
     say(engine, "garden", MILL, 6)
     say(engine, "party", LAKE, 3, sent=None)
