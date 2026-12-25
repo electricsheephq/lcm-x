@@ -51,7 +51,7 @@ class CountedConnection(sqlite3.Connection):
                 error.sqlite_errorcode = self.fail_code
                 raise error
         if "snippet(" in sql and self.count_materialization:
-            sql = sql.replace("m.content,", "counted_content(m.content) AS content,")
+            sql = sql.replace("m.content, m.tool_call_id", "counted_content(m.content) AS content, m.tool_call_id")
             sql = sql.replace("snippet(", "counted_snippet(snippet(")
             sql = sql.replace("40) as snippet", "40)) as snippet")
         try:

@@ -131,6 +131,7 @@ def ledger_digest(salt: bytes, *parts) -> bytes:
 
 _MESSAGE_ROLE_BIAS_SQL = "CASE m.role WHEN 'user' THEN 0 WHEN 'assistant' THEN 1 WHEN 'tool' THEN 2 ELSE 1 END"
 _OWN_TOOL_NAMES = frozenset(spec.name for spec in TOOL_REGISTRY)
+_OPENED_OUTPUT = "externalized_ref"  # stands in the first 40 characters of an answer that opens a saved output
 _MESSAGE_TIME_COLUMNS = ("ingested_at", "observed_at", "observed_at_source")
 _MESSAGE_SELECT_COLUMNS = (
     "store_id, session_id, source, role, content, tool_call_id, "
@@ -147,10 +148,24 @@ _EVENT_REFRESH_KEY_PREFIX = "r3a_event_refresh:"
 def is_own_answer(row: Mapping[str, Any]) -> bool:
     """Whether ``row`` holds what one of LCM-X's own tools answered: a copy of what it found.
 
-    Hermes stores the tool's name, ``mcp_<server>_<name>`` or ``mcp__<server>__<name>`` when MCP served it."""
+    Hermes stores the tool's name, ``mcp_<server>_<name>`` or ``mcp__<server>__<name>`` when MCP served it.
+    A saved output opened with ``lcm_expand`` is no copy: the store holds its text in no other row."""
     name = row.get("tool_name") or ""
     return row.get("role", "tool") == "tool" and (
-        name in _OWN_TOOL_NAMES or name.startswith("mcp_") and any(name[4:].endswith(f"_{own}") for own in _OWN_TOOL_NAMES))
+        name in _OWN_TOOL_NAMES or name.startswith("mcp_") and any(name[4:].endswith(f"_{own}") for own in _OWN_TOOL_NAMES)
+    ) and _OPENED_OUTPUT not in (row.get("content") or "")[:40]
+
+
+def _own_answer_sql(prefix: str = "") -> str:
+    """``is_own_answer`` in SQL. The role stands before the text in a row, the name behind it: read it for tools only,
+    and the text for own answers only."""
+    name, names = f"{prefix}tool_name", sorted(_OWN_TOOL_NAMES)
+    # Few constants on purpose: with one per tool name, three times in a statement, a search of 350,000 matches took 25 ms more.
+    # The first line decides nearly every row: a search by date evaluates this for each match.
+    return (f"CASE WHEN {prefix}role IS NOT 'tool' OR ifnull(instr({name}, 'lcm_'), 0) = 0 THEN 0 "
+            f"WHEN instr('|{'|'.join(names)}|', '|' || {name} || '|') = 0 AND NOT ({name} GLOB 'mcp_*_lcm_*' AND EXISTS ("
+            f"SELECT 1 FROM json_each('{json.dumps(names)}') own WHERE {name} GLOB 'mcp_*_' || own.value)) THEN 0 "
+            f"ELSE ifnull(instr(substr({prefix}content, 1, 40), '{_OPENED_OUTPUT}'), 0) = 0 END")
 
 
 def _message_event_time_trusted_sql(prefix: str = "") -> str:
@@ -381,13 +396,14 @@ def _range_ids_sql(
 def _fetch_rank_first_rows(
     conn: sqlite3.Connection, *, fts_table: str, match: str, session_id: str | None, time_from: float | None,
     time_to: float | None, event_time: bool, filters: list[str], filter_args: list[Any], page_sql: str,
-    limit: int, fetch_limit: int, max_rank_bonus: float,
+    limit: int, fetch_limit: int, max_rank_bonus: float, own_sql: str,
 ) -> list[list[Any]] | None:
     """Rank a relevance search inside the words index, and read message rows only for the best ids.
 
     ``cut`` is the rank of the ``limit``-th best id that passes the filters, plus the largest directness bonus:
     no row ranked behind it can reach the answer. Returns every row up to ``cut``, or None when they are not
     proven complete: they fill ``fetch_limit``, or the kept ids end before ``cut`` (ties included).
+    Rows that ``own_sql`` matches do not count for ``cut`` and come along only when it takes every other row.
     One statement, so ranks, filters and texts come from one snapshot."""
     where = " AND ".join(filters) or "1"
     try:
@@ -406,12 +422,13 @@ def _fetch_rank_first_rows(
                 SELECT count(*) < {_RANK_FIRST_KEYS} AS all_matches, max(score) AS last_score FROM best
             ), cut AS MATERIALIZED (
                 SELECT CASE WHEN count(*) = ? THEN max(score) + ? WHEN (SELECT all_matches FROM kept) THEN 9e999 END AS score
-                FROM (SELECT best.score AS score FROM best CROSS JOIN messages m WHERE m.store_id = best.id AND {where} LIMIT ?)
+                FROM (SELECT best.score AS score FROM best CROSS JOIN messages m WHERE m.store_id = best.id AND {where} AND NOT {own_sql} LIMIT ?)
             ), ranked_keys AS MATERIALIZED (
                 SELECT best.id AS key_id, best.score AS search_rank,
-                       m.timestamp AS key_timestamp, {_MESSAGE_ROLE_BIAS_SQL} AS key_role
+                       m.timestamp AS key_timestamp, {_MESSAGE_ROLE_BIAS_SQL} AS key_role, {own_sql} AS key_own
                 FROM best CROSS JOIN messages m
-                WHERE best.score <= (SELECT score FROM cut) AND m.store_id = best.id AND {where} LIMIT ?
+                WHERE best.score <= (SELECT score FROM cut) AND m.store_id = best.id AND {where}
+                  AND ((SELECT score FROM cut) = 9e999 OR NOT {own_sql}) LIMIT ?
             ), ranked AS NOT MATERIALIZED (WITH {page_sql})
             SELECT CASE WHEN (SELECT count(*) FROM ranked_keys) < ?
                          AND (SELECT all_matches OR last_score > (SELECT score FROM cut) FROM kept)
@@ -3524,6 +3541,8 @@ class MessageStore:
         """FTS5 search across raw messages.
 
         Retrieval contract:
+        - without ``role``, answers of LCM-X's own tools (``is_own_answer``) stand behind every other row
+          and never use up ``limit``
         - ``session_id`` limits which sessions are eligible
         - ``session_id=None`` means all sessions; an empty string is treated as
           a literal session id
@@ -3589,6 +3608,8 @@ class MessageStore:
         )
         key_order = order_by.replace(_MESSAGE_ROLE_BIAS_SQL, "key_role").replace(
             "m.timestamp", "key_timestamp").replace("rank", "search_rank")
+        own_sql = _own_answer_sql("m.") if role is None else "0 = 1"
+        order_by, key_order = f"{own_sql}, {order_by}", f"key_own, {key_order}"
         fetch_limit = compute_search_fetch_limit(limit, terms, phrases)
         candidate_cap = compute_search_candidate_cap(limit)
         apply_directness_adjustment = should_apply_directness_rank_adjustment(terms, phrases)
@@ -3671,7 +3692,7 @@ class MessageStore:
                         time_to=time_to, event_time=self._event_time_dates and has_observed_at,
                         filters=where[1:], filter_args=args[1:], page_sql=page_sql, limit=limit, fetch_limit=fetch_limit,
                         # A little more than the bonus: the adjusted ranks below are rounded.
-                        max_rank_bonus=max_rank_bonus + 1e-9 if apply_directness_adjustment else 0.0,
+                        max_rank_bonus=max_rank_bonus + 1e-9 if apply_directness_adjustment else 0.0, own_sql=own_sql,
                     )
                 args.extend([fetch_limit, offset])
                 if rows is None:
@@ -3679,7 +3700,7 @@ class MessageStore:
                         self._conn,
                         f"""WITH ranked_keys AS MATERIALIZED (
                            SELECT fts.rowid AS key_id, rank AS search_rank,
-                                  m.timestamp AS key_timestamp, {_MESSAGE_ROLE_BIAS_SQL} AS key_role
+                                  m.timestamp AS key_timestamp, {_MESSAGE_ROLE_BIAS_SQL} AS key_role, {own_sql} AS key_own
                            FROM {fts_table} fts
                            JOIN messages m ON m.store_id = fts.rowid
                            WHERE {' AND '.join(where)}
@@ -3736,7 +3757,10 @@ class MessageStore:
                     _include_excerpt=_include_like_excerpt, _memory=_memory,
                 )
 
-            raw_primary_values: list[float] = []
+            def is_last(row: Dict[str, Any]) -> bool:
+                return role is None and is_own_answer(row)
+
+            raw_primary_values: list[tuple[bool, float]] = []
             for r in rows:
                 d = self._row_to_dict(r)
                 base_columns = _MESSAGE_SELECT_COLUMN_COUNT
@@ -3746,16 +3770,17 @@ class MessageStore:
                 if apply_directness_adjustment and d["search_rank"] is not None:
                     rank_adjustment = max(float(d["_directness_score"]), 0.0)
                     d["search_rank"] = float(d["search_rank"]) - (rank_adjustment * 3e-7)
-                raw_primary_values.append(_fts_primary_value(d, sort))
+                raw_primary_values.append((is_last(d), _fts_primary_value(d, sort)))
                 results.append(d)
-            results.sort(key=lambda result: _fts_result_sort_key(result, sort))
+            results.sort(key=lambda result: (is_last(result), _fts_result_sort_key(result, sort)))
 
             if not apply_directness_adjustment or len(rows) < fetch_limit or len(results) <= limit:
                 return results[:limit]
 
-            worst_visible_primary = _fts_primary_value(results[min(limit, len(results)) - 1], sort)
-            last_fetched_primary = raw_primary_values[-1]
-            best_unseen_primary = last_fetched_primary - max_rank_bonus
+            worst_visible = results[min(limit, len(results)) - 1]
+            worst_visible_primary = (is_last(worst_visible), _fts_primary_value(worst_visible, sort))
+            last_fetched_own, last_fetched_primary = raw_primary_values[-1]
+            best_unseen_primary = (last_fetched_own, last_fetched_primary - max_rank_bonus)
             if best_unseen_primary > worst_visible_primary:
                 return results[:limit]
 
@@ -3922,6 +3947,21 @@ class MessageStore:
                 f"({directness_expr}) DESC, store_id DESC"
             )
 
+        def fetch(fetch_args: list[Any], gap: str = " ") -> list[sqlite3.Row]:
+            def page() -> list[sqlite3.Row]:
+                return self._conn.execute(
+                    f"SELECT {select_columns}{gap}FROM messages{gap}WHERE {' AND '.join(where)}{gap}{order_by}{gap}LIMIT ? OFFSET ?",
+                    [*fetch_args, candidate_cap, 0]).fetchall()
+
+            rows = page()
+            own = [row for row in rows if role is None and is_own_answer({"role": row[3], "content": row[4], "tool_name": row[7]})]
+            if own and len(rows) == candidate_cap and len(rows) - len(own) < limit:
+                # Own answers fill the window: read it once more without them, and keep them for what stays free.
+                add_rows(own)
+                where.append(f"NOT {_own_answer_sql()}")
+                rows = page()
+            return rows
+
         def add_rows(rows: Iterable[sqlite3.Row]) -> None:
             for row in rows:
                 if _copy_ids is None and _could_be_head_copy(row[3], row[4]):
@@ -3947,14 +3987,7 @@ class MessageStore:
 
         if normalized_sort == "recency":
             candidate_cap = compute_search_candidate_cap(limit)
-            rows = self._conn.execute(
-                f"""SELECT {select_columns}
-                    FROM messages
-                    WHERE {' AND '.join(where)}
-                    {order_by}
-                    LIMIT ? OFFSET ?""",
-                [*base_args, *order_args, candidate_cap, 0],
-            ).fetchall()
+            rows = fetch([*base_args, *order_args], gap="\n                    ")
             add_rows(rows)
             if len(rows) == candidate_cap:
                 boundary_timestamp = rows[-1][8]
@@ -4004,13 +4037,11 @@ class MessageStore:
                 f"{role_bias} ASC, timestamp DESC, store_id DESC"
             )
             candidate_cap = compute_search_candidate_cap(limit)
-            sql = f"SELECT {select_columns} FROM messages WHERE {' AND '.join(where)}"
-            rows = self._conn.execute(
-                f"{sql} {order_by} LIMIT ? OFFSET ?",
-                [*base_args, *order_args, *exact_args, candidate_cap, 0]).fetchall()
+            matching = " AND ".join(where)  # ``fetch`` may narrow it; ``_memory`` counts every match
+            rows = fetch([*base_args, *order_args, *exact_args])
             if _memory is not None:
                 for r in self._conn.execute(
-                        f"SELECT store_id,session_id,timestamp,{observed_at},content,role FROM messages WHERE {' AND '.join(where)}", base_args):
+                        f"SELECT store_id,session_id,timestamp,{observed_at},content,role FROM messages WHERE {matching}", base_args):
                     score = sum(min(count_term_matches(r[4], t), 1) if collapse_risky_repeats else count_term_matches(r[4], t) for t in terms)
                     if score > 0:
                         if _copy_ids is None and _could_be_head_copy(r[5], r[4]):
@@ -4018,7 +4049,8 @@ class MessageStore:
                         _memory['rows'].append(dict(zip(('store_id', 'session_id', 'timestamp', 'observed_at'), r)))
             add_rows(rows)
 
-        results.sort(key=lambda result: _fallback_result_sort_key(result, sort))
+        results.sort(key=lambda result: (
+            role is None and is_own_answer(result), _fallback_result_sort_key(result, sort)))
         for result in results:
             result.pop("_fallback_score", None)
         return results[:limit]

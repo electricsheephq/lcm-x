@@ -102,18 +102,21 @@ def summary_part(text: str, words: frozenset[str], chars: int) -> str:
     return text[offset:offset + chars]
 
 
-def shown_snippet(hit: dict[str, Any], snippet_chars: int, words: frozenset[str] = frozenset()) -> str:
+def shown_snippet(
+    hit: dict[str, Any], snippet_chars: int, words: frozenset[str] = frozenset(), *, fill: bool = True,
+) -> str:
     """Text shown for a hit: the word search's own piece appears filled up (#2224),
     and a summary shows its part with the question's words (#950).
 
     Fusion may have put another text of the row in its place; that text stays,
     and ranking and reranking never see the filled one. ``answer_ready`` does not
     come here: it opens its hits, and an offset it publishes belongs to the piece.
+    Without ``fill`` the word search's piece stays as it is.
     """
     if hit.get("_summary"):
         return summary_part(hit["_summary"], words, snippet_chars)
     snippet = (hit.get("snippet") or "")[:snippet_chars]
-    if hit.get("_filled_snippet") and snippet == (hit.get("_fts_snippet") or "")[:snippet_chars]:
+    if fill and hit.get("_filled_snippet") and snippet == (hit.get("_fts_snippet") or "")[:snippet_chars]:
         return hit["_filled_snippet"][:snippet_chars]
     return snippet
 
@@ -172,6 +175,7 @@ def deliver_recall(
     read_snippet_windows: Callable[..., tuple[dict, str | None]] | None = None,
     extra_entries: int = 0,
     read_extra_entries: Callable[..., tuple[dict, str | None]] | None = None,
+    fill_snippets: bool = True,
     time_window: dict[str, float | None] | None = None,
     time_zone: str | None = None,
     incomplete: str | None = None,
@@ -364,7 +368,7 @@ def deliver_recall(
             "kind": hit.get("kind"),
             "session_id": hit.get("session_id"),
             "timestamp": hit.get("timestamp") or 0,
-            "snippet": shown_snippet(hit, snippet_chars, words) if detail == "snippets" else (
+            "snippet": shown_snippet(hit, snippet_chars, words, fill=fill_snippets) if detail == "snippets" else (
                 hit.get("snippet") or "")[:snippet_chars],
             "score": round(float(entry["_final_score"]), 6),
             "expand_hint": hit.get("expand_hint"),

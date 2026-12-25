@@ -137,6 +137,15 @@ def test_untimed_rows_use_write_time(engine, monkeypatch, name):
 
 
 # Byte baselines captured at 1eee642fb before changing product code.
+def without_own_answer_key(statement):
+    """A word search as it was before answers of LCM-X's own tools went last."""
+    for own in (store._own_answer_sql("m."), "0 = 1"):
+        for part, former in ((f" AND NOT {own} LIMIT", " LIMIT"), (f", {own} AS key_own", ""), (f"ORDER BY {own}, ", "ORDER BY "),
+                             (f"\n                  AND ((SELECT score FROM cut) = 9e999 OR NOT {own})", "")):
+            statement = statement.replace(part, former)
+    return statement.replace("ORDER BY key_own, ", "ORDER BY ")
+
+
 def _digest(responses):
     return sha256(json.dumps(responses).encode()).hexdigest()
 
@@ -221,7 +230,8 @@ def test_unbounded_sql_bytes(engine, monkeypatch):
     selects = [statement for statement in trace if statement.lstrip().startswith(("SELECT", "WITH"))]
     assert len(selects) >= 5
     # The head-copy port (#3324) adds one bounded copy probe, the first statement (the session-load count's copy check);
-    # every other statement is unchanged.
+    # every other statement is unchanged, except for one key: answers of LCM-X's own tools go last.
+    selects = [without_own_answer_key(statement) for statement in selects]
     assert _digest(selects) == "76e65742760718dbfcf9e233d925e49b047ef02158f16d8e3c0dfe018545a9e9"
 
 
