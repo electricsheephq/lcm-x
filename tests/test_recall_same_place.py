@@ -5,6 +5,7 @@ and the one closed last are preferred. A message from the same place that was se
 preference goes before them; everything else keeps its order."""
 
 import json
+import math
 import random
 import time
 
@@ -114,6 +115,17 @@ def test_without_a_known_time_nothing_changes(engine):
     say(engine, "garden", MILL, 6)
     say(engine, "party", LAKE, 3, sent=None)
     assert ask_in(engine, "today", closed_last="garden") == ["garden", "party"]
+
+
+@pytest.mark.parametrize("room", [0, 1, 2])
+def test_a_raised_message_never_reaches_the_newer_preferred_hit(room):
+    """Two preferred hits with ``room`` free scores between them, and two messages that would like to go there."""
+    low = high = 0.030
+    for _ in range(room + 1):
+        high = math.nextafter(high, 1)
+    hits = [entry("here", low, 6, 1), entry("here", high, 1, 2), entry("a", 0.040, 4, 3), entry("b", 0.035, 3, 4)]
+    # A preference of 1 doubles a score exactly, and without a factor for age neighbours stay neighbours.
+    assert order(*hits, bias=1, recency_floor=1, same_place={3, 4}) == {0: [2, 1, 3, 4], 1: [2, 4, 1, 3], 2: [2, 3, 4, 1]}[room]
 
 
 @pytest.mark.parametrize("kind", ["still in the window", "an own answer"])

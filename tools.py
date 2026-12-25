@@ -127,10 +127,7 @@ from .search_query import (
 )
 from .sidecar_ingest import sidecar_session_id
 from .head_copy import _head_copy_candidate, exclude_head_copies, known_head_copies_in_rows, known_head_copy_ids
-from .store import (
-    _EVENT_TIME_FLOOR, _EVENT_TIME_LATE_TOLERANCE_S, _normalize_observed_at, build_message_fts_spec, get_recall_message,
-    is_own_answer,
-)
+from .store import _normalize_observed_at, build_message_fts_spec, get_recall_message, is_own_answer
 from .vector_store import VectorStore, _interrupt_read_on_deadline
 from .config import effective_embedding_model, LCMConfig, embedding_provider_id, normalize_embedding_provider, profile_bound
 from .config import _recall_extra_entries, _recall_later_statements, _recall_snippet_window_hits
@@ -6303,15 +6300,13 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     own = {store_id for hit in (entry["hit"] for entry in ordered) if (store_id := hit.get("store_id")) is not None
            and is_own_answer(identity_rows.get(store_id, hit))}
     place = getattr(engine, "current_conversation_id", None)  # /new, /resume and a reset begin another chat in it
-    sent = {hit["store_id"]: at for hit in (entry["hit"] for entry in ordered)  # as _message_event_time_trusted_sql has it
-            if (at := identity_rows.get(hit.get("store_id"), {}).get("observed_at"))
-            and _EVENT_TIME_FLOOR <= at <= (hit.get("timestamp") or 0) + _EVENT_TIME_LATE_TOLERANCE_S}
     ordered = apply_prior(
         ordered, scope_session_ids, now, scope_bias,
         recency_floor=kwargs.get("recency_floor", getattr(engine._config, "recall_recency_floor", 0.5)),
         same_place={store_id for store_id, row in identity_rows.items()
                     if place and row.get("conversation_id") == place} - own,
-        last=window | own, sent=sent if engine._config.event_time_dates else {},
+        last=window | own,
+        sent={store_id: row.get("sent_at") for store_id, row in identity_rows.items()} if engine._config.event_time_dates else {},
     )
     ordered = window_rows_last(window_rows_last(ordered, window), own)
     # The #950 anchor is for a message the model does not have: it must not bring one of the window or an own answer back.
