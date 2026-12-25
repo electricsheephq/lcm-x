@@ -6295,17 +6295,18 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             scope_session_ids.update(engine._store.session_lineage_descendants(str(engine.current_session_id or "")))
     except Exception as exc:
         logger.debug("LCM subagent scope read failed: %s", exc)
+    window = rows_in_window(identity_rows, scope_session_ids, live_messages)
+    # An own answer is only a copy, so it goes behind the messages of the window too.
+    own = {store_id for hit in (entry["hit"] for entry in ordered) if (store_id := hit.get("store_id")) is not None
+           and is_own_answer(identity_rows.get(store_id, hit))}
     place = getattr(engine, "current_conversation_id", None)  # /new, /resume and a reset begin another chat in it
     ordered = apply_prior(
         ordered, scope_session_ids, now, scope_bias,
         recency_floor=kwargs.get("recency_floor", getattr(engine._config, "recall_recency_floor", 0.5)),
         same_place={store_id for store_id, row in identity_rows.items()
-                    if place and row.get("conversation_id") == place and not is_own_answer(row)},
+                    if place and row.get("conversation_id") == place} - own,
+        last=window | own,
     )
-    window = rows_in_window(identity_rows, scope_session_ids, live_messages)
-    # An own answer is only a copy, so it goes behind the messages of the window too.
-    own = {store_id for hit in (entry["hit"] for entry in ordered) if (store_id := hit.get("store_id")) is not None
-           and is_own_answer(identity_rows.get(store_id, hit))}
     ordered = window_rows_last(window_rows_last(ordered, window), own)
     # The #950 anchor is for a message the model does not have: it must not bring one of the window or an own answer back.
     behind = window | own

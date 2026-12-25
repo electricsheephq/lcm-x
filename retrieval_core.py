@@ -1068,13 +1068,15 @@ def fuse_candidates(
 
 def apply_prior(
     entries: list[dict[str, Any]], scope_ids: set[str], now: float, bias: float,
-    *, recency_floor: float = _LCM_RECALL_RECENCY_FLOOR, same_place: Collection[int] = (),
+    *, recency_floor: float = _LCM_RECALL_RECENCY_FLOOR,
+    same_place: Collection[int] = (), last: Collection[int] = (),
 ) -> list[dict[str, Any]]:
     """Return scope/recency-ranked entries using the caller's explicit clock.
 
     ``same_place``: the messages of the messenger place that is asked from, whatever chat there they are in. One that is
     newer than a hit of ``scope_ids``, and stands higher without that preference, goes before it: else a changed decision
-    would stand behind the old one. All other hits keep their order.
+    would stand behind the old one. It doesn't pass a hit of ``scope_ids`` that is newer still, and messages in ``last``,
+    which the caller puts behind all others, raise nothing. All other hits keep their order.
 
     Scores and order change only on fresh entry dictionaries; source hits and
     input entries are retained unchanged. No clock or store is read here.
@@ -1093,13 +1095,16 @@ def apply_prior(
         stamp = entry.get("_prior_timestamp", hit.get("timestamp"))
         recency = _lcm_recall_recency_boost(stamp, now=now, floor=recency_floor)
         entry["_final_score"] = rank_score * (1.0 + bias * is_current) * recency
-        if is_current:
+        message = hit.get("store_id") if hit.get("node_id") is None else None  # a summary carries a message's id, too
+        if is_current and message not in last:
             preferred.append((entry, _seconds(stamp), rank_score * recency))
-        elif hit.get("node_id") is None and hit.get("store_id") in same_place:  # a summary carries a message's id, too
+        elif not is_current and message in same_place:
             others.append((entry, _seconds(stamp), rank_score * recency))
     for entry, stamp, plain in sorted(others, key=lambda found: found[2]) if preferred else ():
-        score = max((found["_final_score"] for found, earlier, by_itself in preferred
-                     if 0 < earlier < stamp and by_itself < plain), default=-math.inf)
+        newer_still = min((found["_final_score"] for found, when, _ in preferred
+                           if when > stamp and found["_final_score"] > entry["_final_score"]), default=math.inf)
+        score = max((found["_final_score"] for found, when, by_itself in preferred
+                     if 0 < when < stamp and by_itself < plain and found["_final_score"] < newer_still), default=-math.inf)
         if entry["_final_score"] <= score:
             score = math.nextafter(score, math.inf)
             while score in taken:  # the better of two such messages stands first

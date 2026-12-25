@@ -115,22 +115,36 @@ def test_a_summary_and_a_hit_without_a_time_change_nothing():
     assert order(*undated, same_place={34}) == order(*undated) == [50, 34]
 
 
+def test_a_message_never_passes_a_preferred_hit_that_is_newer_still():
+    """Party mentioned here, then the old decision in another chat, then the change here."""
+    mention, mill, lake = entry("here", 0.030, 9), entry("a", 0.032, 6), entry("here", 0.026, 3)
+    assert order(mention, mill, lake) == order(mention, mill, lake, same_place={32}) == [30, 26, 32]
+
+
+def test_a_hit_that_goes_last_anyway_raises_nothing():
+    in_window, lake, elsewhere = entry("here", 0.030, 6), entry("a", 0.032, 3), entry("b", 0.034, 1)
+    assert order(in_window, lake, elsewhere, same_place={32}) == [32, 30, 34]
+    assert order(in_window, lake, elsewhere, same_place={32}, last={30}) == [30, 34, 32]
+
+
 def test_all_other_hits_keep_their_order():
     draw = random.Random(3880)
-    lifted_in = 0
+    changed = 0
     for _ in range(400):
-        hits = [entry(draw.choice(["here", "a", "b"]), draw.randint(10, 60) / 1000, draw.randint(0, 40), store_id=n)
-                for n in range(1, draw.randint(3, 9))]
-        place = {n for n in range(1, 9) if draw.random() < 0.6}
-        by_id = {hit["hit"]["store_id"]: hit for hit in hits}
-        plain = {n: found["_final_score"] for n, found in ((f["hit"]["store_id"], f) for f in apply_prior(hits, set(), 1e9, 0))}
-        before, after = order(*hits), order(*hits, same_place=place)
-        lifted = {o for o in by_id if o in place and by_id[o]["hit"]["session_id"] != "here" and any(
-            by_id[p]["hit"]["session_id"] == "here" and by_id[p]["hit"]["timestamp"] < by_id[o]["hit"]["timestamp"]
-            and plain[p] < plain[o] and after.index(o) > after.index(p) for p in by_id)}
-        assert not lifted, "a newer and better message still stands behind a preferred hit"
-        moved = {o for o in by_id if by_id[o]["hit"]["session_id"] != "here" and o in place}
-        assert [n for n in before if n not in moved] == [n for n in after if n not in moved]
-        lifted_in += before != after
-        assert order(*hits, bias=0, same_place=place) == order(*hits, bias=0)
-    assert lifted_in > 50
+        hits = {n: entry(draw.choice(["here", "a", "b"]), draw.randint(10, 60) / 1000, draw.randint(0, 40), store_id=n)
+                for n in range(1, draw.randint(3, 9))}
+        place = {n for n in hits if draw.random() < 0.6 and hits[n]["hit"]["session_id"] != "here"}
+        here = {n for n in hits if hits[n]["hit"]["session_id"] == "here"}
+        when = {n: hit["hit"]["timestamp"] for n, hit in hits.items()}
+        plain = {f["hit"]["store_id"]: f["_final_score"] for f in apply_prior(list(hits.values()), set(), 1e9, 0)}
+        before, after = order(*hits.values()), order(*hits.values(), same_place=place)
+        assert [n for n in before if n not in place] == [n for n in after if n not in place]
+        for message in place:
+            above = set(after[:after.index(message)]) & here
+            newer = {n for n in here if when[n] > when[message]}
+            assert newer & set(before[:before.index(message)]) <= above, "it passed a preferred hit that is newer still"
+            if any(when[n] < when[message] and plain[n] < plain[message] for n in above):
+                assert newer & above, "a newer and better message still stands behind an old preferred hit"
+        changed += before != after
+        assert order(*hits.values(), bias=0, same_place=place) == order(*hits.values(), bias=0)
+    assert changed > 50
