@@ -750,7 +750,8 @@ def test_a_paste_behind_our_summary_and_a_stored_row_that_names_its_file(tmp_pat
         mapped = engine._get_store_id_map_for_messages(view)
         output = engine.compress(view, current_tokens=PROMPT)
         assert mapped.get(id(joined)) == (7 if ids == "on" and not used else 3)  # Hermes' id finds the paste's own row
-        assert prep.counters["promoted"] == used, published
+        # With Hermes' id the paste has a later row of its own: it moves behind the leaf, and the next summary reads it.
+        assert prep.counters["promoted"] == (used or ids == "on"), published
         assert used or any("lock the shed" in text for text in [*prompts, *(str(row["content"]) for row in output)]), published
 
 
