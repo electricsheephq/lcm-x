@@ -103,7 +103,19 @@ def _last_stored(host: sqlite3.Connection, ids: list[str], copied: list[tuple[fl
         "SELECT MIN(m.store_id) FROM lcm.messages m, lcm.messages p WHERE p.store_id = ? AND m.role = p.role AND m.content = p.content "
         "AND m.observed_at IS NULL AND m.store_id < p.store_id AND m.session_id IN (SELECT value FROM json_each(?))",
         (point, json.dumps(ids))).fetchone()[0]
-    return first or point or None
+    point = first or point
+    before, bare = None, []  # the place of the copied message before, and the messages without a time since then
+    for store_id, when, role in stored:
+        n = last if store_id == point else place.get((when, role))
+        if n is None:
+            bare += [store_id] if when is None else []
+            continue
+        if before is not None and len(bare) > max(0, n - before - 1):  # more than were copied between the two
+            return max(row_id for _, row_id in held if row_id < bare[0])
+        if store_id >= point:
+            break
+        before, bare = n, []
+    return point or None
 
 
 def _origin_rows(origins: list[tuple[list[str], int | None]]) -> str:

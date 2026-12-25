@@ -168,6 +168,10 @@ def _made_after_six(tmp_path, *stored):
     ((1, -2, 3, -4, 5, -6, 7, -8, 2, 4, 6, 8, 9), 5),  # replies came again with their times after a restart
     ((9, 1, 2, 3, 4, 5, 6), None),
     ((-1, -2, -3, -4, -5, -6, -7, -8, 4, 5, 6, 7, 8, 9), -6),  # an older version kept no times, then a restart
+    ((1, 2, 3, 4, -8, 5, 6), 4),  # a later reply without its time between two copied messages
+    ((1, -2, 3, -4, 5, -8, 6), 5),
+    ((1, -2, 3, -4, 5, 6, -8), 6),
+    ((1, -2, -3, -4, 5, 6, 7), 6),  # a branch of a branch: copied replies and tool results have no time
 ])
 def test_messages_that_were_stored_late_do_not_open_later_ones(tmp_path, stored, point):
     first, branch, ids = _made_after_six(tmp_path, *stored)
