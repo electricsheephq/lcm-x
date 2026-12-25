@@ -13,6 +13,7 @@ from hermes_lcm.tokens import count_tokens
 from .engine_helpers import engine as engine
 from .harness import pin_char_counter
 
+PAYLOAD = base64.b64encode(b"LCM payload boundary repro " * 900).decode()
 COMMAND = json.dumps({"command": "restorecon -Rv /srv/teapot"})
 
 
@@ -222,6 +223,32 @@ def test_moved_arguments_keep_their_placeholder_with_its_reference(engine, tmp_p
     for shown in (message["tool_calls"][0], listed["tool_calls"][0]):
         assert f"ref={ref}]" in shown["arguments"] and "arguments_truncated" not in shown
         assert "/srv/teapot.png" in shown["arguments"]
+
+
+@pytest.mark.parametrize("payload", [
+    "data:image/png;base64," + PAYLOAD, PAYLOAD, "\n".join(PAYLOAD[i:i + 76] for i in range(0, len(PAYLOAD), 76))])
+def test_inline_data_in_an_old_row_is_a_mark_and_the_rest_stays(engine, payload):
+    arguments = f"path=/srv/teapot.png\n{payload}\nmode: 0644"
+    store_id = store(engine, call("x"), raw=json.dumps([call(arguments, "write_file")]))
+    message = expand(engine, store_id=store_id, max_tokens=50_000)
+    listed = expand(engine, node_id=summary(engine, [store_id]), max_tokens=50_000)["expanded"][0]
+    for shown in (message["tool_calls"], listed["tool_calls"]):
+        assert shown == [{"name": "write_file", "arguments_chars": len(arguments),
+                          "arguments": f"path=/srv/teapot.png\n[inline data, {len(payload)} characters]\nmode: 0644"}]
+    assert engine._store.get(store_id)["tool_calls"] == [call(arguments, "write_file")]
+
+
+def test_cut_never_splits_the_mark_of_inline_data(engine):
+    mark = f"[inline data, {len(PAYLOAD)} characters]"
+    for before in (190, 390):
+        arguments = "- " * (before // 2) + PAYLOAD + " " + "- " * 400
+        store_id = store(engine, call("x"), raw=json.dumps([call(arguments)]))
+        message = expand(engine, store_id=store_id, max_tokens=1 if before == 190 else 107)
+        listed = expand(engine, node_id=summary(engine, [store_id]))["expanded"][0]
+        assert message["tool_calls"][0]["arguments"] == "- " * (before // 2) + mark
+        assert listed["tool_calls"][0]["arguments"].count(mark) == 1
+        assert message["tool_calls"][0]["arguments_truncated"] and listed["tool_calls"][0]["arguments_truncated"]
+    assert listed["tool_calls"][0]["arguments"] == "- " * 195 + mark
 
 
 def test_reader_of_several_stores_names_the_store_in_the_hint(engine):

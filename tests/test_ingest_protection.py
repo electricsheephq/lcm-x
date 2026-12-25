@@ -1949,9 +1949,7 @@ def test_import_lossless_claw_respects_externalization_path_env(tmp_path, monkey
     assert expanded["content"] == DATA_URI
 
 
-def test_store_id_expand_shows_raw_historical_tool_calls_like_raw_text_within_the_room(tmp_path):
-    """#2519: until then such an answer named no call at all. A row from before the ingest protection (#158) shows its call
-    as stored, as it shows its text."""
+def test_store_id_expand_never_returns_raw_historical_tool_calls(tmp_path):
     engine = _engine(tmp_path)
     tool_calls = json.dumps([{"function": {"arguments": DATA_URI}}])
     engine._store._conn.execute(
@@ -1962,7 +1960,7 @@ def test_store_id_expand_shows_raw_historical_tool_calls_like_raw_text_within_th
             engine.current_session_id,
             "telegram",
             "assistant",
-            DATA_URI,
+            "historical row with raw tool args",
             None,
             tool_calls,
             None,
@@ -1974,12 +1972,13 @@ def test_store_id_expand_shows_raw_historical_tool_calls_like_raw_text_within_th
     engine._store._conn.commit()
     store_id = engine._store._conn.execute("SELECT max(store_id) FROM messages").fetchone()[0]
 
-    whole = json.loads(lcm_tools.lcm_expand({"store_id": store_id, "max_tokens": 100_000}, engine=engine))
-    assert (whole["content"], whole["tool_calls"][0]["arguments"]) == (DATA_URI, DATA_URI)
+    raw_message_text = lcm_tools.lcm_expand({"store_id": store_id, "max_tokens": 100_000}, engine=engine)
+    raw_message = json.loads(raw_message_text)
 
-    short = json.loads(lcm_tools.lcm_expand({"store_id": store_id, "max_tokens": 20}, engine=engine))
-    assert short["content_truncated"] and len(short["content"]) < 200
-    assert (short["tool_calls"][0]["arguments"], short["tool_calls"][0]["arguments_truncated"]) == (DATA_URI[:200], True)
+    assert raw_message["tool_calls"] == [{"name": "", "arguments": f"[inline data, {len(DATA_URI)} characters]",
+                                          "arguments_chars": len(DATA_URI)}]
+    assert DATA_URI not in raw_message_text
+    assert DATA_PAYLOAD[:120] not in raw_message_text
 
 
 def test_lcm_doctor_reports_largest_and_suspicious_payload_rows(tmp_path):

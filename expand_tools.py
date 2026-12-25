@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sqlite3
 import time
 from contextlib import closing
@@ -10,10 +11,12 @@ from pathlib import Path
 from typing import Any, Dict
 
 from . import tools as _tools
+from .ingest_content import _BASE64_RUN_RE, _DATA_URI_BASE64_RE, _replace_wrapped_base64_blocks, looks_like_long_base64
 from .store import get_recall_message
 
 logger = logging.getLogger(__name__)
 
+_INLINE_DATA_MARK = re.compile(r"\[inline data, \d+ characters\]")
 _BRANCH_LOOK_FAILED = "could not check whether this chat is a branch of another one, try again"
 _BRANCH_LOOK_S = 1.0  # one look into Hermes' database and ours, waiting for a lock and reading
 
@@ -187,12 +190,24 @@ def _branch_origin_payload(engine: Any, ref: str, origins: list[tuple[list[str],
     return payload if named else None
 
 
+def _without_inline_data(text: str) -> str:
+    """``text`` with a mark in place of each payload that the ingest protection would have moved into a file (#158)."""
+    def mark(payload: str) -> str:
+        data = payload.rstrip("\r\n")  # a wrapped block comes with its last line break
+        return f"[inline data, {len(data)} characters]{payload[len(data):]}"
+
+    text = _DATA_URI_BASE64_RE.sub(lambda m: mark(m[0]), text)
+    text = _BASE64_RUN_RE.sub(lambda m: mark(m[0]) if looks_like_long_base64(m[0]) else m[0], text)
+    return _replace_wrapped_base64_blocks(text, mark)
+
+
 def _shown_tool_calls(stored: dict[str, Any], max_tokens: int | None = None, content: str = "") -> tuple[dict[str, Any], int]:
     """The message's tool calls as fields for its answer, and the tokens of ``content``, names and arguments (#2519).
 
     With ``max_tokens``, the calls share what ``content`` leaves of it, in their order, but each gets at least 200
     characters of its arguments; without it, each gets 400. No fields for a message without calls. A form that is not
-    the usual one is shown as text. The hint stands beside the list: the cloud reader rewrites ids only there."""
+    the usual one is shown as text, inline data as a mark that no cut splits. The hint stands beside the list: the
+    cloud reader rewrites ids only there."""
     calls = stored.get("tool_calls")
     if not calls:
         return {}, 0
@@ -201,22 +216,28 @@ def _shown_tool_calls(stored: dict[str, Any], max_tokens: int | None = None, con
     def text(value: Any) -> str:
         return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
 
-    wanted: list[tuple[str, str]] = []
+    def cut(arguments: str, size: int) -> str:
+        marks = _INLINE_DATA_MARK.finditer(arguments)
+        return arguments[:next((m.end() for m in marks if m.start() < size < m.end()), size)]
+
+    wanted: list[tuple[str, str, int]] = []
     for call in calls if isinstance(calls, list) else [calls]:
         fields = call if isinstance(call, dict) else {}
         fields = fields["function"] if isinstance(fields.get("function"), dict) else fields
         name = fields.get("name")
-        wanted.append(("" if name is None else text(name), text(fields.get("arguments", call))))
+        arguments = text(fields.get("arguments", call))
+        wanted.append(("" if name is None else text(name), _without_inline_data(arguments), len(arguments)))
     least = 400 if max_tokens is None else 200
-    used = count_tokens(content) + sum(count_tokens(name) + count_tokens(arguments[:least]) for name, arguments in wanted)
+    used = count_tokens(content) + sum(count_tokens(name) + count_tokens(cut(arguments, least)) for name, arguments, _ in wanted)
     shown: list[dict[str, Any]] = []
-    for name, arguments in wanted:
-        part = arguments[:least]
+    for name, arguments, stored_chars in wanted:
+        part = cut(arguments, least)
         if max_tokens is not None and used < max_tokens and len(part) < len(arguments):
             before = count_tokens(part)
-            part = max(part, _tools._truncate_text_to_token_budget(arguments, before + max_tokens - used)[0], key=len)
+            fits, _ = _tools._truncate_text_to_token_budget(arguments, before + max_tokens - used)
+            part = max(part, cut(arguments, len(fits)), key=len)
             used += count_tokens(part) - before
-        shown.append({"name": name, "arguments": part, "arguments_chars": len(arguments),
+        shown.append({"name": name, "arguments": part, "arguments_chars": stored_chars,
                       **({"arguments_truncated": True} if len(part) < len(arguments) else {})})
     result: dict[str, Any] = {"tool_calls": shown}
     if stored.get("session_id") and any("arguments_truncated" in call for call in shown):
