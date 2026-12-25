@@ -2114,8 +2114,6 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
         response["search_terms_note"] = (
             f"This question has more than {LIKE_TERM_LIMIT} different words. The {skipped} shortest were not searched."
         )
-    if term_notes.get("cut"):
-        response["message_search_cut"] = True
     if stashed_any_term:
         response["_payload_any_term"] = stashed_any_term  # private: the dispatch pops it (#2586)
     return json.dumps(response)
@@ -2258,7 +2256,6 @@ def _lcm_grep_full_text_with_deadline(
                 message_conn, dag_conn,
             )
             read_engine._store = read_io.store
-            read_engine._store.search_deadline = deadline
             read_engine._dag = read_io.dag
             require_remaining("full-text search")
             payload = json.loads(
@@ -4190,7 +4187,6 @@ def _lcm_recall_approx_reason(arm: str) -> str:
 class _RecallFtsHits(list):
     """Keep search details with this arm's rows, including an empty result."""
     fts_index = "plain"
-    cut = False
 
 
 def _lcm_recall_fts_arm(
@@ -4250,7 +4246,6 @@ def _lcm_recall_fts_arm(
         return [], {"error": f"full-text message search failed: {message_search_error}"}
     hits = _RecallFtsHits()
     hits.fts_index = payload.get("fts_index", "plain")
-    hits.cut = bool(payload.get("message_search_cut"))
     hits.term_disclosure = {
         key: payload[key] for key in ("search_terms_skipped", "search_terms_note") if key in payload
     }
@@ -5735,10 +5730,6 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             served_fts_index = getattr(hits, "fts_index", "plain")
             arm_hits["fts"] = hits
             coverage["fts"] = "ok"
-            if getattr(hits, "cut", False):
-                coverage["fts"] = "bounded"
-                timing.cut_vector_scans.add("fts")
-                degraded_reasons.append("full-text search cut off before its last step; what it found is here")
             coverage.update(getattr(hits, "term_disclosure", {}))
 
     if run_fts:

@@ -344,14 +344,13 @@ class ReadOnlyMessageStore(_CloseWithoutCheckpoint, MessageStore):
                     exclude_session_ids: Any = None, allow_operators: bool = False,
                     agent_operators: bool = False, stemmed: bool = False,
                     matching_names: Any = None, _include_like_excerpt: bool = False,
-                    _memory: Any = None, *, _trigram_match: tuple[str, int, int] | None = None,
-                    term_notes: dict | None = None) -> list[dict[str, Any]]:
+                    _memory: Any = None, *, term_notes: dict | None = None) -> list[dict[str, Any]]:
         if self._fts_usable:
             return super()._search_fts(
                 query, session_id, limit, sort, source, conversation_id, role, time_from, time_to,
                 exclude_session_ids, allow_operators=allow_operators,
                 agent_operators=agent_operators, stemmed=stemmed, matching_names=matching_names,
-                _include_like_excerpt=_include_like_excerpt, _memory=_memory, _trigram_match=_trigram_match,
+                _include_like_excerpt=_include_like_excerpt, _memory=_memory,
                 **({"term_notes": term_notes} if term_notes is not None else {}),
             )
         # A structurally stale index cannot be repaired from here; LIKE answers instead.

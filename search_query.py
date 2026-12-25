@@ -58,7 +58,7 @@ TRIGRAM_SCRIPT_RANGES = _ARABIC_RANGES + _PAIR_RANGES + (
     "\uf900-\ufaff"  # rare Chinese characters
     "\U00020000-\U0003ffff"
 )
-_TRIGRAM_SCRIPT_RE = re.compile(f"[{TRIGRAM_SCRIPT_RANGES}]")
+TRIGRAM_SCRIPT_RE = re.compile(f"[{TRIGRAM_SCRIPT_RANGES}]")
 # Two characters are a word in Chinese, Japanese and Korean. Two hiragana are nearly always an ending.
 _PAIR_RE = re.compile("(?![\u3040-\u309f]{2})" f"(?=([{_PAIR_RANGES}]{{2}}))")
 _SPACED_WORD_RE = re.compile(f"[A-Za-z0-9{_ARABIC_RANGES}]+")
@@ -433,14 +433,14 @@ def trigram_terms(match: str) -> tuple[list[str], list[str], list[str]]:
     word index. More terms than the character scan takes go there, which says how many it leaves out.
     """
     terms = [term for term in re.findall(r'"[^"]*"|[^\s"]+', match) if term != "OR"]
-    if len(terms) > LIKE_TERM_LIMIT or not _TRIGRAM_SCRIPT_RE.search(match):
+    if len(terms) > LIKE_TERM_LIMIT or not TRIGRAM_SCRIPT_RE.search(match):
         return [], [], []
     pieces: list[str] = []
     pairs: list[str] = []
     words: list[str] = []
     for term in terms:
         text = term.strip('"')
-        native = _TRIGRAM_SCRIPT_RE.search(text)
+        native = TRIGRAM_SCRIPT_RE.search(text)
         # A quoted phrase of whole words is asked of the word index too, which minds no comma or line break in it.
         spaced = not native or text != term and all(map(is_spaced_word, text.split()))
         if spaced and not requires_like_fallback(text, f'"{text}"'):
