@@ -159,6 +159,8 @@ _DATED_LOOKUPS = 12_000
 _LOOKUP_STEP = 1_000
 # Reading a vector by its number takes about as long as 16 of a stretch: two small reads from the disk, not a part of one.
 _ROWS_PER_LOOKUP = 16
+# Messages of a range that lead to more than every sixteenth vector are not listed: reading all costs about the same.
+_ROWS_PER_LISTED = 16
 _SOURCE_LINEAGE_WORK_LIMIT = 4096
 
 
@@ -3194,7 +3196,7 @@ class VectorStore:
         if dated is None:
             return None
         sql, args = f"SELECT DISTINCT store_id FROM ({dated[0]})", dated[1]
-        most = (conn.execute("SELECT max(rowid) FROM lcm_chunk_vectors").fetchone()[0] or 0) // _ROWS_PER_LOOKUP
+        most = (conn.execute("SELECT max(rowid) FROM lcm_chunk_vectors").fetchone()[0] or 0) // _ROWS_PER_LISTED
         found = conn.execute(
             f"""SELECT count(*) FROM (SELECT 1 FROM ({sql}) r
                 CROSS JOIN lcm_chunk_meta m ON m.store_id = r.store_id LIMIT ?)""", [*args, most + 1]).fetchone()[0]
