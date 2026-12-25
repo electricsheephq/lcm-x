@@ -228,6 +228,45 @@ def test_a_gap_inside_the_index_does_not_count_as_indexed(engine):
     assert "indexed" not in ask(engine)
 
 
+def test_the_full_policy_proves_no_range_and_keeps_to_words(engine):
+    """Two manual backfills with a limit leave a gap that only this policy cannot see."""
+    engine._config.embedding_content_policy = "full"
+    history(engine, 200)
+    run = dict(apply=True, retry_uncertain=False, policy="full")
+    assert not isinstance(command._embedding_register_profiles(
+        engine._config, engine._store.db_path, allow_download=False), str)
+    command._embedding_backfill_summary_run(engine._config, engine._store.db_path, limit=1, apply=True, retry_uncertain=False)
+    command._chunk_backfill_run(engine._config, engine._store.db_path, limit=30, **run)
+    history(engine, 100, "import")
+    left = command._chunk_backfill_run(engine._config, engine._store.db_path, limit=20, **run)
+    assert left["error"] is None and left["remaining"]
+    say(engine, "recent", "The kiln is hot.")
+    result = ask(engine)
+    assert "indexed" not in result and FILLING in result["degraded_reason"]
+    assert result["provenance"]["arms_run"] == ["fts"]
+
+
+def test_a_count_that_does_not_end_leaves_the_words_their_time(engine, monkeypatch):
+    history(engine)
+    say(engine, "recent", "The kiln is hot.", age_days=1)
+    index(engine, limit=20)
+    before, limits, real = words_only(engine), [], tools._lcm_recall_fts_arm
+
+    def endless(conn, *_args, **_kwargs):
+        conn.execute("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT COUNT(*) FROM n").fetchone()
+
+    def timed(*args, **kwargs):
+        limits.append(kwargs["deadline"] - time.monotonic())
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(command, "_chunk_current_profile", endless)
+    monkeypatch.setattr(tools, "_lcm_recall_fts_arm", timed)
+    result = ask(engine)
+    assert limits[0] > 5.5
+    assert shown(result) == before and result["provenance"]["arms_run"] == ["fts"]
+    assert "indexed" not in result and result["degraded_reason"] == FILLING
+
+
 def test_what_this_chat_said_two_turns_ago_stays_on_the_page(engine, monkeypatch):
     engine.on_session_start("now", conversation_id="now", context_length=200_000)
     say(engine, "older", *(f"The kiln did fire at {number} degrees." for number in range(1100, 1106)), age_days=1)

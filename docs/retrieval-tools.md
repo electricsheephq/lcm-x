@@ -687,7 +687,9 @@ missing only `degraded_reason` says so, and the usual order stands, except that 
 that the word search alone would show, and that the agent no longer has in view, stay on the page (at most half of it). With a complete
 index nothing about the answers changes. A backlog whose record names no
 range yet (written by an earlier version) leaves recall to the words until the
-next pass.
+next pass, and so does a count that takes more than a quarter of the time. With
+`LCM_EMBEDDING_CONTENT_POLICY=full` no range is proven, so recall uses words only
+until the index is complete.
 
 `lcm_status.embeddings` is `{"enabled": false}` when embeddings are off.
 When enabled, it includes an entry for each active `summary` or `chunk` profile,

@@ -4756,7 +4756,8 @@ def _recall_index_reach(engine, deadline: float) -> tuple[int, int, int, int] | 
     """Oldest and newest message of the finished part of the local message index, how many lie between them, and all.
 
     Counts on an index of ``messages``, so it stays fast in a big store. Tool results count like every other
-    message. ``None`` when the last pass left no bounds or the read fails: then recall keeps to words only.
+    message. ``None`` when the last pass left no bounds, the read fails or the time is over: then recall keeps to
+    words only.
     """
     from . import command
 
@@ -5855,7 +5856,8 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             if run_chunk and local_fallback_reasons and all(map(_index_still_filling, local_fallback_reasons)):
                 # The vectors that exist are used together with the word search. Each arm names the backlog itself.
                 if any(reason.startswith("chunk ") for reason in local_fallback_reasons):
-                    index_reach = _recall_index_reach(engine, deadline)
+                    now = time.monotonic()
+                    index_reach = _recall_index_reach(engine, now + (deadline - now) / 4)  # the words need the rest
                     still_filling = index_reach is not None
                 else:
                     still_filling = True

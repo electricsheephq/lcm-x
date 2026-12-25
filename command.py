@@ -5547,9 +5547,9 @@ def _chunk_backfill_remaining(
                 include_boundaries=include_boundaries, include_partials=False, chunk_cache=chunk_cache,
                 gap_scan_state=gap_scan_state,
             )
-            # The range proven to have no gap; under the "full" policy nothing proves one, so there it is the cursor's.
-            scan_state["bounds"] = (_chunk_cursor(check_conn, identity_hash) if normalize_content_policy(policy) == "full"
-                                    else (_chunk_coverage(check_conn, identity_hash, 0) or ())[:2])
+            # Only a range proven to have no gap under this policy; the "full" policy has no such proof.
+            coverage = _chunk_coverage(check_conn, identity_hash, 0)
+            scan_state["bounds"] = coverage[:2] if coverage and coverage[2] == normalize_content_policy(policy) else None
             if incremental and gap_scan_state.get("unproven"):
                 remaining = max(remaining, 1)
             # Even held/uncertain chunks leave their recorded message incomplete.
