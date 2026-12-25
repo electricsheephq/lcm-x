@@ -92,7 +92,8 @@ different models, the one that started later wins, and `lcm_recall` in the other
 until its restart.
 Preparation and catch-up run in the background. Until the model is ready, recall uses full
 text with `degraded=true`, the reason and actual coverage. During catch-up it uses the finished
-part of the index together with full text; summaries-only requests wait for the whole index.
+part of the index together with full text, as soon as a pass has noted how far that part reaches;
+summaries-only requests wait for the index of the summaries, not for the messages.
 Local embeddings enabled by the product default adapt `lcm_recall` to full-text
 immediately on hosts with at most 2 effective CPUs (affinity and cgroup quotas).
 This includes summaries-only fallback, reports `cpu_limited`, and keeps background

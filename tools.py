@@ -6379,8 +6379,11 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         if history_missing:
             chunk = arm_order.index("chunk") if "chunk" in arm_order else -1
             nearest = sorted((entry for entry in ordered if chunk in entry["ranks"]), key=lambda entry: entry["ranks"][chunk])
+            joined = {_hit_identity(entry["hit"]): entry for entry in ordered}
             ordered = words_then_meaning(word_order, window_rows_last(window_rows_last(nearest, window), own), ordered, limit)
             ordered = window_rows_last(window_rows_last(ordered, window), own)
+            # word_order's copies carry the score of the words alone; proactive recall drops hits by their score.
+            ordered = [joined[_hit_identity(entry["hit"])] for entry in ordered]
     # The #950 anchor is for a message the model does not have: it must not bring one of the window or an own answer back.
     behind = window | own
     anchor_hits = {

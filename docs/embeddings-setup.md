@@ -114,8 +114,8 @@ and Korean.
 
 An existing history is worked through in the background after the first restart. On a small machine (2 virtual
 processors) that ran at 1 to 2.3 messages a second and used about half of one processor, so 100,000 messages would take
-roughly 12 to 27 hours. The newest messages come first, and `lcm_recall` finds them by meaning from the first pass on;
-word search finds the others meanwhile. While more than 200 messages are missing, each answer begins with how far
+roughly 12 to 27 hours. The newest messages come first, and `lcm_recall` finds them by meaning as soon as a pass has
+noted how far the finished part reaches; word search finds the others meanwhile. While more than 200 messages are missing, each answer begins with how far
 the index has got:
 `"indexed": "search by meaning covers 12,400 of 50,000 messages so far"`.
 
@@ -127,7 +127,7 @@ complete after connectivity returns. A missing/disabled companion and an uncache
 or loading model keep `lcm_recall` on full text, with `degraded=true`, a precise
 reason and actual coverage. An incomplete index is used together with full text,
 also with `degraded=true` and the reason; only a summaries-only request keeps to
-full text until the index is complete. Full-text coverage of `none` is not a successful fallback.
+full text until the index of the summaries is complete. Full-text coverage of `none` is not a successful fallback.
 `lcm_doctor` reports preparing, unavailable (with the remedy), or model ready
 with separate summary coverage and chunk coverage/backlog. Model ready does not
 mean index ready. Manual `/lcm embed warmup` and `/lcm embed backfill --apply`

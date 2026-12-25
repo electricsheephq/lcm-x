@@ -565,6 +565,16 @@ def test_unasked_memory_keeps_its_word_hits_too(engine):
     assert shown(result)[0] == old[0] and len(result["hits"]) == 4
 
 
+def test_unasked_memory_gets_the_score_of_both_searches(engine):
+    """Proactive recall drops hits by their score; that of the words alone lies under its floor."""
+    engine._config.proactive_recall_enabled = True
+    history(engine)
+    say(engine, "recent", "The pottery kiln did fire at 1240 degrees.", age_days=1)
+    index(engine, limit=8)
+    note = engine._build_proactive_recall_message([{"role": "user", "content": QUESTION}], "assistant", set())
+    assert note and "The pottery kiln did fire at 1240 degrees." in note["content"]
+
+
 def test_unasked_memory_gives_this_chat_no_places(engine, monkeypatch):
     say(engine, "older", *(f"The kiln did fire at {number} degrees." for number in range(1100, 1106)), age_days=1)
     index(engine)
