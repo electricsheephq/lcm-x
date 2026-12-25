@@ -114,18 +114,14 @@ formatted like a message's `event_time`; sources without a host time, or no long
 stored (for example after a session purge), do not count. When any stamped source carries a
 carried stamp, the summary also has `time_uncertain: "carried"`. A summary whose sources carry no host
 time has neither field. A summary hit's existing `timestamp` is unchanged: an LCM storage time
-(the node's `latest_at`, else its `created_at`), not an event time. Session leads carry no `timestamp`.
+(the node's `latest_at`, else its `created_at`), not an event time.
 The read runs inside the recall deadline; a late or failed read omits the fields
 from every summary and sets `provenance.summary_event_time_unavailable` to
 `deadline` or `read_error`. The fields count toward the response cap like
 `event_time`: a response over the cap drops them before any hit and sets
 `event_time_unavailable: true` (reason `response_cap`, or an earlier `deadline` or
 `read_error` reason, which is kept; the marker is left out only when it would itself
-evict a hit), so a missing span there says nothing about the summary. In session
-delivery, spans are added to summary leads after the leads are admitted. A lead
-whose span pushes the payload over the session budget is dropped whole, like any
-lead that does not fit, and this sets no marker. Over budget, summary leads are
-dropped before any evidence group, so a span never displaces evidence. Internal
+evict a hit), so a missing span there says nothing about the summary. Internal
 recall consumers keep their existing output.
 
 All `detail="snippets"` responses enforce the 64,000-character `response_char_cap` on the whole serialized JSON, including the query echo, envelope, provenance and JSON escaping. Full hits are dropped from the end in rank order when needed, setting `response_cap_truncated: true`. An over-cap response first cuts a query longer than 4,096 characters to its first 4,096 characters, then strips optional event-time fields, then drops hits. A query cut adds top-level `query_truncated: true`; otherwise that key is absent. An optional `event_time_unavailable` marker is included only when it fits. Responses that already fit stay unchanged; stored rows are never changed.
@@ -469,8 +465,8 @@ response size cap after the anchor, so a fired anchor can report
 Age and the current conversation can rank a weaker summary above the one the
 summary search found closest. When summaries are among the hits but the closest
 one is not, the two change places: it stands where the lowest of them stood, and
-every message keeps its place. Proactive recall, `detail="answer_ready"`, session
-delivery and `min_sessions` do not use this.
+every message keeps its place. Proactive recall, `detail="answer_ready"` and
+`min_sessions` do not use this.
 
 `LCM_RERANK_ENABLED=true` optionally lets Voyage reorder the bounded top fused
 window after the scope/recency prior. `LCM_RERANK_MODEL` selects the Voyage
