@@ -748,14 +748,15 @@ def test_the_lookups_end_when_few_lie_in_the_range(tmp_path, monkeypatch, inside
     store.close()
 
 
+@pytest.mark.parametrize("dates", [{"since": T0}, {"since": T0, "until": T0}], ids=["from", "from and until"])
 @pytest.mark.parametrize("sent_times, gap, scored", [
-    (True, 2_300, 2_400), (True, 2_301, 100), (False, 1_500, 1_600), (False, 1_501, None)])
-def test_rows_far_apart_are_not_read_as_one_stretch(tmp_path, monkeypatch, sent_times, gap, scored):
-    """50 rows on both sides of ``gap`` old ones: read up to 24 times as many rows as lie in the range, else each by
-    its number. A list that knows only the start date: up to 16 times, else (None) the path with a list."""
+    (True, 1_500, 1_600), (True, 1_501, 100), (False, 1_500, 1_600), (False, 1_501, None)])
+def test_rows_far_apart_are_not_read_as_one_stretch(tmp_path, monkeypatch, dates, sent_times, gap, scored):
+    """50 rows on both sides of ``gap`` old ones: read up to 16 times as many rows as lie in the range, else each by
+    its number. Without the index of the sent times the list knows no end date: then (None) the path with a list."""
     store, rng = _open(tmp_path / "lcm.db"), np.random.default_rng(16)
     with store._write_transaction():
-        for number in range(1, gap + 1_101):
+        for number in range(1, gap + 1_801):
             late = number <= 50 or gap + 50 < number <= gap + 100
             _add(store.connection, number, _unit(rng), written=T0 if late else T0 - 1e6)
         for number in range(5_000, 12_000):  # The time index is asked only when the message three quarters down is older.
@@ -766,8 +767,8 @@ def test_rows_far_apart_are_not_read_as_one_stretch(tmp_path, monkeypatch, sent_
     question = _unit(rng)
     _pieces(monkeypatch, 100, 2)
     with _dated(monkeypatch) as seen:
-        result = _search(store, "knn_chunks", question, 7, since=T0, deadline=time.monotonic() + 60)
-        _assert_same(result, store, "knn_chunks", question, 7, since=T0)
+        result = _search(store, "knn_chunks", question, 7, deadline=time.monotonic() + 60, **dates)
+        _assert_same(result, store, "knn_chunks", question, 7, **dates)
     assert len(result) == 7 and (seen[0].scored if seen[0].found else None) == scored
     store.close()
 

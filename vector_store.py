@@ -157,8 +157,8 @@ _SCORE_MARGIN = 1e-6
 # range, but no more than this many: then the range is so narrow that a list of it costs less.
 _DATED_LOOKUPS = 12_000
 _LOOKUP_STEP = 1_000
-# Measured on 270,000 vectors after a restart. Reading one by its number takes as long as 24 of a stretch.
-_ROWS_PER_LOOKUP = 24
+# Reading a vector by its number takes about as long as 24 of a stretch after a restart, and less in memory.
+_ROWS_PER_LOOKUP = 16
 # Messages of a range that lead to more than every sixteenth vector are not listed: reading all costs about the same.
 # Finding vectors that lie scattered takes longer: then the limit is every 32nd.
 _ROWS_PER_LISTED = 16
@@ -2657,9 +2657,9 @@ class VectorStore:
                             if not written:
                                 return None
                             rows = high - low + 1
-                            if only_since and rows > 16 * len(written):
-                                return None  # This list knows no end date: the path with a list reads fewer vectors.
                             if rows > _ROWS_PER_LOOKUP * len(written):  # Far apart: read by their numbers.
+                                if only_since:  # But this list knows no end date: the path with a list reads fewer.
+                                    return None
                                 far_apart, rows = rows, len(written)
                 else:
                     rows = len(ids)
