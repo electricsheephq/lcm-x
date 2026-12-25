@@ -848,6 +848,7 @@ def _expand_message_sources(
     content_offset: int = 0,
     hydrate_externalized_content: bool = False,
     session_id: str | None = None,
+    show_tool_calls: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     from .tokens import count_tokens
 
@@ -872,7 +873,7 @@ def _expand_message_sources(
     copies = known_head_copies_in_rows(getattr(engine._store, "connection", None), stored_by_id.values())
 
     messages: list[dict[str, Any]] = []
-    budget_used = 0
+    budget_used = calls_used = 0
     next_source_offset: int | None = source_offset
     next_content_offset = content_offset
     has_more = source_offset < total_sources
@@ -914,6 +915,12 @@ def _expand_message_sources(
             sliced = _full_content_slice(content, effective_content_offset)
         else:
             sliced = _slice_content_for_response(content, remaining_tokens, effective_content_offset)
+        # Without the tool calls this text would have fitted: it starts the next page.
+        if calls_used and sliced["has_more"] and count_tokens(content) <= remaining_tokens + calls_used:
+            next_source_offset = source_index
+            next_content_offset = 0
+            has_more = True
+            break
         expanded = {
             "store_id": stored["store_id"],
             "source_index": source_index,
@@ -967,6 +974,11 @@ def _expand_message_sources(
                         externalized.pop("structured", None)
                         expanded["externalized"] = externalized
                         break
+        if show_tool_calls:
+            calls, call_tokens = _expand_tools._shown_tool_calls(stored)
+            expanded.update(calls)
+            calls_used += call_tokens
+            budget_used += call_tokens
         messages.append(expanded)
         budget_used += count_tokens(sliced["content"])
         if sliced["has_more"]:
