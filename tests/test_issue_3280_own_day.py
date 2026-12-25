@@ -407,6 +407,8 @@ def test_a_reading_that_fails_leaves_the_days_as_they_were(host, opened, closed)
         raise sqlite3.OperationalError("disk I/O error")
 
     if closed:
+        assert rollup_periods.engine_calendar(engine).noted == BKK
+        host.process(hermes=BKK)  # Only the engine's own last reading is left.
         engine._dag.close()
     else:
         host.patch.setattr(rollup_periods, "stored_day_zone", fail)

@@ -445,7 +445,7 @@ def engine_calendar(engine) -> RollupCalendar:
     """The days of the engine's store. Never waits: while the connection is busy, closed or broken, the last reading counts."""
     dag = getattr(engine, "_dag", None)
     connection, lock = getattr(dag, "connection", None), getattr(dag, "_db_lock", None) or RLock()
-    if connection is not None and lock.acquire(blocking=False):
+    if connection is not None and lock.acquire(timeout=0):
         try:
             engine._day_zone = stored_day_zone(connection)
         except sqlite3.Error:
