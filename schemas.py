@@ -1355,7 +1355,7 @@ def recall_guidance_schemas(schemas, variant):
             params = schema["parameters"]
             schema = {**schema, "parameters": {**params, "properties": {**params["properties"],
                 "min_sessions": {"type": "integer", "minimum": 0, "maximum": 10,
-                    "description": "minimum distinct sessions in the window; 0 disables; when omitted uses LCM_RECALL_MIN_SESSIONS"}}}}
+                    "description": "minimum distinct sessions in the window; 0 or omitted disables"}}}}
         elif name == "lcm_load_session":
             params = schema["parameters"]
             schema = {**schema, "description": schema["description"].replace(

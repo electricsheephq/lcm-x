@@ -155,7 +155,7 @@ def test_v2_served_identically_on_every_path(monkeypatch, unit):
             props = by_name['lcm_recall']['parameters']['properties']
             assert props['min_sessions'] == {
                 'type': 'integer', 'minimum': 0, 'maximum': 10,
-                'description': 'minimum distinct sessions in the window; 0 disables; when omitted uses LCM_RECALL_MIN_SESSIONS'}
+                'description': 'minimum distinct sessions in the window; 0 or omitted disables'}
             props = by_name['lcm_load_session']['parameters']['properties']
             assert props['anchor_store_id']['type'] == 'integer'
             assert 'call again without anchor_store_id' in props['anchor_store_id']['description']
