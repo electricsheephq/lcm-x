@@ -25,6 +25,7 @@ from collections import Counter
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import time
 from typing import Any
@@ -237,14 +238,18 @@ def week(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
 def _live(python: str, source: str | None, root: Path, day: str, at: float, until: float) -> dict[str, Any]:
     home, out = root / "hermes-home", root / f"{day}.json"
     if not home.exists():
-        (home / "plugins").mkdir(parents=True)
-        (home / "plugins" / "hermes-lcm-x").symlink_to(_REPO)
+        # A folder of its own, as Hermes installs a plugin, and compiled once: on a slow machine the first start would else
+        # take longer than the 10 seconds after which Hermes goes on without the plugin.
+        plugin = home / "plugins" / "hermes-lcm-x"
+        shutil.copytree(_REPO, plugin, ignore=shutil.ignore_patterns(".git*", "tests", "bench", "docs", "scripts", "__pycache__"))
+        subprocess.run([python, "-m", "compileall", "-q", str(plugin)], capture_output=True, check=False,
+                       timeout=max(1.0, until - time.monotonic()))
     run = subprocess.run(
         [python, str(_REPO / "tests/one_install_probe.py"), day, str(at), str(out)], cwd=source or None,
         capture_output=True, text=True, timeout=max(1.0, until - time.monotonic()), check=False,
         env={"HOME": str(root), "PATH": "/usr/bin:/bin", "HERMES_HOME": str(home), "TMPDIR": str(root), "TZ": "UTC",
              "HERMES_DISABLE_LAZY_INSTALLS": "1", "FASTEMBED_CACHE_PATH": str(root / "no-models"),
-             "PYTHONPYCACHEPREFIX": str(root / "bytecode")})  # kept from day to day, as in an installation
+             "PYTHONDONTWRITEBYTECODE": "1"})
     assert run.returncode == 0, f"{run.stdout[-2_000:]}{run.stderr[-4_000:]}"
     return json.loads(out.read_text(encoding="utf-8"))
 
