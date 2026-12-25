@@ -3058,7 +3058,8 @@ def _lcm_grep_add_saved_outputs(payload: dict[str, Any], args: dict[str, Any], *
             return False
         if hit.get("role") != "tool":
             return True
-        return not is_own_answer(engine._store.get(hit.get("store_id")) or {})
+        row = engine._store.get(hit.get("store_id")) or {}
+        return not is_own_answer({"tool_name": row.get("tool_name")})  # an opened saved output ends no search either
 
     messages = payload.get("results")
     if "error" in payload or payload.get("message_search_error") or not isinstance(messages, list):

@@ -351,6 +351,14 @@ def test_hermes_too_shows_saved_own_answers_of_other_chats_last(archive, scope):
     assert [hit.get("tool_name") for hit in hits] == [None, "lcm_load_session"] and hits[0]["ref"] == ref
 
 
+def test_an_opened_saved_output_does_not_keep_the_other_files_unread(archive):  # noqa: F811
+    ref, _ = archive.save("other", "padding " * 1700 + TOKEN)
+    opened = archive.store.append("asked", {"role": "tool", "tool_name": "lcm_expand", "tool_call_id": "c1", "content": json.dumps(
+        {"externalized_ref": "20261225_log.json", "content": f"another file with {TOKEN}"})})
+    hits = hermes_grep(archive, query=TOKEN)["results"]
+    assert [hit.get("ref") or hit["store_id"] for hit in hits] == [ref, opened]
+
+
 def test_saved_outputs_of_the_first_try_stay_and_own_ones_go_last(archive):  # noqa: F811
     def saved(session, words, **fields):
         archive.store.append(session, {"role": "tool", "tool_call_id": f"call-{session}",
