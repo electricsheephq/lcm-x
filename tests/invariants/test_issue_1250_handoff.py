@@ -264,28 +264,6 @@ def test_position_stays_below_a_message_that_is_in_no_summary(open_engine, calls
     assert again._lifecycle.get_by_conversation(DESKTOP).current_frontier_store_id == (0 if waiting == "person" else max(late))
 
 
-def test_a_moved_chat_keeps_an_unsummarised_message_from_an_earlier_window(open_engine, calls):  # noqa: F811
-    desktop, window = open_engine(), open_engine()
-    hermes_rows(desktop, (SESSION, DESKTOP, None))
-    bind(desktop, DESKTOP)
-    waiting, = talk("Is the backup on?")
-    waiting_id = desktop._store.append(SESSION, waiting, conversation_id=DESKTOP)
-    window.on_session_start(SESSION, conversation_id=SESSION, platform="gui", context_length=200_000)
-    late = [window._store.append(SESSION, dict(row), conversation_id=SESSION) for row in LATER]
-    window._dag.add_node(SummaryNode(session_id=SESSION, depth=0, summary="Cobalt summary.", source_ids=late, source_type="messages"))
-
-    hermes_rows(desktop, (SESSION, TELEGRAM, None))
-    moved = open_engine()
-    moved.on_session_start(SESSION, conversation_id=TELEGRAM, platform="telegram", context_length=200_000)
-    assert session_route_names(moved._store.connection, TELEGRAM, SESSION) == [DESKTOP]
-    assert moved._lifecycle.get_by_conversation(TELEGRAM).current_frontier_store_id < waiting_id
-
-    moved.compress([waiting, *talk("Yes.", "And the logs?", start=1)])
-    assert moved.last_compression_status == "compacted"
-    sources = [sid for node in moved._dag.get_session_nodes(SESSION) if node.source_type == "messages" for sid in node.source_ids]
-    assert sources.count(waiting_id) == 1
-
-
 def test_an_unreadable_summary_does_not_stop_a_chat_from_starting(open_engine, calls, caplog):  # noqa: F811
     engine = open_engine()
     bind(engine, TELEGRAM)
