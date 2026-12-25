@@ -5,7 +5,7 @@ from datetime import timedelta
 
 import pytest
 
-from hermes_lcm import recent, tools
+from hermes_lcm import day_sources, recent, tools
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.rollup_builder import build_day, build_week
 from hermes_lcm.rollup_periods import RollupCalendar
@@ -31,9 +31,9 @@ def no_model(*args, **kwargs):
     raise AssertionError("a quiet period is stored in its own words")
 
 
-def build(world, *days, week=False, model=no_model):
+def build(world, *days, week=False, model=no_model, own=True):
     engine, rollups = world
-    engine._config.rollup_from_first_level = True
+    engine._config.rollup_from_first_level = own
     for day in days:
         assert build_day(rollups, engine._dag, engine._config, CURRENT, day.date(), summarizer=model)["status"] == "ready"
     if week:
@@ -160,6 +160,36 @@ def test_it_stands_beside_a_message_no_summary_holds(reader):  # noqa: F811
     day, = result["sections"]
     assert day["source"] == "rollup" and "The boiler was ordered." in day["content"]
     assert day["uncovered"]["store_ids"] == [late, loose] and day["uncovered"]["count"] == 2
+
+
+@pytest.mark.parametrize("period, digest", [(MONDAY_LABEL, "@@DAY"), (WEEK, "@@WEEK"), ("14d", "@@LONG")])
+def test_beside_a_text_of_the_older_form_nothing_changes(reader, period, digest):  # noqa: F811
+    """It is made of whole summaries, and these hold the late message."""
+    engine, _ = reader
+    monday(engine, NEXT_MONDAY + timedelta(hours=9))
+    append(engine, DAY, content="In no summary, so the long answer is made of days.")
+    build(reader, MONDAY, NEXT_MONDAY, week=True, own=False, model=lambda text, **kwargs: ("Dated account.", 1))
+    payload, result = read(engine, period)
+    assert any(part.get("kind") == "rollup" and "Dated account." in part["content"] for part in result["sections"])
+    assert hashlib.sha256(payload.encode()).hexdigest() == digest
+
+
+@pytest.mark.parametrize("sampled", [False, True], ids=["exact", "sampled"])
+def test_a_nearly_full_week_stays_within_the_limit(reader, monkeypatch, sampled):  # noqa: F811
+    engine, _ = reader
+    leaf(engine, append(engine, MONDAY + timedelta(hours=8), content="Early."))
+    (late,), _ = monday(engine, NEXT_MONDAY + timedelta(hours=9))
+    build(reader, MONDAY, NEXT_MONDAY, week=True)
+    plain = len(read(engine, WEEK)[0])
+    if sampled:
+        monkeypatch.setattr(day_sources, "_EXACT_MESSAGES_PER_SESSION", 1)
+    with engine._dag.connection as conn:  # Without the note the text would just fit.
+        conn.execute("UPDATE lcm_rollups SET summary = summary || ? WHERE period_kind = 'week'", ("x" * (20_050 - plain),))
+    _, result = read(engine, WEEK)
+    week, = result["sections"]
+    assert week["period_kind"] == "week" and week["uncovered"]["store_ids"] == [late]
+    assert week["content_truncated"] and result["truncated"] and len(week["content"]) > 19_000
+    assert week.get("coverage_proof") == ("sampled" if sampled else None)
 
 
 def test_a_check_cut_short_says_so(reader, monkeypatch):  # noqa: F811
