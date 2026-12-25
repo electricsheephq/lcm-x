@@ -181,6 +181,12 @@ The checks, in the order the pass makes them:
   fail both reports the tool-call refusal.
 - **Exactly the slice's rows:** a leaf built here would consume the same stored
   rows the prepared summary read, no more and no fewer.
+- **Late messages:** a message in front of the slice, or inside it, can be tied
+  to a row stored behind it, for example the second copy of a message with a
+  picture. When the probe refuses, the pass moves such messages right behind
+  the slice and probes once more. They stay in the list until a later summary
+  covers their row. When no prepared leaf is stored, the list is put back as
+  it was. A tool call and its result only move together.
 - **Tool calls keep their results:** no call is separated from its result by
   the cut (see the last paragraph of this section).
 - **Every removed row covered:** each host row the publication removes is

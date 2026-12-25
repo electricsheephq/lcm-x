@@ -282,6 +282,8 @@ class _CompressionState:
     skipped_unprojected_summary_head: bool = False
     head_in_order: bool = False  # #3548: the leaf loop chose again, without a late row for the first message's text
     late_messages: frozenset = frozenset()  # #1162: that choice left these out too, by id() (not with host ids "on")
+    placed_rows: Optional[tuple[Dict[int, int], list]] = None  # the row of each message, in any order; the list keeps the ids alive
+    before_late_moved: Optional[tuple] = None  # both lists and the map as they were, until the prepared leaf is stored
     resumed_prefix: bool = False
     resumed_ahead: int = 0
     noop_reason: str = ""
@@ -2428,7 +2430,8 @@ class CompactionMixin:
     def _match_prepared_leaf(self, candidate_raw, working_messages, accounted_ids, dependent_reply_message_ids,
                              estimated_active_tokens: int, raw_tokens_outside_tail: int, *,
                              depth_target_tokens: int = 0, depth_load_addend: int = 0,
-                             depth_recall_reserve: int = 0, fresh_tail_start: int | None = None):
+                             depth_recall_reserve: int = 0, fresh_tail_start: int | None = None,
+                             late_moved: Callable[[Any], Optional[tuple]] | None = None):
         """#787 (amendment M-1): the prepared leaf at the durable frontier and the host range ``candidate_raw[:k]``
         whose consumption, derived exactly as the leaf loop derives it (claims included), equals the leaf's covered
         rows at a tool-group-safe end: (leaf, chunk, L). None when nothing is ready, the conversation is at or
@@ -2458,19 +2461,29 @@ class CompactionMixin:
             mapped = [full_map.get(id(message)) for message in candidate_raw]
             k_high, k_low = self._prepared_leaf_prefix_bounds(mapped, last)
             detail = _PreparedLeafRefusal()
-            for k in dict.fromkeys((k_high, k_low)):
-                if k <= 0 or tool_group_safe_end(candidate_raw, k) != k:
-                    with detail.guard() as capture:
-                        if capture and logger.isEnabledFor(logging.INFO):
-                            detail.tried.append((k, "k<=0" if k <= 0 else "tool_group"))
-                    continue
-                chunk = self._identity_anchor_extend_chunk(list(candidate_raw[:k]), candidate_raw)
-                covered = list(leaf.covered_store_ids)  # review r1 F1: the summary's text and the consumption
-                if self._prepared_chunk_consumption(
-                    chunk, working_messages, accounted_ids, dependent_reply_message_ids,
-                    prepared_end=last, fresh_tail_start=fresh_tail_start, detail=detail, k=k,
-                ) == (covered, covered):
-                    return leaf, chunk, promotion_target
+            first = candidate_raw, working_messages, mapped, k_high, k_low, full_map
+            while True:
+                for k in dict.fromkeys((k_high, k_low)):
+                    if k <= 0 or tool_group_safe_end(candidate_raw, k) != k:
+                        with detail.guard() as capture:
+                            if capture and logger.isEnabledFor(logging.INFO):
+                                detail.tried.append((k, "k<=0" if k <= 0 else "tool_group"))
+                        continue
+                    chunk = self._identity_anchor_extend_chunk(list(candidate_raw[:k]), candidate_raw)
+                    covered = list(leaf.covered_store_ids)  # review r1 F1: the summary's text and the consumption
+                    if self._prepared_chunk_consumption(
+                        chunk, working_messages, accounted_ids, dependent_reply_message_ids,
+                        prepared_end=last, fresh_tail_start=fresh_tail_start, detail=detail, k=k,
+                    ) == (covered, covered):
+                        return leaf, chunk, promotion_target
+                if late_moved is None or (moved := late_moved(leaf)) is None:
+                    break
+                late_moved = None  # one more try, with the late messages behind the leaf's rows
+                candidate_raw, working_messages = moved
+                full_map = self._compress_run.store_ids_by_message_id
+                mapped = [full_map.get(id(message)) for message in candidate_raw]
+                k_high, k_low = self._prepared_leaf_prefix_bounds(mapped, last)
+            candidate_raw, working_messages, mapped, k_high, k_low, self._compress_run.store_ids_by_message_id = first
             self._reject_prepared_chain(leaf, "host_unit_split")
             with detail.guard(report_failure=True) as emit:
                 if emit and logger.isEnabledFor(logging.INFO):
@@ -4645,6 +4658,8 @@ class CompactionMixin:
         self, state: _CompressionState, warn_rejected: Callable[[], None],
     ) -> None:
         """Settle the leaf stop without changing a committed partial result."""
+        if state.before_late_moved is not None:
+            self._put_late_messages_back(state)
         if state.promoted_leaves:
             estimated_prompt = state.estimated_active_tokens + state.depth_load_addend
             if state.depth_target_tokens and self._config.proactive_recall_enabled:
@@ -5586,6 +5601,8 @@ class CompactionMixin:
         except Exception as exc:
             if self._compress_binding_changed():
                 return "return", state.host_messages
+            if state.before_late_moved is not None:
+                self._put_late_messages_back(state)
             if leaf.prepared is not None:  # #787: counted by reason; a failed revalidation reruns the pass
                 if isinstance(exc, leaf_prep.PromotionRejected):
                     self._reject_prepared_chain(leaf.prepared, exc.reason)
@@ -5646,6 +5663,7 @@ class CompactionMixin:
         if self._compress_binding_changed():
             return "return", state.host_messages
         state.head_in_order, state.late_messages = False, frozenset()  # #3548: the second choice was for this leaf only
+        state.before_late_moved = None
         self._last_compacted_store_id = leaf.published_frontier
         published_ids = set(leaf.source_store_ids)
         escaped = [row for row in leaf.pending_escapes if row[0] in published_ids]
@@ -6089,9 +6107,12 @@ class CompactionMixin:
                                               dependent_reply_message_ids, state.estimated_active_tokens,
                                               leaf_tokens, depth_target_tokens=state.depth_target_tokens,
                                               depth_load_addend=state.depth_load_addend, depth_recall_reserve=recall_reserve,
-                                              fresh_tail_start=leaf.fresh_tail_start)
+                                              fresh_tail_start=leaf.fresh_tail_start,
+                                              late_moved=lambda prepared: self._move_late_messages(state, leaf, prepared))
             if match is not None:
                 leaf.prepared, leaf.to_compact, state.prep_low_water = match
+            elif state.before_late_moved is not None:
+                self._put_late_messages_back(state)
         return "next", None
 
 
@@ -6184,13 +6205,49 @@ class CompactionMixin:
             state.head_in_order = state.head_in_order or bool(state.late_messages)
         return bool(state.late_messages)
 
-    def _late_messages(self, state: _CompressionState, leaf: _LeafState) -> frozenset:
-        """The messages, by id(), that are tied to a stored row behind the rows of later messages (a copy, or a message
-        that was stored late). The whole list waits for such a row. When these messages take none, the later ones find
-        theirs, and a later summary covers the row. A message takes its first equal row, so its other copies are late too.
+    def _move_late_messages(self, state: _CompressionState, leaf: _LeafState, prepared) -> Optional[tuple]:
+        """A prepared leaf was made from the stored rows in their order: put its messages in that order. A message in front
+        of them or among them that is tied to a later row (a copy, or stored late) is not part of it: put it right behind
+        them, where it stands once the leaf is stored. It stays in the list until a leaf reaches its row. None when that
+        changes nothing."""
+        start, tail = leaf.leading_anchor_count, leaf.fresh_tail_start
+        if leaf.candidate_start != start or state.window_reset is not None and state.window_reset.masked:
+            return None
+        if state.placed_rows is None:
+            working = state.working_messages[start:]
+            state.placed_rows = self._rows_in_any_order(working), working
+        rows, last = state.placed_rows[0], prepared.covered_store_ids[-1]
+        candidate = state.working_messages[start:tail]
+        end = 1 + max((i for i, m in enumerate(candidate) if prepared.start_frontier < rows.get(id(m), 0) <= last), default=-1)
+        late, inside, row = [], [], 0
+        for i, message in enumerate(candidate[:end]):
+            found = rows.get(id(message)) or 0
+            if found > last:
+                late.append(i)
+            else:  # a message without a row goes with the one in front of it
+                row = found or row
+                inside.append((row, i))
+        calls = {_tool_call_id(call) for i in late for call in candidate[i].get("tool_calls") or ()}
+        results = {str(candidate[i].get("tool_call_id") or "").strip() for i in late if candidate[i].get("role") == "tool"}
+        known, order = self._compress_run.store_ids_by_message_id or {}, [i for _row, i in sorted(inside)] + late
+        if not end or calls != results or order == list(range(end)) and all(
+                rows.get(id(m)) == known.get(id(m)) for m in candidate[:end]):
+            return None
+        state.before_late_moved = state.working_messages, state.pressure_messages, known
+        state.working_messages, state.pressure_messages = (
+            [*messages[:start], *(messages[start + i] for i in order), *messages[start + end:]]
+            for messages in state.before_late_moved[:2])
+        self._compress_run.store_ids_by_message_id = rows
+        return state.working_messages[start:tail], state.working_messages
 
-        A row is late when it stands outside the longest rising run of rows and before a smaller row of that run."""
-        working = state.working_messages[leaf.leading_anchor_count:]
+    def _put_late_messages_back(self, state: _CompressionState) -> None:
+        """No prepared leaf was stored. The list is as before, and so are the rows of its messages."""
+        (state.working_messages, state.pressure_messages,
+         self._compress_run.store_ids_by_message_id) = state.before_late_moved
+        state.before_late_moved = None
+
+    def _rows_in_any_order(self, working) -> Dict[int, int]:
+        """The stored row of each message, also when rows and messages do not stand in the same order."""
         row_of, rest = {}, working
         for _ in range(4):  # a late row hides the rows of the messages behind it: match those again on their own
             found = self._get_store_id_map_for_messages(rest, exclude_store_ids=frozenset(row_of.values())) if rest else {}
@@ -6198,6 +6255,16 @@ class CompactionMixin:
                 break
             row_of.update(found)
             rest = [m for m in rest if id(m) not in found]
+        return row_of
+
+    def _late_messages(self, state: _CompressionState, leaf: _LeafState) -> frozenset:
+        """The messages, by id(), that are tied to a stored row behind the rows of later messages (a copy, or a message
+        that was stored late). The whole list waits for such a row. When these messages take none, the later ones find
+        theirs, and a later summary covers the row. A message takes its first equal row, so its other copies are late too.
+
+        A row is late when it stands outside the longest rising run of rows and before a smaller row of that run."""
+        working = state.working_messages[leaf.leading_anchor_count:]
+        row_of = self._rows_in_any_order(working)
         placed = [id(m) for m in working if id(m) in row_of]
         rows = [row_of[message] for message in placed]
         ends, places, before = [], [], []  # the smallest end of a rising run of each length, and where it stands
@@ -6339,6 +6406,8 @@ class CompactionMixin:
                         removed, leaf.anchored_input, dependent_reply_message_ids, covered, witnesses,
                     ):
                         return "next", None
+            if state.before_late_moved is not None:
+                self._put_late_messages_back(state)
             self._reject_prepared_chain(leaf.prepared, "host_unit_split")  # the pass reruns on its own chunk
             detail = _PreparedLeafRefusal()
             with detail.guard(report_failure=True) as emit:
