@@ -760,7 +760,7 @@ def _guard_recent_day(conn, day, family, sessions, chain_complete, conversation_
             observed_rows=observed_rows, calendar=calendar,
         )
         conn.check_deadline()
-        # The day's summaries hold these messages; its stored text, made of the messages stored on the day, does not.
+        # The day's summaries hold these messages; its stored text can lack them.
         held = day.sources.other_source_ids
         day.late = tuple(pair for pair in replay.uncovered if pair[0] in held)
         replay = replace(replay, uncovered=tuple(pair for pair in replay.uncovered if pair[0] not in held))
@@ -855,7 +855,7 @@ def _rollup_has_full_coverage(days, scope):
 
 
 def _stored_text_coverage(days, end):
-    """What a stored text of these days does not hold: a late message is in it only if it was stored before the end."""
+    """What a stored text of these days can lack: a late message is surely in it only if it was stored before the end."""
     proof = next((level for level in ("uncertain", "sampled") if any(day.raw.proof == level for day in days)), "exact")
     late = [pair for day in days for pair in day.late if pair[1] >= end.timestamp()]
     pairs = [*late, *(pair for day in days for pair in day.raw.uncovered)]
