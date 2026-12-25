@@ -279,7 +279,8 @@ class _CompressionState:
     pre_leaf_condensation_reason: str = ""
     dropped_replayed_scaffold_messages: bool = False
     skipped_unprojected_summary_head: bool = False
-    head_in_order: frozenset = frozenset()  # #3548, #1162: the late rows without which the leaf loop chose again
+    head_in_order: bool = False  # #3548: the leaf loop chose again, without a late row for the first message's text
+    late_rows: frozenset = frozenset()  # #1162: that second choice did without these rows (never with host ids "on")
     resumed_prefix: bool = False
     resumed_ahead: int = 0
     noop_reason: str = ""
@@ -4490,7 +4491,8 @@ class CompactionMixin:
                 if leaf.premapped_store_ids is not None and not state.head_in_order
                 else self._get_store_id_map_for_messages(
                     state.working_messages[leaf.leading_anchor_count:],
-                    **({"exclude_store_ids": state.head_in_order} if state.head_in_order else {}))
+                    **({"exclude_store_ids": state.late_rows} if state.late_rows
+                       else {"head_in_order": True} if state.head_in_order else {}))
             )
             if state.threshold_full_sweep_active and sweep_step_done("store_id_map", step_started) >= state.budget.step_deadline:
                 state.sweep_stop_reason = "time_budget_exhausted"
@@ -5608,7 +5610,7 @@ class CompactionMixin:
         """Advance the committed leaf and choose the next loop transfer."""
         if self._compress_binding_changed():
             return "return", state.host_messages
-        state.head_in_order = frozenset()  # #3548: the second choice was for this leaf only
+        state.head_in_order, state.late_rows = False, frozenset()  # #3548: the second choice was for this leaf only
         self._last_compacted_store_id = leaf.published_frontier
         published_ids = set(leaf.source_store_ids)
         escaped = [row for row in leaf.pending_escapes if row[0] in published_ids]
@@ -6125,10 +6127,24 @@ class CompactionMixin:
             leaf.hidden_summary_route = route
         return int(min(cap, 0.8 * left / pace)) if pace else cap
 
-    def _head_waits_for_a_late_row(self, state: _CompressionState, leaf: _LeafState) -> frozenset:
-        """#3548, #1162: the stored rows that messages are tied to although they lie behind the rows of later messages (a
-        copy, or a message that was stored late). The whole list waits for such a row; without it the later messages find
-        theirs, and a later summary covers it.
+    def _head_waits_for_a_late_row(self, state: _CompressionState, leaf: _LeafState) -> bool:
+        """#3548: the text behind our own summary is tied to a stored row behind the rows of later messages, and the
+        whole list waits for that row.
+
+        #1162: every message counts, not only that text, unless host ids are "on": there more tool results would leave the
+        chat without a summary (#2934)."""
+        if host_message_uid_mode() != "on":
+            state.late_rows = self._late_rows(state, leaf)
+            return bool(state.late_rows)
+        working = state.working_messages[leaf.leading_anchor_count:]
+        late = (self._compress_run.store_ids_by_message_id or {}).get(id(working[0])) if working else None
+        return (late is not None and self._generated_context_carrier_remainder(working[0]) is not None
+                and self._get_store_id_map_for_messages(working, head_in_order=True).get(id(working[0])) != late)
+
+    def _late_rows(self, state: _CompressionState, leaf: _LeafState) -> frozenset:
+        """The stored rows that messages are tied to although they lie behind the rows of later messages (a copy, or a
+        message that was stored late). The whole list waits for such a row; without it the later messages find theirs, and
+        a later summary covers it.
 
         A row is late when it stands outside the longest rising run of rows and before a smaller row of that run."""
         working, late = state.working_messages[leaf.leading_anchor_count:], frozenset()
@@ -6238,10 +6254,9 @@ class CompactionMixin:
             state.sweep_stop_reason = "time_budget_exhausted"
             return "break", None
         if leaf.anchored_input == []:
-            if leaf.prepared is None and not state.head_in_order:
-                state.head_in_order = self._head_waits_for_a_late_row(state, leaf)
-                if state.head_in_order:
-                    return "continue", None
+            if leaf.prepared is None and not state.head_in_order and self._head_waits_for_a_late_row(state, leaf):
+                state.head_in_order = True
+                return "continue", None
             blocked = self._store_complete_blocked
             state.noop_reason = (_RETAINED_NOOP_REASON + " (store_id=%d role=%s kind=%s)" % blocked[:3]
                                  if blocked else self._store_complete_empty_reason or "leaf input is empty")
