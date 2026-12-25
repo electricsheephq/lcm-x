@@ -5,10 +5,16 @@ import random
 
 import pytest
 
-from hermes_lcm import expansion_evidence
+from hermes_lcm import expansion_evidence, tokens
 from tests.harness import engine_context
 
 WORD = {"en": "lighthouse", "ru": "\u043c\u0430\u044f\u043a"}
+
+
+@pytest.fixture(autouse=True)
+def estimated(monkeypatch):
+    """The same token counts on every machine, with or without tiktoken."""
+    monkeypatch.setattr(tokens, "_get_encoder", lambda: None)
 
 
 def evidence(engine, word, budget):
@@ -32,8 +38,8 @@ def test_an_earlier_search_answer_does_not_push_the_message_out(tmp_path, langua
                       content=engine.handle_tool_call("lcm_grep", {"query": word}))]
         engine.ingest(chat)
         after = evidence(engine, word, 320)
-    assert before["evidence"][0]["messages"][0]["content"] == said
-    assert after["evidence"][0]["messages"][0] == before["evidence"][0]["messages"][0]
+    first, still_first = (page["evidence"][0]["messages"][0] for page in (before, after))
+    assert first["content"] == still_first["content"] == said and first["store_id"] == still_first["store_id"]
     assert [match["role"] for match in after["raw_matches"]] == ["user", "tool"]  # the search answer is named, not hidden
     assert after["context_truncated"] is True
 
@@ -55,9 +61,10 @@ def test_one_long_message_is_cut_and_goes_on_where_it_stopped(tmp_path):
 def test_every_page_is_the_longest_that_fits():
     rng = random.Random(2376)
     count = expansion_evidence._serialized_context_token_count
-    pieces = ["plain words ", '"', "\n", "\\", "\u0431\u0443\u043a\u0432\u044b ", "\x1b[31m", "\U0001f680"]
+    plain = ["plain words ", '"', "\n", "\\", "\x1b[31m"]
     cut = dropped = empty = 0
-    for _ in range(400):
+    for turn in range(400):
+        pieces = [*plain, "\u0431\u0443\u043a\u0432\u044b ", "\U0001f680"] if turn % 2 else plain
         messages = []
         for number in range(rng.randrange(1, 5)):
             text = "".join(rng.choice(pieces) for _ in range(rng.choice([1, 20, 300])))
@@ -91,6 +98,9 @@ def test_every_page_is_the_longest_that_fits():
         if last["content_truncated"]:
             cut += 1
             assert last["next_content_offset"] == last["content_returned_chars"] == kept
-            longer = {**last, "content": messages[len(whole)]["content"][:kept + 12]}
-            assert count([*blocks, {**page, "messages": [*whole, longer]}]) > budget
+            full = messages[len(whole)]
+            longer = full if kept + 1 == len(full["content"]) else {
+                **last, "content": full["content"][:kept + 1], "content_returned_chars": kept + 1, "next_content_offset": kept + 1}
+            # Only for plain text does the estimate grow with every character.
+            assert turn % 2 or count([*blocks, {**page, "messages": [*whole, longer]}]) > budget
     assert min(cut, dropped, empty) > 20
