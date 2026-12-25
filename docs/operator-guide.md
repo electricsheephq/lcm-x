@@ -1417,12 +1417,13 @@ the other chats' rollups for as long.
 
 **When calls fail.** Failed calls for rollups are counted apart from those of
 compactions. After `LCM_SUMMARY_CIRCUIT_BREAKER_FAILURE_THRESHOLD` failures without a
-success between them the model is paused for the rollups of that chat, for
-`LCM_SUMMARY_CIRCUIT_BREAKER_COOLDOWN_SECONDS`. Refused answers are counted in the same
-way, up to `LCM_SUMMARY_CIRCUIT_BREAKER_REJECTION_THRESHOLD`. After the pause each day,
-week or month that is tried gets both of its calls, the normal one and the shorter one, as
-far as the limit of calls allows. An error that says the provider can't serve the model
-pauses it at once, and it gets no second call.
+success between them the model is paused for the rollups that this running agent builds,
+for `LCM_SUMMARY_CIRCUIT_BREAKER_COOLDOWN_SECONDS`. The gateway keeps an agent per chat.
+Refused answers are counted in the same way, up to
+`LCM_SUMMARY_CIRCUIT_BREAKER_REJECTION_THRESHOLD`. After the pause each day, week or month
+that is tried gets both of its calls, the normal one and the shorter one, as far as the
+limit of calls allows. An error that says the provider can't serve the model pauses it at
+once, and there is no second call to it while it is paused.
 
 `/lcm rollups rebuild` uses the same limits and prints its result only when it has
 finished. It can therefore keep the command busy for that long, once for each period

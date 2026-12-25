@@ -1403,6 +1403,8 @@ def local_day_schemas(schemas, calendar):
                     "description": bound["description"]
                     + f" A plain YYYY-MM-DD uses the {edge} of that day in {calendar.name}.",
                 }
-            schema = {**schema, "parameters": {**params, "properties": properties}}
+            stored = "the day this message was stored"  # In lcm_recall, also when it delivers whole sessions.
+            schema = {**schema, "description": schema["description"].replace(stored, f"{stored}, in {calendar.name} days"),
+                      "parameters": {**params, "properties": properties}}
         selected.append(schema)
     return selected

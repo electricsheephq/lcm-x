@@ -16,6 +16,7 @@ from hermes_lcm import config, message_copy, recall_delivery, retrieval_core, st
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.mcp_reader import StoreReader
 from hermes_lcm.readonly_store import ReadOnlyVectorStore
+from hermes_lcm.rollup_periods import LOCAL_DAY_ZONE_KEY
 from tests.harness import engine_context, pin_char_counter
 from tests.test_lcm_recall import MockProvider, _seed_summary_vectors
 from tests.test_r3a_message_event_time import D1, D2, D3, D5, NOW, OTHER, QUERY, SESSION
@@ -28,8 +29,9 @@ def _trace(engine, monkeypatch):
     connect = sqlite3.connect
 
     def trace(statement):
-        # SQLite prefixes statements run internally by FTS with "-- ".
-        if not statement.startswith("-- "):
+        # SQLite prefixes statements run internally by FTS with "-- ", except the reads of its own settings while it
+        # prepares a search. Which search that is depends on the statement that meets a changed schema first.
+        if not statement.startswith(("-- ", "PRAGMA 'main'.data_version", "SELECT k, v FROM 'main'.'")):
             statements.append(statement)
 
     def traced_connect(*args, **kwargs):
@@ -174,7 +176,10 @@ def _assert_event_time_sql(actual, *, enabled):
 def test_filter_switch_bytes(tmp_path, monkeypatch, live, enabled):
     actual = _observe(tmp_path, monkeypatch, live, enabled)
     _assert_event_time_sql(actual, enabled=enabled is not False)
-    actual = {cell: (raw, [without_own_answer_key(statement) for statement in sql]) for cell, (raw, sql) in actual.items()}
+    look = "SELECT value FROM metadata WHERE key="  # The store's own day (#3280): one more read of a call with dates.
+    actual = {cell: (raw, [without_own_answer_key(statement) for statement in sql
+                           if not (statement.startswith(look) and LOCAL_DAY_ZONE_KEY in statement)])
+              for cell, (raw, sql) in actual.items()}
     for index, kind in enumerate(("response", "sql")):
         observed = {cell: value[index] for cell, value in actual.items()}
         key = ("off" if enabled is False else "on", "live" if live else "replay", kind)
@@ -186,7 +191,8 @@ def test_filter_switch_bytes(tmp_path, monkeypatch, live, enabled):
 # main's later SQL (head-copy probes, read snapshots, adjacent-reply columns).
 # The SQL was re-pinned after main moved, for the word search that ranks first (#3003), and for full scans that
 # read in pieces (#2748). Without those two and the fixed join order of a summary's dated messages, all eight
-# pins from before still match. The sort key for answers of LCM-X's own tools is taken out before the comparison.
+# pins from before still match. The sort key for answers of LCM-X's own tools and the look at the store's own day are
+# taken out before the comparison.
 BASELINES = {
     ("off", "replay", "response"): "6c128982bb07518ba23ce8180c82459c901a2b127199985eb1b8bd3f8568063d",
     ("off", "replay", "sql"): "5d2eee082d639ae7b07c7ebd62647644863009de0f10068e37e725036334417a",

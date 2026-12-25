@@ -328,6 +328,22 @@ def test_every_surface_counts_in_the_stores_days(host, opened, tmp_path, zone):
     assert stored_rollup_zone(engine._dag.connection) == zone
 
 
+@pytest.mark.parametrize("unit", ["hits", "session"])
+@pytest.mark.parametrize("zone", [BKK, NYC])
+def test_a_search_for_the_stored_day_of_a_hit_finds_the_hit(host, opened, zone, unit):
+    """The last minute of a day and the first of the next: one of the two has another date in UTC."""
+    host.process(hermes=zone)
+    engine = opened(recall_delivery_unit=unit)
+    midnight = datetime(2026, 6, 1, tzinfo=ZoneInfo(zone))
+    for text, stamp in (("kiln before", midnight - timedelta(minutes=1)), ("kiln after", midnight)):
+        _say(engine, text, stamp.timestamp())
+    for day, word in (("2026-05-31", "before"), ("2026-06-01", "after")):
+        found = json.loads(engine.handle_tool_call("lcm_recall", {"query": "kiln", "time_from": day, "time_to": day}))
+        assert [(hit["stored"], word in json.dumps(hit)) for hit in found["hits"]] == [(day, True)], found
+    described = next(schema for schema in engine.get_tool_schemas() if schema["name"] == "lcm_recall")
+    assert f"has stored: the day this message was stored, in {zone} days;" in described["description"]
+
+
 def test_a_published_summary_and_a_pass_move_the_rollups_to_the_stores_zone(host, opened, monkeypatch):
     host.process(hermes=BKK)
     engine = opened()
@@ -352,6 +368,8 @@ def test_the_mcp_reader_counts_in_the_days_of_the_store_it_serves(host, opened, 
     assert f"that day in {BKK}." in json.dumps(listed) and TYO not in json.dumps(listed)
     text, error = reader.call("lcm_grep", {"query": "kiln", "time_from": "2026-06-01", "time_to": "2026-06-01"})
     assert not error and json.loads(text)["time_zone"] == BKK and len(json.loads(text)["results"]) == 1
+    text, error = reader.call("lcm_recall", {"query": "kiln"})
+    assert not error and [hit["stored"] for hit in json.loads(text)["hits"]] == ["2026-06-01"]
     assert _metadata(path)[NOTE] == BKK
 
 
