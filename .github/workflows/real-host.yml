@@ -73,6 +73,7 @@ jobs:
             tests/test_real_host_bypass_cooldown_wire.py \
             tests/test_real_host_cold_compress.py \
             tests/test_real_host_compress_first.py \
+            tests/test_real_host_confirmation_phrases.py \
             tests/test_real_host_helpers_stay_out.py \
             tests/test_real_host_open_store_list.py \
             tests/test_real_host_profile_store_guard.py \
