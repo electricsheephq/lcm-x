@@ -344,13 +344,14 @@ def _range_ids_sql(
 
 def _dated_ids_sql(
     conn: sqlite3.Connection, time_from: float | None, time_to: float | None, *, event_time: bool,
+    one_in: int | None = None,
 ) -> tuple[str, list[Any]] | None:
     """Select the id of every message between the dates, some twice and a few too many, from the time indexes alone.
 
     A message's date is its ``observed_at``, or its ``timestamp`` when that is missing or not trusted. So one of the
     two lies in the range. And when the ``timestamp`` counts, ``observed_at`` is not between 2000 and ``time_from``:
     it is missing, older, or later than the write. That second list stays short on the day of an import.
-    The shorter one is taken. None when both are too long, there are many sessions or conversations, or an index is
+    The shorter one is taken. None when both are too long (with ``one_in``: for one in so many messages), there are many sessions or conversations, or an index is
     missing: the first host-stamped turn makes idx_msg_conversation_observed."""
     dates = [date for date in (time_from, time_to) if date is not None]
 
@@ -385,6 +386,8 @@ def _dated_ids_sql(
             raise
         return None
     best, longest = None, _RANK_FIRST_RANGE_IDS
+    if one_in is not None:  # Most messages stand in the first list twice.
+        longest = min(longest, 2 * (conn.execute("SELECT max(store_id) FROM messages").fetchone()[0] or 0) // one_in)
     for sql, args in lists if walked <= _RANK_FIRST_RANGE_SESSIONS else ():
         size = conn.execute(f"SELECT count(*) FROM (SELECT 1 FROM ({sql}) LIMIT ?)", [*args, longest + 1]).fetchone()[0]
         if size <= longest:

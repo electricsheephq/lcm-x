@@ -3191,8 +3191,8 @@ class VectorStore:
         self, conn: sqlite3.Connection, since: float | None, until: float | None,
     ) -> tuple[str, list[Any]] | None:
         """``_dated_ids_sql``, each id once, when they lead to so few vectors that reading all would take longer."""
-        # A store without observed_at has no index on it, and so no list.
-        dated = _dated_ids_sql(conn, since, until, event_time=self._event_time_dates)
+        # A store without observed_at has no index on it, and so no list. A longer list leads to too many vectors, as a rule.
+        dated = _dated_ids_sql(conn, since, until, event_time=self._event_time_dates, one_in=_ROWS_PER_LISTED)
         if dated is None:
             return None
         sql, args = f"SELECT DISTINCT store_id FROM ({dated[0]})", dated[1]

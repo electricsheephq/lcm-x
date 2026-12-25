@@ -834,8 +834,24 @@ def test_more_than_every_sixteenth_vector_is_read_as_before(tmp_path, monkeypatc
     store.close()
 
 
+@pytest.mark.parametrize("inside", [400, 401])
+def test_a_list_of_more_than_every_eighth_message_is_not_counted_to_its_end(tmp_path, monkeypatch, inside):
+    """Even when these messages have no vector. Here a list names each message once: none was sent on the day it was written."""
+    store = _sent_and_written(tmp_path / "lcm.db", np.random.default_rng(31), "mixed", imported=True)
+    store.connection.execute("DELETE FROM lcm_chunk_meta WHERE store_id BETWEEN 1001 AND 1401")
+    dates = {"since": T0 + 100_000, "until": T0 + 100_000 + 100 * (inside - 1)}
+    assert (store._few_messages_sql(store.connection, dates["since"], dates["until"]) is None) == (inside == 401)
+    question = np.eye(DIM)[0]
+    with _dated(monkeypatch):
+        _assert_same(_search(store, "knn_chunks", question, 5, deadline=time.monotonic() + 60, **dates), store, "knn_chunks", question, 5, **dates)
+    store.close()
+
+
 def test_far_apart_vectors_are_shared_by_the_readers(tmp_path, monkeypatch):
     store = _sent_and_written(tmp_path / "lcm.db", np.random.default_rng(29), "mixed", imported=True)
+    with store._write_transaction():
+        for number in range(1_001, 1_021):  # A second model has vectors of the same messages: they are not read.
+            _add(store.connection, number, np.eye(DIM)[0], model="other")
     read, sizes = VectorStore._read_piece, []
 
     def noted(numpy, conn, head, source, args, dim):
