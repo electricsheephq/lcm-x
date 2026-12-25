@@ -59,6 +59,8 @@ def restore_ingest_payload_placeholders(
     if not isinstance(text, str) or _EXTERNALIZED_PLACEHOLDER_PREFIX not in text:
         return text
 
+    is_json = _maybe_parse_json_string(text) is not None
+
     def replace(match: re.Match[str]) -> str:
         ref = match.group(1).strip()
         payload = load_externalized_payload(ref, config=config, hermes_home=hermes_home)
@@ -68,7 +70,13 @@ def restore_ingest_payload_placeholders(
         if session_id and payload_session_id and payload_session_id != session_id:
             return match.group(0)
         content = payload.get("content")
-        return content if isinstance(content, str) else match.group(0)
+        if not isinstance(content, str):
+            return match.group(0)
+        # #2890: the payload of a field inside tool arguments is its decoded text, and ``text`` is their JSON. A line
+        # break has to go back as ``\n``, or the arguments no longer parse and the stored row never matches the live one.
+        if is_json and re.search(r"\.arguments[.\[]", str(payload.get("field_path") or "")):
+            return json.dumps(content, ensure_ascii=False)[1:-1]
+        return content
 
     return _INGEST_PLACEHOLDER_RE.sub(replace, text)
 
