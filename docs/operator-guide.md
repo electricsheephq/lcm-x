@@ -1369,6 +1369,13 @@ It does wait when:
 One worker builds the rollups of all chats of a process, so a hanging week holds up
 the other chats' rollups for as long.
 
+**When calls fail.** Failed calls for rollups are counted apart from those of
+compactions. After `LCM_SUMMARY_CIRCUIT_BREAKER_FAILURE_THRESHOLD` failures without a
+success between them the model is paused for the rollups of that chat, for
+`LCM_SUMMARY_CIRCUIT_BREAKER_COOLDOWN_SECONDS`. Failures of weeks and months pause only
+weeks and months: a slow model that can't finish a week still writes the days. Failures
+of days pause all of them. A success ends both pauses and clears both counts.
+
 `/lcm rollups rebuild` uses the same limits and prints its result only when it has
 finished. It can therefore keep the command busy for that long, once for each period
 it builds.
