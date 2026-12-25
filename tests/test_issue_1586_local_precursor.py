@@ -328,6 +328,7 @@ def test_grep_defers_process_cold_local_model(make_engine, monkeypatch, tmp_path
         vectors.record_embedding(str(node_id), "summary", "fixture-local", [1.0, 0.0], identity=identity)
     finally:
         vectors.close()
+    command._record_embedding_catchup(engine._store.db_path, "summary", identity.identity_hash, 0)  # as a finished pass leaves it
     calls = []
 
     class Model:
