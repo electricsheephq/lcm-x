@@ -136,7 +136,7 @@ def _register_plugin_with_command(
         def register_context_engine(self, engine):
             self.engine = engine
 
-        def register_command(self, name, handler, description=""):
+        def register_command(self, name, handler, description="", args_hint=""):
             self.commands[name] = handler
 
     ctx = _Ctx()

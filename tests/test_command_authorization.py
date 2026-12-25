@@ -24,13 +24,13 @@ OWNERSHIP_REFUSAL = (
 # Literal classification: unknown paths and extra arguments default to writes;
 # preset show is the sole argument-bearing read exception.
 READ_COMMANDS = (
-    None, "", "status", "help", "doctor clean", "doctor clean lifecycle",
+    None, "", "status", "help", "doctor", "doctor clean", "doctor clean lifecycle",
     "doctor source", "doctor retention", "doctor retention archive",
     "rotate", "rollups", "preset show",
     "preset suggest", "  PRESET  SHOW  example  ",
 )
 WRITE_COMMANDS = (
-    "doctor", "doctor clean apply", "doctor clean lifecycle apply",
+    "doctor clean apply", "doctor clean lifecycle apply",
     "doctor repair", "doctor repair apply", "doctor repair level3",
     "doctor repair level3 apply", "doctor repair schema-stamp",
     "doctor repair schema-stamp apply", "doctor source apply", "backup",

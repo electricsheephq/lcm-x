@@ -3694,17 +3694,11 @@ def _is_fts_corruption_error(detail: str) -> bool:
     return any(signature in lowered for signature in _FTS_CORRUPTION_SIGNATURES)
 
 
-def check_external_content_fts_integrity(
+def check_external_content_fts_structure(
     conn: sqlite3.Connection,
     spec: ExternalContentFtsSpec,
 ) -> dict[str, str]:
-    """Run SQLite's FTS5 integrity-check for an external-content table.
-
-    FTS5 exposes this as a special INSERT command. Wrap it in a savepoint and
-    roll it back so diagnostics can verify the index without leaving any state
-    behind on the shared connection.
-    """
-
+    """Check tables, columns and row counts of the index. Reads only: it never takes SQLite's write lock."""
     try:
         if _fts_needs_rebuild_structural(conn, spec):
             return {"status": "fail", "detail": "structural repair needed"}
@@ -3719,6 +3713,23 @@ def check_external_content_fts_integrity(
         if not _is_sqlite_lock_error(exc):
             raise
         return {"status": "unchecked", "detail": str(exc)}
+    return {"status": "pass", "detail": "structure only"}
+
+
+def check_external_content_fts_integrity(
+    conn: sqlite3.Connection,
+    spec: ExternalContentFtsSpec,
+) -> dict[str, str]:
+    """Run SQLite's FTS5 integrity-check for an external-content table.
+
+    FTS5 exposes this as a special INSERT command. Wrap it in a savepoint and
+    roll it back so diagnostics can verify the index without leaving any state
+    behind on the shared connection.
+    """
+
+    structure = check_external_content_fts_structure(conn, spec)
+    if structure["status"] != "pass":
+        return structure
 
     savepoint = f"lcm_fts_integrity_{spec.table_name}"
     savepoint_sql = quote_sql_identifier(savepoint)
