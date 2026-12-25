@@ -335,14 +335,14 @@ def test_the_longer_limit_stays_out_of_the_retry_and_parking_keys():
         "bb145959955d88483672c07eb75ecee59a5267155a8a500e330d5ce05f699197")
 
 
-def _closed_days(world, monkeypatch, count):
+def _closed_days(world, monkeypatch, count, **summary):
     """Closed days with one summary each, in a week that hasn't ended. A model call also uses up the time of the pass."""
     monkeypatch.setattr(rollup_builder, "monotonic", lambda: time.monotonic())
     RollupStore(world.path).close()  # a bind opens the store before any summary exists
     world.now = datetime(2026, 11, 7, 12, tzinfo=timezone.utc)
     days = [MONDAY + timedelta(days=n) for n in range(count)]
     for day in days:
-        world.node(day)
+        world.node(day, **summary)
     return lambda: [world.row("day", day)["status"] for day in days]
 
 
@@ -414,6 +414,27 @@ def test_the_work_after_a_compaction_ends_when_every_model_only_hangs(world, mon
     world.plan, status = [10_000], _closed_days(world, monkeypatch, 5)
     assert _chain(world) == 1 and len(world.calls) <= 2 * (1 + fallbacks) + 1
     assert old or "ready" not in status()  # The older way stores a very short day as it is.
+
+
+@pytest.mark.parametrize("old", [True, False], ids=["old store", "new store"])
+def test_the_work_after_a_compaction_ends_when_a_model_hangs_and_then_says_nothing(world, monkeypatch, old):
+    """Such a build takes up to 10 minutes for a day and 20 for a week and brings nothing: one after a compaction."""
+    if old:
+        world.old_release()
+    model, status = escalation._invoke_summary_llm, _closed_days(world, monkeypatch, 5, text="Dated fact. " * 10_000)
+    world.plan = [10_000]
+    monkeypatch.setattr(escalation, "_invoke_summary_llm",
+                        lambda prompt, *args, **kwargs: "" if prompt.startswith("Compress") else model(prompt, *args, **kwargs))
+    breaker = SummaryCircuitBreaker()
+    for compactions in (1, 2, 3):
+        assert _chain(world, breaker=breaker) == 1 and len(world.calls) == compactions
+        world.advance(1800)
+    assert "ready" not in status()
+    world.plan = [20]  # The model is back. A day that was tried in the last hour can wait for one more compaction.
+    for _ in range(2):
+        _chain(world, breaker=breaker)
+        world.advance(3600)
+    assert status() == ["ready"] * 5
 
 
 @pytest.mark.parametrize("old", [True, False], ids=["old store", "new store"])
@@ -530,6 +551,36 @@ def test_a_model_that_was_let_in_gets_both_requests_of_a_build(world):
     assert build.allows(key) and not rollup_builder._BuildRoutes(breaker).allows(key)
     build.record_config_error(key)
     assert not build.allows(key)
+    world.advance(breaker.cooldown_seconds + 1)  # That answer is old now and counts for no later build.
+    build = rollup_builder._BuildRoutes(breaker)
+    assert build.allows(key)
+    build.record_failure(key)
+    assert build.allows(key)
+
+
+def test_a_text_over_the_cap_is_shortened_without_the_model_that_was_paused_meanwhile(world, monkeypatch):
+    """Two models, the first one hangs and was paused before. In the second round it would hang once more."""
+    world.config.summary_model, world.config.summary_fallback_models = "first", ["second"]
+    world.config.rollup_daily_target_tokens, world.config.rollup_daily_max_tokens = 50, 100
+    asked, answers = [], ["Account 2026-11-02. " * 30, "Account 2026-11-02."]
+
+    def models(prompt, max_tokens, model="", timeout=None, reasoning_effort=""):
+        asked.append(model)
+        if model == "first":
+            world.advance(timeout)
+            raise TimeoutError("Request timed out.")
+        return answers.pop(0)
+
+    monkeypatch.setattr(escalation, "_invoke_summary_llm", models)
+    breaker = SummaryCircuitBreaker()
+    for _ in range(breaker.failure_threshold):
+        breaker.record_failure(rollup_builder._ROLLUP_ROUTE_KEY_PREFIX + "first")
+    world.advance(breaker.cooldown_seconds + 1)
+    world.node(MONDAY, "Dated fact. " * 400)
+    store = RollupStore(world.path)
+    assert build_day(store, world.dag, world.config, SCOPE, MONDAY, circuit_breaker=breaker)["status"] == "ready"
+    store.close()
+    assert asked == ["first", "second", "second"] and not answers
 
 
 @pytest.mark.parametrize("old", [True, False], ids=["old store", "new store"])

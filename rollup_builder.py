@@ -470,11 +470,11 @@ def longest_build_seconds(kind: str, config: LCMConfig) -> float:
 
 
 class _BuildRoutes:
-    """The circuit breaker as one build uses it: a model that was let in gets both of the build's requests.
+    """The circuit breaker while a build asks for one text: a model that was let in gets both of the text's requests.
 
-    A build asks for its text and, if that fails, for a shorter one. The breaker's count of failures outlives its
-    pause, so after two failed requests every later build got one request only, and a slow model that needs the
-    shorter form wrote nothing more.
+    The second asks for a shorter text if the first fails. The breaker's count of failures outlives its pause, so
+    after two failed requests every later build got one request only, and a slow model that needs the shorter form
+    wrote nothing more.
     """
 
     def __init__(self, breaker):
@@ -484,12 +484,13 @@ class _BuildRoutes:
         return getattr(self._breaker, name)
 
     def allows(self, key, **options) -> bool:
-        if key in self._let_in and not self._breaker.in_config_episode(key):
-            return True
-        if not self._breaker.allows(key, **options):
-            return False
-        self._let_in.add(key)
-        return True
+        if key not in self._let_in and self._breaker.allows(key, **options):
+            self._let_in.add(key)
+        return key in self._let_in
+
+    def record_config_error(self, key, **details):
+        self._let_in.discard(key)  # The provider can't serve this model: no second request.
+        return self._breaker.record_config_error(key, **details)
 
 
 def _summarize_capped(
@@ -523,8 +524,6 @@ def _summarize_capped(
     options = {"one_try": True} if one_try else {}
     if config.rollup_from_first_level:
         options["accept_tokens"] = min(_ACCEPTED_ANSWER_TOKENS, hard_max)
-    if circuit_breaker is not None:
-        circuit_breaker = _BuildRoutes(circuit_breaker)
 
     while True:
         summary, level = summarizer(
@@ -532,7 +531,8 @@ def _summarize_capped(
             source_tokens=max(1, previous_tokens),
             token_budget=target,
             l3_truncate_tokens=hard_max,
-            circuit_breaker=circuit_breaker,
+            # New for each round: a text over the cap is shortened without a model that was paused meanwhile.
+            circuit_breaker=None if circuit_breaker is None else _BuildRoutes(circuit_breaker),
             spend_guard=spend_guard,
             route_key_prefix=_ROLLUP_ROUTE_KEY_PREFIX,
             context_length_rescue=attempt_outcomes is not None,
@@ -1622,8 +1622,8 @@ def run_rollup_maintenance(
         def request_follow_up() -> None:
             if turn_key is not None or not (after_compaction or rebuilding) or on_catchup_remaining is None or store.zone_lost:
                 return
-            # No model answered the newest build, so the next compaction asks again. The pause of a route does not
-            # end these passes: with several models one pause is over before the last model gives up.
+            # A model gave no answer and the newest build brought nothing, so the next compaction asks again. The pause
+            # of a route does not end these passes: with several models one pause is over before the last model gives up.
             if unanswered:
                 return
             if spend_guard is not None and remaining_at_start != float("inf"):
@@ -1869,7 +1869,7 @@ def run_rollup_maintenance(
             )
             # Restores advance catch-up without using a summarization slot.
             made_progress |= result is not None or summarization_started
-            unanswered = requests > 0 and failures == requests
+            unanswered = failures > 0 and (result is None or failures == requests)
             if summarization_started:
                 builds_started += 1
                 elapsed_ms = 0

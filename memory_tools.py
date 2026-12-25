@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from . import tools as _tools
 from .assertion_store import CURRENT_EXTRACTION_VERSION
 from .search_query import _ASCII_CASE_FOLD, requires_like_fallback, sanitize_fts5_query
+from .store import is_own_answer
 
 # ADR D6: event/conversation and unknown future namespaces are not bridged.
 _NAMESPACES = ('person', 'user', 'assistant', 'organization', 'project', 'place',
@@ -40,7 +41,7 @@ def _bounds(rows):
 
 
 def _rank(row):
-    return (row.get('_memory_like', False), row.get('search_rank') or 0, row['store_id'])
+    return (is_own_answer(row), row.get('_memory_like', False), row.get('search_rank') or 0, row['store_id'])
 
 
 def _mention(row):
