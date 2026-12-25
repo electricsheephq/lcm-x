@@ -13,3 +13,5 @@
   default and no test showed that it answers more. To read around a hit, use `lcm_load_session` with `anchor_store_id`.
 - Removed: `LCM_RECALL_DELIVERY_ORDER=time` (hits oldest first in place of best first). It was off by default and never
   measured. Each hit says with `event_time` or `stored` how old it is.
+- Removed: `LCM_RERANK_WINDOW_LIMIT` and `LCM_RERANK_MARGIN` (a smaller window for the reranker, and a lead it needed
+  before it could change the first hit). `LCM_RERANK_ENABLED` works as before and uses the reranker's order as it is.

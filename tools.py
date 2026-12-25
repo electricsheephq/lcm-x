@@ -4867,73 +4867,15 @@ def _lcm_recall_rerank(
     if not ranked:
         return ordered, "skipped: empty rerank result", []
 
-    rerank_margin = float(getattr(config, "rerank_margin", 0.0) or 0.0)
-    if rerank_margin <= 0:
-        # This is the historical rerank path. Keep it structurally unchanged for
-        # rerank_margin == 0.0 so the default output ordering remains byte-identical.
-        rerank_scores = [
-            [int(index), head[index]["hit"].get("session_id"), float(relevance)]
-            for index, relevance in ranked
-            if 0 <= index < len(head)
-        ]
-        reordered: list[dict[str, Any]] = []
-        seen: set[int] = set()
-        for index, _relevance in ranked:
-            if 0 <= index < len(head) and index not in seen:
-                reordered.append(head[index])
-                seen.add(index)
-        for index, entry in enumerate(head):
-            if index not in seen:
-                reordered.append(entry)
-        reordered.extend(ordered[window:])
-        return reordered, "applied", rerank_scores
-
-    # Keep score telemetry in provider order, before the positive-margin gate
-    # changes the resulting candidate order. VoyageProvider already filters
-    # invalid indices; the bounds check also keeps test doubles safe.
-    valid_ranked = [
-        (int(index), float(relevance))
-        for index, relevance in ranked
-        if 0 <= int(index) < len(head)
-    ]
     rerank_scores = [
-        [index, head[index]["hit"].get("session_id"), relevance]
-        for index, relevance in valid_ranked
+        [int(index), head[index]["hit"].get("session_id"), float(relevance)]
+        for index, relevance in ranked
+        if 0 <= index < len(head)
     ]
-
-    # If the provider did not score the incoming incumbent, fail open rather
-    # than guessing its relevance.
-    incumbent_relevance = next(
-        (relevance for index, relevance in valid_ranked if index == 0),
-        None,
-    )
-    if incumbent_relevance is None:
-        return ordered, "skipped: partial rerank result", rerank_scores
-    challenger_index, challenger_relevance = max(
-        valid_ranked,
-        key=lambda item: (item[1], -item[0]),
-    )
-    if (
-        challenger_index == 0
-        or challenger_relevance - incumbent_relevance < rerank_margin
-    ):
-        reordered = [head[0]]
-        seen = {0}
-        for index, _relevance in valid_ranked:
-            if index != 0 and index not in seen:
-                reordered.append(head[index])
-                seen.add(index)
-        for index, entry in enumerate(head):
-            if index not in seen:
-                reordered.append(entry)
-        reordered.extend(ordered[window:])
-        return reordered, "applied: rank1-held", rerank_scores
-
-    # The positive-margin override takes exactly the historical rerank order.
     reordered: list[dict[str, Any]] = []
     seen: set[int] = set()
-    for index, _relevance in valid_ranked:
-        if index not in seen:
+    for index, _relevance in ranked:
+        if 0 <= index < len(head) and index not in seen:
             reordered.append(head[index])
             seen.add(index)
     for index, entry in enumerate(head):
@@ -5506,9 +5448,6 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     if min_sessions:
         candidate_limit = min(_LCM_GREP_HYBRID_CANDIDATE_CAP, max(100, limit * 8))
     rerank_window = min(50, max(1, limit * 4))
-    rerank_window_limit = int(getattr(engine._config, "rerank_window_limit", 0))
-    if rerank_window_limit > 0:
-        rerank_window = min(rerank_window, rerank_window_limit)
 
     embeddings_enabled = bool(getattr(engine._config, "embeddings_enabled", False))
     provider_override = str(kwargs.get("provider_override") or "").strip()
