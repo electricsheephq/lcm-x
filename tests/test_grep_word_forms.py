@@ -45,7 +45,7 @@ def test_the_reader_finds_them_too(engine, tmp_path):
 
 @pytest.mark.parametrize("query", [
     "invoice", "invoice March", '"exact phrase"', "organized", "organiz*",  # hits as typed
-    '"invoices"', '"exact phrases"', "invoices*", '"exact phrases" zzqx', "zzqx",  # nothing as typed, and no second meaning
+    '"invoices"', '"exact phrases"', "invoices*", "invoices* zzqx", '"exact phrases" zzqx', "zzqx",  # nothing as typed, and no second meaning
     "config_loaders.py", "notes.txt", "ERR_4471", "Errors:", "/var/logs/errors", "INVOICES", "fooInvoices",
     "invoices OR phrases", "phrases NOT exact", "near", "not", "OR NOT", "zzqx yyqx", "exact zzqx",
 ])
@@ -71,9 +71,10 @@ def test_the_best_hits_as_typed_keep_their_place(engine, monkeypatch):
 def test_saved_outputs_on_the_page_stay_separate_hits():
     typed = [{"type": "externalized", "ref": f"{name}.json"} for name in "abc"]
     page = {"results": list(typed), "total_results": 3, "limit": 3}
+    assert not tools._add_word_forms(page, {"results": typed, "total_results": 3, "fts_index": "stem"})
     form = {"type": "message", "store_id": 7}
-    assert tools._add_word_forms(page, {"results": [form], "fts_index": "stem"})
-    assert (page["results"], page["total_results"]) == ([typed[0], form, typed[1]], 4)
+    assert tools._add_word_forms(page, {"results": [form], "total_results": 20, "fts_index": "stem"})
+    assert (page["results"], page["total_results"]) == ([typed[0], form, typed[1]], 20)
 
 
 def test_a_hit_as_typed_keeps_other_forms_off_the_page(engine):
@@ -92,14 +93,15 @@ def test_an_index_that_is_not_ready_leaves_the_plain_answer(engine, monkeypatch)
 
 
 def test_a_page_with_room_for_one_hit_is_not_marked(engine):
-    page = grep(engine, "Which invoices did we pay in March?", limit=1)
+    page = grep(engine, "Which invoices did we lose?", limit=1)
     assert len(page["results"]) == 1 and "fts_index" not in page
     assert grep(engine, "invoices", limit=1)["fts_index"] == "stem"
 
 
 @pytest.mark.parametrize("sort", ["recency", "hybrid"])
 def test_another_order_stays_with_the_words_as_typed(engine, sort):
-    page = grep(engine, "Which invoices did we pay in March?", sort=sort)
+    assert grep(engine, "Which invoices did we lose?")["fts_index"] == "stem"
+    page = grep(engine, "Which invoices did we lose?", sort=sort)
     assert (page["sort"], "fts_index" in page) == (sort, False)
 
 

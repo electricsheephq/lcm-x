@@ -2939,7 +2939,7 @@ def _add_word_forms(payload: dict[str, Any], forms: dict[str, Any]) -> bool:
     if all(hit in payload["results"] for hit in page):
         return False
     payload["results"] = page
-    payload["total_results"] = max(payload["total_results"], len(merged))
+    payload["total_results"] = max(payload["total_results"], forms["total_results"], len(merged))
     payload["fts_index"] = "stem"
     return True
 
