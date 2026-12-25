@@ -11,7 +11,7 @@ from hermes_lcm import day_sources, recent, tools
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.rollup_builder import build_day, build_week
 from hermes_lcm.rollup_periods import RollupCalendar
-from tests.test_issue_3688_recent_rest import CONVERSATION, CURRENT, DAY, append, follow, read, reader, section  # noqa: F401
+from tests.test_issue_3688_recent_rest import CONVERSATION, CURRENT, DAY, FINALIZED, append, follow, read, reader, section  # noqa: F401
 
 MONDAY = DAY - timedelta(days=9)  # 6 July 2026; the reader's own day is Thursday of the week after.
 TUESDAY, NEXT_MONDAY = MONDAY + timedelta(days=1), MONDAY + timedelta(days=7)
@@ -304,17 +304,54 @@ def test_a_copy_stays_listed_on_the_day_it_was_stored(reader):  # noqa: F811
     assert "uncovered" not in section(read(engine, "14d")[1], MONDAY_LABEL)
 
 
+@pytest.mark.parametrize("held", [True, False], ids=["held", "not-held"])
 @pytest.mark.parametrize("linked", [True, False], ids=["earlier-session", "another-chat"])
-def test_a_first_row_counts_only_where_the_answer_reads(reader, linked):  # noqa: F811
+def test_a_first_row_counts_only_if_the_day_has_it(reader, linked, held):  # noqa: F811
+    """A row of an earlier session that no summary holds is in no list: the copy is the only way to the message."""
     engine, _ = reader
     if linked:
         engine._store.write_metadata_json([f"rotation_predecessor_session:{CURRENT}"], json.dumps("elsewhere"))
     boiler = append(engine, MONDAY + timedelta(hours=9), content="The boiler was ordered.")
-    again(engine, SENT, session="elsewhere")
+    first = again(engine, SENT, session="elsewhere")
     copy = again(engine, LATER[0])
-    leaf(engine, boiler, copy)
+    leaf(engine, boiler, *[first] * held)
     build(reader, MONDAY)
-    assert named(engine, MONDAY_LABEL) == [copy] * (not linked)
+    assert named(engine, MONDAY_LABEL) == [copy] * (not held)
+
+
+def test_the_unsummarized_end_of_a_chat_stays_reachable_after_two_moves(reader):  # noqa: F811
+    """80 of 100 messages are in a summary; after the first move Hermes stores the last 20 again, then the chat moves again."""
+    engine, _ = reader
+    engine._store.write_metadata_json([f"rotation_predecessor_session:{FINALIZED}"], json.dumps("oldest"))
+    sent = [MONDAY + timedelta(hours=9, minutes=n) for n in range(100)]
+    old = [again(engine, when, when, content=f"Note {n}.", session="oldest") for n, when in enumerate(sent)]
+    leaf(engine, *old[:80], text="The boiler was ordered.")
+    copies = [again(engine, TUESDAY + timedelta(hours=9, seconds=n), sent[n], content=f"Note {n}.", session=FINALIZED)
+              for n in range(80, 100)]
+    build(reader, MONDAY, model=lambda text, **kwargs: ("The boiler was ordered.", 5))
+    assert named(engine, MONDAY_LABEL) == copies[:16:-1]
+    uncovered = read(engine, MONDAY_LABEL)[1]["sections"][0]["uncovered"]
+    assert uncovered["count"] == 20 and set(copies) <= follow(engine, uncovered)[0]
+
+
+def test_a_day_with_too_many_late_rows_hides_none(reader):  # noqa: F811
+    """Only 16 of them are read; if these are all copies, the one real late message must stay reachable."""
+    engine, _ = reader
+    boiler = append(engine, MONDAY + timedelta(hours=9), content="The boiler was ordered.")
+    late = again(engine, LATER[0])
+    with engine._store.connection as conn:
+        conn.executemany(
+            "INSERT INTO messages (session_id, conversation_id, role, content, timestamp, observed_at) "
+            "VALUES (?, ?, 'user', ?, ?, ?)",
+            [(CURRENT, CONVERSATION, f"Note {n}.", stored.timestamp() + n, (MONDAY + timedelta(hours=10, seconds=n)).timestamp())
+             for stored in (MONDAY + timedelta(hours=10), *(LATER[1] + timedelta(hours=hour) for hour in (0, 1, 2)))
+             for n in range(700)])
+        ids = [row[0] for row in conn.execute("SELECT store_id FROM messages ORDER BY store_id")]
+    leaf(engine, *ids)
+    build(reader, MONDAY, model=lambda text, **kwargs: ("The boiler was ordered.", 5))
+    assert named(engine, MONDAY_LABEL) == ids[:-4:-1]
+    day, = read(engine, MONDAY_LABEL)[1]["sections"]
+    assert boiler != late and day["coverage_proof"] == "sampled" and late in follow(engine, day["uncovered"])[0]
 
 
 def test_a_message_that_is_listed_itself_stands_for_its_copy(reader):  # noqa: F811

@@ -813,7 +813,7 @@ def _guard_recent_days(conn, days, family, engine, conversation_id, calendar=UTC
     # A date the zone skipped has no length; its start is the next day's start.
     days = [day for day in days if day.start < day.end and (day.has_content or day.raw.proof == "exact")]
     if not days:
-        return ()
+        return
     next_day = 0
     try:
         indexed = has_event_time_index(conn)
@@ -828,7 +828,6 @@ def _guard_recent_days(conn, days, family, engine, conversation_id, calendar=UTC
         for next_day, day in enumerate(days):
             rows = None if observed is None else observed.get(day.start.timestamp(), {})
             _guard_recent_day(conn, day, family, sessions, chain_complete, conversation_id, rows, calendar)
-        return sessions
     except _RecentQueryDeadline:
         _mark_guard_uncertain(days[next_day:])
     except sqlite3.OperationalError as exc:
@@ -837,7 +836,6 @@ def _guard_recent_days(conn, days, family, engine, conversation_id, calendar=UTC
             raise
         # A store without this schema never has the check: nothing was cut off.
         _mark_guard_uncertain(days[next_day:], cut=not missing_schema(exc))
-    return ()
 
 
 def _rollup_interval(row, calendar):
@@ -854,17 +852,20 @@ def _made_of_own_messages(rollup):
     return str(rollup.get("source_fingerprint") or "").removeprefix(CATCHUP_FINGERPRINT_PREFIX).startswith("first:")
 
 
-def _find_late_copies(conn, days, sessions, conversation_id):
+def _find_late_copies(conn, days, conversation_id):
     """Find the messages that Hermes only stored again later, with their old time.
 
-    Of rows with the same chat, trusted sending time, role, text and tool fields only the first is the message. It must
-    lie in a session this answer reads. Without the index of sending times, or when half of the time left is not
+    A copy has the same chat, trusted sending time, role, text and tool fields as an earlier row that the days read here
+    hold in a summary or list. A row that is in neither doesn't count: then the later one is the only way to the message.
+    On a day that was not read to the end, without the index of sending times, or when half of the time left is not
     enough, nothing counts as a copy.
     """
-    later = [{store_id for store_id, stamp in (*day.late, *day.raw.uncovered) if stamp >= day.end.timestamp()} for day in days]
+    later = [{store_id for store_id, stamp in (*day.late, *day.raw.uncovered) if stamp >= day.end.timestamp()}
+             if day.raw.proof == "exact" else set() for day in days]
     late = set().union(*later)
-    if not late or not sessions:
+    if not late:
         return
+    shown = late.union(*(day.sources.covered_ids for day in days), (pair[0] for day in days for pair in day.raw.uncovered))
     first, messages = {}, {}
     stop = (monotonic() + conn.deadline) / 2
     try:
@@ -872,12 +873,13 @@ def _find_late_copies(conn, days, sessions, conversation_id):
             "SELECT store_id, observed_at, role, content, tool_call_id, tool_calls, tool_name FROM "
             "(SELECT DISTINCT observed_at AS sent FROM messages WHERE store_id IN (SELECT value FROM json_each(?))) "
             "CROSS JOIN messages INDEXED BY idx_msg_conversation_observed "
-            f"WHERE conversation_id IN (?, '') AND observed_at = sent AND {_message_event_time_trusted_sql()} "
-            "AND session_id IN (SELECT value FROM json_each(?))",
-            (json.dumps(sorted(late)), conversation_id, json.dumps(list(sessions))),
+            f"WHERE conversation_id IN (?, '') AND observed_at = sent AND {_message_event_time_trusted_sql()}",
+            (json.dumps(sorted(late)), conversation_id),
         ):
             if monotonic() >= stop:
                 return
+            if store_id not in shown:
+                continue
             message = fields[0], content_hash(*fields[1:])
             first[message] = min(store_id, first.get(message, store_id))
             if store_id in late:
@@ -1113,9 +1115,9 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                             days.append(day)
                         write_probes_complete = True
                         if event_time_dates:
-                            sessions = _guard_recent_days(queries, days, family, engine, conversation_id, calendar)
+                            _guard_recent_days(queries, days, family, engine, conversation_id, calendar)
                             if any(_made_of_own_messages(row) for row in (*rollups, *(day.rollup or {} for day in days))):
-                                _find_late_copies(queries, days, sessions, conversation_id)
+                                _find_late_copies(queries, days, conversation_id)
                             legacy_bytes = _name_late_messages(
                                 queries, legacy, legacy_bytes, rollups, days, event_time_dates, calendar)
                         queries.check_deadline()
