@@ -7345,7 +7345,7 @@ class LCMEngine(
             schemas = [session_schema(s) for s in schemas]
         from .schemas import local_day_schemas, recall_guidance_schemas
         schemas = recall_guidance_schemas(schemas, getattr(getattr(self, "_config", None), "recall_guidance", "v1"))
-        schemas = local_day_schemas(schemas, self.tool_calendar())
+        schemas = local_day_schemas(schemas, LCMEngine.tool_calendar(self))
         if disabled:
             return [s for s in schemas if s.get("name") not in disabled]
         return schemas

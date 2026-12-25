@@ -124,6 +124,7 @@ RAW_READERS = {
     # The default-off recorder (#2243): its directory in install, its byte cap and
     # the profile-scoped HERMES_SESSION_* fallback in _command_context.
     "recorder.py": {"install", "start", "_command_context"},
+    "rollup_periods.py": {"host_zone"},  # Was LCM_SUMMARY_TIME_ZONE given as "UTC", or is that the default (#3280)?
 }
 
 
