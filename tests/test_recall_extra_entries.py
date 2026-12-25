@@ -353,9 +353,7 @@ def test_existing_receipts_windows_and_event_time_are_unchanged():
     d = make_delivery((1300,) * 8)
     times = {i: {"observed_at": 1700000000 - i, "observed_at_source": "host_message_timestamp"} for i in range(1, 9)}
     d.read_time.return_value = (times, None)
-    d.entries[1]["hit"]["adjacent_to"] = 1
     options = dict(limit=3, snippet_window_hits=1,
-                   adjacent_reply=[{"store_id": 2, "after_store_id": 1}],
                    arm_order=["chunk", "fts"], arm_weights=[1.0, 1.0],
                    arm_hits={"fts": [d.entries[0]["hit"]]})
     off = json.loads(d.invoke(**options, fts_anchor_info={"fired": True, "delivered": None}))

@@ -7406,7 +7406,7 @@ class LCMEngine(
         if handler:
             tool_args = canonical_value(args)
             tool_kwargs = {k: v for k, v in kwargs.items() if k in {
-                "adjacent_reply", "summary_event_time",
+                "summary_event_time",
                 "snippet_window_hits", "extra_entries",
                 "min_sessions", "recall_guidance", "recency_floor",
                 "require_summary_leads",
@@ -13172,7 +13172,7 @@ class LCMEngine(
                 # relevance floor below filters the 6 hits without refill, so an
                 # FTS-only anchor under the floor would displace an eligible hit.
                 fts_anchor=False,
-                adjacent_reply=False, min_sessions=0, recall_guidance="v1", recency_floor=0.5,
+                min_sessions=0, recall_guidance="v1", recency_floor=0.5,
                 snippet_window_hits=0, extra_entries=0,
                 # The block has a fixed budget: a filled piece (#2224) would leave room for fewer memories.
                 fill_snippets=False,

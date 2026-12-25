@@ -130,19 +130,18 @@ def test_whole_short_message_and_centered_long_window():
     }
 
 
-def test_other_kinds_adjacent_and_missing_rows_keep_original_snippets():
+def test_other_kinds_and_missing_rows_keep_original_snippets():
     d = make_delivery()
     d.entries[0]["hit"].update(kind="summary", node_id=1)
     d.entries[1]["hit"] = fts_hit(d.rows[2]["content"], store_id=2)
     d.entries[2]["hit"]["store_id"] = None
-    d.entries[3]["hit"]["adjacent_to"] = 1
     del d.rows[5]  # The existing loader omits a disappeared row.
-    hits = json.loads(d.invoke(snippet_window_hits=2, arm_order=["fts"]))["hits"]
-    assert [h["store_id"] for h in hits if "snippet_window" in h] == [2]
+    hits = json.loads(d.invoke(snippet_window_hits=3, arm_order=["fts"]))["hits"]
+    assert [h["store_id"] for h in hits if "snippet_window" in h] == [2, 4]
     assert "ANSWER_TOKEN" in hits[1]["snippet"]
     assert hits[1]["arms"] == ["fts"]
     assert all(len(h["snippet"]) == 300 for h in hits if "snippet_window" not in h)
-    d.batch.assert_called_once_with([2, 5])
+    d.batch.assert_called_once_with([2, 4, 5])
 
 
 def test_answer_ready_bytes_unchanged():
@@ -193,19 +192,6 @@ def test_config_enables_windows_and_answer_ready_stays_identical(ranked):
     assert tools.lcm_recall(args, engine=e) == off
     args["detail"] = "snippets"
     assert sum("snippet_window" in h for h in json.loads(tools.lcm_recall(args, engine=e))["hits"]) == 5
-
-
-def test_adjacent_reply_keeps_its_snippet(ranked):
-    e, _ = ranked
-    e._config.recall_adjacent_reply = True
-    args = {"query": "ANSWER_TOKEN", "limit": 7}
-    off = json.loads(tools.lcm_recall(args, engine=e))
-    e._config.recall_snippet_window_hits = 5
-    on = json.loads(tools.lcm_recall(args, engine=e))
-    adjacent_off = [h for h in off["hits"] if h.get("adjacent_to") is not None]
-    assert [h["store_id"] for h in adjacent_off] == [e.reply_id]
-    assert [h for h in on["hits"] if h.get("adjacent_to") is not None] == adjacent_off
-    assert sum("snippet_window" in h for h in on["hits"]) == 5
 
 
 def test_reranker_documents_stay_unchanged():
@@ -438,10 +424,8 @@ def test_private_window_busy_wait_is_deadline_bounded(tmp_path, caplog):
 
 def test_window_cap_can_drop_every_hit_and_clears_delivery_receipts():
     d = make_delivery((2400, 2400))
-    d.entries[1]["hit"]["adjacent_to"] = 1
     raw = d.invoke(
         snippet_window_hits=2, response_char_cap=1300,
-        adjacent_reply=[{"store_id": 2, "after_store_id": 1}],
         arm_order=["chunk", "fts"], arm_weights=[1.0, 1.0],
         arm_hits={"fts": [d.entries[0]["hit"]]},
         fts_anchor_info={"fired": True, "delivered": None},
@@ -450,7 +434,6 @@ def test_window_cap_can_drop_every_hit_and_clears_delivery_receipts():
     assert len(raw) <= 1300
     assert on["hits"] == [] and on["total_results"] == 0
     assert on["response_cap_truncated"] is True
-    assert "adjacent_reply" not in on["provenance"]
     assert on["provenance"]["fts_anchor"]["delivered"] is False
 
 

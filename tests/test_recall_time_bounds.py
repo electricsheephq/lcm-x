@@ -142,21 +142,6 @@ def test_answer_ready_summary_sources_honor_bounds(recall_engine, monkeypatch):
     assert [lead["node_id"] for lead in result["provenance"]["answer_ready"]["summary_leads"]] == [node]
 
 
-def test_delivery_neighbors_stay_in_window(recall_engine, monkeypatch):
-    engine = recall_engine
-    engine._config.embeddings_enabled = False
-    engine._config.recall_adjacent_reply = True
-    before = _message(engine, monkeypatch, CURRENT, "Ceramic records", START - 1)
-    inside = _message(engine, monkeypatch, CURRENT, "Kiln calibration?", MID)
-    after = _message(engine, monkeypatch, CURRENT, "Calibration completed.", END + 1, role="assistant")
-
-    unbounded_ids = {hit["store_id"] for hit in _recall(engine)["hits"]}
-    assert {inside, after} <= unbounded_ids
-    assert before not in unbounded_ids
-    bounded = _recall(engine, time_from=START, time_to=END)
-    assert {hit["store_id"] for hit in bounded["hits"]} == {inside}
-
-
 @pytest.mark.parametrize("detail", ["snippets", "answer_ready"])
 @pytest.mark.parametrize("has_source", [True, False], ids=["overlap", "creation-fallback"])
 def test_summary_source_pointers_stay_in_window(recall_engine, monkeypatch, detail, has_source):

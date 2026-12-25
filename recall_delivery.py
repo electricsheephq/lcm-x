@@ -165,8 +165,6 @@ def deliver_recall(
     session_floor_info: dict[str, Any] | None = None,
     elapsed_for_answer: Callable[[bool], dict[str, int] | None] | None = None,
     read_summary_event_time: Callable[..., tuple[dict[int, dict[str, str]], str | None]] | None = None,
-    adjacent_reply: list[dict[str, int]] | None = None,
-    adjacent_reply_unavailable: str | None = None,
     snippet_window_hits: int = 0,
     read_snippet_windows: Callable[..., tuple[dict, str | None]] | None = None,
     extra_entries: int = 0,
@@ -274,7 +272,6 @@ def deliver_recall(
             entry for entry in selected_entries[:limit]
             if entry["hit"].get("kind") == "message_excerpt"
             and entry["hit"].get("store_id") is not None
-            and entry["hit"].get("adjacent_to") is None
         ][:snippet_window_hits]
         if window_entries:
             if read_snippet_windows is None:
@@ -349,8 +346,6 @@ def deliver_recall(
             "from_current_session": bool(hit.get("from_current_session")),
             "arms": arms,
         }
-        if hit.get("adjacent_to") is not None:
-            item.update(adjacent_to=hit["adjacent_to"], arms=[*arms, "adjacent"])
         window = snippet_window_content.get(_hit_identity(hit))
         if window is not None:
             item["snippet"] = window["content"]
@@ -518,13 +513,6 @@ def deliver_recall(
         response["time_zone"] = time_zone
     if session_floor_info is not None:
         response["provenance"]["session_floor"] = {**session_floor_info, "delivered": _sessions(hits_out)}
-    if adjacent_reply and detail != "answer_ready":
-        # Snippets hits are final here; answer_ready publishes after fitting.
-        receipts = _delivered_adjacent_receipts(hits_out, adjacent_reply)
-        if receipts:
-            response["provenance"]["adjacent_reply"] = receipts
-    if adjacent_reply_unavailable is not None:
-        response["provenance"]["adjacent_reply_unavailable"] = adjacent_reply_unavailable
     if rerank_enabled() and rerank_scores:
         response["provenance"]["rerank_scores"] = rerank_scores
     if fts_rerun:
@@ -568,11 +556,6 @@ def deliver_recall(
             survivors, provenance = payload["hits"], payload["provenance"]
             if "session_floor" in provenance:
                 provenance["session_floor"]["delivered"] = _sessions(survivors)
-            if adjacent_reply:
-                provenance.pop("adjacent_reply", None)
-                receipts = _delivered_adjacent_receipts(survivors, adjacent_reply)
-                if receipts:
-                    provenance["adjacent_reply"] = receipts
             if (anchor := provenance.get("fts_anchor")) is not None:
                 anchor["delivered"] = (
                     _fts_anchor_delivered(survivors, arm_hits) if anchor["fired"] else None
@@ -666,7 +649,6 @@ def deliver_recall(
             fts_anchor_info=fts_anchor_info, response=response,
             response_char_cap=response_char_cap, expansion=expansion,
             delta_requested=delta_requested, arm_hits=arm_hits,
-            adjacent_reply=adjacent_reply,
             ranked_hits=[e["hit"] for e in ordered] if guidance_v2 else None,
         )
     if extra_entries <= 0:
@@ -724,7 +706,6 @@ def _fit_answer_ready_response(
     expansion: dict[str, Any],
     delta_requested: bool,
     arm_hits: dict[str, list[dict[str, Any]]],
-    adjacent_reply: list[dict[str, int]] | None = None,
     ranked_hits: list[dict[str, Any]] | None = None,
 ) -> str:
     anchor_fired = bool(fts_anchor_info and fts_anchor_info.get("fired"))
@@ -799,31 +780,7 @@ def _fit_answer_ready_response(
             response["hits"], arm_hits
         )
         encoded = json.dumps(response, ensure_ascii=False)
-    receipts = _delivered_adjacent_receipts(response["hits"], adjacent_reply or [])
-    if receipts:
-        # Receipts name only replies the final hits carry, and are published
-        # only when they fit: a receipt never evicts a hit.
-        marked = {
-            **response,
-            "provenance": {**response["provenance"], "adjacent_reply": receipts},
-        }
-        marked_encoded = json.dumps(marked, ensure_ascii=False)
-        if len(marked_encoded) <= response_char_cap:
-            response["provenance"]["adjacent_reply"] = receipts
-            encoded = marked_encoded
     return encoded
-
-
-def _delivered_adjacent_receipts(
-    hits: list[dict[str, Any]], pairs: list[dict[str, int]]
-) -> list[dict[str, int]]:
-    """Keep receipts whose reply ``hits`` deliver, also as a collapsed duplicate."""
-    delivered: set[Any] = set()
-    for hit in hits:
-        if hit.get("kind") != "summary":
-            delivered.add(hit.get("store_id"))
-            delivered.update(hit.get("duplicate_store_ids", []))
-    return [pair for pair in pairs if pair["store_id"] in delivered]
 
 
 def _strip_hit_event_time(

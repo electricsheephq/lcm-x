@@ -12,12 +12,11 @@ event-order         hits / answer_ready / all / FTS            FTS     FTS*    F
 window-60           hits / snippets / all / FTS and LIKE       FTS     LIKE    LIKE
 cap-600             hits / answer_ready / verbatim / LIKE      LIKE    FTS     FTS
 three-chunked       hits / answer_ready / all / FTS            FTS     FTS     FTS
-three-sessions      hits / answer_ready / all / FTS, reply on, two hit slots
 summary-sources     hits / answer_ready / summaries / vector
 refill              hits / answer_ready / verbatim / FTS, delta cursor
 
 Delta and as-of use hits / answer_ready / verbatim. Proactive uses hits /
-snippets / all. These consumers pin adjacent replies off. The as-of column
+snippets / all. The as-of column
 passes recall's exact refs to the pack; * drives the compiler's own seen-ref
 recall and as-of filtering together. Delta drives the pack's own retrieval
 probe, then feeds its novel refs back into a follow-up pack.
@@ -57,12 +56,10 @@ class Cell:
     route: str
     detail: str = "answer_ready"
     include: str = "verbatim"
-    adjacent: bool = False
 
     @property
     def name(self):
-        suffix = "-adjacent" if self.adjacent else ""
-        return f"{self.caller}-{self.family}-{self.route}{suffix}"
+        return f"{self.caller}-{self.family}-{self.route}"
 
 
 TOOL_CELLS = (
@@ -75,7 +72,6 @@ TOOL_CELLS = (
     Cell("tool", "window-60", "LIKE", detail="snippets", include="all"),
     Cell("tool", "cap-600", "LIKE"),
     Cell("tool", "three-chunked", "FTS", include="all"),
-    Cell("tool", "three-sessions", "FTS", include="all", adjacent=True),
     Cell("tool", "summary-sources", "vector", include="summaries"),
     Cell("tool", "refill", "FTS"),
 )
@@ -117,9 +113,8 @@ def _seed_vectors(engine, chunks, summaries):
     try:
         if chunks:
             vectors.register_profile(provider.model_id, provider.provider_id, 2, task="chunk")
-            revision = "binprescreen" if config.embedding_binary_prescreen else ""
             identity = EmbeddingIdentity.canonical(
-                provider.provider_id, provider.model_id, revision, 2, "float32", "little", "chunk",
+                provider.provider_id, provider.model_id, "", 2, "float32", "little", "chunk",
             )
             for store_id, index, start, end, vector in chunks:
                 vectors.record_chunk_embedding(
@@ -174,8 +169,7 @@ def _seed(cell, engine):
         case "same-session":
             copy_ids = [add(family_text, "past", day=day) for day in (0, 1)]
         case "three-sessions":
-            sessions = (CURRENT, "b", "c") if cell.adjacent else ("a", "b", "c")
-            for session, answer in zip(sessions, ("Red", "Green", "Blue"), strict=True):
+            for session, answer in zip(("a", "b", "c"), ("Red", "Green", "Blue"), strict=True):
                 copy_ids.append(add(family_text, session, day=1))
                 add(f"{answer} is the answer.", session, role="assistant", day=2)
         case "current-history":
@@ -245,10 +239,6 @@ def _recall_args(cell, keyword):
     args = {"query": keyword, "detail": cell.detail, "include": cell.include}
     if cell.family in {"summary-sources", "refill"}:
         args["limit"] = 2 if cell.family == "summary-sources" else 1
-    if cell.adjacent:
-        # A small current-session boost can switch the representative of a
-        # fused family without making the current copy rank first on the base.
-        args.update(limit=2, scope_bias=0.005)
     return args
 
 
@@ -280,7 +270,7 @@ def _evidence_view(response):
 
 def _hit_view(hit):
     fields = ("store_id", "session_id", "node_id", "role", "snippet", "exact_ref",
-              "quote", "event_time", "score", "arms", "chunk_span", "adjacent_to",
+              "quote", "event_time", "score", "arms", "chunk_span",
               "duplicate_store_ids", "occurrences")
     view = {key: hit[key] for key in fields if key in hit}
     if "store_id" not in view and "exact_ref" in view:
@@ -362,17 +352,16 @@ def _drive_proactive(engine, keyword):
     return injections
 
 
-def observe(cell, path, mode="off"):
+def observe(cell, path):
     """Drive the same public APIs regardless of which checkout supplied them."""
     config = LCMConfig(
         database_path=str(path / "matrix.db"),
         embeddings_enabled=cell.caller == "proactive" or cell.family in {"three-chunked", "summary-sources"},
         embedding_provider="mock", embedding_model="mock-model", embedding_query_timeout_s=2.0,
         proactive_recall_enabled=cell.caller == "proactive", proactive_recall_min_score=0.001,
-        recall_adjacent_reply=cell.adjacent, fresh_tail_count=2, leaf_chunk_tokens=300,
+        fresh_tail_count=2, leaf_chunk_tokens=300,
         temporal_rollups_enabled=False,
     )
-    config.recall_hide_copies = mode
     recalls = []
     lcm_recall = tools.lcm_recall
 
@@ -419,18 +408,9 @@ def digest(record):
     return hashlib.sha256(raw).hexdigest()
 
 
-NON_AGENT_CELLS = tuple(cell for cell in CELLS if cell.caller != "tool")
-
-
 @pytest.mark.parametrize("cell", CELLS, ids=lambda cell: cell.name)
 def test_recall_copy_consumer_matrix(cell, tmp_path):
     recording = json.loads(FIXTURE.read_text(encoding="utf-8"))
     assert recording["base_commit"] == BASE
     assert len(recording["cells"]) == len(CELLS)
     assert digest(observe(cell, tmp_path)) == recording["cells"][cell.name]
-
-
-@pytest.mark.parametrize("cell", NON_AGENT_CELLS, ids=lambda cell: cell.name)
-def test_internal_consumers_ignore_copy_setting(cell, tmp_path):
-    recording = json.loads(FIXTURE.read_text(encoding="utf-8"))
-    assert digest(observe(cell, tmp_path, "all")) == recording["cells"][cell.name]

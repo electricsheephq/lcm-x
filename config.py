@@ -1242,7 +1242,7 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("recall_delivery_order", "LCM_RECALL_DELIVERY_ORDER", str, "v0.36.0"),
     _EnvFieldSpec("recall_hide_copies", "LCM_RECALL_HIDE_COPIES", str, "v0.36.0"),
     _EnvFieldSpec("recall_summary_event_time", "LCM_RECALL_SUMMARY_EVENT_TIME", bool),
-    _EnvFieldSpec("recall_adjacent_reply", "LCM_RECALL_ADJACENT_REPLY", bool),
+    _EnvFieldSpec("recall_adjacent_reply", "LCM_RECALL_ADJACENT_REPLY", bool, "v0.36.0"),
     _EnvFieldSpec("recall_snippet_window_hits", "LCM_RECALL_SNIPPET_WINDOW_HITS", int),
     _EnvFieldSpec("recall_extra_entries", "LCM_RECALL_EXTRA_ENTRIES", int),
     _EnvFieldSpec("recall_later_statements", "LCM_RECALL_LATER_STATEMENTS", int, "v0.36.0"),
@@ -1645,7 +1645,7 @@ class LCMConfig:
     # the MIN/MAX host observed_at over all their source messages (never write
     # time). Default-off keeps every response byte-identical.
     recall_summary_event_time: bool = False
-    recall_adjacent_reply: bool = False
+    recall_adjacent_reply: bool = False  # Removed in v0.36.0; read and ignored.
     recall_snippet_window_hits: int = 0
     recall_extra_entries: int = 0
     recall_later_statements: int = 0  # Removed in v0.36.0; read and ignored.
@@ -1943,13 +1943,6 @@ class LCMConfig:
         for name in ("embedding_query_prefix", "embedding_document_prefix"):
             if isinstance(prefix_yaml, dict) and isinstance(prefix_yaml.get(name), str):
                 setattr(c, name, prefix_yaml[name])
-
-        if isinstance(prefix_yaml, dict) and "recall_adjacent_reply" in prefix_yaml:
-            value = prefix_yaml["recall_adjacent_reply"]
-            if isinstance(value, bool):
-                c.recall_adjacent_reply = value
-            else:
-                config_source_warnings.append("invalid config.yaml lcm.recall_adjacent_reply ignored; expected bool")
 
         for name, expected in (("recall_guidance", "v1, v2 or look"), ("recall_grep_stemmed", "bool")):
             key = "LCM_" + name.upper()
