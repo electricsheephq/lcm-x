@@ -102,21 +102,21 @@ def reply_the_summary_holds(chat):
     return lambda: None
 
 
-def stopped_call_stored_again(chat, words=None):
+def stopped_call_stored_again(chat, **other):
     """A stopped tool call that a restart stores a second time: no summary takes the copy in. Its notice comes without an id."""
     result = called(chat, UNKNOWN)
     call = next(row for row in reversed(chat.stored) if row["role"] == "assistant")
     db = chat.engine._store._conn
     names = ", ".join(row[1] for row in db.execute("PRAGMA table_info(messages)") if row[1] != "store_id")
     copy = db.execute(f"INSERT INTO messages ({names}) SELECT {names} FROM messages WHERE store_id = ?", (call["store_id"],)).lastrowid
-    if words:
-        db.execute("UPDATE messages SET content = ? WHERE store_id = ?", (words, copy))
+    for column, value in other.items():
+        db.execute(f"UPDATE messages SET {column} = ? WHERE store_id = ?", (value, copy))
     db.commit()
     chat.say("assistant")
 
     def load():
         for node in chat.leaves:
-            assert copy not in node.source_ids or words
+            assert copy not in node.source_ids or other
         _forget(chat, copy)
         chat.rows[next(at for at, row in enumerate(chat.rows) if row is result)] = {
             name: value for name, value in result.items() if name != "message_uid"}
@@ -229,13 +229,38 @@ def test_a_listed_message_that_says_something_else_now_stays(chat):
     assert not chat.missing()
 
 
-def test_a_second_row_with_other_words_stops_it(chat):
+@pytest.mark.parametrize("other", [
+    {"content": "[m906] Something else."}, {"tool_call_id": "call-906"},
+    {"tool_calls": '[{"id": "call-906", "type": "function", "function": {"name": "terminal", "arguments": "{}"}}]'}], ids=lambda other: [*other][0])
+def test_a_second_row_that_differs_stops_it(chat, other):
     """Only a copy, word for word, may stay without a summary. Any other row that the list does not show keeps the list as it is."""
     chat = chat(2)
-    load = stopped_call_stored_again(chat, "[m906] Something else.")
+    load = stopped_call_stored_again(chat, **other)
     chat.turn()
     chat.dropped_compaction("stop")
     load()
+    chat.engine.shutdown()
+    chat.open()
+    before, after, _reason = chat.go_on()
+    assert after == before
+    assert not chat.missing()
+
+
+def test_only_a_notice_is_found_by_its_call_number(chat):
+    """Two calls with the same number and the same output. The second result has no id, and no summary holds its row."""
+    chat = chat(2)
+    sent_into_a_turn(chat)
+    for _ in range(2):
+        chat.say("user")
+        add(chat, "assistant", "", tool_calls=[{"id": "call_0", "type": "function", "function": {"name": "terminal", "arguments": "{}"}}])
+        result = add(chat, "tool", "ok", tool_call_id="call_0", tool_name="terminal")
+        row = chat.stored[-1]["store_id"]
+        chat.say("assistant")
+    chat.turn()
+    chat.dropped_compaction("stop")
+    _forget(chat, row)
+    at = next(at for at, other in enumerate(chat.rows) if other is result)
+    chat.rows[at] = {name: value for name, value in result.items() if name != "message_uid"}
     chat.engine.shutdown()
     chat.open()
     before, after, _reason = chat.go_on()

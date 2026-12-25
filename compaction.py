@@ -56,7 +56,7 @@ from .externalize import (
     payload_lookup_scope,
 )
 from .fresh_tail import tool_group_safe_end
-from .host_uid import _uid_recognition_pass, _valid_uid
+from .host_uid import _STOPPED_TOOL_NOTICES, _uid_recognition_pass, _valid_uid
 from .ingest_protection import redact_sensitive_value
 from . import ingest_ledger, leaf_prep
 from .stuck_window import ResetPass
@@ -3440,8 +3440,10 @@ class CompactionMixin:
         not, may only be the second copy of a tool call or result that a leaf holds: a restart stores a stopped one again."""
         uids = [message.get("message_uid") for message in working]
         known = [uid for uid in uids if _valid_uid(uid)]
+        # The notice that Hermes puts in for the lost result of a cut tool call has no id.
+        notices = [message.get("role") == "tool" and message.get("content") in _STOPPED_TOOL_NOTICES for message in working]
         if (host_message_uid_mode() == "off" or not self._uid_recognition_allowed() or not known or len(set(known)) < len(known)
-                or any(not _valid_uid(uid) and message.get("role") != "tool" for uid, message in zip(uids, working))
+                or any(not _valid_uid(uid) and not notice for uid, notice in zip(uids, notices))
                 or (key := self._host_uid_lineage_key()[0]) is None):
             return [], set()
         carried = working[0].get("_absorbed_message_uids") if carrier else ()  # the question our summary is joined to
@@ -3468,8 +3470,8 @@ class CompactionMixin:
                         or self._host_uid_says_the_same(message, by_id[store_id])
                         or self._host_uid_shows_notice(message, by_id[store_id]))
             in_parts = parts.get(id(message))
-            # The notice that Hermes puts in for the lost result of a cut tool call has no id.
-            named = held[offset] or {store_id for store_id, row in by_id.items() if row.get("role") == "tool"
+            named = held[offset] or {store_id for store_id, row in by_id.items() if notices[offset]
+                                     and not _valid_uid(uids[offset]) and row.get("role") == "tool"
                                      and row.get("tool_call_id") == message.get("tool_call_id")}
             if in_parts:
                 row = by_id[min(in_parts)] if in_parts <= spare else None
