@@ -163,7 +163,7 @@ def test_grep_retry_builds_safe_operands(grep_engine, monkeypatch, query, retry)
     assert [hit["store_id"] for hit in payload["results"]] == [target]
     assert payload["retried"] == "any_term"
     assert "message_search_error" not in payload
-    assert queries == [query, retry]
+    assert queries == [query, retry, retry]  # the last one in the stemmed index
 
 
 def test_grep_retry_keeps_parenthesis_inside_phrase(grep_engine, monkeypatch):
@@ -220,7 +220,8 @@ def test_grep_reader_any_term_ranks_history_without_rescanning_payloads(
     assert not is_error, text
     payload = json.loads(text)
 
-    first_pass, retry = passes
+    first_pass, retry, forms = passes
+    assert forms["content_scope"] == "history" and forms["_stemmed"] and "externalized_refs" not in forms
     assert first_pass["_reader_default_payloads"] is True
     assert first_pass["externalized_refs"] == []
     assert retry["content_scope"] == "history"

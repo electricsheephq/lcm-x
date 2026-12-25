@@ -25,7 +25,7 @@ COMMANDS = [
     ("doctor clean lifecycle", True), ("doctor source", True),
     ("doctor retention", True), ("rotate", True), ("rollups", True),
     ("preset show", True), ("preset show balanced", True), ("preset suggest", True),
-    ("doctor", False), ("doctor clean apply", False),
+    ("doctor", True), ("doctor clean apply", False),
     ("doctor clean lifecycle apply", False), ("doctor repair", False),
     ("doctor repair apply", False), ("doctor repair level3", False),
     ("doctor repair level3 apply", False), ("doctor repair schema-stamp", False),

@@ -119,7 +119,7 @@ class FakeCtx:
     def register_tool(self, name, toolset, schema, handler, description="", emoji=""):
         self.tools[name] = handler
 
-    def register_command(self, name, handler, description=""):
+    def register_command(self, name, handler, description="", args_hint=""):
         self.commands[name] = handler
 
     def register_system_prompt_section(self, name, callback):

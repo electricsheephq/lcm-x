@@ -1,8 +1,9 @@
 # Recover a damaged store
 
 Use this when the Hermes log or an LCM-X answer says `database disk image is malformed` or `file is not a database`, or
-when `/lcm doctor` shows an error on its `sqlite_integrity` line. Your agent's `lcm_doctor` tool makes the same check. For the `/lcm` commands, start
-Hermes with `LCM_ENABLE_SLASH_COMMAND=true`.
+when `/lcm doctor` shows an error on its `sqlite_integrity` line. Your agent's `lcm_doctor` tool makes the same check. Type
+`/lcm doctor` in Hermes' terminal or desktop app: in a chat app it leaves those lines out. For the `/lcm` commands that
+back up or repair, start Hermes with `LCM_ENABLE_SLASH_COMMAND=true`.
 
 **Is only a search index damaged?** Then the `sqlite_integrity` line starts with `fts5:`, or it is `ok` and only
 `messages_fts` or `nodes_fts` fails. Then your messages are usually fine: `/lcm doctor repair apply` makes a backup and

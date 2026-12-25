@@ -156,7 +156,7 @@ from .rollup_builder import (
     mark_stale_for_published_summary,
     run_rollup_maintenance,
 )
-from .rollup_periods import RollupCalendar
+from .rollup_periods import RollupCalendar, engine_calendar, unopened_calendar
 from .assertion_extraction import ModelAssertionExtractor
 from .assertion_store import AssertionStore, SourceSnapshot
 from .entity_store import EntityStore
@@ -223,6 +223,7 @@ from .message_content import (
     canonical_value,
     decode_canonical_content,
     normalize_content_value,
+    own_letters,
     stored_text_content_for_pattern_matching,
     text_content_for_pattern_matching,
 )
@@ -1751,7 +1752,7 @@ class LCMEngine(
             if self._config.temporal_rollups_enabled:
                 # Install the transaction-coupled summary mutation triggers before
                 # this engine can publish or delete a DAG node.
-                initialize_rollup_invalidation_outbox(self._dag)
+                initialize_rollup_invalidation_outbox(self._dag, self._config)
             self._lifecycle = LifecycleStateStore(db_path, stuck_window_keys=self._store._stuck_window_keys)
             self._assertions = (
                 AssertionStore(db_path)
@@ -1870,6 +1871,7 @@ class LCMEngine(
         # R6-4: survival-fit warnings belong to the store they were raised on.
         self._survival_fit_pending_warning, self._survival_fit_warned = None, set()
         self._survival_overhead_observation = None  # #1012 F4: an overhead peak never crosses profile homes
+        self._day_zone = None  # #3280: the last reading of another profile's store
         self._largest_fresh_tail = ("", 0, 0)
         self._pending_after_pass_prompt = None
         self.__dict__.pop("_retained_stop_backoffs", None)  # #2815: retained-stop holds never cross homes
@@ -4213,7 +4215,7 @@ class LCMEngine(
             node.latest_at,
             node.created_at,
             earliest_at=node.earliest_at,
-            calendar=RollupCalendar.from_config(self._config),
+            calendar=engine_calendar(self),
         )
         if node.depth == 0 and scope:
             scopes = getattr(self._rollup_compaction, "scopes", None)
@@ -7358,10 +7360,16 @@ class LCMEngine(
             schemas = [session_schema(s) for s in schemas]
         from .schemas import local_day_schemas, recall_guidance_schemas
         schemas = recall_guidance_schemas(schemas, getattr(getattr(self, "_config", None), "recall_guidance", "v1"))
-        schemas = local_day_schemas(schemas, RollupCalendar.from_config(getattr(self, "_config", None)))
+        schemas = local_day_schemas(schemas, LCMEngine.tool_calendar(self))
         if disabled:
             return [s for s in schemas if s.get("name") not in disabled]
         return schemas
+
+    def tool_calendar(self) -> RollupCalendar:
+        """The days the tool descriptions name; Hermes asks for them before the store is open."""
+        if getattr(self, "_storage_ready", False):
+            return engine_calendar(self)
+        return unopened_calendar(getattr(self, "_db_path", ""), getattr(self, "_config", None))
 
     def _omitted_tool_names(self) -> set[str]:
         """Hide explicitly disabled and flag-dormant tools on both host paths."""
@@ -7412,8 +7420,8 @@ class LCMEngine(
                 "later_statements", "min_sessions", "session_hints", "recall_guidance", "recency_floor",
                 "require_summary_leads", "exact_rerun",
             }}
-            if name == "lcm_recall" and messages and not native_compaction.holds_item(messages):
-                tool_kwargs["live_messages"] = messages
+            if name in {"lcm_recall", "lcm_grep"} and (live_messages := native_compaction.behind_last_item(messages)):
+                tool_kwargs["live_messages"] = live_messages
             # Native and registered agent calls share this dispatch. Internal
             # recall through dispatch explicitly pins summary event time off.
             recall_timing = (
@@ -7436,7 +7444,7 @@ class LCMEngine(
                 if answer is None:
                     raise
                 return json.dumps({"error": answer})
-            return canonical_text(result)
+            return own_letters(canonical_text(result))
         return json.dumps({"error": f"Unknown LCM tool: {name}"})
 
     def resolve_message_key(self, key: str) -> str | None:
@@ -11964,6 +11972,14 @@ class LCMEngine(
             **({"stamps": stamps} if stamps is not None else {}),
         )
 
+    def _text_prepared_from(self, stored: Dict[str, Any]) -> Optional[str]:
+        """The text background preparation reads for this stored row; None when it can't read it."""
+        try:
+            return normalize_content_value(restore_saved_media(
+                dict(stored), config=self._config, hermes_home=self._hermes_home, session_id=self._session_id)["content"])
+        except LeafPrepUnavailable:
+            return None
+
     # -- Internal: tool-pair sanitization ------------------------------------
 
     @staticmethod
@@ -12479,9 +12495,11 @@ class LCMEngine(
             merge_key = (self._store.db_path, self._conversation_id)
             if leaf_prep._LEAF_PREP.has_cached_merge(*merge_key):
                 try:
-                    prepared = leaf_prep._LEAF_PREP.matching_merge(
-                        *merge_key, nodes, self._summary_frontier_nodes(), self._config,
-                    )
+                    frontier = self._summary_frontier_nodes()
+                    prepared = leaf_prep._LEAF_PREP.matching_merge(*merge_key, nodes, frontier, self._config)
+                    if (prepared is not None and self._config.depth_target_ratio > 0
+                            and not leaf_prep.oldest_of_their_depth(prepared, frontier)):
+                        prepared = None  # #3439: left for later
                 except Exception as exc:
                     if lookup_stop_reason and _is_sqlite_locked_error(exc):
                         raise SweepBudgetExhausted(reason=lookup_stop_reason) from exc
@@ -12678,6 +12696,11 @@ class LCMEngine(
     def _select_threshold_sweep_condensation_group(self) -> List[SummaryNode]:
         return self._select_sweep_condensation_group(self._summary_frontier_nodes())
 
+    def _prepared_sweep_condensation_group(self) -> List[SummaryNode]:
+        """#3439: the sources of a prepared merge at any depth, not only at the depth that is next in line."""
+        return leaf_prep._LEAF_PREP.prepared_group(
+            self._store.db_path, self._conversation_id, self._summary_frontier_nodes(), self._config)
+
     def _select_sweep_condensation_group(self, frontier: List[SummaryNode]) -> List[SummaryNode]:
         """Prefer the shallowest routine depth (heaviest under prefix pressure), then bounded pressure condensation."""
         frontier = [node for node in frontier if not is_cover_note(node.summary)]
@@ -12761,6 +12784,7 @@ class LCMEngine(
         on_stored: Callable[[int, int], None] | None = None,
         on_cached_merge: Callable[[], None] | None = None,
         cached_only: bool = False,
+        any_depth: bool = False,
         count_as_progress: bool = True,
         allow_prepared: bool = True,
     ) -> tuple[int, str]:
@@ -12796,7 +12820,8 @@ class LCMEngine(
             if not cached and stop_at_entry:
                 return passes, stop_at_entry
             try:
-                group = self._select_threshold_sweep_condensation_group()
+                group = (any_depth and self._prepared_sweep_condensation_group()
+                         or self._select_threshold_sweep_condensation_group())
                 if not group:
                     reason = stop_without_group() if cached else ""
                     return passes, reason or "no_same_depth_condensation_group"

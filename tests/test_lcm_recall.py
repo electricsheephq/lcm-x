@@ -458,7 +458,8 @@ def test_grep_retry_preserves_own_operands(recall_engine, monkeypatch, query, co
     assert payload["query"] == query
     assert payload["total_results"] == 1
     assert payload["retried"] == "any_term"
-    assert queries == [query, retry]
+    # Plain words go to the stemmed message index once more; summaries have none.
+    assert queries == [query, retry] + [retry] * (layer == "store" and query == "the launch")
 
 
 @pytest.mark.parametrize("layer", ["store", "dag"])
@@ -491,7 +492,7 @@ def test_grep_bare_near_retry_omits_near(recall_engine, monkeypatch):
     payload = json.loads(lcm_tools.lcm_grep({"query": "alpha NEAR beta"}, engine=recall_engine))
     assert payload["total_results"] == 1
     assert payload["retried"] == "any_term"
-    assert queries == ["alpha NEAR beta", "alpha OR beta"]
+    assert queries == ["alpha NEAR beta", "alpha OR beta", "alpha OR beta"]  # the last one in the stemmed index
 
 
 @pytest.mark.parametrize(("query", "count"), [
@@ -509,7 +510,7 @@ def test_grep_invalid_operator_forms_are_safe(grep_operator_engine, query, count
 @pytest.mark.parametrize(("query", "retried", "count"), [
     ("alpha gamma", True, 1), ("alpha", False, 1), ("alpha beta", False, 1),
     ("alpha OR gamma", False, 1), ("gamma OR delta", False, 0),
-    ("gamma", False, 0), ("alpha 東京", False, 1), ("alpha 🚀", False, 1),
+    ("alpha 東京", False, 1), ("alpha 🚀", False, 1),
 ])
 def test_grep_zero_hit_retry_is_bounded(recall_engine, monkeypatch, query, retried, count):
     recall_engine._store.append(CURRENT, {"role": "user", "content": "alpha beta"})
@@ -525,10 +526,21 @@ def test_grep_zero_hit_retry_is_bounded(recall_engine, monkeypatch, query, retri
     assert payload["query"] == query
     assert payload["total_results"] == count
     assert (payload.get("retried") == "any_term") is retried
-    assert len(calls) == (2 if retried else 1)
+    # The third search reads the stems and adds other forms of the words behind the hits as typed.
+    assert len(calls) == (3 if retried else 1)
     if retried:
-        assert calls[1][0] == "alpha OR gamma"
+        assert [(query, bool(kw.get("stemmed"))) for query, kw in calls[1:]] == [
+            ("alpha OR gamma", False), ("alpha OR gamma", True)]
         assert calls[1][1]["allow_operators"] is True
+
+
+def test_grep_one_word_without_a_hit_searches_once_more(recall_engine, monkeypatch):
+    recall_engine._store.append(CURRENT, {"role": "user", "content": "alpha beta"})
+    original, stems = recall_engine._store.search, []
+    monkeypatch.setattr(recall_engine._store, "search", lambda query, **kwargs: (
+        stems.append(bool(kwargs.get("stemmed"))) or original(query, **kwargs)))
+    payload = json.loads(lcm_tools.lcm_grep({"query": "gamma"}, engine=recall_engine))
+    assert (payload["total_results"], "retried" in payload, stems) == (0, False, [False, True])
 
 
 @pytest.mark.parametrize(("query", "count", "retried"), [
