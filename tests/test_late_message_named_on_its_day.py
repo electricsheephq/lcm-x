@@ -314,7 +314,7 @@ def test_a_first_row_counts_only_if_the_day_has_it(reader, linked, held):  # noq
     boiler = append(engine, MONDAY + timedelta(hours=9), content="The boiler was ordered.")
     first = again(engine, SENT, session="elsewhere")
     copy = again(engine, LATER[0])
-    leaf(engine, boiler, *[first] * held)
+    leaf(engine, append(engine, MONDAY - timedelta(hours=9)), boiler, *[first] * held)
     build(reader, MONDAY)
     assert named(engine, MONDAY_LABEL) == [copy] * (not held)
 

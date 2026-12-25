@@ -869,21 +869,22 @@ def _find_late_copies(conn, days, conversation_id):
     first, messages = {}, {}
     stop = (monotonic() + conn.deadline) / 2
     try:
-        for store_id, *fields in conn.execute(
-            "SELECT store_id, observed_at, role, content, tool_call_id, tool_calls, tool_name FROM "
-            "(SELECT DISTINCT observed_at AS sent FROM messages WHERE store_id IN (SELECT value FROM json_each(?))) "
-            "CROSS JOIN messages INDEXED BY idx_msg_conversation_observed "
-            f"WHERE conversation_id IN (?, '') AND observed_at = sent AND {_message_event_time_trusted_sql()}",
-            (json.dumps(sorted(late)), conversation_id),
-        ):
-            if monotonic() >= stop:
-                return
-            if store_id not in shown:
-                continue
-            message = fields[0], content_hash(*fields[1:])
-            first[message] = min(store_id, first.get(message, store_id))
-            if store_id in late:
-                messages[store_id] = message
+        for ids in filter(None, later):  # Day by day, so that the time is checked in between.
+            for store_id, *fields in conn.execute(
+                "SELECT store_id, observed_at, role, content, tool_call_id, tool_calls, tool_name FROM "
+                "(SELECT DISTINCT observed_at AS sent FROM messages WHERE store_id IN (SELECT value FROM json_each(?))) "
+                "CROSS JOIN messages INDEXED BY idx_msg_conversation_observed "
+                f"WHERE conversation_id IN (?, '') AND observed_at = sent AND {_message_event_time_trusted_sql()}",
+                (json.dumps(sorted(ids)), conversation_id),
+            ):
+                if monotonic() >= stop:
+                    return
+                if store_id not in shown:
+                    continue
+                message = fields[0], content_hash(*fields[1:])
+                first[message] = min(store_id, first.get(message, store_id))
+                if store_id in ids:
+                    messages[store_id] = message
     except (_RecentQueryDeadline, sqlite3.Error):
         return
     copies = frozenset(store_id for store_id, message in messages.items() if first[message] < store_id)
