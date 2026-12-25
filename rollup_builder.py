@@ -20,7 +20,10 @@ from .day_sources import day_coverage, day_sources, first_level_day_sources
 from .escalation import (
     SummarySpendGuard, _deterministic_truncate, summarize_with_escalation, summary_route_available,
 )
-from .rollup_periods import UTC_CALENDAR, RollupCalendar, CoverageNode, canonical_frontier, load_source_lineage, store_calendar
+from .rollup_periods import (
+    UTC_CALENDAR, WAITS_PREFIX, RollupCalendar, CoverageNode, canonical_frontier, load_source_lineage, store_calendar,
+    stored_day_move,
+)
 from .rollup_store import (
     CATCHUP_FINGERPRINT_GLOB, CATCHUP_FINGERPRINT_PREFIX, RollupBuildToken, RollupStore, read_rollup_retry,
 )
@@ -1145,6 +1148,8 @@ def _first_aggregate_input(connection, kind, start, end, scope, cap, calendar):
     }
     required, blocked, missing, work = set(), [], [], {}
     building = False
+    # A store that got its own zone later keeps older day texts if that zone is the one they were built for.
+    older_form = stored_day_move(connection) is not None
 
     def ready(child):
         nonlocal building
@@ -1152,7 +1157,7 @@ def _first_aggregate_input(connection, kind, start, end, scope, cap, calendar):
         building |= row is not None and row[0] == "building"
         label = " ".join(child)
         if row and row[0] == "ready":
-            if (row[1] or "").removeprefix(CATCHUP_FINGERPRINT_PREFIX).startswith("first:"):
+            if older_form or (row[1] or "").removeprefix(CATCHUP_FINGERPRINT_PREFIX).startswith("first:"):
                 return
             label = f"old-form {label}, rebuild it"
         blocked.append(label)
@@ -1199,7 +1204,9 @@ def _build_first_aggregate(store, dag, config, token, kind, start, end, scope,
     (source_ids, fingerprint, text), blocked, missing, building = snapshot
     if blocked:
         now = datetime.now(timezone.utc)
-        store.seed_missing([target for target in missing if _period_end(*target[:2], store.calendar) <= now])
+        # After a store's move to its own days the older ones wait for a question, or one week would bring them all.
+        if not stored_day_move(store.connection):
+            store.seed_missing([target for target in missing if _period_end(*target[:2], store.calendar) <= now])
         store.defer_incomplete(token, "incomplete: " + ", ".join(blocked), wait_for_change=not building)
         return None
     if not text:
@@ -1478,7 +1485,11 @@ def _seed_closed_periods(connection, store, scope, seed, now, within_budget, *, 
         except (ValueError, OverflowError):
             continue
         start_key = start.isoformat()
-        if end > now or store.get_rollup(kind, start_key, scope) is not None:
+        if end > now:
+            continue
+        if (row := store.get_rollup(kind, start_key, scope)) is not None:
+            if str(row["source_fingerprint"]).startswith(WAITS_PREFIX):
+                store.end_wait(kind, start_key, scope)
             continue
         start_ts = datetime.combine(start, datetime.min.time(), tzinfo=store.calendar.zone).timestamp()
         if day_candidate is not None:
@@ -1515,7 +1526,7 @@ def _first_candidates(dag, config, scope, now, cap, window, per_turn, coverage, 
                 rows = dag.connection.execute(
                     """SELECT period_start, error, COALESCE(built_at, '') FROM lcm_rollups
                        WHERE scope=? AND period_kind=? AND period_start>=? AND period_start<?
-                         AND status IN ('stale', 'failed')
+                         AND status IN ('stale', 'failed') AND COALESCE(source_fingerprint, '') NOT GLOB 'waits:*'
                          AND (COALESCE(error, '') NOT LIKE 'rollup-wait ' || generation || ' %'
                               OR (COALESCE(built_at, '') <= ? AND COALESCE(error, '') NOT LIKE
                                   'rollup-wait ' || generation || ' ' || ? || char(10) || '%'))

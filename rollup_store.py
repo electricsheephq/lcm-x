@@ -26,8 +26,8 @@ from .db_bootstrap import (
     verify_temporal_rollup_schema,
 )
 from .message_content import canonical_text
-from .rollup_periods import FIRST_LEVEL_STORE_KEY, ROLLUP_ZONE_KEY, UTC_CALENDAR, RollupCalendar, \
-    note_day_zone, resolve_first_level, stored_day_zone, stored_rollup_zone
+from .rollup_periods import DAY_MOVE_KEY, FIRST_LEVEL_STORE_KEY, MOVED_PREFIX, ROLLUP_ZONE_KEY, UTC_CALENDAR, \
+    WAITS_PREFIX, RollupCalendar, note_day_zone, resolve_first_level, stored_day_move, stored_day_zone, stored_rollup_zone
 from .sqlite_session import ConnectionPolicy, open_connection
 from .sqlite_util import _is_sqlite_locked_error, _sqlite_savepoint
 from .store import register_session_purge
@@ -43,6 +43,11 @@ logger = logging.getLogger(__name__)
 _BUILD_LEASE_SECONDS = 1500
 # Store the one post-compaction retry alongside the opaque source digest.
 CATCHUP_FINGERPRINT_PREFIX = "catchup:"
+# A store that moves to its own days by itself does so once in this time: an older version beside it knows
+# no such days and moves it back, and both would throw away each other's texts for ever.
+DAY_MOVE_PAUSE = timedelta(hours=24)
+# So many days, weeks and months such a move writes anew by itself, in the whole store.
+_DAY_MOVE_PERIODS = 45
 CATCHUP_FINGERPRINT_GLOB = CATCHUP_FINGERPRINT_PREFIX + "*"
 
 
@@ -186,23 +191,34 @@ class RollupStore:
         # No note means UTC days. A store gets a note only once local days are on.
         return (noted or "UTC") == self.calendar.name and (noted is not None or not self.calendar.enabled)
 
+    def _move_waits(self) -> bool:
+        moved = stored_day_move(self._conn) if self.calendar.noted else None
+        return bool(moved) and timedelta(0) <= datetime.now(timezone.utc) - datetime.fromisoformat(moved) < DAY_MOVE_PAUSE
+
     def reconcile_calendar(self) -> bool:
         """Move the store's rollups to this calendar; report whether the store has a zone note."""
         noted = stored_rollup_zone(self._conn)
         self.noted = noted is not None
-        if self._calendar_settled(noted) or not self.moves_zone:
+        if self._calendar_settled(noted) or not self.moves_zone or self._move_waits():
             self.zone_lost |= not self._calendar_settled(noted)
             return noted is not None
         with self._write_transaction():
             self._conn.execute("BEGIN IMMEDIATE")
             noted = stored_rollup_zone(self._conn)
-            if self._calendar_settled(noted) or self._own_zone_differs():
+            if self._calendar_settled(noted) or self._own_zone_differs() or self._move_waits():
                 self.zone_lost |= not self._calendar_settled(noted)
                 return noted is not None
             old = noted or "UTC"
             if old != self.calendar.name:
+                moves = stored_day_move(self._conn) is not None
+                if moves:  # Only a text of the old days stays readable until the new one is there.
+                    self._conn.execute("UPDATE lcm_rollups SET summary=NULL WHERE status<>'ready'")
                 self._reset_calendar_rows(RollupCalendar(old))
                 self.zone_moved = True
+                if moves:
+                    self._limit_move(old)
+                if moves and self.calendar.noted:
+                    self._conn.execute("UPDATE metadata SET value=? WHERE key=?", (self._now(), DAY_MOVE_KEY))
             self._conn.execute(
                 "INSERT OR REPLACE INTO metadata(key, value) VALUES (?, ?)",
                 (ROLLUP_ZONE_KEY, self.calendar.name),
@@ -268,6 +284,37 @@ class RollupStore:
                         for kind, period_start in zip(("day", "week", "month"), self._period_starts_for_day(current))
                     ))
                 current += timedelta(days=1)
+
+    def _limit_move(self, old: str) -> None:
+        """Mark the texts of the old days, and let all but the newest days wait until somebody asks for them.
+
+        The chats of the last week come first, the one with the most days before the others. A week or month whose
+        days wait costs no call.
+        """
+        conn, keep = self._conn, set()
+        rows = conn.execute("""
+            SELECT d.rollup_id, d.period_start, d.scope FROM lcm_rollups d JOIN (
+                SELECT scope, COUNT(*) AS days, MAX(period_start) >= (SELECT date(MAX(period_start), '-7 days')
+                    FROM lcm_rollups WHERE period_kind='day') AS recent
+                FROM lcm_rollups WHERE period_kind='day' GROUP BY scope) chat ON chat.scope = d.scope
+            WHERE d.period_kind='day' ORDER BY chat.recent DESC, chat.days DESC, d.scope, d.period_start DESC
+        """).fetchall()
+        for newest, (_, day, scope) in enumerate(rows):
+            keep.update((kind, start, scope) for kind, start in zip(("day", "week", "month"), self._period_starts_for_day(day)))
+            if len(keep) > _DAY_MOVE_PERIODS:
+                break
+        else:
+            newest = len(rows)
+        conn.execute("UPDATE lcm_rollups SET source_fingerprint=? WHERE summary IS NOT NULL", (MOVED_PREFIX + old,))
+        conn.executemany("UPDATE lcm_rollups SET source_fingerprint=? WHERE rollup_id=?",
+                         [(WAITS_PREFIX + old, row[0]) for row in rows[newest:]])
+
+    def end_wait(self, kind: str, start: str, scope: str) -> None:
+        """Somebody asked for this period: the next pass writes it anew."""
+        with self._write_transaction():
+            self._conn.execute(
+                "UPDATE lcm_rollups SET source_fingerprint=replace(source_fingerprint, ?, ?) WHERE period_kind=? "
+                "AND period_start=? AND scope=?", (WAITS_PREFIX, MOVED_PREFIX, kind, start, scope))
 
     @property
     def connection(self) -> sqlite3.Connection | None:

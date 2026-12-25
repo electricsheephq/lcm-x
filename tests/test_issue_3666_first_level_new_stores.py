@@ -225,7 +225,7 @@ def test_an_old_release_that_made_the_tables_first_keeps_the_old_form(world):
 
 @pytest.mark.parametrize(("kind", "setting", "expected"), [
     ("new", None, "the day's own summaries (new way); decided by this store"),
-    ("old", None, "all summaries that touch the day (older way); decided by this store"),
+    ("old", None, "the day's own summaries (new way); decided by this store"),  # It moved to its own days (#3280).
     ("new", False, "all summaries that touch the day (older way); decided by LCM_ROLLUP_FROM_FIRST_LEVEL"),
     ("old", True, "the day's own summaries (new way); decided by LCM_ROLLUP_FROM_FIRST_LEVEL"),
 ])
