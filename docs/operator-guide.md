@@ -686,7 +686,7 @@ Useful environment variables:
 | `LCM_DYNAMIC_LEAF_CHUNK_ENABLED` | `false` | Enable backlog-sized leaf chunk targets; when off, one leaf takes at most max(`LCM_LEAF_CHUNK_TOKENS`, `LCM_DYNAMIC_LEAF_CHUNK_MAX`) of the oldest non-tail raw backlog, capped at 40% of a known window |
 | `LCM_DYNAMIC_LEAF_CHUNK_MAX` | `40000` | Upper bound for dynamic leaf chunk targets |
 | `LCM_THRESHOLD_FULL_SWEEP_ENABLED` | `true` | At threshold, run one synchronous bounded sweep that drains chunked raw history before publishing one new active context; `false` compacts only until pressure falls below the trigger |
-| `LCM_SUMMARY_PREFIX_TARGET_TOKENS` | `0` | Positive values override the ratio. When the tokens setting is not positive and the ratio is `0`, the sweep uses one leaf budget capped at a quarter of the compaction threshold |
+| `LCM_SUMMARY_PREFIX_TARGET_TOKENS` | `0` | Positive values override the ratio. When the tokens setting is not positive and the ratio is `0`, the sweep uses one leaf budget capped at a quarter of the compaction threshold. When the fixed part of the prompt (system prompt and tools, observed as the host's count minus the messages LCM-X counts) takes more than half of the threshold, and this budget and the fresh tail do not both fit into the rest, the cap is a quarter of the rest, and at least a twelfth of the threshold. If the fresh tail and two more turns do not fit beside that, the budget stays as it was. The largest fresh tail that a compaction met in the chat counts, and the largest size of a turn (fresh tail divided by the user messages in it) (#2854) |
 | `LCM_SUMMARY_PREFIX_TARGET_RATIO` | `0` | Summary-frontier budget as a share of the model window, used when the tokens setting is not positive. Env only, valid from `0` up to but excluding `1` |
 | `LCM_BACKGROUND_LEAF_PREP_ENABLED` | `false` | #787 slice 1: after each turn, summarise the oldest raw backlog above the frontier off-turn (never the fresh tail) once the host count passes P = threshold − 0.15 × window. A stored preserved objective or task list can be included inside a leaf. If it would start the next leaf, preparation stops there. At the threshold crossing, publish matching prepared leaves with no model call. `/compress <topic>` asks the model itself; prepared summaries that still fit afterwards wait for the next compaction without a topic. If the host view implies different coverage, the mismatch ends promotion and foreground compaction resumes. The default low water is L = threshold − max(2 × chunk, 0.1 × window). During automatic threshold sweeps, preparation aims at a positive depth target below L. Promotion uses the active depth target when set and L otherwise. Prepared leaves are in memory only. Off on windows where P ≤ 0.30 × window or L ≤ 0, when `auxiliary.compression.max_concurrency` is 1, and while ignore-message patterns are set. `/lcm status` reports `background_leaf_prep` counters while on |
 | `LCM_BACKGROUND_LEAF_PREP_MAX_CALLS` | `8` | The background preparation's own spend guard: summariser calls per window (it also waits while the foreground guard has fewer than 2 calls left, and uses its own `prep:` circuit keys). At the limit preparation holds back and starts no backoff (#3443): the held job returns, and once the oldest call has left the window the next job can prepare again (the other admission checks still apply), so an idle session prepares nothing until its next turn. The `lcm_status` tool counts each job it holds back as `held_by_spend_guard` (under `background_leaf_prep`), and one INFO line per window says it is holding back. When a chat's prepared leaves are refused or passed over twice in a row, one leaf at a time is prepared for it until one is used (`brake_trips`) |
@@ -1949,6 +1949,65 @@ you need exact details later, use `lcm_grep`, `lcm_describe`, `lcm_expand`, or
 After a normal message has initialized the session, check `lcm_status` for the
 effective context length, threshold tokens, prompt pressure, compression count,
 raw rows, and summary nodes. Run `lcm_doctor` when behavior looks surprising.
+
+### Small context windows on your own machine
+
+For a model on your own computer with a window of about 64,000 tokens, which is the least Hermes asks for.
+
+**Why the defaults can be too big.** In a window of 65,536 tokens, LCM-X compacts at 49,152 (75%). Three things
+are still in the prompt afterwards: Hermes' own instructions and tools, the newest messages (up to 24,000
+tokens) and the summaries (aim: at most 12,288). If Hermes' part is 29,000 tokens, that adds up to 65,288, and
+the prompt can stay above 49,152 after every compaction. It still fits the window, but LCM-X compacts again on
+nearly every turn, and the chat waits each time. Two commands bring the sum down to 40,000:
+
+```bash
+hermes config set LCM_FRESH_TAIL_MAX_TOKENS 6000
+hermes config set LCM_SUMMARY_PREFIX_TARGET_TOKENS 5000
+```
+
+They write to Hermes' `.env`. For a named profile use `hermes -p <profile> config set …`. Restart Hermes afterwards.
+The price: the model sees fewer of the newest messages word for word (9 instead of 24 in the test below). The
+older ones stay stored and can be searched.
+
+**Check it** with `/lcm map` (first `hermes config set LCM_ENABLE_SLASH_COMMAND 1`, then restart). In a new chat,
+after the first short answer, `Last real prompt` is about the size of Hermes' own part. After a compaction and
+the next answer, a negative `Headroom to trigger` means that the prompt is still above the 75%.
+
+**If summaries take too long.** A compaction stops a summary call after at most 115 seconds. A summary can read
+about 24,000 tokens and aims at 2,000. A model too slow for that never finishes one, and older messages leave the
+prompt without a summary (in the test below, up to 368 of 400). The log line `LCM compaction stop:` shows the seconds as `calls=`. Turn off thinking for
+summaries first; not every model server obeys:
+
+```bash
+hermes config set LCM_SUMMARY_REASONING_EFFORT none
+```
+
+If that is not enough, allow more time. It takes both commands, and more than 270 seconds has no effect with
+Hermes' default time limits. A chat can then wait 4.5 minutes for a compaction, and week and month rollups get 270
+seconds a call instead of 600. Raising only `auxiliary.compression.timeout` does not help a compaction.
+
+```bash
+hermes config set LCM_FOREGROUND_HARD_SECONDS 270
+hermes config set LCM_SUMMARY_TIMEOUT_MS 270000
+```
+
+Simulated chat of 200 turns with 1,200 tokens each and the 29,000 tokens from above. How many
+compactions left the prompt at 49,152 or more, and how long the chat waited for compactions, averaged over all
+turns, by the model's speed (tokens read / written per second):
+
+| Settings | 1,000 / 50 | 500 / 25 | 250 / 12 |
+|---|---|---|---|
+| Defaults | 153 of 157, 34 s | 163 of 167, 30 s | 18 of 41, no summary finished |
+| The first two commands | 0 of 22, 6 s | 8 of 30, 11 s | 18 of 41, no summary finished |
+| Also more time | 0 of 22, 6 s | 0 of 22, 11 s | 6 of 30, 24 s |
+
+At the first two speeds, the defaults were enough with 400 tokens a turn, and also with a window of 131,072. At
+250 / 12 they finished no summary there either; more time helped.
+
+**If your model server takes one request at a time,** see [rollups with one compression call](#rollups-one-compression-call).
+
+**If llama.cpp serves your embeddings,** raise `--ubatch-size`. Its default of 512 is less than one piece of a message
+(about 600 tokens). A contributor got HTTP 500 there and fixed it with 2048 (#3643). The built-in model needs no such setting.
 
 ### Session pattern syntax
 
