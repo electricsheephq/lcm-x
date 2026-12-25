@@ -97,10 +97,17 @@ def _last_stored(host: sqlite3.Connection, ids: list[str], copied: list[tuple[fl
         return None
     last = max(held)[0]
 
-    def behind(when: float | None, role: str, call: str) -> bool:  # said in the first chat after the last copied message
-        return when is not None and (when > copied[last][0] or (when, role) == copied[last][:2]) and (when, role, call) not in place
+    order: dict[tuple[float, str, str], int] = {}  # where Hermes has each message of the first chat
+    for row in host.execute("SELECT timestamp, role, coalesce(tool_call_id, '') FROM main.messages "
+                            "WHERE session_id IN (SELECT value FROM json_each(?)) ORDER BY id", (json.dumps(ids),)):
+        order.setdefault(row, len(order))
 
-    later = next((row[0] for row in stored if behind(*row[1:])), None)
+    def behind(row: tuple[float | None, str, str]) -> bool:  # not copied, and said at or after the end of the copied ones
+        if row[0] is None or row in place:
+            return False
+        return order[row] > order[copied[-1]] if row in order and copied[-1] in order else row[0] >= copied[-1][0]
+
+    later = next((row[0] for row in stored if behind(row[1:])), None)
     point = min(store_id for n, store_id in held if n == last)
     if later is not None and point > later:
         point = max((store_id for _, store_id in held if store_id < later), default=0)
@@ -109,16 +116,18 @@ def _last_stored(host: sqlite3.Connection, ids: list[str], copied: list[tuple[fl
         "AND coalesce(m.tool_call_id, '') = coalesce(p.tool_call_id, '') AND m.observed_at IS NULL AND m.store_id < p.store_id AND m.session_id IN (SELECT value FROM json_each(?))",
         (point, json.dumps(ids))).fetchone()[0]
     point = first or point
-    bare = host.execute("SELECT store_id, role, coalesce(nullif(tool_call_id, ''), content) FROM lcm.messages WHERE session_id IN "
+    bare = host.execute("SELECT store_id, role, coalesce(tool_call_id, ''), coalesce(content, '') FROM lcm.messages WHERE session_id IN "
                         "(SELECT value FROM json_each(?)) AND observed_at IS NULL AND store_id < ? ORDER BY store_id",
                         (json.dumps(ids), point)).fetchall()
     if bare:  # one of them is later if Hermes has the same message only behind the copied ones
         said: tuple[set[Any], set[Any]] = (set(), set())
         for when, role, call, text in host.execute(
-                "SELECT timestamp, role, coalesce(tool_call_id, ''), content FROM main.messages "
+                "SELECT timestamp, role, coalesce(tool_call_id, ''), coalesce(content, '') FROM main.messages "
                 "WHERE session_id IN (SELECT value FROM json_each(?))", (json.dumps(ids),)):
-            said[behind(when, role, call)].add((role, call or text))
-        stop = next((row[0] for row in bare if row[1:] in said[True] and row[1:] not in said[False]), point + 1)
+            said[behind((when, role, call))].update({(role, "call", call or text), (role, "text", text)})
+        later_only = said[True] - said[False]
+        stop = next((store_id for store_id, role, call, text in bare
+                     if {(role, "call", call or text), (role, "text", text)} & later_only), point + 1)
         point = max((store_id for store_id in (point, *(row[1] for row in held)) if store_id < stop), default=0)
     return point or None
 

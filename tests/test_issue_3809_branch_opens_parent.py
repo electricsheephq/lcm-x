@@ -2,6 +2,7 @@
 
 Hermes' database is made by hand here: its marker in the branch's row, and copies that keep time, role and tool call."""
 
+import itertools
 import json
 import sqlite3
 
@@ -220,6 +221,38 @@ def test_a_result_that_desktop_left_out_is_not_later_than_the_reply_of_its_secon
     host.session("branch", "first")
     host.say("branch", [question, reply])
     assert _point(_engine(tmp_path, "branch")) == ids[2]
+
+
+@pytest.mark.parametrize("copies_tools", [True, False])  # Desktop leaves tool results out
+def test_no_later_message_opens_in_any_small_chat(copies_tools):
+    """Every first chat of up to three messages: each time 1 or 2 (also backwards), each role and call, a branch after each
+    message, each subset stored in each order, each one of them without its time."""
+    host = sqlite3.connect(":memory:", isolation_level=None)
+    host.execute("ATTACH ':memory:' AS lcm")
+    for table, key, when in (("main.messages", "id", "timestamp"), ("lcm.messages", "store_id", "observed_at")):
+        host.execute(f"CREATE TABLE {table} ({key} INTEGER PRIMARY KEY, session_id, {when} REAL, role, content, tool_call_id)")
+    kinds = [("user", ""), ("assistant", ""), ("tool", "a"), ("tool", "b")]
+    opened = too_early = 0
+    for size in (1, 2, 3):
+        for chat in itertools.product([(when, *kind) for when in (1.0, 2.0) for kind in kinds], repeat=size):
+            host.execute("DELETE FROM main.messages")
+            host.executemany("INSERT INTO main.messages VALUES (?, 's', ?, ?, ?, ?)",
+                             [(n, when, role, f"text {n}", call) for n, (when, role, call) in enumerate(chat)])
+            for stored in itertools.chain.from_iterable(itertools.permutations(range(size), n) for n in range(1, size + 1)):
+                for untimed in (None, *stored):
+                    host.execute("DELETE FROM lcm.messages")
+                    host.executemany("INSERT INTO lcm.messages VALUES (?, 's', ?, ?, ?, ?)", [
+                        (place, None if n == untimed else chat[n][0], chat[n][1], f"text {n}", chat[n][2])
+                        for place, n in enumerate(stored, 1)])
+                    for end in range(1, size + 1):
+                        copied = [row for row in chat[:end] if copies_tools or row[1] != "tool"]
+                        point = expand_tools._last_stored(host, ["s"], copied) or 0 if copied else 0
+                        later = [n for n in stored[:point] if n >= end and chat[n] not in chat[:end]]  # a twin is the named limit
+                        assert not later, (chat, "branch after", end, "stored", stored, "untimed", untimed, "point", point)
+                        opened += point > 0
+                        if copies_tools and untimed is None and stored == tuple(range(size)) == tuple(map(chat.index, chat)):
+                            too_early += point < end  # an ordinary chat: all stored, in order, with times, no twins
+    assert opened > 10_000 and too_early == 0
 
 
 def test_two_replies_of_the_same_second_are_not_told_apart(tmp_path):
