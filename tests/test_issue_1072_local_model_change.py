@@ -126,7 +126,7 @@ def test_two_processes_with_different_models_do_not_take_turns(store, monkeypatc
         for state, model in ((gateway, FIRST), (desktop, SECOND)):
             process(monkeypatch, state)
             use(store, model)
-            outcome = run(store)
+            run(store)
             seen.append(active(store))
     assert seen == [{FIRST}] + [{SECOND}] * 9  # the later start wins once
     process(monkeypatch, gateway)
@@ -134,6 +134,9 @@ def test_two_processes_with_different_models_do_not_take_turns(store, monkeypatc
     outcome = maintenance.run_incremental_embedding_pass(store._store.db_path, store._config)
     assert outcome == "auto_register_superseded"
     assert SECOND in index_line(store)[0] and FIRST in index_line(store)[0]
+    # Its own index was complete, but gets no new rows: it must not answer as if it were.
+    answer = recall(store)
+    assert answer["provenance"]["arms_run"] == ["fts"] and "belongs to the model" in answer["degraded_reason"]
 
 
 def test_the_status_line_counts_until_the_index_answers(store, monkeypatch):
@@ -141,8 +144,10 @@ def test_the_status_line_counts_until_the_index_answers(store, monkeypatch):
     run(store)
     monkeypatch.setattr(tools, "_recall_catchup_reason", lambda *_args: "chunk semantic index catching up (1 rows not yet embedded)")
     store._store.append("s", {"role": "user", "content": "one more"})
-    assert index_line(store) == [f"embedding_local_index: 3 of 4 messages indexed with {FIRST}; until this is done, "
-                                 "search finds messages by their words only"]
+    assert index_line(store) == [f"embedding_local_index: about 3 of 4 messages indexed with {FIRST}; until this is done, "
+                                 "lcm_recall finds messages by their words only"]
+    status = json.loads(store.handle_tool_call("lcm_status", {}))
+    assert status["embeddings"]["local_index"].startswith("about 3 of 4 messages")
 
 
 def test_vectors_of_another_provider_are_not_replaced(store):
@@ -153,3 +158,33 @@ def test_vectors_of_another_provider_are_not_replaced(store):
     use(store, SECOND)
     run(store)
     assert active(store) == {"voyage-4"}
+
+
+def test_half_a_switch_is_finished_by_the_next_pass(store, monkeypatch):
+    use(store, FIRST)
+    run(store)
+    use(store, SECOND)
+    process(monkeypatch)
+    register = command.VectorStore.register_profile
+
+    def fails_for_chunks(self, *args, **kwargs):
+        if kwargs.get("task") == "chunk":
+            raise sqlite3.OperationalError("database is locked")
+        return register(self, *args, **kwargs)
+
+    with monkeypatch.context() as broken:
+        broken.setattr(command.VectorStore, "register_profile", fails_for_chunks)
+        run(store)
+    assert active(store) == {FIRST, SECOND}
+    run(store)
+    assert active(store) == {SECOND}
+    assert recall(store)["provenance"]["coverage"]["chunk"] == "full"
+
+
+def test_a_process_that_names_no_model_replaces_none(store, monkeypatch):
+    use(store, SECOND)
+    run(store)
+    process(monkeypatch)
+    use(store, "")
+    assert run(store) == f"profile_held:{SECOND}"
+    assert active(store) == {SECOND}

@@ -4285,6 +4285,12 @@ def _lcm_recall_catchup_reason(engine, provider, task: str) -> str | None:
                     and not getattr(engine._config, "embeddings_enabled_explicit", True)
                     and embedding_provider_id(str(held[0])) != "fastembed"):
                 return f"store's profile belongs to {held[0]}"
+            active = conn.execute(
+                "SELECT model_name FROM lcm_embedding_profile WHERE active=1 AND archived_at IS NULL "
+                "AND replace(task, '+prefix', '')=? AND lower(provider)='fastembed' LIMIT 1", (task,)).fetchone()
+            if embedding_provider_id(provider.provider_id) == "fastembed" and active and active[0] != str(provider.model_id).strip():
+                # An index that is no longer the active one gets no new rows, however complete it was.
+                return f"{task} semantic index belongs to the model {active[0]}"
             if (_lcm_embedding_profile_revision(conn, provider=provider.provider_id, model=provider.model_id, task=task, revision_suffix=None) is not None
                     and _lcm_embedding_profile_revision(conn, provider=provider.provider_id, model=provider.model_id, task=task, revision_suffix=expected) is None):
                 return _EMBEDDING_PREFIX_STALE_REASON
@@ -6609,7 +6615,7 @@ _LCM_STATUS_EMBEDDING_ESTIMATE_TIMEOUT_S = 0.5
 
 def _lcm_status_embeddings(engine) -> dict[str, Any]:
     from . import command
-    from .command_status import _embedding_backlog_label
+    from .command_status import _embedding_backlog_label, local_index_note
 
     enabled = bool(getattr(engine._config, "embeddings_enabled", False))
     result: dict[str, Any] = {"enabled": enabled}
@@ -6681,6 +6687,11 @@ def _lcm_status_embeddings(engine) -> dict[str, Any]:
                 "provider": profile["provider"], "model": profile["model_name"],
                 "catchup": catchup, "behind": behind,
             }
+        try:
+            if note := local_index_note(engine, conn, command._chunk_current_profile(conn)):
+                result["local_index"] = note
+        except Exception:  # noqa: BLE001 - the note is advisory
+            logger.debug("Local embedding index note failed", exc_info=True)
     return result
 
 

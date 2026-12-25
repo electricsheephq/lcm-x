@@ -121,11 +121,12 @@ names its provider: restore that provider's settings with `LCM_EMBEDDINGS_ENABLE
 or switch to the local model with `/lcm embed warmup`. Existing vectors stay intact.
 
 To use another local model, set `LCM_EMBEDDING_PROVIDER=fastembed` and `LCM_EMBEDDING_MODEL`, then restart. The worker
-prepares the model, registers it and indexes the store again in the background. Until that is complete, search finds
-messages by their words only, and `/lcm status` shows how many are done (`embedding_local_index`). The former model's
-vectors are kept: going back computes only what is new. A model that cannot be loaded changes nothing in the store. If
-two processes on one store name different models, the one that started later wins, and the other stands down until its
-restart.
+prepares the model, registers it and indexes the store again in the background. Until that is complete, `lcm_recall`
+finds messages by their words only; `lcm_status` (`embeddings.local_index`) and `/lcm status` (`embedding_local_index`)
+show how many are done. The former model's vectors are kept: going back computes only what is new. To go back to the
+shipped model, name it (`BAAI/bge-small-en-v1.5`): a process that names no model never replaces the store's. A model
+that cannot be loaded changes nothing in the store. If two processes on one store name different models, the one that
+started later wins, and the other finds messages by their words only until its restart.
 Queries use the model's query-specific encoding (distinct from document encoding) so query/passage asymmetry is
 preserved. When `LCM_EMBEDDINGS_ENABLED=false`, `warmup` is inert: it does not resolve a provider,
 download a model, create embedding tables, or create the configured database.
