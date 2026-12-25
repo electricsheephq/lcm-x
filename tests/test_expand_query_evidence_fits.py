@@ -101,6 +101,24 @@ def test_every_page_is_the_longest_that_fits():
             full = messages[len(whole)]
             longer = full if kept + 1 == len(full["content"]) else {
                 **last, "content": full["content"][:kept + 1], "content_returned_chars": kept + 1, "next_content_offset": kept + 1}
+            assert count([*blocks, {**page, "messages": [*whole, full]}]) > budget  # a message that fits is never cut
             # Only for plain text does the estimate grow with every character.
             assert turn % 2 or count([*blocks, {**page, "messages": [*whole, longer]}]) > budget
     assert min(cut, dropped, empty) > 20
+
+
+def test_a_message_that_fits_whole_is_not_left_out_because_a_part_of_it_counts_more():
+    """The estimate charges a page with a fifth of foreign letters more, so half of a plain message can cost more than all of it."""
+    count = expansion_evidence._serialized_context_token_count
+    blocks = [{"type": "summary", "summary": "\u0431" * 330 + "s" * 530}]
+    messages = [{"store_id": number, "content": text, "content_chars": len(text), "content_offset": 0,
+                 "content_returned_chars": len(text), "content_truncated": False, "next_content_offset": 0, "has_more": False,
+                 "content_source": "raw_search_hit", "role": role, "session_id": "S", "source": "", "timestamp": 1.0}
+                for number, role, text in ((1, "user", "\u043c\u0430\u044f\u043a " + "go " * 130 + "code 17"),
+                                           (2, "tool", "an answer " * 60))]
+    block = {"type": "raw_messages", "messages": messages, "pagination": {
+        "has_more": False, "returned_sources": 2, "total_sources": 2, "next_store_id": None}}
+    half = {**messages[0], "content": messages[0]["content"][:200]}
+    page = expansion_evidence._raw_block_within(blocks, block, 440)
+    assert count([*blocks, {**block, "messages": [half]}]) > 440 >= count([*blocks, page])
+    assert page["messages"] == messages[:1] and page["pagination"]["next_store_id"] == 2

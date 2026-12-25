@@ -738,6 +738,8 @@ def _raw_block_within(blocks: list[dict[str, Any]], raw_block: dict[str, Any], m
 
     while messages:
         fits, most = 0, len(messages[-1]["content"])
+        if _serialized_context_token_count([*blocks, page(most)]) <= max_tokens:
+            fits = most  # asked first: without a tokenizer a longer text with fewer foreign letters can count less
         while fits < most:
             middle = (fits + most + 1) // 2
             if _serialized_context_token_count([*blocks, page(middle)]) <= max_tokens:
