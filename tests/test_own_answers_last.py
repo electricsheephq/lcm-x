@@ -13,6 +13,7 @@ from hermes_lcm.externalize import extract_externalized_ref
 from hermes_lcm.store import _own_answer_sql, is_own_answer
 from hermes_lcm.tool_registry import TOOL_REGISTRY
 from tests.test_issue_2225_reader_payload_search import TOKEN, archive, payload_hits  # noqa: F401 - pytest fixture
+from tests.test_issue_3661_saved_outputs_all_chats import grep as hermes_grep
 from tests.test_lcm_recall import CURRENT, MockProvider, _seed_chunk_vectors, _seed_summary_vectors, recall_engine  # noqa: F401
 
 FACT = {
@@ -339,6 +340,15 @@ def test_a_saved_output_of_another_tool_stands_before_own_answers(archive):  # n
         assert result["results"][0].get("ref") == ref and len(result["results"]) == 10, result
     result = archive.grep(content_scope="externalized", session_scope="all")
     assert [hit.get("tool_name") for hit in payload_hits(result)] == [None, "lcm_load_session"]
+
+
+@pytest.mark.parametrize("scope", ("externalized", "both"))
+def test_hermes_too_shows_saved_own_answers_of_other_chats_last(archive, scope):  # noqa: F811
+    ref, _ = archive.save("other", "padding " * 1700 + TOKEN)
+    archive.store.append("own", {"role": "tool", "tool_name": "lcm_load_session", "tool_call_id": "call-own",
+                                 "content": TOKEN + "\n" + "padding " * 1700 + TOKEN})
+    hits = payload_hits(hermes_grep(archive, query=TOKEN, content_scope=scope))
+    assert [hit.get("tool_name") for hit in hits] == [None, "lcm_load_session"] and hits[0]["ref"] == ref
 
 
 def test_saved_outputs_of_the_first_try_stay_and_own_ones_go_last(archive):  # noqa: F811
