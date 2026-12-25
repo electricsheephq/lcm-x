@@ -1072,6 +1072,7 @@ _ENV_CHOICES = {
         PREANSWER_EVIDENCE_MODES, str.casefold, "ignored; using 'off'",
     ),
     "embedding_storage_dtype": (EMBEDDING_STORAGE_DTYPES, str.lower, "ignored; using 'float32'"),
+    "survival_fit_notice": (("chat", "log"), str.lower, "ignored; using 'chat'"),
 }
 
 # Deprecation/removal versions shared by the loader and generated reference.
@@ -1185,6 +1186,7 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("summary_model", "LCM_SUMMARY_MODEL", str),
     _EnvFieldSpec("native_recovery", "LCM_NATIVE_RECOVERY", bool),
     _EnvFieldSpec("survival_fit", "LCM_SURVIVAL_FIT", bool),
+    _EnvFieldSpec("survival_fit_notice", "LCM_SURVIVAL_FIT_NOTICE", str),
     _EnvFieldSpec("survival_reserve", "LCM_SURVIVAL_RESERVE", float),
     _EnvFieldSpec("turn_start_defer_ceiling", "LCM_TURN_START_DEFER_CEILING", float),
     _EnvFieldSpec("summary_circuit_breaker_failure_threshold", "LCM_SUMMARY_CIRCUIT_BREAKER_FAILURE_THRESHOLD", int),
@@ -1819,6 +1821,7 @@ class LCMConfig:
     rollup_from_first_level: bool | None = None  # None: on only for a store whose rollup tables this release made
     local_days: bool = False
     cover_notes_enabled: bool = False
+    survival_fit_notice: str = "chat"  # #3432: "log" keeps the survival fit's one-time warning out of the chat
 
     @staticmethod
     def _checked_summary_sender_platforms(raw: object, warnings: list[str]) -> str:
@@ -2252,6 +2255,9 @@ class LCMConfig:
         c.recall_hide_copies = c.recall_hide_copies.strip().lower()
         if c.recall_hide_copies not in ("off", "all"):
             c.recall_hide_copies = "off"
+        c.survival_fit_notice = c.survival_fit_notice.strip().lower()
+        if c.survival_fit_notice not in ("chat", "log"):
+            c.survival_fit_notice = "chat"
         # The environment (applied above) wins; otherwise lcm.recall_summary_event_time.
         raw, source = _lcm_config_string_with_source(
             "LCM_RECALL_SUMMARY_EVENT_TIME", "recall_summary_event_time", "", env=env)

@@ -261,7 +261,7 @@ class Prepared:
             raise TimeoutError("prepared lane fault")
         source = "\n".join(user[0].splitlines()[1:-1])
         facts = [f for f in self.manifest["facts"] if f["value"] in source]
-        daily = any(label in system for label in ("Target ~5000 tokens.", "Maximum 2500 tokens.")) and self.arm is not None
+        daily = max_tokens in (10_000, 5_000) and self.arm is not None  # the day build's output limits
         marker = "Filler-only receipt marker." if "Filler-only receipt marker." in source else ""
         if self.copied and self.arm == "on" and daily and marker:
             body = source
