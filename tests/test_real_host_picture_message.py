@@ -57,3 +57,18 @@ def test_every_later_form_is_known(tmp_path):
     for parts, later in result["forms"]:
         known = [normalize_content_value(form) for form in _host_media_forms(normalize_content_value(parts))]
         assert [normalize_content_value(form) for form in later if normalize_content_value(form) not in known] == []
+
+
+def test_hermes_cuts_what_the_other_test_says(tmp_path):
+    """The stand-in of ``test_issue_3907_tag_and_tool_picture_once`` does with its texts what Hermes does."""
+    from tests.test_issue_3907_tag_and_tool_picture_once import TEXTS, _sanitize
+
+    python, src = HERMES
+    completed = subprocess.run(
+        [python, "-c", "import json, sys\nfrom session_rules.turns import sanitize_context as cut\n"
+         "print(json.dumps([cut(t) for t in json.loads(sys.argv[1])]))", json.dumps(list(TEXTS.values()))],
+        cwd=src or None, capture_output=True, text=True, timeout=300, check=False,
+        env={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin", "HERMES_HOME": str(tmp_path), "PYTHONDONTWRITEBYTECODE": "1"},
+    )
+    assert completed.returncode == 0, completed.stderr[-4000:]
+    assert json.loads(completed.stdout.strip().splitlines()[-1]) == [_sanitize(text) for text in TEXTS.values()]

@@ -648,6 +648,30 @@ def _strip_volatile_host_scaffolding(content: str) -> str:
     return content
 
 
+_HOST_LOAD_CUT_RE = re.compile(r"memory-context|is recalled memory context,", re.IGNORECASE)
+
+
+def _host_loaded_text(content: str) -> str:
+    """The words of a user or assistant row as Hermes hands them back from its database: without its memory tags, the text
+    between two of them and its memory note (#3907). Hermes' own function, so both sides of a comparison are cut alike."""
+    if not _HOST_LOAD_CUT_RE.search(content):
+        return content
+    try:
+        from session_rules.turns import sanitize_context
+    except (ImportError, AttributeError):  # no Hermes: nothing cut the text
+        return content
+    return sanitize_context(content).strip() or content
+
+
+def _host_saved_tool_text(content: str) -> str:
+    """A tool result with a picture, as the text Hermes saves for it (#3907). The call id tells two pictures apart."""
+    if '"image' not in content and '"input_image' not in content:
+        return content
+    from .host_uid import _hermes_durable_image_text
+
+    return next(iter(_hermes_durable_image_text(content)), content)
+
+
 # Replay identities of rows that read no state are remembered, live and stored (#2856). The gate's kinds name
 # every branch of the identity that reads the store, the DAG, disk, the config or engine state; a row carrying
 # none of their markers (in its content or in any string of its tool calls) has an identity that is a function
@@ -1500,6 +1524,8 @@ class ReconcileMixin:
         # trailing newlines) so the user's actual content survives and
         # identity matching works across the switch boundary.
         content = _strip_volatile_host_scaffolding(content)
+        if role in ("user", "assistant"):
+            content = _host_loaded_text(content)
         # Out-of-band user messages appended mid-turn are delivery scaffolding
         # ONLY once THIS row is durable with them: the stored row carries them
         # and the replayed row does not, or vice versa.  Stripping a block this
@@ -1653,6 +1679,8 @@ class ReconcileMixin:
             )
             if payload is not None and isinstance(payload.get("content"), str):
                 content = payload["content"].strip() if strip_payload else payload["content"]
+        if role == "tool":
+            content = _host_saved_tool_text(content)
         tool_calls_identity = self._stable_tool_calls_identity(tool_calls)
         # WHICH TOOL RAN is part of a tool row's identity. A tool result
         # carries no ``tool_calls``, so without the name the only distinguishing
