@@ -44,6 +44,7 @@ from .ingest_protection import (
 )
 from .sidecar_ingest import SIDECAR_SESSION_PREFIX
 from .summary_attempt import is_summary_quota_error
+from .summary_prefix import is_cover_note
 from .summary_stamps import (
     DateAudit, SenderOrigins, TimeStamp, UserOriginTags, merge_append_source_ids,
     stamped_leaf_cost, stamped_leaf_transcript_cap, user_origin_flags, user_origin_snapshot, warn_summary_annotation,
@@ -67,7 +68,7 @@ ROUTE_KEY_PREFIX = "prep:"
 _PER_CONVERSATION = 16
 _PER_PROCESS = 64
 _MERGES_PER_CONVERSATION = 4
-_MERGES_WITH_DEPTH_TARGET = 8  # #3439: kept per conversation, and calls of a window they may take when half is less
+_MERGES_WITH_DEPTH_TARGET = 8  # #3439
 _MERGE_CONVERSATIONS_PER_PROCESS = 64
 _BRAKE_AFTER_PASSES = 2
 _SCAN_LIMIT = 2000
@@ -163,6 +164,7 @@ class _Job:
     context: contextvars.Context = field(repr=False)
     dependent_records: tuple = ()  # the session's marked ignored-dependent replies, read at enqueue
     merge_plan: tuple[tuple[_MergeSource, ...], ...] = ()
+    merges_first: bool = False
 
     @property
     def key(self) -> tuple:
@@ -594,14 +596,13 @@ class _LeafPrep:
                 self._merge_recency.move_to_end(key)
             return matched
 
-    def any_prepared_group(self, db_path, conversation_id: str, frontier, config) -> list:
-        """#3439: the sources of a prepared merge that still fits these summaries, in the merge's order; empty if none."""
+    def prepared_group(self, db_path, conversation_id: str, frontier, config) -> list:
+        """#3439: the sources of a prepared merge that can be stored now, at whatever depth; empty if there is none."""
         self.matching_merge(db_path, conversation_id, (), frontier, config)  # drops what no longer fits
-        current = {node.node_id: node for node in frontier}
         with self._condition:
-            for ids in self._merges.get((str(db_path), conversation_id), {}):
-                if all(node_id in current for node_id in ids):
-                    return [current[node_id] for node_id in ids]
+            for ids, merge in self._merges.get((str(db_path), conversation_id), {}).items():
+                if oldest_of_their_depth(merge, frontier):
+                    return [node for node in frontier if node.node_id in ids]
         return []
 
     def merge_published(self, db_path, conversation_id: str, merge: PreparedMerge) -> None:
@@ -873,11 +874,23 @@ class _LeafPrep:
         uri = Path(job.db_path).resolve().as_uri() + "?mode=ro"
         conn = sqlite3.connect(uri, uri=True, timeout=5.0, check_same_thread=False)
         try:
+            job.merges_first = self._merges_go_first(job)
+            if job.merges_first:
+                self._prepare_merges(job, conn)
             self._prepare_on(job, conn)
             if job.merge_plan:
                 self._prepare_merges(job, conn)
         finally:
             conn.close()
+
+    def _merges_go_first(self, job: _Job) -> bool:
+        """#3439: with a depth target, as soon as the prepared leaves alone take a pass from the threshold to the low water.
+        Otherwise leaves use up the calls of a chat with short pauses, and the summaries grow until a pass has to merge."""
+        if not job.merge_plan or job.config.depth_target_ratio <= 0:
+            return False
+        bounds = levels(job.threshold_tokens, job.context_length, job.config.leaf_chunk_tokens)
+        freed = sum(leaf.source_tokens - leaf.summary_tokens for leaf in self.peek_leaf_chain(job))
+        return bounds is not None and freed >= job.threshold_tokens - bounds[1]
 
     def _prepare_merges(self, job: _Job, conn: sqlite3.Connection) -> None:
         from .engine import LeafPrepUnavailable, _condensation_summary_args
@@ -914,14 +927,15 @@ class _LeafPrep:
             if not guard.allows():
                 self._held_by_spend_guard((job.hermes_home, job.db_path), job.conversation_id, guard)
                 return
-            if not _merge_call_available(guard, config) or not self._call_slot.acquire(blocking=False):
+            if not _merge_call_available(guard, job.merges_first) or not self._call_slot.acquire(blocking=False):
                 return
             provenance: dict[str, str] = {}
             try:
                 summary, level = summarize_with_escalation(
                     **_condensation_summary_args(group, config, job.focus_topic),
                     circuit_breaker=job.breaker, timeout=config.summary_timeout_ms / 1000,
-                    spend_guard=_PrepCall(self, guard, job.conversation_id, index, profile, sources=len(ids), config=config),
+                    spend_guard=_PrepCall(self, guard, job.conversation_id, index, profile, sources=len(ids),
+                                          first=job.merges_first),
                     route_key_prefix=ROUTE_KEY_PREFIX, provenance=provenance,
                 )
             except LeafPrepUnavailable:
@@ -1392,7 +1406,7 @@ class _PrepCall:
     leaf: int
     profile: tuple[str, str]
     sources: int = 0  # positive for a merge group
-    config: Any = None  # of a merge group
+    first: bool = False  # a merge that goes before further leaves
 
     def try_record_call(self):
         from .engine import LeafPrepUnavailable
@@ -1400,7 +1414,7 @@ class _PrepCall:
         with self.state._condition:
             if self.state._foreground_active():
                 raise LeafPrepUnavailable("foreground turn in flight")
-            if self.sources and not _merge_call_available(self.guard, self.config):
+            if self.sources and not _merge_call_available(self.guard, self.first):
                 raise LeafPrepUnavailable("background merge call reserve reached")
             if self.guard.try_record_call():
                 return True
@@ -1438,17 +1452,20 @@ class _PrepCall:
 _LEAF_PREP = _LeafPrep()
 
 
+def oldest_of_their_depth(merge: PreparedMerge, frontier) -> bool:
+    """#3439: the prompt shows summaries in the order in which they were stored, so a merge must not overtake an older group."""
+    same = [node.node_id for node in frontier if node.depth == merge.source_depth and not is_cover_note(node.summary)]
+    return tuple(same[:len(merge.source_ids)]) == merge.source_ids
+
+
 def _merges_kept(config) -> int:
     """#3439: a pass can use 16 leaves, and every three of them need a merge. With a depth target it makes none itself."""
     return _MERGES_WITH_DEPTH_TARGET if config.depth_target_ratio > 0 else _MERGES_PER_CONVERSATION
 
 
-def _merge_call_available(guard, config) -> bool:
+def _merge_call_available(guard, first: bool = False) -> bool:
     # Keep at least one slot even when a one-call window rounds half down to zero.
-    kept = max(1, guard.max_calls // 2)
-    if config.depth_target_ratio > 0:  # #3439: the pass leaves due merges to the worker; half of eight calls is no merge
-        kept = min(kept, max(1, guard.max_calls - _MERGES_WITH_DEPTH_TARGET))
-    return guard.remaining() > kept
+    return guard.remaining() > (0 if first else max(1, guard.max_calls // 2))
 
 
 class compress_in_flight:
