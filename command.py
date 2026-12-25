@@ -3884,7 +3884,7 @@ def _record_embedding_catchup(db_path, task: str, identity: str, remaining: int 
                 if task == "chunk":
                     record["scan_max_store_id"] = state.get("max_store_id")
                     record["pending_at_scan"] = state.get("pending_at_scan")
-                    # Oldest and newest message the index has reached: recall uses it while the rest is missing.
+                    # Oldest and newest message of the finished part: recall uses it while the rest is missing.
                     record["indexed_from"], record["indexed_through"] = state.get("bounds") or (None, None)
                 value = json.dumps(record)
                 conn.execute(
@@ -5547,7 +5547,9 @@ def _chunk_backfill_remaining(
                 include_boundaries=include_boundaries, include_partials=False, chunk_cache=chunk_cache,
                 gap_scan_state=gap_scan_state,
             )
-            scan_state["bounds"] = _chunk_cursor(check_conn, identity_hash)
+            # The range proven to have no gap; under the "full" policy nothing proves one, so there it is the cursor's.
+            scan_state["bounds"] = (_chunk_cursor(check_conn, identity_hash) if normalize_content_policy(policy) == "full"
+                                    else (_chunk_coverage(check_conn, identity_hash, 0) or ())[:2])
             if incremental and gap_scan_state.get("unproven"):
                 remaining = max(remaining, 1)
             # Even held/uncertain chunks leave their recorded message incomplete.

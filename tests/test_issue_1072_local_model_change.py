@@ -148,6 +148,8 @@ def test_the_status_line_counts_until_the_index_answers(store, monkeypatch):
                                  "lcm_recall finds the others by their words only"]
     status = json.loads(store.handle_tool_call("lcm_status", {}))
     assert status["embeddings"]["local_index"].startswith("about 3 of 4 messages")
+    monkeypatch.setattr(tools, "_recall_catchup_reason", lambda *_args: "chunk semantic index catching up (coverage not certified; x)")
+    assert index_line(store)[0].endswith("lcm_recall finds messages by their words only")
 
 
 def test_vectors_of_another_provider_are_not_replaced(store):

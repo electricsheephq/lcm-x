@@ -29,7 +29,7 @@ def engine(tmp_path, monkeypatch):
             return [[1.0, 0.0] for _ in texts]
 
         def embed(self, texts):
-            return [[1.0, 0.0] if "pottery" in text else [0.9, 0.43] if "kiln" in text else [0.0, 1.0] for text in texts]
+            return [[1.0, 0.0] if "pottery" in text else [0.95, 0.31] if "clay" in text else [0.9, 0.43] if "kiln" in text else [0.0, 1.0] for text in texts]
 
     def probe(_config):
         return {"provider": "fastembed", "model": "fixture", "available": True, "detail": "offline fixture"}
@@ -57,7 +57,10 @@ def say(engine, session, *texts, role="user", age_days=0):
 
 
 def index(engine, limit=None):
-    """Passes as the background makes them: all, or the summaries and one piece of the messages."""
+    """Passes as the background makes them: all, or the summaries and one piece of the messages.
+
+    A piece counts as finished once the next pass has proven that it has no gap; that pass takes one more message.
+    """
     if limit is None:
         for _ in range(60):
             if maintenance.run_incremental_embedding_pass(engine._store.db_path, engine._config) == (
@@ -69,8 +72,9 @@ def index(engine, limit=None):
             engine._config, engine._store.db_path, allow_download=False), str)
     run = dict(apply=True, retry_uncertain=False)
     summaries = command._embedding_backfill_summary_run(engine._config, engine._store.db_path, limit=100, **run)
-    chunks = command._chunk_backfill_run(engine._config, engine._store.db_path, limit=limit, policy="", incremental=True, **run)
-    assert summaries["error"] is None and chunks["error"] is None and chunks["remaining"], (summaries, chunks)
+    for size in (limit, 1):
+        chunks = command._chunk_backfill_run(engine._config, engine._store.db_path, limit=size, policy="", incremental=True, **run)
+        assert summaries["error"] is None and chunks["error"] is None and chunks["remaining"], (summaries, chunks)
 
 
 def record(engine, **changes):
@@ -163,6 +167,7 @@ def test_the_page_of_the_word_search_stands_and_its_last_quarter_goes_by_meaning
 
 @pytest.mark.parametrize("missing", [1, 200])
 def test_a_few_new_messages_of_another_chat_do_not_change_the_page(engine, missing):
+    history(engine, 200)
     say(engine, "older", *(f"The kiln had to fire at {number} degrees." for number in range(1200, 1206)), age_days=200)
     [fact] = say(engine, "older", SAME_MEANING, age_days=1)
     say(engine, "recent", *(f"The kiln did fire, day {number}." for number in range(5)), age_days=1)
@@ -182,6 +187,7 @@ def test_a_few_new_messages_of_another_chat_do_not_change_the_page(engine, missi
 
 
 def test_from_201_missing_messages_on_the_word_page_stands(engine):
+    history(engine, 200)
     say(engine, "recent", *(f"The kiln did fire, day {number}." for number in range(20)), age_days=1)
     say(engine, "recent", *(f"{SAME_MEANING} Day {number}." for number in range(20)), age_days=1)
     index(engine)
@@ -192,7 +198,34 @@ def test_from_201_missing_messages_on_the_word_page_stands(engine):
     before = words_only(engine)
     result = ask(engine)
     assert shown(result)[:6] == before[:6] != usual[:6]
-    assert result["indexed"] == indexed_sentence(40, 241)
+    assert result["indexed"] == indexed_sentence(240, 441)
+
+
+@pytest.mark.parametrize("indexed", [20, 60])
+def test_a_small_store_that_is_mostly_missing_keeps_the_word_page(engine, indexed):
+    say(engine, "older", *(f"The kiln had to fire at {number} degrees." for number in range(1200, 1206)), age_days=1)
+    history(engine, 150)
+    say(engine, "recent", *(f"The kiln did fire, day {number}." for number in range(20)), age_days=1)
+    index(engine, limit=indexed)
+    assert shown(ask(engine))[:6] == words_only(engine)[:6]
+
+
+def test_a_gap_inside_the_index_does_not_count_as_indexed(engine):
+    """A manual backfill takes the newest messages first and stops at its limit, here in the middle of an import."""
+    say(engine, "recent", *(f"The kiln did fire, day {number}." for number in range(20)), age_days=1)
+    index(engine)
+    say(engine, "import", *(f"The kiln had to fire at {number} degrees." for number in range(1200, 1206)), age_days=1)
+    history(engine, 800, "import")
+    run = command._chunk_backfill_run(
+        engine._config, engine._store.db_path, apply=True, limit=200, retry_uncertain=False, policy="")
+    assert run["error"] is None and run["remaining"]
+    for _ in range(2):
+        result = ask(engine)
+        assert shown(result)[:6] == words_only(engine)[:6]
+        assert result["indexed"] == indexed_sentence(20, 826)
+        index(engine, limit=20)
+    index(engine)
+    assert "indexed" not in ask(engine)
 
 
 def test_what_this_chat_said_two_turns_ago_stays_on_the_page(engine, monkeypatch):
@@ -329,10 +362,13 @@ def test_the_receipt_names_the_messages_the_index_has_reached(engine):
     reached = record(engine)
     assert (reached["indexed_from"], reached["indexed_through"]) == (ids[-20], ids[-1])
     later = say(engine, "import", *(f"imported {number}" for number in range(40)))
-    index(engine, limit=20)  # later rows go first, the oldest of them first
-    reached = record(engine)
-    assert (reached["indexed_from"], reached["indexed_through"]) == (ids[-20], later[19])
-    assert tools._recall_index_reach(engine, time.monotonic() + 5) == (ids[-20], later[19], 40, 90)
+    while (reached := record(engine))["indexed_through"] != later[-1]:  # new rows and old ones are proven in turn
+        low, high, count, total = tools._recall_index_reach(engine, time.monotonic() + 5)
+        with sqlite3.connect(engine._store.db_path) as conn:
+            done = {row[0] for row in conn.execute("SELECT store_id FROM lcm_chunk_meta")}
+        assert set(range(low, high + 1)) <= done and count == high + 1 - low and total == 90
+        index(engine, limit=10)
+    assert reached["indexed_from"] < ids[-20]
 
 
 def test_counting_reads_no_message_text(engine, monkeypatch):
@@ -351,6 +387,27 @@ def test_counting_reads_no_message_text(engine, monkeypatch):
     [plan] = connect(engine._store.db_path).execute("EXPLAIN QUERY PLAN " + count).fetchall()
     assert "COVERING INDEX" in plan[3]
     assert tools._recall_index_reach(engine, time.monotonic() - 1) is None  # no time left: words only
+
+
+def test_hits_by_meaning_that_the_agent_still_sees_come_last(engine):
+    engine.on_session_start("now", conversation_id="now", context_length=200_000)
+    history(engine)
+    [fact] = say(engine, "older", "The clay stove runs at 1240.", age_days=1)
+    live = [{"role": "user", "content": f"{SAME_MEANING} Seen {number}."} for number in range(4)]
+    engine.handle_tool_call("lcm_status", {}, messages=live)
+    say(engine, "older", *(f"The kiln did fire, day {number}." for number in range(9)), age_days=1)
+    index(engine, limit=20)
+    result = ask(engine, messages=live)
+    assert "indexed" in result and shown(result)[6] == fact
+
+
+def test_a_word_search_without_weight_gets_no_page(engine):
+    engine._config.recall_arm_weights = {"fts": 0.0, "summary": 1.0, "chunk": 1.0}
+    history(engine)
+    meant = say(engine, "recent", *(f"{SAME_MEANING} Day {number}." for number in range(9)), age_days=1)
+    say(engine, "recent", *(f"The kiln did fire, day {number}." for number in range(9)), age_days=1)
+    index(engine, limit=20)
+    assert set(shown(ask(engine))) <= set(meant)
 
 
 def test_a_cut_search_still_comes_first(engine, monkeypatch):
@@ -374,6 +431,15 @@ def test_unasked_memory_keeps_its_word_hits_too(engine):
     index(engine, limit=20)
     result = json.loads(tools.lcm_recall({"query": QUESTION, "limit": 4}, engine=engine, fts_anchor=False))
     assert shown(result)[0] == old[0] and len(result["hits"]) == 4
+
+
+def test_unasked_memory_gives_this_chat_no_places(engine, monkeypatch):
+    say(engine, "older", *(f"The kiln did fire at {number} degrees." for number in range(1100, 1106)), age_days=1)
+    index(engine)
+    say(engine, engine.current_session_id or "now", "We sold the kiln to Ada.")
+    record(engine, remaining=True)
+    monkeypatch.setattr(tools, "keep_word_hits", lambda *_a, **_k: pytest.fail("it drops hits by their own score"))
+    assert json.loads(tools.lcm_recall({"query": QUESTION}, engine=engine, fts_anchor=False))["hits"]
 
 
 def entries(*ids):

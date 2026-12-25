@@ -4747,13 +4747,13 @@ def _index_still_filling(reason: str) -> bool:
     return "semantic index catching up" in reason and "coverage not certified" not in reason
 
 
-# Up to so many missing messages the usual order stands and the answer names no numbers: that is somebody's last
-# turns, not a history.
+# Up to so many missing messages (and never more than are indexed) the usual order stands and the answer names no
+# numbers: that is somebody's last turns, not a history.
 _LCM_RECALL_INDEX_LAG_ROWS = 200
 
 
 def _recall_index_reach(engine, deadline: float) -> tuple[int, int, int, int] | None:
-    """Oldest and newest message the local message index has reached, how many lie between them, and all messages.
+    """Oldest and newest message of the finished part of the local message index, how many lie between them, and all.
 
     Counts on an index of ``messages``, so it stays fast in a big store. Tool results count like every other
     message. ``None`` when the last pass left no bounds or the read fails: then recall keeps to words only.
@@ -6344,7 +6344,8 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     ordered = _placed(fused)
     # -- While the message index is being built, the page the word search alone would give stands (index_reach). --
     word_order: list[dict[str, Any]] = []
-    history_missing = index_reach is not None and index_reach[3] - index_reach[2] > _LCM_RECALL_INDEX_LAG_ROWS
+    history_missing = index_reach is not None and (
+        index_reach[3] - index_reach[2] > min(_LCM_RECALL_INDEX_LAG_ROWS, index_reach[2]))
     if index_reach is not None and fts_arm_index is not None and len(arm_order) > 1 and arm_weights[fts_arm_index] > 0:
         k = _LCM_RECALL_WORDS_ONLY_RRF_K if dispatch_timings is not None else _LCM_RECALL_RRF_K
         word_order = _placed([{**entry, "rrf_score": arm_weights[fts_arm_index] / (k + entry["ranks"][fts_arm_index])}
