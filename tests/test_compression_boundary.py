@@ -13,6 +13,7 @@ from hermes_lcm.dag import SummaryNode
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.lifecycle_state import LifecyclePublicationConflictError
 from hermes_lcm.reconcile import _commit_proof_identity_digest
+from tests.old_joined_row import old_joined_rows  # noqa: F401  (a fixture, asked for by name)
 
 
 def test_compression_boundary_carries_summaries_without_moving_raw_messages(tmp_path):
@@ -991,6 +992,7 @@ def _summary_carrier_fixture(tmp_path):
     return engine, compacted, tail, tail_ids
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 def test_assembly_emits_verified_summary_carrier_with_original_row_identity(tmp_path):
     engine, compacted, tail, _tail_ids = _summary_carrier_fixture(tmp_path)
     try:
@@ -1053,6 +1055,7 @@ def test_assembly_with_system_message_keeps_summary_and_tail_separate(tmp_path):
         engine.shutdown()
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 def test_summary_carrier_maps_to_original_store_id_and_carry_range(tmp_path):
     engine, compacted, tail, tail_ids = _summary_carrier_fixture(tmp_path)
     try:
@@ -1098,6 +1101,7 @@ def test_compress_commit_proof_coalesces_contiguous_carry_rows(tmp_path):
         engine.shutdown()
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 @pytest.mark.parametrize("restart", ["none", "before-adoption", "after-adoption"])
 def test_native_adoption_with_summary_carrier_survives_restart_without_loss(
     tmp_path, restart

@@ -25,6 +25,7 @@ from hermes_lcm.engine import LCMEngine
 from hermes_lcm.ingest_protection import protect_messages_for_ingest
 from hermes_lcm.reconcile import _COMPACTION_COMMIT_PROOF_METADATA_PREFIX
 from hermes_lcm.tokens import count_messages_tokens
+from tests.old_joined_row import old_joined_rows  # noqa: F401  (a fixture, asked for by name)
 
 SID, CID = "issue-524", "issue-524-conv"
 REASON = "replayed superseded own-session emission below frontier"
@@ -130,6 +131,7 @@ def test_gen2_cancel_after_commit_retry_binds_replay(tmp_path, provider, cold, d
         engine.shutdown()
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 def test_attempt_one_proof_would_have_bound_the_list(tmp_path, provider):
     """H1: the list IS attempt 1's emission; only the replaced proof stops binding it."""
     engine, host, _out2, proof1 = _gen2(tmp_path)
@@ -365,6 +367,7 @@ def _control_run(tmp_path, monkeypatch, case, *, term):
         engine.shutdown()
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 @pytest.mark.parametrize("case", sorted(CONTROLS))
 def test_failed_checks_store_what_today_stores(tmp_path, monkeypatch, case):
     fixed = _control_run(tmp_path / "fixed", monkeypatch, case, term=True)
@@ -509,6 +512,7 @@ def _child_gen2(tmp_path, head="carrier", interleave=False, exclude=None):
     return engine, host, out2, other
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 @pytest.mark.parametrize("cold", [False, True], ids=["same-engine", "cold-engine"])
 def test_rotation_child_gen2_retry(tmp_path, provider, cold):
     engine, host, out2, _other = _child_gen2(tmp_path)
@@ -536,6 +540,7 @@ def test_rotation_child_pure_summary_head(tmp_path, provider):
         engine.shutdown()
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 def test_rotation_child_interleaved_with_another_conversation(tmp_path, provider):
     """Store ids of the lineage are not contiguous: only the exact leaf ids are the run."""
     engine, host, out2, other = _child_gen2(tmp_path, interleave=True)
@@ -549,6 +554,7 @@ def test_rotation_child_interleaved_with_another_conversation(tmp_path, provider
         engine.shutdown()
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 def test_rotation_child_ambiguous_occurrences_keep_the_new_turns(tmp_path, provider):
     """#530 review P1: every turn repeats one (X, Y) pair. Read as the host omitting the parent's
     retained rows (their summary glued to the child's first X), replaying the child's rows and
@@ -601,6 +607,7 @@ def _child_control_run(tmp_path, monkeypatch, case, *, lineage):
         engine.shutdown()
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 @pytest.mark.parametrize("case", sorted(CHILD_CONTROLS))
 def test_rotation_child_failed_checks_store_what_today_stores(tmp_path, monkeypatch, case):
     fixed = _child_control_run(tmp_path / "fixed", monkeypatch, case, lineage=True)
