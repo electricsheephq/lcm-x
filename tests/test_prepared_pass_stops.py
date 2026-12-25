@@ -1,9 +1,11 @@
 """#3439: with leaves and merges prepared between turns and a depth target, a pass doesn't wait for the model."""
 
+import random
+
 import pytest
 
 from hermes_lcm import compaction, leaf_prep, tokens
-from tests.test_787_slice1_background_leaf_prep import _crossing_view, _frontier
+from tests.test_787_slice1_background_leaf_prep import SUMMARY, _crossing_view, _frontier, _turn_end, _view
 from tests.test_787_slice1_background_leaf_prep import _isolated as _isolated
 from tests.test_787_slice1_background_leaf_prep import provider as provider
 from tests.test_prepared_merges_pass_side import _seed
@@ -25,8 +27,8 @@ def _rows(engine):
     ).fetchall()
 
 
-def _compress(engine, view):
-    return engine.compress(view, current_tokens=tokens.count_messages_tokens(view))
+def _compress(engine, view, **options):
+    return engine.compress(view, current_tokens=tokens.count_messages_tokens(view), **options)
 
 
 @pytest.fixture
@@ -70,28 +72,31 @@ def test_a_pass_with_prepared_leaves_ends_without_a_call(ready, caplog):
 
 @pytest.mark.parametrize("off", [
     {"background_merge_prep_enabled": False}, {"depth_target_ratio": 0.0}, {"background_leaf_prep_enabled": False}, {},
-], ids=["no-merge-prep", "no-depth-target", "no-leaf-prep", "nothing-prepared"])
+    {"later_merge": True}, {"force": True},
+], ids=["no-merge-prep", "no-depth-target", "no-leaf-prep", "nothing-prepared", "only-a-later-merge-prepared", "forced"])
 def test_the_rule_changes_nothing_elsewhere(sweep, monkeypatch, provider, clock, off):
     """The same chat with the rule and without it: calls, list, stored rows and summaries, status."""
-    seen = []
+    seen, forced, later_merge = [], off.get("force", False), off.get("later_merge", False)
+    off = {key: value for key, value in off.items() if key not in ("force", "later_merge")}
     for rule in (True, False):
         clock.offset = 0
         engine = sweep(leaves=7, **{**ON, **off})
         _set_target(engine, 1.5)
         view = _crossing_view(engine)
-        if off:
+        if off or forced:
             engine.last_prompt_tokens = 55_000
             engine.ingest(view)
             engine._prepare_leaves_after_turn(view)
             assert leaf_prep._LEAF_PREP.wait_idle(30)
         else:
             engine.ingest(view)
+        if later_merge:
+            _seed(engine, engine._summary_frontier_nodes()[4:6])
         with monkeypatch.context() as patch:
             if not rule:
-                patch.setattr(engine, "_prepared_work_is_enough", lambda *_, **__: False)
-                patch.setattr(engine, "_prepared_sweep_condensation_group", lambda: [])
+                patch.setattr(engine, "_runs_on_prepared_work", lambda *_: False)
             events = _trace(patch, provider, clock, seconds=1)
-            result = _compress(engine, view)
+            result = _compress(engine, view, force=forced)
         nodes = [(node.node_id, node.depth, node.summary, node.source_ids) for node in engine._summary_frontier_nodes()]
         status = {key: value for key, value in engine._last_threshold_full_sweep.items() if key != "duration_ms"}
         seen.append({"calls": list(events), "list": result, "rows": [tuple(row) for row in _rows(engine)], "summaries": nodes,
@@ -127,7 +132,7 @@ def test_prepared_merges_are_used_and_bring_the_pass_under_the_line(ready):
     engine, view, chain, events = ready(leaves=3)
     nodes = engine._summary_frontier_nodes()
     _seed(engine, nodes[:2])
-    _seed(engine, nodes[4:6])  # not the next one in line
+    _seed(engine, nodes[2:4])
     _compress(engine, view)
     assert events[:3] == ["promote"] * 3 and "condense" not in events
     assert leaf_prep.status()["published_merges"] == 2
@@ -150,10 +155,58 @@ def test_a_time_stop_keeps_its_own_reason(ready, monkeypatch, clock):
     assert leaf_prep.ready_chain(engine._store.db_path, "conv", _frontier(engine)) == chain[7:]
 
 
-@pytest.mark.parametrize("how", ["force", "topic"])
-def test_the_rule_is_for_automatic_compactions(ready, how):
+def test_a_compaction_with_a_topic_goes_on(ready):
     engine, view, chain, events = ready()
-    size = tokens.count_messages_tokens(view)
-    engine.compress(view, current_tokens=size, **({"force": True} if how == "force" else {"focus_topic": "the plan"}))
+    _compress(engine, view, focus_topic="the plan")
     assert "prepared_stop_line_tokens" not in engine._last_threshold_full_sweep
-    assert how == "force" or {"leaf", "condense"} & set(events)
+    assert {"leaf", "condense"} & set(events)
+
+
+@pytest.mark.parametrize(("target", "recall", "saved", "enough"), [
+    (10_000, 0, 0, True), (10_000, 1_001, 0, False), (10_000, 1_001, 1, True), (10_000, 0, -5_000, True),
+    (90_000, 40_000, 0, True),
+])
+def test_what_is_low_enough(ready, target, recall, saved, enough):
+    """The line is the low water, or the depth target when that is higher; what recall may add counts."""
+    engine, view, chain, events = ready()
+    engine._config.proactive_recall_enabled, engine._config.proactive_recall_budget_tokens = bool(recall), recall
+    line = leaf_prep.levels(engine.threshold_tokens, engine.context_length, engine._working_leaf_chunk_tokens(0))[1]
+    state = compaction._CompressionState(
+        promoted_leaves=1, prep_enabled=True, depth_target_tokens=target, estimated_active_tokens=int(line) - 1_000)
+    assert engine._prepared_work_is_enough(state, saved=saved) is enough
+    assert state.prep_stop_line == (max(line, target) if enough else 0)
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_summaries_stay_in_time_order_when_the_background_fails(sweep, provider, clock, seed):
+    """Any background call can fail, any number of times. After every compaction each depth reads from old to new."""
+    chance = random.Random(seed)
+    engine = sweep(leaves=64, **ON)
+    engine._config.summary_prefix_target_tokens = 2_500
+    engine._summary_circuit_breaker.failure_threshold = 1_000  # single failures, not a closed route
+    down = [False]
+
+    def answer(prompt):
+        if down[0] and chance.random() < 0.25:
+            raise RuntimeError("HTTP 503 upstream")
+        return ("piece " * 300 if prompt.count("alpha beta") > 60 else "merge " * 400) + SUMMARY
+
+    def first_leaf(node):
+        return node.node_id if node.source_type == "messages" else min(
+            first_leaf(engine._dag.get_node(source)) for source in node.source_ids)
+
+    provider.result, view = answer, _crossing_view(engine)
+    for turn in range(8):
+        down[0] = True
+        _turn_end(engine, view, tokens_now=tokens.count_messages_tokens(view))
+        down[0] = False
+        view = list(_compress(engine, view))
+        for depth in {node.depth for node in engine._summary_frontier_nodes()}:
+            order = [first_leaf(node) for node in engine._summary_frontier_nodes() if node.depth == depth]
+            assert order == sorted(order), (turn, depth)
+        clock.offset += 700
+        more = 0
+        while tokens.count_messages_tokens(view) <= engine.threshold_tokens:
+            more += 1
+            view += [{**row, "content": f"turn {turn}, message {more}: {row['content']}"} for row in _view(1)[1:]]
+    assert leaf_prep.status()["published_merges"] >= 5

@@ -4,12 +4,16 @@ import pytest
 
 from hermes_lcm import leaf_prep
 from hermes_lcm.dag import SummaryNode
-from hermes_lcm.escalation import SummarySpendGuard
-from tests.test_787_slice1_background_leaf_prep import _view
+from hermes_lcm.escalation import SummarySpendGuard, SweepBudgetExhausted
+from tests.test_787_slice1_background_leaf_prep import SUMMARY, _crossing_view, _turn_end, _view
+from tests.test_787_slice1_background_leaf_prep import _isolated as _isolated
+from tests.test_787_slice1_background_leaf_prep import provider as provider
 from tests.test_prepared_merges_pass_side import _seed
 from tests.test_prepared_merges_worker import (
     _add_nodes, _ids, _prepare_two_leaves, make_engine as make_engine, model as model, prep as prep, worker as worker,
 )
+from tests.test_promote_before_condensation import clock as clock
+from tests.test_promote_before_condensation import sweep as sweep
 
 
 @pytest.mark.parametrize(("ratio", "planned"), [(0.0, [(1, 2)]), (0.3, [(1, 2), (4, 5), (6, 7)])])
@@ -42,29 +46,61 @@ def test_the_worker_keeps_more_merges_with_a_depth_target(make_engine, worker, p
     assert prep.status()["dropped_merges"] == 0
 
 
-@pytest.mark.parametrize(("ratio", "limit", "merges"), [
-    (0.0, 8, 4), (0.3, 8, 7), (0.3, 12, 8), (0.0, 16, 8), (0.3, 16, 8), (0.3, 32, 16), (0.3, 2, 1), (0.3, 1, 0),
+@pytest.mark.parametrize(("first", "limit", "merges"), [
+    (False, 1, 0), (False, 8, 4), (False, 16, 8), (True, 1, 1), (True, 8, 8),
 ])
-def test_calls_that_merges_may_take(make_engine, ratio, limit, merges):
-    engine = make_engine(depth_target_ratio=ratio, background_leaf_prep_max_calls=limit)
+def test_calls_that_merges_may_take(first, limit, merges):
     guard = SummarySpendGuard(max_calls=limit)
     made = 0
-    while leaf_prep._merge_call_available(guard, engine._config) and guard.try_record_call():
+    while leaf_prep._merge_call_available(guard, first) and guard.try_record_call():
         made += 1
     assert made == merges
 
 
-@pytest.mark.parametrize(("ratio", "published"), [(0.0, 0), (0.3, 1)])
-def test_a_prepared_merge_behind_the_next_group_is_used(make_engine, model, ratio, published):
-    engine = make_engine(depth_target_ratio=ratio)
+@pytest.mark.parametrize(("ratio", "chunks", "first"), [(0.3, 8, True), (0.3, 3, False), (0.0, 8, False)])
+def test_merges_go_before_further_leaves_once_these_are_enough(sweep, provider, clock, ratio, chunks, first):
+    """At most eight calls in ten minutes: without this the leaves take all of them, at every turn."""
+    engine = sweep(leaves=chunks, background_merge_prep_enabled=True, depth_target_ratio=ratio)
+    view, asked = _crossing_view(engine), []
+    provider.result = lambda prompt: asked.append("leaf" if prompt.count("alpha beta") > 60 else "merge") or SUMMARY
+    _turn_end(engine, view, tokens_now=55_000)
+    assert asked == ["leaf"] * chunks
+    clock.offset += 700
+    asked.clear()
+    _turn_end(engine, view, tokens_now=55_000)
+    assert asked[0] == ("merge" if first else "leaf") and len(asked) == chunks
+
+
+def _take_prepared(engine, **options):
+    return engine._run_threshold_sweep_condensation(
+        target_tokens=1, pass_budget=0, deadline=float("inf"), cached_only=True, **options)
+
+
+@pytest.mark.parametrize(("options", "published"), [({}, 0), ({"any_depth": True}, 1)])
+def test_a_prepared_merge_of_deeper_summaries_is_used(make_engine, model, options, published):
+    engine = make_engine(depth_target_ratio=0.3)
     _add_nodes(engine, 2)
     _add_nodes(engine, 2, depth=1)
     nodes = engine._summary_frontier_nodes()
-    _seed(engine, nodes[2:])
-    passes, reason = engine._run_threshold_sweep_condensation(
-        target_tokens=1, pass_budget=0, deadline=float("inf"), cached_only=True)
-    assert (passes, reason, model) == (published, "no_prepared_merge", [])
-    assert [node.depth for node in engine._summary_frontier_nodes()] == ([0, 0, 2] if published else [0, 0, 1, 1])
+    _seed(engine, [node for node in nodes if node.depth == 1])
+    assert _take_prepared(engine, **options) == (published, "no_prepared_merge") and model == []
+    assert sorted(node.depth for node in engine._summary_frontier_nodes()) == ([0, 0, 2] if published else [0, 0, 1, 1])
+
+
+def test_a_later_prepared_merge_never_overtakes_an_older_group(make_engine, model, prep):
+    """The prompt shows summaries by the time they were stored: 3-4 merged before 1-2 would stand in front of it for good."""
+    engine = make_engine(depth_target_ratio=0.3)
+    _add_nodes(engine, 6)
+    nodes = engine._summary_frontier_nodes()
+    _seed(engine, nodes[2:4])
+    assert _take_prepared(engine, any_depth=True) == (0, "no_prepared_merge")
+    assert prep.status()["cached_merges"] == 1  # kept for the time after the older group
+    with pytest.raises(SweepBudgetExhausted):  # the same check where a merge is stored
+        engine._condense_summary_nodes(nodes[2:4], admit_uncached=lambda: "no_prepared_merge")
+    _seed(engine, nodes[:2])
+    assert _take_prepared(engine, any_depth=True) == (2, "no_prepared_merge") and model == []
+    merged = [node.source_ids for node in engine._summary_frontier_nodes() if node.depth == 1]
+    assert merged == [list(_ids(nodes[:2])), list(_ids(nodes[2:4]))]
 
 
 @pytest.mark.parametrize("change", ["text", "route", "gone"])
@@ -72,11 +108,10 @@ def test_a_prepared_merge_that_no_longer_fits_is_dropped(make_engine, model, pre
     engine = make_engine(depth_target_ratio=0.3)
     _add_nodes(engine, 2)
     _add_nodes(engine, 2, depth=1)
-    nodes = engine._summary_frontier_nodes()
-    _seed(engine, nodes[2:], **{"text": {"source_digest": "other"}, "route": {"route_fingerprint": "other"}, "gone": {}}[change])
+    deeper = [node for node in engine._summary_frontier_nodes() if node.depth == 1]
+    _seed(engine, deeper, **{"text": {"source_digest": "other"}, "route": {"route_fingerprint": "other"}, "gone": {}}[change])
     if change == "gone":
         engine._dag.add_node(SummaryNode(session_id=engine._session_id, depth=2, summary="merged elsewhere", token_count=1500,
-                                         source_ids=list(_ids(nodes[2:])), source_type="nodes", created_at=9.0))
-    assert engine._run_threshold_sweep_condensation(
-        target_tokens=1, pass_budget=0, deadline=float("inf"), cached_only=True) == (0, "no_prepared_merge")
+                                         source_ids=list(_ids(deeper)), source_type="nodes", created_at=9.0))
+    assert _take_prepared(engine, any_depth=True) == (0, "no_prepared_merge")
     assert prep.status()["cached_merges"] == 0 and prep.status()["dropped_merges"] == 1 and model == []
