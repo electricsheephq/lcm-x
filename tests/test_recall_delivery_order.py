@@ -11,10 +11,10 @@ import pytest
 
 from hermes_lcm import config, recall_delivery, tools
 from hermes_lcm.engine import LCMEngine
-from tests import test_lcm_recall, test_recall_session_delivery
+from tests import test_lcm_recall, test_recall_session_anchor
 
 recall_engine = test_lcm_recall.recall_engine
-internal_recall = test_recall_session_delivery.internal_recall
+internal_recall = test_recall_session_anchor.internal_recall
 
 
 @pytest.fixture
@@ -206,18 +206,6 @@ def test_tools_config_and_internal_override(ranked_engine, detail):
     timed = json.loads(tools.lcm_recall(args, engine=e))
     assert [h["store_id"] for h in timed["hits"]] == [ids[1], ids[2], ids[0]]
     assert tools.lcm_recall(args, engine=e, delivery_order="score") == unset
-
-
-def test_session_delivery_ignores_time(ranked_engine, monkeypatch):
-    e, _ = ranked_engine
-    from hermes_lcm import tokens
-    monkeypatch.setattr(tokens, "_get_encoder", lambda: None)
-    e._config.recall_delivery_unit = "session"
-    args = {"query": "needle"}
-    before = tools.lcm_recall(args, engine=e)
-    e._config.recall_delivery_order = "time"
-    assert tools.lcm_recall(args, engine=e) == before
-    assert "delivery_order" not in json.loads(before)["provenance"]
 
 
 @pytest.mark.parametrize("consumer", ["pack", "proposal", "auto", "requirements", "adaptive", "baseline"])

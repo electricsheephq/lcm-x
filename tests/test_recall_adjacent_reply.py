@@ -11,10 +11,10 @@ import pytest
 
 from hermes_lcm import config, recall_delivery, schemas, tools
 from hermes_lcm.engine import LCMEngine
-from tests import test_lcm_recall, test_recall_session_delivery
+from tests import test_lcm_recall, test_recall_session_anchor
 
 recall_engine = test_lcm_recall.recall_engine
-internal_recall = test_recall_session_delivery.internal_recall
+internal_recall = test_recall_session_anchor.internal_recall
 
 
 def ids(payload):
@@ -209,18 +209,6 @@ def test_failure_provenance_no_ranking_change(ranked, monkeypatch, error, reason
     assert ids(payload) == hits
     assert payload["provenance"]["adjacent_reply_unavailable"] == reason
     assert "adjacent_reply" not in payload["provenance"]
-
-
-def test_session_delivery_is_byte_identical(ranked, monkeypatch):
-    e, _, _ = ranked
-    from hermes_lcm import tokens
-    monkeypatch.setattr(tokens, "_get_encoder", lambda: None)
-    e._config.recall_delivery_unit = "session"
-    e._config.recall_adjacent_reply = False
-    before = invoke(e)
-    e._config.recall_adjacent_reply = True
-    monkeypatch.setattr(tools, "_lcm_recall_next_row", Mock(side_effect=AssertionError("read")))
-    assert invoke(e) == before
 
 
 @pytest.mark.parametrize("detail", ["snippets", "answer_ready"])

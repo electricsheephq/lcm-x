@@ -361,17 +361,6 @@ def test_non_ascii_windows_fit_serialized_response_cap(delivery_order):
     assert "response_cap_truncated" not in json.loads(off)
 
 
-@pytest.mark.parametrize("detail", ["snippets", "answer_ready"])
-def test_session_delivery_ignores_windows(ranked, monkeypatch, detail):
-    e, _ = ranked
-    args = {"query": "ANSWER_TOKEN", "limit": 3, "detail": detail}
-    off = tools.lcm_recall(args, engine=e, delivery_unit="session", snippet_window_hits=0)
-    read = Mock(side_effect=AssertionError("session delivery must bypass windows"))
-    monkeypatch.setattr(tools, "_lcm_recall_snippet_windows", read)
-    assert tools.lcm_recall(args, engine=e, delivery_unit="session", snippet_window_hits=5) == off
-    read.assert_not_called()
-
-
 @pytest.mark.parametrize("raw,expected,source", [
     (None, 0, "default"), ("", 0, "default"), ("   ", 0, "default"),
     ("5", 5, "env:LCM_RECALL_SNIPPET_WINDOW_HITS"), ("bad", 0, "default"),

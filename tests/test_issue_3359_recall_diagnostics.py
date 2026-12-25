@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hermes_lcm import command, evidence_compiler, evidence_pack, recall_session, tokens, tools, vector_store
+from hermes_lcm import command, evidence_compiler, evidence_pack, tools, vector_store
 from hermes_lcm.__init__ import _make_wrapped_handler, _preanswer_recall
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.vector_store import KNNResult, VectorStore
@@ -326,29 +326,6 @@ def test_vector_hydration_interruption_does_not_count_as_scan_cut(timed_recall, 
     assert result["provenance"]["coverage"]["summary"] == "none"
     assert "timeout" not in result
     assert "elapsed_ms" not in result["provenance"]
-
-
-@pytest.mark.parametrize("cut", ["fts", "session"])
-def test_cut_session_timing_is_in_final_size(timed_recall, monkeypatch, cut):
-    engine, clock = timed_recall
-    engine._config.recall_delivery_unit = "session"
-    monkeypatch.setattr(tokens, "_get_encoder", lambda: None)
-    if cut == "fts":
-        _cap_fts(monkeypatch, clock)
-    else:
-        deliver = recall_session.deliver_session
-
-        def expire(*args, deadline, **kwargs):
-            clock[0] = deadline
-            return deliver(*args, deadline=deadline, **kwargs)
-
-        monkeypatch.setattr(recall_session, "deliver_session", expire)
-    raw = tools.lcm_recall({"query": QUERY}, engine=engine)
-    provenance = json.loads(raw)["provenance"]
-    _assert_timing(provenance["elapsed_ms"])
-    delivery = provenance["delivery"]
-    assert delivery["response_chars"] == len(raw) <= recall_session.CHAR_BUDGET
-    assert delivery["response_tokens"] == tokens._fallback_token_estimate(raw) <= recall_session.TOKEN_BUDGET
 
 
 @pytest.fixture

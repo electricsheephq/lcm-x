@@ -99,14 +99,6 @@ def test_delivery_count_after_fitting(ranked, monkeypatch, guidance):
     assert fitted['provenance']['session_floor'] == dict(requested=3, achieved=3, promoted=2, delivered=2)
 
 
-def test_session_delivery_refreshes_floor(ranked):
-    e, _, _ = ranked
-    result = json.loads(tools.lcm_recall({'query': 'needle', 'limit': 3, 'min_sessions': 3}, engine=e,
-                                       delivery_unit='session'))
-    sessions = {h['session_id'] for h in result['hits']}
-    assert result['provenance']['session_floor']['delivered'] == len(sessions) == 3
-
-
 def test_floor_never_replaces_first_occurrence_when_repeat_is_protected():
     ordered = entries(['A', 'B', 'A', 'C', 'D'])
     result, info = tools._lcm_recall_session_floor(
@@ -133,8 +125,7 @@ def test_an_invalid_argument_counts_as_none(ranked, value, via_keyword):
     assert e._store.connection.total_changes == changes
 
 
-@pytest.mark.parametrize('delivery_unit', ['hits', 'session'])
-def test_real_anchor_receipt_after_floor(recall_engine, monkeypatch, delivery_unit):
+def test_real_anchor_receipt_after_floor(recall_engine, monkeypatch):
     from hermes_lcm import tokens
 
     e = recall_engine
@@ -168,7 +159,7 @@ def test_real_anchor_receipt_after_floor(recall_engine, monkeypatch, delivery_un
         return sorted(ordered, key=lambda entry: entry['hit']['store_id']), names, weights
 
     monkeypatch.setattr(tools, 'fuse_candidates', fuse)
-    # Keep the real anchor, floor and both delivery implementations.
+    # Keep the real anchor, floor and delivery.
     captured = []
     original_delivery = recall_delivery.deliver_recall
 
@@ -179,7 +170,7 @@ def test_real_anchor_receipt_after_floor(recall_engine, monkeypatch, delivery_un
     monkeypatch.setattr(recall_delivery, 'deliver_recall', deliver)
     changes = e._store.connection.total_changes
     result = json.loads(tools.lcm_recall(
-        {'query': 'needle', 'limit': 4, 'min_sessions': 4}, engine=e, delivery_unit=delivery_unit))
+        {'query': 'needle', 'limit': 4, 'min_sessions': 4}, engine=e))
     assert result['provenance']['arms_run'] == ['fts', 'summary']
     assert 7 in [hit['store_id'] for hit in result['hits']]
     assert result['provenance']['fts_anchor']['delivered'] is True

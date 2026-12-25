@@ -159,12 +159,10 @@ def test_lcm_recall_shows_the_answer_and_changes_nothing_else(engine, monkeypatc
 @pytest.mark.parametrize("args", [
     {"detail": "answer_ready"},
     {"detail": "answer_ready", "strict": False},
-    {"unit": "session"},
-], ids=["answer-ready", "answer-ready-with-summaries", "sessions"])
+], ids=["answer-ready", "answer-ready-with-summaries"])
 def test_the_other_forms_are_as_before(engine, monkeypatch, args):
     args = dict(args)
     engine._config.recall_reference_strict = args.pop("strict", True)
-    engine._config.recall_delivery_unit = args.pop("unit", "hits")
     now = ask(engine, monkeypatch, **args)
     as_before(monkeypatch)
     assert now["hits"] and now == ask(engine, monkeypatch, **args)

@@ -5954,7 +5954,6 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     )
     timing.arms = arm_order
     timing.timeout = timed_out
-    delivery_unit = kwargs.get("delivery_unit", getattr(engine._config, "recall_delivery_unit", "hits"))
     delivery_order = kwargs.get("delivery_order", getattr(engine._config, "recall_delivery_order", "score"))
     adjacent_reply = kwargs.get("adjacent_reply", getattr(engine._config, "recall_adjacent_reply", False))
     identity_rows = duplicate_identity_rows(engine, ordered, deadline=deadline)
@@ -5996,7 +5995,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     # -- Optional adjacent replies (default OFF), before the FTS anchor so the
     #    #950 anchor guarantee still holds over the final window. --
     adjacent_pairs, adjacent_unavailable = [], None
-    if delivery_unit != "session" and adjacent_reply:
+    if adjacent_reply:
         ordered, adjacent_pairs, adjacent_unavailable = _lcm_recall_adjacent_reply(
             engine, ordered, identity_rows, limit=limit, deadline=deadline,
             excluded=excluded_session_ids, allowed=candidate_session_ids,
@@ -6014,7 +6013,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     #    Answer mode, the session floor and extra entries choose messages by what is already
     #    shown (a summary counts for its chat and its first source message), so there a swap could cost one. --
     extra_n = _recall_extra_entries(kwargs.get("extra_entries", getattr(engine._config, "recall_extra_entries", 0)))
-    if (detail == "snippets" and delivery_unit == "hits" and not (min_sessions or extra_n)
+    if (detail == "snippets" and not (min_sessions or extra_n)
             and kwargs.get("fts_anchor", True)):
         ordered = swap_in_best_summary(ordered, arm_hits, limit)
     anchor_index = (fts_anchor_info["position"] - 1 if fts_anchor_info["fired"] else
@@ -6035,18 +6034,6 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         if kwargs.get("summary_event_time", getattr(engine._config, "recall_summary_event_time", False))
         else None
     )
-    session_delivery = None
-    if delivery_unit == "session":
-        from .recall_session import deliver_session
-        session_delivery = partial(
-            deliver_session, engine=engine, deadline=deadline, excluded=excluded_session_ids,
-            allowed=candidate_session_ids, seen_refs=seen_refs, delta_requested=delta_requested,
-            event_time_fields=_lcm_recall_event_time,
-            stored_date=_lcm_recall_stored_date if dispatch_timings is not None else None,
-            occurrence=include_occurrence_time,
-            summary_leads=summary_leads, elapsed_for_answer=timing.for_answer,
-            **({"summary_event_time": read_summary_event_time} if read_summary_event_time else {}),
-        )
     result = recall_delivery.deliver_recall(
         ordered,
         query=query,
@@ -6095,7 +6082,6 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             engine._store.get(store_id),
         ),
         rerank_enabled=lambda: bool(getattr(engine._config, "rerank_enabled", False)),
-        session_delivery=session_delivery,
         adjacent_reply=adjacent_pairs,
         adjacent_reply_unavailable=adjacent_unavailable,
         extra_entries=extra_n,
@@ -6108,8 +6094,6 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         **({"incomplete": incomplete} if incomplete else {}),
         **({"read_summary_event_time": read_summary_event_time} if read_summary_event_time else {}),
     )
-    if delivery_unit == "session":
-        return result
     if dispatch_timings is not None:
         result = _lcm_recall_with_stored_dates(result, ensure_ascii=detail == "snippets")
     return result
@@ -6769,7 +6753,7 @@ def _lcm_status_config(engine) -> dict[str, Any]:
         "fresh_tail_count": engine._config.fresh_tail_count,
         "fresh_tail_max_tokens": engine._config.fresh_tail_max_tokens,
         "leaf_chunk_tokens": engine._config.leaf_chunk_tokens,
-        "recall_delivery_unit": getattr(engine._config, "recall_delivery_unit", "hits"),
+        "recall_delivery_unit": "hits",
         "leaf_target_ratio": getattr(
             engine._config, "leaf_target_ratio", LCMConfig.leaf_target_ratio
         ),

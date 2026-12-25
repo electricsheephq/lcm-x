@@ -8,7 +8,7 @@ import pytest
 
 from hermes_lcm import schemas, tools
 from hermes_lcm.config import LCMConfig
-from tests import test_lcm_recall, test_recall_session_delivery
+from tests import test_lcm_recall
 
 recall_engine = test_lcm_recall.recall_engine
 
@@ -297,7 +297,26 @@ def test_guidance_selector_is_import_free_and_preserves_inputs():
                    for n in ast.walk(ast.parse(Path(schemas.__file__).read_text())))
 
 
-internal_recall = test_recall_session_delivery.internal_recall
+@pytest.fixture
+def internal_recall(recall_engine, monkeypatch):
+    import importlib.util
+    from pathlib import Path
+    from hermes_lcm.engine import LCMEngine
+    e = recall_engine
+    e._config.embeddings_enabled = False
+    for text in ("needle", "unrelated neighbor must not enter internal evidence"):
+        e._store.append("one", {"role": "user", "content": text})
+    monkeypatch.setattr(tools.time, "time", lambda: 1700000000)
+    monkeypatch.setattr(e, "_disabled_tool_names", lambda: set(), raising=False)
+    monkeypatch.setattr(e, "handle_tool_call", lambda *a, **kw:
+        LCMEngine.handle_tool_call(e, *a, **kw), raising=False)
+    spec = importlib.util.spec_from_file_location(
+        "hermes_lcm.fix4_plugin", Path(__file__).parents[1] / "__init__.py")
+    plugin = importlib.util.module_from_spec(spec)
+    plugin.__package__ = "hermes_lcm"
+    spec.loader.exec_module(plugin)
+    return e, plugin
+
 
 @pytest.mark.parametrize("consumer", ["pack", "proposal", "auto", "requirements", "adaptive"])
 def test_internal_evidence_ignores_guidance(internal_recall, monkeypatch, consumer):
@@ -326,7 +345,6 @@ def test_internal_evidence_ignores_guidance(internal_recall, monkeypatch, consum
             return tools.lcm_evidence_pack({}, engine=e)
         return json.loads(tools.lcm_compile_evidence(
             {"question": "needle", "mode": consumer}, engine=e))
-    e._config.recall_delivery_unit = "hits"
     expected = invoke()
     assert len(json.loads(expected["context"])["hits"]) == 1
     e._config.recall_guidance = "v2"

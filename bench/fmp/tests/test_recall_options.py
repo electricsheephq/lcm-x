@@ -104,13 +104,11 @@ def test_recall_option_refused_before_stores_or_backends(cli, option):
 
 @pytest.mark.parametrize("mode", ["single", "agentic"])
 def test_recall_option_answer_and_mcp(cli, tmp_path, mode):
-    args = cli.args("answer", "--delivery", mode, *OPTION, "--delivery-unit", "session")
+    args = cli.args("answer", "--delivery", mode, *OPTION)
     run.execute(args)
     config, offered, raw = cli.seen[0]
     assert config.recall_scan_max_rows == 2
-    assert config.recall_delivery_unit == "session"
-    assert "Session delivery" in next(s["function"]["description"] for s in offered
-                                      if s["function"]["name"] == "lcm_recall")
+    assert "lcm_recall" in {s["function"]["name"] for s in offered}
     assert json.loads(raw)["rows"] == 2
     spec = run.server_spec(args, "dataset", cli.question)
     expected = {"recall_scan_max_rows": 2}

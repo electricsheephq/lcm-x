@@ -5,7 +5,7 @@ Cell table (the per-caller settings are part of the public consumer contract):
 Family              Tool (unit / detail / include / route)     Delta   As-of   Proactive
 none                hits / snippets / all / FTS                FTS     LIKE    FTS
 same-session        hits / answer_ready / verbatim / LIKE      LIKE    FTS     LIKE
-three-sessions      sessions / snippets / all / FTS            FTS     FTS     FTS
+three-sessions      (consumers only)                           FTS     FTS     FTS
 current-history     hits / snippets / all / LIKE                LIKE    LIKE    FTS
 mixed-stamps        hits / answer_ready / verbatim / FTS       FTS     LIKE    LIKE
 event-order         hits / answer_ready / all / FTS            FTS     FTS*    FTS
@@ -55,7 +55,6 @@ class Cell:
     caller: str
     family: str
     route: str
-    unit: str = "hits"
     detail: str = "answer_ready"
     include: str = "verbatim"
     adjacent: bool = False
@@ -69,7 +68,6 @@ class Cell:
 TOOL_CELLS = (
     Cell("tool", "none", "FTS", detail="snippets", include="all"),
     Cell("tool", "same-session", "LIKE"),
-    Cell("tool", "three-sessions", "FTS", "sessions", "snippets", "all"),
     Cell("tool", "current-history", "LIKE", detail="snippets", include="all"),
     Cell("tool", "mixed-stamps", "FTS"),
     Cell("tool", "event-order", "FTS", include="all"),
@@ -320,7 +318,7 @@ def _drive_evidence(engine, cell, rows, copy_ids, keyword):
     if cell.caller == "as-of":
         recall = json.loads(tools.lcm_recall({
             **_recall_args(cell, keyword), "seen_refs": [],
-        }, engine=engine, delivery_unit="hits", delivery_order="score"))
+        }, engine=engine))
         args = {
             "question": "What did I currently know about the plan?",
             "question_date": AS_OF,
@@ -371,7 +369,6 @@ def observe(cell, path, mode="off"):
         embeddings_enabled=cell.caller == "proactive" or cell.family in {"three-chunked", "summary-sources"},
         embedding_provider="mock", embedding_model="mock-model", embedding_query_timeout_s=2.0,
         proactive_recall_enabled=cell.caller == "proactive", proactive_recall_min_score=0.001,
-        recall_delivery_unit="session" if cell.unit == "sessions" else "hits",
         recall_adjacent_reply=cell.adjacent, fresh_tail_count=2, leaf_chunk_tokens=300,
         temporal_rollups_enabled=False,
     )

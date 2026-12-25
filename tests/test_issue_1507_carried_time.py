@@ -60,7 +60,7 @@ def source(request, tmp_path):
         assert _hashes(engine._store) == before
 
 
-@pytest.mark.parametrize("mode", ["snippets", "answer_ready", "non-strict", "unhydrated", "session"])
+@pytest.mark.parametrize("mode", ["snippets", "answer_ready", "non-strict", "unhydrated"])
 def test_recall_discloses_without_rewriting(source, monkeypatch, mode):
     engine, row, uncertain = source
     if mode == "non-strict":
@@ -71,8 +71,7 @@ def test_recall_discloses_without_rewriting(source, monkeypatch, mode):
     args = dict(query="uncertaintyprobe", include="verbatim", limit=1,
                 detail="snippets" if mode == "snippets" else "answer_ready",
                 include_occurrence_time=mode != "snippets")
-    payload = json.loads(tools.lcm_recall(args, engine=engine,
-                         delivery_unit="session" if mode == "session" else "hits"))
+    payload = json.loads(tools.lcm_recall(args, engine=engine))
     (hit,) = [hit for hit in payload["hits"] if hit["store_id"] == row["store_id"]]
     assert hit.get("time_uncertain") == ("carried" if uncertain else None)
     assert hit["event_time"] == ("2024-03-21T12:00:00Z" if not uncertain else "2024-03-20T12:00:00Z")

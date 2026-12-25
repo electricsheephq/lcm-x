@@ -612,26 +612,20 @@ def test_11_unknown_keys_and_inventory(tmp_path, corpus, clients):
         body = plain.body(tool, **args)
         paths.update(key_paths(body))
     # Profile modes run on the source fixture, never by adding a .env to a generation.
-    for unit in ('hits', 'session'):
-        for guidance in ('v1', 'v2'):
-            for strict in ('true', 'false'):
-                (sources[0] / '.env').write_text(
-                    'LCM_EMBEDDINGS_ENABLED=false\n'
-                    f'LCM_RECALL_DELIVERY_UNIT={unit}\nLCM_RECALL_GUIDANCE={guidance}\n'
-                    f'LCM_RECALL_REFERENCE_STRICT={strict}\nLCM_RECALL_SESSION_HINTS=true\n'
-                    'LCM_RECALL_ADJACENT_REPLY=true\nLCM_RECALL_SNIPPET_WINDOW_HITS=2\n'
-                    'LCM_RECALL_LATER_STATEMENTS=2\nLCM_RECALL_EXTRA_ENTRIES=1\n'
-                    'LCM_RECALL_SUMMARY_EVENT_TIME=true\n')
-                profile = clients(tmp_path, sources[0], stock=True)
-                for detail in ('snippets', 'answer_ready'):
-                    answer = profile.body('lcm_recall', query='marker', detail=detail, seen_refs=[])
-                    assert 'hits' in answer, answer
-                    paths.update(key_paths(answer))
-                    rebuilt = cr.rebuild(answer, PREFIX)
-                    list(scan(rebuilt))
-                    if unit == 'session':
-                        assert rebuilt['provenance']['delivery']['sessions']
-                profile.close()
+    for guidance in ('v1', 'v2'):
+        for strict in ('true', 'false'):
+            (sources[0] / '.env').write_text(
+                'LCM_EMBEDDINGS_ENABLED=false\n'
+                f'LCM_RECALL_GUIDANCE={guidance}\nLCM_RECALL_REFERENCE_STRICT={strict}\n'
+                'LCM_RECALL_SUMMARY_EVENT_TIME=true\n')
+            profile = clients(tmp_path, sources[0], stock=True)
+            for detail in ('snippets', 'answer_ready'):
+                answer = profile.body('lcm_recall', query='marker', detail=detail, seen_refs=[])
+                assert 'hits' in answer, answer
+                paths.update(key_paths(answer))
+                rebuilt = cr.rebuild(answer, PREFIX)
+                list(scan(rebuilt))
+            profile.close()
     print('INVENTORY_PATHS=' + json.dumps(sorted('.'.join(path) for path in paths)))
     temporal_dropped = {'reason', 'session_date', 'policy_version', 'support', 'quote',
                         'anchor_source', 'observation_is_not_occurrence'}
@@ -1559,7 +1553,7 @@ R13_HIDDEN = 'hiddensess'
 R13_QUERY = 'quokkaswirl'
 
 
-def r13_world(tmp_path, corpus, clients, mode='hits', nodes=False, conversation=False):
+def r13_world(tmp_path, corpus, clients, nodes=False, conversation=False):
     """S1-S4: never-held and locally deleted replicas beside the forgotten one."""
     local, sources = corpus
     source = sources[0]
@@ -1599,9 +1593,6 @@ def r13_world(tmp_path, corpus, clients, mode='hits', nodes=False, conversation=
     forget(local, R13_HIDDEN)
     assert R13_HIDDEN in forgotten_ids(local)
     generations['merger'] = copy_generation(source, local, COPIES[0])
-    if mode == 'session':
-        for generation in generations.values():
-            (view_folder(generation) / '.env').write_text('LCM_RECALL_DELIVERY_UNIT=session\n')
     readers = {}
     for label, home in homes.items():
         base = tmp_path if label == 'merger' else tmp_path / label
@@ -1645,9 +1636,9 @@ def r13_same(actual, expected):
     assert len(got) == len(want) and all(abs(a - b) <= 1e-4 for a, b in zip(got, want)), (got, want)
 
 
-@pytest.mark.parametrize('mode', ['hits', 'session', 'answer_ready', 'grep'])
+@pytest.mark.parametrize('mode', ['hits', 'answer_ready', 'grep'])
 def test_r13_forgotten_excluded_at_query_time(tmp_path, corpus, clients, mode):
-    world = r13_world(tmp_path, corpus, clients, mode)
+    world = r13_world(tmp_path, corpus, clients)
     tool = 'lcm_grep' if mode == 'grep' else 'lcm_recall'
     if mode == 'grep':
         ref = next((world.gen / 'lcm-large-outputs').iterdir()).name
