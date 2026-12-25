@@ -218,6 +218,15 @@ def test_an_own_answer_that_found_nothing_costs_no_message_its_place(engine, sor
     ("spare key", {"names_searched": ["Ann"], "sessions": [{"snippets": ["the >>>spare<<< key"]}]}, True),
     ("cat dog", {"query": "cat dog", "results": [{"snippet": "concatenate dog"}]}, False),
     ("cat dog", {"query": "cat dog", "results": [{"snippet": "a dog\nCat"}]}, True),
+    ("session limit", {"query": "session limit", "session_scope": "current", "results": [], "limit": 10}, False),  # only names
+    ("session limit", {"limit": 10, "results": [{"session_id": "s1", "snippet": "a new session"}]}, False),
+    ("session limit", {"limit": 10, "results": [{"session_id": "s1", "snippet": "session: the limit is 5"}]}, True),
+    ("archive retention", {"limit": 10, "results": [{"snippet": 'Choose "Archive": retention is 30 days.'}]}, True),
+    ("max_tokens 4096", {"limit": 10, "results": [{"snippet": '{"temperature": 0.7, "max_tokens": 4096}'}]}, True),
+    ("max_tokens 4096", {"query": '{"max_tokens":4096}', "results": [{"snippet": 'we set {"max_tokens":4096}'}]}, True),
+    ("max_tokens 4096", {"prompt": '{"max_tokens":4096}', "results": [{"snippet": 'we set {"max_tokens":4096}'}]}, True),
+    ("max_tokens 4096", {"query": '{"max_tokens":4096}', "results": [{"snippet": "nothing of that"}]}, False),
+    ("archive limit", {"limit": 10, "results": [{"snippet": 'Choose "Archive": retention is 30 days.'}]}, False),
     ("invoices dog", {"query": "invoices dog", "results": [{"snippet": "one invoice of the dog"}]}, True),
     ("invo* dog", {"query": "invo* dog", "results": [{"snippet": "one invoice of the dog"}]}, True),
     ("organiz* shed", {"query": "organiz* shed", "results": [{"snippet": "the organization of the shed"}]}, True),
@@ -228,8 +237,25 @@ def test_an_own_answer_that_found_nothing_costs_no_message_its_place(engine, sor
 ])
 def test_an_own_answer_found_the_words_only_when_its_hits_hold_them_as_words(query, answer, found):
     text = json.dumps(answer)
-    for content in (text, json.dumps({"result": text})):  # as Hermes stores it, and as an MCP client wraps it
+    wrapped = json.dumps({"result": text})  # as an MCP client wraps it
+    for content in (text, wrapped, f"<note>\n{wrapped}\n</note>", text[:-1], wrapped[:-2]):  # the last two are cut off
         assert tools._found_every_word(content, agent_grep_operands(query)[2]) is found, content
+
+
+def test_an_empty_answer_whose_field_names_match_costs_no_message_its_place(engine):
+    engine.on_session_start("now", conversation_id="now", context_length=200_000)
+    talk(engine, ["Something else."], ["session limit"], ("lcm_grep",))
+    messages = engine._store.append_batch("now", [{"role": "user", "content": f"The session number {n} went well."} for n in range(10)])
+    assert {hit["store_id"] for hit in ask(engine, "lcm_grep", "session limit")} == set(messages)
+
+
+def test_a_word_in_quotes_in_an_earlier_answer_keeps_its_place(engine):
+    engine.on_session_start("now", conversation_id="now", context_length=200_000)
+    shown = json.dumps({"query": "x", "limit": 10, "results": [{"snippet": 'Choose "Archive": retention is 30 days.'}]})
+    own = engine._store.append("now", {"role": "tool", "tool_name": "lcm_grep", "tool_call_id": "c1", "content": shown})
+    engine._store.append_batch("now", [{"role": "user", "content": f"retention number {n}"} for n in range(2)])
+    hits = ask(engine, "lcm_grep", "archive retention", sort="recency", limit=2)
+    assert len(hits) == 2 and hits[-1]["store_id"] == own
 
 
 def test_an_own_answer_that_cannot_be_checked_has_not_found_the_words(monkeypatch):

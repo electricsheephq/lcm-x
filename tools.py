@@ -122,8 +122,8 @@ from .retrieval_core import (
 )
 from .search_query import (
     AGE_DECAY_RATE, LIKE_TERM_LIMIT, build_recall_or_query, contains_emoji, is_identifier_shaped_query,
-    extract_quoted_phrases, normalize_search_sort, recall_content_terms,
-    requires_like_fallback, agent_grep_operands,
+    extract_quoted_phrases, extract_search_terms, normalize_search_sort, recall_content_terms,
+    requires_like_fallback, sanitize_like_query, agent_grep_operands,
 )
 from .sidecar_ingest import sidecar_session_id
 from .head_copy import _head_copy_candidate, exclude_head_copies, known_head_copies_in_rows, known_head_copy_ids
@@ -189,6 +189,12 @@ def _combined_result_sort_key(result: dict[str, Any], sort: str) -> tuple:
 def _found_every_word(answer: str, operands: list[str]) -> bool:
     """Whether an own answer holds the words, or other forms of them, in what it found, not only in the question it repeats."""
     found = re.sub(r'(?:query|prompt)\\*": \\*".*?\\*"[,}]|names_searched\\*": \[.*?\\*"\]|>>>|<<<', "", answer)
+    if start := re.match(r'[^{]*\{\s*"(?:(?:query|prompt)"|\w+":\s*(?:"\{\s*(\\+)")?)', answer):
+        # The names of the answer's own fields (session_id, limit) are no find. Inside a wrapper ({"result": "{...}"}) they have
+        # a backslash; a word in quotes in the text that was found always has more of them. An answer with another start is left as it is.
+        # A question that is JSON itself ({"query": "{...}"}) is no wrapper.
+        level = re.escape(start[1] or "")
+        found = re.sub(rf'(?<!\\){level}"\w+{level}":', " ", found)
     found += " " + re.sub(r"\\+[nrt]", " ", found)  # inside JSON a line break would become part of the next word
     with suppress(sqlite3.Error, UnicodeError), closing(sqlite3.connect(":memory:")) as scratch:
         for table, rule in (("typed", "unicode61"), ("forms", "porter unicode61")):
@@ -2801,6 +2807,9 @@ def _lcm_grep_semantic(
             vector_store_cls=_engine_vector_store_cls(engine),
         )
 
+    # Like lcm_recall: while the local index is built, the scan covers every vector there is, not every summary.
+    behind = (_recall_catchup_reason(engine, provider, "summary")
+              if embedding_provider_id(provider.provider_id) == "fastembed" else None)
     try:
         knn_results = _run_within_deadline(
             _run_knn,
@@ -2835,6 +2844,8 @@ def _lcm_grep_semantic(
                 f"summaries in {scope} have no vectors yet (run /lcm embed backfill --apply); "
                 "these are full-text matches"
             )
+    if behind:
+        return degraded(behind)
     if coverage == "none":
         return degraded("semantic vectors are unavailable (coverage=none)")
     if not ranked_rows:
@@ -3134,13 +3145,20 @@ def _lcm_grep_add_saved_outputs(payload: dict[str, Any], args: dict[str, Any], *
     question itself, nor does an earlier answer of these tools, because it repeats the question. ``payload`` comes
     back unchanged when a message was found or there was nothing to search."""
     engine = _require_engine(kwargs)
+    query = _coerce_query_arg(args.get("query"))
+    # Chinese, Japanese, Korean and emoji: this search also finds messages that hold only one of its terms.
+    any_term = requires_like_fallback(query) and not re.search(r"\b(?:OR|NOT)\b", re.sub(r'"[^"]*"', " ", query))
+    needed = [term.casefold() for term in extract_search_terms(sanitize_like_query(query))] if any_term else []
 
     def is_evidence(hit: dict[str, Any]) -> bool:
         if hit.get("type") != "message" or hit.get("from_current_session"):
             return False
-        if hit.get("role") != "tool":
+        if hit.get("role") != "tool" and not needed:
             return True
         row = engine._store.get(hit.get("store_id")) or {}
+        text = str(row.get("content") or "").casefold()
+        if any(word not in text for word in needed):
+            return False
         return not is_own_answer({"tool_name": row.get("tool_name")})  # an opened saved output ends no search either
 
     messages = payload.get("results")
@@ -6518,6 +6536,32 @@ def _lcm_store_has_live_chunk_vectors(conn: sqlite3.Connection) -> bool:
         return False
 
 
+def _kept_local_model(engine: "LCMEngine") -> str:
+    """Why the store goes on with another local model than this process's, and what helps; empty when it does not."""
+    from . import command
+    from .embedding_maintenance import _other_local_model, local_model_was_active
+
+    config = engine._config
+    try:
+        with closing(command._embedding_read_connection(engine._store.db_path)) as conn:
+            other = _other_local_model(config, command._embedding_current_profile(conn), command._chunk_current_profile(conn))
+    except Exception:  # noqa: BLE001 - the readiness line reports an unreadable store
+        return ""
+    if not other:
+        return ""
+    if not str(config.embedding_model or "").strip():
+        # The model alone would switch search by meaning off: it never selects a provider.
+        small = " and LCM_EMBEDDINGS_ENABLED=true (2 or fewer processors)" if default_semantic_cpu_limited(config) else ""
+        return (f"the store's vectors are from the local model {other}, and this process names no model, so they stay and are "
+                f"not used here; set LCM_EMBEDDING_PROVIDER=fastembed and LCM_EMBEDDING_MODEL={other}{small} to use them, or "
+                "name another model there to index the store again with that one, then restart Hermes")
+    if local_model_was_active(engine._store.db_path, config):
+        return (f"the store's vectors are from the local model {other}, which another process set after this one had started "
+                f"with {config.embedding_model}; set LCM_EMBEDDING_MODEL to the same model for every process on this store, "
+                "then restart them")
+    return ""  # the next background pass puts this process's model in its place
+
+
 def _embedding_readiness(engine: "LCMEngine", probe: dict[str, Any]) -> str:
     """#1186 readiness: model present / preparing / unavailable(reason), and summary coverage."""
     from . import command
@@ -6628,6 +6672,9 @@ def _embedding_provider_health_check(engine: "LCMEngine") -> dict[str, Any]:
     if cpu_limited:
         detail.update(cpu_limited=True, effective_cpus=effective_cpus(), cpu_limit_reason=(
             f"semantic recall limited on this host ({effective_cpus():g} effective CPUs); full-text recall is active"))
+    if "readiness" in detail and probe.get("available") and (kept := _kept_local_model(engine)):
+        detail["reason"] = kept
+        return {"check": "embedding_provider_health", "status": "warn", "detail": detail}
     readiness = str(detail.get("readiness", ""))
     if readiness.startswith("model: present;"):
         coverage = readiness.split("coverage: ", 1)[1].split(";", 1)[0].removesuffix(" summaries")
