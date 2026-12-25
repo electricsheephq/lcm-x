@@ -212,7 +212,8 @@ A composed response also carries the legacy rollup sections unchanged (with `kin
 `period_kind` and `period_start` instead of `period` and `source`). When a
 composed section serves the same ready rollup, for example with an uncovered tail,
 it serves that rollup once. A replay listed beside a stored text is the one
-exception: it adds `uncovered` to that section, and a full answer shortens the text.
+exception to both: it adds `uncovered` to that section, and a full answer shortens
+the text.
 With more than eight runs, a range list gives their count and first and last dates.
 `limit` is the maximum number of returned sections. `more_days` lists older periods
 with content, and `total_sections` includes them.

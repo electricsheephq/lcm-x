@@ -151,10 +151,14 @@ def test_it_is_named_when_the_text_fills_the_answer(reader):  # noqa: F811
     assert len(day["content"]) > 19_000
 
 
-def test_it_stands_beside_a_message_no_summary_holds(reader):  # noqa: F811
+@pytest.mark.parametrize("caught_up", [False, True], ids=["on-time", "caught-up"])
+def test_it_stands_beside_a_message_no_summary_holds(reader, caught_up):  # noqa: F811
     engine, _ = reader
     (late,), _ = monday(engine)
     build(reader, MONDAY)
+    if caught_up:  # The mark of a text that the catch-up built later.
+        with engine._dag.connection as conn:
+            conn.execute("UPDATE lcm_rollups SET source_fingerprint = 'catchup:' || source_fingerprint")
     loose = append(engine, MONDAY + timedelta(hours=12), content="In no summary.")
     _, result = read(engine, MONDAY_LABEL)
     day, = result["sections"]
