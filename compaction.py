@@ -56,7 +56,7 @@ from .externalize import (
     payload_lookup_scope,
 )
 from .fresh_tail import tool_group_safe_end
-from .host_uid import _uid_recognition_pass, _valid_uid
+from .host_uid import _STOPPED_TOOL_NOTICES, _uid_recognition_pass, _valid_uid
 from .ingest_protection import redact_sensitive_value
 from . import ingest_ledger, leaf_prep
 from .stuck_window import ResetPass
@@ -3438,35 +3438,52 @@ class CompactionMixin:
 
     def _match_replay_by_host_id(self, working, stored, spare, parts, *, carrier):
         """#3802: the run's rows when the chat holds the same messages as the store in another order or form: a message sent
-        into a running turn, a picture question, a stopped tool call whose result Hermes shows as a notice. Leaves must hold
-        every row in ``stored``, listed or not. Hermes' id names each message's rows; one has to say what the message says now."""
+        into a running turn, a picture question, a stopped tool call whose result Hermes shows as a notice. Hermes' id names
+        each message's rows; one that a leaf holds has to say what the message says now. A row that no leaf holds, listed or
+        not, may only be the second copy of a tool call or result that a leaf holds: a restart stores a stopped one again."""
         uids = [message.get("message_uid") for message in working]
-        if (host_message_uid_mode() == "off" or not self._uid_recognition_allowed() or not all(map(_valid_uid, uids))
-                or len(set(uids)) < len(uids) or (key := self._host_uid_lineage_key()[0]) is None):
+        known = [uid for uid in uids if _valid_uid(uid)]
+        # The notice that Hermes puts in for the lost result of a cut tool call has no id.
+        notices = [message.get("role") == "tool" and str(message.get("content")) in _STOPPED_TOOL_NOTICES for message in working]
+        if (host_message_uid_mode() == "off" or not self._uid_recognition_allowed() or not known or len(set(known)) < len(known)
+                or any(not _valid_uid(uid) and not notice for uid, notice in zip(uids, notices))
+                or (key := self._host_uid_lineage_key()[0]) is None):
             return [], set()
         carried = working[0].get("_absorbed_message_uids") if carrier else ()  # the question our summary is joined to
-        names = [{uid} for uid in uids]
+        names = [{uid} if _valid_uid(uid) else set() for uid in uids]
         names[0].update(filter(_valid_uid, carried or ()))
         bound, by_id = self._store.host_uid_bindings_for(key, set().union(*names)), {int(row["store_id"]): row for row in stored}
         held = [{store_id for uid in names[offset] for store_id, _kind in bound.get(uid, ())} | parts.get(id(message), set())
                 for offset, message in enumerate(working)]
         early = sorted(set().union(*held) - by_id.keys())  # under the summary the list shows: a sent message joined to a reply
-        if not by_id.keys() | set(early) <= spare or len(older := self._store.get_batch_chunked(early)) < len(early):
+        if not set(early) <= spare or len(older := self._store.get_batch_chunked(early)) < len(early):
             return [], set()
         self._load_host_rewrite_overrides(list(older.values()))
         by_id.update(older)
+        def words(row):
+            return tuple(str(row.get(name) or "") for name in ("role", "content", "tool_calls", "tool_call_id"))
+        held_words = {words(row) for store_id, row in by_id.items()
+                      if store_id in spare and (row.get("tool_calls") or row.get("tool_call_id"))}
+        if any(words(row) not in held_words for store_id, row in by_id.items() if store_id not in spare):
+            return [], set()
         rows = []
         for offset, message in enumerate(working):
+            def said_by(store_id):
+                return (self._replay_row_admits(message, by_id[store_id], carrier=carrier and not offset)
+                        or self._host_uid_says_the_same(message, by_id[store_id])
+                        or self._host_uid_shows_notice(message, by_id[store_id]))
             in_parts = parts.get(id(message))
-            row = by_id[min(in_parts)] if in_parts else next((
-                by_id[store_id] for store_id in sorted(held[offset], reverse=True)
-                if self._replay_row_admits(message, by_id[store_id], carrier=carrier and not offset)
-                or self._host_uid_says_the_same(message, by_id[store_id])
-                or self._host_uid_shows_notice(message, by_id[store_id])), None)
+            named = held[offset] or {store_id for store_id, row in by_id.items() if notices[offset]
+                                     and not _valid_uid(uids[offset]) and row.get("role") == "tool"
+                                     and row.get("tool_call_id") == message.get("tool_call_id")}
+            if in_parts:
+                row = by_id[min(in_parts)] if in_parts <= spare else None
+            else:
+                row = next((by_id[store_id] for store_id in sorted(named & spare, reverse=True) if said_by(store_id)), None)
             if row is None:
                 return [], set()
             rows.append(row)
-        return rows, set(by_id)
+        return rows, spare & by_id.keys()
 
     def _latest_compaction_was_refused(self):
         # The existing emission mark survives a clean restart. It gates only
