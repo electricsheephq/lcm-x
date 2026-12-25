@@ -705,8 +705,8 @@ def test_the_rows_read_hold_every_message_in_the_range(tmp_path, monkeypatch, ev
                 assert len(result) == sum(time_ >= since for _rowid, time_ in rows)
                 if seen[-1].found:
                     windows[newest] = seen[-1].scored
-    if order == "mixed":  # The newest lie everywhere: few are read by their numbers, else all rows.
-        assert windows[3] <= 5 and windows[40] <= 45 and windows[200] > count * 0.95 and windows[600] == count, windows
+    if order == "mixed":  # The newest lie everywhere: all rows are read, or the list comes first.
+        assert set(windows) == {1, 200, 290, 600} and windows[200] > count * 0.95, windows
     else:  # Whole pieces of 64 rows.
         assert windows[1] <= 64 and windows[40] <= 64 and windows[200] <= 256 and windows[600] == count, windows
     store.close()
@@ -748,21 +748,54 @@ def test_the_lookups_end_when_few_lie_in_the_range(tmp_path, monkeypatch, inside
     store.close()
 
 
-@pytest.mark.parametrize("gap, scored", [(2_300, 2_400), (2_301, 100)])
-def test_rows_far_apart_are_read_by_their_numbers(tmp_path, monkeypatch, gap, scored):
-    """50 rows on both sides of ``gap`` old ones: read up to 24 times as many rows as were written since the date."""
+@pytest.mark.parametrize("sent_times, gap, scored", [
+    (True, 2_300, 2_400), (True, 2_301, 100), (False, 1_500, 1_600), (False, 1_501, None)])
+def test_rows_far_apart_are_not_read_as_one_stretch(tmp_path, monkeypatch, sent_times, gap, scored):
+    """50 rows on both sides of ``gap`` old ones: read up to 24 times as many rows as lie in the range, else each by
+    its number. A list that knows only the start date: up to 16 times, else (None) the path with a list."""
     store, rng = _open(tmp_path / "lcm.db"), np.random.default_rng(16)
     with store._write_transaction():
-        for number in range(1, gap + 101):
-            _add(store.connection, number, _unit(rng), written=T0 - 1e6 if 50 < number <= gap + 50 else T0)
+        for number in range(1, gap + 1_101):
+            late = number <= 50 or gap + 50 < number <= gap + 100
+            _add(store.connection, number, _unit(rng), written=T0 if late else T0 - 1e6)
         for number in range(5_000, 12_000):  # The time index is asked only when the message three quarters down is older.
             store.connection.execute("INSERT INTO messages(store_id,session_id,role,content,timestamp) VALUES(?,'s','user','',?)",
                                      (number, T0 - 1e6))
+        if sent_times:
+            _index_sent_times(store.connection)
     question = _unit(rng)
+    _pieces(monkeypatch, 100, 2)
     with _dated(monkeypatch) as seen:
         result = _search(store, "knn_chunks", question, 7, since=T0, deadline=time.monotonic() + 60)
         _assert_same(result, store, "knn_chunks", question, 7, since=T0)
-    assert len(result) == 7 and seen[0].found and seen[0].scored == scored
+    assert len(result) == 7 and (seen[0].scored if seen[0].found else None) == scored
+    store.close()
+
+
+@pytest.mark.parametrize("sent_times, since_then, inside", [(False, 170, 1), (False, 100, 1), (True, 170, 150), (True, 120, 110)])
+def test_a_list_without_an_end_date_does_not_lead_to_scattered_vectors(tmp_path, monkeypatch, sent_times, since_then, inside):
+    """Only the vectors between both dates are read, also without the index of the sent times or when too many lie there."""
+    store, rng, count = _open(tmp_path / "lcm.db"), np.random.default_rng(33), 3_200
+    with store._write_transaction():
+        for number in rng.permutation(np.arange(1, count + 1)).tolist():
+            _add(store.connection, number, _unit(rng), written=T0 + 1_000 * number)
+        if sent_times:
+            _index_sent_times(store.connection)
+    first = count - since_then + 1
+    dates = {"since": T0 + 1_000 * first, "until": T0 + 1_000 * (first + inside - 1)}
+    read, sizes = VectorStore._read_piece, []
+
+    def noted(numpy, conn, head, source, args, dim):
+        found = read(numpy, conn, head, source, args, dim)
+        if head == "v.rowid":
+            sizes.append(len(found[0]))
+        return found
+
+    monkeypatch.setattr(VectorStore, "_read_piece", staticmethod(noted))
+    with _dated(monkeypatch):
+        result = _search(store, "knn_chunks", np.eye(DIM)[0], 5, deadline=time.monotonic() + 60, **dates)
+    assert sum(sizes) == inside
+    _assert_same(result, store, "knn_chunks", np.eye(DIM)[0], 5, **dates)
     store.close()
 
 

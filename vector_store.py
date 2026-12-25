@@ -2637,7 +2637,8 @@ class VectorStore:
                         if rows <= few:
                             return None
                         recent = self._few_messages_sql(first, *dates)
-                        if recent is None:
+                        only_since = recent is None
+                        if only_since:
                             # Those of an older model and archived ones do not count, although they are read past.
                             if first.execute(
                                 """SELECT count(*) FROM (SELECT 1 FROM lcm_chunk_meta
@@ -2656,6 +2657,8 @@ class VectorStore:
                             if not written:
                                 return None
                             rows = high - low + 1
+                            if only_since and rows > 16 * len(written):
+                                return None  # This list knows no end date: the path with a list reads fewer vectors.
                             if rows > _ROWS_PER_LOOKUP * len(written):  # Far apart: read by their numbers.
                                 far_apart, rows = rows, len(written)
                 else:
