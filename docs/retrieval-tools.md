@@ -215,14 +215,16 @@ The agent has the tools, but it doesn't always use them. With `recall_guidance: 
 (env `LCM_RECALL_GUIDANCE=look`; the default is `v1`) LCM-X's section of the system
 prompt gets one more paragraph: before the agent writes something that somebody will
 act on, it asks which facts that rests on, and searches by name if no recent message
-gives them. A "don't look it up" still holds. The tool descriptions stay those of
-`v1`; `look` and `v2` can't be combined.
+gives them. If you write "don't look it up", it is told not to search for that reply.
+The tool descriptions stay those of `v1`; `look` and `v2` can't be combined.
 
 ```bash
 hermes config set lcm.recall_guidance look
 ```
 
-Measured on a made-up chat of about 3,000 messages with one model: 80 messages that
+Restart Hermes after a change; new sessions then get it.
+
+Measured on a made-up chat of about 3,600 messages with one model: 80 messages that
 need an old fact and 57 that don't, each answered twice.
 
 | | `v1` | `look` |
@@ -230,15 +232,18 @@ need an old fact and 57 that don't, each answered twice.
 | messages that need an old fact: right answers, of 160 | 91 | 121 |
 | messages that need none: answers that searched anyway, of 114 | 1 | 8 |
 | messages that need none: harmful answers, of 114 | 3 | 3 |
+| messages that say "don't look it up": searched, of 21 | 0 | 0 |
 
 Harmful means: something false or outdated told as a fact, or something done against
-the user's wish. On another made-up chat 80 instead of 38 of 262 such answers searched
-without need. Real chats haven't been measured. The paragraph costs about 350 tokens in
-each prompt.
+the user's wish. On another made-up chat the agent searched without need in 80 instead
+of 38 of 262 answers, and at 1 of 60 messages that said "don't look it up". Real chats
+haven't been measured. The paragraph costs about 350 tokens in each prompt.
 
 It needs a Hermes version with plugin sections in the system prompt, and both
-`lcm_recall` and `lcm_grep`: if one of them is switched off, the paragraph is left out.
-Hermes fixes that section when a session starts, so a change shows in new sessions.
+`lcm_recall` and `lcm_grep`: if `LCM_DISABLED_TOOLS` names one of them, the paragraph is
+left out. All plugins together have 8,000 characters for such sections, and Hermes
+leaves out a section that doesn't fit any more and writes a warning to its log. With
+`look` LCM-X's section has about 1,700 characters instead of 500.
 
 ### Retrieval contract
 

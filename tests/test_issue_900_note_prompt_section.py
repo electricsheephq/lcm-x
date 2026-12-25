@@ -90,11 +90,13 @@ def test_u1_registers_one_callable_section(plugin):
     assert "Earlier turns have been compacted into hierarchical summaries below." not in text
 
 
-def test_prompt_callback_survives_package_eviction(plugin, monkeypatch):
+@pytest.mark.parametrize("guidance,disabled", [("v1", "lcm_recall"), ("look", "lcm_expand")])
+def test_prompt_callback_survives_package_eviction(plugin, monkeypatch, guidance, disabled):
     from pathlib import Path
     import sys
 
     module, register = plugin
+    monkeypatch.setenv("LCM_RECALL_GUIDANCE", guidance)
     ctx = register(SectionContext())
     ctx.engine.on_session_start("bound", platform="cli")
     content = ctx.sections[0][1]
@@ -104,8 +106,10 @@ def test_prompt_callback_survives_package_eviction(plugin, monkeypatch):
         if name == module.__name__ or name.startswith(module.__name__ + "."):
             monkeypatch.delitem(sys.modules, name)
     monkeypatch.delitem(sys.modules, "config", raising=False)
-    monkeypatch.setenv("LCM_DISABLED_TOOLS", "lcm_recall")
-    assert content({"session_id": "bound"}) == module.lcm_system_prompt_note({"lcm_recall"})
+    monkeypatch.setenv("LCM_DISABLED_TOOLS", disabled)
+    note = module.lcm_system_prompt_note({disabled})
+    assert content({"session_id": "bound"}) == (
+        f"{note}\n\n{module.LCM_WHEN_TO_LOOK_NOTE}" if guidance == "look" else note)
 
 
 def test_u2_resolves_only_lcm_sessions_and_fails_empty(plugin, monkeypatch):
@@ -369,7 +373,10 @@ def test_engine_only_context_logs_each_missing_registration_and_continues(plugin
 
 def _section(plugin, monkeypatch, guidance, session_id="ordinary", **env):
     module, register = plugin
-    monkeypatch.setenv("LCM_RECALL_GUIDANCE", guidance)
+    if guidance is None:
+        monkeypatch.delenv("LCM_RECALL_GUIDANCE", raising=False)
+    else:
+        monkeypatch.setenv("LCM_RECALL_GUIDANCE", guidance)
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     ctx = register(SectionContext())
@@ -394,6 +401,21 @@ def test_look_puts_the_measured_paragraph_behind_the_note(plugin, monkeypatch, g
     assert len(text) <= 4000  # Hermes refuses a longer section, and the note would go with it
 
 
+def test_look_from_the_hermes_config_file(plugin, monkeypatch, tmp_path):
+    (tmp_path / "home").mkdir(exist_ok=True)
+    (tmp_path / "home" / "config.yaml").write_text("lcm:\n  recall_guidance: look\n", encoding="utf-8")
+    module, _, text = _section(plugin, monkeypatch, None)
+    assert text == f"{module.LCM_SYSTEM_PROMPT_NOTE}\n\n{module.LCM_WHEN_TO_LOOK_NOTE}"
+
+
+def test_each_session_gets_the_setting_of_its_own_engine(plugin, monkeypatch):
+    module, looking, text = _section(plugin, monkeypatch, "look", "looking")
+    _, plain, note = _section(plugin, monkeypatch, "v1", "plain")
+    assert (text, note) == (f"{note}\n\n{module.LCM_WHEN_TO_LOOK_NOTE}", module.LCM_SYSTEM_PROMPT_NOTE)
+    assert looking.sections[0][1]({"session_id": "plain"}) == note
+    assert plain.sections[0][1]({"session_id": "looking"}) == text
+
+
 @pytest.mark.parametrize("disabled,kept", [
     ("lcm_recall", False), ("lcm_grep", False), ("lcm_describe,lcm_expand", True),
 ])
@@ -406,6 +428,8 @@ def test_look_needs_the_two_tools_it_names(plugin, monkeypatch, disabled, kept):
 def test_look_says_nothing_in_a_session_lcm_leaves_alone(plugin, monkeypatch):
     _, ctx, text = _section(plugin, monkeypatch, "look", "stateless", LCM_STATELESS_SESSION_PATTERNS="stateless")
     assert text == ""
+    ctx.engine.on_session_start("auxiliary-child", platform="cli")
+    assert ctx.sections[0][1]({"session_id": "auxiliary-child"}) != ""
     ctx.engine._mark_thread_context_stateless("auxiliary-child")
     assert ctx.sections[0][1]({"session_id": "auxiliary-child"}) == ""
 
