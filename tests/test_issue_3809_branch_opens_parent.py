@@ -174,6 +174,7 @@ def _made_after_six(tmp_path, *stored):
     ((1, -2, 3, -4, 5, 6, -8), 6),
     ((1, -2, -3, -4, 5, 6, 7), 6),  # a branch of a branch: copied replies and tool results have no time
     ((1, 2, 3, 4, -8, -5, 5, 6), 4),
+    ((1, 2, -7, 3, 4, -8, 5, 6), 2),
     ((-1, -2, -3, -4, -5, -7, -8, 4, 5, 6, 7, 8), None),  # the last copied one was missed at first
 ])
 def test_messages_that_were_stored_late_do_not_open_later_ones(tmp_path, stored, point):
@@ -199,15 +200,16 @@ def test_a_later_tool_result_is_known_by_its_call(tmp_path):
     assert _point(_engine(tmp_path, "branch")) == ids[3]
 
 
-def test_a_message_that_hermes_never_kept_moves_nothing(tmp_path):
+@pytest.mark.parametrize("notice", ["[a notice]", "first says 10"])  # the second one is what the model says later
+def test_a_message_that_hermes_never_kept_moves_nothing(tmp_path, notice):
     host = Host(tmp_path)
-    rows = _rows("first", 1, 9)
+    rows = _rows("first", 1, 10)
     rows[7]["content"] = rows[1]["content"]  # "Done." again, after the branch
     host.session("first")
     host.say("first", rows)
     first = _engine(tmp_path, "first")
     ids = [first._store.append("first", row) for row in (
-        rows[0], {**rows[1], "timestamp": None}, {"role": "user", "content": "[a notice]"}, *rows[2:])]
+        rows[0], {**rows[1], "timestamp": None}, {"role": "user", "content": notice}, *rows[2:])]
     host.session("branch", "first")
     host.say("branch", rows[:6])
     assert _point(_engine(tmp_path, "branch")) == ids[6]
@@ -291,7 +293,7 @@ def test_a_branch_of_a_branch_has_a_point_in_each_chat(chats, tmp_path, point, o
 
 
 def test_summaries_that_moved_with_a_later_session_open(chats):
-    """A compaction that starts a new session, and ``/new``, give the first chat's summaries another session."""
+    """A compaction that starts a new session gives the first chat's summaries that session."""
     _host, first, branch, ids = chats
     node = _node(first, "first", ids[:3])
     first._dag.reassign_session_nodes("first", "elsewhere")
