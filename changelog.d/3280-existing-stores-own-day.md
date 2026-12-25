@@ -5,4 +5,4 @@
   way of building changes. `/lcm rollups` shows how far the move is.
 - Changed: Restart everything of Hermes after this update, also `hermes serve` and open terminals (#3280). A process that
   still runs an older release moves the day texts back to UTC days; they then come back at the earliest 24 hours after the
-  last move. Until then `lcm_recent` answers in your days from summaries.
+  last move. Until then `lcm_recent` answers in your days from summaries, and the log says why.

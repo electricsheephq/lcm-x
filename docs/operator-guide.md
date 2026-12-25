@@ -881,9 +881,14 @@ summaries](#first-level-stores). Messages and summaries are not touched; only th
   written once it is open. An older day is written after somebody has asked for it; one question asks for up to 16 days.
   A week or month follows when all its days are there. `/lcm rollups` counts these older days as `stale`.
 - `/lcm rollups` shows how far it is: `moving there: 12 of 36 days ready`.
-- A process that still runs an older release knows nothing of the store's zone and moves the rollups back to UTC days.
-  The store then stays there for 24 hours after its last move, so that the two do not throw away each other's texts
-  again and again. `lcm_recent` still answers in your days, from summaries. So restart everything of Hermes after the update.
+- **Restart every Hermes process after an update:** the gateway, `hermes serve`, open terminals. One that still runs an
+  older release knows nothing of the store's zone and moves the rollups back to UTC days. The store then stays there for
+  24 hours after its last move, so that the two do not throw away each other's texts with every pass. In that time
+  `lcm_recent` still answers in your days, from summaries, which for a long day or a week show less of it than the texts.
+  The log has one warning, and `/lcm rollups` says when the texts come back. While both run on, each day costs one move
+  there and one back: about 20 and 36 model calls in a test with 30 days of one chat.
+- The same holds for two processes with two different zones set. The first zone somebody sets moves the store at once,
+  a second one within 24 hours waits for the rest of that time.
 - In UTC the old texts stay, and only what is built from then on is built the new way.
 
 If `LCM_LOCAL_DAYS` or `LCM_ROLLUP_FROM_FIRST_LEVEL` is set, to `true` or `false`, the store stays as it is. To go back to

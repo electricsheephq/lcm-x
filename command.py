@@ -89,7 +89,7 @@ from .level3_repair import repair_level3_fragments, scan_level3_fragments
 from .assertion_rebuild import rebuild_assertions
 from .assertion_store import AssertionSchemaUnavailableError, AssertionStore
 from . import rollup_builder
-from .rollup_periods import SET_ZONE_SOURCES, engine_calendar, host_zone, resolve_first_level, stored_day_move, stored_rollup_zone
+from .rollup_periods import SET_ZONE_SOURCES, engine_calendar, host_zone, resolve_first_level, stored_day_move, stored_rollup_zone, SET_MOVE
 from .rollup_store import DAY_MOVE_PAUSE, RollupStore
 from .sqlite_util import _sqlite_savepoint
 from .sidecar_ingest import SIDECAR_SESSION_PREFIX
@@ -2075,7 +2075,7 @@ def _day_move_text(engine, calendar) -> str:
         moved = stored_day_move(conn)
         if moved is None or not calendar.enabled:
             return ""
-        if not moved:
+        if not (moved := moved.removesuffix(SET_MOVE)):
             return "; moving there with the next background pass"
         since = datetime.fromisoformat(moved)
         if (stored_rollup_zone(conn) or "UTC") != calendar.name:

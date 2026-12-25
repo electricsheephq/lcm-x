@@ -355,7 +355,8 @@ FIRST_LEVEL_STORE_KEY = "rollup_first_level_store"
 # The store's own time zone. ROLLUP_ZONE_KEY says what its rollups were built for.
 LOCAL_DAY_ZONE_KEY = "local_day_zone"
 # Only in a store that existed before it got its own zone: when its rollups last moved there; empty before that.
-DAY_MOVE_KEY = "local_day_move"
+# SET_MOVE at the end: a zone somebody set has had its one move without waiting.
+DAY_MOVE_KEY, SET_MOVE = "local_day_move", "set"
 # In place of a rollup's fingerprint, followed by the old zone: the text is still the one from before the move. A day
 # that waits is written anew only once somebody has asked for it.
 MOVED_PREFIX, WAITS_PREFIX = "moved:", "waits:"
@@ -442,8 +443,8 @@ def note_day_zone(connection, config, path, *, new: bool) -> None:
         notes = [(LOCAL_DAY_ZONE_KEY, zone), *([(ROLLUP_ZONE_KEY, zone)] if new and not noted and zone != "UTC" else ())]
         if not (new or noted):
             notes += [(FIRST_LEVEL_STORE_KEY, "1"), (DAY_MOVE_KEY, "")]
-        elif stored_day_move(connection):
-            notes.append((DAY_MOVE_KEY, ""))  # A zone somebody set does not wait for the next day.
+        elif (moved := stored_day_move(connection)) and not moved.endswith(SET_MOVE):
+            notes.append((DAY_MOVE_KEY, SET_MOVE))  # The first zone somebody sets does not wait for the next day.
         wait = nullcontext() if new or noted else _temporary_sqlite_busy_timeout([connection], 1_000)
         try:
             with wait:

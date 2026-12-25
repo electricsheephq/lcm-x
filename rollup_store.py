@@ -26,7 +26,7 @@ from .db_bootstrap import (
     verify_temporal_rollup_schema,
 )
 from .message_content import canonical_text
-from .rollup_periods import DAY_MOVE_KEY, FIRST_LEVEL_STORE_KEY, MOVED_PREFIX, ROLLUP_ZONE_KEY, UTC_CALENDAR, \
+from .rollup_periods import DAY_MOVE_KEY, FIRST_LEVEL_STORE_KEY, MOVED_PREFIX, ROLLUP_ZONE_KEY, SET_MOVE, UTC_CALENDAR, \
     WAITS_PREFIX, RollupCalendar, note_day_zone, resolve_first_level, stored_day_move, stored_day_zone, stored_rollup_zone
 from .sqlite_session import ConnectionPolicy, open_connection
 from .sqlite_util import _is_sqlite_locked_error, _sqlite_savepoint
@@ -48,6 +48,7 @@ CATCHUP_FINGERPRINT_PREFIX = "catchup:"
 DAY_MOVE_PAUSE = timedelta(hours=24)
 # So many days, weeks and months such a move writes anew by itself, in the whole store.
 _DAY_MOVE_PERIODS = 45
+_waits_logged: set[tuple[Path, str]] = set()
 CATCHUP_FINGERPRINT_GLOB = CATCHUP_FINGERPRINT_PREFIX + "*"
 
 
@@ -192,8 +193,14 @@ class RollupStore:
         return (noted or "UTC") == self.calendar.name and (noted is not None or not self.calendar.enabled)
 
     def _move_waits(self) -> bool:
-        moved = stored_day_move(self._conn) if self.calendar.noted else None
-        return bool(moved) and timedelta(0) <= datetime.now(timezone.utc) - datetime.fromisoformat(moved) < DAY_MOVE_PAUSE
+        moved = (stored_day_move(self._conn) or "").removesuffix(SET_MOVE) if self.calendar.noted else ""
+        if not moved or not timedelta(0) <= datetime.now(timezone.utc) - datetime.fromisoformat(moved) < DAY_MOVE_PAUSE:
+            return False
+        if (self.db_path, moved) not in _waits_logged:
+            _waits_logged.add((self.db_path, moved))
+            logger.warning("LCM day texts stay in days of another zone for up to 24 hours after their last move (%s): an older "
+                           "LCM-X or another setting uses this store, too. Restart every Hermes process of this profile.", moved)
+        return True
 
     def reconcile_calendar(self) -> bool:
         """Move the store's rollups to this calendar; report whether the store has a zone note."""
@@ -218,7 +225,8 @@ class RollupStore:
                 if moves:
                     self._limit_move(old)
                 if moves and self.calendar.noted:
-                    self._conn.execute("UPDATE metadata SET value=? WHERE key=?", (self._now(), DAY_MOVE_KEY))
+                    self._conn.execute("UPDATE metadata SET value=? || CASE WHEN value LIKE '%set' THEN 'set' ELSE '' END "
+                                       "WHERE key=?", (self._now(), DAY_MOVE_KEY))
             self._conn.execute(
                 "INSERT OR REPLACE INTO metadata(key, value) VALUES (?, ?)",
                 (ROLLUP_ZONE_KEY, self.calendar.name),

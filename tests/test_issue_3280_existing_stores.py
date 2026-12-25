@@ -218,6 +218,44 @@ def test_beside_an_older_version_a_store_moves_once_in_24_hours(older):
     assert zone() == BKK and _metadata(h.path)[MOVE] > first and set(h.served(days.PERIODS)) == {BKK}
 
 
+def test_an_older_version_that_runs_on_costs_one_move_in_24_hours(older, caplog):
+    """Four days, every six hours a pass of the old counting and then one of this version."""
+    h = older(12)
+    h.update()
+    h.settle()
+    first, moves = datetime.fromisoformat(_metadata(h.path)[MOVE]), []
+    zone = lambda: stored_rollup_zone(h.store.connection)  # noqa: E731
+    with caplog.at_level("WARNING"):
+        for step in range(1, 17):
+            h.clock.current = first + timedelta(hours=6 * step, minutes=step)
+            h.config.local_days = h.config.rollup_from_first_level = False
+            h.run()
+            assert zone() == "UTC"
+            h.config.local_days = h.config.rollup_from_first_level = None
+            h.calls.clear()
+            h.run()
+            moves.append((zone(), bool(h.calls)))
+    assert moves == [("UTC", False), ("UTC", False), ("UTC", False), (BKK, True)] * 4
+    assert sum("Restart every Hermes process" in record.getMessage() for record in caplog.records) == 4
+
+
+def test_two_processes_with_two_set_zones_move_a_store_once_more_and_then_once_in_24_hours(older):
+    h = older(12)
+    h.update()
+    h.settle()
+    seen = []
+    for zone in (TYO, BKK, TYO, BKK, TYO, BKK):
+        h.update(hermes=zone)
+        h.run()
+        seen.append(stored_rollup_zone(h.store.connection))
+    assert seen == [TYO] * 6
+    h.clock.current += timedelta(hours=25)
+    for zone in (BKK, TYO, BKK):
+        h.update(hermes=zone)
+        h.run()
+        assert stored_rollup_zone(h.store.connection) == BKK
+
+
 def test_a_zone_somebody_sets_and_the_switch_do_not_wait(older):
     h = older(12)
     h.update()
