@@ -68,6 +68,14 @@ def test_the_best_hits_as_typed_keep_their_place(engine, monkeypatch):
     assert set(typed[:5]) <= set(now) and now[0] == typed[0] and 1 in now and 1 not in typed
 
 
+def test_saved_outputs_on_the_page_stay_separate_hits():
+    typed = [{"type": "externalized", "ref": f"{name}.json"} for name in "abc"]
+    page = {"results": list(typed), "total_results": 3, "limit": 3}
+    form = {"type": "message", "store_id": 7}
+    assert tools._add_word_forms(page, {"results": [form], "fts_index": "stem"})
+    assert (page["results"], page["total_results"]) == ([typed[0], form, typed[1]], 4)
+
+
 def test_a_hit_as_typed_keeps_other_forms_off_the_page(engine):
     engine.ingest([dict(role="user", content="two invoices are open", timestamp=20.0)])
     page = grep(engine, "invoices")

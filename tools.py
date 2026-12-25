@@ -1631,7 +1631,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
     # sessions via lcm_expand(store_id=...).
     if (
         content_scope in {"history", "both"}
-        and session_scope == "current"
+        and session_scope == "current" and not args.get("_messages_only")
         and not summary_filter_active
         and search_session_id not in excluded_session_ids
     ):
@@ -2934,7 +2934,7 @@ def _add_word_forms(payload: dict[str, Any], forms: dict[str, Any]) -> bool:
     merged: dict[tuple, dict[str, Any]] = {}
     for pair in zip_longest(payload["results"], forms.get("results") or []):
         for hit in filter(None, pair):
-            merged.setdefault(tuple(hit.get(key) for key in ("type", "store_id", "node_id", "externalized_ref")), hit)
+            merged.setdefault(tuple(hit.get(key) for key in ("type", "store_id", "node_id", "ref")), hit)
     if len(merged) == len(payload["results"]):
         return False
     payload["results"] = list(merged.values())[:payload["limit"]]
@@ -2961,6 +2961,7 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
     parsed_args.pop("_agent_operators", None)
     parsed_args.pop("_grep_any_term", None)
     parsed_args.pop("_stemmed", None)
+    parsed_args.pop("_messages_only", None)
     parsed_args.pop("_payload_any_term_stash", None)
     parsed_args.pop("_payload_any_term_sort", None)
     parsed_args["_agent_operators"] = True
@@ -3028,7 +3029,8 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
         if (nothing_as_typed and _asks_in_plain_words(query) and "_stemmed" not in parsed_args
                 and (len(operands) == 1 or (operands and retry_sort == "relevance"))):
             forms_args = {**parsed_args, "query": or_query, "sort": retry_sort, "content_scope": "history", "_stemmed": True,
-                          "_allow_operators": True, "_grep_any_term": True, "_reader_default_payloads": False}
+                          "_allow_operators": True, "_grep_any_term": True, "_reader_default_payloads": False,
+                          "_messages_only": True}  # summaries have no stemmed index: the tries above have searched them
             forms_args.pop("externalized_refs", None)
             if _add_word_forms(payload, json.loads(_lcm_grep_full_text(forms_args, **kwargs))):
                 payload["sort"], payload["retried"] = normalize_search_sort(retry_sort), "any_term"

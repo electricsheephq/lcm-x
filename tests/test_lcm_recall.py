@@ -458,7 +458,8 @@ def test_grep_retry_preserves_own_operands(recall_engine, monkeypatch, query, co
     assert payload["query"] == query
     assert payload["total_results"] == 1
     assert payload["retried"] == "any_term"
-    assert queries == [query, retry]
+    # Plain words go to the stemmed message index once more; summaries have none.
+    assert queries == [query, retry] + [retry] * (layer == "store" and query == "the launch")
 
 
 @pytest.mark.parametrize("layer", ["store", "dag"])
@@ -491,7 +492,7 @@ def test_grep_bare_near_retry_omits_near(recall_engine, monkeypatch):
     payload = json.loads(lcm_tools.lcm_grep({"query": "alpha NEAR beta"}, engine=recall_engine))
     assert payload["total_results"] == 1
     assert payload["retried"] == "any_term"
-    assert queries == ["alpha NEAR beta", "alpha OR beta"]
+    assert queries == ["alpha NEAR beta", "alpha OR beta", "alpha OR beta"]  # the last one in the stemmed index
 
 
 @pytest.mark.parametrize(("query", "count"), [
