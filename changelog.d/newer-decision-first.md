@@ -1,0 +1,1 @@
+- Fix: In a messenger, `lcm_recall` could show an old decision above the newer one, because it prefers the chat you closed last. That preference no longer lifts a hit above a newer one from the same messenger chat that stands higher without it.

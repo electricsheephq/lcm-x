@@ -6295,15 +6295,15 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             scope_session_ids.update(engine._store.session_lineage_descendants(str(engine.current_session_id or "")))
     except Exception as exc:
         logger.debug("LCM subagent scope read failed: %s", exc)
-    here = set(scope_session_ids)
-    try:  # /new, /resume and a reset begin another chat in the same place. All chats of a place weigh the same: else an
-        # older decision from the chat closed last stands above a newer one from any other.
-        here |= engine._store.sessions_in_conversation(
-            engine.current_conversation_id, [str(entry["hit"].get("session_id") or "") for entry in ordered])
+    same_place: set[str] = set()
+    try:  # /new, /resume and a reset begin another chat in the same messenger place.
+        elsewhere = {str(entry["hit"].get("session_id") or "") for entry in ordered} - scope_session_ids
+        if scope_bias and elsewhere:
+            same_place = engine._store.sessions_in_conversation(engine.current_conversation_id, elsewhere)
     except Exception as exc:
         logger.debug("LCM conversation scope read failed: %s", exc)
     ordered = apply_prior(
-        ordered, here, now, scope_bias,
+        ordered, scope_session_ids, now, scope_bias, same_place=same_place,
         recency_floor=kwargs.get("recency_floor", getattr(engine._config, "recall_recency_floor", 0.5)),
     )
     window = rows_in_window(identity_rows, scope_session_ids, live_messages)

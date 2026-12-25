@@ -19,6 +19,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import sqlite3
 import threading
 import time
@@ -26,7 +27,7 @@ from collections import OrderedDict
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterator, TYPE_CHECKING
+from typing import Any, Collection, Dict, Iterator, TYPE_CHECKING
 
 from .head_copy import _could_be_head_copy, known_head_copy_ids
 from .message_content import normalize_content_value
@@ -955,14 +956,18 @@ _LCM_RECALL_WORDS_ONLY_RRF_K = 16
 _LCM_RECALL_FTS_ANCHOR_SLOTS = 10
 
 
+def _seconds(timestamp: Any) -> float:
+    try:
+        return float(timestamp or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def _lcm_recall_recency_boost(
     timestamp: Any, *, now: float, floor: float = _LCM_RECALL_RECENCY_FLOOR,
 ) -> float:
     """Half-life recency multiplier in ``[floor, 1.0]`` (newer => closer to 1)."""
-    try:
-        ts = float(timestamp or 0.0)
-    except (TypeError, ValueError):
-        ts = 0.0
+    ts = _seconds(timestamp)
     if ts <= 0:
         return floor
     age = max(0.0, now - ts)
@@ -1063,9 +1068,12 @@ def fuse_candidates(
 
 def apply_prior(
     entries: list[dict[str, Any]], scope_ids: set[str], now: float, bias: float,
-    *, recency_floor: float = _LCM_RECALL_RECENCY_FLOOR,
+    *, recency_floor: float = _LCM_RECALL_RECENCY_FLOOR, same_place: Collection[str] = (),
 ) -> list[dict[str, Any]]:
     """Return scope/recency-ranked entries using the caller's explicit clock.
+
+    ``same_place`` names the other chats of the messenger place that is asked from. The preference for ``scope_ids`` never
+    lifts an older hit above a newer one from there that stands higher without it: that would put a changed decision last.
 
     Scores and order change only on fresh entry dictionaries; source hits and
     input entries are retained unchanged. No clock or store is read here.
@@ -1076,14 +1084,20 @@ def apply_prior(
     #    conversation-scope session set, not a single session-id equality, so a
     #    mid-conversation session rotation keeps the boost (SCOPE-1). --
     ordered = [dict(entry) for entry in entries]
+    preferred, others = [], []
     for entry in ordered:
         hit = entry["hit"]
         rank_score = float(entry.get("rrf_score", 0.0))
         is_current = 1.0 if hit.get("session_id") in scope_ids else 0.0
-        recency = _lcm_recall_recency_boost(
-            entry.get("_prior_timestamp", hit.get("timestamp")), now=now, floor=recency_floor,
-        )
+        stamp = entry.get("_prior_timestamp", hit.get("timestamp"))
+        recency = _lcm_recall_recency_boost(stamp, now=now, floor=recency_floor)
         entry["_final_score"] = rank_score * (1.0 + bias * is_current) * recency
+        if same_place and (is_current or hit.get("session_id") in same_place):
+            (preferred if is_current else others).append((entry, _seconds(stamp), rank_score * recency))
+    for entry, stamp, plain in preferred:
+        newer = max((score for _, later, score in others if later > stamp and score > plain), default=None)
+        if newer is not None and entry["_final_score"] >= newer:
+            entry["_final_score"] = math.nextafter(newer, 0.0)  # right behind the best of them, no further
     ordered.sort(
         key=lambda entry: (
             -float(entry["_final_score"]),
