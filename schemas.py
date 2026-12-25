@@ -178,6 +178,7 @@ LCM_RECALL = {
         "original content: verbatim excerpts get lcm_expand(store_id=...), current-session summary hits get "
         "lcm_expand(node_id=...), and cross-session summary hits get lcm_expand(node_id=..., session_id=...). "
         "A hit without event_time has stored: the day this message was stored; for imported chats the day it was written. "
+        "For a summary, stored is the day of its last message. "
         "Not for retrieving exact/verbatim text within a known time range — "
         "use lcm_grep(mode='full_text') for that. It does not search large tool outputs saved as files; "
         "lcm_grep(session_scope='all') does. Not for full transcripts — after locating the right "
