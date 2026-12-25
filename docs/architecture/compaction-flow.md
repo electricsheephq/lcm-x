@@ -185,8 +185,9 @@ The checks, in the order the pass makes them:
   to a row stored behind it, for example the second copy of a message with a
   picture. When the probe refuses, the pass moves such messages right behind
   the slice and probes once more. They stay in the list until a later summary
-  covers their row. When no prepared leaf is stored, the list is put back as
-  it was. A tool call and its result only move together.
+  covers their row. When no prepared leaf is stored, the list and its row map
+  are put back as they were. A tool call and its result only move together, and
+  not at all when their id stands on more than one call or result in the list.
 - **Tool calls keep their results:** no call is separated from its result by
   the cut (see the last paragraph of this section).
 - **Every removed row covered:** each host row the publication removes is

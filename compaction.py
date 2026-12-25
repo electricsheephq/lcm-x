@@ -283,7 +283,7 @@ class _CompressionState:
     head_in_order: bool = False  # #3548: the leaf loop chose again, without a late row for the first message's text
     late_messages: frozenset = frozenset()  # #1162: that choice left these out too, by id() (not with host ids "on")
     placed_rows: Optional[tuple[Dict[int, int], set, list]] = None  # see _placed_rows; the list keeps the ids alive
-    late_moved: Optional[tuple[List[Dict[str, Any]], List[Dict[str, Any]]]] = None  # both lists in the prepared leaf's order
+    late_moved: Optional[tuple] = None  # both lists in the prepared leaf's order, and the row map as it was before
     resumed_prefix: bool = False
     resumed_ahead: int = 0
     noop_reason: str = ""
@@ -5611,6 +5611,7 @@ class CompactionMixin:
                 **({"window_reset": state.window_reset} if state.window_reset is not None else {}),
             )
         except Exception as exc:
+            self._put_row_map_back(state)
             if self._compress_binding_changed():
                 return "return", state.host_messages
             if leaf.prepared is not None:  # #787: counted by reason; a failed revalidation reruns the pass
@@ -6121,9 +6122,9 @@ class CompactionMixin:
             if match is not None:
                 leaf.prepared, leaf.to_compact, state.prep_low_water = match
                 if state.late_moved is not None:  # for this leaf; the next one starts from the pass's own lists
-                    state.working_messages, state.pressure_messages = state.late_moved
+                    state.working_messages, state.pressure_messages, _map = state.late_moved
             else:
-                state.late_moved = None
+                self._put_row_map_back(state)
         return "next", None
 
 
@@ -6216,6 +6217,11 @@ class CompactionMixin:
             state.head_in_order = state.head_in_order or bool(state.late_messages)
         return bool(state.late_messages)
 
+    def _put_row_map_back(self, state: _CompressionState) -> None:
+        """The leaf that messages were moved for is not stored. The pass keeps its own lists, so their row map comes back."""
+        if state.late_moved is not None:
+            self._compress_run.store_ids_by_message_id, state.late_moved = state.late_moved[2], None
+
     def _move_late_messages(self, state: _CompressionState, leaf: _LeafState, prepared) -> Optional[tuple]:
         """A prepared leaf was made from the stored rows in their order: put its messages in that order. A message in front
         of them or among them that is tied to a later row (a copy, or stored late) is not part of it: put it right behind
@@ -6240,11 +6246,15 @@ class CompactionMixin:
         calls = {_tool_call_id(call) for i in late for call in candidate[i].get("tool_calls") or ()}
         results = {str(candidate[i].get("tool_call_id") or "").strip() for i in late if candidate[i].get("role") == "tool"}
         order = [i for _row, i in sorted(inside)] + late
-        if calls != results or order == list(range(end)):
+        # A model can use an id again: with two calls or results of one id nobody knows here which ones belong together.
+        used = Counter(tool_id for message in state.working_messages for tool_id in (
+            *map(_tool_call_id, message.get("tool_calls") or ()), str(message.get("tool_call_id") or "").strip()))
+        if calls != results or any(used[tool_id] > 2 for tool_id in calls) or order == list(range(end)):
             return None
-        state.late_moved = working, _pressure = tuple(
+        working, pressure = (
             [*messages[:start], *(messages[start + i] for i in order), *messages[start + end:]]
             for messages in (state.working_messages, state.pressure_messages))
+        state.late_moved = working, pressure, self._compress_run.store_ids_by_message_id
         known = copy.copy(self._compress_run.store_ids_by_message_id or {})  # keeps what the map knows about held rows
         known.update(rows)
         self._compress_run.store_ids_by_message_id = known
@@ -6688,6 +6698,7 @@ class CompactionMixin:
         if budget.pre_leaf is not None:
             budget.pre_leaf.steps = sweep_step_seconds
         while leaf_passes < max_leaf_passes:
+            self._put_row_map_back(state)
             if promotion_frontier is not None and not leaf_prep.has_cached_leaf(*prepared_key, promotion_frontier):
                 promotion_frontier = None
             if promotion_frontier is None and condensation_pending:
@@ -6859,6 +6870,7 @@ class CompactionMixin:
                 if action == "return":
                     return result
             except Exception as exc:
+                self._put_row_map_back(state)
                 if self._compress_binding_changed():
                     return messages
                 if leaf_passes or not state.stub_first_fallback:
@@ -6892,7 +6904,7 @@ class CompactionMixin:
             state.pre_leaf_condensation_passes = pre_leaf_condensation_passes
             state.prep_freed = prep_freed
             state.prep_low_water = prep_low_water
-            state.pressure_messages = pressure_messages if state.late_moved is None else state.late_moved[1]
+            state.pressure_messages, state.late_moved = state.late_moved[1] if state.late_moved else pressure_messages, None
             state.promoted_leaves = promoted_leaves
             state.recovery_assembly_cap = recovery_assembly_cap
             state.refused_input = refused_input
@@ -6926,6 +6938,7 @@ class CompactionMixin:
             if action == "return":
                 return result
 
+        self._put_row_map_back(state)
         if (condensation_pending and (
             state.started_oversized or promotion_frontier is None
             or not leaf_prep.has_cached_leaf(*prepared_key, promotion_frontier)
