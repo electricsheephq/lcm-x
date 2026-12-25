@@ -1709,6 +1709,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
     partial_reasons: list[str] = []
     payload_bytes = 0
     payloads_searched = 0
+    payload_deadline = time.monotonic() + _LCM_GREP_WIDE_PAYLOAD_SECONDS  # listing the folder counts too
     if searches_externalized and wide_payloads:
         try:
             reader_storage = get_large_output_storage_dir(
@@ -1867,7 +1868,6 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
             wide_payloads and not reader_mode and externalized_refs is None and query.isascii()
             and not {"OR", "NOT"}.intersection(match_tokens)
         ) else []
-        payload_deadline = time.monotonic() + _LCM_GREP_WIDE_PAYLOAD_SECONDS
         for ref in candidate_refs:
             content_bytes = _LCM_GREP_EXTERNALIZED_CONTENT_BYTES
             if reader_mode:
