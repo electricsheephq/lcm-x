@@ -19,9 +19,10 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from hermes_lcm import command, command_router, mcp_reader, rollup_builder, rollup_periods, rollup_store, tools
+from hermes_lcm import command, command_router, escalation, mcp_reader, rollup_builder, rollup_periods, rollup_store, tools
 from hermes_lcm.command import _rollups_rebuild_text, _rollups_status_text
 from hermes_lcm.config import LCMConfig
+from hermes_lcm.dag import SummaryNode
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.inspect_tools import _temporal_rollups_status
 from hermes_lcm.rollup_periods import (
@@ -30,6 +31,7 @@ from hermes_lcm.rollup_periods import (
 from hermes_lcm.rollup_store import RollupStore
 from hermes_lcm.store import MessageStore
 from tests import test_issue_3280_local_days as days
+from tests import test_issue_3666_first_level_new_stores as slow
 
 HOST_ZONE = rollup_periods.host_zone  # conftest.py replaces it before each test, not before this import.
 BKK, NYC, TYO, LA = "Asia/Bangkok", "America/New_York", "Asia/Tokyo", "America/Los_Angeles"
@@ -654,6 +656,53 @@ def test_an_older_release_and_back_again_costs_one_round_each_way(own):
     assert stored_rollup_zone(h.dag.connection) == BKK
     ready = [row[:3] for row in rows if row[3] == "ready"]
     assert [row[:3] for row in _rows(h) if row[3] == "ready"] == ready and len(h.calls) <= len(ready)
+
+
+@pytest.mark.parametrize("binds", [False, True], ids=["compactions", "and a session start each day"])
+def test_weeks_that_always_fail_cost_no_more_in_a_store_with_its_own_zone(host, tmp_path, monkeypatch, binds):
+    """28 days, one compaction a day (#3666): every day is ready, and the model gets as many requests as in UTC days."""
+    asked, first = {}, slow.MONDAY
+    for zone in ("UTC", BKK):
+        host.process(hermes=zone)
+        (tmp_path / zone[:3]).mkdir()
+        with monkeypatch.context() as patch:
+            world, kinds = slow._World(tmp_path / zone[:3] / "lcm.db", patch), []
+            RollupStore(world.path, opening_config=world.config).close()
+            model, limit = escalation._invoke_summary_llm, rollup_builder._call_seconds
+
+            def weeks_fail(prompt, *args, **kwargs):
+                asked.setdefault(zone, []).append(kinds[-1])
+                if kinds[-1] != "day":
+                    raise RuntimeError("502 bad gateway")
+                return model(prompt, *args, **kwargs)
+
+            patch.setattr(escalation, "_invoke_summary_llm", weeks_fail)
+            patch.setattr(rollup_builder, "_call_seconds", lambda kind, *args: (kinds.append(kind), limit(kind, *args))[1])
+            breaker, guard = escalation.SummaryCircuitBreaker(), escalation.SummarySpendGuard()
+            world.now = datetime(first.year, first.month, first.day, tzinfo=ZoneInfo(zone)).astimezone(timezone.utc)
+            for n in range(28):
+                day = first + timedelta(days=n)
+                midnight = datetime(day.year, day.month, day.day, tzinfo=ZoneInfo(zone))
+                for hour in (1, 12, 23):  # In Bangkok 01:00 is still the UTC day before.
+                    stamp = (midnight + timedelta(hours=hour)).timestamp()
+                    with world.dag.connection as conn:
+                        row = conn.execute("INSERT INTO messages(session_id, role, content, timestamp) VALUES (?, 'user', ?, ?)",
+                                           (slow.SCOPE, "A dated fact. " * 40, stamp)).lastrowid
+                    world.dag.add_node(SummaryNode(
+                        session_id=slow.SCOPE, summary="A dated fact. " * 40, source_ids=[row], source_type="messages", depth=0,
+                        token_count=120, source_token_count=240, created_at=stamp, earliest_at=stamp, latest_at=stamp))
+                world.advance(((midnight + timedelta(hours=26)) - world.now).total_seconds())
+                if binds:
+                    slow._chain(world, after_compaction=False, guard=guard, breaker=breaker)
+                slow._chain(world, guard=guard, breaker=breaker)
+            assert [world.row("day", first + timedelta(days=n))["status"] for n in range(28)] == ["ready"] * 28
+            assert "ready" not in {world.row("week", first + timedelta(days=7 * n))["status"] for n in range(4)}
+            assert stored_rollup_zone(world.dag.connection) == (None if zone == "UTC" else zone)
+            world.dag.close()
+            world.messages.close()
+    counts = {zone: {kind: kinds.count(kind) for kind in ("day", "week", "month")} for zone, kinds in asked.items()}
+    print(counts)
+    assert len(asked[BKK]) <= len(asked["UTC"]), counts
 
 
 # -- rule 7: what /lcm rollups says ------------------------------------------------------------------------------------
