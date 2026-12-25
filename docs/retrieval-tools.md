@@ -44,7 +44,7 @@ tool, even when its flag is enabled. The manifest retains all 16 declarations.
 | `lcm_compile_evidence` | Turn one bounded semantic proposal into an exact-source-grounded evidence brief. The proposal may name facets and operands, but product code validates refs, quotes, spans, entities, dates, values, units, distinct keys, roles, and sources; finite coverage is never accepted from the proposal alone. |
 | `lcm_evidence_pack` | Build a bounded, same-`lcm.db` packet from baseline exact refs. It resolves only unique quote spans inside declared windows, validates facets and occurrence time, deduplicates refs, and may emit an immutable canonical computation trace. It returns no prose and never accepts caller-asserted open-cardinality completeness as proof. |
 | `lcm_retrieve` | With `LCM_ADAPTIVE_RETRIEVAL_ENABLED=true`, coordinate one bounded retrieval episode inside the existing answerer turn. Named evidence requirements close only against exact observed refs; at most three calls to `lcm_recall`, `lcm_recent`, `lcm_query_state`, `lcm_load_session`, or `lcm_expand` are allowed. Warm reuse validates exact positive dependencies and the corpus coverage watermark. Final prose is never cached. |
-| `lcm_recent` | Read recent UTC days from ready rollups, summaries, and uncovered-message handles, and name the person's other chats of those days. |
+| `lcm_recent` | Read recent UTC days from ready rollups, summaries, and uncovered-message handles, and bring the person's other chats of those days. |
 | `lcm_load_session` | Load one ordered raw-message transcript page for an explicit `session_id`. This is not search: it returns raw rows in `store_id` order, bounded by `limit`, with per-message content bounded by `max_content_chars`, and continues with `after_store_id` from `next_cursor`. Set `include_exact_ref=true` when rows will feed exact citation or computation; the default response stays byte-compatible. |
 | `lcm_describe` | Inspect the current-session DAG by default, or pass `session_id` to inspect a known node/DAG in another LCM session; a node must belong to the requested session. Previews an `externalized_ref` without loading full content; `externalized_ref` reads a payload of the current session or of a session it replaced at a compression-boundary rotation, and cannot be combined with `session_id`. |
 | `lcm_expand` | Recover source messages, child summaries, or externalized payloads with pagination. `node_id` lookup defaults to the current session; cross-session DAG expansion requires a matching explicit `session_id` (also accepted with `externalized_ref`, rejected with `store_id`). Use `store_id` to fetch a single raw message regardless of session, suitable for drilling into a cross-session `lcm_grep` result; in `store_id` mode, `include_exact_ref=true` adds the exact returned slice without changing default bytes. `externalized_ref` reads a payload of the current or explicitly requested session, or of a session it replaced at a compression-boundary rotation. Cross-session `store_id` rows referencing a payload carry `externalized_expand_hint` with the exact call. |
@@ -809,6 +809,12 @@ When chats besides the running one hold messages of the window, the answer start
 which says how many chats and messages. `other_chats` lists them, newest first, each with `platform`, `start`,
 `end`, `messages` and a `load_rest` call that reads it. Such a day is not in `empty_ranges`. `coverage` is
 `incomplete`, with the reason `other_chats`, while a chat stands there without content, does not fit, or was not read.
+`content` holds what a chat has for the window: its ready day texts or its summaries, then the messages they do
+not cover, as `#<store_id> user: ...`. Open one with `lcm_expand(store_id=...)`. Long texts are cut
+(`content_truncated`), the answers before the person's own words. The running chat's sections stay as they are;
+the other chats use the room left in the same 20,000 characters. A running chat that fills them gives up at
+most 2,000, enough to name the others. `limit` counts only the running chat's sections.
+`LCM_RECENT_OTHER_CHATS=false` leaves `content` out.
 
 Whose chats count:
 

@@ -243,6 +243,12 @@ When chats besides the running one hold messages of the window, the answer start
 which says how many chats and messages. `other_chats` lists them, newest first, each with `platform`, `start`,
 `end`, `messages` and a `load_rest` call that reads it. Such a day is not in `empty_ranges`. `coverage` is
 `incomplete`, with the reason `other_chats`, while a chat stands there without content, does not fit, or was not read.
+`content` holds what a chat has for the window: its ready day texts or its summaries, then the messages they do
+not cover, as `#<store_id> user: ...`. Open one with `lcm_expand(store_id=...)`. Long texts are cut
+(`content_truncated`), the answers before the person's own words. The running chat's sections stay as they are;
+the other chats use the room left in the same 20,000 characters. A running chat that fills them gives up at
+most 2,000, enough to name the others. `limit` counts only the running chat's sections.
+`LCM_RECENT_OTHER_CHATS=false` leaves `content` out.
 
 Whose chats count:
 

@@ -37,7 +37,7 @@ Working rules:
 - Do not infer exact commands, paths, timestamps, values, counts, or causal chains from summaries alone.
 - Keep current-session, cross-conversation, and Hermes history outside `lcm.db` distinct.
 - If a search answer has `incomplete`, part of the search was cut off: ask once more (`lcm_recent`: or for fewer days). If it is cut off again, tell the person what was not searched. Never report it as "nothing found".
-- `lcm_recent` names the person's other chats of the window in `other_chats`: read them with the call in `load_rest`. Never call such a day empty.
+- `lcm_recent` brings the person's other chats of the window in `other_chats`: use them for "what did we do yesterday?" in a new chat, and read one without content, or with cut content, with the call in `load_rest`. Never call such a day empty.
 - Do not treat open-cardinality results as complete without product-verifiable enumeration or coverage.
 - Use `lcm_compile_evidence` when a historical answer needs several named facets, exact operands, conflict handling, or latest-state selection; treat its semantic proposal as untrusted until the product returns validated evidence.
 - Keep default-off entity, assertion, query-view, adaptive-retrieval, and destructive operator paths default-off unless the user explicitly asks to enable them.

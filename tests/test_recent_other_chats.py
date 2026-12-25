@@ -244,6 +244,55 @@ def test_a_helper_run_sees_no_chats(chats, session, platform):
     _never(chats, "chatword")
 
 
+# The reach.
+
+def test_the_words_of_short_chats_stand_in_the_answer(chats):
+    chats.say("morning", "we fixed the heron pump", "the valve was stuck", at=NOON - timedelta(hours=3))
+    chats.say("evening", "the otter report is written")
+    chats.start()
+    answer = chats.ask()
+    first, second = answer["other_chats"]
+    assert first["content"].endswith("user: the otter report is written")
+    assert second["content"].split("\n")[1].endswith("assistant: the valve was stuck")
+    assert second["platform"] == "cli" and second["start"] < second["end"] and not second["content_truncated"]
+    store_id = int(second["content"].split("#")[1].split()[0])
+    assert "heron" in tools.lcm_expand({"store_id": store_id}, engine=chats.engine)
+    assert "without content" not in answer["other_chats_note"]
+    assert chats.ask("7d")["coverage"] == "complete"
+
+
+def test_summaries_come_first_and_their_messages_are_not_repeated(chats):
+    ids = chats.say("old", "rawone", "rawtwo")
+    chats.summary("old", "The heron pump was repaired.", ids)
+    chats.say("old", "afterwards we ate", at=NOON + timedelta(hours=1))
+    chats.start()
+    lines = chats.ask()["other_chats"][0]["content"].split("\n")
+    assert lines[0] == "The heron pump was repaired." and lines[1].endswith("user: afterwards we ate") and len(lines) == 2
+
+
+def test_a_ready_day_text_is_used(chats, monkeypatch):
+    from hermes_lcm import rollup_builder
+
+    monkeypatch.setattr(rollup_builder, "summarize_with_escalation", lambda text, **_: ("The day text about herons.", 1))
+    chats.summary("old", "a plain summary", chats.say("old", "rawone", "rawtwo"))
+    for _ in range(4):
+        rollup_builder.run_rollup_maintenance(chats.engine._dag, chats.config, "old")
+    chats.start()
+    content = chats.ask()["other_chats"][0]["content"]
+    assert "The day text about herons." in content and "a plain summary" not in content
+
+
+def test_the_last_finished_session_shows_the_words_no_summary_has(chats):
+    chats.start("first", key=DM, platform="telegram", sender=ONE)
+    ids = chats.say("first", "rawone", "rawtwo", key=DM, platform="telegram", sender=ONE)
+    chats.summary("first", "The heron pump was repaired.", ids)
+    chats.say("first", "afterwards we ate", key=DM, platform="telegram", sender=ONE, at=NOON + timedelta(hours=1))
+    chats.engine.on_session_end("first", [])
+    chats.start("second", key=DM, platform="telegram", sender=ONE)
+    text = json.dumps(chats.ask())
+    assert text.count("The heron pump was repaired.") == 1 and "afterwards we ate" in text
+
+
 def test_the_running_chat_keeps_its_own_part(chats):
     ids = chats.say("new", "runningone", "runningtwo")
     chats.summary("new", "Running chat summary.", ids)
@@ -260,6 +309,34 @@ def test_a_full_running_chat_gives_up_room_to_name_the_others(chats):
     chats.say("old", "we fixed the heron pump")
     answer = chats.ask()
     assert _sessions(answer) == ["old"] and answer["sections"][0]["content"].startswith("running words") and answer["truncated"]
+
+
+def test_long_messages_are_cut_and_the_persons_words_get_more(chats):
+    chats.say("old", *["mine " * 200, "theirs " * 1000] * 40)
+    chats.start()
+    answer = chats.ask()
+    chat = answer["other_chats"][0]
+    assert chat["content_truncated"] and answer["truncated"]
+    lines = chat["content"].split("\n")
+    assert len(lines) == 80 and len(lines[0]) > len(lines[1]) >= 80
+
+
+def test_messages_left_out_are_said(chats):
+    chats.say("old", *["tiny"] * 450)
+    chats.start()
+    chat = chats.ask()["other_chats"][0]
+    assert chat["messages"] == 450 and chat["content_truncated"]
+
+
+def test_the_switch_leaves_the_sentence_and_the_calls(tmp_path, monkeypatch):
+    monkeypatch.setenv("LCM_RECENT_OTHER_CHATS", "false")
+    chats = Chats(tmp_path, recent_other_chats=LCMConfig.from_env().recent_other_chats)
+    chats.say("old", "we fixed the heron pump")
+    chats.start()
+    answer = chats.ask("7d")
+    assert "heron" not in json.dumps(answer) and _sessions(answer) == ["old"]
+    assert "1 without content: call the tool in load_rest to read it." in answer["other_chats_note"]
+    assert answer["coverage"] == "incomplete"
 
 
 def test_local_days_decide_which_day_a_message_belongs_to(tmp_path):

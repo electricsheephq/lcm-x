@@ -97,6 +97,7 @@ CONFIG_ROWS = (
     ('rollup_from_first_level', 'LCM_ROLLUP_FROM_FIRST_LEVEL', 'bool', None),
     ('local_days', 'LCM_LOCAL_DAYS', 'bool', False),
     ('cover_notes_enabled', 'LCM_COVER_NOTES_ENABLED', 'bool', False),
+    ('recent_other_chats', 'LCM_RECENT_OTHER_CHATS', 'bool', True),
     ('summary_citation_dates', 'LCM_SUMMARY_CITATION_DATES', 'bool', False),
     # config._parse_float_env -> LCMConfig.from_env (construction time).
     ('critical_budget_pressure_ratio', 'LCM_CRITICAL_BUDGET_PRESSURE_RATIO', 'float', 0.0),

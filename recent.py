@@ -1051,7 +1051,7 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                         )
                     failure = "deadline"
                 if not require_summary_leads:
-                    others = _read_other_chats(conn, engine, window, now, family, event_time_dates)
+                    others = _read_other_chats(conn, engine, window, now, family, enabled, event_time_dates)
             finally:
                 if owns_transaction and conn.in_transaction:
                     conn.rollback()
@@ -1631,14 +1631,14 @@ _HELPER_PLATFORMS = frozenset({"cron", "subagent"})
 _HELPER_IDS = ("cron_", "bg_", "lcm-sidecar:")
 _SHARED_DIRECT_PLATFORMS = frozenset({"matrix", "ntfy", "raft", "a2a"})  # Their "dm" key can hold more people.
 _SENDER = "CASE sender_source WHEN 'gateway_principal' THEN sender_id END"
-_NAMED_CHATS = 10
+_NAMED_CHATS, _TEXT_CHATS, _TEXT_MESSAGES, _MESSAGE_CHARS, _SHORTEST_TEXT = 10, 24, 400, 1200, 80
 _NOTE_ROOM, _OTHER_ROOM, _CHAT_ROOM = 800, 2000, 800  # Characters. A full answer gives up _OTHER_ROOM of its own text.
 
 
 class _OtherChats:
     def __init__(self):
         self.owner, self.search, self.cut = "of this person", "", False
-        self.chats, self.unclear, self.days = [], [], set()
+        self.chats, self.texts, self.unclear, self.days = [], [], [], set()
 
 
 def _chat_kind(conversation, platform):
@@ -1717,10 +1717,10 @@ def _other_sessions(conn, lo, hi, late):
     return [(session, end) for session, (_, end) in sorted(found.items(), key=lambda item: item[1][0], reverse=True)]
 
 
-def _read_other_chats(conn, engine, window, now, family, event_time_dates):
+def _read_other_chats(conn, engine, window, now, family, enabled, event_time_dates):
     """The chats with messages in the window that the running chat may see, or None when it is no person's chat."""
     conn = _RecentDayQueries(conn, monotonic() + _READ_SECONDS)
-    others, calendar = _OtherChats(), window.calendar
+    others, calendar, reads = _OtherChats(), window.calendar, []
     scope, conversation = str(engine.current_session_id or ""), str(getattr(engine, "current_conversation_id", None) or "")
     kind = "" if scope.startswith(_HELPER_IDS) else _chat_kind(conversation, getattr(engine, "current_session_platform", ""))
     lo, hi = window.start.timestamp(), min(window.end, now).timestamp()
@@ -1763,10 +1763,54 @@ def _read_other_chats(conn, engine, window, now, family, event_time_dates):
                 "platform": " and ".join(sorted(platforms)), "start": _span_timestamp(int(first)),
                 "end": _span_timestamp(int(last)), "messages": count, "load_rest": [{
                     "tool": "lcm_load_session", "session_id": session, "time_from": floor(first), "time_to": ceil(last)}]})
+            reads.append((session, days, params))
+        for session, days, params in reads[:_TEXT_CHATS] if getattr(engine._config, "recent_other_chats", True) else ():
+            others.texts.append(_other_chat_text(
+                conn, session, days, params, where, window, now, family, enabled, event_time_dates))
     except (_RecentQueryDeadline, sqlite3.Error, AttributeError):
         logger.debug("LCM recent read of the other chats was cut off", exc_info=True)
-        others.cut = True
+        others.cut = not others.texts  # Once the first text is read, every chat is at least named.
     return others
+
+
+def _other_chat_text(conn, session, days, params, where, window, now, family, enabled, event_time_dates):
+    """A chat's [(rank, text)], day texts or summaries and then the messages they do not cover, and whether a message is cut."""
+    # The running chat's own part already has the summaries of its last finished session.
+    covering, reads = list(dict.fromkeys((session, *family))) if session in family else [session], []
+    for start, end in (window.calendar.bounds("day", day) for day in sorted(days, reverse=True)):
+        reads.append(_probe_recent_day(conn, covering, max(window.start, start), min(now, end), end <= now, enabled, True,
+                                       event_time_dates, window.calendar))
+    known = set().union(*(read.sources.covered_ids | read.sources.other_source_ids for read in reads))
+    parts = [] if session in family else [part for section in _compose_sections(reads, window, session) for part in section.parts]
+    rows = conn.execute(f"SELECT store_id, role, substr(content, 1, {_MESSAGE_CHARS}) {where} AND role IN ('user', 'assistant') "
+                        "AND content <> '' ORDER BY timestamp DESC, store_id DESC LIMIT ?", (*params, _TEXT_MESSAGES)).fetchall()
+    fresh = [row for row in reversed(rows) if row[0] not in known]
+    return [(0, part) for part in dict.fromkeys(parts)] + [
+        (1 if role == "user" else 2, f"#{store_id} {role}: {' '.join(text.split())}") for store_id, role, text in fresh
+    ], len(rows) == _TEXT_MESSAGES or any(len(row[2]) == _MESSAGE_CHARS for row in fresh)
+
+
+def _text_cost(items):
+    return sum(_json_text_cost(text) + 2 for _, text in items)
+
+
+def _fit_other_text(items, budget):
+    """Cut a chat's text to the budget: the answers most, then the person's words, then the summaries."""
+    if _text_cost(items) <= budget:
+        return "\n".join(text for _, text in items), False
+    while len(items) > 1 and len(items) * _SHORTEST_TEXT > budget:
+        items = [item for item in items if item[0] < 2] if any(item[0] == 2 for item in items) else items[::2]
+    fitted = {}
+    for rank, kept_back in ((0, 2), (1, 3), (2, 1)):
+        own = [index for index, item in enumerate(items) if item[0] == rank]
+        room = budget - min(_text_cost(item for item in items if item[0] > rank), budget // kept_back)
+        for index, share in zip(own, _water_fill([_text_cost([items[index]]) for index in own], room, None)):
+            text = items[index][1]
+            while text and (excess := _json_text_cost(text) + 2 - share) > 0:
+                text = text[:-excess]
+            fitted[index] = text
+            budget -= min(share, _json_text_cost(text) + 2)
+    return "\n".join(fitted[index] for index in sorted(fitted) if fitted[index]), True
 
 
 def _other_chats_note(others, named, unlisted):
@@ -1776,7 +1820,7 @@ def _other_chats_note(others, named, unlisted):
     counts = [chat["messages"] for chat in others.chats]
     note = f"This window also has {chats(counts)} {others.owner}, newest first in other_chats." if counts else ""
     if named:
-        note += f" Call the tool in load_rest to read {'it' if named == 1 else 'them'}."
+        note += f" {named} without content: call the tool in load_rest to read {'it' if named == 1 else 'them'}."
     if unlisted:
         note += f" {unlisted} more did not fit" + (": ask for fewer days." if len(others.days) > 1 else ".")
     if others.unclear:
@@ -1798,10 +1842,17 @@ def _add_other_chats(payload, others):
             section.update(content=section["content"][:-excess], content_truncated=True)
             result["truncated"] = True
     room = result["char_limit"] - len(_encode_recent(result)) - _NOTE_ROOM
-    entries = others.chats[:_NAMED_CHATS]
+    shown = max(0, min(len(others.texts), room // _CHAT_ROOM))
+    entries = [dict(chat, content="", content_truncated=False) if index < shown else chat
+               for index, chat in enumerate(others.chats[:shown + _NAMED_CHATS])]
     while entries and len(_encode_recent(entries)) > room:
         entries.pop()
-    named, unlisted = len(entries), len(others.chats) - len(entries)
+    shares = _water_fill([_text_cost(items) for items, _ in others.texts[:shown]], max(0, room - len(_encode_recent(entries))), None)
+    for entry, (items, cut), share in zip(entries, others.texts, shares):
+        entry["content"], shortened = _fit_other_text(items, share)
+        entry["content_truncated"] = cut or shortened
+        result["truncated"] |= entry["content_truncated"]
+    named, unlisted = max(0, len(entries) - shown), len(others.chats) - len(entries)
     if "coverage" in result and (named or unlisted or others.unclear or others.cut):
         result["coverage"] = "incomplete"
         result["incomplete_reasons"].append("other_chats")

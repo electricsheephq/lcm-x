@@ -354,6 +354,7 @@ A published retained-occurrence escape logs one WARNING per pass naming the stor
 - `LCM_SUMMARY_COVERAGE_LINE_LEGACY` (default `false`; env only): shows the time and ID range in the prompt for a summary that lacks a `Covers:` line. LCM-X derives it from the stored source rows in `LCM_SUMMARY_TIME_ZONE` and caches it in metadata. Stored summary text stays as written. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`.
 - `LCM_SUMMARY_CITATION_DATES` (default `false`; env only): in a new summary that covers more than one local day, writes the day beside a cited message number as in `(#12 on 12-04)`, with `~` for a save time, when the line shows no date such as `12-04` or `12/04`. LCM-X leaves message numbers between backticks or in fenced code blocks as written. It needs `LCM_SUMMARY_COVERAGE_LINE=true`, `LCM_SUMMARY_INPUT_STAMPS=true` and prompt version `4` or `5`. Existing summaries keep their text. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`.
 - `LCM_SUMMARY_TIME_ZONE` (default `UTC`; env only): IANA display zone for stamps, the policy date and coverage lines, for example `Asia/Tokyo`. An unknown or unavailable zone falls back to UTC with a config warning. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. With `LCM_LOCAL_DAYS` on, it also sets the days of the rollups and `lcm_recent`, and a change rebuilds the rollups.
+- `LCM_RECENT_OTHER_CHATS` (default `true`; env only): `lcm_recent` also brings the text of the same person's other chats of the period. `false`: it only names them, with the call that reads each. Whose chats count is in `recall-tools.md`.
 - `LCM_LOCAL_DAYS` (default `false`; env only): With it on, the days, weeks and months of the rollups and of `lcm_recent` are those of `LCM_SUMMARY_TIME_ZONE` instead of UTC, and `lcm_recent` names the zone in `time_zone`. The store notes the zone its rollups were built for. After a change of zone, or of this setting, the next maintenance pass marks every rollup stale and rebuilds them (except where Hermes allows [one compression call at a time](https://github.com/electricsheephq/lcm-x/blob/main/docs/operator-guide.md#rollups-one-compression-call)), about one model call for each period with content; until then `lcm_recent` answers from summaries. One store has one zone.
 
 For agents that read untrusted content, consider keeping prompt version `5` off.
@@ -543,6 +544,7 @@ without changing its behavior until removal.
 | `LCM_ROLLUP_FROM_FIRST_LEVEL` | `bool` | `null` | — | — |
 | `LCM_LOCAL_DAYS` | `bool` | `false` | — | — |
 | `LCM_COVER_NOTES_ENABLED` | `bool` | `false` | — | — |
+| `LCM_RECENT_OTHER_CHATS` | `bool` | `true` | — | — |
 <!-- END GENERATED CONFIG REFERENCE -->
 
 If Ollama listens only on IPv6, override the default `http://127.0.0.1:11434` with `LCM_OLLAMA_BASE_URL=http://[::1]:11434` or use `http://localhost:11434` as its value.
