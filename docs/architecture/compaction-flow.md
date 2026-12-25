@@ -128,7 +128,17 @@ is due but not prepared waits for the worker while the summaries stay within
 twice their budget; above that the sweep makes it at once. The worker then keeps
 up to eight merges instead of four, and plans behind a group that still waits
 for a leaf, so deeper merges are prepared too. A sweep that used no prepared
-leaf, a forced one and one with a focus topic work as before.
+leaf and one with a focus topic work as before.
+
+A typed `/compress` without a topic takes the same way, also below the trigger,
+if at least one prepared leaf is ready (`_typed_compress_uses_prepared`). It uses
+them down to the depth target, or to the line that the same `/compress` reaches
+without this rule, if that is lower. Above the ordinary low water that line is
+the low water; below it, it is what the one call takes (`_typed_compress_reach`).
+If the leaves got that far, it ends without a call. Otherwise, or if none fits,
+it goes on as without the rule and asks the model for a leaf. In both cases it
+stores the merges that are ready. It asks for one of its own only if no ready
+leaf fitted and the summaries take more than twice their target.
 
 A compaction can run while the worker waits for the model. What is finished
 then is kept if it still fits (`_still_fits`): a leaf that starts exactly where
