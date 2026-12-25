@@ -1957,8 +1957,8 @@ For a model on your own computer with a window of about 64,000 tokens, which is 
 **Why the defaults can be too big.** In a window of 65,536 tokens, LCM-X compacts at 49,152 (75%). Three things
 are still in the prompt afterwards: Hermes' own instructions and tools, the newest messages (up to 24,000
 tokens) and the summaries (aim: at most 12,288). If Hermes' part is 29,000 tokens, that adds up to 65,288, and
-the prompt can stay above 49,152 after every compaction. It still fits the window, but LCM-X soon compacts
-again. Two commands bring the sum down to 40,000:
+the prompt can stay above 49,152 after every compaction. It still fits the window, but LCM-X compacts again on
+nearly every turn, and the chat waits each time. Two commands bring the sum down to 40,000:
 
 ```bash
 hermes config set LCM_FRESH_TAIL_MAX_TOKENS 6000
@@ -1975,7 +1975,7 @@ the next answer, a negative `Headroom to trigger` means that the prompt is still
 
 **If summaries take too long.** A compaction stops a summary call after at most 115 seconds. A summary can read
 about 24,000 tokens and aims at 2,000. A model too slow for that never finishes one, and older messages leave the
-prompt without a summary. The log line `LCM compaction stop:` shows the seconds as `calls=`. Turn off thinking for
+prompt without a summary (in the test below, up to 368 of 400). The log line `LCM compaction stop:` shows the seconds as `calls=`. Turn off thinking for
 summaries first; not every model server obeys:
 
 ```bash
@@ -1992,13 +1992,14 @@ hermes config set LCM_SUMMARY_TIMEOUT_MS 270000
 ```
 
 Simulated chat of 200 turns with 1,200 tokens each and the 29,000 tokens from above. How many
-compactions left the prompt at 49,152 or more, by the model's speed (tokens read / written per second):
+compactions left the prompt at 49,152 or more, and how long the chat waited for compactions, averaged over all
+turns, by the model's speed (tokens read / written per second):
 
 | Settings | 1,000 / 50 | 500 / 25 | 250 / 12 |
 |---|---|---|---|
-| Defaults | 153 of 157 | 164 of 168 | 18 of 41, no summary finished |
-| The first two commands | 0 of 22 | 8 of 30 | 18 of 41, no summary finished |
-| Also more time | 0 of 22 | 0 of 22 | 6 of 30 |
+| Defaults | 153 of 157, 34 s | 163 of 167, 30 s | 18 of 41, no summary finished |
+| The first two commands | 0 of 22, 6 s | 8 of 30, 11 s | 18 of 41, no summary finished |
+| Also more time | 0 of 22, 6 s | 0 of 22, 11 s | 6 of 30, 24 s |
 
 At the first two speeds, the defaults were enough with 400 tokens a turn, and also with a window of 131,072. At
 250 / 12 they finished no summary there either; more time helped.
