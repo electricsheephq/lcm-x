@@ -92,6 +92,7 @@ from . import recent as _recent
 from .retrieval_context import RetrievalContext
 from .rollup_periods import RollupCalendar
 from .summary_prefix import COVER_NOTE_PREFIX, is_cover_note
+from .summary_stamps import best_row_time
 from .retrieval_core import (
     _hit_identity,
     _lcm_recall_excerpt_expand_hint,
@@ -6300,13 +6301,17 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     own = {store_id for hit in (entry["hit"] for entry in ordered) if (store_id := hit.get("store_id")) is not None
            and is_own_answer(identity_rows.get(store_id, hit))}
     place = getattr(engine, "current_conversation_id", None)  # /new, /resume and a reset begin another chat in it
+    sent: dict[int, float] = {}
+    for hit in (entry["hit"] for entry in ordered) if engine._config.event_time_dates else ():
+        seen, trusted = best_row_time(hit.get("timestamp"), identity_rows.get(hit.get("store_id"), {}).get("observed_at"))
+        if trusted and hit.get("node_id") is None:
+            sent[hit["store_id"]] = seen
     ordered = apply_prior(
         ordered, scope_session_ids, now, scope_bias,
         recency_floor=kwargs.get("recency_floor", getattr(engine._config, "recall_recency_floor", 0.5)),
         same_place={store_id for store_id, row in identity_rows.items()
                     if place and row.get("conversation_id") == place} - own,
-        last=window | own,
-        sent={store_id: row.get("sent_at") for store_id, row in identity_rows.items()} if engine._config.event_time_dates else {},
+        last=window | own, sent=sent,
     )
     ordered = window_rows_last(window_rows_last(ordered, window), own)
     # The #950 anchor is for a message the model does not have: it must not bring one of the window or an own answer back.

@@ -753,8 +753,6 @@ def duplicate_identity_rows(
         return {}
     if time.monotonic() >= deadline:
         return {}
-    from .store import _message_event_time_trusted_sql
-
     conn = None
     try:
         uri = f"{Path(engine._store.db_path).resolve().as_uri()}?mode=ro"
@@ -765,8 +763,7 @@ def duplicate_identity_rows(
         conn.set_progress_handler(lambda: int(time.monotonic() >= read_deadline), 1000)
         placeholders = ",".join("?" for _ in ids)
         rows = conn.execute(
-            "SELECT store_id, session_id, conversation_id, role, tool_call_id, tool_name, source, tool_calls, content, observed_at, "
-            f"CASE WHEN {_message_event_time_trusted_sql()} THEN observed_at END AS sent_at "
+            "SELECT store_id, session_id, conversation_id, role, tool_call_id, tool_name, source, tool_calls, content, observed_at "
             f"FROM messages WHERE store_id IN ({placeholders})", ids,
         ).fetchall()
         if time.monotonic() >= deadline:
@@ -1072,7 +1069,7 @@ def fuse_candidates(
 def apply_prior(
     entries: list[dict[str, Any]], scope_ids: set[str], now: float, bias: float,
     *, recency_floor: float = _LCM_RECALL_RECENCY_FLOOR,
-    same_place: Collection[int] = (), last: Collection[int] = (), sent: Mapping[int, float | None] | None = None,
+    same_place: Collection[int] = (), last: Collection[int] = (), sent: Mapping[int, float] | None = None,
 ) -> list[dict[str, Any]]:
     """Return scope/recency-ranked entries using the caller's explicit clock.
 
