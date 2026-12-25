@@ -45,6 +45,9 @@ ACCESSORS = {
     "rotate_backup_path",
     # Legacy-name migration notice derived from the host config (#471).
     "identity_migration",
+    # #3280: the zone whose days the tool descriptions name. Before the store is open it reads one note of it,
+    # read-only, and no row of a chat.
+    "tool_calendar",
 }
 
 # Model-reachable, but only from a slash command that gates before reaching

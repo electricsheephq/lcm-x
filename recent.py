@@ -35,8 +35,8 @@ from .message_copy import content_hash
 from .rollup_periods import (
     CoverageNode,
     RecentPeriodWindow,
-    RollupCalendar,
     UTC_CALENDAR,
+    engine_calendar,
     canonical_frontier,
     load_source_lineage,
     parse_recent_period,
@@ -482,7 +482,7 @@ def lcm_recent(args: Dict[str, Any], **kwargs: Any) -> str:
     try:
         # The parser intentionally validates missing/untyped tool input.
         now = datetime.now(timezone.utc)
-        calendar = RollupCalendar.from_config(engine._config)
+        calendar = engine_calendar(engine)
         window = parse_recent_period(args.get("period"), now=now, calendar=calendar)
     except ValueError as exc:
         return json.dumps({"error": str(exc)})
@@ -529,6 +529,8 @@ def _legacy_response(engine, window, requested_limit, limit, rollups, fallback_r
     }
     if window.calendar.enabled:
         response["time_zone"] = window.calendar.name
+    if window.calendar.unknown:
+        response["time_zone_note"] = window.calendar.unknown
     if fallback_reason is not None:
         response["fallback_reason"] = fallback_reason
     if requested_limit > _tools._LCM_RECENT_HARD_LIMIT_CAP:
@@ -1065,7 +1067,7 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                 family, rollup_family_error = _snapshot_family(store, engine, scope) if enabled else ([scope], None)
                 # Read the zone note in the rollups' snapshot. Rollups of another
                 # zone are missing for every path below, the legacy one included.
-                mismatch = enabled and (stored_rollup_zone(conn) or "UTC") != calendar.name
+                mismatch = enabled and (calendar.unknown or (stored_rollup_zone(conn) or "UTC") != calendar.name)
                 if mismatch:
                     rollups, reason = [], "time_zone"
                     enabled = False
@@ -1276,6 +1278,8 @@ def _composed_response(window, now, days, newest, count, requested_limit, limit,
     }, _recent_incomplete(window, days, newest, count, failure))
     if window.calendar.enabled:
         result["time_zone"] = window.calendar.name
+    if window.calendar.unknown:
+        result["time_zone_note"] = window.calendar.unknown
     if requested_limit != limit:
         result["limit_clamped_from"] = requested_limit
     return result
