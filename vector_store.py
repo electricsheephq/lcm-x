@@ -157,9 +157,10 @@ _SCORE_MARGIN = 1e-6
 # range, but no more than this many: then the range is so narrow that a list of it costs less.
 _DATED_LOOKUPS = 12_000
 _LOOKUP_STEP = 1_000
-# Reading a vector by its number takes about as long as 16 of a stretch: two small reads from the disk, not a part of one.
-_ROWS_PER_LOOKUP = 16
+# Measured on 270,000 vectors after a restart. Reading one by its number takes as long as 24 of a stretch.
+_ROWS_PER_LOOKUP = 24
 # Messages of a range that lead to more than every sixteenth vector are not listed: reading all costs about the same.
+# Finding vectors that lie scattered takes longer: then the limit is every 32nd.
 _ROWS_PER_LISTED = 16
 _SOURCE_LINEAGE_WORK_LIMIT = 4096
 
@@ -3197,10 +3198,11 @@ class VectorStore:
             return None
         sql, args = f"SELECT DISTINCT store_id FROM ({dated[0]})", dated[1]
         most = (conn.execute("SELECT max(rowid) FROM lcm_chunk_vectors").fetchone()[0] or 0) // _ROWS_PER_LISTED
-        found = conn.execute(
-            f"""SELECT count(*) FROM (SELECT 1 FROM ({sql}) r
-                CROSS JOIN lcm_chunk_meta m ON m.store_id = r.store_id LIMIT ?)""", [*args, most + 1]).fetchone()[0]
-        return (sql, args) if found <= most else None
+        # A chunk and its vector are stored together, so the index of the chunks tells whether the vectors lie close together.
+        found, low, high = conn.execute(
+            f"""SELECT count(*), min(id), max(id) FROM (SELECT m.rowid AS id FROM ({sql}) r
+                CROSS JOIN lcm_chunk_meta m ON m.store_id = r.store_id LIMIT ?)""", [*args, most + 1]).fetchone()
+        return (sql, args) if found <= most // 2 or (found <= most and high - low < 4 * found) else None
 
     @staticmethod
     def _recent_messages_sql(conn: sqlite3.Connection, since: float | None) -> tuple[str, list[Any]] | None:
