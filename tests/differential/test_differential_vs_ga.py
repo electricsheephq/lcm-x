@@ -59,8 +59,8 @@ def test_v0315_host_view_regression(case, outputs):
 
 
 def test_previous_ga_pin():
-    assert PREVIOUS_GA == "v0.33.0"
-    assert BASELINES[PREVIOUS_GA] == "d18b04269cb91cc24a801ee8bc420b46e32481f9"
+    assert PREVIOUS_GA == "v0.34.2"
+    assert BASELINES[PREVIOUS_GA] == "4b3751247251bf63a3a38417bd5739f2e46aee9d"
     assert BASELINE_CONFIG[PREVIOUS_GA] == "bare"
 
 
@@ -165,7 +165,8 @@ def test_host_view_promotion_low_water(pass_comparison, sent, stop, expected):
 def test_host_view_requires_two_passes_on_both_sides(pass_comparison, side, promotes):
     pass_comparison[0]["promotes"] = promotes
     pass_comparison[side]["calls"][0]["passes"].pop()
-    assert [failure["oracle"] for failure in compare(*pass_comparison)] == ["CASE"]
+    # A pass that is missing on the candidate's side also takes its prepared leaf along (A5).
+    assert [failure["oracle"] for failure in compare(*pass_comparison)] == ["CASE"] + ["A5"] * (side == 2)
 
 
 @pytest.mark.parametrize("side", [1, 2])
@@ -179,6 +180,16 @@ def test_host_view_requires_prepared_stop_on_both_sides(pass_comparison, side):
 def test_host_view_low_water_does_not_rise(pass_comparison, low_water, expected):
     pass_comparison[2]["calls"][0]["passes"][1]["low_water"] = low_water
     assert [failure["oracle"] for failure in compare(*pass_comparison)] == expected
+
+
+@pytest.mark.parametrize("promoted,expected", [((0, 2), []), ((0, 3), []), ((1, 0), ["A5"])])
+def test_host_view_uses_as_many_prepared_leaves_as_the_previous_ga(pass_comparison, promoted, expected):
+    for decision, count in zip(pass_comparison[2]["calls"][0]["passes"], promoted):
+        decision["promoted"] = count
+    failures = compare(*pass_comparison)
+    assert [failure["oracle"] for failure in failures] == expected
+    if failures:
+        assert failures[0]["detail"] == dict(metric="promoted_leaves", ga=2, candidate=sum(promoted))
 
 
 @pytest.mark.parametrize("worker_calls,expected", [(3, []), (4, ["R3"])])
@@ -289,7 +300,6 @@ class SummaryCoverageGap(AssertionError):
     """Stored history is outside both the live context and summary coverage."""
 
 
-@pytest.mark.xfail(strict=True, raises=SummaryCoverageGap, reason="#1247: 32K history lacks summary coverage")
 def test_i1247_32k_history_is_live_or_summarized(outputs):
     import json
     cid = "i1139_small_window_32k"
@@ -374,6 +384,23 @@ def test_i3448_delta_needs_an_outage_and_a_small_cut(change, accepted):
     case = dict(window=32_000, summarizer=change.get("summarizer", "outage"))
     candidate = dict(calls=cand, produced=["a", "b"], stored=change.get("stored", ["a", "b"]))
     assert i3448_fits_after_a_rejection(case, dict(calls=ga), candidate, {}) is accepted
+
+
+@pytest.mark.parametrize("change, accepted", [
+    ({}, True),
+    (dict(metric="compress_runs", ga=49, candidate=78), True),
+    (dict(candidate=129), False),
+    (dict(ga=4), False),
+    (dict(uncovered=1), False),  # the calls are accepted only for the summaries they buy
+    (dict(id="i1139_small_window_40k"), False),
+])
+def test_i1247_delta_is_one_cell_with_nothing_uncovered(change, accepted):
+    from .ACCEPTED_DELTAS import i1247_32k_history_is_summarised
+    case = dict(id=change.get("id", "i1139_small_window_32k"))
+    detail = dict(metric="summarizer_calls", ga=3, candidate=128)
+    detail.update({key: value for key, value in change.items() if key in detail})
+    assert i1247_32k_history_is_summarised(
+        case, {}, dict(uncovered_rows=change.get("uncovered", 0)), dict(detail=detail)) is accepted
 
 
 def test_i1123_40k_delta_is_a_separate_exact_cell():

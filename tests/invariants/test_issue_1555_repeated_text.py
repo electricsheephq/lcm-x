@@ -11,6 +11,7 @@ Synthetic rows only. The summariser is a stub; ingest, selection, matching and p
 
 from __future__ import annotations
 
+from tests.old_form import old_form
 import json
 
 import pytest
@@ -68,9 +69,9 @@ def test_a_repeated_text_does_not_stop_compaction(tmp_path, lines, summaries, sw
     engine, view, trace = _chat(tmp_path, lines, sweep=sweep, place=place, again=True)
     try:
         assert not any("contiguous" in reason or reason == LINEAGE for reason, _f, _n in trace), trace
-        assert len(view) <= 6, trace  # the recent tail and the summary, as in a chat whose texts all differ
+        assert len(old_form(view)) <= 6, trace  # the recent tail and the summary, as in a chat whose texts all differ
         frontier = _frontier(engine)
-        assert _shown_raw(engine, view) == sum(int(row["store_id"]) > frontier for row in _rows(engine)), trace
+        assert _shown_raw(engine, old_form(view)) == sum(int(row["store_id"]) > frontier for row in _rows(engine)), trace
         _audit(engine)
     finally:
         engine.shutdown()

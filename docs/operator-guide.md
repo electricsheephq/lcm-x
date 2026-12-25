@@ -689,10 +689,10 @@ Useful environment variables:
 | `LCM_SUMMARY_PREFIX_TARGET_TOKENS` | `0` | Positive values override the ratio. When the tokens setting is not positive and the ratio is `0`, the sweep uses one leaf budget capped at a quarter of the compaction threshold |
 | `LCM_SUMMARY_PREFIX_TARGET_RATIO` | `0` | Summary-frontier budget as a share of the model window, used when the tokens setting is not positive. Env only, valid from `0` up to but excluding `1` |
 | `LCM_BACKGROUND_LEAF_PREP_ENABLED` | `false` | #787 slice 1: after each turn, summarise the oldest raw backlog above the frontier off-turn (never the fresh tail) once the host count passes P = threshold − 0.15 × window. A stored preserved objective or task list can be included inside a leaf. If it would start the next leaf, preparation stops there. At the threshold crossing, publish matching prepared leaves with no model call. `/compress <topic>` asks the model itself; prepared summaries that still fit afterwards wait for the next compaction without a topic. If the host view implies different coverage, the mismatch ends promotion and foreground compaction resumes. The default low water is L = threshold − max(2 × chunk, 0.1 × window). During automatic threshold sweeps, preparation aims at a positive depth target below L. Promotion uses the active depth target when set and L otherwise. Prepared leaves are in memory only. Off on windows where P ≤ 0.30 × window or L ≤ 0, when `auxiliary.compression.max_concurrency` is 1, and while ignore-message patterns are set. `/lcm status` reports `background_leaf_prep` counters while on |
-| `LCM_BACKGROUND_LEAF_PREP_MAX_CALLS` | `8` | The background preparation's own spend guard: summariser calls per window (it also waits while the foreground guard has fewer than 2 calls left, and uses its own `prep:` circuit keys). At the limit preparation holds back and starts no backoff (#3443): the held job returns, and once the oldest call has left the window the next job can prepare again (the other admission checks still apply), so an idle session prepares nothing until its next turn. The `lcm_status` tool counts each job it holds back as `held_by_spend_guard` (under `background_leaf_prep`), and one INFO line per window says it is holding back |
+| `LCM_BACKGROUND_LEAF_PREP_MAX_CALLS` | `8` | The background preparation's own spend guard: summariser calls per window (it also waits while the foreground guard has fewer than 2 calls left, and uses its own `prep:` circuit keys). At the limit preparation holds back and starts no backoff (#3443): the held job returns, and once the oldest call has left the window the next job can prepare again (the other admission checks still apply), so an idle session prepares nothing until its next turn. The `lcm_status` tool counts each job it holds back as `held_by_spend_guard` (under `background_leaf_prep`), and one INFO line per window says it is holding back. When a chat's prepared leaves are refused or passed over twice in a row, one leaf at a time is prepared for it until one is used (`brake_trips`) |
 | `LCM_BACKGROUND_LEAF_PREP_WINDOW_S` | `600` | The window of that guard, in seconds |
 | `LCM_BACKGROUND_MERGE_PREP_ENABLED` | `false` | With leaf preparation enabled, the worker prepares merges after the leaf step, even when the leaf level rule prepares no leaves. Merges use at most half the shared call window, a merge call needs more than half of the limit left and at least two calls, so a limit of 1 allows none. A last-resort merge result is retried only after the sources or summary route change. Turn ends plan merges only when they already enqueue a preparation job. With both switches on, a threshold sweep promotes prepared leaves and publishes matching prepared merges without a call. If the prefix started over the cap and remains over it, the sweep runs foreground merges first and reserves time for one leaf. Otherwise it writes foreground leaves first and merges with the remaining budget. The merge counters appear in `/lcm status` when background leaf preparation is enabled |
-| Background preparation diagnostics | | No new preparation call is admitted during a marked turn or while `compress()` is running. An admitted call keeps its normal timeout. Post-call, engine turn completion or session end clears the turn mark, with a one-hour fallback when the host omits completion. Each model attempt logs an INFO line with the conversation, leaf or group number, elapsed seconds and estimated token counts. `/lcm status` reports `prepared_merges` (results cached), `cached_merges` (available now), `published_merges` and `dropped_merges` under `background_leaf_prep`. |
+| Background preparation diagnostics | | No new preparation call is admitted during a marked turn or while `compress()` is running. An admitted call keeps its normal timeout. Post-call, engine turn completion or session end clears the turn mark, with a one-hour fallback when the host omits completion. Each model attempt logs an INFO line with the conversation, leaf or group number, elapsed seconds and estimated token counts. `/lcm status` reports `prepared_merges` (results cached), `cached_merges` (available now), `published_merges` and `dropped_merges` under `background_leaf_prep`. At most 64 chats wait for preparation in one process; past that the one waiting longest is dropped (`jobs_dropped`), and its next turn queues it again |
 | Background preparation quota stop | | A provider quota or billing refusal pauses prep across the profile for `LCM_SUMMARY_SPEND_BACKOFF_SECONDS` (default `1800`). The call logs `outcome=quota_stop` and one WARNING with the conversation ID, leaf or group number and backoff duration. |
 | `LCM_FOREGROUND_SOFT_SECONDS` | `60` | Sweep soft target, counted from `compress()` entry: after the first stored leaf or condensed node, no summariser call starts unless its recent duration says it ends by then. A pass's first leaf is exempt, unless extraction is on (`0` = none; at most the hard bound) |
 | `LCM_FOREGROUND_HARD_SECONDS` | `120` | Sweep hard bound, counted from `compress()` entry: no summariser call starts unless it is expected to end, with a finalize reserve, by then, and none gets a timeout past it (`0` or invalid = `120`) |
@@ -735,9 +735,9 @@ Useful environment variables:
 | `LCM_SUMMARY_TIME_ZONE` | `UTC` | IANA display time zone for stamps, the prompt date and coverage lines. Unknown or unavailable zones fall back to UTC with a config warning. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. With `LCM_LOCAL_DAYS` on, it also sets the days of the rollups and `lcm_recent`, and a change rebuilds the rollups. |
 | `LCM_TEMPORAL_ROLLUPS_ENABLED` | `true` | Enable derived UTC day/week/month summary rollups and their maintenance hooks |
 | `LCM_ROLLUP_PAGED_READ_ENABLED` | `true` | Enables paged reads in day, week and month rollup builds. Pages hold 4,096 rows, plus one where needed to detect another page or overflow. The build fails above 65,536 scope or aggregate sources, lineage roots, nodes or edges. Set to `false` to use the 4,096-row work limit. Command inspection, recent retrieval and the maintenance existence check still read a rollup's sources in one statement. |
-| `LCM_ROLLUP_DAILY_TARGET_TOKENS` | `5000` | Target size for daily rollup summarization |
+| `LCM_ROLLUP_DAILY_TARGET_TOKENS` | `5000` | Target size for daily rollup summarization; for a day built the older way, the prompt names at most half of the day's input (#3778) |
 | `LCM_ROLLUP_DAILY_MAX_TOKENS` | `15000` | Hard token ceiling for a daily rollup |
-| `LCM_ROLLUP_AGGREGATE_MAX_TOKENS` | `20000` | Hard token ceiling for weekly and monthly rollups |
+| `LCM_ROLLUP_AGGREGATE_MAX_TOKENS` | `20000` | Hard token ceiling for weekly and monthly rollups; for a week or month built the older way, the prompt names at most half of the period's input (#3778) |
 | `LCM_ROLLUP_BUILDS_PER_PASS` | `2` | Maximum rollups built by one automatic pass or `/lcm rollups rebuild` command |
 | `LCM_ROLLUP_BUILDS_PER_TURN` | `0` | A positive value enables turn-end requests and sets the session's build-start allowance. Zero and negative values keep the default behavior. |
 | `LCM_ROLLUP_FROM_FIRST_LEVEL` | by store | Unset or invalid: on for a store whose rollup tables this release made, off for every store that already had them. `true` or `false` wins on every store. See [Which stores build from first-level summaries](#first-level-stores). When on, build UTC day rollups from dated first-level summaries, weeks from ready days, and months from ready whole weeks and edge days. Existing rows stay readable. To replace older rows for a month, rebuild its content days first, its whole weeks second, and the month last. Each `/lcm rollups rebuild` command takes one UTC date. |
@@ -932,6 +932,8 @@ reply checked against the contract. If the host reports that the reply reached i
 `finish=length`, the fault is `cut_at_limit`, and `parser=<code>` beside it holds the fault found in the text.
 The INFO line remains `LCM summary contract shape: check=<check> last_line=<list|heading|bold|trailing|missing|other>`.
 For empty and reasoning-only replies, the result line adds only `fault=<code>` after `reason=no_content`.
+Where Hermes reports the provider and model of the call, each of these warnings adds `route=<provider>/<model>`
+after `model=...`; `model=<default>` or `<task-default>` means that LCM-X itself names no model.
 These diagnostics omit reply text and tag names.
 
 If `cut_at_limit` returns often for one model, that model needs more room than the limit allows (with some
@@ -1280,7 +1282,8 @@ then stand under it, as they can in the older way, if:
   whose size is not recorded, or whose messages would have to be cut, counts as longer.
 - The request with its own messages brings no usable answer. LCM-X makes one such
   request, to the first available model only, and then asks from the summaries in the
-  same build. If a fallback model has to answer, the day comes from the summaries.
+  same build. So a fallback model normally gets the summaries. While the first model is
+  paused after failures, the next one gets that one request with the messages.
 - A long tool result has lost its saved file. Then only that summary keeps its text.
 
 A day written from its summaries stays so until something makes it stale or you rebuild
@@ -1302,12 +1305,10 @@ period waits and is tried again. The extra request counts as a call for the spen
 if it was the last one allowed, the period waits for a later pass, and a long catch-up in
 which many extra requests fail takes more passes. Day texts can also get longer this way.
 If those of a week are then too long for the window of your summary model, the week waits
-until one of its days or your settings change. With a summary model whose window is only
-32,768 tokens and about 12,000 to 24,000 tokens of conversation a day, some weeks are
-therefore not written. Choose a summary model with a larger window there; in our tests with
-made-up chats, 64,000 tokens were enough. If the texts take longer than the week's time
-limit, the week is tried again at growing intervals, at last once a day. Its month waits
-with it.
+until one of its days or your settings change. In our tests with made-up chats a window of
+32,768 tokens was enough; if the day texts of a week come to more than about 24,000 tokens
+together, it is not. If the texts take longer than the week's time limit, the week is tried
+again at growing intervals, at last once a day. Its month waits with it.
 
 Days that were built before this change stay as they are until something makes them
 stale or you rebuild them. A day gets no rollup before a compaction has summarised it.
@@ -1324,7 +1325,13 @@ unless `LCM_SUMMARY_TIMEOUT_MS` or Hermes' `auxiliary.compression.timeout` is se
 then that limit applies to all of them. Exactly 120 in the Hermes profile counts as
 not set, because older Hermes versions often saved that default into it. To keep 120
 seconds for all calls, set `LCM_SUMMARY_TIMEOUT_MS=120000`. A build makes a second
-call when the first one fails, and each fallback model adds two more. A day built from
+call when the first one fails, and each fallback model adds two more. The second call
+asks for a shorter text. For a week or month built from first-level summaries that is at
+most 4,000 tokens, whatever `LCM_L2_BUDGET_RATIO` says, with at most 8,000 reserved for
+the answer (12,000 with prompt version 2). This leaves the days more room in a model with
+a small window, for example 32,768 tokens. A week or month that an earlier release parked
+for its size is not tried again until one of its days or your settings change, or you
+rebuild it. A day built from
 first-level summaries can make one more before these, with its own messages.
 
 So a build takes minutes, sometimes much longer. With one summary model, and every
@@ -1660,6 +1667,11 @@ After `/branch` in a messaging chat, older messages that had already left the
 chat without a summary stay out of the branch's view, and a search in the
 branch does not find them unless it covers other sessions too
 ([#3809](https://github.com/electricsheephq/lcm-x/issues/3809)).
+
+The summary a branch starts with stays in view and goes into the branch's own
+next summary, unless one of your `ignore_message_patterns` matches its text. It
+still belongs to the first chat: `lcm_expand` cannot open its number from the
+branch.
 
 With Hermes' `compression.in_place: false` (the default is `true`), every
 compaction starts a new session, and the same happens there: messages that
@@ -2087,9 +2099,8 @@ rows are found from the parent by `lcm_grep` with the default
 `session_scope='current'` (the current session plus its delegated subagents), by
 `session_scope='all'`, by `session_scope='session'` with the child's id, and by
 `lcm_recall`; a hit from a child carries `lineage: "subagent of <parent id>"`.
-Auxiliary sessions (background memory review, memory/skills-only toolsets and
-auxiliary model calls such as compaction and titles) stay excluded and store
-nothing. If a child's rows cannot be stored, LCM logs one warning naming the
+Auxiliary sessions (background memory review and auxiliary model calls such as
+compaction and titles) stay excluded and store nothing. If a child's rows cannot be stored, LCM logs one warning naming the
 child and the reason.
 
 ### Large tool-output handling

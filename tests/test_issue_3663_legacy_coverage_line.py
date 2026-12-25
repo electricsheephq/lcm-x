@@ -1,5 +1,6 @@
 """Render dates for existing summaries without changing their durable text."""
 
+from tests.old_form import old_form
 import sqlite3
 import time
 from contextlib import closing, contextmanager
@@ -219,6 +220,7 @@ def test_trial_assembly_verifies_its_uncached_carrier_without_writing(tmp_path):
         assert _entry(engine, node_id) is None
         committed = engine._assemble_context(None, deepcopy(tail))
         assert trial == committed
+        trial = old_form(trial)
         assert len(trial) == 3 and "\nCovers: " in trial[0]["content"]
         assert engine._generated_context_carrier_remainder(trial[0]) == "First request"
         assert _entry(engine, node_id) is not None

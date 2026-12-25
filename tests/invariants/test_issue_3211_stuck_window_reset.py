@@ -111,11 +111,11 @@ def test_repeated_compress_on_a_healthy_session_is_not_called_stuck(tmp_path, su
         view = engine.compress(view, current_tokens=160_000)
         engine.note_turn_complete()
         assert len(view) < 40
-        for streak in (1, 2, 3):
+        for _again in range(3):
             view = engine.compress(view, force=True)
             engine.note_turn_complete()
-            record = engine._store.read_metadata_json("stuck_window_candidate:S")
-            assert (record["streak"], record["backlog_tokens"]) == (streak, 0)
+            assert engine._last_compression_noop_reason == "no eligible raw backlog outside fresh tail"
+            assert engine._store.read_metadata_json("stuck_window_candidate:S") is None
             status = handle_lcm_command("status", engine)
             assert "compaction stuck:" not in status and COMMAND not in status
     finally:
@@ -148,6 +148,14 @@ def test_older_record_gives_the_series_start_only_when_it_is_the_first(stalled, 
     current = _metadata(engine, CANDIDATE)
     assert current["streak"] == streak + 1
     assert current.get("first_time") == (1_700_000_000 if streak == 1 else None)
+
+
+def test_refusal_status_is_quiet_for_an_old_record_with_nothing_waiting(stalled):
+    """Up to v0.34 a pass with nothing to compact left such a record."""
+    engine, _ = stalled
+    engine._store.write_metadata_json([CANDIDATE], json.dumps(_metadata(engine, CANDIDATE) | {"backlog_tokens": 0}))
+    status = handle_lcm_command("status", engine)
+    assert "compaction stuck:" not in status and COMMAND not in status
 
 
 def test_refusal_status_reads_old_record(stalled):
