@@ -104,17 +104,16 @@ def _last_stored(host: sqlite3.Connection, ids: list[str], copied: list[tuple[fl
         "AND m.observed_at IS NULL AND m.store_id < p.store_id AND m.session_id IN (SELECT value FROM json_each(?))",
         (point, json.dumps(ids))).fetchone()[0]
     point = first or point
-    before, bare = None, []  # the place of the copied message before, and the messages without a time since then
-    for store_id, when, role in stored:
-        n = last if store_id == point else place.get((when, role))
-        if n is None:
-            bare += [store_id] if when is None else []
-            continue
-        if before is not None and len(bare) > max(0, n - before - 1):  # more than were copied between the two
-            return max(row_id for _, row_id in held if row_id < bare[0])
-        if store_id >= point:
-            break
-        before, bare = n, []
+    bare = host.execute("SELECT store_id, role, coalesce(tool_call_id, content) FROM lcm.messages WHERE session_id IN "
+                        "(SELECT value FROM json_each(?)) AND observed_at IS NULL AND store_id < ? ORDER BY store_id",
+                        (json.dumps(ids), point)).fetchall()
+    if bare:  # one of them is later if Hermes has the same message only behind the copied ones
+        said: tuple[set[Any], set[Any]] = (set(), set())
+        for when, role, text in host.execute("SELECT timestamp, role, coalesce(tool_call_id, content) FROM main.messages "
+                                             "WHERE session_id IN (SELECT value FROM json_each(?))", (json.dumps(ids),)):
+            said[when > copied[last][0] and (when, role) not in place].add((role, text))
+        stop = next((row[0] for row in bare if row[1:] in said[True] and row[1:] not in said[False]), point + 1)
+        point = max((store_id for store_id in (point, *(row[1] for row in held)) if store_id < stop), default=0)
     return point or None
 
 

@@ -170,8 +170,10 @@ def _made_after_six(tmp_path, *stored):
     ((-1, -2, -3, -4, -5, -6, -7, -8, 4, 5, 6, 7, 8, 9), -6),  # an older version kept no times, then a restart
     ((1, 2, 3, 4, -8, 5, 6), 4),  # a later reply without its time between two copied messages
     ((1, -2, 3, -4, 5, -8, 6), 5),
+    ((1, 2, 3, 4, -8, 5, 7, 6), 4),
     ((1, -2, 3, -4, 5, 6, -8), 6),
     ((1, -2, -3, -4, 5, 6, 7), 6),  # a branch of a branch: copied replies and tool results have no time
+    ((-1, -2, -3, -4, -5, -7, -8, 4, 5, 6, 7, 8), None),  # the last copied one was missed at first
 ])
 def test_messages_that_were_stored_late_do_not_open_later_ones(tmp_path, stored, point):
     first, branch, ids = _made_after_six(tmp_path, *stored)
@@ -180,6 +182,37 @@ def test_messages_that_were_stored_late_do_not_open_later_ones(tmp_path, stored,
         opens = "expanded" in _expand(branch, node_id=_node(first, "first", [ids[number]]))
         assert opens == (point is not None and ids[number] <= ids[point]), number
         assert not (opens and abs(number) > 6)
+
+
+def test_a_message_that_hermes_never_kept_moves_nothing(tmp_path):
+    host = Host(tmp_path)
+    rows = _rows("first", 1, 9)
+    rows[7]["content"] = rows[1]["content"]  # "Done." again, after the branch
+    host.session("first")
+    host.say("first", rows)
+    first = _engine(tmp_path, "first")
+    ids = [first._store.append("first", row) for row in (
+        rows[0], {**rows[1], "timestamp": None}, {"role": "user", "content": "[a notice]"}, *rows[2:])]
+    host.session("branch", "first")
+    host.say("branch", rows[:6])
+    assert _point(_engine(tmp_path, "branch")) == ids[6]
+
+
+def test_desktop_leaves_tool_results_out_of_its_copies(tmp_path):
+    """The first chat is a branch itself: LCM-X holds its copied replies and tool results without their times."""
+    host = Host(tmp_path)
+    rows = _rows("first", 1, 9)
+    for n in (1, 3, 5):
+        rows[n] = {**rows[n], "role": "tool", "tool_call_id": f"call {n}"}
+    host.session("first")
+    host.say("first", rows)
+    first = _engine(tmp_path, "first")
+    ids = [first._store.append("first", {**row, "timestamp": None if 1 <= n <= 5 else row["timestamp"]}) for n, row in enumerate(rows)]
+    host.session("branch", "first")
+    host.say("branch", [row for row in rows[:7] if row["role"] != "tool"])
+    branch = _engine(tmp_path, "branch")
+    assert _point(branch) == ids[6]
+    assert "expanded" in _expand(branch, node_id=_node(first, "first", ids[:7]))
 
 
 def test_a_clock_that_was_ahead_once_does_not_open_later_messages(tmp_path):
