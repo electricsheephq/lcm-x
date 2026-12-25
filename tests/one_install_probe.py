@@ -119,10 +119,14 @@ def talk_in(text: str) -> str:
 
 
 def talk(tag: str, number: int) -> tuple[str, str]:
-    """A turn about nothing: long enough that a day of it fills the window more than once."""
+    """A turn about nothing: long enough that a day of it fills the window more than once. In A the agent gives the same answer
+    every time, as it often does ("Done."): then the first message that a compaction keeps also stands among the summarised ones,
+    and only the position tells them apart when the person comes back to this chat (#1250)."""
     rng = random.Random(f"{tag}-{number}")
-    return (f"[{tag}{number:02d}] " + " ".join(rng.choices(WORDS, k=60)),
-            f"[{tag}{number:02d}] noted. " + " ".join(rng.choices(WORDS, k=1_100)))
+    asked = f"[{tag}{number:02d}] " + " ".join(rng.choices(WORDS, k=60))
+    if tag == "A":
+        return asked, "Noted. " + " ".join(random.Random(tag).choices(WORDS, k=1_100))
+    return asked, f"[{tag}{number:02d}] noted. " + " ".join(rng.choices(WORDS, k=1_100))
 
 
 class Life:

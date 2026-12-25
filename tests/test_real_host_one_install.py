@@ -104,19 +104,23 @@ def every_turn_is_answered(week: dict[str, Any]) -> bool:
 
 
 def compacted(week: dict[str, Any]) -> bool:
-    """Also the first chat after /new, /resume and two restarts, when other chats have used the same place (#1250)."""
-    done = {(day, chat) for day in DAYS for chat, status, *_ in week[day]["compactions"] if status == "compacted"}
-    return {("first", life.CHAT), ("second", life.OTHER), ("branch", life.CHAT), ("branch", life.BRANCH)} <= done
+    """Also the first chat after /new, /resume and two restarts, when other chats have used the same place (#1250). None fails
+    on the way: there the summary was paid for and thrown away, turn after turn, until the old messages had left the list."""
+    tried = {(day, chat, status) for day in DAYS for chat, status, *_ in week[day]["compactions"]}
+    done = {(day, chat) for day, chat, status in tried if status == "compacted"}
+    return {("first", life.CHAT), ("second", life.OTHER), ("branch", life.CHAT), ("branch", life.BRANCH)} <= done and not any(
+        status == "error" for *_, status in tried)
 
 
 def stored_once(week: dict[str, Any]) -> bool:
-    """What the script said on the first two days is stored exactly once, looked at on the third, under the chat in which it was said. Tool results
-    and the days after that are not looked at."""
+    """What was said on the first two days is stored exactly as often as it was said, under the chat in which it was said: once,
+    but for the answer that the agent gave again and again. Looked at on the third day. Tool results are not looked at."""
     said = [(life.CHAT, text) for text in (life.FIRST, life.OLD, life.VET)] + [(life.OTHER, life.NEW)]
     for chat, tag, turns in life.SMALL_TALK:
         said += [(chat, text) for number in range(turns) for text in life.talk(tag, number)]
     rows = Counter((chat, content) for chat, role, content in week["last"]["rows"] if role in ("user", "assistant"))
-    return all(rows[line] == 1 and sum(count for (_, text), count in rows.items() if text == line[1]) == 1 for line in said)
+    return all(rows[line] == times == sum(count for (_, text), count in rows.items() if text == line[1])
+               for line, times in Counter(said).items())
 
 
 def new_chat_is_empty(week: dict[str, Any]) -> bool:
