@@ -280,7 +280,7 @@ class _CompressionState:
     dropped_replayed_scaffold_messages: bool = False
     skipped_unprojected_summary_head: bool = False
     head_in_order: bool = False  # #3548: the leaf loop chose again, without a late row for the first message's text
-    late_messages: frozenset = frozenset()  # #1162: that choice left these out, by id() (never with host ids "on")
+    late_messages: frozenset = frozenset()  # #1162: that choice left these out too, by id() (not with host ids "on")
     resumed_prefix: bool = False
     resumed_ahead: int = 0
     noop_reason: str = ""
@@ -6128,17 +6128,25 @@ class CompactionMixin:
 
     def _head_waits_for_a_late_row(self, state: _CompressionState, leaf: _LeafState) -> bool:
         """#3548: the text behind our own summary is tied to a stored row behind the rows of later messages, and the
-        whole list waits for that row.
-
-        #1162: every message counts, not only that text, unless host ids are "on": there more tool results would leave the
-        chat without a summary (#2934)."""
-        if host_message_uid_mode() != "on":
-            state.late_messages = self._late_messages(state, leaf)
-            return bool(state.late_messages)
+        whole list waits for that row."""
         working = state.working_messages[leaf.leading_anchor_count:]
         late = (self._compress_run.store_ids_by_message_id or {}).get(id(working[0])) if working else None
         return (late is not None and self._generated_context_carrier_remainder(working[0]) is not None
                 and self._get_store_id_map_for_messages(working, head_in_order=True).get(id(working[0])) != late)
+
+    def _chooses_again(self, state: _CompressionState, leaf: _LeafState) -> bool:
+        """Nothing here can be stored. Choose again without a late row for that text (#3548); when that does not apply or
+        does not help, without a row for any late message (#1162). Not with host ids "on": there more tool results would
+        leave the chat without a summary (#2934)."""
+        if leaf.prepared is not None or state.late_messages:
+            return False
+        if not state.head_in_order and self._head_waits_for_a_late_row(state, leaf):
+            state.head_in_order = True
+            return True
+        if host_message_uid_mode() != "on":
+            state.late_messages = self._late_messages(state, leaf)
+            state.head_in_order = state.head_in_order or bool(state.late_messages)
+        return bool(state.late_messages)
 
     def _late_messages(self, state: _CompressionState, leaf: _LeafState) -> frozenset:
         """The messages, by id(), that are tied to a stored row behind the rows of later messages (a copy, or a message
@@ -6250,8 +6258,7 @@ class CompactionMixin:
             state.sweep_stop_reason = "time_budget_exhausted"
             return "break", None
         if leaf.anchored_input == []:
-            if leaf.prepared is None and not state.head_in_order and self._head_waits_for_a_late_row(state, leaf):
-                state.head_in_order = True
+            if self._chooses_again(state, leaf):
                 return "continue", None
             blocked = self._store_complete_blocked
             state.noop_reason = (_RETAINED_NOOP_REASON + " (store_id=%d role=%s kind=%s)" % blocked[:3]
@@ -6315,6 +6322,8 @@ class CompactionMixin:
             # #3548: the second choice never pays for a summary that the publication would refuse, in no try.
             leaf.can_be_stored = lambda chunk: self._leaf_can_be_stored(leaf, chunk, dependent_reply_message_ids)
             if not leaf.can_be_stored(leaf.summary_input_chunk):
+                if self._chooses_again(state, leaf):
+                    return "continue", None
                 state.noop_reason, state.unattributed_leaf_refused = "selected leaf chunk lacks raw store lineage", True
                 self._remember_stuck_window_refusal(state)
                 return "break", None
