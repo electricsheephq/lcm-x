@@ -49,6 +49,9 @@ logger = logging.getLogger(__name__)
 
 _UID_COPY_SOURCES = ContextVar("_UID_COPY_SOURCES", default=None)
 _UID_DROP_INPUT = ContextVar("_UID_DROP_INPUT", default=None)
+# What a compaction pass has read of the summaries' rows, per store: (highest node id, nodes up to it, one mark per
+# store id). A value is replaced as a whole, never changed in place. None outside a pass.
+_COVERED_ROWS = ContextVar("_COVERED_ROWS", default=None)
 _SCAN_LIMIT = 2000  # owned rows per source page; a larger eligible backlog drains over later passes
 _SCAN_EXTEND = 4  # a first tool group open at the cap is re-read once with this many times the page
 _COPY_WINDOW = 8000  # store ids before the scanned prefix; a lookup miss leaves the row summarized
@@ -272,10 +275,11 @@ class StoreCompleteMixin:
         """Rows an existing message-sourced summary (any session) already covers: never reclaimed."""
         if not store_ids:
             return set()
-        conn = self._store.connection
-        if not conn.in_transaction:  # an uncommitted node can be rolled back and its id given out again
+        conn, known = self._store.connection, _COVERED_ROWS.get()
+        # Not with an open transaction: an uncommitted node can be rolled back and its id given out again.
+        if known is not None and not conn.in_transaction:
             try:
-                marks = self._store_complete_coverage_marks(conn)
+                marks = self._store_complete_coverage_marks(conn, known)
                 return {sid for sid in map(int, store_ids) if 0 <= sid < len(marks) and marks[sid]}
             except (ValueError, TypeError, MemoryError, RecursionError):
                 logger.debug("LCM coverage marks: unusual source ids; asking the store", exc_info=True)
@@ -286,17 +290,14 @@ class StoreCompleteMixin:
         ).fetchall()
         return {int(row[0]) for row in found}
 
-    def _store_complete_coverage_marks(self, conn) -> bytearray:
+    def _store_complete_coverage_marks(self, conn, known) -> bytearray:
         """One mark per store id under a message-sourced summary, as the store is now. The statement in
         ``_store_complete_node_covered`` unpacks every summary of the store at each question; a pass unpacks
         them once and then only newer ones. Node ids are never given out twice and a node's sources never
         change, so the same number of nodes up to the highest known one means the same nodes. Any other
         number (a deletion, here or in another process) reads them all again. Count and newer nodes come from
         one statement, so from one state of the store."""
-        run = self._compress_run
-        if run.covered_rows is None or run.covered_rows[0] is not self._store:
-            run.covered_rows = self._store, 0, 0, bytearray()
-        _, top, count, marks = run.covered_rows
+        top, count, marks = known.get(self._store) or (0, 0, bytearray())
         while True:
             # The unary plus counts over the small index instead of the table with the summary texts.
             rows = conn.execute(
@@ -319,7 +320,7 @@ class StoreCompleteMixin:
                     marks.extend(bytes(max(0, max(ids) + 1 - len(marks))))
                     for sid in ids:
                         marks[sid] = 1
-            run.covered_rows = self._store, max(row[0] for row in nodes), count + len(nodes), marks
+            known[self._store] = max(row[0] for row in nodes), count + len(nodes), marks
         return marks
 
     def _drop_uid_covered_live_rows(self, messages):

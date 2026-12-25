@@ -56,8 +56,10 @@ DELETIONS = [_delete_here, _delete_elsewhere, _delete_and_write_elsewhere]
 
 @pytest.fixture
 def engine(tmp_path):
-    engine = _engine(tmp_path, True)
+    """As inside one pass."""
+    engine, scope = _engine(tmp_path, True), store_complete._COVERED_ROWS.set({})
     yield engine
+    store_complete._COVERED_ROWS.reset(scope)
     engine.shutdown()
 
 
@@ -108,6 +110,21 @@ def test_unusual_source_ids_are_asked_in_the_store(engine, source_ids):
         assert engine._store_complete_node_covered(ASKED) == expected
 
 
+def test_a_list_read_halfway_leaves_no_trace(engine):
+    _node(engine, [3])
+    assert engine._store_complete_node_covered(ASKED) == {3}
+    odd = _node(engine, [5, "6"])
+    assert engine._store_complete_node_covered(ASKED) == {3, 5}
+    _delete_elsewhere(engine, odd)
+    assert engine._store_complete_node_covered(ASKED) == {3}
+
+
+def test_a_summary_number_below_one_is_asked_in_the_store(engine):
+    _raw(engine, "INSERT INTO summary_nodes (node_id, session_id, depth, summary, token_count, source_token_count, "
+                 "source_ids, source_type, created_at) VALUES (-5, 'third', 0, 's', 1, 1, '[4]', 'messages', 1.0)")
+    assert engine._store_complete_node_covered(ASKED) == {4}
+
+
 def test_a_failed_look_is_an_error_and_not_an_empty_answer(engine):
     _node(engine, [3])
     engine._store_complete_node_covered(ASKED)
@@ -153,7 +170,7 @@ def test_a_pass_summarizes_the_rows_of_a_summary_deleted_meanwhile(tmp_path, mon
             else:
                 engine._store.connection.set_trace_callback(statements.append)
             results.append(_play(engine, patch, delete))
-        assert engine._compress_run.covered_rows is None  # nothing stays in memory after the pass
+        assert store_complete._COVERED_ROWS.get() is None  # nothing stays in memory after the pass
         engine.shutdown()
     assert results[0] == results[1]
     hidden, calls, nodes, frontier, _ = results[1]
@@ -166,6 +183,7 @@ def test_a_pass_summarizes_the_rows_of_a_summary_deleted_meanwhile(tmp_path, mon
 def test_a_pass_unpacks_each_summary_once(engine, monkeypatch):
     for n in range(50):
         _node(engine, [10_000 + n])
+    _node(engine, [1, 2], kind="nodes")
     unpacked = []
 
     class Json:
@@ -177,6 +195,6 @@ def test_a_pass_unpacks_each_summary_once(engine, monkeypatch):
             return json.loads(text, *args, **kwargs)
 
     monkeypatch.setattr(store_complete, "json", Json)
-    _, calls, nodes, _, _ = _play(engine, monkeypatch)
+    _, calls, _, _, _ = _play(engine, monkeypatch)
     old = [text for text in unpacked if text.startswith("[100")]
     assert calls > 3 and len(old) == 50
