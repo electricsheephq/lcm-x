@@ -19,7 +19,7 @@ from contextlib import closing, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from types import SimpleNamespace
 from datetime import date, datetime, timezone
-from functools import cache, partial
+from functools import partial
 from itertools import zip_longest
 from pathlib import Path
 from typing import Any, Dict, TYPE_CHECKING
@@ -126,8 +126,10 @@ from .search_query import (
     requires_like_fallback, sanitize_like_query, agent_grep_operands,
 )
 from .sidecar_ingest import sidecar_session_id
-from .head_copy import _head_copy_candidate, exclude_head_copies, known_head_copies_in_rows, known_head_copy_ids
-from .store import _normalize_observed_at, build_message_fts_spec, get_recall_message, is_own_answer
+from .head_copy import (
+    _head_copy_candidate, exclude_head_copies, head_copies_in_list, known_head_copies_in_rows, known_head_copy_ids,
+)
+from .store import _normalize_observed_at, build_message_fts_spec, is_own_answer
 from .vector_store import VectorStore, _interrupt_read_on_deadline
 from .config import effective_embedding_model, LCMConfig, embedding_provider_id, normalize_embedding_provider, profile_bound
 from .config import _recall_extra_entries, _recall_later_statements, _recall_snippet_window_hits
@@ -1090,16 +1092,21 @@ def _parse_load_session_roles(value: Any) -> tuple[list[str], str | None]:
     return roles, None
 
 
-def _slice_loaded_content(content: Any, max_content_chars: int) -> dict[str, Any]:
+# In front of a stored row's words once LCM-X's own summary head is taken off. Offsets count the stored text without it.
+_SUMMARY_TAKEN_OFF = "[summary taken off] "
+
+
+def _slice_loaded_content(content: Any, max_content_chars: int, words_start: int | None = None) -> dict[str, Any]:
     text = content or ""
-    sliced = text[:max_content_chars]
-    has_more = len(sliced) < len(text)
+    start = words_start or 0
+    sliced = text[start:start + max_content_chars]
+    has_more = start + len(sliced) < len(text)
     return {
-        "content": sliced,
+        "content": sliced if words_start is None else _SUMMARY_TAKEN_OFF + sliced,
         "content_chars": len(text),
         "content_returned_chars": len(sliced),
         "content_truncated": has_more,
-        "next_content_offset": len(sliced) if has_more else 0,
+        "next_content_offset": start + len(sliced) if has_more else 0,
     }
 
 
@@ -1109,9 +1116,10 @@ def _serialize_loaded_message(
     max_content_chars: int,
     *,
     include_exact_ref: bool = False,
+    words_start: int | None = None,
 ) -> dict[str, Any]:
     stored_session_id = row.get("session_id", "")
-    content_slice = _slice_loaded_content(row.get("content", "") or "", max_content_chars)
+    content_slice = _slice_loaded_content(row.get("content", "") or "", max_content_chars, words_start)
     item: dict[str, Any] = {
         "store_id": row.get("store_id"),
         "session_id": stored_session_id,
@@ -1125,6 +1133,8 @@ def _serialize_loaded_message(
         "next_content_offset": content_slice["next_content_offset"],
         "from_current_session": bool(engine.current_session_id) and stored_session_id == engine.current_session_id,
     }
+    if words_start is not None:
+        item["content_offset"] = words_start
     if row.get("tool_call_id"):
         item["tool_call_id"] = row.get("tool_call_id")
     if row.get("tool_calls"):
@@ -1133,7 +1143,8 @@ def _serialize_loaded_message(
         item["tool_name"] = row.get("tool_name")
     store_id = row.get("store_id")
     if include_exact_ref and isinstance(store_id, int) and content_slice["content_returned_chars"] > 0:
-        item["exact_ref"] = f"lcm:{store_id}:0-{content_slice['content_returned_chars']}"
+        start = words_start or 0
+        item["exact_ref"] = f"lcm:{store_id}:{start}-{start + content_slice['content_returned_chars']}"
     return item
 
 
@@ -1194,7 +1205,7 @@ def lcm_load_session(args: Dict[str, Any], **kwargs) -> str:
         if error:
             return json.dumps({"error": error})
         with store._read_snapshot():
-            row = get_recall_message(store, anchor) if anchor is not None else None
+            row = store.get(anchor) if anchor is not None else None
             if not row or row.get("session_id") != session_id:
                 return json.dumps({"error": "anchor_store_id must identify a message in session_id"})
             window = {}
@@ -1207,18 +1218,14 @@ def lcm_load_session(args: Dict[str, Any], **kwargs) -> str:
                 session_id, roles=roles or None, time_from=time_from, time_to=time_to,
             )
 
-            @cache
-            def copy_ids(sid):
-                return known_head_copy_ids(store.connection, sid)
-
-            copies = copy_ids(session_id)
+            copies_in_chat, _ = head_copies_in_list(store.connection, *store._session_load_where(session_id))
+            copies, starts = head_copies_in_list(store.connection, where, where_args)
             copy_filter = {"_copy_ids": copies} if copies else {}
-            exclude_head_copies(where, where_args, copies)
-            total_messages = store._count_session_rows(where, where_args)
+            total_messages = store._count_session_rows(where, where_args) - len(copies)
             rows = store.load_session_window(
-                session_id, anchor_store_id=anchor, window_cap=40, _snapshot_copy_ids=copy_ids, **window)
-            window_end = rows[-1]["store_id"]
-            if roles or time_from is not None or time_to is not None:
+                session_id, anchor_store_id=anchor, window_cap=40, _snapshot_copy_ids=lambda _: copies_in_chat, **window)
+            window_end = rows[-1]["store_id"] if rows else anchor
+            if rows and (roles or time_from is not None or time_to is not None):
                 rows = [r for r in store.load_session_page(
                     session_id, after_store_id=rows[0]["store_id"] - 1, limit=len(rows),
                     roles=roles or None, time_from=time_from, time_to=time_to, **copy_filter)
@@ -1233,7 +1240,7 @@ def lcm_load_session(args: Dict[str, Any], **kwargs) -> str:
             if not has_more:
                 next_cursor = None
     else:
-        total_messages, rows = store.load_recall_session_page(
+        total_messages, rows, starts = store.load_recall_session_page(
             session_id, after_store_id=after_store_id, limit=limit + 1,
             roles=roles or None, time_from=time_from, time_to=time_to)
         page_rows = rows[:limit]
@@ -1253,6 +1260,7 @@ def lcm_load_session(args: Dict[str, Any], **kwargs) -> str:
                 row,
                 max_content_chars,
                 include_exact_ref=include_exact_ref,
+                words_start=starts.get(row["store_id"]),
             )
             for row in page_rows
         ],
