@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .runtime_identity import _plugin_metadata, plugin_docs_url
-from .config import companion_enable_command, containment_base_dir
+from .config import companion_command, containment_base_dir
 from .db_bootstrap import SQLITE_WAL_RESET_ACTION, sqlite_wal_reset_warning
 
 
@@ -311,19 +311,19 @@ def doctor_guidance_for_check(check: dict[str, Any]) -> dict[str, Any] | None:
             rationale = "the stored profile is held; full-text recall is active"
         elif isinstance(detail, dict) and "coverage: unavailable" in str(detail.get("readiness", "")):
             action = DOCTOR_ACTION_INSPECT
-            command = "inspect embedding coverage SQLite read errors and database access, then re-run `/lcm doctor`"
+            command = "inspect embedding coverage SQLite read errors and database access, then call lcm_doctor again"
             warning_only = True
             rationale = "embedding coverage could not be read; full-text recall is active"
         elif (isinstance(detail, dict) and detail.get("available") and
               str(detail.get("readiness", "")).startswith(("model: preparing;", "model: unavailable("))):
             action = DOCTOR_ACTION_INSPECT
-            command = "inspect background model preparation; run `/lcm embed warmup` if preparation fails, then re-run `/lcm doctor`"
+            command = "inspect background model preparation; run `/lcm embed warmup` if preparation fails, then call lcm_doctor again"
             warning_only = True
             rationale = "local model preparation is in progress or needs retry; full-text recall is active"
         elif (status == "warn" and isinstance(detail, dict)
               and str(detail.get("reason", "")).startswith(("summary catch-up stalled", "summary catch-up failing"))):
             action = DOCTOR_ACTION_INSPECT
-            command = f"{detail['reason']}; run `/lcm embed backfill --apply`, then check `/lcm doctor` again"
+            command = f"{detail['reason']}; run `/lcm embed backfill --apply`, then call lcm_doctor again"
             warning_only = True
             rationale = "summary catch-up needs attention; full-text recall is active"
         elif (status == "warn" and isinstance(detail, dict) and detail.get("cpu_limited")
@@ -337,24 +337,24 @@ def doctor_guidance_for_check(check: dict[str, Any]) -> dict[str, Any] | None:
             readiness = str(detail.get("readiness", ""))
             if "coverage: unavailable" in readiness:
                 action = DOCTOR_ACTION_INSPECT
-                command = "inspect embedding coverage SQLite read errors and database access, then re-run `/lcm doctor`"
+                command = "inspect embedding coverage SQLite read errors and database access, then call lcm_doctor again"
                 rationale = "embedding coverage could not be read; full-text recall is active"
             elif readiness.startswith("model: preparing;"):
                 action = DOCTOR_ACTION_INSPECT
-                command = "inspect background model preparation; run `/lcm embed warmup` if preparation fails, then re-run `/lcm doctor`"
+                command = "inspect background model preparation; run `/lcm embed warmup` if preparation fails, then call lcm_doctor again"
                 rationale = "local model preparation is in progress; full-text recall is active"
         elif isinstance(detail, dict) and detail.get("cloud_setup") and detail["cloud_setup"] == detail.get("reason"):
             # The cloud setup item below supplies the action for this warning.
             return None
         elif status == "warn":
             action = DOCTOR_ACTION_INSPECT
+            limited = isinstance(detail, dict) and detail.get("cpu_limited")
             command = (
-                "semantic retrieval is configured but not runnable: install the local fastembed dependency "
-                "companion with `hermes plugins install electricsheephq/lcm-x/companions/"
-                "hermes-lcm-x-local-embeddings --ref <LCM-X-40-character-SHA>`; if installed, run "
-                f"`{companion_enable_command()}`. Otherwise fix "
-                "LCM_EMBEDDING_PROVIDER/LCM_EMBEDDING_MODEL and provider credentials. Restart Hermes "
-                "after enable, then run `/lcm embed warmup` and re-run `/lcm doctor`. Nothing is lost meanwhile -- the lossless "
+                "semantic retrieval is configured but not runnable: for the local fastembed model run "
+                f"`{companion_command()}`; for another provider fix "
+                "LCM_EMBEDDING_PROVIDER/LCM_EMBEDDING_MODEL and its credentials. "
+                + ("This host has 2 or fewer effective CPUs, so also set LCM_EMBEDDINGS_ENABLED=true. " if limited else "")
+                + "Then restart Hermes and call lcm_doctor again. Nothing is lost meanwhile -- the lossless "
                 "store is intact and recall falls back to full-text"
             )
             warning_only = True

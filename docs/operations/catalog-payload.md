@@ -5,6 +5,7 @@ Catalog installs use a generated runtime payload under `plugin/` on the append-o
 The payload is the conservative AST import closure of root `__init__.py` plus the
 reviewed assets in `release/payload-assets.txt`. Conditional and lazy imports count.
 No development trees ship. Adding a runtime asset requires reviewing the allowlist.
+`optional` before a name means that older tags may lack the file; any other missing file stops the build.
 
 The **Publish catalog payload** workflow builds from a `v*` tag's resolved commit.
 Manual dispatch accepts an existing source tag, including historical backfills. It
@@ -70,10 +71,10 @@ Rollback re-pins the catalog to a retained previous dist commit, with its matchi
 version and `subdir`. Never rewrite or remove dist history.
 Find the installed dist commit with `hermes plugins list` (short pin), or the full
 `revision` in `$HERMES_HOME/plugins/.install-metadata.json`.
-For a dependency companion, use the **source SHA**, not the installed dist revision:
-read it from `payload: <tag> <source-sha>` on the exact dist commit, or `source_sha`
-in that commit's manifest / matching release asset. The catalog installation itself
-does not expose this source SHA.
+The dependency companion needs neither SHA: its command names a fixed source commit
+(`LOCAL_EMBEDDINGS_COMPANION_COMMIT` in `config.py`), the same in the payload's README
+and in what `lcm_doctor` prints. `after-install.md` names no command: Hermes shows that file in a
+frame, where a long line breaks and cannot be copied.
 
 ## Scanner and consent boundary
 

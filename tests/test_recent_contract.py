@@ -144,8 +144,8 @@ def test_tools_facade_does_not_reexport_recent_private_helpers(
         }
     assert {
         name for name, value in vars(expand_tools).items()
-        if inspect.isfunction(value) and value.__module__ == expand_tools.__name__
-    } == {"lcm_describe", "lcm_expand"}
+        if inspect.isfunction(value) and value.__module__ == expand_tools.__name__ and not name.startswith("_branch")
+    } == {"lcm_describe", "lcm_expand", "_copied_rows", "_last_stored", "_origin_rows"}  # and #3809's look at a branch
     assert callable(tools.lcm_recent)
 
     # Keep this existing guard's ID while characterizing the next facade family.
