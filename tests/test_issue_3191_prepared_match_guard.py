@@ -715,6 +715,45 @@ def test_our_summary_quotes_the_marker_of_a_paste_in_front_of_a_question(tmp_pat
         assert (4 if inside else 7) in read or any(question["content"] in str(row["content"]) for row in output), published
 
 
+@pytest.mark.parametrize("ids", ["off", "shadow", "on"])
+@pytest.mark.parametrize("held, used", [("quoted", False), ("alone behind a blank", False), ("another role's", False), ("alone", True)],
+                         ids=["quoted", "behind-a-blank", "of-another-role", "alone"])
+def test_a_paste_behind_our_summary_and_a_stored_row_that_names_its_file(tmp_path, monkeypatch, ids, held, used):
+    """The list shows the pasted text; the mapped row holds the marker of its file. The leaf's worker read the paste only
+    where the marker is the whole row, and of a file of the same role. Everywhere else it read a few words about it."""
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", ids)
+    _home(tmp_path)
+    stored = [_message(i) for i in range(12)]
+    paste = "row 6 " + "x" * 600 + " Remember to lock the shed. " + "x" * 600
+    stored[6 if not used else 2]["content"] = paste
+    with _session(tmp_path, large_output_externalization_enabled=True,
+                  large_output_externalization_threshold_chars=50_000) as engine:
+        marker = _payload_marker(engine, {"content": paste, "role": "assistant" if held == "another role's" else "user"})
+        monkeypatch.setitem(globals(), "SUMMARY", f"The log shows {marker} there.\nExpand for details about: turns")
+        engine.ingest(deepcopy(stored[:4]))
+        _prepare(engine, monkeypatch, 2)
+        shown = engine.compress(stored[:4], current_tokens=PROMPT)
+        assert engine._store_complete_frontier() == 2
+        engine.note_turn_complete()
+        _reconciled(engine, monkeypatch, stored)
+        engine._store.connection.execute("UPDATE messages SET content = ? WHERE store_id = 3", (
+            {"quoted": f"The log says {marker} there", "alone behind a blank": f" {marker}"}.get(held, marker),))
+        engine._store.connection.commit()
+        head = next(row["content"] for row in shown if engine._verified_lcm_summary_prefix_end(row["content"]))
+        head = head[:engine._verified_lcm_summary_prefix_end(head)]
+        source = stored[2 if used else 6]
+        joined = dict(source, content=f"{head}\n\n{paste}")
+        view = [joined, *(row for row in stored[3:] if row is not source)]
+        prompts = _observe_summary_inputs(monkeypatch)
+        prep = _prepare(engine, monkeypatch, 4)
+        published = _observe_publications(engine, monkeypatch)
+        mapped = engine._get_store_id_map_for_messages(view)
+        output = engine.compress(view, current_tokens=PROMPT)
+        assert mapped.get(id(joined)) == (7 if ids == "on" and not used else 3)  # Hermes' id finds the paste's own row
+        assert prep.counters["promoted"] == used, published
+        assert used or any("lock the shed" in text for text in [*prompts, *(str(row["content"]) for row in output)]), published
+
+
 @pytest.mark.parametrize("shape", ["split-before-ref", "bare-string-list", "output-text-extra-field"])
 def test_prepared_structured_payload_marker_replay_shapes(tmp_path, monkeypatch, uid_mode, shape):
     _home(tmp_path)
