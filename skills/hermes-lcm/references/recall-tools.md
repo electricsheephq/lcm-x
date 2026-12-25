@@ -36,7 +36,7 @@ Use for discovery across current-session raw messages and summary nodes.
 
 - `query` is FTS5 text by default; it is not a regex.
 - Indexed history full-text queries AND terms by default; uppercase OR/NOT, quoted phrases, and term* prefixes (2+ alphanumeric characters) are honoured.
-- In `mode='full_text'`, indexed history zero hits with multiple terms retry once with any-term matching; `retried='any_term'` reports this. The retry ranks by relevance unless a `sort` was given. Top-level OR/NOT queries and CJK/emoji substring searches do not retry.
+- In `mode='full_text'`, indexed history zero hits (stored answers of LCM's own tools do not count) with multiple terms retry once with any-term matching; `retried='any_term'` reports this. The retry ranks by relevance unless a `sort` was given. Top-level OR/NOT queries and CJK/emoji substring searches do not retry.
 - With `session_scope='all'` or `'session'` and no `content_scope`, a full-text search also searches saved tool outputs, newest first, for about half a second, unless a message of another chat holds all the words (the current chat and earlier answers of these tools do not count). Files stand first, fill the places that messages leave free, and take at most three places from the messages. `partial` says how many were searched and why it stopped; name one session to search older ones.
 - `content_scope='externalized'` matches the query as typed or all its terms in any order (quoted phrases kept, uppercase OR honoured); a NOT query matches only as typed.
 - Keep `sort='recency'` for recent events, use `sort='relevance'` for the strongest older match, and use `sort='hybrid'` when both matter.
