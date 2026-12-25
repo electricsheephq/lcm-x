@@ -70,9 +70,8 @@ def _two_passes(engine, view, summarize, caplog):
     rows = engine._store.get_session_messages(engine._session_id)
     calls = summarize.call_count
     extraction = Mock()
-    engine._run_pre_compaction_extraction = extraction
     engine._schedule_pre_compaction_assertions = extraction
-    engine._config.extraction_enabled = engine._config.assertion_extraction_enabled = True
+    engine._config.assertion_extraction_enabled = True
     # The warning reads the pass's own store-id map, which the pass restores on exit (#2344); keep what it saw.
     warned_maps = []
     warn = engine._warn_unattributed_leaf

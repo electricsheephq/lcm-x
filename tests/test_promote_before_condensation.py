@@ -257,20 +257,6 @@ def test_promotions_do_not_open_pre_leaf_depth_catchup(sweep, monkeypatch, provi
     assert events[:3] == ["promote", "promote", "condense"]
 
 
-def test_decision_extraction_keeps_rc1_order(sweep, monkeypatch, provider, clock):
-    engine = sweep(leaves=1, extraction_enabled=True)
-    view = _view(110)
-    _prepare(engine, view, 1)
-    events = _trace(monkeypatch, provider, clock, seconds=5)
-    monkeypatch.setattr(engine_module, "extract_before_compaction", lambda **kwargs: events.append("extract"))
-    monkeypatch.setattr(compaction, "_THRESHOLD_FULL_SWEEP_MAX_PASSES", 4)
-    _seed_estimate(engine, 25)
-
-    engine.compress(view, current_tokens=55_000)
-
-    assert events == ["condense"] * 3 + ["extract", "promote", "extract", "leaf"]
-
-
 def test_prioritized_leaves_still_schedule_assertions(sweep, monkeypatch, provider, clock):
     engine = sweep(assertion_extraction_enabled=True)
     view = _view(110)
@@ -288,19 +274,6 @@ def test_prioritized_leaves_still_schedule_assertions(sweep, monkeypatch, provid
 
     assert events == ["schedule", "promote"] * 3 + ["condense", "condense"]
     assert scheduled == [list(leaf.covered_store_ids) for leaf in chain]
-
-
-def test_prepared_leaf_outside_prioritized_promotion_still_extracts(sweep, monkeypatch, provider, clock):
-    engine = sweep(leaves=1, extraction_enabled=True)
-    view = _view(110)
-    _prepare(engine, view, 1)
-    engine._config.threshold_full_sweep_enabled = False
-    events = _trace(monkeypatch, provider, clock, seconds=5)
-    monkeypatch.setattr(engine_module, "extract_before_compaction", lambda **kwargs: events.append("extract"))
-
-    engine.compress(view, current_tokens=55_000)
-
-    assert events[:2] == ["extract", "promote"]
 
 
 def test_pre_leaf_warning_still_includes_condensation_after_promotions(

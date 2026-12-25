@@ -579,15 +579,11 @@ def test_sorted_rescue_prefix_keeps_stamps_attached_to_messages(tmp_path, monkey
         instance.shutdown()
 
 
-def test_extraction_and_repair_stay_unstamped(tmp_path, monkeypatch):
+def test_repair_stays_unstamped(tmp_path, monkeypatch):
     instance = _engine(tmp_path, summary_input_stamps=True)
-    extraction = Mock()
-    monkeypatch.setattr(engine, "extract_before_compaction", extraction)
     repair = Mock(return_value=("repaired", 1))
     monkeypatch.setattr(level3_repair, "summarize_with_escalation", repair)
     try:
-        instance._run_pre_compaction_extraction(MESSAGES)
-        assert extraction.call_args.kwargs["serialized_messages"] == BASE_TEXT
         source = _rows(instance, "S", 1)[0]
         rows = {10: (10, "S", 0, "old", 3, f"[{source}]", "messages")}
         result, reason = level3_repair._summarise_group(instance, rows, [10], {"calls": 0}, None)

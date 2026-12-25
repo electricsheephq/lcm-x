@@ -6,6 +6,12 @@ adoption; this file is the operator reference.
 
 `LCM_NATIVE_RECOVERY`: removed in v0.25.0; ignored if set (`true` logs one WARNING each time the plugin loads)
 
+Removed in v0.36.0 (#1246), ignored if set, with one WARNING in the log for each one that is not at its old default:
+
+- `LCM_EXTRACTION_ENABLED`, `LCM_EXTRACTION_MODEL`, `LCM_EXTRACTION_OUTPUT_PATH`: daily Markdown notes of decisions,
+  written by an extra model call before a compaction. Notes already in `lcm-extractions/` stay where they are. The
+  summaries keep decisions, and `lcm_grep`, `lcm_recall` and `lcm_expand` find the messages themselves.
+
 ## Requirements
 
 - Hermes Agent with the pluggable context engine slot ([PR #7464](https://github.com/NousResearch/hermes-agent/pull/7464))
@@ -1040,8 +1046,8 @@ all 16 tools for manifest checks.
 |----------|---------|-----|
 | `LCM_ENTITIES_ENABLED` | `false` | Expose read-only `lcm_memory lookup/list` and create the `entity_memory_v1` family (six tables) on first flag-on open. Tables stay after the flag is turned off. Restart after changing the flag; see the [ADR rollback and forget boundary](entities-adr.md#d11-forget-e2). |
 | `LCM_ASSERTIONS_ENABLED` | `false` | Create and bind the same-DB assertion sidecar so `lcm_query_state` can return typed, source-cited state. This alone performs no extraction or backfill. |
-| `LCM_ASSERTION_EXTRACTION_ENABLED` | `false` | With assertions enabled, run bounded structured extraction over exact persisted rows before compaction. This may send source text to the configured extraction/summary model. |
-| `LCM_ASSERTION_EXTRACTION_MODEL` | empty | Extraction-model override; otherwise uses `LCM_EXTRACTION_MODEL`, then the summary model. |
+| `LCM_ASSERTION_EXTRACTION_ENABLED` | `false` | With assertions enabled, run bounded structured extraction over exact persisted rows before compaction. This may send source text to the configured extraction or summary model. |
+| `LCM_ASSERTION_EXTRACTION_MODEL` | empty | Extraction-model override; otherwise uses the summary model. |
 | `LCM_ASSERTION_EXTRACTION_MAX_SOURCES_PER_PASS` | `4` | Maximum exact source rows per extraction pass; runtime clamps to 1-8. |
 | `LCM_ASSERTION_EXTRACTION_TIMEOUT_SECONDS` | `30` | Timeout for each exact-source extraction call; runtime clamps to 0.1-120 seconds. |
 | `LCM_QUERY_VIEWS_ENABLED` | `false` | Create and bind demand-shaped evidence views without invoking a model or retrieval provider. |
@@ -1880,15 +1886,12 @@ What the main knobs do:
   leaf leaves that leaf the usual time of one call, and the soft target does not
   stop that leaf, its retries or its fallback models: only a leaf takes messages
   out of the prompt (#2955). Such a pass takes one summary longer, retries
-  included, up to the hard bound. With `LCM_EXTRACTION_ENABLED` the
-  soft target still stops that leaf, because its extraction call would have no
-  time left. Where the last condensation
+  included, up to the hard bound. Where the last condensation
   did not fit into the rest, the two take turns: the leaf goes first, and the
   condensation gets a whole pass when less than a full leaf is waiting or half a
   leaf would be enough. After five passes without it, it is tried beside the leaf
   again (#3450). If single calls regularly need more than a minute, set the hard
-  bound a little above twice the slowest one: then both run in one pass. With
-  `LCM_EXTRACTION_ENABLED`, raise the soft target as well. The
+  bound a little above twice the slowest one: then both run in one pass. The
   plugin cannot interrupt a step that is already running (a store step, the
   host's stream read between two chunks, assembly, the fit), so a compaction can
   still end past the hard bound; the INFO line `LCM compaction stop:` gives the

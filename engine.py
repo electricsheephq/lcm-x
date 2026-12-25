@@ -36,7 +36,7 @@ from .compaction_policy import (
     threshold_tokens,
 )
 from .config import (
-    LCMConfig, _disabled_tool_names, _parse_float_env, containment_base_dir, host_message_uid_mode,
+    LCMConfig, REMOVED_ENV_FIELDS, _disabled_tool_names, _parse_float_env, containment_base_dir, host_message_uid_mode,
     identity_anchor_enabled, ingest_ledger_mode, lcm_env_get, profile_bound, uid_recognition_enabled,
 )
 from .dag import CondensationPublicationRejected, SummaryDAG, SummaryNode
@@ -90,7 +90,6 @@ from .externalize import (
     read_externalized_payload_structured_owner,
 )
 from .extraction import (
-    extract_before_compaction,
     sanitize_pre_compaction_content,
     sanitize_pre_compaction_tool_arguments,
     strip_injected_context_blocks,
@@ -251,6 +250,7 @@ _DIAGNOSTIC_ENGINE_TOKENS = itertools.count(1)
 _NATIVE_RECOVERY_WARNING_LOGGED = False
 _CACHE_FRIENDLY_CONDENSATION_WARNING_LOGGED = False
 _LARGE_OUTPUT_TRANSCRIPT_GC_WARNING_LOGGED = False
+_REMOVED_SETTINGS_LOGGED: set[str] = set()
 
 
 # Hermes' MODEL_ONLY_DISPLAY_METADATA_KEY (agent/context_compressor.py), the same on every supported host (>=1.0.3).
@@ -1162,6 +1162,10 @@ class LCMEngine(
                 "LCM_LARGE_OUTPUT_TRANSCRIPT_GC_ENABLED is no longer supported (removed in v0.30.0) and is ignored; "
                 "summarized tool rows are no longer rewritten"
             )
+        for name, removed_in in REMOVED_ENV_FIELDS.items():
+            if name not in _REMOVED_SETTINGS_LOGGED and getattr(self._config, name) != getattr(LCMConfig, name):
+                _REMOVED_SETTINGS_LOGGED.add(name)
+                logger.warning("LCM_%s was removed in %s and has no effect", name.upper(), removed_in)
         self._hermes_home = hermes_home
         self._stable_use_lock = threading.Lock()
         self._compaction_gate = threading.Condition()
@@ -1849,7 +1853,6 @@ class LCMEngine(
     def _assertion_extraction_model(self) -> str:
         return str(
             getattr(self._config, "assertion_extraction_model", "")
-            or getattr(self._config, "extraction_model", "")
             or getattr(self._config, "summary_model", "")
             or ""
         )
@@ -11764,40 +11767,6 @@ class LCMEngine(
         return out
 
     # -- Internal: summarization -------------------------------------------
-
-    def _run_pre_compaction_extraction(
-        self,
-        messages: List[Dict[str, Any]],
-        *,
-        timeout_seconds: Optional[float] = None,
-        deadline: Optional[float] = None,
-    ) -> None:
-        """Best-effort extraction of decisions before compaction."""
-        try:
-            serialized = self._serialize_messages(messages)
-            output_path = self._config.extraction_output_path
-            if not output_path:
-                base = self._hermes_home or os.path.expanduser("~/.hermes")
-                output_path = os.path.join(base, "lcm-extractions")
-            extraction_model = self._config.extraction_model or self._config.summary_model
-            timeout = timeout_seconds if timeout_seconds is not None else self._config.summary_timeout_ms / 1000
-            if deadline is not None:
-                timeout = min(timeout_seconds or self._config.summary_timeout_ms / 1000, deadline - time.monotonic())
-                if timeout < 1.0:
-                    logger.debug(
-                        "Pre-compaction extraction skipped: less than 1s remains after reserving the next summary call"
-                    )
-                    return
-            extract_before_compaction(
-                serialized_messages=serialized,
-                output_path=output_path,
-                session_id=self._session_id or "",
-                model=extraction_model,
-                timeout=timeout,
-                deadline=deadline,
-            )
-        except Exception as e:
-            logger.warning("Pre-compaction extraction failed (non-blocking): %s", e)
 
     def _run_assertion_extraction_batch(
         self,

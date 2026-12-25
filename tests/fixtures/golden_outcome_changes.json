@@ -1023,8 +1023,8 @@
       "reason": "R3a: event-span columns written at publication (#3333)"
     },
     "leaf-phase-soft-extraction": {
-      "outcome_sha": "155d7fedff145a38d644b0cac8e106908aaa4ae45a4ae57c1b01c75553d58042",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "reason": "#1246: the Markdown notes before a compaction were removed in v0.36.0, and this scenario ran them"
     },
     "legacy-filtered-backlog": {
       "outcome_sha": "037a8b55e717036ee6ad4cd7eba41c546df02468f2601be929ef8c08212f6e4a",
@@ -1047,8 +1047,8 @@
       "reason": "#3072. The cap still cannot fit the newest user in the committed view. The floor logs a shortfall and returns recovery context."
     },
     "optional-extraction-host-unavailable": {
-      "outcome_sha": "69bbaa297438df668781db47d55da0bbdf3265277f9cce8cf88ba6fdfd755583",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "reason": "#1246: the Markdown notes before a compaction were removed in v0.36.0, and this scenario ran them"
     },
     "persisted-volatile-no-pattern": {
       "outcome_sha": "5a85d6b0b0dd1b15a5d3ec1f27faab7faa13f5c0191e3bed486182571e7a99d8",

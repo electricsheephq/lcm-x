@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # Direct execution starts with scripts/ on sys.path, rather than the checkout.
 sys.path.insert(0, str(ROOT))
 
-from config import ENV_FIELD_DEPRECATIONS, ENV_FIELD_SPECS, LCMConfig, _ENV_CHOICES, _ENV_RANGES
+from config import ENV_FIELD_DEPRECATIONS, ENV_FIELD_SPECS, REMOVED_ENV_FIELDS, LCMConfig, _ENV_CHOICES, _ENV_RANGES
 
 REFERENCE = ROOT / "skills/hermes-lcm/references/configuration.md"
 START = "<!-- BEGIN GENERATED CONFIG REFERENCE -->"
@@ -40,6 +40,8 @@ def render_reference() -> str:
         if spec.name in ENV_FIELD_DEPRECATIONS:
             since, removal = ENV_FIELD_DEPRECATIONS[spec.name]
             deprecation = f"Deprecated {since}; removed {removal}"
+        if spec.name in REMOVED_ENV_FIELDS:
+            deprecation = f"Removed {REMOVED_ENV_FIELDS[spec.name]}; ignored"
         lines.append(
             f"| `{spec.env_key}` | `{spec.py_type.__name__}` | "
             f"{_code(getattr(defaults, spec.name))} | {', '.join(constraints) or '—'} | {deprecation} |"

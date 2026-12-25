@@ -419,33 +419,6 @@ def test_stop_line_names_the_soft_target_stop_of_a_sweep_off_condensation(tmp_pa
         engine.shutdown()
 
 
-# -- #718 bot round: pre-compaction extraction under the hard bound --------------------------------------------
-
-def test_extraction_with_a_slow_route_on_a_sweep_off_compaction_ends_within_the_hard_bound(
-        tmp_path, monkeypatch, clock):
-    engine = _sweep_off_engine(tmp_path, extraction_enabled=True, summary_timeout_ms=300_000)
-    extraction_timeouts = []
-
-    def slow_extraction(**kwargs):  # a route that hangs to its timeout
-        extraction_timeouts.append(kwargs["timeout"])
-        clock.offset += kwargs["timeout"]
-
-    monkeypatch.setattr(lcm_engine, "extract_before_compaction", slow_extraction)
-    provider = _Provider(clock, 10.0)
-    monkeypatch.setattr(escalation, "_invoke_summary_llm", provider)
-    view = _view(8)
-    try:
-        engine.ingest(view)
-        started = time.monotonic()
-        engine.compress(view, current_tokens=engine.threshold_tokens + 1)
-        hard = engine._foreground_budget_seconds()[1]
-        assert extraction_timeouts and extraction_timeouts[0] <= hard
-        assert time.monotonic() - started <= hard + 1.0
-        assert engine._last_compression_status != "error"
-    finally:
-        engine.shutdown()
-
-
 # -- #718 bot round (thread n0bW0): a no-call source is not route-gated ----------------------------------------
 
 def _open_circuit(engine) -> None:

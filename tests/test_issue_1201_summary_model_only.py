@@ -13,7 +13,7 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from hermes_lcm import assertion_extraction, escalation, extraction, selective_compiler
+from hermes_lcm import assertion_extraction, escalation, selective_compiler
 from hermes_lcm import expand_query_tools
 from tests.harness import make_engine
 from hermes_lcm import engine as engine_module
@@ -54,7 +54,7 @@ def host(monkeypatch):
 def engine(tmp_path, monkeypatch):
     instance = LCMEngine(config=LCMConfig(
         database_path=str(tmp_path / "l.db"), fresh_tail_count=4,
-        leaf_chunk_tokens=100, extraction_enabled=False,
+        leaf_chunk_tokens=100,
         temporal_rollups_enabled=False,
     ), hermes_home=str(tmp_path / "home"))
     instance.on_session_start("issue-1201", platform="cli", context_length=200_000)
@@ -68,7 +68,7 @@ def engine(tmp_path, monkeypatch):
 def expansion_engine(tmp_path, monkeypatch):
     instance = make_engine(
         tmp_path, window=200_000, session_id="issue-1201", fresh_tail_count=4,
-        leaf_chunk_tokens=100, extraction_enabled=False, temporal_rollups_enabled=False,
+        leaf_chunk_tokens=100, temporal_rollups_enabled=False,
     )
     monkeypatch.setattr(engine_module, "summarize_with_escalation",
                         lambda *a, **k: ("Earlier work completed.\nExpand for details about: work", 1))
@@ -743,7 +743,7 @@ def test_t6_existing_metadata(engine, monkeypatch):
     assert metadata == {"origin": "recall", "model_only": False}
 
 
-@pytest.mark.parametrize("builder", ["summary-l1", "summary-l2", "extraction", "assertion",
+@pytest.mark.parametrize("builder", ["summary-l1", "summary-l2", "assertion",
                                     "selective", "expansion"])
 def test_t7_auxiliary_prompt_builders_never_forward_live_rows(expansion_engine, monkeypatch, tmp_path, builder):
     engine = expansion_engine
@@ -763,8 +763,6 @@ def test_t7_auxiliary_prompt_builders_never_forward_live_rows(expansion_engine, 
         prompt = (escalation._build_l1_prompt(serialized, 100, 0) if builder == "summary-l1"
                   else escalation._build_l2_prompt(serialized, 100))
         escalation._call_llm_for_summary(prompt, 100)
-    elif builder == "extraction":
-        extraction.extract_before_compaction(serialized, str(tmp_path / "notes"))
     elif builder == "assertion":
         content = rows[0]["content"]
         snapshot = SourceSnapshot(1, "issue-1201", "cli", "user", content, 1,

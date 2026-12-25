@@ -24,7 +24,7 @@ def make_engine(tmp_path, monkeypatch):
         instance = LCMEngine(config=LCMConfig(
             database_path=str(tmp_path / "store.db"), fresh_tail_count=2,
             fresh_tail_pressure_yield_enabled=False, threshold_full_sweep_enabled=False,
-            temporal_rollups_enabled=False, extraction_enabled=False, **settings,
+            temporal_rollups_enabled=False, **settings,
         ), hermes_home=str(tmp_path))
         instance.on_session_start("S", context_length=60_000, conversation_id="conv")
         engines.append(instance)

@@ -153,8 +153,7 @@ Hygiene's bounded hold then covers promotion plus assembly.
 2. S0b: a reliability cell with a fake summariser that holds 20 s per call. It records visible wait per compaction
    with prepare off and on, and prompt-prefix breaks per cycle from the fake provider's request log. It must include a
    due condensation and a remainder.
-3. S1: the background-job helper that captures context per job (#987); rollups, assertion extraction and the
-   pre-compaction extraction (`_run_pre_compaction_extraction`, today tied to the foreground leaf) move onto it, so a
+3. S1: the background-job helper that captures context per job (#987); rollups and assertion extraction move onto it, so a
    promoted leaf's source rows still get their configured extraction.
 4. S2: the condensation fence (#988).
 5. S3: the two tables through a named `lcm_migration_state` step (no `SCHEMA_VERSION` bump, no `summary_nodes` column),

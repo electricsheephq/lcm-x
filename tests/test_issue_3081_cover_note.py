@@ -143,11 +143,10 @@ def _probe_state(instance, view, mapping):
     return _CompressionState(working_messages=view, budget=SimpleNamespace())
 
 
-@pytest.mark.parametrize("reason", ["off", "no-call", "route", "masked", "extract", "assertions", "cap", "declined"])
+@pytest.mark.parametrize("reason", ["off", "no-call", "route", "masked", "assertions", "cap", "declined"])
 def test_selection_skips_before_the_walk(engine, monkeypatch, reason):
     instance, _ = engine
     instance._config.cover_notes_enabled = reason != "off"
-    instance._config.extraction_enabled = reason == "extract"
     instance._config.assertion_extraction_enabled = reason == "assertions"
     state = _probe_state(instance, [], {1: 2001})
     state.no_call_only = reason == "no-call"

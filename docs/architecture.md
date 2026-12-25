@@ -144,7 +144,7 @@ Storage and lifecycle
 Ingest, content and retrieval
   ingest_protection.py   redaction, externalized-payload and persisted-output protection
   externalize.py         large-payload externalization
-  extraction.py          pre-compaction content extraction
+  extraction.py          cleans content before it is summarized (inline media, injected context)
   escalation.py          summarize-with-escalation auxiliary routing
   model_routing.py       LCM auxiliary model-override routing
   tokens.py              token counting
