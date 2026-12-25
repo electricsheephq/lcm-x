@@ -33,6 +33,7 @@ from tests.invariants.test_issue_2815_c18 import (
     uid_on as uid_on,
 )
 from tests.test_host_uid_shadow import _state_db
+from tests.old_joined_row import old_joined_rows  # noqa: F401  (a fixture, asked for by name)
 
 pytestmark = pytest.mark.issue(2815)
 
@@ -359,6 +360,7 @@ def _d5_walk(home, monkeypatch, shape, restored, *, mode="on", default_max=False
         return markers, budgets[0]
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 @pytest.mark.parametrize("restored", [70, 700], ids=["fits", "over"])
 def test_d5_carrier_and_user_walk_extent(lineage, monkeypatch, restored):
     user, _ = _d5_walk(lineage, monkeypatch, "user", restored)
@@ -368,12 +370,14 @@ def test_d5_carrier_and_user_walk_extent(lineage, monkeypatch, restored):
     assert carrier == user
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 @pytest.mark.parametrize("mode", ["unset", "shadow"])
 def test_d5_recognition_off_keeps_head_budget(lineage, monkeypatch, mode):
     extent, (budget, full_chunk) = _d5_walk(lineage, monkeypatch, "carrier", 70, mode=mode)
     assert (extent, budget) == (("UMARK", "CMARK"), full_chunk)
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 def test_d5_default_max_keeps_head_extent(lineage, monkeypatch):
     extent, _ = _d5_walk(lineage, monkeypatch, "carrier", 70, default_max=True)
     assert extent == ("UMARK", "CMARK", "RMARK")
@@ -424,6 +428,7 @@ def _d6_passes(home, monkeypatch, arm, *, system, plain):
         return records, texts
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 def test_d6_carrier_led_passes_advance(lineage, monkeypatch):
     records, texts = _d6_passes(lineage, monkeypatch, "carrier", system=False, plain=True)
     assert all(after > before and leaves == 1 and fit == (False,) and
