@@ -44,7 +44,7 @@ from .db_bootstrap import (
 )
 from .sqlite_session import ConnectionPolicy, open_connection
 from .sqlite_util import _is_sqlite_locked_error
-from .store import _hidden_copy_clause, _message_event_time_sql, _written_range_sql
+from .store import _dated_ids_sql, _hidden_copy_clause, _message_event_time_sql, _written_range_sql
 
 logger = logging.getLogger(__name__)
 
@@ -157,6 +157,8 @@ _SCORE_MARGIN = 1e-6
 # range, but no more than this many: then the range is so narrow that a list of it costs less.
 _DATED_LOOKUPS = 12_000
 _LOOKUP_STEP = 1_000
+# Reading a vector by its number takes about as long as 16 of a stretch: two small reads from the disk, not a part of one.
+_ROWS_PER_LOOKUP = 16
 _SOURCE_LINEAGE_WORK_LIMIT = 4096
 
 
@@ -2570,7 +2572,7 @@ class VectorStore:
 
         None when a piece could not be read: a damaged vector, a value too big, no memory.
         The caller then scans row by row within the same deadline. Also None when a list of
-        the chunks between ``dates`` costs less: a small store, or few chunks far apart.
+        the chunks between ``dates`` costs less: a small store, or no vector that can lie between them.
         """
         remaining = 5.0 if deadline is None else deadline - _monotonic()
         if remaining <= 0:
@@ -2582,7 +2584,8 @@ class VectorStore:
         pending: deque[tuple[str, tuple[Any, ...]]] = deque()
         # Row numbers and scores as bytes: numpy gives up Python's lock for each array it joins.
         scored: list[tuple[bytes, bytes]] = []
-        written: list[int] | None = None  # The rows written since the start date, when they are few.
+        written: list[int] | None = None  # The rows of the messages in the range or written since, when they are few.
+        far_apart = 0  # The rows between the first and the last of them, when those are too many to read.
 
         def connect() -> tuple[sqlite3.Connection, Any]:
             conn = sqlite3.connect(
@@ -2628,13 +2631,17 @@ class VectorStore:
                     rows = 0 if low is None else high - low + 1
                     if dates is not None:
                         few = _TWO_READERS_BYTES // (dim * 4)
-                        # Those of an older model and archived ones do not count, although they are read past.
-                        if rows <= few or first.execute(
-                            """SELECT count(*) FROM (SELECT 1 FROM lcm_chunk_meta
-                                WHERE identity_hash = ? AND archived = 0 LIMIT ?)""", (identity, few + 1),
-                        ).fetchone()[0] <= few:
+                        if rows <= few:
                             return None
-                        recent = self._recent_messages_sql(first, dates[0])
+                        recent = self._few_messages_sql(first, *dates)
+                        if recent is None:
+                            # Those of an older model and archived ones do not count, although they are read past.
+                            if first.execute(
+                                """SELECT count(*) FROM (SELECT 1 FROM lcm_chunk_meta
+                                    WHERE identity_hash = ? AND archived = 0 LIMIT ?)""", (identity, few + 1),
+                            ).fetchone()[0] <= few:
+                                return None
+                            recent = self._recent_messages_sql(first, dates[0])
                         if recent is not None:
                             low, high, inside = first.execute(
                                 f"""SELECT min(v.rowid), max(v.rowid), json_group_array(v.rowid) FROM ({recent[0]}) r
@@ -2643,14 +2650,25 @@ class VectorStore:
                                         ON v.chunk_id = m.chunk_id AND v.identity_hash = m.identity_hash
                                     WHERE m.identity_hash = ?""", (*recent[1], identity)).fetchone()
                             written = json.loads(inside)
-                            rows = high - low + 1 if written else 0
-                            if rows > 16 * len(written) or not written:
+                            if not written:
                                 return None
+                            rows = high - low + 1
+                            if rows > _ROWS_PER_LOOKUP * len(written):  # Far apart: read by their numbers.
+                                far_apart, rows = rows, len(written)
                 else:
                     rows = len(ids)
                 piece_bytes, reader_count = _reading_plan(rows * dim * 4, effective_cpus())
+                if far_apart:  # Many small reads: as many readers as for the whole stretch.
+                    reader_count = _reading_plan(far_apart * dim * 4, effective_cpus())[1]
                 piece_rows = max(1, piece_bytes // (dim * 4))
-                if ids is None:
+                if far_apart:
+                    newest_first = sorted(written or [], reverse=True)
+                    pending.extend(
+                        (f"json_each(?) t CROSS JOIN {table} v ON v.rowid = t.value AND v.identity_hash = ?",
+                         (json.dumps(newest_first[start:start + piece_rows]), identity))
+                        for start in range(0, rows, piece_rows)
+                    )
+                elif ids is None:
                     tops: Sequence[int] = range(high or 0, (high or 0) - rows, -piece_rows)
                     if len(tops) > 1:
                         # Newest message or summary first: a scan that is cut short has seen the newest. A backfill
@@ -3167,6 +3185,21 @@ class VectorStore:
             )
         """)
 
+    def _few_messages_sql(
+        self, conn: sqlite3.Connection, since: float | None, until: float | None,
+    ) -> tuple[str, list[Any]] | None:
+        """``_dated_ids_sql``, each id once, when they lead to so few vectors that reading all would take longer."""
+        # A store without observed_at has no index on it, and so no list.
+        dated = _dated_ids_sql(conn, since, until, event_time=self._event_time_dates)
+        if dated is None:
+            return None
+        sql, args = f"SELECT DISTINCT store_id FROM ({dated[0]})", dated[1]
+        most = (conn.execute("SELECT max(rowid) FROM lcm_chunk_vectors").fetchone()[0] or 0) // _ROWS_PER_LOOKUP
+        found = conn.execute(
+            f"""SELECT count(*) FROM (SELECT 1 FROM ({sql}) r
+                CROSS JOIN lcm_chunk_meta m ON m.store_id = r.store_id LIMIT ?)""", [*args, most + 1]).fetchone()[0]
+        return (sql, args) if found <= most else None
+
     @staticmethod
     def _recent_messages_sql(conn: sqlite3.Connection, since: float | None) -> tuple[str, list[Any]] | None:
         """``_written_range_sql`` when ``since`` lies in the newest quarter; else it saves nothing."""
@@ -3241,8 +3274,13 @@ class VectorStore:
         args.append(int(limit))
         chunk_source = """lcm_chunk_meta cm
                 JOIN messages m ON m.store_id = cm.store_id"""
-        recent = self._recent_messages_sql(self._conn, since) if one_row else None
-        if recent is not None:  # The messages written since then lead to their chunks.
+        recent = None
+        dated = since is not None or until is not None
+        if one_row and dated and conversation_ids is None and source is None and not hide_copies:
+            recent = self._few_messages_sql(self._conn, since, until)
+        if one_row and recent is None:
+            recent = self._recent_messages_sql(self._conn, since)
+        if recent is not None:  # The messages of the range, or those written since its start, lead to their chunks.
             chunk_source = f"""({recent[0]}) recent
                 CROSS JOIN lcm_chunk_meta cm ON cm.store_id = recent.store_id
                 CROSS JOIN messages m ON m.store_id = cm.store_id"""
