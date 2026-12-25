@@ -823,6 +823,7 @@ def test_a_range_with_too_many_vectors_is_read_as_before(tmp_path, monkeypatch, 
     store = _sent_and_written(tmp_path / "lcm.db", np.random.default_rng(27), order, imported=True)
     dates = {"since": T0 + 100_000, "until": T0 + 100_000 + 100 * (inside - 1)}
     assert (store._few_messages_sql(store.connection, dates["since"], dates["until"]) is not None) == listed
+    _pieces(monkeypatch, 50, 2)
     with _dated(monkeypatch) as seen:
         result = _search(store, "knn_chunks", np.eye(DIM)[0], 5, deadline=time.monotonic() + 60, **dates)
         _assert_same(result, store, "knn_chunks", np.eye(DIM)[0], 5, **dates)
