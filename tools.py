@@ -6275,6 +6275,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         guidance_v2=kwargs.get("recall_guidance", getattr(engine._config, "recall_guidance", "v1")) == "v2",
         limit_cap=_LCM_RECALL_LIMIT_CAP,
         snippet_chars=_LCM_RECALL_SNIPPET_CHARS,
+        fill_snippets=kwargs.get("fill_snippets", True),
         response_char_cap=_LCM_RECALL_RESPONSE_CHAR_CAP,
         per_session_limit=_LCM_RECALL_ANSWER_READY_PER_SESSION_LIMIT,
         expanded_hit_limit=_LCM_RECALL_ANSWER_READY_EXPANDED_HIT_LIMIT,
