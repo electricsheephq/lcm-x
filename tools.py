@@ -3042,7 +3042,8 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
             payload["query"] = query
             payload["retried"] = "any_term"
         if (nothing_as_typed and _asks_in_plain_words(query) and "_stemmed" not in parsed_args
-                and (len(operands) == 1 or (operands and retry_sort == "relevance"))):
+                and (len(operands) == 1 or (operands and retry_sort == "relevance"))
+                and engine._store._stem_state() == "ready"):
             forms_args = {**parsed_args, "query": or_query, "sort": retry_sort, "content_scope": "history", "_stemmed": True,
                           "_allow_operators": True, "_grep_any_term": True, "_reader_default_payloads": False,
                           "_messages_only": True}  # summaries have no stemmed index: the tries above have searched them
