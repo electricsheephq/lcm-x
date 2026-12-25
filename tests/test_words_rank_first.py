@@ -512,7 +512,7 @@ def test_interrupt_goes_up_and_nothing_runs_after_it(store, monkeypatch, dates, 
 
     monkeypatch.setattr(store, "_search_like", lambda *a, **k: pytest.fail("LIKE ran after an interrupt"))
     conn.set_trace_callback(trace)
-    conn.set_progress_handler(lambda: bool(stop), 1)
+    conn.set_progress_handler(lambda: bool(stop) and stop.pop(), 1)  # Once, as interrupt() does.
     try:
         with pytest.raises(sqlite3.OperationalError) as caught:
             store.search("alpha OR filler", limit=50, sort="relevance", allow_operators=True, **dates)
