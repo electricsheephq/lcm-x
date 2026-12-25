@@ -69,7 +69,8 @@ def test_unasked_memory_shows_the_piece_of_the_word_search(engine, script):
 @pytest.mark.parametrize("script", SCRIPTS)
 def test_the_agents_own_recall_still_fills_the_piece(engine, script):
     question, ids = put_three(engine, script)
-    hits = json.loads(engine.handle_tool_call("lcm_recall", {"query": question}))["hits"]
+    # A model cannot ask for the short piece: it is not a tool argument.
+    hits = json.loads(engine.handle_tool_call("lcm_recall", {"query": question, "fill_snippets": False}))["hits"]
     assert sorted(hit["store_id"] for hit in hits) == ids
     for hit in hits:
         assert len(hit["snippet"]) == 300 and question in hit["snippet"]
@@ -77,7 +78,7 @@ def test_the_agents_own_recall_still_fills_the_piece(engine, script):
 
 
 def test_unasked_summary_shows_its_part_with_the_questions_words(engine):
-    """That part is not longer than the beginning was, so it costs no memory (#950)."""
+    """That part has no more characters than the beginning had (#950)."""
     text = "- " + "We talked about the garden and the new fence. " * 8 + "\n- The harbour restaurant is called Kestrel."
     node = engine._dag.add_node(SummaryNode(
         session_id="old", depth=0, summary=text, token_count=90, source_token_count=900, source_ids=[],
