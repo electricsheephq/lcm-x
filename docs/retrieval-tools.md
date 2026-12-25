@@ -44,7 +44,7 @@ tool, even when its flag is enabled. The manifest retains all 16 declarations.
 | `lcm_compile_evidence` | Turn one bounded semantic proposal into an exact-source-grounded evidence brief. The proposal may name facets and operands, but product code validates refs, quotes, spans, entities, dates, values, units, distinct keys, roles, and sources; finite coverage is never accepted from the proposal alone. |
 | `lcm_evidence_pack` | Build a bounded, same-`lcm.db` packet from baseline exact refs. It resolves only unique quote spans inside declared windows, validates facets and occurrence time, deduplicates refs, and may emit an immutable canonical computation trace. It returns no prose and never accepts caller-asserted open-cardinality completeness as proof. |
 | `lcm_retrieve` | With `LCM_ADAPTIVE_RETRIEVAL_ENABLED=true`, coordinate one bounded retrieval episode inside the existing answerer turn. Named evidence requirements close only against exact observed refs; at most three calls to `lcm_recall`, `lcm_recent`, `lcm_query_state`, `lcm_load_session`, or `lcm_expand` are allowed. Warm reuse validates exact positive dependencies and the corpus coverage watermark. Final prose is never cached. |
-| `lcm_recent` | Read recent UTC days from ready rollups, summaries, and the words of messages no summary covers yet, and bring the person's other chats of those days. |
+| `lcm_recent` | Read recent UTC days from ready rollups, summaries, and the words of messages no summary covers yet, and bring other chats of those days. |
 | `lcm_load_session` | Load one ordered raw-message transcript page for an explicit `session_id`. This is not search: it returns raw rows in `store_id` order, bounded by `limit`, with per-message content bounded by `max_content_chars`, and continues with `after_store_id` from `next_cursor`. Set `include_exact_ref=true` when rows will feed exact citation or computation; the default response stays byte-compatible. |
 | `lcm_describe` | Inspect the current-session DAG by default, or pass `session_id` to inspect a known node/DAG in another LCM session; a node must belong to the requested session. Previews an `externalized_ref` without loading full content; `externalized_ref` reads a payload of the current session or of a session it replaced at a compression-boundary rotation, and cannot be combined with `session_id`. |
 | `lcm_expand` | Recover source messages, child summaries, or externalized payloads with pagination. `node_id` lookup defaults to the current session; cross-session DAG expansion requires a matching explicit `session_id` (also accepted with `externalized_ref`, rejected with `store_id`). Use `store_id` to fetch a single raw message regardless of session, suitable for drilling into a cross-session `lcm_grep` result; in `store_id` mode, `include_exact_ref=true` adds the exact returned slice without changing default bytes. `externalized_ref` reads a payload of the current or explicitly requested session, or of a session it replaced at a compression-boundary rotation. Cross-session `store_id` rows referencing a payload carry `externalized_expand_hint` with the exact call. |
@@ -818,7 +818,7 @@ keep their original bytes, apart from what is added about other chats. A compose
 section the legacy answer returned (fields `kind`, `period_kind`, `period_start`)
 unless it serves the same rollup itself.
 
-#### Other chats of the same person
+#### Other chats of the window
 
 When chats besides the running one hold messages of the window, the answer starts with `other_chats_note`,
 which says how many chats and messages. `other_chats` lists them, newest first, each with `platform`, `start`,
@@ -826,7 +826,8 @@ which says how many chats and messages. `other_chats` lists them, newest first, 
 newest four sessions; `load_rest_more_sessions` counts the others). The sessions of one conversation are one chat. What
 Hermes' `/branch` copied counts once, in the first chat, on the day it was said. A day of such a chat is not in
 `empty_ranges`. `coverage` is `incomplete`, with the reason `other_chats`, while a chat stands there without content, does
-not fit, or was not read. If the time was over before all chats were looked at, the days without messages so far are in
+not fit or was not read, and when something was left out. If the time was over before all chats were looked at, the days
+without messages so far are in
 `unknown_ranges` with the reason `other_chats`.
 
 `content` holds what a chat has for the window: for each day its ready day text or its summaries, then the messages
@@ -834,8 +835,8 @@ they do not cover, as `#<store_id> user: ...`. Open one with `lcm_expand(store_i
 has a line `[YYYY-MM-DD]` before each day. Tool results are not in it. Long texts are shortened first, the agent's
 answers most; if that is not enough, single messages are left out, the oldest first, and `left_out` says how many.
 Both set `content_truncated`. A chat without `content` has nothing but tool results there, or no room was left.
-`in_sections` means that the running chat's `sections` hold its summaries or some of its words, because it is that
-chat's last finished session; they are not repeated.
+`in_sections` means that the running chat's `sections` hold summaries or words of this chat, because it is that chat's
+last finished session; they are not repeated. Days that are not in `sections` stand in `content`.
 
 All of it shares the 20,000 characters. The summaries and day texts of the running chat keep every character. What
 they leave goes half to that chat's own `messages` and half to the other chats, at least 2,000 characters if there are
@@ -850,23 +851,32 @@ Whose chats count:
 - At the computer (command line, Desktop): all other local chats of the store. Of the chats from messengers and
   other apps the note says only how many the store holds for the period, that it does not know whose they are, and
   the `lcm_grep` call that searches them.
-- In a direct chat of a messenger: its earlier sessions and its topics, if only the same recorded sender wrote in them.
-  Not a group or a thread, even if this person wrote in it.
-- Everywhere else, that conversation only: a group, a channel, a thread, a hosted room, another agent's question, an
-  app LCM-X does not know, and a direct chat without a recorded sender or with two of them.
+- Everywhere else (a direct chat, a group, a channel, a thread, a hosted room, another agent's question, an app LCM-X
+  does not know): only the earlier sessions of the same conversation, with exactly the same conversation id. Another
+  topic of the same direct chat is another conversation.
 
-In the last two cases the note says in one fixed sentence what the answer covers, and nothing about any other chat. A day
-in `empty_ranges`, and `coverage`, then speak only of the chats looked at. No other chat is stepped over on the way, and if
-the time runs out, the note gives no number.
+Outside the computer a session counts only if every message in it was said in this conversation, Hermes started it in
+this app, and the same holds for the sessions it goes on from or was copied from. The summaries of a day count only if
+that holds for all messages behind them; otherwise the day's own messages stand there instead. What is not certain is
+left out, and the note says that something is left out. Ready day texts are used only at the computer. The note ends
+with one fixed sentence on what the answer covers and says nothing about any other chat, so a day in `empty_ranges`, and
+`coverage`, speak only of this conversation. If the time runs out, the note gives no number.
 
-Scheduled jobs, subagents, `/background` runs and sessions on the ignore or stateless lists never count.
+Scheduled jobs, subagents, webhooks, batch runs, Hermes' own background work, `/background` runs and sessions on the
+ignore or stateless lists never count.
 
 Known limits:
 
 - The computer chats and the messenger chats of one person are not joined: nothing in the store proves that they are one person.
-- A chat kept under another profile's name does not count, not even your own from before the profile was renamed. Chats
-  stored without a profile (older command-line chats, editor sessions) are seen from every profile that shares the store.
+- A Desktop chat sees the chats of its own profile and those stored without a profile (older command-line chats, editor
+  sessions). A command-line chat has no profile in its id, so it sees the chats of every profile that shares the store.
+- After a profile is renamed, a Desktop chat does not see the chats under the old name.
 - A scheduled run, or one started with `--source tool`, that carries a local platform counts as a local chat.
+- LCM-X knows where a message was said from the conversation id it was stored under, and from Hermes' database in which
+  app a session began. If a session moves while LCM-X is switched off, that can be missed: two chats of the same app
+  look like one, and a summary that Hermes itself wrote at a compaction counts as a message of the later chat.
+- The sessions of a messenger chat are read together. If the time runs out before that is done, the answer has none of
+  their text and says to ask once more, or for fewer days.
 
 ```json
 {"period": "today"}

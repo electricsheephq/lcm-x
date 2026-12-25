@@ -252,7 +252,7 @@ A sampled count is a lower bound. For exact raw-message windows, use `lcm_grep` 
 explicit `time_from` and `time_to`. With local days enabled, pass the same
 plain date for both bounds to search the whole day.
 
-#### Other chats of the same person
+#### Other chats of the window
 
 When chats besides the running one hold messages of the window, the answer starts with `other_chats_note`,
 which says how many chats and messages. `other_chats` lists them, newest first, each with `platform`, `start`,
@@ -260,7 +260,8 @@ which says how many chats and messages. `other_chats` lists them, newest first, 
 newest four sessions; `load_rest_more_sessions` counts the others). The sessions of one conversation are one chat. What
 Hermes' `/branch` copied counts once, in the first chat, on the day it was said. A day of such a chat is not in
 `empty_ranges`. `coverage` is `incomplete`, with the reason `other_chats`, while a chat stands there without content, does
-not fit, or was not read. If the time was over before all chats were looked at, the days without messages so far are in
+not fit or was not read, and when something was left out. If the time was over before all chats were looked at, the days
+without messages so far are in
 `unknown_ranges` with the reason `other_chats`.
 
 `content` holds what a chat has for the window: for each day its ready day text or its summaries, then the messages
@@ -268,8 +269,8 @@ they do not cover, as `#<store_id> user: ...`. Open one with `lcm_expand(store_i
 has a line `[YYYY-MM-DD]` before each day. Tool results are not in it. Long texts are shortened first, the agent's
 answers most; if that is not enough, single messages are left out, the oldest first, and `left_out` says how many.
 Both set `content_truncated`. A chat without `content` has nothing but tool results there, or no room was left.
-`in_sections` means that the running chat's `sections` hold its summaries or some of its words, because it is that
-chat's last finished session; they are not repeated.
+`in_sections` means that the running chat's `sections` hold summaries or words of this chat, because it is that chat's
+last finished session; they are not repeated. Days that are not in `sections` stand in `content`.
 
 All of it shares the 20,000 characters. The summaries and day texts of the running chat keep every character. What
 they leave goes half to that chat's own `messages` and half to the other chats, at least 2,000 characters if there are
@@ -284,23 +285,32 @@ Whose chats count:
 - At the computer (command line, Desktop): all other local chats of the store. Of the chats from messengers and
   other apps the note says only how many the store holds for the period, that it does not know whose they are, and
   the `lcm_grep` call that searches them.
-- In a direct chat of a messenger: its earlier sessions and its topics, if only the same recorded sender wrote in them.
-  Not a group or a thread, even if this person wrote in it.
-- Everywhere else, that conversation only: a group, a channel, a thread, a hosted room, another agent's question, an
-  app LCM-X does not know, and a direct chat without a recorded sender or with two of them.
+- Everywhere else (a direct chat, a group, a channel, a thread, a hosted room, another agent's question, an app LCM-X
+  does not know): only the earlier sessions of the same conversation, with exactly the same conversation id. Another
+  topic of the same direct chat is another conversation.
 
-In the last two cases the note says in one fixed sentence what the answer covers, and nothing about any other chat. A day
-in `empty_ranges`, and `coverage`, then speak only of the chats looked at. No other chat is stepped over on the way, and if
-the time runs out, the note gives no number.
+Outside the computer a session counts only if every message in it was said in this conversation, Hermes started it in
+this app, and the same holds for the sessions it goes on from or was copied from. The summaries of a day count only if
+that holds for all messages behind them; otherwise the day's own messages stand there instead. What is not certain is
+left out, and the note says that something is left out. Ready day texts are used only at the computer. The note ends
+with one fixed sentence on what the answer covers and says nothing about any other chat, so a day in `empty_ranges`, and
+`coverage`, speak only of this conversation. If the time runs out, the note gives no number.
 
-Scheduled jobs, subagents, `/background` runs and sessions on the ignore or stateless lists never count.
+Scheduled jobs, subagents, webhooks, batch runs, Hermes' own background work, `/background` runs and sessions on the
+ignore or stateless lists never count.
 
 Known limits:
 
 - The computer chats and the messenger chats of one person are not joined: nothing in the store proves that they are one person.
-- A chat kept under another profile's name does not count, not even your own from before the profile was renamed. Chats
-  stored without a profile (older command-line chats, editor sessions) are seen from every profile that shares the store.
+- A Desktop chat sees the chats of its own profile and those stored without a profile (older command-line chats, editor
+  sessions). A command-line chat has no profile in its id, so it sees the chats of every profile that shares the store.
+- After a profile is renamed, a Desktop chat does not see the chats under the old name.
 - A scheduled run, or one started with `--source tool`, that carries a local platform counts as a local chat.
+- LCM-X knows where a message was said from the conversation id it was stored under, and from Hermes' database in which
+  app a session began. If a session moves while LCM-X is switched off, that can be missed: two chats of the same app
+  look like one, and a summary that Hermes itself wrote at a compaction counts as a message of the later chat.
+- The sessions of a messenger chat are read together. If the time runs out before that is done, the answer has none of
+  their text and says to ask once more, or for fewer days.
 
 ## Exact evidence and computation
 
