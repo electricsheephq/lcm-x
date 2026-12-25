@@ -1,18 +1,104 @@
 """The page of lcm_recall at default settings, pinned byte for byte from the time before any option existed."""
 import hashlib
 import json
+from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
-from hermes_lcm import schemas, tools
-from tests import test_recall_snippet_windows as windows
+from hermes_lcm import recall_delivery, schemas, tools
+from tests import test_lcm_recall
 
-make_delivery = windows.make_delivery
-recall_engine = windows.recall_engine
+recall_engine = test_lcm_recall.recall_engine
 
 GOLDEN = Path(__file__).parent / "fixtures/recall_default_page_golden.json"
+
+
+def make_delivery(lengths=(1300,) * 7):
+    rows, entries = {}, []
+    for i, length in enumerate(lengths, 1):
+        text = "x" * 799 + " ANSWER_TOKEN " + "y" * (length - 813)
+        rows[i] = {"content": text, "role": "assistant", "source": "chat"}
+        entries.append({
+            "hit": {"kind": "message_excerpt", "store_id": i, "session_id": f"s{i}",
+                    "timestamp": 100, "snippet": text[:300],
+                    "chunk_span": {"char_start": 800, "char_end": 812},
+                    "expand_hint": f"lcm_expand(store_id={i})"},
+            "ranks": {0: i}, "_final_score": 1 / i,
+        })
+    batch = Mock(side_effect=lambda ids: {i: rows[i] for i in ids if i in rows})
+    engine = SimpleNamespace(_store=SimpleNamespace(get_batch=batch))
+    hydrate = Mock(wraps=partial(tools._lcm_recall_answer_ready_content, engine))
+    read_time = Mock(return_value=(rows, None))
+    options = dict(
+        query="ANSWER_TOKEN", limit=len(entries), requested_limit=len(entries), scope_bias=0.0,
+        include="all", detail="snippets", reference_strict=False, delta_requested=False,
+        seen_refs=set(), include_occurrence_time=False, deadline=float("inf"),
+        fts_arm_index=0, arm_order=["chunk"], arm_weights=[1.0], arm_hits={},
+        coverage={"chunk": "full"}, served_fts_index="stem", rerank_status="disabled",
+        rerank_scores=[], embedding_query_metrics=[], degraded_reasons=[], timed_out=False,
+        fts_anchor_info=None, summary_leads=[], limit_cap=tools._LCM_RECALL_LIMIT_CAP,
+        snippet_chars=tools._LCM_RECALL_SNIPPET_CHARS,
+        response_char_cap=tools._LCM_RECALL_RESPONSE_CHAR_CAP,
+        per_session_limit=tools._LCM_RECALL_ANSWER_READY_PER_SESSION_LIMIT,
+        expanded_hit_limit=tools._LCM_RECALL_ANSWER_READY_EXPANDED_HIT_LIMIT,
+        content_chars=tools._LCM_RECALL_ANSWER_READY_CONTENT_CHARS,
+        strict_selector_factory=Mock(), hydrate=hydrate, read_event_time=read_time,
+        event_time_fields=tools._lcm_recall_event_time, read_occurrence_source=Mock(),
+        rerank_enabled=lambda: False,
+    )
+
+    def invoke(**kwargs):
+        return recall_delivery.deliver_recall(entries, **{**options, **kwargs})
+
+    return SimpleNamespace(invoke=invoke, entries=entries, rows=rows, hydrate=hydrate,
+                           batch=batch, read_time=read_time)
+
+
+def fts_hit(content, *, store_id=1):
+    # Match the real _lcm_recall_fts_arm producer, including its marked excerpt.
+    match = content.index("ANSWER_TOKEN")
+    snippet = content[match - 100:match] + ">>>ANSWER_TOKEN<<<" + content[match + 12:match + 112]
+    return {
+        "kind": "message_excerpt", "store_id": store_id, "session_id": f"s{store_id}",
+        "source": "chat", "role": "assistant", "timestamp": 100, "content_offset": 0,
+        "snippet": snippet[:300], "_fts_snippet": snippet, "from_current_session": False,
+        "expand_hint": f"lcm_expand(store_id={store_id})",
+    }
+
+
+# These literals pin JSON bytes, including the order of the keys.
+BASELINE_JSON = '{"query": "ANSWER_TOKEN", "limit": 1, "scope_bias": 0.0, "include": "all", "total_results": 1, "hits": [{"kind": "message_excerpt", "session_id": "s1", "timestamp": 100, "snippet": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "score": 1.0, "expand_hint": "lcm_expand(store_id=1)", "from_current_session": false, "arms": ["chunk"], "store_id": 1, "chunk_span": {"char_start": 800, "char_end": 812}}], "provenance": {"arms_run": ["chunk"], "arm_weights": {"chunk": 1.0}, "coverage": {"chunk": "full"}, "fts_index": "stem", "rerank": "disabled", "ordering": "rrf-fusion -> scope/recency prior -> rerank reorder (top window); the reported score is the scope/recency-adjusted RRF score, and rerank (when applied) only permutes the top window without replacing that score"}, "metrics": {"embedding_query_calls": 0, "embedding_query_tokens": 0, "embedding_query_tokens_complete": true, "embedding_queries": []}, "degraded": false}'
+FTS_BASELINE_JSON = '{"query": "ANSWER_TOKEN", "limit": 1, "scope_bias": 0.0, "include": "all", "total_results": 1, "hits": [{"kind": "message_excerpt", "session_id": "s1", "timestamp": 100, "snippet": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx >>>ANSWER_TOKEN<<< yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy", "score": 1.0, "expand_hint": "lcm_expand(store_id=1)", "from_current_session": false, "arms": ["fts"], "store_id": 1}], "provenance": {"arms_run": ["fts"], "arm_weights": {"fts": 1.0}, "coverage": {"chunk": "full"}, "fts_index": "stem", "rerank": "disabled", "ordering": "rrf-fusion -> scope/recency prior -> rerank reorder (top window); the reported score is the scope/recency-adjusted RRF score, and rerank (when applied) only permutes the top window without replacing that score"}, "metrics": {"embedding_query_calls": 0, "embedding_query_tokens": 0, "embedding_query_tokens_complete": true, "embedding_queries": []}, "degraded": false}'
+
+
+def test_default_bytes_match_base():
+    d = make_delivery((1300,))
+    assert d.invoke() == BASELINE_JSON
+    d.hydrate.assert_not_called()
+
+
+def test_fts_default_bytes_match_base():
+    d = make_delivery((1300,))
+    d.entries[0]["hit"] = fts_hit(d.rows[1]["content"])
+    assert d.invoke(arm_order=["fts"]) == FTS_BASELINE_JSON
+    d.hydrate.assert_not_called()
+
+
+def test_session_floor_delivered_refreshed_during_envelope_fitting():
+    d = make_delivery(lengths=(2150,) * 25)
+    for entry in d.entries:
+        entry["hit"]["snippet"] = d.rows[entry["hit"]["store_id"]]["content"]
+    raw = d.invoke(snippet_chars=2400, response_char_cap=60_000, session_floor_info=dict(
+        requested=10, achieved=25, promoted=0, delivered=None))
+    result = json.loads(raw)
+    assert result["response_cap_truncated"] is True
+    delivered = len({hit["session_id"] for hit in result["hits"]})
+    assert 0 < delivered < 25
+    assert result["provenance"]["session_floor"]["delivered"] == delivered
+    assert len(raw) <= 60_000
 
 
 def shaped(name):

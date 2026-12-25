@@ -23,6 +23,7 @@ ONCE = {
     "embedding_binary_prescreen": "true",
     "recall_adjacent_reply": "true",
     "recall_extra_entries": "3",
+    "recall_snippet_window_hits": "3",
     # next
 }
 

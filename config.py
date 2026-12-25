@@ -210,25 +210,6 @@ def _parse_int_env(key: str, default: int, *, warnings: list[str] | None = None)
         return default
 
 
-def _recall_snippet_window_hits(
-    value: Any, *, warnings: list[str] | None = None, allow_string: bool = True,
-    source: str = "recall_snippet_window_hits", name: str = "recall_snippet_window_hits",
-) -> int:
-    """Validate the opt-in window count; match tools._LCM_RECALL_LIMIT_CAP."""
-    try:
-        if isinstance(value, bool) or not isinstance(value, (int, str) if allow_string else int):
-            raise ValueError
-        count = int(value)
-        if count < 0:
-            raise ValueError
-    except (TypeError, ValueError):
-        if warnings is not None:
-            warnings.append(f"invalid {source}={value!r} ignored; using {name}=0")
-        return 0
-    # Mirrors tools._LCM_RECALL_LIMIT_CAP (25).
-    return min(count, 25)
-
-
 def _recall_recency_floor(
     value: Any, *, warnings: list[str], allow_string: bool, source: str,
 ) -> float:
@@ -1237,7 +1218,7 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("recall_hide_copies", "LCM_RECALL_HIDE_COPIES", str, "v0.36.0"),
     _EnvFieldSpec("recall_summary_event_time", "LCM_RECALL_SUMMARY_EVENT_TIME", bool),
     _EnvFieldSpec("recall_adjacent_reply", "LCM_RECALL_ADJACENT_REPLY", bool, "v0.36.0"),
-    _EnvFieldSpec("recall_snippet_window_hits", "LCM_RECALL_SNIPPET_WINDOW_HITS", int),
+    _EnvFieldSpec("recall_snippet_window_hits", "LCM_RECALL_SNIPPET_WINDOW_HITS", int, "v0.36.0"),
     _EnvFieldSpec("recall_extra_entries", "LCM_RECALL_EXTRA_ENTRIES", int, "v0.36.0"),
     _EnvFieldSpec("recall_later_statements", "LCM_RECALL_LATER_STATEMENTS", int, "v0.36.0"),
     _EnvFieldSpec("recall_min_sessions", "LCM_RECALL_MIN_SESSIONS", int, "v0.36.0"),
@@ -1640,7 +1621,7 @@ class LCMConfig:
     # time). Default-off keeps every response byte-identical.
     recall_summary_event_time: bool = False
     recall_adjacent_reply: bool = False  # Removed in v0.36.0; read and ignored.
-    recall_snippet_window_hits: int = 0
+    recall_snippet_window_hits: int = 0  # Removed in v0.36.0; read and ignored.
     recall_extra_entries: int = 0  # Removed in v0.36.0; read and ignored.
     recall_later_statements: int = 0  # Removed in v0.36.0; read and ignored.
     # Preserve today's recency prior; 1.0 disables decay, including undated hits.
@@ -1953,23 +1934,6 @@ class LCMConfig:
             if raw or source != "default":
                 _record(name, source if valid else "default", None if valid else
                         f"invalid {'env ' + key if raw else 'config.yaml lcm.' + name} ignored; expected {expected}")
-
-        window_hits = prefix_yaml.get("recall_snippet_window_hits", 0) if isinstance(prefix_yaml, dict) else 0
-        window_env = env.get("LCM_RECALL_SNIPPET_WINDOW_HITS", "")
-        window_source = (
-            "env:LCM_RECALL_SNIPPET_WINDOW_HITS" if window_env.strip()
-            else "config_yaml:lcm.recall_snippet_window_hits"
-            if isinstance(prefix_yaml, dict) and "recall_snippet_window_hits" in prefix_yaml else "default"
-        )
-        warning_count = len(config_source_warnings)
-        c.recall_snippet_window_hits = _recall_snippet_window_hits(
-            window_env if window_env.strip() else window_hits, warnings=config_source_warnings,
-            allow_string=bool(window_env.strip()),
-            source="env LCM_RECALL_SNIPPET_WINDOW_HITS" if window_env.strip()
-            else "config.yaml lcm.recall_snippet_window_hits",
-        )
-        _record("recall_snippet_window_hits", window_source
-                if len(config_source_warnings) == warning_count else "default")
 
         for spec in ENV_FIELD_SPECS:  # A removed setting that config.yaml could hold is still read from there.
             if not spec.removed or spec.name not in _SUPPORTED_LCM_CONFIG_YAML_KEYS:
