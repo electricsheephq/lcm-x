@@ -218,7 +218,6 @@ SPECIAL = {
     "recall_recency_floor": (D, D, D, D, 1.0, 0.0, D, D, D, D, D, D, D, D, 0.5, D),
     "embeddings_enabled": FLAG,  # R3: unset local ON; invalid/blank stays OFF.
     "embedding_provider": (D, D, *VALUES[2:]),  # R4: blank provider follows unset local default.
-    "recall_delivery_order": ("score",) * 16,
     "survival_fit_notice": ("chat",) * 16,
     "recall_guidance": ("v1",) * 16,
     "fresh_tail_max_tokens": (D, D, D, D, 1, 0, D, D, D, D, D, D, D, 0, D, HUGE),

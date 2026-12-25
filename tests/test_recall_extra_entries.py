@@ -110,13 +110,12 @@ def test_real_zero_golden(recall_engine, monkeypatch):
 
 
 @pytest.mark.parametrize("name", ["lme", "locomo", "pmv2"])
-@pytest.mark.parametrize("order", ["score", "time"])
 @pytest.mark.parametrize("cap", [5, 25])
-def test_prefix_envelope_ranks_and_six_keys(name, order, cap):
+def test_prefix_envelope_ranks_and_six_keys(name, cap):
     d, limit = shaped(name)
-    off = json.loads(d.invoke(limit=limit, delivery_order=order))
+    off = json.loads(d.invoke(limit=limit))
     reader = extra_reader(d)
-    on = json.loads(d.invoke(limit=limit, delivery_order=order, extra_entries=cap, read_extra_entries=reader))
+    on = json.loads(d.invoke(limit=limit, extra_entries=cap, read_extra_entries=reader))
     extras = on["hits"][limit:]
     assert extras or name == "pmv2"
     expected = [] if name == "pmv2" else [e["hit"]["store_id"] for e in d.entries[limit:limit + min(cap, limit // 2)]]
@@ -350,13 +349,12 @@ def test_config_parsing_and_provenance(monkeypatch, tmp_path, yaml, raw, expecte
     assert config.LCMConfig.from_env().recall_extra_entries == 2
 
 
-@pytest.mark.parametrize("order", ["score", "time"])
-def test_existing_receipts_windows_and_event_time_are_unchanged(order):
+def test_existing_receipts_windows_and_event_time_are_unchanged():
     d = make_delivery((1300,) * 8)
     times = {i: {"observed_at": 1700000000 - i, "observed_at_source": "host_message_timestamp"} for i in range(1, 9)}
     d.read_time.return_value = (times, None)
     d.entries[1]["hit"]["adjacent_to"] = 1
-    options = dict(limit=3, delivery_order=order, snippet_window_hits=1,
+    options = dict(limit=3, snippet_window_hits=1,
                    adjacent_reply=[{"store_id": 2, "after_store_id": 1}],
                    arm_order=["chunk", "fts"], arm_weights=[1.0, 1.0],
                    arm_hits={"fts": [d.entries[0]["hit"]]})

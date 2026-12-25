@@ -18,7 +18,7 @@ from typing import Any
 from .reasoning import resolve_occurrence_time
 from .retrieval_core import _hit_identity, lead_with_incomplete
 from .search_query import recall_content_terms
-from .store import _EVENT_TIME_FLOOR, _EVENT_TIME_LATE_TOLERANCE_S, _normalize_observed_at
+from .store import _EVENT_TIME_FLOOR, _EVENT_TIME_LATE_TOLERANCE_S
 
 # Optional time fields the response cap strips before it drops a hit. The
 # summary span keys appear only with ``read_summary_event_time`` (opt-in).
@@ -164,7 +164,6 @@ def deliver_recall(
     guidance_v2: bool = False,
     session_floor_info: dict[str, Any] | None = None,
     elapsed_for_answer: Callable[[bool], dict[str, int] | None] | None = None,
-    delivery_order: str = "score",
     read_summary_event_time: Callable[..., tuple[dict[int, dict[str, str]], str | None]] | None = None,
     adjacent_reply: list[dict[str, int]] | None = None,
     adjacent_reply_unavailable: str | None = None,
@@ -564,7 +563,7 @@ def deliver_recall(
     ):
         window_fit = snippet_window_hits > 0 and snippet_window_skipped is None
         # Every snippets path budgets the serialized envelope. Refresh receipts
-        # to a fixed point; windows retain main's time-marker budget and fit order.
+        # to a fixed point; windows retain main's fit order.
         def encoded_size(payload=response) -> int:
             survivors, provenance = payload["hits"], payload["provenance"]
             if "session_floor" in provenance:
@@ -578,10 +577,6 @@ def deliver_recall(
                 anchor["delivered"] = (
                     _fts_anchor_delivered(survivors, arm_hits) if anchor["fired"] else None
                 )
-            if window_fit and delivery_order == "time":
-                return len(json.dumps({**payload, "provenance": {
-                    **provenance, "delivery_order": "time",
-                }}))
             return len(json.dumps(payload))
 
         if len(query) > 4_096:
@@ -667,48 +662,16 @@ def deliver_recall(
                 "observation_is_not_occurrence": True,
             }
 
-        encoded = _fit_answer_ready_response(
+        return _fit_answer_ready_response(
             fts_anchor_info=fts_anchor_info, response=response,
             response_char_cap=response_char_cap, expansion=expansion,
             delta_requested=delta_requested, arm_hits=arm_hits,
             adjacent_reply=adjacent_reply,
             ranked_hits=[e["hit"] for e in ordered] if guidance_v2 else None,
         )
-        if delivery_order != "time":
-            return encoded
-    elif delivery_order != "time" and extra_entries <= 0:
+    if extra_entries <= 0:
         return json.dumps(response)
-
-    # Both size-cap passes and event-time stripping run in score order first.
-    # Sort only survivors, using the existing read even if their date was
-    # stripped for space. Python's stable sort preserves score order on ties.
-    def event_time_key(hit: dict[str, Any]) -> tuple[bool, float]:
-        row = event_time_rows.get(int(hit.get("store_id") or 0), {})
-        observed_at = (
-            _normalize_observed_at(row.get("observed_at"))
-            if hit.get("kind") != "summary" else None
-        )
-        return observed_at is None, observed_at if observed_at is not None else 0.0
-
-    ensure_ascii = detail != "answer_ready"
-    score_order = list(hits_out) if detail == "snippets" else None
-    unmarked = json.dumps(response, ensure_ascii=ensure_ascii)
-    if delivery_order == "time":
-        hits_out.sort(key=event_time_key)
-    if detail == "answer_ready":
-        unmarked = json.dumps(response, ensure_ascii=ensure_ascii)
-    # Reordering keeps the encoded length; the marker is extra, so it is added
-    # only when it still fits the response cap (never by dropping a hit).
-    if delivery_order == "time":
-        response["provenance"]["delivery_order"] = "time"
-    marked = json.dumps(response, ensure_ascii=ensure_ascii)
-    if len(marked) > response_char_cap:
-        response["provenance"].pop("delivery_order", None)
-        marked = unmarked
-        if detail == "answer_ready":
-            return unmarked
-        hits_out[:] = score_order
-    if (detail == "snippets" and extra_entries > 0 and len(hits_out) == limit
+    if (len(hits_out) == limit
             and not response_cap_truncated and not response.get("response_cap_truncated")):
         seen = {hit["store_id"] for hit in hits_out if hit.get("store_id") is not None}
         seen.update(sid for hit in hits_out for sid in hit.get("duplicate_store_ids", []))
@@ -750,7 +713,7 @@ def deliver_recall(
                     hits_out.pop()
             # Extras are not window hits: session_floor.delivered keeps the full-hit count.
             return json.dumps(response)
-    return marked
+    return json.dumps(response)
 
 
 def _fit_answer_ready_response(

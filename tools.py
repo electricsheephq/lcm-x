@@ -14,7 +14,6 @@ import sqlite3
 import stat
 import threading
 import time
-import unicodedata
 from contextlib import closing, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from types import SimpleNamespace
@@ -5954,7 +5953,6 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     )
     timing.arms = arm_order
     timing.timeout = timed_out
-    delivery_order = kwargs.get("delivery_order", getattr(engine._config, "recall_delivery_order", "score"))
     adjacent_reply = kwargs.get("adjacent_reply", getattr(engine._config, "recall_adjacent_reply", False))
     identity_rows = duplicate_identity_rows(engine, ordered, deadline=deadline)
     ordered = collapse_duplicate_candidates(ordered, identity_rows)
@@ -6088,7 +6086,6 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         snippet_window_hits=_recall_snippet_window_hits(
             kwargs.get("snippet_window_hits", getattr(engine._config, "recall_snippet_window_hits", 0)),
         ),
-        delivery_order=delivery_order,
         **({"time_window": time_window} if time_window else {}),
         **({"time_zone": time_zone} if time_zone is not None else {}),
         **({"incomplete": incomplete} if incomplete else {}),

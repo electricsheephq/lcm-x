@@ -1090,7 +1090,6 @@ def companion_command() -> str:
 
 
 _ENV_CHOICES = {
-    "recall_delivery_order": (("score", "time"), str.lower, "ignored; using 'score'"),
     "embedding_provider": (
         tuple(spelling for spellings in EMBEDDING_PROVIDER_SPELLINGS.values() for spelling in spellings),
         str.lower, "provider resolution raises ProviderUnavailable when requested",
@@ -1240,7 +1239,7 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("recall_scan_budget_s", "LCM_RECALL_SCAN_BUDGET_S", float),
     _EnvFieldSpec("recall_reference_strict", "LCM_RECALL_REFERENCE_STRICT", bool),
     _EnvFieldSpec("recall_delivery_unit", "LCM_RECALL_DELIVERY_UNIT", str, "v0.36.0"),
-    _EnvFieldSpec("recall_delivery_order", "LCM_RECALL_DELIVERY_ORDER", str),
+    _EnvFieldSpec("recall_delivery_order", "LCM_RECALL_DELIVERY_ORDER", str, "v0.36.0"),
     _EnvFieldSpec("recall_hide_copies", "LCM_RECALL_HIDE_COPIES", str, "v0.36.0"),
     _EnvFieldSpec("recall_summary_event_time", "LCM_RECALL_SUMMARY_EVENT_TIME", bool),
     _EnvFieldSpec("recall_adjacent_reply", "LCM_RECALL_ADJACENT_REPLY", bool),
@@ -1650,7 +1649,7 @@ class LCMConfig:
     # the answer_ready response is byte-identical to the pre-F35 delivery.
     recall_reference_strict: bool = True
     recall_delivery_unit: str = "hits"  # Removed in v0.36.0; read and ignored.
-    recall_delivery_order: str = "score"
+    recall_delivery_order: str = "score"  # Removed in v0.36.0; read and ignored.
     recall_hide_copies: str = "off"  # Removed in v0.36.0; read and ignored.
     # Opt-in: model-called lcm_recall summary hits carry event_time_start/end,
     # the MIN/MAX host observed_at over all their source messages (never write
@@ -2254,9 +2253,6 @@ class LCMConfig:
             source = f"env:{defer_key}" if len(config_source_warnings) == warning_count else "default"
             _record("turn_start_defer_ceiling", source)
 
-        c.recall_delivery_order = c.recall_delivery_order.strip().lower()
-        if c.recall_delivery_order not in ("score", "time"):
-            c.recall_delivery_order = "score"
         c.survival_fit_notice = c.survival_fit_notice.strip().lower()
         if c.survival_fit_notice not in ("chat", "log"):
             c.survival_fit_notice = "chat"
