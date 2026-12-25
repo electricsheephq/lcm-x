@@ -245,7 +245,49 @@ It needs a Hermes version with plugin sections in the system prompt, and both
 `lcm_recall` and `lcm_grep`: if `LCM_DISABLED_TOOLS` names one of them, the paragraph is
 left out. All plugins together have 8,000 characters for such sections, and Hermes
 leaves out a section that doesn't fit any more and writes a warning to its log. With
-`look` LCM-X's section has about 1,700 characters instead of 500.
+`look` LCM-X's section has about 1,700 characters instead of 500, and in a store with
+local days about 180 more.
+
+### Questions about a day
+
+In a store that counts in [local days](operator-guide.md#local-days), LCM-X's section of the system prompt ends with
+one more sentence: "When the question is about a day or a stretch of time (today so far, yesterday, last week, since
+Monday), call lcm_recent first: the messages you see can be from several days." It needs no setting and costs about 180
+characters in each prompt. With `look` it stands behind that paragraph.
+
+Measured on a made-up month with one model (Sonnet 5.6), for a person who lives three hours behind UTC and talks late:
+66 questions about today and yesterday, each answered twice. The table counts the answers that told a thing of another
+day, of 132.
+
+| | without the sentence | with it |
+|---|---|---|
+| UTC days | 51 | 57 |
+| local days | 18 | 5 |
+
+So a store in UTC days doesn't get the sentence. The gain came from "what have we done so far today?" (17 wrong answers
+of 88 without the sentence, 3 with it); "yesterday" was right almost every time without it, too. "Last week" and "since
+Monday" were not asked. `look` was on in these runs. Without it, 36 of the questions about today were asked again,
+once with and once without the sentence: 1 instead of 8 of 36 answers told a thing of another day. The agent then asked
+for the day every time; without the sentence it called no tool in 18 of 36 answers. An answer took about 11 seconds
+instead of 9.
+
+On 137 messages that ask for no time, 274 answers with the sentence stayed within the limits for wrong, outdated and
+harmful answers that were set beforehand, against 274 without it; that was in UTC days and with `look`.
+
+`lcm_recent` knows what was said and done on a day, not what is planned for it. Asked "what's on today?" and the like, the
+agent named the plan in 23 of 42 answers with the sentence and in 21 of 42 without it. It said that nothing is planned,
+without naming the plan, in 6 answers with the sentence and in 2 without. Once the plan was out of view, both mostly
+missed it: 10 and 7 of 28 named it, too few to judge the sentence there.
+
+All of this was measured in one chat that runs on, and the 36 questions and the plans come from made-up months that had
+been used in earlier tests. In a new chat `lcm_recent` finds nothing of earlier chats, except after `/new` in the same
+messenger conversation the one before it. Real chats and other models haven't been measured.
+
+A local day is the day of the time zone that the store has noted: `LCM_SUMMARY_TIME_ZONE` if you set it, otherwise Hermes'
+`timezone`, otherwise the machine's. So if neither is set, a server in another zone counts in its own days.
+
+It is left out when `LCM_DISABLED_TOOLS` names `lcm_recent`. A chat keeps the text it began with until Hermes builds
+its system prompt again, for example at a compaction.
 
 ### Retrieval contract
 
