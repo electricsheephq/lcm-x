@@ -179,6 +179,8 @@ def _made_after_six(tmp_path, *stored):
 ])
 def test_messages_that_were_stored_late_do_not_open_later_ones(tmp_path, stored, point):
     first, branch, ids = _made_after_six(tmp_path, *stored)
+    first._store._conn.execute("UPDATE messages SET tool_call_id = '' WHERE store_id % 2")  # "no call" is NULL or empty
+    first._store._conn.commit()
     assert _point(branch) == ids.get(point)
     for number in stored:
         opens = "expanded" in _expand(branch, node_id=_node(first, "first", [ids[number]]))
@@ -205,6 +207,19 @@ def test_tool_results_of_the_same_second_are_told_apart(tmp_path, stored, point)
     host.session("branch", "first")
     host.say("branch", [rows["q"], rows["c"], rows["a"]])
     assert _point(_engine(tmp_path, "branch")) == ids[point]
+
+
+def test_a_result_that_desktop_left_out_is_not_later_than_the_reply_of_its_second(tmp_path):
+    host = Host(tmp_path)
+    question, reply = _rows("first", 1, 2)
+    result = {"role": "tool", "content": "done", "tool_call_id": "a", "timestamp": reply["timestamp"]}
+    host.session("first")
+    host.say("first", [question, result, reply])
+    first = _engine(tmp_path, "first")
+    ids = [first._store.append("first", row) for row in (question, result, reply)]
+    host.session("branch", "first")
+    host.say("branch", [question, reply])
+    assert _point(_engine(tmp_path, "branch")) == ids[2]
 
 
 def test_two_replies_of_the_same_second_are_not_told_apart(tmp_path):
