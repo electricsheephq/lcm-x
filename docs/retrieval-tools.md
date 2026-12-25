@@ -44,7 +44,7 @@ tool, even when its flag is enabled. The manifest retains all 16 declarations.
 | `lcm_compile_evidence` | Turn one bounded semantic proposal into an exact-source-grounded evidence brief. The proposal may name facets and operands, but product code validates refs, quotes, spans, entities, dates, values, units, distinct keys, roles, and sources; finite coverage is never accepted from the proposal alone. |
 | `lcm_evidence_pack` | Build a bounded, same-`lcm.db` packet from baseline exact refs. It resolves only unique quote spans inside declared windows, validates facets and occurrence time, deduplicates refs, and may emit an immutable canonical computation trace. It returns no prose and never accepts caller-asserted open-cardinality completeness as proof. |
 | `lcm_retrieve` | With `LCM_ADAPTIVE_RETRIEVAL_ENABLED=true`, coordinate one bounded retrieval episode inside the existing answerer turn. Named evidence requirements close only against exact observed refs; at most three calls to `lcm_recall`, `lcm_recent`, `lcm_query_state`, `lcm_load_session`, or `lcm_expand` are allowed. Warm reuse validates exact positive dependencies and the corpus coverage watermark. Final prose is never cached. |
-| `lcm_recent` | Read recent UTC days from ready rollups, summaries, and uncovered-message handles. |
+| `lcm_recent` | Read recent days, in the store's time zone, from ready rollups, summaries, and uncovered-message handles. |
 | `lcm_load_session` | Load one ordered raw-message transcript page for an explicit `session_id`. This is not search: it returns raw rows in `store_id` order, bounded by `limit`, with per-message content bounded by `max_content_chars`, and continues with `after_store_id` from `next_cursor`. Set `include_exact_ref=true` when rows will feed exact citation or computation; the default response stays byte-compatible. |
 | `lcm_describe` | Inspect the current-session DAG by default, or pass `session_id` to inspect a known node/DAG in another LCM session; a node must belong to the requested session. Previews an `externalized_ref` without loading full content; `externalized_ref` reads a payload of the current session or of a session it replaced at a compression-boundary rotation, and cannot be combined with `session_id`. |
 | `lcm_expand` | Recover source messages, child summaries, or externalized payloads with pagination. `node_id` lookup defaults to the current session; cross-session DAG expansion requires a matching explicit `session_id` (also accepted with `externalized_ref`, rejected with `store_id`). Use `store_id` to fetch a single raw message regardless of session, suitable for drilling into a cross-session `lcm_grep` result; in `store_id` mode, `include_exact_ref=true` adds the exact returned slice without changing default bytes. `externalized_ref` reads a payload of the current or explicitly requested session, or of a session it replaced at a compression-boundary rotation. Cross-session `store_id` rows referencing a payload carry `externalized_expand_hint` with the exact call. |
@@ -679,7 +679,9 @@ even when the sources still belong to the previous session.
 
 `lcm_recent` accepts `today`, `yesterday`, `Nd`, `week`, `month`,
 `date:YYYY-MM-DD`, `month:YYYY-MM`, `week:YYYY-Www` (ISO week), and
-`last Nh`. Windows use UTC and an exclusive end. `last Nh` keeps the exact
+`last Nh`. Days, weeks and months are those of the [store's time zone](operator-guide.md#local-days): in a new
+store the zone in which Hermes tells the agent the date, in an older one UTC. The response names the zone in
+`time_zone`; without that key they are UTC days. `window` gives UTC instants with an exclusive end. `last Nh` keeps the exact
 rolling interval, with summaries and uncovered-message handles in one section.
 Omit `scope` or pass `"conversation"` to read the active conversation.
 
@@ -689,7 +691,7 @@ When a closed day has summaries in the active session and its rollup is missing
 or stale, the reader can request a background build. The current response uses
 the evidence already available.
 Each newly composed section names its `source` and can report a `rollup_miss`.
-`empty_ranges` lists verified empty UTC days, with the open day checked up to now.
+`empty_ranges` lists verified empty days, with the open day checked up to now.
 The reader checks the conversation family by stored time first, then checks the
 family and up to 256 recorded predecessor hops per family session by event
 time. It uses trusted host times for rows owned by the conversation or with a
@@ -714,7 +716,7 @@ and dates already read but not yet event-checked read `uncertain`. A deadline
 during the event-time checks reports `uncertain` only.
 Set `LCM_EVENT_TIME_DATES=false` to check raw rows in the current conversation
 family by stored time without following predecessors.
-Range endpoints are inclusive UTC dates.
+Range endpoints are inclusive dates in the same days.
 When a range list has more than eight runs, it gives their count and the first
 and last dates.
 For dates with results, check `coverage`, `incomplete_reasons`, and the section's

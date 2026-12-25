@@ -113,8 +113,8 @@ Use for semantic discovery across all conversations stored in the local LCM data
 - `scope_bias` and recency are ranking boosts, never hard filters.
 - Pass `time_from`, `time_to`, or both to apply inclusive bounds. Use Unix
   seconds (number or numeric string) or ISO 8601 with `Z` or an offset.
-  With `LCM_LOCAL_DAYS=true`, both `lcm_recall` and `lcm_grep` also accept
-  `YYYY-MM-DD` in the configured zone. A date for `time_from` starts the day
+  In a store that counts in local days, both `lcm_recall` and `lcm_grep` also accept
+  `YYYY-MM-DD` in its time zone; the tool's own description then says so. A date for `time_from` starts the day
   and a date for `time_to` includes the day through its last instant. The
   response names the zone in `time_zone`. Write `2026-11-25` for the date.
   Raw-message bounds in `lcm_recall`, `lcm_grep`, and `lcm_load_session` use the
@@ -160,8 +160,9 @@ Use Hermes `session_search` for host-tracked sessions that are not present in `l
 
 Use for `today`, `yesterday`, `Nd`, `week`, `month`, `date:YYYY-MM-DD`,
 `month:YYYY-MM`, `week:YYYY-Www` (ISO week), or `last Nh` (an exact rolling
-interval). Calendar periods use UTC. With `LCM_LOCAL_DAYS` on they use the days of
-`LCM_SUMMARY_TIME_ZONE`, and the response names that zone in `time_zone`; `window` stays in UTC. While
+interval). Calendar periods are days of the store's time zone. A store made by a recent release has the zone
+in which Hermes tells you the date, so `today` and `yesterday` mean the user's own. The response names the zone
+in `time_zone`; without that key the periods are UTC days. `window` stays in UTC. While
 the rollups are rebuilt for a new zone, the reader answers from summaries: first with the reason
 `time_zone`, then section by section with the usual ones, such as `rollups_unavailable`, until each
 period is ready.

@@ -667,7 +667,7 @@ and adds hits from the user's other machines in a separate list.**
 - `other_stores` has one entry per replica: copy id, origin id, generation, age, recall mode (vector or full text), status,
   and its own hit list with its own limit. No cross-store score is invented.
 - Plain date bounds in `lcm_grep` and `lcm_recall` use the caller's `LCM_LOCAL_DAYS` and
-  `LCM_SUMMARY_TIME_ZONE` in every reader, including routed searches. With local days off in the caller, all readers refuse plain dates.
+  `LCM_SUMMARY_TIME_ZONE`, or else its own store's time zone, in every reader, including routed searches. With local days off in the caller, all readers refuse plain dates.
 - A replica uses vectors only when its stored embedding identity equals this machine's (mcp_reader.py:337-352).
   Otherwise it answers from full text and says so. Every proof and every wait number records each replica's mode.
 - **Forgotten here, forgotten everywhere on this machine.** A forgotten session is not in any view a reader opens

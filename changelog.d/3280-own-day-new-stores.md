@@ -1,0 +1,10 @@
+- Changed: A new store counts its days, weeks and months in the time zone in which Hermes tells your agent the date
+  (#3280). "Yesterday" in `lcm_recent`, the day rollups and plain dates in `lcm_grep` and `lcm_recall` then mean your
+  day. Before, they were UTC days: in Bangkok the day changed at seven in the morning, in New York at seven or eight in
+  the evening. The zone is `LCM_SUMMARY_TIME_ZONE` if you set it, else `timezone` in Hermes' `config.yaml`, else the
+  zone of the machine, else UTC. `/lcm rollups` shows it.
+- Changed: To give such a store another zone (#3280), set `timezone` in Hermes' `config.yaml` and restart Hermes. The
+  rollups are then built again, for about one model call for each day, week and month with content. Set
+  `LCM_LOCAL_DAYS=false` for UTC days. A laptop that travels does not change its store.
+- Changed: Stores that exist already keep their UTC days (#3280), and `LCM_LOCAL_DAYS=true` or `false` means the same as
+  before on every store. `/lcm rollups` has one more line that says how to use your own days there.
