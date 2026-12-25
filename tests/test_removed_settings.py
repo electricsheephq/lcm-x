@@ -22,6 +22,7 @@ ONCE = {
     "rerank_margin": "0.5",
     "embedding_binary_prescreen": "true",
     "recall_adjacent_reply": "true",
+    "recall_extra_entries": "3",
     # next
 }
 

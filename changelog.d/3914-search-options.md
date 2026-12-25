@@ -20,3 +20,5 @@
   is `LCM_EMBEDDING_STORAGE_DTYPE=int8`.
 - Removed: `LCM_RECALL_ADJACENT_REPLY` (the stored answer placed behind the best hit and behind hits that are questions).
   @@ADJ@@ To read what came after a message, use `lcm_load_session` with `anchor_store_id`.
+- Removed: `LCM_RECALL_EXTRA_ENTRIES` (short extra entries below the hits of an answer). @@EXT@@ A call can ask for up
+  to 25 hits with `limit`.

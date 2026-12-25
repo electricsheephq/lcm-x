@@ -8,12 +8,11 @@ from unittest.mock import Mock
 import pytest
 
 from hermes_lcm import tools
-from tests.test_recall_extra_entries import extra_reader
 from tests.test_recall_snippet_windows import make_delivery, recall_engine as recall_engine
 
 
 GOLDEN = Path(__file__).parent / "fixtures/recall_snippets_envelope_main.json"
-MODES = ("plain", "windows", "window-deadline", "window-error", "extras", "extra-error")
+MODES = ("plain", "windows", "window-deadline", "window-error")
 
 
 MAIN_BASE = "9d9f0e8c97b1b6e408300f8cfe64227b3e2afe6c"
@@ -63,10 +62,6 @@ def options(d, mode):
     if mode.startswith("window-"):
         reason = "deadline" if mode == "window-deadline" else "read_error"
         return dict(snippet_window_hits=5, read_snippet_windows=Mock(return_value=({}, reason)))
-    if mode == "extras":
-        return dict(extra_entries=2, read_extra_entries=extra_reader(d))
-    if mode == "extra-error":
-        return dict(extra_entries=2, read_extra_entries=Mock(return_value=({}, "read_error")))
     return {}
 
 
@@ -159,8 +154,6 @@ def test_long_query_fits_all_snippets_paths(mode, character):
     for row in d.rows.values():
         row.update(observed_at=1_700_000_000, observed_at_source="host_message_timestamp")
     kwargs = options(d, mode)
-    if mode in {"extras", "extra-error"}:
-        kwargs["extra_entries"] = 4
     query = character * 70_000
     original_entries, original_rows = deepcopy(d.entries), deepcopy(d.rows)
     raw = d.invoke(query=query, limit=8, **kwargs)
@@ -172,12 +165,6 @@ def test_long_query_fits_all_snippets_paths(mode, character):
     assert [hit["store_id"] for hit in result["hits"][:8]] == list(range(1, 9))
     assert all("event_time" in hit for hit in result["hits"][:8])
     assert "event_time_unavailable" not in result
-    if mode in {"extras", "extra-error"}:
-        kwargs["read_extra_entries"].assert_called_once()
-        assert kwargs["read_extra_entries"].call_args.kwargs["expanded_limit"] == 4
-    if mode == "extras":
-        assert len(result["hits"]) == 12
-        assert all(hit["extra"] for hit in result["hits"][8:])
     assert "response_cap_truncated" not in result
     assert d.entries == original_entries and d.rows == original_rows
 
@@ -238,12 +225,11 @@ def test_hit_bodies_just_below_production_cap_still_budget_the_envelope():
     assert result["query"] == "q" * 1000 and "query_truncated" not in result
 
 
-@pytest.mark.parametrize("mode", ["plain", "window-error", "extra-error"])
+@pytest.mark.parametrize("mode", ["plain", "window-error"])
 def test_optional_extra_marker_never_evicts_a_hit(mode):
     d = make_delivery((1300,) * 6)
     kwargs = dict(limit=4, **options(d, mode))
     baseline = json.loads(d.invoke(**kwargs))
-    baseline.pop("extra_entries_skipped", None)
     cap = len(json.dumps(baseline))
     raw = d.invoke(**kwargs, response_char_cap=cap)
     assert len(raw) <= cap
