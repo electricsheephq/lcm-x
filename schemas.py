@@ -28,6 +28,8 @@ LCM_GREP = {
         "node expansion is intentionally deferred. Use lcm_expand(store_id=...) on a cross-session message hit "
         "to drill into its full content. "
         + SAVED_OUTPUTS_DESCRIPTION +
+        "A full-text search of plain words that finds nothing, or only messages you still read and earlier answers of these "
+        "tools, goes on with any of the words and, when no sort is given, with other forms of them (invoices, invoice). "
         "For Hermes-tracked session history outside the LCM database, use session_search. "
         "For open-ended cross-conversation recall ('have we ever discussed…'), prefer lcm_recall."
         + _INCOMPLETE_DESCRIPTION
@@ -1404,6 +1406,8 @@ def local_day_schemas(schemas, calendar):
                     "description": bound["description"]
                     + f" A plain YYYY-MM-DD uses the {edge} of that day in {calendar.name}.",
                 }
-            schema = {**schema, "parameters": {**params, "properties": properties}}
+            stored = "the day this message was stored"  # In lcm_recall, also when it delivers whole sessions.
+            schema = {**schema, "description": schema["description"].replace(stored, f"{stored}, in {calendar.name} days"),
+                      "parameters": {**params, "properties": properties}}
         selected.append(schema)
     return selected

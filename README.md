@@ -417,16 +417,21 @@ context-engine path; standalone plugin-registry registration is not required.
 
 ### Update it
 
+Stop Hermes first, every process that uses the profile: one that handles a turn while the files change
+mixes old and new modules. Then check out the release that the
+[releases page](https://github.com/electricsheephq/lcm-x/releases/latest) marks **Latest**, and start Hermes
+again. `git pull` would follow `main`, the development line, and it fails in a clone that stands on a release.
+
 If you cloned directly into the plugin directory:
 
 ```bash
-cd "${HOME}/.hermes/plugins/hermes-lcm-x" && git pull --ff-only
+cd "${HOME}/.hermes/plugins/hermes-lcm-x" && git fetch --tags && git checkout <tag>
 ```
 
 For a profile-specific install:
 
 ```bash
-cd "${HOME}/.hermes/profiles/myprofile/plugins/hermes-lcm-x" && git pull --ff-only
+cd "${HOME}/.hermes/profiles/myprofile/plugins/hermes-lcm-x" && git fetch --tags && git checkout <tag>
 ```
 
 A clone from v0.23.x or earlier still lives at `plugins/hermes-lcm`. Stop
@@ -436,16 +441,16 @@ directory), then make the config change in
 before you start Hermes again:
 
 ```bash
-cd "${HOME}/.hermes/plugins/hermes-lcm" && git pull --ff-only
+cd "${HOME}/.hermes/plugins/hermes-lcm" && git fetch --tags && git checkout <tag>
 # profile-specific:
-cd "${HOME}/.hermes/profiles/myprofile/plugins/hermes-lcm" && git pull --ff-only
+cd "${HOME}/.hermes/profiles/myprofile/plugins/hermes-lcm" && git fetch --tags && git checkout <tag>
 ```
 
 If you installed a symlink from a separate checkout, update that checkout and
 rerun the installer (it is idempotent):
 
 ```bash
-git -C /path/to/lcm-x pull --ff-only && /path/to/lcm-x/scripts/install.sh
+git -C /path/to/lcm-x fetch --tags && git -C /path/to/lcm-x checkout <tag> && /path/to/lcm-x/scripts/install.sh
 ```
 
 A catalog install (`hermes plugins install hermes-lcm-x`) updates only through
@@ -497,9 +502,9 @@ manifest name, not the install directory, so a config that enables only
 change the config while Hermes is stopped:
 
 1. **Stop Hermes** (every process that uses this profile).
-2. **Update the code:** `git pull --ff-only` in the existing clone (it may stay
-   at `plugins/hermes-lcm`; see [Update it](#update-it)), or install a new
-   checkout with `scripts/install.sh`.
+2. **Update the code:** `git fetch --tags && git checkout <tag>` in the existing
+   clone (it may stay at `plugins/hermes-lcm`; see [Update it](#update-it)), or
+   install a new checkout with `scripts/install.sh`.
 3. **Config:** in `plugins.enabled`, replace `hermes-lcm` with `hermes-lcm-x`,
    and set `context.engine: lcm-x`:
 
@@ -617,7 +622,7 @@ The manifest still declares all 16 tools.
 | `lcm_compile_evidence` | Validate one bounded provider-neutral semantic proposal against exact stored refs and return a compact evidence brief with explicit sufficiency state and an optional canonical computation. It never returns final prose or treats model claims as finite-coverage proof. |
 | `lcm_evidence_pack` | Hydrate and validate bounded baseline exact refs in the same `lcm.db`, repair only unique in-window quote spans, preserve occurrence/observation time separation, and optionally emit an immutable canonical computation trace without prose. |
 | `lcm_retrieve` | Opt-in bounded controller for one continuous answerer tool turn. It tracks typed evidence slots, permits at most three targeted calls to existing retrieval tools, accepts only exact observed refs, caps the evidence context, and can finish through `lcm_compute`. It persists evidence views and traces, never final prose. |
-| `lcm_recent` | Retrieve recent summaries by natural UTC period (or by days of `LCM_SUMMARY_TIME_ZONE` with `LCM_LOCAL_DAYS` on), preferring ready rollups and transparently falling back to time-bounded leaf summaries. |
+| `lcm_recent` | Retrieve recent summaries by day, week or month in the store's time zone (a store that Hermes opens empty has the zone of Hermes, every other one UTC), preferring ready rollups and transparently falling back to time-bounded leaf summaries. |
 | `lcm_load_session` | Load one ordered raw-message transcript page for an explicit `session_id`. Continues with `after_store_id` from `next_cursor`; opt into exact slice refs with `include_exact_ref=true`. |
 | `lcm_describe` | Inspect the current-session DAG or preview an `externalized_ref` without loading full content. |
 | `lcm_expand` | Recover source messages, child summaries, or externalized payloads with pagination. Use `store_id` to fetch a single raw message from a cross-session `lcm_grep` result and `include_exact_ref=true` when its returned slice must be cited or computed. |
@@ -843,8 +848,8 @@ describes index fallback and timestamp handling.
 | `LCM_SUMMARY_COVERAGE_LINE` | `false` | Prefix new leaf and condensed summaries with the time and ID ranges of their stored source messages. Existing summaries retain their text until level-3 repair recomputes the line of a node it repairs. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
 | `LCM_SUMMARY_COVERAGE_LINE_LEGACY` | `false` | Show a `Covers:` line in the prompt for a summary that lacks one. The range comes from the summary's stored source messages in `LCM_SUMMARY_TIME_ZONE`. Environment only. |
 | `LCM_SUMMARY_CITATION_DATES` | `false` | In a new summary that covers more than one local day, write the day beside a cited message number where the line shows no date: `(#12 on 12-04)`. It needs `LCM_SUMMARY_COVERAGE_LINE=true`, `LCM_SUMMARY_INPUT_STAMPS=true` and prompt version `4` or `5`. Existing summaries keep their text. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
-| `LCM_SUMMARY_TIME_ZONE` | `UTC` | IANA display time zone for stamps, the prompt date and coverage lines. An unknown or unavailable zone falls back to UTC with a config warning. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. With `LCM_LOCAL_DAYS` on, it also sets the days of the rollups and `lcm_recent`, and a change rebuilds the rollups. |
-| `LCM_LOCAL_DAYS` | `false` | With it on, the days, weeks and months of the rollups and of `lcm_recent` are those of `LCM_SUMMARY_TIME_ZONE` instead of UTC, and `lcm_recent` names the zone in `time_zone`. The store notes the zone its rollups were built for. After a change of zone, or of this setting, the next maintenance pass marks every rollup stale and rebuilds them (except where Hermes allows [one compression call at a time](docs/operator-guide.md#rollups-one-compression-call)), about one model call for each period with content; until then `lcm_recent` answers from summaries. One store has one zone. Environment only. |
+| `LCM_SUMMARY_TIME_ZONE` | `UTC` | IANA display time zone for stamps, the prompt date and coverage lines. An unknown or unavailable zone falls back to UTC with a config warning. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. It is also the first source of a new store's own time zone, and with `LCM_LOCAL_DAYS=true` it sets the days of any store; a change of days rebuilds the rollups. |
+| `LCM_LOCAL_DAYS` | by store | Unset: a store that Hermes opens empty and with rollups on, with this release or a later one, counts in its own time zone, the one Hermes shows your agent; every other store counts in UTC days. `false` means UTC days on every store. With `true`, the days, weeks and months of the rollups and of `lcm_recent` are those of `LCM_SUMMARY_TIME_ZONE` instead of UTC, and `lcm_recent` names the zone in `time_zone`. The store notes the zone its rollups were built for. After a change of zone, or of this setting, the next maintenance pass marks every rollup stale and rebuilds them (except where Hermes allows [one compression call at a time](docs/operator-guide.md#rollups-one-compression-call)), about one model call for each period with content; until then `lcm_recent` answers from summaries. One store has one zone. Environment only. |
 | `LCM_NATIVE_RECOVERY` | `false` | removed in v0.25.0; ignored if set (`true` logs one WARNING each time the plugin loads) |
 | `LCM_SURVIVAL_FIT` | `true` | When compaction cannot bring the returned list under the model window (a publication failure, a sweep deadline, a lock), drop the oldest whole user turns from live context until it fits; an oversized newest turn gets a bounded projection. After the provider has rejected a request, finished tool steps of the newest turn can leave it too, oldest first. They also leave from the second compaction of one turn on that stored no summary while the request is over the threshold, because Hermes allows a turn three compactions and can close the chat after that (#3448). Nothing is deleted: the rows stay stored and reachable with `lcm_grep` / `lcm_load_session`. Logs `LCM survival fit applied`, warns the user once, and `/lcm doctor` reports `survival_fit` as history without changing its status. The `lcm_doctor` tool returns it in the top-level `survival_fit` field, or null when no fit is recorded |
 | `LCM_SURVIVAL_FIT_NOTICE` | `chat` | Where the one-time warning about a survival fit goes. `chat` posts it into the conversation; `log` leaves it out of the chat, also in unattended runs. Either way every shortening fit is logged (`LCM survival fit applied`) and counted by `/lcm doctor`. An unsupported value warns and uses `chat` |

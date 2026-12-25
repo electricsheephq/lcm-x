@@ -2,7 +2,9 @@
 
 import json
 import math
+import sqlite3
 import sys
+from contextlib import closing
 from datetime import datetime, timedelta
 
 import pytest
@@ -238,3 +240,78 @@ def test_empty_days_from(tmp_path, clients, monkeypatch):
         assert hit_ids(body, tool) == {2, 3}
         assert body['time_zone'] == BANGKOK
     assert not (client.log / 'connections').exists()
+
+
+def note(home, zone):
+    """The store's own time zone (#3280), as the plugin notes it."""
+    db = home / 'lcm.db'
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("INSERT OR REPLACE INTO metadata(key, value) VALUES ('local_day_zone', ?)", (zone,))
+
+
+def own_corpus(base, zone, others=(NEW_YORK, 'UTC'), *, host_times=True):
+    """Stores with a zone of their own and no setting; ``None`` is a store that keeps none.
+
+    Without host times the times of the messages are those at which they were stored.
+    """
+    homes = [store(base, name, START, END) for name in ('local', 'remote0', 'remote1')]
+    for home, own in zip(homes, (zone, *others)):
+        (home / '.env').write_text('LCM_EMBEDDINGS_ENABLED=false\n')
+        if own:
+            note(home, own)
+        if not host_times:
+            with closing(sqlite3.connect(home / 'lcm.db')) as conn, conn:
+                conn.execute('UPDATE messages SET timestamp = observed_at, observed_at = NULL')
+    cloud.optin(homes[0])
+    for i, home in enumerate(homes[1:]):
+        (cloud.view_folder(cloud.copy_generation(home, homes[0], cloud.COPIES[i])) / '.env').write_text(
+            'LCM_EMBEDDINGS_ENABLED=false\n')
+    return homes[0]
+
+
+@pytest.mark.parametrize('tool', TOOLS)
+def test_the_callers_own_zone_counts_in_every_store(tmp_path, clients, tool):
+    local = own_corpus(tmp_path, BANGKOK)
+    client = clients(tmp_path, local)
+    cloud.ready(client, 2)
+    start, end = (datetime.fromisoformat(edge).timestamp() for edge in (START, END))
+    assert_search(client, tool, {'time_from': DAY, 'time_to': DAY}, start, math.nextafter(end, -math.inf), BANGKOK)
+    listed = json.dumps(client.request('tools/list'))
+    assert f'that day in {BANGKOK}.' in listed and NEW_YORK not in listed
+    # The store gets another zone while the readers run: the readers of the other stores start again with it.
+    note(local, 'Asia/Tokyo')
+    client.body(tool, query='marker')
+    cloud.ready(client, 2)
+    body = client.body(tool, query='marker', time_from=DAY, time_to=DAY)
+    routed = client.body(tool, query='marker', session_id=f'{PREFIXES[0]}:remote0', time_from=DAY, time_to=DAY)
+    assert body['time_zone'] == routed['time_zone'] == 'Asia/Tokyo'
+
+
+def test_the_stored_day_of_a_hit_is_the_callers_day_in_every_store(tmp_path, clients):
+    client = clients(tmp_path, own_corpus(tmp_path, BANGKOK, host_times=False))
+    cloud.ready(client, 2)
+    body = client.body('lcm_recall', query='marker', time_from=DAY, time_to=DAY)
+    found = [body['hits'], *(entry['hits'] for entry in body['other_stores'])]
+    assert [[hit['stored'] for hit in hits] for hits in found] == [[DAY, DAY]] * 3, body
+
+
+@pytest.mark.parametrize('zone', [None, 'UTC'])
+def test_a_caller_without_local_days_never_gets_another_stores_days(tmp_path, clients, zone):
+    client = clients(tmp_path, own_corpus(tmp_path, zone))
+    cloud.ready(client, 2)
+    for tool in TOOLS:
+        args = {'query': 'marker', 'time_from': DAY, 'time_to': DAY}
+        body = client.body(tool, **args)
+        assert body['error'] == REFUSAL and not any(entry['hits'] for entry in body['other_stores'])
+        for prefix, session in zip(PREFIXES, ('remote0', 'remote1')):
+            assert client.body(tool, session_id=f'{prefix}:{session}', **args)['error'] == REFUSAL
+
+
+def test_the_callers_switch_wins_over_its_own_zone(tmp_path, clients):
+    local = own_corpus(tmp_path, BANGKOK)
+    profile(local, True, 'Asia/Tokyo')
+    client = clients(tmp_path, local)
+    cloud.ready(client, 2)
+    for session in ('local', f'{PREFIXES[0]}:remote0'):
+        body = client.body('lcm_grep', query='marker', session_id=session, time_from=DAY, time_to=DAY)
+        assert body['time_zone'] == 'Asia/Tokyo'
