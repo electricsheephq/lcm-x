@@ -12,6 +12,7 @@ import datetime as _datetime
 import importlib
 import importlib.machinery
 import json
+import logging
 import os
 from pathlib import Path
 import random
@@ -41,24 +42,24 @@ def start_clock(at: float) -> None:
     real_time, real = time.time, _datetime.datetime
     shift = at - real_time()
 
-    class Kind(type):
+    class Kind(type):  # only the clock itself stands for every datetime, not the classes that Hermes derives from it
         def __instancecheck__(cls, value: object) -> bool:
-            return isinstance(value, real)
+            return isinstance(value, real) if cls is Clock else type.__instancecheck__(cls, value)
 
         def __subclasscheck__(cls, other: type) -> bool:
-            return issubclass(other, real)
+            return issubclass(other, real) if cls is Clock else type.__subclasscheck__(cls, other)
 
     class Clock(real, metaclass=Kind):
         def __new__(cls, *args: Any, **kwargs: Any) -> Any:
-            return real(*args, **kwargs)
+            return real(*args, **kwargs) if cls is Clock else real.__new__(cls, *args, **kwargs)
 
         @classmethod
         def now(cls, tz: Any = None) -> Any:
-            return real.fromtimestamp(time.time(), tz)
+            return cls.fromtimestamp(time.time(), tz)
 
         @classmethod
         def utcnow(cls) -> Any:
-            return real.fromtimestamp(time.time(), _datetime.timezone.utc).replace(tzinfo=None)
+            return cls.fromtimestamp(time.time(), _datetime.timezone.utc).replace(tzinfo=None)
 
         @classmethod
         def today(cls) -> Any:
@@ -96,6 +97,11 @@ def install_word_model() -> None:
     sys.modules["fastembed"] = module
 
 
+def size(messages: list[dict[str, Any]]) -> int:
+    """About as many tokens as Hermes counts."""
+    return sum(len(json.dumps(message, default=str)) for message in messages) // 4
+
+
 def talk(tag: str, number: int) -> tuple[str, str]:
     """A turn about nothing: long enough that a day of it fills the window more than once."""
     rng = random.Random(f"{tag}-{number}")
@@ -106,6 +112,7 @@ def talk(tag: str, number: int) -> tuple[str, str]:
 class Life:
     def __init__(self, home: Path) -> None:
         self.home, self.sent, self.compactions = home, [], []
+        self.answered, self.refused = 0, []
         self.answer: Any = None  # what the script says next: a text, or a tool call and then a text
         fake = importlib.import_module("bench.instruments.reliability.fake_provider")
         self.nonce = fake.NONCE
@@ -150,8 +157,10 @@ class Life:
         compress = engine.compress
 
         def counted(*args: Any, **kwargs: Any) -> Any:
+            before = list(args[0] if args else kwargs["messages"])
             result = compress(*args, **kwargs)
-            self.compactions.append([self.agent.session_id, engine._last_compression_status])
+            self.compactions.append([self.agent.session_id, engine._last_compression_status, engine._last_compression_noop_reason,
+                                     self.answered, len(before), size(before), len(result), size(result)])
             return result
 
         engine.compress = counted
@@ -162,11 +171,14 @@ class Life:
         self.agent.close()
 
     def say(self, text: str, answer: Any = "All right.") -> str | None:
-        """One turn. Returns what the tool gave back, if the script called one."""
+        """One turn. Returns what the tool gave back, if the script called one. After a refused turn the person goes on."""
         self.answer = answer
         result = self.agent.run_conversation(user_message=text, conversation_history=self.history,
                                              task_id=self.agent.session_id, persist_user_message=text)
-        assert not result.get("error"), result.get("error")
+        if result.get("error"):
+            self.refused.append([self.agent.session_id, self.answered, text[:40], str(result["error"])[:300]])
+            return None
+        self.answered += 1
         self.history = result["messages"]
         given = [m for m in self.history if m.get("role") == "tool"] if isinstance(answer, dict) else []
         return str(given[-1]["content"]) if given else None
@@ -253,11 +265,18 @@ def main() -> None:
     sys.path.insert(0, str(ROOT))
     sys.path.insert(0, os.getcwd())  # Hermes' package `tools` goes before LCM-X's tools.py
     install_word_model()
+    home = Path(os.environ["HERMES_HOME"])
+    log = logging.FileHandler(home / "compaction.log", encoding="utf-8")
+    log.addFilter(lambda record: record.levelno >= logging.INFO and any(
+        word in record.getMessage().lower() for word in ("compact", "compress", "survival", "fresh-tail", "overflow")))
+    logging.getLogger().addHandler(log)
+    logging.getLogger().setLevel(logging.INFO)
     importlib.import_module("bench.instruments.reliability.probe").guard_sockets(local_ok=True)
-    life = Life(Path(os.environ["HERMES_HOME"]))
+    life = Life(home)
     try:
         result = {"first": first_day, "second": second_day, "last": last_day}[day](life)
-        out.write_text(json.dumps({**result, "compactions": life.compactions}), encoding="utf-8")
+        out.write_text(json.dumps({**result, "compactions": life.compactions, "answered": life.answered,
+                                    "refused": life.refused}), encoding="utf-8")
     finally:
         life.provider.stop()
 

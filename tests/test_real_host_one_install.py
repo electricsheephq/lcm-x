@@ -20,6 +20,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import time
 from typing import Any
 
 import pytest
@@ -43,8 +44,13 @@ def _place(answer: Any, text: str) -> int | None:
     return next((n for n, hit in enumerate(_hits(answer)) if text in json.dumps(hit, ensure_ascii=False)), None)
 
 
+def every_turn_is_answered(week: dict[str, Any]) -> bool:
+    """No turn is refused because the chat no longer fits the window of the model."""
+    return all(day["answered"] and not day["refused"] for day in week.values())
+
+
 def compacted(week: dict[str, Any]) -> bool:
-    done = Counter(chat for day in week.values() for chat, status in day["compactions"] if status == "compacted")
+    done = Counter(chat for day in week.values() for chat, status, *_ in day["compactions"] if status == "compacted")
     return done[life.CHAT] >= 1 and done[life.OTHER] >= 1
 
 
@@ -108,8 +114,9 @@ def saved_output_line(week: dict[str, Any]) -> bool:
 
 
 STEPS = (
-    compacted, stored_once, new_chat_is_empty, goes_on_where_it_was, said_before_the_compaction, fact_by_its_words,
-    fact_in_other_words, decision_new_value, decision_new_before_old, decision_dates, saved_output_found, saved_output_line,
+    every_turn_is_answered, compacted, stored_once, new_chat_is_empty, goes_on_where_it_was, said_before_the_compaction,
+    fact_by_its_words, fact_in_other_words, decision_new_value, decision_new_before_old, decision_dates,
+    saved_output_found, saved_output_line,
 )
 
 
@@ -119,22 +126,38 @@ def week(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
         pytest.skip("set LCM_REAL_HERMES_PYTHON to a real Hermes runtime")
     host = _hermes_python()
     assert host is not None
-    python, source = host
     root = tmp_path_factory.mktemp("one-install")
-    home = root / "hermes-home"
-    (home / "plugins").mkdir(parents=True)
-    (home / "plugins" / "hermes-lcm-x").symlink_to(_REPO)
-    days = {}
-    for day, at in DAYS.items():  # each day is a process of its own: a restart lies between them
-        out = root / f"{day}.json"
-        run = subprocess.run(
-            [python, "-B", str(_REPO / "tests/one_install_probe.py"), day, str(at), str(out)], cwd=source or None,
-            capture_output=True, text=True, timeout=240, check=False,
-            env={"HOME": str(root), "PATH": "/usr/bin:/bin", "HERMES_HOME": str(home), "TMPDIR": str(root), "TZ": "UTC",
-                 "HERMES_DISABLE_LAZY_INSTALLS": "1", "FASTEMBED_CACHE_PATH": str(root / "no-models")})
-        assert run.returncode == 0, f"the {day} day broke off: {run.stdout[-2_000:]}{run.stderr[-4_000:]}"
-        days[day] = json.loads(out.read_text(encoding="utf-8"))
+    # each day is a process of its own: a restart lies between them
+    days = {day: _live(*host, root, day, at) for day, at in DAYS.items()}
+    print(_what_happened(root, days))
+    if days["first"]["refused"]:  # is it the made-up clock? The same day once more with the real one.
+        again = tmp_path_factory.mktemp("one-install-real-clock")
+        print("THE FIRST DAY WITH THE REAL CLOCK", _what_happened(again, {"first": _live(*host, again, "first", time.time())}))
     return days
+
+
+def _live(python: str, source: str | None, root: Path, day: str, at: float) -> dict[str, Any]:
+    home, out = root / "hermes-home", root / f"{day}.json"
+    if not home.exists():
+        (home / "plugins").mkdir(parents=True)
+        (home / "plugins" / "hermes-lcm-x").symlink_to(_REPO)
+    run = subprocess.run(
+        [python, "-B", str(_REPO / "tests/one_install_probe.py"), day, str(at), str(out)], cwd=source or None,
+        capture_output=True, text=True, timeout=240, check=False,
+        env={"HOME": str(root), "PATH": "/usr/bin:/bin", "HERMES_HOME": str(home), "TMPDIR": str(root), "TZ": "UTC",
+             "HERMES_DISABLE_LAZY_INSTALLS": "1", "FASTEMBED_CACHE_PATH": str(root / "no-models")})
+    assert run.returncode == 0, f"the {day} day broke off: {run.stdout[-2_000:]}{run.stderr[-4_000:]}"
+    return json.loads(out.read_text(encoding="utf-8"))
+
+
+def _what_happened(root: Path, days: dict[str, Any]) -> str:
+    """For whoever reads a red run: turns, refusals, compactions and what LCM-X and Hermes logged about them."""
+    log = (root / "hermes-home" / "compaction.log").read_text(encoding="utf-8").splitlines()
+    lines = ["(chat, status, reason, turns answered, messages and tokens before, messages and tokens after)"]
+    for day, found in days.items():
+        lines += [f"{day}: {found['answered']} turns answered, {len(found['refused'])} refused {found['refused'][:3]}"]
+        lines += [f"  {compaction}" for compaction in found["compactions"][:40]]
+    return "\n".join([*lines, "LOG", *(line[:400] for line in log[:120])])
 
 
 @pytest.mark.parametrize("step", STEPS, ids=lambda step: step.__name__)
@@ -143,7 +166,8 @@ def test_step(week: dict[str, Any], step: Any) -> None:
     if name in KNOWN:
         assert not works, f"{name} works now: take it out of KNOWN and lower MOST_KNOWN"
         pytest.xfail(KNOWN[name])
-    assert works, f"{name}: {json.dumps({day: found.get('answers') for day, found in week.items()}, ensure_ascii=False)[:6_000]}"
+    seen = {day: {"answers": found.get("answers"), "compactions": found["compactions"][-8:]} for day, found in week.items()}
+    assert works, f"{name}: {json.dumps(seen, ensure_ascii=False)[:8_000]}"
 
 
 def test_the_list_of_known_faults_only_gets_shorter() -> None:
@@ -156,5 +180,5 @@ def test_a_week_without_answers_passes_no_step(step: Any) -> None:
     wrong = {"hits": [{"snippet": "Something else was said.", "event_time": "2026-11-13T09:00:00Z"}]}
     answers = {name: wrong for name in ("before", "words", "meaning", "meaning by words", "decision", "output", "output opened")}
     full = life.talk("A", 40)[0] + life.FIRST
-    days = {"compactions": [], "answers": answers, "rows": [], "new_chat": full, "back": full}
+    days = {"answered": 0, "refused": [], "compactions": [], "answers": answers, "rows": [], "new_chat": full, "back": full}
     assert not step({"first": days, "second": days, "last": days})
