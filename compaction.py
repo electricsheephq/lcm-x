@@ -3441,7 +3441,7 @@ class CompactionMixin:
         uids = [message.get("message_uid") for message in working]
         known = [uid for uid in uids if _valid_uid(uid)]
         # The notice that Hermes puts in for the lost result of a cut tool call has no id.
-        notices = [message.get("role") == "tool" and message.get("content") in _STOPPED_TOOL_NOTICES for message in working]
+        notices = [message.get("role") == "tool" and str(message.get("content")) in _STOPPED_TOOL_NOTICES for message in working]
         if (host_message_uid_mode() == "off" or not self._uid_recognition_allowed() or not known or len(set(known)) < len(known)
                 or any(not _valid_uid(uid) and not notice for uid, notice in zip(uids, notices))
                 or (key := self._host_uid_lineage_key()[0]) is None):

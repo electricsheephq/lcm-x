@@ -52,6 +52,13 @@ def stopped_tool(chat):
     return lambda: shown_as(chat, result, UNKNOWN)
 
 
+def picture_from_a_tool(chat):
+    called(chat, [{"type": "text", "text": "[m907] The page."}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}])
+    chat.sent.pop()  # ``missing`` compares texts only
+    chat.say("assistant")
+    return lambda: None
+
+
 def picture(chat):
     """Stored with the picture, and as text once Hermes loads the chat."""
     text = "[m901] " + "What is on this picture? " * 20
@@ -125,6 +132,7 @@ def stopped_call_stored_again(chat, **other):
 
 FORMS = {"order": [sent_into_a_turn], "stopped tool": [stopped_tool], "order and stopped tool": [sent_into_a_turn, stopped_tool],
          "order and picture": [picture, sent_into_a_turn], "order and no reply": [reply_that_never_came, sent_into_a_turn],
+         "order and picture from a tool": [picture_from_a_tool, sent_into_a_turn],
          "joined questions": [deliveries_and_a_question], "order and joined questions": [sent_into_a_turn, deliveries_and_a_question],
          "reply under the summary": [reply_the_summary_holds],
          "stopped call stored again": [stopped_call_stored_again],
