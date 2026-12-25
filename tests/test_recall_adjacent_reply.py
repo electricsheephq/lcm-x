@@ -292,7 +292,7 @@ def test_proactive_pins_off_with_model_positive_control(internal_recall, monkeyp
 
 def test_all_pinned_call_sites_and_no_model_argument():
     root = Path(__file__).resolve().parents[1]
-    paths = ["engine.py", "__init__.py", "evidence_tools.py", "bench/instruments/scale389/phase1a.py",
+    paths = ["__init__.py", "evidence_tools.py", "bench/instruments/scale389/phase1a.py",
              "benchmarks/qa-harness/src/providers/hermes-lcm/bridge/hermes_lcm_bridge.py"]
     for path in paths:
         calls = [node for node in ast.walk(ast.parse((root / path).read_text()))

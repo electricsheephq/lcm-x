@@ -475,7 +475,7 @@ without changing its behavior until removal.
 | `LCM_RECALL_SCAN_BUDGET_S` | `float` | `0.0` | — | — |
 | `LCM_RECALL_REFERENCE_STRICT` | `bool` | `true` | — | — |
 | `LCM_RECALL_DELIVERY_UNIT` | `str` | `"hits"` | — | Removed v0.36.0; ignored |
-| `LCM_RECALL_DELIVERY_ORDER` | `str` | `"score"` | `"score"`, `"time"` | — |
+| `LCM_RECALL_DELIVERY_ORDER` | `str` | `"score"` | — | Removed v0.36.0; ignored |
 | `LCM_RECALL_HIDE_COPIES` | `str` | `"off"` | — | Removed v0.36.0; ignored |
 | `LCM_RECALL_SUMMARY_EVENT_TIME` | `bool` | `false` | — | — |
 | `LCM_RECALL_ADJACENT_REPLY` | `bool` | `false` | — | — |

@@ -9,7 +9,7 @@ import pytest
 
 import tests.conftest  # noqa: F401 - same package bootstrap as existing FMP tests
 
-from bench.fmp import delivery, dev, mcp_reader, run
+from bench.fmp import delivery, mcp_reader, run
 from tests import test_lcm_recall
 
 recall_engine = test_lcm_recall.recall_engine

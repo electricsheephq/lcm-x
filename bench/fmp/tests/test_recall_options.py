@@ -74,7 +74,7 @@ def cli(tmp_path, monkeypatch):
 @pytest.mark.parametrize("option,expected", [
     ("recall_scan_max_rows=2", 2),
     ("recall_adjacent_reply=YES", True), ("recall_fts_anchor=off", False),
-    ("recall_delivery_order= TIME ", "time"), ("recall_scan_budget_s=0.25", 0.25),
+    ("recall_scan_budget_s=0.25", 0.25),
     ("recall_arm_weights=fts=0.25,chunk=0", {"fts": 0.25, "summary": 1.0, "chunk": 0.0}),
 ])
 def test_recall_option_parsing(cli, option, expected):
@@ -88,7 +88,7 @@ def test_recall_option_parsing(cli, option, expected):
 @pytest.mark.parametrize("option", [
     "recall_missing=1", "fresh_tail_count=1", "recall_scan_max_rows=bad",
     "recall_later_statements=2", "recall_adjacent_reply=maybe", "recall_scan_rows=bad",
-    "recall_delivery_order=invalid", "recall_arm_weights=fts=bad", "recall_scan_rows=",
+    "recall_delivery_order=time", "recall_arm_weights=fts=bad", "recall_scan_rows=",
     "recall_scan_max_rows", "recall_query_timeout_s=bad",
     "recall_query_timeout_s=nan", "recall_scan_budget_s=inf", "recall_delivery_unit=session",
     "recall_guidance=look",

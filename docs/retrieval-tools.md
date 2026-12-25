@@ -54,13 +54,6 @@ tool, even when its flag is enabled. The manifest retains all 16 declarations.
 | `lcm_doctor` | Run database, FTS, lifecycle, config, and context-pressure diagnostics. |
 | `lcm_memory` | Default-off read-only `lookup`/`list` over this profile. Lookup accepts a name and up to 8 aliases, each at most 256 characters; returns mention counts, event/write-labelled first/last times (carried times marked `time_uncertain: carried`) and sessions over all matching rows, plus capped cited snippets and compatible assertion facts. Optional question ranks up to 5 mentions across all entity matches, independently of the card limit. List groups assertion subjects by namespace; without assertions there is no registry until E2. No writes or model calls. |
 
-Set `recall_delivery_order="time"` (or `LCM_RECALL_DELIVERY_ORDER=time`) to deliver
-model-called `lcm_recall` hits oldest to newest by `observed_at`, after score-based
-selection and response caps. Untimed hits and summaries follow timed hits in
-score order; ties keep score order. The default `score` preserves existing output.
-Only time mode adds `provenance.delivery_order: "time"`;
-internal recall consumers keep their existing order.
-
 Set `recall_guidance: v2` (env `LCM_RECALL_GUIDANCE=v2`; default `v1`) to
 give the model guidance for questions spanning several conversations. The engine,
 plugin registry and read-only MCP reader serve the same guidance.
@@ -153,8 +146,7 @@ can be absent from the hits when the caller has already seen it. In answer_ready
 the list is left out when it does not fit the cap; the hit still carries
 `adjacent_to`. At most three single-row reads share the recall deadline; a failed read
 or deadline discards the whole step and adds `provenance.adjacent_reply_unavailable`.
-Citation, session-density and character caps still apply; time delivery order
-still sorts the selected hits. Internal callers skip the
+Citation, session-density and character caps still apply. Internal callers skip the
 step. This is configuration, not a model-visible tool argument.
 
 All `detail="snippets"` responses enforce the 64,000-character `response_char_cap` on the whole serialized JSON, including the query echo, envelope, provenance and JSON escaping. This applies with snippet windows off or on, after skipped window reads, and with extras. Full hits are dropped from the end in rank order when needed, setting `response_cap_truncated: true`. With windows off or a skipped window read, an over-cap whole response cuts a query longer than 4,096 characters to its first 4,096 characters before stripping optional event-time fields or dropping hits. After a successful window read, the query is cut only if the no-hit envelope, including every marker the fit can add, exceeds the cap. A query cut adds top-level `query_truncated: true`; otherwise that key is absent. On the successful windows path, the envelope fit budgets the time-order marker and can evict hits to make room for it; it does not strip event-time fields first. On plain snippets and skipped window reads, optional event-time fields give way before hits, and the time-order marker is included only if it fits without evicting a hit; snippets fall back to score order if it does not fit. Optional `event_time_unavailable` and `extra_entries_skipped` markers are included only when they fit. Responses that already fit stay unchanged; stored rows are never changed.

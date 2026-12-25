@@ -345,14 +345,13 @@ def test_window_read_only_covers_deliverable_candidates():
 CJK_BASELINE_JSON = '{"query": "ANSWER_TOKEN", "limit": 2, "scope_bias": 0.0, "include": "all", "total_results": 2, "hits": [{"kind": "message_excerpt", "session_id": "s1", "timestamp": 100, "snippet": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "score": 1.0, "expand_hint": "lcm_expand(store_id=1)", "from_current_session": false, "arms": ["chunk"], "store_id": 1, "chunk_span": {"char_start": 800, "char_end": 812}}, {"kind": "message_excerpt", "session_id": "s2", "timestamp": 100, "snippet": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "score": 0.5, "expand_hint": "lcm_expand(store_id=2)", "from_current_session": false, "arms": ["chunk"], "store_id": 2, "chunk_span": {"char_start": 800, "char_end": 812}}], "provenance": {"arms_run": ["chunk"], "arm_weights": {"chunk": 1.0}, "coverage": {"chunk": "full"}, "fts_index": "stem", "rerank": "disabled", "ordering": "rrf-fusion -> scope/recency prior -> rerank reorder (top window); the reported score is the scope/recency-adjusted RRF score, and rerank (when applied) only permutes the top window without replacing that score"}, "metrics": {"embedding_query_calls": 0, "embedding_query_tokens": 0, "embedding_query_tokens_complete": true, "embedding_queries": []}, "degraded": false}'
 
 
-@pytest.mark.parametrize("delivery_order", ["score", "time"])
-def test_non_ascii_windows_fit_serialized_response_cap(delivery_order):
+def test_non_ascii_windows_fit_serialized_response_cap():
     d = make_delivery((2400, 2400))
     for row in d.rows.values():
         row["content"] = "証" * 2400
     off = d.invoke(snippet_window_hits=0, response_char_cap=17000)
     assert off == CJK_BASELINE_JSON
-    raw = d.invoke(snippet_window_hits=2, response_char_cap=17000, delivery_order=delivery_order)
+    raw = d.invoke(snippet_window_hits=2, response_char_cap=17000)
     on = json.loads(raw)
     assert len(raw) <= 17000
     assert on["response_cap_truncated"] is True

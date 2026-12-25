@@ -11,3 +11,5 @@
   top of an answer says when a search was cut, and the model can ask again.
 - Removed: `LCM_RECALL_DELIVERY_UNIT=session` (whole neighbourhoods of messages in place of the ranked hits). It was off by
   default and no test showed that it answers more. To read around a hit, use `lcm_load_session` with `anchor_store_id`.
+- Removed: `LCM_RECALL_DELIVERY_ORDER=time` (hits oldest first in place of best first). It was off by default and never
+  measured. Each hit says with `event_time` or `stored` how old it is.

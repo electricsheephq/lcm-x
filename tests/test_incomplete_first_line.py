@@ -283,10 +283,8 @@ def test_recall_without_a_cut_search_has_no_such_key(case, state):
 
 
 @pytest.mark.parametrize("detail", ["snippets", "answer_ready"])
-@pytest.mark.parametrize("order", ["score", "time"])
-def test_size_limit_keeps_the_key(case, detail, order):
+def test_size_limit_keeps_the_key(case, detail):
     _cut(case, "chunk")
-    case.engine._config.recall_delivery_order = order
     whole = _ask(case, detail=detail)
     cap = len(whole) - 300
     case.patch.setattr(tools, "_LCM_RECALL_RESPONSE_CHAR_CAP", cap)
