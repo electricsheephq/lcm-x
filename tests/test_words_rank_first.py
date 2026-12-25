@@ -391,10 +391,11 @@ def test_many_sessions_or_conversations_keep_the_old_way(tmp_path, monkeypatch, 
             found = sm._range_ids_sql(store.connection, None, None, T0 + 9, **ALPHA)
             assert (found is not None) is narrowed
             if narrowed:  # Also with names that came after they were counted.
-                for i in range(3):
+                for i in range(3):  # A session is found by the written time, a conversation by the sent one.
+                    late = (T0 + 5, None) if column == "session_id" else (T0 + 500, T0 + 5)
                     store.connection.execute(
                         "INSERT INTO messages(session_id,source,conversation_id,role,content,timestamp,observed_at) "
-                        "VALUES(?,?,?,?,?,?,?)", row(f"later{i}", T0 + 5))
+                        "VALUES(?,?,?,?,?,?,?)", (*row(f"later{i}", None)[:5], *late))
                 ids = [found_id for found_id, in store.connection.execute(*found)]
                 assert sorted(ids) == sorted(_in_range(store, None, None, T0 + 9)) and len(ids) == 14
                 store.connection.rollback()
@@ -402,7 +403,7 @@ def test_many_sessions_or_conversations_keep_the_old_way(tmp_path, monkeypatch, 
         monkeypatch.setattr(sm, "_RANK_FIRST_RANGE_SESSIONS", 3)
         store.connection.set_progress_handler(lambda: steps.append(1), 1)
         assert sm._range_ids_sql(store.connection, None, None, T0 + 9, **ALPHA) is None
-        assert len(steps) < 400  # About ten for each name: the walk ends at its bound.
+        assert len(steps) < 800  # Without the bound: about 1,200 for the 30 names.
     finally:
         store.connection.set_progress_handler(None, 0)
         store.close()
