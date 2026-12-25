@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
+from .config import lcm_env_get
 from .sqlite_util import _sqlite_savepoint
 
 
@@ -394,7 +395,7 @@ def _machine_zone() -> str:
 def host_zone(config) -> tuple[str, str]:
     """The zone of Hermes' clock and its source; only the sources in ``SET_ZONE_SOURCES`` were set by somebody."""
     name, source = getattr(config, "summary_time_zone", "UTC"), SET_ZONE_SOURCES[0]
-    if name == "UTC" and "summary_time_zone" not in (getattr(config, "config_sources", None) or {}):
+    if name == "UTC" and lcm_env_get("LCM_SUMMARY_TIME_ZONE") != "UTC":  # Not set, or a wrong name.
         name = None
         with suppress(Exception):  # Hermes is not there, or an older one.
             import hermes_time

@@ -97,6 +97,7 @@ def _say(engine, text="Notebook entry.", stamp=None):
 @pytest.mark.parametrize(("given", "hermes", "machine", "expected"), [
     (TYO, BKK, NYC, (TYO, "LCM_SUMMARY_TIME_ZONE")),
     ("UTC", BKK, NYC, ("UTC", "LCM_SUMMARY_TIME_ZONE")),
+    (" ", BKK, NYC, (BKK, HERMES)),
     (None, BKK, NYC, (BKK, HERMES)),
     ("Mars/Base", BKK, NYC, (BKK, HERMES)),
     (None, "Etc/UTC", NYC, ("UTC", HERMES)),
@@ -129,16 +130,6 @@ def test_without_hermes_the_machine_decides(host, monkeypatch, module):
     host.machine = NYC
     monkeypatch.setitem(sys.modules, "hermes_time", module)
     assert HOST_ZONE(LCMConfig()) == (NYC, MINE)
-
-
-def test_only_a_valid_given_zone_counts_as_given(monkeypatch):
-    def source(value):
-        monkeypatch.setenv("LCM_SUMMARY_TIME_ZONE", value)
-        return LCMConfig.from_env().config_sources.get("summary_time_zone")
-
-    assert "summary_time_zone" not in LCMConfig.from_env().config_sources
-    assert source("UTC") == source(BKK) == "env:LCM_SUMMARY_TIME_ZONE"
-    assert source("Mars/Base") is None and source("") is None
 
 
 @pytest.mark.skipif(not hasattr(time, "tzset"), reason="the process clock follows TZ only with tzset")
@@ -234,7 +225,7 @@ def test_the_zone_set_in_lcm_x_changes_the_note_at_a_start(host, opened, tmp_pat
     opened(path)
     host.process(hermes=BKK)
     monkeypatch.setenv("LCM_SUMMARY_TIME_ZONE", "UTC")
-    opened(path, config_sources=LCMConfig.from_env().config_sources)
+    opened(path)
     assert _metadata(path)[NOTE] == "UTC"
 
 

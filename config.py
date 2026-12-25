@@ -2205,10 +2205,7 @@ class LCMConfig:
                     "Until then it behaves as before."
                 )
 
-        given_zone = c.summary_time_zone if lcm_env_get("LCM_SUMMARY_TIME_ZONE") is not None else None
         c.summary_time_zone = c._checked_summary_zone(c.summary_time_zone, config_source_warnings)
-        if c.summary_time_zone == given_zone:  # Tells a UTC somebody set from the default and from a wrong name.
-            _record("summary_time_zone", "env:LCM_SUMMARY_TIME_ZONE")
         sender_platform_source = None
         warning_count = len(config_source_warnings)
         if "LCM_SUMMARY_SENDER_PLATFORMS" in env:
