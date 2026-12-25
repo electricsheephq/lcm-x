@@ -12,3 +12,5 @@
   today. A message counts as still in the agent's view only when it came from the same speaker.
 - Fix: `lcm_grep` over other chats also looks into saved tool outputs when a message holds only one of several Chinese, Japanese or
   Korean words of the search. Before, that one word counted as "found". Such a file still has to hold the words as typed.
+- Fix: in a summary that is one long paragraph, `lcm_recall` also shows words that stand on both sides of its 300th character
+  together. Before, it showed the beginning, with only one of them.
