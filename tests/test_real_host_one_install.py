@@ -48,14 +48,19 @@ PYTHONPATH="$PWD:$LCM_REAL_HERMES_SRC" python -m pytest tests/test_real_host_one
 
 # Older single messages that are copied into a branch are told as that day's talk too. The first step does not look at them
 # (branch_dates does, for one answer): a repair of the copied summaries alone turns it green.
-KNOWN = {  # step: what is known about it, how the fault looks
+KNOWN = {  # step: what is known about it, how the fault looks, what the log says about it
     "branch_day_is_its_own": ("#3809, a named limit of v0.35.0: the day of a branch also tells what the copied summaries tell",
-                              lambda week: bool(set(_told(week)) & set("ABD") and set(_told(week)) & set("EF")) and "C" not in _told(week)),
+                              lambda week: bool(set(_told(week)) & set("ABD") and set(_told(week)) & set("EF")) and "C" not in _told(week),
+                              lambda week: f"told for the 19th: {_told(week)}, copied: {week['branch']['copied']}"),
     "branch_dates": ("#3809, a named limit of v0.35.0: a copied answer shows the day of the branch as `stored`",
-                     lambda week: {"2026-11-16", "2026-11-19"} <= set(_plumber_days(week))),
+                     lambda week: {"2026-11-16", "2026-11-19"} <= set(_plumber_days(week)),
+                     lambda week: f"days of the plumber: {_plumber_days(week)}"),
     "decision_new_before_old": ("#3951: the search prefers the chat that was closed last here, so an old decision in it stands "
                                 "above the newer one from another chat; both are shown, each with its day",
-                                lambda week: decision_new_value(week) and not decision_new_before_old(week) and decision_dates(week)),
+                                lambda week: decision_new_value(week) and not decision_new_before_old(week) and decision_dates(week),
+                                lambda week: "places of the decision: " + ", ".join(
+                                    f"{which} {_place(week['last']['answers']['decision'], said)}"
+                                    for which, said in (("new", life.NEW), ("old", life.OLD)))),
 }
 KNOWN_AT_TIMES = {  # step: the answer, what it says when the fault is there, since when
     "fact_in_other_words": ("meaning", "catching up", "since #1956: right after another question the search by meaning is off for "
@@ -110,28 +115,35 @@ def every_turn_is_answered(week: dict[str, Any]) -> bool:
 
 def compacted(week: dict[str, Any]) -> bool:
     """Also the first chat after /new, /resume and two restarts, when other chats have used the same place (#1250). None fails
-    on the way: there the summary was paid for and thrown away, turn after turn, until the old messages had left the list."""
-    tried = {(day, chat, status) for day in DAYS for chat, status, *_ in week[day]["compactions"]}
-    done = {(day, chat) for day, chat, status in tried if status == "compacted"}
+    on the way: there the summary was paid for and thrown away, turn after turn, until the old messages had left the list.
+    A database that was locked for a moment is no such failure: the next compaction does the work."""
+    tried = {(day, chat, status, str(reason)) for day in DAYS for chat, status, reason, *_ in week[day]["compactions"]}
+    done = {(day, chat) for day, chat, status, _ in tried if status == "compacted"}
     return {("first", life.CHAT), ("second", life.OTHER), ("branch", life.CHAT), ("branch", life.BRANCH)} <= done and not any(
-        status == "error" for *_, status in tried)
+        status == "error" and "SQLite lock" not in reason for *_, status, reason in tried)
 
 
 def stored_once(week: dict[str, Any]) -> bool:
     """What was said on the first two days is stored exactly as often as it was said, under the chat in which it was said: once,
-    but for the answer that the agent gave again and again. Looked at on the third day. Tool results are not looked at."""
+    but for the answer that the agent gave again and again; that one stands behind each of its questions. Looked at on the third
+    day. Tool results are not looked at."""
     said = [(life.CHAT, text) for text in (life.FIRST, life.OLD, life.VET)] + [(life.OTHER, life.NEW)]
     for chat, tag, turns in life.SMALL_TALK:
         said += [(chat, text) for number in range(turns) for text in life.talk(tag, number)]
-    rows = Counter((chat, content) for chat, role, content in week["last"]["rows"] if role in ("user", "assistant"))
-    return all(rows[line] == times == sum(count for (_, text), count in rows.items() if text == line[1])
-               for line, times in Counter(said).items())
+    stored = [(chat, content) for chat, role, content in week["last"]["rows"] if role in ("user", "assistant")]
+    rows = Counter(stored)
+    if any(not rows[line] == times == sum(count for (_, text), count in rows.items() if text == line[1])
+           for line, times in Counter(said).items()):
+        return False
+    first_chat = [text for chat, text in stored if chat == life.CHAT]
+    repeated = (life.talk("A", number) for number in range(life.SMALL_TALK[0][2]))
+    return all(first_chat[first_chat.index(asked) + 1:][:1] == [answer] for asked, answer in repeated)
 
 
 def new_chat_is_empty(week: dict[str, Any]) -> bool:
     """No message of the old chat, no turn of it that a summary names, and no summary at all."""
     new_chat = week["second"]["new_chat"]
-    return life.talk_in(new_chat) == "" and life.FIRST not in new_chat and life.SUMMARY not in new_chat
+    return life.talk_in(new_chat) == "" and not any(text in new_chat for text in (life.FIRST, life.talk("A", 0)[1], life.SUMMARY))
 
 
 def goes_on_where_it_was(week: dict[str, Any]) -> bool:
@@ -241,7 +253,8 @@ def _live(python: str, source: str | None, root: Path, day: str, at: float, unti
         # A folder of its own, as Hermes installs a plugin, and compiled once: on a slow machine the first start would else
         # take longer than the 10 seconds after which Hermes goes on without the plugin.
         plugin = home / "plugins" / "hermes-lcm-x"
-        shutil.copytree(_REPO, plugin, ignore=shutil.ignore_patterns(".git*", "tests", "bench", "docs", "scripts", "__pycache__"))
+        shutil.copytree(_REPO, plugin, ignore_dangling_symlinks=True, ignore=shutil.ignore_patterns(
+            ".*", "tests", "bench", "docs", "scripts", "candidate-runs", "venv", "*.db*", "__pycache__"))
         subprocess.run([python, "-m", "compileall", "-q", str(plugin)], capture_output=True, check=False,
                        timeout=max(1.0, until - time.monotonic()))
     run = subprocess.run(
@@ -276,13 +289,12 @@ def test_step(week: dict[str, Any], step: Any) -> None:
             pytest.xfail(issue)
     seen = [f"{key}: {json.dumps(answers.get(key), ensure_ascii=False)[:7_000]}" for key in STEPS[step]]
     seen += [f"{day}: vectors ready {found.get('vectors')}, compactions {found['compactions'][-4:]}" for day, found in week.items()]
+    seen += [f"{day}: a compaction failed: {tried}" for day, found in week.items() for tried in found["compactions"] if tried[1] == "error"]
     seen += [f"{day}: {key} {found[key]}" for day, found in week.items() for key in ("copied", "knows") if key in found]
     seen += [REPEAT]
     if name in KNOWN:
-        issue, fault = KNOWN[name]
-        places = {text: _place(week["last"]["answers"]["decision"], said) for text, said in (("new", life.NEW), ("old", life.OLD))}
-        seen.insert(0, told := f"told for the 19th: {_told(week)}, days of the plumber: {_plumber_days(week)}, "
-                               f"{week['branch']['copied']}, places of the decision: {places}")
+        issue, fault, tell = KNOWN[name]
+        seen.insert(0, told := tell(week))
         assert not works, (f"{name} works now. Was that the aim of this change? Then take it out of KNOWN and lower MOST_KNOWN. If not, "
                            f"something else has changed the answer, such as a search page in the wrong order; {told}\n{REPEAT}")
         assert fault(week), "\n".join([f"{name} fails, but not as known ({issue})", *seen])
@@ -334,6 +346,27 @@ def test_the_order_of_two_decisions_is_known_only_with_both_and_their_days() -> 
     assert not step(week(old, new)) and fault(week(old, new))
     for wrong in (week(old), week((life.OLD, new[1]), new), week(old, (life.NEW, old[1]))):
         assert not step(wrong) and not fault(wrong)
+
+
+def test_a_swapped_answer_a_lock_and_a_missing_day_are_told_apart() -> None:
+    """Without a Hermes: one repeated answer stored twice and another lost is seen, although their number is right. A database
+    that was locked for a moment is no failed compaction. A known fault of the third day is judged when the fourth broke off."""
+    rows = [[life.CHAT, "user", text] for text in (life.FIRST, life.OLD, life.VET)] + [[life.OTHER, "user", life.NEW]]
+    for chat, tag, turns in life.SMALL_TALK:
+        rows += [[chat, role, text] for number in range(turns) for role, text in zip(("user", "assistant"), life.talk(tag, number))]
+    assert stored_once({"last": {"rows": rows}})
+    lost, doubled = (next(n for n, row in enumerate(rows) if row[2] == life.talk("A", number)[0]) + 1 for number in (7, 9))
+    rows.insert(doubled, rows[lost])
+    assert not stored_once({"last": {"rows": rows[:lost] + rows[lost + 1:]}})
+
+    for reason, harmless in (("summary publication blocked by SQLite lock", True), ("no contiguous source coverage", False)):
+        done = [[chat, "compacted", ""] for chat in (life.CHAT, life.OTHER, life.BRANCH)] + [[life.CHAT, "error", reason]]
+        assert compacted(dict.fromkeys(DAYS, {"compactions": done})) is harmless
+
+    said = [{"snippet": text, "event_time": day} for text, day in ((life.OLD, "2026-11-10"), (life.NEW, "2026-11-13"))]
+    days = Week(last={"answers": {"decision": {"hits": said}}, "compactions": []})
+    with pytest.raises(pytest.xfail.Exception, match="places of the decision: new 1, old 0"):
+        test_step(days, decision_new_before_old)
 
 
 def test_a_day_that_broke_off_is_named() -> None:
