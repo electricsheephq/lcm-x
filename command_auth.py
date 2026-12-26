@@ -81,6 +81,10 @@ def authorize(invocation: CommandInvocation) -> Decision:
         and invocation.session_profile != invocation.engine_profile
         and not invocation.session_engine_resolved
         and path in READ_LCM_SUBCOMMANDS
+        # Plain doctor stays gated cold: its FTS check is an INSERT (savepoint
+        # rollback aside), and the cold allowance is for reads whose renderers
+        # never open a write transaction. Same-profile behavior is unchanged.
+        and path != "doctor"
     )
     if profiles_known and invocation.session_profile != invocation.engine_profile:
         return Decision.ALLOW_COLD_PROFILE_READ if cold_profile_read else Decision.PROFILE_MISMATCH
