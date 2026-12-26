@@ -174,7 +174,7 @@ class _Job:
     early: bool = False  # more than 15 % of the window below the trigger
     interrupted: bool = False  # by a turn, or an early job by a chat near its trigger; it goes on afterwards
     again_at: float = 0.0  # it found no background call left; it goes on at this time
-    tries: Counter = field(default_factory=Counter)  # how often a leaf or merge was begun, without those that a turn stopped
+    tries: Counter = field(default_factory=Counter)  # how often a leaf or merge was begun, unless a turn stopped it before its first call
 
     @property
     def key(self) -> tuple:
@@ -479,6 +479,7 @@ class _LeafPrep:
         self._job: Optional[_Job] = None  # the running job
         self._expected: list[tuple] = []  # chats that have looked for their file and are about to wait for a job
         self._turn_ends: "OrderedDict[tuple, float]" = OrderedDict()  # when a chat last ended a turn
+        self._called: "OrderedDict[tuple, float]" = OrderedDict()  # when a chat's job last made a call
         self._files = threading.Lock()  # one writer at a time, so an older state never replaces a newer one
         # one worker spend guard per profile (Hermes home, store), kept across other profiles' jobs
         self._spend_guards: "OrderedDict[tuple, tuple]" = OrderedDict()
@@ -525,15 +526,17 @@ class _LeafPrep:
 
     def _next_job(self) -> _Job:
         """The worker sleeps while no job can run: during a turn or a compaction, and while every job waits for a background
-        call. The end of the turn, of a mark that nobody took back, or of that wait wakes it."""
+        call. The end of the turn, of a mark that nobody took back, or of that wait wakes it. A chat near its trigger goes first,
+        then the one whose last call is longest ago, or one chat would take the calls of every window."""
         while True:
             jobs, busy = self._jobs_due(), self._foreground_active()
             if jobs and not busy:
-                job = self._jobs.pop(next((job for job in jobs if not job.early), jobs[0]).key)
+                job = self._jobs.pop(min(jobs, key=lambda job: (job.early, self._called.get(job.key, 0.0))).key)
                 job.again_at = 0.0
                 return job
             times = list(self._turns.values()) if busy else [job.again_at for job in self._jobs.values()]
-            self._condition.wait(max(1.0, min(times) - time.monotonic()) if times and not self._compressing else None)
+            self._condition.wait(min(threading.TIMEOUT_MAX, max(1.0, min(times) - time.monotonic()))
+                                 if times and not self._compressing else None)
 
     def _goes_on_with_calls(self, job: _Job, guard, calls: int = 1) -> None:
         """The job found no background call left: it goes on when that many are free, without a new turn of its chat."""
@@ -998,7 +1001,7 @@ class _LeafPrep:
         """To a turn in any chat, and an early job to a chat near its trigger."""
         with self._condition:
             if self._foreground_active() or job.early and any(not other.early for other in self._jobs_due()):
-                job.interrupted = True  # only the dispatcher takes it back: the next phase of the job must not go on
+                job.interrupted = True  # only the dispatcher takes it back, so the merges don't begin after interrupted leaves
             return job.interrupted
 
     def _held_by_spend_guard(self, profile: tuple[str, str], conversation_id: str, guard) -> None:
@@ -1038,7 +1041,7 @@ class _LeafPrep:
             if job.merges_first:
                 self._prepare_merges(job, conn)
             self._prepare_on(job, conn)
-            if job.merge_plan and not job.merges_first and not job.interrupted:
+            if job.merge_plan and not job.merges_first:
                 self._prepare_merges(job, conn)
         finally:
             conn.close()
@@ -1075,12 +1078,14 @@ class _LeafPrep:
                     continue
             if self._gives_way(job):
                 return
+            if job.foreground_guard.remaining() < _MIN_FOREGROUND_SLOTS:
+                self._goes_on_with_calls(job, job.foreground_guard, _MIN_FOREGROUND_SLOTS)
+                return
             if (
                 not self._current(job, conn)  # includes the generation check
                 or time.monotonic() < self._quota_until.get(profile, 0)
                 or hermes_auxiliary_compression_max_concurrency(job.hermes_home) == 1
                 or not summary_route_available(config.summary_model, config.summary_fallback_models, job.breaker, prune=False)
-                or job.foreground_guard.remaining() < _MIN_FOREGROUND_SLOTS
             ):
                 return
             guard = self._guard(job)
@@ -1100,7 +1105,7 @@ class _LeafPrep:
                 summary, level = summarize_with_escalation(
                     **_condensation_summary_args(group, config, job.focus_topic),
                     circuit_breaker=job.breaker, timeout=config.summary_timeout_ms / 1000,
-                    spend_guard=_PrepCall(self, guard, job.conversation_id, index, profile, sources=len(ids),
+                    spend_guard=_PrepCall(self, guard, job.conversation_id, index, profile, job, sources=len(ids),
                                           first=first),
                     route_key_prefix=ROUTE_KEY_PREFIX, provenance=provenance,
                 )
@@ -1363,6 +1368,7 @@ class _LeafPrep:
             ):
                 return
             if job.foreground_guard.remaining() < _MIN_FOREGROUND_SLOTS:
+                self._goes_on_with_calls(job, job.foreground_guard, _MIN_FOREGROUND_SLOTS)
                 return
             kept = self._calls_kept_for_others(guard, job.key) if job.early else 0
             if guard.remaining() <= kept:  # what is kept is for the chats that come close to their trigger
@@ -1421,7 +1427,7 @@ class _LeafPrep:
                         focus_topic=job.focus_topic,
                         circuit_breaker=job.breaker,
                         spend_guard=_PrepCall(self, guard, job.conversation_id, len(chain) + 1, (job.hermes_home, job.db_path),
-                                              kept=kept),
+                                              job, kept=kept),
                         serialize=lambda batch, budget_tokens=None, previews=True: _serialize_leaf_input(
                             batch,
                             config=config,
@@ -1599,21 +1605,27 @@ class _PrepCall:
     conversation_id: str
     leaf: int
     profile: tuple[str, str]
+    job: _Job
     sources: int = 0  # positive for a merge group
     first: bool = False  # a merge that goes before further leaves
     kept: int = 0  # calls that an early leaf leaves to other chats, also on its second and third try
+    asked: bool = False  # this try has made a call
 
     def try_record_call(self):
         from .engine import LeafPrepUnavailable
 
         with self.state._condition:
-            job = self.state._job
+            job = self.job
             if self.state._foreground_active():
                 job.interrupted = True
-                job.tries[self.sources > 0, self.leaf] -= 1
+                job.tries[self.sources > 0, self.leaf] -= not self.asked
                 raise LeafPrepUnavailable("foreground turn in flight")
             reserve = _calls_kept_for_leaves(self.guard, self.first) if self.sources else self.kept
             if self.guard.remaining() > reserve and self.guard.try_record_call():
+                self.asked, self.state._called[job.key] = True, time.monotonic()
+                self.state._called.move_to_end(job.key)
+                if len(self.state._called) > _PER_PROCESS:
+                    self.state._called.popitem(last=False)
                 return True
             self.state._goes_on_with_calls(job, self.guard, self.guard.max_calls)  # it begins again with all calls free
         if self.guard.allows():
