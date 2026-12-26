@@ -462,7 +462,7 @@ def test_a_store_from_before_with_a_quoted_mark_goes_on_without_second_rows(tmp_
             engine.note_turn_complete()
             history = engine.compress(messages, current_tokens=engine.threshold_tokens + 1)
             assert engine._dag.get_session_nodes("S", limit=10) and any(quote in str(m["content"]) for m in history)
-            assert not engine._durable_commit_proof_payload().get("quoted_marks")
+            assert "quoted_marks" not in engine._durable_commit_proof_payload()
             if then != "sent again":
                 history = turn(engine, history, row(27, "and now?" if then == "goes on" else quote), row(28, f"a bird, see {mark}", "assistant"))
             before = stored(engine)
@@ -487,7 +487,7 @@ def test_a_proof_says_when_its_output_quotes_a_mark(tmp_path, summaries):
             messages = turn(engine, OPENING, *TALK, row(at, f"what is {QUOTED} there?" if quote else "what is there?"), row(at + 1, "a dog", "assistant"))
             engine.note_turn_complete()
             engine.compress(messages, current_tokens=engine.threshold_tokens + 1)
-            assert engine._durable_commit_proof_payload().get("quoted_marks", False) is quote
+            assert engine._durable_commit_proof_payload()["quoted_marks"] is quote
 
 
 @pytest.mark.parametrize("shape, alone", [
@@ -552,6 +552,62 @@ def test_two_pictures_with_the_same_words_stay_two(tmp_path):
         turn(engine, [*OPENING, row(3, saved("look", 1)), ANSWER, row(5, saved("look", 2)), row(6, "a dog", "assistant"),
                       row(7, saved("look", 1)), row(8, "cats again", "assistant")])
         assert len(stored(engine)) == 8
+
+
+def test_two_pictures_whose_caption_quotes_the_heading_of_a_task_list_stay_two(tmp_path):
+    """Hermes adds its task list behind a text, and LCM-X leaves it out of the comparison. In a message in parts that would
+    leave out the picture and its path too."""
+    words = f"explain {_PRESERVED_TODO_CONTEXT_PREFIX}"
+    with opened(tmp_path) as engine:
+        turn(engine, OPENING, row(3, asked(words, 1)), ANSWER)
+    with opened(tmp_path) as engine:
+        turn(engine, OPENING, row(5, asked(words, 2)), row(6, "two cats", "assistant"), row(7, "and now?"))
+        assert len(stored(engine)) == 7
+        assert sum("/m/2.png" in text for text in stored(engine)) == 1
+
+
+@pytest.mark.parametrize("quote", [False, True], ids=["a note alone", "a quote beside it"])
+def test_words_that_hermes_joined_to_a_note_get_a_row_after_a_restart(tmp_path, summaries, quote):
+    """A big paste ends a compaction as LCM-X's note, the turn fails, and Hermes joins the next words to it. A proof of this
+    version is never read as an older one wrote it: there the note and the words would be the file."""
+    settings = {**SMALL, "large_output_externalization_enabled": True, "large_output_externalization_threshold_chars": 2_000}
+    said = f"what is {QUOTED} there?" if quote else "what is there?"
+    with opened(tmp_path, **settings) as engine:
+        messages = turn(engine, OPENING, *TALK, row(15, said), row(16, "a dog", "assistant"), row(17, "paste: " + "word " * 5_000))
+        engine.note_turn_complete()
+        history = engine.compress(messages, current_tokens=engine.threshold_tokens + 1)
+        note = history[-1]
+        assert engine._dag.get_session_nodes("S", limit=10) and reconcile._mark_stands_alone(note["content"])
+        before = stored(engine)
+    with opened(tmp_path, **settings) as engine:
+        turn(engine, [*history[:-1], {**note, "content": note["content"] + "\n\nCancel the booking"}])
+        assert sum("Cancel the booking" in text for text in stored(engine)) == 1 and len(stored(engine)) == len(before) + 1
+
+
+@pytest.mark.parametrize("again", ["parts", "saved text"])
+def test_the_same_picture_again_keeps_both_rows_in_the_list_and_behind_a_compaction(tmp_path, summaries, again):
+    """The first one is shown as saved text by now, the second one still in parts, or both as text."""
+    settings = {**SMALL, "fresh_tail_count": 6}
+    with opened(tmp_path, **settings) as engine:
+        first = turn(engine, OPENING, *TALK, row(15, asked("look", 1)), row(16, "two cats", "assistant"))
+        messages = turn(engine, first[:-2], row(15, saved("look", 1)), row(16, "two cats", "assistant"),
+                        row(17, asked("look", 1)), row(18, "cats again", "assistant"))
+        if again == "saved text":
+            messages = turn(engine, messages[:-2], row(17, saved("look", 1)), row(18, "cats again", "assistant"))
+        assert len(stored(engine)) == 14
+        ids = engine._get_store_id_map_for_messages(messages)
+        print("MAP", again, [ids.get(id(m)) for m in messages])
+        engine.note_turn_complete()
+        history = engine.compress(messages, current_tokens=engine.threshold_tokens + 1)
+        payload = engine._durable_commit_proof_payload()
+        print("CARRY", payload.get("carry_ranges"), "covered", [n.source_ids for n in engine._dag.get_session_nodes("S", limit=9)])
+        carried = {n for _, start, end in payload["carry_ranges"] for n in range(start + 1, end + 1)}
+    bare_replies = [{k: v for k, v in m.items() if k != "timestamp"} if m["role"] == "assistant" else m for m in history]
+    with opened(tmp_path, **settings) as engine:
+        turn(engine, bare_replies, row(19, "thanks"))
+        print("AFTER", len(stored(engine)), stored(engine)[14:])
+        assert len(stored(engine)) == 15
+    assert {11, 13} <= carried
 
 
 @pytest.mark.parametrize("name, later", {

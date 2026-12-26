@@ -1663,7 +1663,9 @@ class ReconcileMixin:
             )
             if payload is not None and isinstance(payload.get("content"), str):
                 content = payload["content"].strip() if strip_payload else payload["content"]
-                if role in ("user", "assistant"):  # without Hermes' additions, like the other side (#3907)
+                # Without Hermes' additions, like the other side (#3907). Parts are one line of JSON: a heading that a caption
+                # quotes would cut off everything behind it, the picture and its path too.
+                if role in ("user", "assistant") and not content.startswith("[{"):
                     content = _strip_volatile_host_scaffolding(content)
         tool_calls_identity = self._stable_tool_calls_identity(tool_calls)
         # WHICH TOOL RAN is part of a tool row's identity. A tool result
@@ -3368,8 +3370,8 @@ class ReconcileMixin:
     def _cursor_from_durable_commit_proof(
         self, messages, allow_replaced_tail: Optional[list] = None, *, payload=None, **options
     ) -> Optional[int]:
-        """``_walk_durable_commit_proof``; where that proves nothing, the digests of a proof without ``quoted_marks`` are read
-        once more as an older version wrote them. Else the first start after an update stores untimed replies again. Which
+        """``_walk_durable_commit_proof``; where that proves nothing, the digests of a proof without the key ``quoted_marks`` are
+        read once more as an older version wrote them. Else the first start after an update stores untimed replies again. Which
         proof it was is kept for ``_remapped_output_metadata``, which reads its digests too."""
         self._proof_read_with_marks_as_files = None
         try:
@@ -3378,7 +3380,7 @@ class ReconcileMixin:
             logger.debug("LCM durable compaction-commit proof load failed", exc_info=True)
             return None
         cursor = self._walk_durable_commit_proof(messages, allow_replaced_tail, payload=payload, **options)
-        if cursor is None and payload is not None and not payload.get("quoted_marks") and any(
+        if cursor is None and payload is not None and "quoted_marks" not in payload and any(
                 has_embedded_externalized_placeholder(normalize_content_value(m.get("content")) or "") for m in messages):
             token = _QUOTED_MARKS_AS_FILES.set(True)
             try:
