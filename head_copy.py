@@ -15,6 +15,11 @@ from .summary_prefix import (
     _LCM_SUMMARY_PART_HEADER_RE, complete_summary_coverage, load_legacy_coverage_line, verify_summary_prefix,
 )
 
+# In front of a stored row's words once LCM-X's own summary head is taken off. Offsets count the stored text without it.
+SUMMARY_TAKEN_OFF = "[summary taken off] "
+# Why a quote from such a head is refused: a row is evidence only of what its own role said.
+QUOTE_FROM_SUMMARY = "quote_is_from_lcm_x_summary_not_from_the_person"
+
 
 def _head_copy_shape_sql(prefix=""):
     return (

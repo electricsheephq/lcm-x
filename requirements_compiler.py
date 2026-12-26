@@ -17,6 +17,7 @@ import re
 import time
 from typing import Any, Callable, Mapping, Sequence
 
+from .head_copy import QUOTE_FROM_SUMMARY, words_start
 from .store import get_recall_message
 from .answer_contract import (
     AnswerContract,
@@ -287,7 +288,8 @@ def _source_session_date(
         return None, "unknown"
 
 
-def _normalize_ref(raw: Any, *, engine: Any, origin: str, contract: AnswerContract | None = None) -> dict[str, Any] | None:
+def _normalize_ref(raw: Any, *, engine: Any, origin: str, contract: AnswerContract | None = None,
+                   refused: list[dict[str, str]] | None = None) -> dict[str, Any] | None:
     if isinstance(raw, str):
         candidate = {"exact_ref": raw}
     elif isinstance(raw, Mapping):
@@ -326,7 +328,11 @@ def _normalize_ref(raw: Any, *, engine: Any, origin: str, contract: AnswerContra
         quote = proposed
     else:
         start, end, quote = declared_start, declared_end, window
-    if not quote or _SECRET_RE.search(quote):
+    begins = words_start(getattr(engine._store, "connection", None), row) or 0
+    if end <= begins and refused is not None:
+        refused.append({"exact_ref": f"lcm:{store_id}:{start}-{end}", "reason_code": QUOTE_FROM_SUMMARY})
+    start = max(start, begins)
+    if not (quote := content[start:end]) or _SECRET_RE.search(quote):
         return None
     observed = row.get("observed_at")
     try:
@@ -1878,8 +1884,9 @@ def _finite_enumeration(
     carried = engine._store.get_carried_stamp_ids([int(r["store_id"]) for r in scan.get("rows") or []])
     for row in scan.get("rows") or []:
         content = str(row.get("content") or "")
+        begins = words_start(getattr(engine._store, "connection", None), row) or 0
         for start, end, clause in _material_clauses(content, contract.requested_unit):
-            if not _source_event_clause(
+            if start < begins or not _source_event_clause(
                 clause,
                 role=row.get("role"),
                 unit=contract.requested_unit,
@@ -2157,8 +2164,9 @@ def compile_preanswer_evidence(
     ranked_baseline_input = _rank_baseline_inputs(baseline_input, contract)
     baseline: list[dict[str, Any]] = []
     seen: set[str] = set()
+    refused: list[dict[str, str]] = []
     for raw in ranked_baseline_input[: limits.max_candidates]:
-        hydrated = _normalize_ref(raw, engine=engine, origin="baseline", contract=contract)
+        hydrated = _normalize_ref(raw, engine=engine, origin="baseline", contract=contract, refused=refused)
         if hydrated is not None and hydrated["exact_ref"] not in seen:
             seen.add(hydrated["exact_ref"])
             baseline.append(hydrated)
@@ -2172,6 +2180,8 @@ def compile_preanswer_evidence(
         started=started,
         reason_code=decision.reason_code,
     )
+    if refused:
+        result["exclusions"] = refused
     if not enabled:
         result["reason_code"] = "feature_disabled"
         return _finish(result, started=started)
