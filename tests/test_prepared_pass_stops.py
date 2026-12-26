@@ -73,18 +73,18 @@ def test_a_pass_with_prepared_leaves_ends_without_a_call(ready, caplog):
 
 @pytest.mark.parametrize("off", [
     {"background_merge_prep_enabled": False}, {"depth_target_ratio": 0.0}, {"background_leaf_prep_enabled": False}, {},
-    {"later_merge": True}, {"force": True},
-], ids=["no-merge-prep", "no-depth-target", "no-leaf-prep", "nothing-prepared", "only-merges-out-of-turn-prepared", "forced"])
+    {"later_merge": True},
+], ids=["no-merge-prep", "no-depth-target", "no-leaf-prep", "nothing-prepared", "only-merges-out-of-turn-prepared"])
 def test_the_rule_changes_nothing_elsewhere(sweep, monkeypatch, provider, clock, off):
     """The same chat with the rule and without it: calls, list, stored rows and summaries, status."""
-    seen, forced, later_merge = [], off.get("force", False), off.get("later_merge", False)
-    off = {key: value for key, value in off.items() if key not in ("force", "later_merge")}
+    seen, later_merge = [], off.get("later_merge", False)
+    off = {key: value for key, value in off.items() if key != "later_merge"}
     for rule in (True, False):
         clock.offset = 0
         engine = sweep(leaves=7, **{**ON, **off})
         _set_target(engine, 1.5)
         view = _crossing_view(engine)
-        if off or forced:
+        if off:
             engine.last_prompt_tokens = 55_000
             engine.ingest(view)
             engine._prepare_leaves_after_turn(view)
@@ -103,7 +103,7 @@ def test_the_rule_changes_nothing_elsewhere(sweep, monkeypatch, provider, clock,
             if not rule:
                 patch.setattr(engine, "_runs_on_prepared_work", lambda *_: False)
             events = _trace(patch, provider, clock, seconds=1)
-            result = _compress(engine, view, force=forced)
+            result = _compress(engine, view)
         nodes = [(node.node_id, node.depth, node.summary, node.source_ids) for node in engine._summary_frontier_nodes()]
         status = {key: value for key, value in engine._last_threshold_full_sweep.items() if key != "duration_ms"}
         seen.append({"calls": list(events), "list": result, "rows": [tuple(row) for row in _rows(engine)], "summaries": nodes,
@@ -206,7 +206,7 @@ def test_a_time_stop_keeps_its_own_reason(ready, monkeypatch, clock):
 
 
 @pytest.mark.parametrize(("change", "expected"), [
-    ({}, True), ({"forced": True}, False), ({"explicit_focus_topic": True}, False), ({"promoted_leaves": 0}, False),
+    ({}, True), ({"forced": True}, False), ({"forced": True, "typed_on_prepared": True}, True), ({"explicit_focus_topic": True}, False), ({"promoted_leaves": 0}, False),
     ({"prep_enabled": False}, False), ({"depth_target_tokens": 0}, False),
 ])
 def test_which_passes_the_rule_is_for(ready, change, expected):
@@ -228,8 +228,8 @@ def test_where_merges_of_any_depth_are_taken(ready, monkeypatch, chain, force):
     nodes = engine._summary_frontier_nodes()
     _seed(engine, nodes[:2])
     _compress(engine, view, force=force)
-    assert steps and set(steps) == {chain and not force}
-    assert len(steps) == (2 if chain and not force else 1)
+    assert steps and set(steps) == {chain}
+    assert len(steps) == (2 if chain else 1)
     assert max(savings) > 0  # what the prepared merge saved counts before the estimate has it
 
 

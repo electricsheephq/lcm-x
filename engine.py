@@ -432,6 +432,7 @@ def _condensation_summary_args(nodes, config, focus_topic, *, source=None) -> di
         custom_instructions=config.custom_instructions,
         prompt_version=getattr(config, "summary_prompt_version", 1),
         verbatim_small_source=True,  # #605 F2
+        parts=len(nodes),
         **({"policy_context": policy_context} if policy_context else {}),
     )
 
@@ -3184,10 +3185,10 @@ class LCMEngine(
             logger.info("LCM deferred compaction refusal restored")
 
     def _discard_prepared_leaves(self) -> None:
-        """#787: shutdown and storage rebind drop this store's queued preparations and prepared leaves."""
+        """#787: shutdown and storage rebind end the preparation of this chat, and of the store with its last engine."""
         store = self.__dict__.get("_store")
         if store is not None:
-            leaf_prep.discard(store.db_path)
+            leaf_prep.engine_left(self, store.db_path)
 
     def _prepare_leaves_after_turn(self, history) -> None:
         """Enqueue background preparation after ingest (#787, default off).
@@ -3198,6 +3199,7 @@ class LCMEngine(
         if not getattr(self._config, "background_leaf_prep_enabled", False):
             return
         try:
+            leaf_prep.engine_opened(self, self._store.db_path)
             leaf_prep.enqueue_after_turn(self, history)
         except Exception:
             logger.debug("LCM background leaf preparation enqueue failed", exc_info=True)
@@ -12398,6 +12400,7 @@ class LCMEngine(
         *,
         force_overflow: bool = False,
         allow_prepared: bool = True,
+        at_most: int | None = None,
     ) -> int:
         """Check if any depth level has enough nodes for condensation."""
         self._last_condensation_suppressed_reason = ""
@@ -12423,6 +12426,8 @@ class LCMEngine(
         fanin = max(1, self._config.condensation_fanin)
 
         for depth in range(upper):
+            if at_most is not None and condensation_passes >= at_most:
+                break
             uncondensed = self._dag.get_uncondensed_at_depth(
                 self._session_id, depth
             )
