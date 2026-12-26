@@ -2227,9 +2227,11 @@ compaction runs as before.
 
 When the summary then fails and the list is over the limit of the survival fit, the fit takes the aged-tier stubs before
 it drops any message. If they bring the list under that limit, nothing is dropped. Otherwise the drop starts from the
-list with the stubs; when the list is under the model window, only turns that a summary covers may leave, as before. If
-nothing can leave, the stubs alone are returned when the list is then under the threshold and more than 5 % smaller
-(Hermes calls less no progress); if not, the fit works on the list without the stubs. `last_survival_fit` in `lcm_status`
+list with the stubs. In the first compaction of a turn, while the list without the stubs is under the model window minus
+its 15 % reserve, only turns that a summary covers may leave, as before. If nothing can leave, the stubs alone are
+returned when the list is then under the threshold and more than 5 % smaller (Hermes calls less no progress); if not,
+the fit works on the list without the stubs, except that the last shortening of one very long turn above that reserve
+starts from the list with them. `last_survival_fit` in `lcm_status`
 shows `dropped_rows: 0` and the number of `references` when stubs alone were returned. A recovery attempt after the
 provider's own "too long" error, a compaction that failed with an exception and a summary that could not be saved fit the
 list as before.
