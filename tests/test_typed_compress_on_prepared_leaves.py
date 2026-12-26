@@ -138,7 +138,7 @@ def _covered_contents(engine):
     return {row[4] for row in _rows(engine) if row[0] in rows}
 
 
-def _with_and_without_preparation(sweep, provider, sizes, ready, *, earlier=(), late=(), told=36_000, several=False, **settings):
+def _with_and_without_preparation(sweep, provider, sizes, ready, *, earlier=(), late=(), told=36_000, several=False, patch=None, **settings):
     """The same chat and the same typed /compress twice, without and with ready leaves: the calls, the messages it
     summarised, the tokens of the list afterwards; at last the messages that the ready leaves held.
 
@@ -171,6 +171,8 @@ def _with_and_without_preparation(sweep, provider, sizes, ready, *, earlier=(), 
         engine.ingest(view)
         before = _covered_contents(engine)
         in_front.clear()
+        if patch:
+            patch(engine)
         if several:
             engine._should_run_deferred_maintenance = lambda *_a, **_k: True
         result = engine.compress(view, current_tokens=told, force=True)
@@ -187,7 +189,8 @@ def _with_and_without_preparation(sweep, provider, sizes, ready, *, earlier=(), 
 @pytest.mark.parametrize("settings", [
     {}, {"summary_input_stamps": True}, {"dynamic_leaf_chunk_enabled": True}, {"earlier": ([1500] * 4,)},
     {"dynamic_leaf_chunk_enabled": True, "deferred_maintenance_enabled": True, "several": True},
-], ids=["", "with time stamps", "dynamic", "a summary in the list", "several calls"])
+    {"dynamic_leaf_chunk_enabled": True, "deferred_maintenance_enabled": True, "several": True, "critical_budget_pressure_ratio": 0.4},
+], ids=["", "with time stamps", "dynamic", "a summary in the list", "several calls", "under pressure a small one too"])
 def test_under_the_low_water_never_less_than_without_preparation(sweep, provider, sizes, largest, ready, settings):
     """Under the low water. The rest behind the ready leaves can be smaller than a leaf usually has to be, and a ready leaf
     can end just where the call would have ended."""
@@ -264,6 +267,16 @@ def test_the_rest_goes_although_the_chunk_got_smaller(sweep, provider):
     (calls, ordinary, _), (now, covered, _), _held = _with_and_without_preparation(
         sweep, provider, [1500, (700, 1600), 150], 1, late=[900, 200], dynamic_leaf_chunk_enabled=True, dynamic_leaf_chunk_max=4000)
     assert calls == now == 1 and covered >= ordinary
+
+
+def test_a_call_that_has_to_take_a_row_more_does_so_here_too(sweep, provider):
+    """#563: some rows can't be the first of the next chunk, so the chunk of the call takes them."""
+    def takes_two_more(engine):
+        engine._identity_anchor_extend_chunk = lambda chunk, candidates: candidates[:len(chunk) + 2]
+
+    (calls, ordinary, _), (now, covered, _), held = _with_and_without_preparation(
+        sweep, provider, [1000] * 9, 1, patch=takes_two_more, dynamic_leaf_chunk_max=CHUNK)
+    assert calls == now == 1 and covered >= ordinary > held
 
 
 @pytest.mark.parametrize("size", range(180, 420, 20))

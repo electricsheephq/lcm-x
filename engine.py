@@ -1782,7 +1782,8 @@ class LCMEngine(
         except Exception:
             self._close_storage()
             raise
-        leaf_prep.engine_opened(self, self._store.db_path)
+        if "_discard_prepared_leaves" not in self.__dict__:  # a detached copy leaves the preparation alone
+            leaf_prep.engine_opened(self, self._store.db_path)
         self._publish_ingest_context_window()
 
     def _publish_ingest_context_window(self) -> int:

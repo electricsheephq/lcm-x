@@ -300,7 +300,8 @@ def test_spawned_processes_recover_suffix_exactly_once(case, tmp_path):
 def test_detached_close_preserves_live_prepared_leaves(case, monkeypatch, fail_open):
     from hermes_lcm import engine as engine_module, leaf_prep
     discarded = []
-    monkeypatch.setattr(leaf_prep, "discard", lambda path: discarded.append(str(path)))
+    monkeypatch.setattr(leaf_prep, "engine_left", lambda _engine, path: discarded.append(str(path)))
+    opened = list(leaf_prep._LEAF_PREP._open)
     failed_paths = []
 
     def fail_dag(path, *, event_time_dates):
@@ -318,6 +319,7 @@ def test_detached_close_preserves_live_prepared_leaves(case, monkeypatch, fail_o
         assert not warnings
         assert_suffix(case, pair())
     assert not discarded
+    assert all(engine in opened for engine in leaf_prep._LEAF_PREP._open)  # it doesn't count as an open engine
     # Positive control: the same live engine's explicit cleanup still discards.
     case.live._discard_prepared_leaves()
     assert discarded == [str(case.live._store.db_path)]
