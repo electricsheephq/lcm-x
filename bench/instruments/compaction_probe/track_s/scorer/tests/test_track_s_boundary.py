@@ -474,7 +474,7 @@ def test_replay_recent_raw_uses_event_time(report, tmp_path, monkeypatch):
 
     def capture_guard(conn, day, *args, **kwargs):
         guard(conn, day, *args, **kwargs)
-        selections.append(sorted(store_id for store_id, _ in day.raw.uncovered))
+        selections.append(sorted(store_id for store_id, _ in (*day.raw.uncovered, *day.beside)))
 
     clock = boundary.FixtureClock()
     pin_char_counter(monkeypatch)

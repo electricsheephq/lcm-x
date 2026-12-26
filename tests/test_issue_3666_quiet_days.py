@@ -360,13 +360,13 @@ def test_results_stored_outside_the_database(world, tmp_path, how):
     assert sorted(home.rglob("*")) == before
 
 
-def test_a_long_result_without_its_saved_file_stays_beside_the_text(world):
+def test_of_a_long_result_without_its_saved_file_the_text_gets_the_beginning(world):
     first = world.quiet()
-    world.leaf([world.message(at(MONDAY, 8), "Valve list. " * 2000, "tool", tool_call_id="call-1"),
-                world.message(at(TUESDAY, 9), "Tuesday's words.")], "The other summary.")
-    assert world.build(MONDAY)["source_node_ids"] == [first]
+    second = world.leaf([world.message(at(MONDAY, 8), "Valve list. " * 2000, "tool", tool_call_id="call-1"),
+                         world.message(at(TUESDAY, 9), "Tuesday's words.")], "The other summary.")
+    assert world.build(MONDAY)["source_node_ids"] == [first, second]
     request, = world.requests
-    assert "The other summary." not in request and "Valve list." not in request
+    assert "The other summary." not in request and 0 < request.count("Valve list.") < 20 and "[truncated]" in request
     assert f"[Summary node {first}]" in request and "The boiler was ordered." in request and SPAN not in request
 
 
@@ -423,11 +423,11 @@ def test_a_day_of_one_shared_summary_is_cut_to_the_size_of_a_first_level_input(w
 
 
 @pytest.mark.parametrize("room", [0, -50])
-def test_a_day_over_the_size_of_a_first_level_input_is_cut(world, room):
+def test_a_day_over_twice_the_size_of_a_first_level_input_is_cut(world, room):
     world.long_days()
     world.build(MONDAY)
     own, = world.requests
-    world.config.leaf_chunk_tokens = count_tokens(own.split("\n", 2)[2]) + room
+    world.config.leaf_chunk_tokens = (count_tokens(own.split("\n", 2)[2]) + 1) // 2 + room
     world.build(MONDAY)
     assert (world.requests[-1] == own) == (room == 0) and SPAN not in world.requests[-1]
 
@@ -439,7 +439,7 @@ def test_messages_that_do_not_fit_beside_the_whole_summaries_are_left_out(world,
     world.build(MONDAY)
     messages = "[USER]: The boiler was ordered.\n\n[ASSISTANT]: It costs 900 crowns."
     early = "[Summary node " + world.requests.pop().rsplit("[Summary node ", 1)[1]
-    world.config.leaf_chunk_tokens = count_tokens(early) + count_tokens(messages) + room
+    world.config.leaf_chunk_tokens = (count_tokens(early) + count_tokens(messages) + 1) // 2 + room
     row = world.build(MONDAY)
     request, = world.requests
     assert early in request and (messages in request) == (room == 0) and SPAN not in request

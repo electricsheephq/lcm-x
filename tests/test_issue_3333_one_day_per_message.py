@@ -640,7 +640,7 @@ def test_a_text_of_cut_messages_can_turn_out_wrong_too(world, monkeypatch):
 def test_a_request_with_cut_messages_is_really_small(world, limit, first):
     """No single message is cut below 3,000 characters, so of many short ones some are left out, and named."""
     early = [world.say(MONDAY + NINE, "Early."), world.say(TUESDAY, "It is warm.")]
-    world.leaf(*early, text="Early, warm.")  # Beside cut messages stands nothing else: the mark names all of them or none.
+    world.leaf(*early, text="Early, warm.")  # Its message of Tuesday fits, uncut.
     ids = [world.say(TUESDAY + NINE + timedelta(minutes=n), f"n{n} " + "word " * 400) for n in range(40)]
     world.leaf(*ids, world.say(WEDNESDAY, "Next day."), text="Notes.")
     world.engine._config.leaf_chunk_tokens = limit
@@ -654,9 +654,9 @@ def test_a_request_with_cut_messages_is_really_small(world, limit, first):
 
     world.model = model
     world.build(TUESDAY)
-    assert len(sizes) == 2 and 1000 < sizes[1] <= 4000 and sizes[0] <= (first or 20_000) + 200
+    assert 1000 < sizes[-1] <= 4000 and sizes[-2] <= (first or 20_000) and len(sizes) == 3 and sizes[0] <= 2 * limit + 200
     tuesday, = world.parts(TUESDAY)
-    assert tuesday["content"].endswith("Some notes.") and tuesday["uncovered"]["count"] == 41
+    assert tuesday["content"].endswith("Some notes.") and tuesday["uncovered"]["count"] == 40
 
 
 def refusing(world):
@@ -668,6 +668,70 @@ def refusing(world):
         return "Some notes.", 2
 
     world.model = model
+
+
+def both_nights(world, night=(), words=900):
+    """A day between two shared summaries, each with a question and ``night`` before the answer; the answers hold their fact in the middle."""
+    def share(start, other, tag):
+        ids = [world.say(start, f"What about {tag}?"), *(world.say(start, **one) for one in night),
+               world.say(start, "word " * (words // 2) + f"The answer to {tag}. " + "word " * (words // 2), role="assistant"), world.say(other, "Other day.")]
+        return world.leaf(*sorted(ids), text=f"All of {tag}.")
+
+    world.leaf(world.say(TUESDAY + NINE, "Noon."), text="The noon.")
+    return share(TUESDAY + timedelta(hours=1), MONDAY + timedelta(hours=23), "one"), share(
+        TUESDAY + timedelta(hours=22), WEDNESDAY + timedelta(hours=1), "two")
+
+
+def test_a_day_may_be_twice_as_long_as_a_first_level_summary(world):
+    """What stands beside a day's text never gets into its week."""
+    shared = both_nights(world)
+    world.engine._config.leaf_chunk_tokens = 1500
+    world.build(TUESDAY)
+    request, = world.requests
+    assert 1500 < rollup_builder.count_tokens(request) <= 3000
+    assert all(words in request for words in ("The noon.", "The answer to one.", "The answer to two."))
+    assert set(world.rollups.get_rollup("day", "2026-07-07", CURRENT)["source_node_ids"]) >= set(shared)
+    assert not any("answer to" in "".join(part.get("messages", [])) for part in world.parts(TUESDAY))
+
+
+def test_what_tools_returned_gives_way_first(world):
+    call = {"id": "call", "type": "function", "function": {"name": "terminal", "arguments": "{}"}}
+    night = [{"content": "", "role": "assistant", "tool_calls": [call]},
+             {"content": "Exit code 0. " + "line of a log " * 700, "role": "tool", "tool_call_id": "call"}]
+    both_nights(world, night)
+    world.engine._config.leaf_chunk_tokens = 1500
+    world.build(TUESDAY)
+    request, = world.requests
+    assert rollup_builder.count_tokens(request) <= 3000 and request.count("Exit code 0.") == 2 and request.count("line of a log") < 60
+    assert all(words in request for words in ("The answer to one.", "The answer to two.")) and request.count("word " * 440) == 4
+
+
+def test_a_model_with_a_small_window_gets_the_day_in_the_size_of_a_first_level_summary(world, monkeypatch):
+    both_nights(world, words=4000)
+    world.engine._config.leaf_chunk_tokens = 6000
+
+    def model(text, **kwargs):
+        world.requests.append(text)
+        if rollup_builder.count_tokens(text) > 6500:
+            raise LargeSummaryInputRejected("context length exceeded")
+        return "Some notes.", 2
+
+    world.model = model
+    world.build(TUESDAY)
+    wide, second = world.requests
+    assert rollup_builder.count_tokens(wide) > 6500 and 4000 < rollup_builder.count_tokens(second) <= 6000
+    assert all(words in second for words in ("The noon.", "What about one?", "What about two?", "[truncated]"))
+    tuesday, = world.parts(TUESDAY)
+    assert "Some notes." in tuesday["content"] and tuesday["uncovered"]["count"] == 4  # The cut ones stand beside it, too.
+    # A time that is filled in later for one of them makes the text wrong.
+    question, = world.engine._dag.connection.execute("SELECT store_id FROM messages WHERE content = 'What about two?'").fetchone()
+    asked = []
+    world.engine._schedule_rollup_maintenance = lambda scope, seed=(): asked.append(seed)
+    world.day(TUESDAY)
+    assert asked == []
+    with world.engine._store.connection as conn:
+        conn.execute("UPDATE messages SET observed_at = ? WHERE store_id = ?", (SENT.timestamp(), question))
+    assert "Some notes." not in world.day(TUESDAY) and asked == [(("day", "2026-07-07"),)]
 
 
 def test_the_headings_count_for_the_size_of_the_second_request(world):
