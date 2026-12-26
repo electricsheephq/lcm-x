@@ -126,7 +126,7 @@ def test_doctor_readiness_on_every_host(recall_engine, monkeypatch, cpus, state,
 
 
 @pytest.mark.parametrize("include", ["all", "summaries"])
-def test_partial_local_index_uses_full_text(recall_engine, monkeypatch, include):
+def test_partial_local_index_without_a_known_range_uses_full_text(recall_engine, monkeypatch, include):
     engine = recall_engine
     engine._config = LCMConfig(embedding_provider="fastembed", embedding_model=MODEL)
     target = engine._store.append("old-session", {"role": "user", "content": "cobalt preserved memory"})
@@ -134,7 +134,7 @@ def test_partial_local_index_uses_full_text(recall_engine, monkeypatch, include)
     monkeypatch.setattr(tools, "_resolve_recall_provider", lambda *a, **k: provider)
     monkeypatch.setattr(embedding_maintenance, "local_model_state", lambda config: ("present", ""))
     monkeypatch.setattr(tools, "probe_provider_availability", lambda config: {"available": True})
-    monkeypatch.setattr(tools, "_lcm_recall_catchup_reason", lambda *a: "summary semantic index catching up (10 rows not yet embedded)")
+    monkeypatch.setattr(tools, "_lcm_recall_catchup_reason", lambda *a: f"{a[2]} semantic index catching up (10 rows not yet embedded)")
     monkeypatch.setattr(tools, "_lcm_grep_embed_query", lambda *a, **k: pytest.fail("partial local index must use full text"))
     result = json.loads(tools.lcm_recall({"query": "cobalt", "include": include}, engine=engine))
     assert result["degraded"] is True and "catching up" in result["degraded_reason"]

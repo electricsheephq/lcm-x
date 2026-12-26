@@ -5,7 +5,7 @@ import random
 import pytest
 
 from hermes_lcm import compaction, leaf_prep, tokens
-from hermes_lcm.dag import SummaryNode
+from hermes_lcm.dag import CondensationPublicationRejected, SummaryNode
 from tests.test_787_slice1_background_leaf_prep import SUMMARY, _crossing_view, _frontier, _turn_end, _view
 from tests.test_787_slice1_background_leaf_prep import _isolated as _isolated
 from tests.test_787_slice1_background_leaf_prep import provider as provider
@@ -143,6 +143,49 @@ def test_prepared_merges_are_used_and_bring_the_pass_under_the_line(ready):
     _compress(engine, view)
     assert events[:3] == ["promote"] * 3 and "condense" not in events
     assert leaf_prep.status()["published_merges"] == 2
+
+
+@pytest.mark.parametrize(("failure", "reason"), [
+    (RuntimeError("disk full"), "condensation_error"),
+    *((CondensationPublicationRejected(name), name) for name in ("source_missing", "source_wrong_depth", "source_already_claimed")),
+], ids=lambda value: value if isinstance(value, str) else "")
+def test_a_prepared_merge_that_cannot_be_stored_makes_the_pass_partial(ready, monkeypatch, failure, reason):
+    engine, view, chain, events = ready(leaves=8)
+    _seed(engine, engine._summary_frontier_nodes()[:2])
+    add = engine._dag.add_node
+
+    def fail(node, *args, **options):
+        if node.depth:
+            raise failure
+        return add(node, *args, **options)
+
+    monkeypatch.setattr(engine._dag, "add_node", fail)
+    _compress(engine, view)
+    assert events == ["promote"] * len(chain)
+    status = engine._last_threshold_full_sweep
+    assert (status["stop_reason"], status["status"]) == (reason, "partial")
+    assert "prepared_stop_line_tokens" not in status and leaf_prep.status()["published_merges"] == 0
+
+
+def test_prepared_merges_that_reach_the_depth_target_say_so(ready, monkeypatch):
+    """The leaves alone end just above the target. The merge that is stored after them brings the estimate under it."""
+    estimates, target = [], None
+    for merges in (0, 0, 1):
+        engine, view, chain, events = ready(leaves=8, times=1.9)
+        reached = engine._depth_target_reached
+        monkeypatch.setattr(engine, "_depth_target_reached", lambda state, estimate=None, reached=reached: (
+            estimates.append(state.estimated_active_tokens + state.depth_load_addend) or reached(state, estimate)))
+        if target is not None:
+            engine._config.depth_target_ratio = target / engine.context_length
+        if merges:
+            _seed(engine, engine._summary_frontier_nodes()[:2])
+        _compress(engine, view)
+        status = engine._last_threshold_full_sweep
+        assert events == ["promote"] * len(chain)
+        assert (status["stop_reason"], status["depth_target_met"]) == (
+            ("depth_target_reached", True) if merges else ("prepared_leaves_promoted", False))
+        target = target or estimates[-1] - 10
+    assert leaf_prep.status()["published_merges"] == 1
 
 
 def test_a_time_stop_keeps_its_own_reason(ready, monkeypatch, clock):

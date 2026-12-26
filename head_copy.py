@@ -56,7 +56,7 @@ def _head_copy_candidate(row) -> bool:
     )
 
 
-def _verify_marked_head_copy(conn, row, *, load_coverage=None) -> tuple[int, int | None, list[int]] | None:
+def _verify_marked_head_copy(conn, row, *, load_coverage=None, find_original=True) -> tuple[int, int | None, list[int]] | None:
     content = row["content"]
     session_id = row["session_id"]
 
@@ -92,7 +92,7 @@ def _verify_marked_head_copy(conn, row, *, load_coverage=None) -> tuple[int, int
     end, node_ids = verify_summary_prefix(content, get_node, owns_node)
     if end is None:
         return None
-    if end == len(content):
+    if end == len(content) or not find_original:
         return end, None, node_ids
     suffix = content[end:]
     for separator in ("\n\n---\n\n", "\n\n"):
@@ -166,7 +166,7 @@ def _recorded_carrier_emission(conn, row):
         return False
 
 
-def known_head_copy_parts(conn, row, *, load_coverage=None) -> tuple[int, int | None, list[int]] | None:
+def known_head_copy_parts(conn, row, *, load_coverage=None, find_original=True) -> tuple[int, int | None, list[int]] | None:
     """Prove a stored copy and return its prefix end, optional original row id and node ids."""
     if conn is None or not _head_copy_candidate(row):
         return None
@@ -175,7 +175,7 @@ def known_head_copy_parts(conn, row, *, load_coverage=None) -> tuple[int, int | 
     )
     if relation is None or relation.fetchone() is None:
         return None
-    return _verify_marked_head_copy(conn, row, load_coverage=load_coverage)
+    return _verify_marked_head_copy(conn, row, load_coverage=load_coverage, find_original=find_original)
 
 
 def is_known_head_copy(conn, row, *, load_coverage=None) -> bool:
@@ -219,7 +219,86 @@ def known_head_copy_ids(conn, session_id=None, *, store_ids=None) -> set[int]:
             and _verify_marked_head_copy(conn, row)}
 
 
+def text_behind_head(conn, row) -> str | None:
+    """Return what stands behind the verified summary head of a marked row, "" for a head alone, else None.
+
+    Only the nodes the head names are read. Unlike ``known_head_copy_parts`` it neither searches the
+    session for the original message nor claims that there is one.
+    """
+    parts = known_head_copy_parts(conn, row, find_original=False)
+    if parts is None:
+        return None
+    suffix = row["content"][parts[0]:]
+    separator = next((part for part in ("\n\n---\n\n", "\n\n") if suffix.startswith(part)), "")
+    return suffix.removeprefix(separator) if separator or not suffix else None
+
+
 def exclude_head_copies(where, args, copies, column="store_id"):
     if copies:
         where.append(f"{column} NOT IN (SELECT value FROM json_each(?))")
         args.append(json.dumps(sorted(copies)))
+
+
+def words_start(conn, row) -> int | None:
+    """Return where the words begin behind every summary head of a marked row (its length if none do), else None."""
+    start, rest = None, text_behind_head(conn, row)
+    while rest is not None:
+        start = len(row["content"]) - len(rest)
+        rest = text_behind_head(conn, {**row, "content": rest}) if rest else None
+    return start
+
+
+def head_copies_in_list(conn, where, args) -> tuple[set[int], dict[int, int]]:
+    """For one list of a session's rows, return the marked rows to leave out and where the others' words begin.
+
+    A row is left out if it is only a summary head, or if an earlier row of the same list has the same words and
+    the same host time. The cost follows the marked rows, not the length of the chat, and a row in doubt stays.
+    """
+    stamp = "observed_at" if _has_observed_at(conn) else "NULL AS observed_at"
+    # "+": session_id is the first condition, and its index would walk the chat.
+    in_list = f"+{' AND '.join(where)}"
+
+    def read_marked(ids, *ids_args):
+        return _read_head_copy_candidates(
+            conn, "SELECT store_id, session_id, conversation_id, role, content, tool_call_id, tool_calls, tool_name, "
+            f"{stamp} FROM messages WHERE store_id IN ({ids}) AND {in_list} AND {_head_copy_shape_sql()} ORDER BY store_id",
+            (*ids_args, *args),
+        )
+
+    try:  # The index says which marked rows are in this session, so no row of another one is read.
+        found = read_marked("SELECT m.store_id FROM message_relations r CROSS JOIN messages m INDEXED BY idx_msg_session "
+                            "ON m.session_id=? AND m.store_id=r.store_id WHERE r.kind='generated_unproven'", args[0])
+    except sqlite3.OperationalError as exc:
+        if str(exc) != "no such index: idx_msg_session":
+            raise
+        found = read_marked("SELECT store_id FROM message_relations WHERE kind='generated_unproven'")
+    copies: set[int] = set()
+    starts: dict[int, int] = {}
+    shown = set()
+    columns = [column[0] for column in found.description] if found is not None else []
+    for row in (dict(zip(columns, raw)) for raw in found or ()):
+        start = words_start(conn, row)
+        if start is None:
+            continue
+        words, observed_at = row["content"][start:], row["observed_at"]
+        conversation = (row["conversation_id"] or "").strip()
+        if words and (observed_at is None or (conversation, observed_at, words) not in shown and not _has_twin(
+                conn, in_list, args, row, words, conversation)):
+            starts[row["store_id"]] = start
+            shown.add((conversation, observed_at, words))
+        else:
+            copies.add(row["store_id"])
+    return copies, starts
+
+
+def _has_twin(conn, in_list, args, row, words, conversation) -> bool:
+    try:
+        return conn.execute(
+            "SELECT 1 FROM messages INDEXED BY idx_msg_conversation_observed WHERE conversation_id IN ('', ?, ?) "
+            f"AND observed_at=? AND store_id<? AND role='user' AND content=? AND {in_list} LIMIT 1",
+            (conversation, row["conversation_id"], row["observed_at"], row["store_id"], words, *args),
+        ).fetchone() is not None
+    except sqlite3.OperationalError as exc:
+        if str(exc) != "no such index: idx_msg_conversation_observed":
+            raise
+        return False  # Without the index it would be a search through the chat, so the row stays.

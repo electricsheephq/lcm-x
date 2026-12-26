@@ -634,7 +634,6 @@ def test_the_same_picture_again_keeps_both_rows_in_the_list_and_behind_a_compact
         if again == "saved text":
             messages = turn(engine, messages[:-2], row(17, saved("look", 1)), row(18, "cats again", "assistant"))
         assert len(stored(engine)) == 14
-        ids = engine._get_store_id_map_for_messages(messages)
         engine.note_turn_complete()
         history = engine.compress(messages, current_tokens=engine.threshold_tokens + 1)
         payload = engine._durable_commit_proof_payload()

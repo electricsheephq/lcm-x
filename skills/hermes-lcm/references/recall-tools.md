@@ -129,6 +129,7 @@ Use for semantic discovery across all conversations stored in the local LCM data
   `time_window` (seconds, with `null` for an omitted bound).
 - `include` selects all, summary, or verbatim hits.
 - A recorded summary or chunk backlog sets `degraded: true` and reports `summary semantic index catching up` or `chunk semantic index catching up`. Rows from the current turn alone do not raise the chunk reason when the last scan found no backlog, at most 64 rows arrived after it, the caller is the foreground session, the record belongs to the store's current chunk profile, and automatic chunk catch-up is active. A reader that spans sessions always keeps the reason. A recall made before the next turn's first message is stored treats the latest stored turn as the current one. The summary reason includes `(N rows not yet embedded)` when the count is known. On cloud stores with an existing chunk record, an append sets the chunk catch-up marker. Active cloud catch-up clears it when the backlog is covered and retries uncertain rows automatically when regular work drains or stalls. For inactive cloud catch-up and remote Ollama, only manual chunk backfill clears the marker and only `--retry-uncertain` resends uncertain rows. Rows still uncertain are reported as `<corpus> semantic index has N rows awaiting /lcm embed backfill --apply --retry-uncertain --corpus <summary|chunks>`. Coverage values describe the kNN scan.
+- `indexed` as the first key, for example `search by meaning covers 12,400 of 50,000 messages so far`: the local index is still being built, newest messages first, and more than 200 messages (or more than are indexed) are missing. The messages it has reached are found by meaning and by words, the others by words only, so for those a question in the words of the old message finds more. With the default content policy, tool results are counted but have no vectors, also in a complete index: they are found by their words. It goes away when the index is complete; asking again changes nothing. Until then most of the page is what the words find, and its last quarter the messages closest in meaning that are not among the first three quarters, so a low place says little about how well a hit fits. `include='summaries'` uses words only until the index of the summaries is complete; it does not wait for the messages.
 - `detail='snippets'` is the default. Its 64,000-character `response_char_cap` covers the whole serialized JSON, including the query, envelope, provenance and a `\uXXXX` escape for each non-ASCII character (the answer carries the characters themselves), with windows off or on, skipped reads and extras. Hits are dropped from the end in rank order when needed, setting `response_cap_truncated: true`. With windows off or a skipped window read, an over-cap whole response cuts a query longer than 4,096 characters to its first 4,096 characters before stripping optional event-time fields or dropping hits. After a successful window read, the query is cut only if the no-hit envelope, including every marker the fit can add, exceeds the cap. A query cut adds top-level `query_truncated: true` (absent otherwise). On the successful windows path, the envelope fit budgets the time-order marker and can evict hits to make room for it; it does not strip event-time fields first. On plain snippets and skipped window reads, optional event-time fields give way before hits and the time-order marker is included only if it fits without evicting a hit. Optional `event_time_unavailable` and `extra_entries_skipped` markers are included only when they fit. Responses that already fit stay unchanged; no stored rows change.
 - With `detail='snippets'`, a summary hit shows the 300 characters of the summary with the most different words of the question, which need not be its beginning; `lcm_expand` with its `node_id` opens what it was made from.
 - With `detail='snippets'`, a message hit found by word search shows up to 300 characters around the match; a message of at most 300 characters is whole. `>>>` and `<<<` around the matches appear only where SQLite's 40-word piece already holds the whole message, or where the message itself holds such marks near the match. `lcm_grep` always shows the marked piece. Proactive recall shows the word search's short piece for a message found only by its words.
@@ -236,7 +237,17 @@ If uncovered messages were left out and `uncovered.load_rest` is missing, ask
 room, or because the lookup failed or ran out of time.
 Replayed rows are also listed on the day of their trusted host time. These bounds
 use the same trusted host time or stored-time fallback as `lcm_load_session`.
-Proven head copies may be omitted by `lcm_load_session`.
+A stored row can carry LCM-X's own summary in front of the person's words. If
+LCM-X marked the row as a possible copy when it stored it, the summary matches one
+stored for this chat, or for a chat that it continues, letter by letter, and a
+blank line or nothing follows, `lcm_load_session` shows the row without it: its
+content starts with `[summary taken off]`, and `content_offset` says where the
+words begin in the stored row. Such a row is left out if nothing stands behind the
+summary, or if an earlier message of the user in the same list and conversation
+has the same words and host time. In doubt it stays.
+`lcm_expand(store_id=...)` opens such a row in the same form, a left-out one too.
+Every other row is shown as it is stored. If it begins with a summary of LCM-X,
+that summary is not the person's words.
 A `partial` entry gives a lower bound on the range to read in a sampled or
 uncertain section. `load_rest_more_sessions` counts additional sessions without
 a named call. That count is also a lower bound for a partial section.
@@ -284,3 +295,6 @@ A missing or malformed catch-up record is `null`, including records with wrong
 field types. The estimate reads `"unknown"` when it is unavailable, exceeds
 the status tool's per-profile time bound, or the in-flight count cannot be read.
 An unreadable profile can appear as `{"behind": "unknown"}` alone.
+`held_chunks` (`embedding_held_chunks` in `/lcm status`) is present only while this process's automatic
+passes hold chunks after a rejected request: their number, when the first is tried again, and the manual
+command that skips the wait.

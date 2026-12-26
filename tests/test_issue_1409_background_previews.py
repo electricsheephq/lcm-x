@@ -8,7 +8,7 @@ from dataclasses import replace
 import pytest
 
 from hermes_lcm import engine as engine_module
-from hermes_lcm import escalation, leaf_prep, message_content, summary_input_clip, tokens
+from hermes_lcm import escalation, leaf_prep, message_content, prep_file, summary_input_clip, tokens
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.engine import LCMEngine, LeafPrepUnavailable, _serialize_leaf_input, restore_saved_media
@@ -1136,6 +1136,7 @@ def test_worker_remembers_sizes_without_changing_chunks(worker_engine, monkeypat
         results = []
         for worker in (warm, leaf_prep._LeafPrep()):
             monkeypatch.setattr(leaf_prep, "_LEAF_PREP", worker)
+            prep_file.clear(engine._store.db_path)  # the other worker's leaves
             _turn_end(engine, view[:1 + 3 * turns], tokens_now=37_000)
             prepared = leaf_prep.ready_chain(engine._store.db_path, "conv", _frontier(engine))
             results.append(([leaf.covered_store_ids for leaf in prepared], prompts[:]))

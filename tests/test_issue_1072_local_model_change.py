@@ -153,9 +153,18 @@ def test_the_status_line_counts_until_the_index_answers(store, monkeypatch):
     monkeypatch.setattr(tools, "_recall_catchup_reason", lambda *_args: "chunk semantic index catching up (1 rows not yet embedded)")
     store._store.append("s", {"role": "user", "content": "one more"})
     assert index_line(store) == [f"embedding_local_index: about 3 of 4 messages indexed with {FIRST}; meanwhile "
-                                 "lcm_recall finds messages by their words only"]
+                                 "lcm_recall finds the others by their words only"]
     status = json.loads(store.handle_tool_call("lcm_status", {}))
     assert status["embeddings"]["local_index"].startswith("about 3 of 4 messages")
+    with sqlite3.connect(store._store.db_path) as conn:  # nothing proven, as under the "full" policy: words for every message
+        key, value = conn.execute("SELECT key, value FROM metadata WHERE key LIKE 'embedding_catchup:chunk:%'").fetchone()
+        conn.execute("UPDATE metadata SET value = json_set(value, '$.indexed_from', NULL, '$.indexed_through', NULL) WHERE key = ?", (key,))
+    assert index_line(store) == [f"embedding_local_index: about 3 of 4 messages indexed with {FIRST}; meanwhile "
+                                 "lcm_recall finds messages by their words only"]
+    with sqlite3.connect(store._store.db_path) as conn:
+        conn.execute("UPDATE metadata SET value = ? WHERE key = ?", (value, key))
+    monkeypatch.setattr(tools, "_recall_catchup_reason", lambda *_args: "chunk semantic index catching up (coverage not certified; x)")
+    assert index_line(store)[0].endswith("lcm_recall finds messages by their words only")
 
 
 @pytest.mark.parametrize("mode", ["semantic", "hybrid"])

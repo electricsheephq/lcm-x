@@ -88,7 +88,7 @@ def _context(principal: str = "principal-a") -> AccessContextV1:
         read_policy_ref="policy-a",
         lease_id="lease-a",
         issued_at=datetime(2025, 1, 1, tzinfo=timezone.utc),
-        expires_at=datetime(2027, 1, 1, tzinfo=timezone.utc),
+        expires_at=datetime(2100, 1, 1, tzinfo=timezone.utc),
     )
 
 
