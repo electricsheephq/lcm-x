@@ -21,6 +21,7 @@ import time
 from typing import Any, Callable, Iterable, Literal, Mapping, Sequence
 import uuid
 
+from .head_copy import words_start
 from .store import get_recall_message
 from .query_view_store import (
     CorpusSnapshot,
@@ -488,6 +489,9 @@ def _candidate_from_item(
             return None
         start = first
         end = first + len(quote)
+    start = max(start, words_start(getattr(engine._store, "connection", None), row) or 0)
+    if not (quote := content[start:end]):  # LCM-X's own summary in front of the words is not what the person said.
+        return None
     assertion_id = str(item.get("assertion_id") or "").strip().casefold()
     if assertion_id and not _SHA256_RE.fullmatch(assertion_id):
         return None
