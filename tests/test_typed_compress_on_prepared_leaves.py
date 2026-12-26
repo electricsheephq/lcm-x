@@ -117,19 +117,62 @@ def test_a_merge_that_only_the_ready_leaf_made_due_is_not_asked_for(quiet_chat, 
     assert seen[1] == (["promote", "leaf"], int(merge_ready))
 
 
-def _sized(sizes):
-    """A list whose turns have about these many tokens."""
-    rows = [{"role": "system", "content": "system prompt"}]
-    for number, size in enumerate(sizes):
-        words = " alpha beta gamma delta epsilon" * max(1, round(size / 15.4) - 2)
-        rows += [{"role": "user", "content": f"[T{number}] user turn{words}", "timestamp": float(number + 1)},
-                 {"role": "assistant", "content": f"reply to T{number}{words}", "timestamp": float(number + 1)}]
+def _sized(sizes, first=0):
+    """Turns that have about these many tokens, or these for the question and the answer."""
+    rows = []
+    for number, size in enumerate(sizes, first):
+        asked, said = (" alpha beta gamma delta epsilon" * max(1, round(part / 7.7) - 2)
+                       for part in (size if isinstance(size, tuple) else (size / 2, size / 2)))
+        rows += [{"role": "user", "content": f"[T{number}] user turn{asked}", "timestamp": 1.7e9 + 60 * number},
+                 {"role": "assistant", "content": f"reply to T{number}{said}", "timestamp": 1.7e9 + 60 * number + 30}]
     return rows
 
 
-def _covers(engine):
-    return {row for node in engine._dag.get_session_nodes("S", limit=1000) if node.source_type == "messages" and node.depth == 0
-            for row in node.source_ids if node.source_ids and engine._store.get(row) and "Earlier" not in str(engine._store.get(row)["content"])}
+def _covered_contents(engine):
+    rows = {row: node for node in engine._dag.get_session_nodes("S", limit=1000) if node.source_type == "messages"
+            for row in node.source_ids}
+    return {row[4] for row in _rows(engine) if row[0] in rows}
+
+
+def _with_and_without_preparation(sweep, provider, sizes, ready, *, earlier=(), late=(), told=36_000, several=False, **settings):
+    """The same chat and the same typed /compress twice, without and with ready leaves: the calls, the messages it
+    summarised, the tokens of the list afterwards; at last the messages that the ready leaves held.
+
+    ``earlier``: the turns of earlier compactions, which leave their summary in the list. ``late``: turns after the
+    preparation, which push the fresh tail on."""
+    seen, held, long_summary = [], set(), SUMMARY + " It went on about alpha and beta, then about gamma." * 100
+    for on in (False, True):
+        in_front, number = [], 0
+
+        def answer(_prompt, in_front=in_front):
+            if threading.current_thread().name != "lcm-leaf-prep":
+                in_front.append(1)
+            return SUMMARY if number is None else long_summary
+
+        provider.result = answer
+        engine = sweep(leaves=64, **{**ON, "background_leaf_prep_enabled": False, "background_merge_prep_enabled": False, **settings})
+        view = [{"role": "system", "content": "system prompt"}]
+        for turns in earlier:
+            view, number = [*view, *_sized(turns, number)], number + len(turns)
+            engine.ingest(view)
+            view = engine.compress(view, current_tokens=told, force=True)
+        engine._config.background_leaf_prep_enabled = engine._config.background_merge_prep_enabled = on
+        view, view_late, number = [*view, *_sized(sizes, number)], _sized(late, number + len(sizes)), None
+        _turn_end(engine, view, tokens_now=told)
+        if on and leaf_prep.has_cached_leaf(str(engine._store.db_path), "conv"):
+            _keep_ready(engine, ready)
+            rows = {row for leaf in leaf_prep._LEAF_PREP._cache[str(engine._store.db_path), "conv"] for row in leaf.covered_store_ids}
+            held = {row[4] for row in _rows(engine) if row[0] in rows}
+        view = [*view, *view_late]
+        engine.ingest(view)
+        before = _covered_contents(engine)
+        in_front.clear()
+        if several:
+            engine._should_run_deferred_maintenance = lambda *_a, **_k: True
+        result = engine.compress(view, current_tokens=told, force=True)
+        seen.append((len(in_front), _covered_contents(engine) - before, tokens.count_messages_tokens(result)))
+        engine.shutdown()
+    return *seen, held
 
 
 @pytest.mark.parametrize("ready", [1, 2, 99])
@@ -137,33 +180,32 @@ def _covers(engine):
     ([1000] * 3, 4000), ([1000] * 4, 4000), ([1000] * 5, 4000), ([1000] * 6, 4000), ([1900] + [300] * 12, 2000),
     ([1900] * 2, 4000), ([700] * 5, 4000), ([700] * 9, 4000), ([2500, 700, 700], 4000), ([300] * 40, 4000), ([5000, 500], 4000),
 ], ids=str)
-@pytest.mark.parametrize("extra", [{}, {"summary_input_stamps": True}, {"dynamic_leaf_chunk_enabled": True}],
-                         ids=["", "with time stamps", "dynamic"])
-def test_never_less_than_the_one_call_without_preparation(sweep, provider, sizes, largest, ready, extra):
+@pytest.mark.parametrize("settings", [
+    {}, {"summary_input_stamps": True}, {"dynamic_leaf_chunk_enabled": True}, {"earlier": ([1500] * 4,)},
+    {"dynamic_leaf_chunk_enabled": True, "deferred_maintenance_enabled": True, "several": True},
+], ids=["", "with time stamps", "dynamic", "a summary in the list", "several calls"])
+def test_never_less_than_without_preparation(sweep, provider, sizes, largest, ready, settings):
     """Under the low water. The rest behind the ready leaves can be smaller than a leaf usually has to be, and a ready leaf
     can end just where the call would have ended."""
-    seen, view = [], _sized([*sizes, 200])
-    for on in (False, True):
-        in_front = []
+    (calls, ordinary, before), (now, covered, after), held = _with_and_without_preparation(
+        sweep, provider, [*sizes, 200], ready, dynamic_leaf_chunk_max=largest, **settings)
+    assert ordinary and covered >= ordinary and now <= calls and after <= before + tokens.count_tokens(SUMMARY) + 100
+    if ordinary <= held:
+        assert now == 0
 
-        def answer(_prompt, in_front=in_front):
-            if threading.current_thread().name != "lcm-leaf-prep":
-                in_front.append(1)
-            return SUMMARY
 
-        provider.result = answer
-        engine = sweep(leaves=64, **{**ON, "background_leaf_prep_enabled": on, "background_merge_prep_enabled": on,
-                                     "dynamic_leaf_chunk_max": largest, **extra})
-        _turn_end(engine, view, tokens_now=36_000)
-        before = _covers(engine)
-        if on and leaf_prep.has_cached_leaf(str(engine._store.db_path), "conv"):
-            _keep_ready(engine, ready)
-        engine.compress(view, current_tokens=36_000, force=True)
-        seen.append((len(in_front), _covers(engine) - before))
-    (calls, ordinary), (now, covered) = seen
-    assert covered >= ordinary and now <= calls
-    if sizes[0] == 1900 and largest == 2000 and not extra:
-        assert now == 0 and calls == 1
+def test_the_rest_goes_although_the_chunk_got_smaller(sweep, provider):
+    """The call would have had 4,000 tokens for more than 4,000 waiting; behind the ready leaf fewer wait, so 2,000."""
+    (calls, ordinary, _), (now, covered, _), _held = _with_and_without_preparation(
+        sweep, provider, [1500, (700, 1600), 150], 1, late=[900, 200], dynamic_leaf_chunk_enabled=True, dynamic_leaf_chunk_max=4000)
+    assert calls == now == 1 and covered >= ordinary
+
+
+@pytest.mark.parametrize("size", range(180, 420, 20))
+def test_dates_count_when_a_ready_leaf_is_all_that_the_call_would_take(sweep, provider, size):
+    (calls, ordinary, _), (now, covered, _), held = _with_and_without_preparation(
+        sweep, provider, [size] * 24, 1, summary_input_stamps=True, dynamic_leaf_chunk_max=CHUNK)
+    assert covered >= ordinary and (calls, now) == (1, 0 if ordinary <= held else 1)
 
 
 @pytest.mark.parametrize("told", [0, 50_000])
