@@ -524,7 +524,7 @@ def test_with_the_switch_off_no_message_is_missing(world, monkeypatch, built_wit
 
         world.model = model
     config.event_time_dates = built_with
-    world.build(MONDAY, week=True)
+    world.build(MONDAY, TUESDAY, week=True)
     config.event_time_dates = False
     words = [f"a{n}" for n in range(20, 40)] + [f"b{n}" for n in range(40)] + [f"c{n}" for n in range(20)]
     asked = []
@@ -534,7 +534,7 @@ def test_with_the_switch_off_no_message_is_missing(world, monkeypatch, built_wit
         assert [word for word in words if f"{word} " not in text and f'{word}"' not in text] == []
     assert bool(asked) == built_with  # A text made with the switch on lacks what stood beside it.
     if built_with:
-        world.maintain(MONDAY, monkeypatch=monkeypatch)
+        world.maintain(MONDAY, TUESDAY, monkeypatch=monkeypatch)
         asked.clear()
         assert read(world.engine, label(MONDAY))[1]["sections"][0]["kind"] == "rollup" and asked == []
 
@@ -604,7 +604,7 @@ def test_a_request_with_cut_messages_is_really_small(world, limit, first):
     world.build(TUESDAY)
     assert len(sizes) == 2 and 1000 < sizes[1] <= 4000 and sizes[0] <= (first or 20_000) + 200
     tuesday, = world.parts(TUESDAY)
-    assert tuesday["content"] == "Some notes." and tuesday["uncovered"]["count"] == 40
+    assert tuesday["content"].endswith("Some notes.") and tuesday["uncovered"]["count"] == 40
 
 
 @pytest.mark.parametrize("built", [False, True], ids=["summaries", "texts"])
@@ -638,8 +638,8 @@ def test_a_wrong_text_does_not_return_when_the_time_runs_out(world, monkeypatch)
 
     monkeypatch.setattr(recent, "_probe_recent_day", until_monday)
     result = read(world.engine, WEEK)[1]
-    text = json.dumps(result["sections"])
-    assert "ancelled" not in text and "It is warm." in text and result["incomplete"]
+    assert "ancelled" not in json.dumps(result) and result["incomplete"]
+    assert [part["uncovered"]["store_ids"] for part in result["sections"]] == [ids[1:]]
 
 
 @pytest.mark.xfail(strict=True, reason="Known (#3932 and v0.35.0 have it, too): the earlier chats of the same place close it.")

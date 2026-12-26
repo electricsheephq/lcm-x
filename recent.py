@@ -753,9 +753,10 @@ def _text_messages(conn, config, scope, day, rollup_id, mark, calendar):
 
 
 def _probe_recent_day(conn, family, start, end, closed, enabled, family_known, own,
-                      calendar=UTC_CALENDAR, config=None, span=None, wide=False):
+                      calendar=UTC_CALENDAR, config=None, span=None, wide=False, leads=False):
     lo, hi = start.timestamp(), end.timestamp()
-    sources = day_sources(conn, family, lo, hi, cap=_tools._LCM_RECENT_FRONTIER_WORK_LIMIT, own=own, span=span, wide=wide)
+    sources = day_sources(conn, family, lo, hi, cap=_tools._LCM_RECENT_FRONTIER_WORK_LIMIT,
+                          own=None if leads else own, span=span, wide=wide)  # A shared summary is a lead, too.
     if not family_known:
         sources = replace(sources, uncertain=True)
     raw = day_coverage(conn, family, lo, hi, sources, sample=_DAY_SAMPLE, own=own)
@@ -766,7 +767,7 @@ def _probe_recent_day(conn, family, start, end, closed, enabled, family_known, o
                 conn, family[0], "day", start, end, [day], calendar,
             )
             # Also a text that isn't taken here: the stored sections and the week can still hold it.
-            for text in own and _optional_select(conn, (
+            for text in (own or not config.event_time_dates) and _optional_select(conn, (
                     "SELECT rollup_id, source_fingerprint FROM lcm_rollups WHERE scope = ? AND period_kind = 'day' "
                     "AND period_start = ? AND status = 'ready'"), (family[0], calendar.day(start).isoformat())) or ():
                 held = _text_messages(conn, config, family[0], day, *text, calendar)
@@ -776,6 +777,8 @@ def _probe_recent_day(conn, family, start, end, closed, enabled, family_known, o
                     day.held = held
         else:
             day.miss = "family"
+    if leads:  # They come from the summaries; the miss status is kept for maintenance seeding.
+        day.rollup, day.held = None, sources.covered_ids
     day.beside = tuple(pair for pair in sources.mixed if pair[0] not in day.held)
     return day
 
@@ -786,13 +789,14 @@ def _guard_recent_day(conn, day, family, sessions, chain_complete, conversation_
     rows = observed.get(lo, {}) if observed is not None else late_rows(
         conn, sessions, lo, hi, conversation_id, own, conn.check_deadline)
     late = {pair[0] for pairs in rows.values() for pair in pairs} - (day.held if day.rollup else frozenset())
-    if late and observed is None:
-        late -= _find_late_copies(conn, day, late, family, conversation_id, own, stop)
-    rows = {session: [pair for pair in pairs if pair[0] in late] for session, pairs in rows.items()}
     empty = not day.has_content
-    if empty:
-        for session, pairs in stored_rows(conn, [name for name in sessions if name not in family], lo, hi, own).items():
-            rows.setdefault(session, []).extend(pairs)
+    earlier = stored_rows(conn, [name for name in sessions if name not in family], lo, hi, own) if empty else {}
+    if late and observed is None:
+        listed = late.union(pair[0] for pairs in earlier.values() for pair in pairs)
+        late -= _find_late_copies(conn, day, late, listed, family, conversation_id, own, stop)
+    rows = {session: [pair for pair in pairs if pair[0] in late] for session, pairs in rows.items()}
+    for session, pairs in earlier.items():
+        rows.setdefault(session, []).extend(pairs)
     replay = bounded_rows(rows, sample=_DAY_SAMPLE, check_deadline=conn.check_deadline)
     day.beside += tuple(pair for pair in replay.uncovered if pair[0] in late - day.held)
     day.later = tuple(pair for pair in replay.uncovered if pair[0] in late & day.held)
@@ -845,22 +849,24 @@ def _rollup_has_full_coverage(days, scope):
                and not day.has_other_session(scope) for day in days)
 
 
-def _find_late_copies(conn, day, late, family, conversation_id, own, stop):
+def _find_late_copies(conn, day, late, listed, family, conversation_id, own, stop):
     """Find the messages that Hermes only stored again later, with their old time.
 
     A copy has the same chat, trusted sending time, role, text and tool fields as an earlier row that stands in the
     answer for this day, or that another day of this chat has: then it belongs to that day, as the earlier row does.
+    Two known senders make two messages, and a time carried over from an earlier message proves nothing.
     Without the index of sending times, or when half of the time left is not enough, nothing counts as a copy.
     """
-    shown = late.union(day.sources.covered_ids, (pair[0] for pair in (*day.sources.mixed, *day.raw.uncovered)))
+    shown = listed.union(day.sources.covered_ids, (pair[0] for pair in (*day.sources.mixed, *day.raw.uncovered)))
     first, messages = {}, {}
     lo, hi = day.start.timestamp(), day.end.timestamp()
     try:
-        for store_id, session, stored, sent, *fields in conn.execute(
-            f"SELECT store_id, session_id, timestamp, {own.sent}, observed_at, role, content, tool_call_id, tool_calls, "
+        for store_id, session, sender, stored, sent, *fields in conn.execute(
+            f"SELECT store_id, session_id, sender_id, timestamp, {own.sent}, observed_at, role, content, tool_call_id, tool_calls, "
             "tool_name FROM (SELECT DISTINCT observed_at AS at FROM messages WHERE store_id IN (SELECT value FROM json_each(?))) "
             "CROSS JOIN messages INDEXED BY idx_msg_conversation_observed "
-            f"WHERE conversation_id IN (?, '') AND observed_at = at AND {_message_event_time_trusted_sql()}",
+            f"WHERE conversation_id IN (?, '') AND observed_at = at AND {_message_event_time_trusted_sql()} "
+            f"AND NOT {own.carried}",
             (json.dumps(sorted(late)), conversation_id),
         ):
             if monotonic() >= stop:
@@ -868,12 +874,13 @@ def _find_late_copies(conn, day, late, family, conversation_id, own, stop):
             if store_id in shown or not lo <= message_moment(stored, sent, own.calendar) < hi and (
                     session in family or store_id in day_sources(conn, family, stored, stored + 1, cap=_DAY_SAMPLE).covered_ids):
                 message = fields[0], content_hash(*fields[1:])
-                first[message] = min(store_id, first.get(message, store_id))
+                first.setdefault(message, []).append((store_id, sender))
                 if store_id in late:
-                    messages[store_id] = message
+                    messages[store_id] = message, sender
     except (_RecentQueryDeadline, sqlite3.Error):
         return set()
-    return {store_id for store_id, message in messages.items() if first[message] < store_id}
+    return {store_id for store_id, (message, sender) in messages.items() if any(
+        earlier < store_id and (None in (sender, other) or sender == other) for earlier, other in first[message])}
 
 
 def _uncovered(days, *, stored=False):
@@ -1075,6 +1082,23 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                 legacy_sections = legacy["sections"]
                 queries = _RecentDayQueries(conn, deadline)
                 sessions, chain_complete, own, span = (), True, None, None
+
+                def without_wrong_texts(rollups, legacy_bytes, frontier_count):
+                    """The stored sections, or the summaries if a text was found wrong, but none with messages of other days."""
+                    if any(day.miss == "other_day" and start <= day.start < end for day in days
+                           for start, end in (_rollup_interval(row, calendar) for row in rollups)):
+                        rollups = []
+                        legacy_bytes, frontier_count = _legacy_response(
+                            engine, window, requested_limit, limit, [], "rollups_unavailable", family)
+                    legacy = json.loads(legacy_bytes)
+                    # Its own messages stand in for such a summary.
+                    strays = frozenset().union(*(day.sources.strays for day in days))
+                    kept = [part for part in legacy["sections"] if part.get("node_id") not in strays]
+                    if len(kept) < len(legacy["sections"]):
+                        legacy.update(sections=kept, returned_sections=len(kept), truncated=True)
+                        legacy_bytes = _encode_recent(legacy)
+                    return rollups, legacy, legacy_bytes, frontier_count
+
                 if event_time_dates:
                     sessions, chain_complete = _snapshot_raw_sessions(conn, family, engine)
                     own = own_times(conn, calendar, str(conversation_id or ""), sessions)
@@ -1099,31 +1123,18 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                                 day = _probe_recent_day(
                                     queries, family, max(window.start, start), min(now, end),
                                     end <= now, enabled, family_known, own, calendar, engine._config, span, window.subday,
+                                    require_summary_leads,
                                 )
                             if mismatch:
                                 day.miss = "time_zone"
-                            if require_summary_leads:
-                                # Keep the miss status for maintenance seeding.
-                                day.rollup = None
                             days.append(day)
                         write_probes_complete = True
-                        cut = legacy["truncated"]
                         if event_time_dates:
                             _guard_recent_days(queries, days, family, sessions, chain_complete, conversation_id, own)
+                        rollups, legacy, legacy_bytes, frontier_count = without_wrong_texts(rollups, legacy_bytes, frontier_count)
+                        legacy_sections = legacy["sections"]
+                        cut = legacy["truncated"]  # A text that only gives room to what stands beside it still counts.
                         if own:
-                            if any(day.miss == "other_day" and start <= day.start < end for day in days
-                                   for start, end in (_rollup_interval(row, calendar) for row in rollups)):
-                                rollups = []
-                                legacy_bytes, frontier_count = _legacy_response(
-                                    engine, window, requested_limit, limit, [], "rollups_unavailable", family)
-                                legacy = json.loads(legacy_bytes)
-                            # A summary with messages of other days stays out here, too: its own messages stand in.
-                            strays = frozenset().union(*(day.sources.strays for day in days))
-                            legacy_sections = [part for part in legacy["sections"] if part.get("node_id") not in strays]
-                            if len(legacy_sections) < len(legacy["sections"]):
-                                legacy.update(sections=legacy_sections, returned_sections=len(legacy_sections), truncated=True)
-                                legacy_bytes = _encode_recent(legacy)
-                            cut = legacy["truncated"]  # A text that only gives room to what stands beside it still counts.
                             legacy_bytes = _name_beside(
                                 queries, legacy, legacy_bytes, days, event_time_dates, own, calendar)
                         queries.check_deadline()
@@ -1146,6 +1157,8 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                         _mark_guard_uncertain(
                             day for day in days if day.has_content or day.raw.proof == "exact"
                         )
+                    rollups, legacy, legacy_bytes, _ = without_wrong_texts(rollups, legacy_bytes, frontier_count)
+                    legacy_sections = legacy["sections"]
                     failure = "deadline"
             finally:
                 if owns_transaction and conn.in_transaction:
