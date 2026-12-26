@@ -1,1 +1,0 @@
-- Fix: With local days on, a plain date in a search across several stores means the same hours in all of them: those of your own time zone (#3692). Before, a store with other settings refused the date or searched other hours.
