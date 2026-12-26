@@ -17,7 +17,7 @@ concurrency:
 jobs:
   real-host:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -75,6 +75,7 @@ jobs:
             tests/test_real_host_compress_first.py \
             tests/test_real_host_confirmation_phrases.py \
             tests/test_real_host_helpers_stay_out.py \
+            tests/test_real_host_one_install.py \
             tests/test_real_host_open_store_list.py \
             tests/test_real_host_profile_store_guard.py \
             tests/test_real_host_persistence_handle.py \

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import json
 import logging
 from pathlib import Path
 import sqlite3
@@ -311,7 +312,9 @@ def local_index_note(engine: Any, conn: sqlite3.Connection, chunk_profile: Any) 
             "(with LCM_EMBEDDING_PROVIDER=fastembed)")
     else:
         provider = SimpleNamespace(provider_id="fastembed", model_id=model, identity_revision_suffix="")
-        waiting = [task for task in ("chunk", "summary") if tools._recall_catchup_reason(engine, provider, task)]
+        reasons = {task: reason for task in ("chunk", "summary")
+                   if (reason := tools._recall_catchup_reason(engine, provider, task))}
+        waiting = list(reasons)
         if not waiting:
             return ""
         what = f"the {'messages' if 'chunk' in waiting else 'summaries'} are being indexed with {model}"
@@ -319,8 +322,14 @@ def local_index_note(engine: Any, conn: sqlite3.Connection, chunk_profile: Any) 
             "lower(trim(role)) IN ('user', 'assistant') AND ")
         deadline = time.monotonic() + 0.5
         conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+        used = "; lcm_recall already uses the finished ones"
         try:
             if "chunk" in waiting:
+                used = ""  # without a proven range in the record lcm_recall keeps to words for every message
+                named = conn.execute("SELECT json_extract(value, '$.indexed_through') FROM metadata WHERE key = ?",
+                                     (f"embedding_catchup:chunk:{chunk_profile['identity_hash']}",)).fetchone()
+                if named and named[0] is not None:
+                    used = "; meanwhile lcm_recall finds the others by their words only"
                 done = conn.execute("SELECT COUNT(DISTINCT store_id) FROM lcm_chunk_meta WHERE identity_hash = ?",
                                     (chunk_profile["identity_hash"],)).fetchone()[0]
                 total = conn.execute(f"SELECT COUNT(*) FROM messages WHERE {roles}trim(COALESCE(content, '')) != ''").fetchone()[0]
@@ -329,7 +338,37 @@ def local_index_note(engine: Any, conn: sqlite3.Connection, chunk_profile: Any) 
             pass  # too slow to count on this store: the sentence stands without numbers
         finally:
             conn.set_progress_handler(None, 0)
+        if used and all(map(tools._index_still_filling, reasons.values())):
+            return what + used
     return f"{what}; meanwhile lcm_recall finds messages by their words only"
+
+
+def held_chunks_note(engine: Any, conn: sqlite3.Connection, chunk_profile: Any) -> str:
+    """How many rejected chunks this process's automatic passes hold, until when, and the command that skips the wait."""
+    from . import command
+    from .embedding_maintenance import held_rejection_times
+
+    if chunk_profile is None:
+        return ""
+    identity = str(chunk_profile["identity_hash"])
+    held = held_rejection_times(engine._store.db_path, identity)
+    if not held:
+        return ""
+    # A manual run leaves the holds alone: count only chunks that still wait for a vector, as the backlog does.
+    waiting = {str(row[0]) for row in conn.execute(
+        "SELECT value FROM json_each(?) AS held WHERE EXISTS "
+        "(SELECT 1 FROM messages WHERE store_id = CAST(held.value AS INTEGER)) AND NOT EXISTS "
+        "(SELECT 1 FROM lcm_chunk_meta WHERE chunk_id = held.value AND identity_hash = ?)",
+        (json.dumps(list(held)), identity),
+    )} - command._chunk_inflight_ids(conn, identity)
+    if not waiting:
+        return ""
+    next_try = datetime.fromtimestamp(min(held[row] for row in waiting), tz=timezone.utc).isoformat(timespec="seconds")
+    manual = "`/lcm embed backfill --corpus chunks --apply`"
+    if not command._is_local_embedding_provider(str(chunk_profile["provider"])):
+        manual = "`/lcm embed backfill --corpus chunks --apply --confirm-raw-text` (sends raw message text to the provider)"
+    return (f"{len(waiting)} held after a rejected request; automatic passes wait until {next_try} to try the first again; "
+            f"to skip the wait, run {manual}")
 
 
 def _embedding_maintenance_status_lines(engine: Any) -> list[str]:
@@ -361,6 +400,11 @@ def _embedding_maintenance_status_lines(engine: Any) -> list[str]:
                     setup_lines.append(f"embedding_local_index: {note}")
             except Exception:
                 logger.debug("Local embedding index check failed", exc_info=True)
+            try:
+                if note := held_chunks_note(engine, conn, chunk_profile):
+                    setup_lines.append(f"embedding_held_chunks: {note}")
+            except Exception:
+                logger.debug("Held embedding chunk check failed", exc_info=True)
             try:
                 from .embedding_maintenance import cloud_embedding_status
 

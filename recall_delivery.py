@@ -182,6 +182,7 @@ def deliver_recall(
     time_window: dict[str, float | None] | None = None,
     time_zone: str | None = None,
     incomplete: str | None = None,
+    indexed: str | None = None,
     _fit_snippets: bool = True,
 ) -> str:
     """Deliver ranked entries without changing retrieval or host-read policy."""
@@ -519,6 +520,7 @@ def deliver_recall(
     # First key, and in the envelope from the start: the size limit counts it
     # and only ever drops hits, leads or query text.
     response: dict[str, Any] = lead_with_incomplete({
+        **({"indexed": indexed} if indexed else {}),
         "query": query,
         "limit": limit,
         "scope_bias": scope_bias,

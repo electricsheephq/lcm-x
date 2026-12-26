@@ -19,7 +19,7 @@ from contextlib import closing, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from types import SimpleNamespace
 from datetime import date, datetime, timezone
-from functools import cache, partial
+from functools import partial
 from itertools import zip_longest
 from pathlib import Path
 from typing import Any, Dict, TYPE_CHECKING
@@ -97,10 +97,12 @@ from .retrieval_core import (
     _lcm_recall_excerpt_expand_hint,
     _lcm_recall_recency_boost as _lcm_recall_recency_boost,  # re-export for direct imports; the prior runs it in retrieval_core
     apply_prior,
+    _LCM_RECALL_RRF_K,
     _LCM_RECALL_WORDS_ONLY_RRF_K,
     fuse_candidates,
     rows_in_window,
     window_rows_last,
+    words_then_meaning,
     swap_in_best_summary,
     collapse_duplicate_candidates,
     collapse_duplicate_hits,
@@ -115,6 +117,8 @@ from .retrieval_core import (
     hydrate_chunk_hits,
     hydrate_semantic_nodes,
     incomplete_sentence,
+    indexed_sentence,
+    keep_word_hits,
     lead_with_incomplete,
     rrf_fuse,
     run_chunk_knn,
@@ -126,8 +130,10 @@ from .search_query import (
     requires_like_fallback, sanitize_like_query, agent_grep_operands,
 )
 from .sidecar_ingest import sidecar_session_id
-from .head_copy import _head_copy_candidate, exclude_head_copies, known_head_copies_in_rows, known_head_copy_ids
-from .store import _normalize_observed_at, build_message_fts_spec, get_recall_message, is_own_answer
+from .head_copy import (
+    _head_copy_candidate, exclude_head_copies, head_copies_in_list, known_head_copies_in_rows, known_head_copy_ids,
+)
+from .store import _normalize_observed_at, build_message_fts_spec, is_own_answer
 from .vector_store import VectorStore, _interrupt_read_on_deadline
 from .config import effective_embedding_model, LCMConfig, embedding_provider_id, normalize_embedding_provider, profile_bound
 from .config import _recall_extra_entries, _recall_later_statements, _recall_snippet_window_hits
@@ -1090,16 +1096,21 @@ def _parse_load_session_roles(value: Any) -> tuple[list[str], str | None]:
     return roles, None
 
 
-def _slice_loaded_content(content: Any, max_content_chars: int) -> dict[str, Any]:
+# In front of a stored row's words once LCM-X's own summary head is taken off. Offsets count the stored text without it.
+_SUMMARY_TAKEN_OFF = "[summary taken off] "
+
+
+def _slice_loaded_content(content: Any, max_content_chars: int, words_start: int | None = None) -> dict[str, Any]:
     text = content or ""
-    sliced = text[:max_content_chars]
-    has_more = len(sliced) < len(text)
+    start = words_start or 0
+    sliced = text[start:start + max_content_chars]
+    has_more = start + len(sliced) < len(text)
     return {
-        "content": sliced,
+        "content": sliced if words_start is None else _SUMMARY_TAKEN_OFF + sliced,
         "content_chars": len(text),
         "content_returned_chars": len(sliced),
         "content_truncated": has_more,
-        "next_content_offset": len(sliced) if has_more else 0,
+        "next_content_offset": start + len(sliced) if has_more else 0,
     }
 
 
@@ -1109,9 +1120,10 @@ def _serialize_loaded_message(
     max_content_chars: int,
     *,
     include_exact_ref: bool = False,
+    words_start: int | None = None,
 ) -> dict[str, Any]:
     stored_session_id = row.get("session_id", "")
-    content_slice = _slice_loaded_content(row.get("content", "") or "", max_content_chars)
+    content_slice = _slice_loaded_content(row.get("content", "") or "", max_content_chars, words_start)
     item: dict[str, Any] = {
         "store_id": row.get("store_id"),
         "session_id": stored_session_id,
@@ -1125,6 +1137,8 @@ def _serialize_loaded_message(
         "next_content_offset": content_slice["next_content_offset"],
         "from_current_session": bool(engine.current_session_id) and stored_session_id == engine.current_session_id,
     }
+    if words_start is not None:
+        item["content_offset"] = words_start
     if row.get("tool_call_id"):
         item["tool_call_id"] = row.get("tool_call_id")
     if row.get("tool_calls"):
@@ -1133,7 +1147,8 @@ def _serialize_loaded_message(
         item["tool_name"] = row.get("tool_name")
     store_id = row.get("store_id")
     if include_exact_ref and isinstance(store_id, int) and content_slice["content_returned_chars"] > 0:
-        item["exact_ref"] = f"lcm:{store_id}:0-{content_slice['content_returned_chars']}"
+        start = words_start or 0
+        item["exact_ref"] = f"lcm:{store_id}:{start}-{start + content_slice['content_returned_chars']}"
     return item
 
 
@@ -1194,7 +1209,7 @@ def lcm_load_session(args: Dict[str, Any], **kwargs) -> str:
         if error:
             return json.dumps({"error": error})
         with store._read_snapshot():
-            row = get_recall_message(store, anchor) if anchor is not None else None
+            row = store.get(anchor) if anchor is not None else None
             if not row or row.get("session_id") != session_id:
                 return json.dumps({"error": "anchor_store_id must identify a message in session_id"})
             window = {}
@@ -1207,18 +1222,13 @@ def lcm_load_session(args: Dict[str, Any], **kwargs) -> str:
                 session_id, roles=roles or None, time_from=time_from, time_to=time_to,
             )
 
-            @cache
-            def copy_ids(sid):
-                return known_head_copy_ids(store.connection, sid)
-
-            copies = copy_ids(session_id)
+            copies, starts = head_copies_in_list(store.connection, where, where_args)
             copy_filter = {"_copy_ids": copies} if copies else {}
-            exclude_head_copies(where, where_args, copies)
-            total_messages = store._count_session_rows(where, where_args)
+            total_messages = store._count_session_rows(where, where_args) - len(copies)
             rows = store.load_session_window(
-                session_id, anchor_store_id=anchor, window_cap=40, _snapshot_copy_ids=copy_ids, **window)
-            window_end = rows[-1]["store_id"]
-            if roles or time_from is not None or time_to is not None:
+                session_id, anchor_store_id=anchor, window_cap=40, _snapshot_copy_ids=lambda _: copies, **window)
+            window_end = rows[-1]["store_id"] if rows else anchor
+            if rows and (roles or time_from is not None or time_to is not None):
                 rows = [r for r in store.load_session_page(
                     session_id, after_store_id=rows[0]["store_id"] - 1, limit=len(rows),
                     roles=roles or None, time_from=time_from, time_to=time_to, **copy_filter)
@@ -1233,7 +1243,7 @@ def lcm_load_session(args: Dict[str, Any], **kwargs) -> str:
             if not has_more:
                 next_cursor = None
     else:
-        total_messages, rows = store.load_recall_session_page(
+        total_messages, rows, starts = store.load_recall_session_page(
             session_id, after_store_id=after_store_id, limit=limit + 1,
             roles=roles or None, time_from=time_from, time_to=time_to)
         page_rows = rows[:limit]
@@ -1253,6 +1263,7 @@ def lcm_load_session(args: Dict[str, Any], **kwargs) -> str:
                 row,
                 max_content_chars,
                 include_exact_ref=include_exact_ref,
+                words_start=starts.get(row["store_id"]),
             )
             for row in page_rows
         ],
@@ -4762,6 +4773,42 @@ def _lcm_recall_catchup_reason(engine, provider, task: str) -> str | None:
     return None
 
 
+def _index_still_filling(reason: str) -> bool:
+    """A certified backlog of the right index: its vectors are good, only the rest is missing."""
+    return "semantic index catching up" in reason and "coverage not certified" not in reason
+
+
+# Up to so many missing messages (and never more than are indexed) the usual order stands and the answer names no
+# numbers: that is somebody's last turns, not a history.
+_LCM_RECALL_INDEX_LAG_ROWS = 200
+
+
+def _recall_index_reach(engine, deadline: float) -> tuple[int, int, int, int] | None:
+    """Oldest and newest message of the finished part of the local message index, how many lie between them, and all.
+
+    Counts on an index of ``messages``, so it stays fast in a big store. Tool results count like every other
+    message. ``None`` when the last pass left no bounds, the read fails or the time is over: then recall keeps to
+    words only.
+    """
+    from . import command
+
+    try:
+        with closing(command._embedding_read_connection(engine._store.db_path)) as conn:
+            conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+            profile = command._chunk_current_profile(conn)
+            record = json.loads(conn.execute(
+                "SELECT value FROM metadata WHERE key = ?", (f"embedding_catchup:chunk:{profile['identity_hash']}",)
+            ).fetchone()[0])
+            low, high = int(record["indexed_from"]), int(record["indexed_through"])
+            reached, total = conn.execute(
+                "SELECT COUNT(CASE WHEN store_id BETWEEN ? AND ? THEN 1 END), COUNT(*) FROM messages", (low, high),
+            ).fetchone()
+        return low, high, reached, total
+    except Exception:
+        logger.debug("Could not read how far the message index reaches", exc_info=True)
+        return None
+
+
 def _recall_vector_scan_cut(engine: "LCMEngine", knn_results) -> bool:
     if knn_results.coverage != "bounded":
         return False
@@ -5814,6 +5861,8 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     run_chunk = include in {"all", "verbatim"}
     selected_provider = provider_override or getattr(engine._config, "embedding_provider", "")
     local_fallback_reasons = []
+    still_filling = False
+    index_reach: tuple[int, int, int, int] | None = None
     if embeddings_enabled and embedding_provider_id(normalize_embedding_provider(selected_provider)) == "fastembed":
         with timing.measure("provider"):
             from .embedding_maintenance import local_model_state, start_local_model_prepare
@@ -5835,6 +5884,16 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             elif state and state[0] != "present":
                 local_fallback_reasons = [f"local semantic recall {state[0]}; using full-text recall"]
             run_fts = run_fts or bool(local_fallback_reasons)
+            if run_chunk and local_fallback_reasons and all(map(_index_still_filling, local_fallback_reasons)):
+                # The vectors that exist are used together with the word search. Each arm names the backlog itself.
+                if any(reason.startswith("chunk ") for reason in local_fallback_reasons):
+                    now = time.monotonic()
+                    index_reach = _recall_index_reach(engine, now + (deadline - now) / 4)  # the words need the rest
+                    still_filling = index_reach is not None
+                else:
+                    still_filling = True
+                if still_filling:
+                    local_fallback_reasons = []
 
     arm_hits: dict[str, list[dict[str, Any]]] = {}
     # Node handles from the summary arm. Reference-strict delivery routes summary
@@ -5878,6 +5937,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             not fallback
             and embeddings_enabled
             and not local_fallback_reasons
+            and not still_filling  # the word search still carries most of the answer: no smaller budget
             and (run_summary or run_chunk)
             # A timed-out scope resolution drops the vector arms (fail closed)
             # and an empty whitelist leaves them nothing eligible to return;
@@ -6301,15 +6361,36 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             scope_session_ids.update(engine._store.session_lineage_descendants(str(engine.current_session_id or "")))
     except Exception as exc:
         logger.debug("LCM subagent scope read failed: %s", exc)
-    ordered = apply_prior(
-        ordered, scope_session_ids, now, scope_bias,
-        recency_floor=kwargs.get("recency_floor", getattr(engine._config, "recall_recency_floor", 0.5)),
-    )
+    fused = ordered
     window = rows_in_window(identity_rows, scope_session_ids, live_messages)
     # An own answer is only a copy, so it goes behind the messages of the window too.
-    own = {store_id for hit in (entry["hit"] for entry in ordered) if (store_id := hit.get("store_id")) is not None
+    own = {store_id for hit in (entry["hit"] for entry in fused) if (store_id := hit.get("store_id")) is not None
            and is_own_answer(identity_rows.get(store_id, hit))}
-    ordered = window_rows_last(window_rows_last(ordered, window), own)
+
+    def _placed(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        entries = apply_prior(
+            entries, scope_session_ids, now, scope_bias,
+            recency_floor=kwargs.get("recency_floor", getattr(engine._config, "recall_recency_floor", 0.5)),
+        )
+        return window_rows_last(window_rows_last(entries, window), own)
+
+    ordered = _placed(fused)
+    # -- While the message index is being built, the page the word search alone would give stands (index_reach). --
+    word_order: list[dict[str, Any]] = []
+    history_missing = index_reach is not None and (
+        index_reach[3] - index_reach[2] > min(_LCM_RECALL_INDEX_LAG_ROWS, index_reach[2]))
+    if index_reach is not None and fts_arm_index is not None and len(arm_order) > 1 and arm_weights[fts_arm_index] > 0:
+        k = _LCM_RECALL_WORDS_ONLY_RRF_K if dispatch_timings is not None else _LCM_RECALL_RRF_K
+        word_order = _placed([{**entry, "rrf_score": arm_weights[fts_arm_index] / (k + entry["ranks"][fts_arm_index])}
+                              for entry in fused if fts_arm_index in entry["ranks"]])
+        if history_missing:
+            chunk = arm_order.index("chunk") if "chunk" in arm_order else -1
+            nearest = sorted((entry for entry in ordered if chunk in entry["ranks"]), key=lambda entry: entry["ranks"][chunk])
+            joined = {_hit_identity(entry["hit"]): entry for entry in ordered}
+            ordered = words_then_meaning(word_order, window_rows_last(window_rows_last(nearest, window), own), ordered, limit)
+            ordered = window_rows_last(window_rows_last(ordered, window), own)
+            # word_order's copies carry the score of the words alone; proactive recall drops hits by their score.
+            ordered = [joined[_hit_identity(entry["hit"])] for entry in ordered]
     # The #950 anchor is for a message the model does not have: it must not bring one of the window or an own answer back.
     behind = window | own
     anchor_hits = {
@@ -6339,10 +6420,25 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     fts_anchor_info: dict[str, Any] | None = None
     if bool(kwargs.get("fts_anchor", True)) and bool(
         getattr(engine._config, "recall_fts_anchor", True)
-    ):
+    ) and not (word_order and history_missing):  # that page is the word search's own
         ordered, fts_anchor_info = place_fts_anchor(
             ordered, anchor_hits, arm_order, limit, arm_weights=arm_weights
         )
+    # -- A few messages missing: the page a complete index gives, except that newest messages the words find stay on it,
+    #    this chat's own on up to half of the places, those of other chats on up to a quarter.
+    #    Proactive recall keeps out as with the anchor: it drops hits by their own score. --
+    if word_order and not history_missing and kwargs.get("fts_anchor", True):
+        # The best word hit keeps its place, whether #950 moved it or it stood on the page by itself.
+        at = fts_anchor_index(ordered, anchor_hits, arm_order, limit, arm_weights) if fts_anchor_info is not None else None
+        anchored = ordered[at] if at is not None and at < limit else None
+        late = [entry for entry in word_order[:limit] if entry["hit"].get("node_id") is None
+                and not index_reach[0] <= entry["hit"]["store_id"] <= index_reach[1]
+                and entry["hit"]["store_id"] not in behind]
+        mine = [entry for entry in late if entry["hit"].get("session_id") in scope_session_ids]
+        others = [entry for entry in late if entry["hit"].get("session_id") not in scope_session_ids]
+        ordered = keep_word_hits(ordered, mine[:(limit + 1) // 2] + others[:limit // 4], limit, anchor=anchored)
+        if anchored is not None and fts_anchor_info["fired"]:
+            fts_anchor_info["position"] = next(i for i, entry in enumerate(ordered, 1) if entry is anchored)
     # -- Best summary for the lowest other one; every message keeps its place, also the anchored one and those of the window.
     #    Proactive recall keeps out with the same internal keyword: it drops hits by their own score.
     #    Answer mode, the session floor, later statements and extra entries choose messages by what is already
@@ -6452,6 +6548,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         **({"time_window": time_window} if time_window else {}),
         **({"time_zone": time_zone} if time_zone is not None else {}),
         **({"incomplete": incomplete} if incomplete else {}),
+        **({"indexed": indexed_sentence(*index_reach[2:])} if index_reach and history_missing else {}),
         **({"read_summary_event_time": read_summary_event_time} if read_summary_event_time else {}),
     )
     if delivery_unit == "session":
@@ -7071,7 +7168,7 @@ _LCM_STATUS_EMBEDDING_ESTIMATE_TIMEOUT_S = 0.5
 
 def _lcm_status_embeddings(engine) -> dict[str, Any]:
     from . import command
-    from .command_status import _embedding_backlog_label, local_index_note
+    from .command_status import _embedding_backlog_label, held_chunks_note, local_index_note
 
     enabled = bool(getattr(engine._config, "embeddings_enabled", False))
     result: dict[str, Any] = {"enabled": enabled}
@@ -7148,6 +7245,11 @@ def _lcm_status_embeddings(engine) -> dict[str, Any]:
                 result["local_index"] = note
         except Exception:  # noqa: BLE001 - the note is advisory
             logger.debug("Local embedding index note failed", exc_info=True)
+        try:
+            if note := held_chunks_note(engine, conn, command._chunk_current_profile(conn)):
+                result["held_chunks"] = note
+        except Exception:  # noqa: BLE001 - the note is advisory
+            logger.debug("Held embedding chunk note failed", exc_info=True)
     return result
 
 

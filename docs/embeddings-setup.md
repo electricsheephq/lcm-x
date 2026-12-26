@@ -114,16 +114,20 @@ and Korean.
 
 An existing history is worked through in the background after the first restart. On a small machine (2 virtual
 processors) that ran at 1 to 2.3 messages a second and used about half of one processor, so 100,000 messages would take
-roughly 12 to 27 hours. Word search keeps working meanwhile.
+roughly 12 to 27 hours. The newest messages come first, and `lcm_recall` finds them by meaning as soon as a pass has
+noted how far the finished part reaches; word search finds the others meanwhile. While more than 200 messages are missing, each answer begins with how far
+the index has got:
+`"indexed": "search by meaning covers 12,400 of 50,000 messages so far"`.
 
 Model preparation runs the warmup path automatically in the background; it may
 download an uncached model there, never during a query or on the turn path.
 Catch-up then embeds existing history in bounded background batches. An offline
 cold start uses full text, with bounded preparation retries; preparation can
-complete after connectivity returns. A missing/disabled companion, an uncached
-or loading model, and an incomplete index all keep `lcm_recall` on full text,
-including summaries-only requests, with `degraded=true`, a precise reason and
-actual coverage. Full-text coverage of `none` is not a successful fallback.
+complete after connectivity returns. A missing/disabled companion and an uncached
+or loading model keep `lcm_recall` on full text, with `degraded=true`, a precise
+reason and actual coverage. An incomplete index is used together with full text,
+also with `degraded=true` and the reason; only a summaries-only request keeps to
+full text until the index of the summaries is complete. Full-text coverage of `none` is not a successful fallback.
 `lcm_doctor` reports preparing, unavailable (with the remedy), or model ready
 with separate summary coverage and chunk coverage/backlog. Model ready does not
 mean index ready. Manual `/lcm embed warmup` and `/lcm embed backfill --apply`
@@ -136,7 +140,7 @@ or switch to the local model with `/lcm embed warmup`. Existing vectors stay int
 
 To use another local model, set `LCM_EMBEDDING_PROVIDER=fastembed` and `LCM_EMBEDDING_MODEL`, then restart. The worker
 prepares the model, registers it and indexes the store again in the background. Until that is complete, `lcm_recall`
-finds messages by their words only; `lcm_status` (`embeddings.local_index`) and, in Hermes' terminal or desktop app,
+finds the messages not yet done by their words only; `lcm_status` (`embeddings.local_index`) and, in Hermes' terminal or desktop app,
 `/lcm status` (`embedding_local_index`) show how many are done, without numbers when counting would take too long. The former model's vectors are kept: going back computes only what is new. To go back to the
 shipped model, name it (`BAAI/bge-small-en-v1.5`): a process that names no model never replaces the store's,
 and `lcm_doctor` then names the settings that use it. A model
@@ -398,7 +402,7 @@ is refused until the pass ends, as with two manual runs.
   So another open chat can find them by meaning a moment later, not only after the next session start or compaction.
   This needs a loaded model and `LCM_EMBEDDING_AUTO_CATCHUP_ENABLED=true` (the default). It is left out where recall
   does not search by meaning either: with two CPUs or fewer at default settings. While a pass still has rows left,
-  recall uses words only, for every chat on that store; after a turn with very many messages this can take seconds.
+  recall finds just those by their words only.
 - **Cloud catch-up** also starts when a turn stores new messages and continues in bounded passes on the
   embedding worker. Passes prioritize new messages before scanning older history. Catch-up
   stops after a whole-run error or repeated lack of progress. If a pass sends a request,
@@ -422,7 +426,10 @@ still have ahead of them, counted over at most 2,000 messages and shown as `N+` 
 passes skipped inside the embedded range is not counted, and a dry run of
 `/lcm embed backfill --corpus chunks` gives the exact total), the time and outcome
 of the last incremental pass (`embedding_incremental_last_pass`) and the process's skipped-pass
-count (`embedding_incremental_failures`). `/lcm embed backfill --apply` is still the way to embed
+count (`embedding_incremental_failures`). While automatic passes hold chunks after a rejected request,
+`embedding_held_chunks` adds how many, when the first is tried again, and the manual command that skips
+the wait. The holds live in the memory of the process that runs the passes: a status read from another
+process, or after a restart, does not show them. `/lcm embed backfill --apply` is still the way to embed
 an existing history in one go. When the regular backlog drains or stops making progress,
 active cloud catch-up retries uncertain rows in successive bounded passes while each
 retry pass writes vectors. A retry pass that writes none delays automatic uncertain retries
