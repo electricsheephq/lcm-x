@@ -255,14 +255,23 @@ def head_copies_in_list(conn, where, args) -> tuple[set[int], dict[int, int]]:
     the same host time. The cost follows the marked rows, not the length of the chat, and a row in doubt stays.
     """
     stamp = "observed_at" if _has_observed_at(conn) else "NULL AS observed_at"
-    # "+": session_id is the first condition, and its index would walk the chat. The list stands before the shape,
-    # so that the text of other chats' marked rows is not read.
+    # "+": session_id is the first condition, and its index would walk the chat.
     in_list = f"+{' AND '.join(where)}"
-    found = _read_head_copy_candidates(
-        conn, "SELECT store_id, session_id, conversation_id, role, content, tool_call_id, tool_calls, tool_name, "
-        f"{stamp} FROM messages WHERE store_id IN (SELECT store_id FROM message_relations "
-        f"WHERE kind='generated_unproven') AND {in_list} AND {_head_copy_shape_sql()} ORDER BY store_id", args,
-    )
+
+    def read_marked(ids, *ids_args):
+        return _read_head_copy_candidates(
+            conn, "SELECT store_id, session_id, conversation_id, role, content, tool_call_id, tool_calls, tool_name, "
+            f"{stamp} FROM messages WHERE store_id IN ({ids}) AND {in_list} AND {_head_copy_shape_sql()} ORDER BY store_id",
+            (*ids_args, *args),
+        )
+
+    try:  # The index says which marked rows are in this session, so no row of another one is read.
+        found = read_marked("SELECT m.store_id FROM message_relations r CROSS JOIN messages m INDEXED BY idx_msg_session "
+                            "ON m.session_id=? AND m.store_id=r.store_id WHERE r.kind='generated_unproven'", args[0])
+    except sqlite3.OperationalError as exc:
+        if str(exc) != "no such index: idx_msg_session":
+            raise
+        found = read_marked("SELECT store_id FROM message_relations WHERE kind='generated_unproven'")
     copies: set[int] = set()
     starts: dict[int, int] = {}
     shown = set()
