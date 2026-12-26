@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from contextlib import closing
+from datetime import datetime, timezone
 import logging
+import math
 from sqlite3 import connect
 from pathlib import Path
 from typing import Any
@@ -19,6 +21,17 @@ logger = logging.getLogger(__name__)
 DOCTOR_ACTION_SAFE_IGNORE = "safe/ignore"
 DOCTOR_ACTION_INSPECT = "inspect"
 DOCTOR_ACTION_BACKUP_FIRST_CLEANUP = "backup-first cleanup"
+
+
+def format_utc_iso_timestamp(timestamp: Any) -> str | None:
+    """Format a finite Unix timestamp as UTC ISO-8601 seconds, or pass through non-empty text."""
+    if timestamp is None or isinstance(timestamp, bool):
+        return None
+    if isinstance(timestamp, str):
+        return timestamp or None
+    if isinstance(timestamp, (int, float)) and math.isfinite(timestamp):
+        return datetime.fromtimestamp(float(timestamp), tz=timezone.utc).isoformat(timespec="seconds")
+    return None
 
 
 def hidden_rows_left_estimate(rows: int | None) -> str:
@@ -391,6 +404,15 @@ def doctor_guidance_for_check(check: dict[str, Any]) -> dict[str, Any] | None:
         command = "safe to ignore if compaction proceeds normally; inspect lcm_status only if pressure stays high or compaction loops"
         warning_only = True
         rationale = "context pressure is an operating state, not persisted-state corruption"
+    elif name == "overflow_recovery":
+        action = DOCTOR_ACTION_INSPECT
+        command = (
+            "inspect lcm_status and recent 'LCM overflow recovery' warnings; "
+            "forced overflow recovery fell back to a minimal/best-effort view or could not fit under the assembly cap "
+            "(start a fresh chat with /new or raise the context/assembly budget; stored rows remain intact)"
+        )
+        warning_only = True
+        rationale = "forced overflow recovery fell back to a minimal/best-effort view or exceeded the assembly token cap; stored rows remain intact"
     elif name == "compaction_progress":
         command = ("inspect lcm_status zero_leaf_streak and the 'LCM compaction stop' lines: reason= names what stops "
                    "the leaf, and for a retained occurrence blocked= gives its store_id, role and kind; stored rows stay intact and "
