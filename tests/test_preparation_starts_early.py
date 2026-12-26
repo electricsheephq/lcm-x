@@ -119,7 +119,11 @@ def test_a_chat_near_its_trigger_goes_first(sweep, provider, monkeypatch):
     assert order == [str(engine._store.db_path) for engine in (early, near, second, early)]
 
 
-def test_room_from_the_trigger_to_a_low_target(sweep):
-    engine = sweep(leaves=64, **{**ON, "depth_target_ratio": 0.1})
+@pytest.mark.parametrize(("settings", "room"), [
+    ({}, 32), ({"background_merge_prep_enabled": False}, 16), ({"depth_target_ratio": 0.0}, 16), ({"depth_target_ratio": 0.7}, 16),
+], ids=["starts early", "without merges", "without a target", "a target over the low water"])
+def test_room_from_the_trigger_to_a_low_target(sweep, settings, room):
+    """More room only where preparation starts early; otherwise a chat pays for as many leaves as before."""
+    engine = sweep(leaves=64, **{**ON, "depth_target_ratio": 0.1, **settings})
     _turn_end(engine, _chat(engine, 1.6), tokens_now=5 * WINDOW)
-    assert leaf_prep.status()["cached_leaves"] == 32
+    assert leaf_prep.status()["cached_leaves"] == room

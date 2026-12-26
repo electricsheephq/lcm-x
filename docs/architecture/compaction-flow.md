@@ -136,8 +136,11 @@ without this rule, if that is lower. Above the ordinary low water that line is
 the low water; below it, it is what the one call takes (`_typed_compress_reach`).
 If the leaves got that far, it ends without a call. Otherwise, or if none fits,
 it goes on as without the rule and asks the model for a leaf. In both cases it
-stores the merges that are ready. It asks for one of its own only if no ready
-leaf fitted and the summaries take more than twice their target.
+stores the merges that are ready. Below the trigger it asks for one of its own
+only if no ready leaf fitted and the summaries take more than twice their
+target; above it, it merges as the ordinary sweep does. When it goes on behind
+ready leaves, the next leaf may be smaller than one chunk, so that both together
+take what the one call would have taken (`_typed_compress_leaves`).
 
 A compaction can run while the worker waits for the model. What is finished
 then is kept if it still fits (`_still_fits`): a leaf that starts exactly where
@@ -158,7 +161,7 @@ flowchart TD
   G -->|no| WAIT["Stop; the next turn tries again"]
   G -->|yes| SUM["One summary call, result kept in memory"]
   SUM -->|"more to cover"| SL
-  SUM -->|"covered, or 32 leaves"| RDY["Prepared chain ready for the next pass"]
+  SUM -->|"covered, or no room for more leaves"| RDY["Prepared chain ready for the next pass"]
 ```
 
 - **Preparation due:** preparation is on, no turn is in flight, no ignore

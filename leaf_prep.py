@@ -68,7 +68,8 @@ REJECT_REASONS = (
     "stale_evicted",
 )
 ROUTE_KEY_PREFIX = "prep:"
-_PER_CONVERSATION = 32  # enough for a pass from the trigger to a low depth target
+_PER_CONVERSATION = 16
+_PER_CONVERSATION_EARLY = 32  # if it starts early: enough for a pass from the trigger to a low depth target
 _LEAVES_PER_PROCESS = 256
 _PER_PROCESS = 64
 _MERGES_PER_CONVERSATION = 4
@@ -468,7 +469,7 @@ class _LeafPrep:
         self._turns: dict[tuple[str, str], float] = {}
         self._compressing = 0
         self._changed: dict[tuple, bool] = {}  # chats whose file beside the database is behind the memory
-        self._unsaved: set[tuple] = set()  # those whose last save failed
+        self._unsaved: dict[tuple, Optional[int]] = {}  # those whose last save failed, and how old their file is
         self._restored: set[tuple] = set()  # chats whose file this process has read
         self._job: Optional[_Job] = None  # the running job
         self._expected: list[tuple] = []  # chats that have looked for their file and are about to wait for a job
@@ -560,7 +561,7 @@ class _LeafPrep:
             self._generations[db_path] = self._generations.get(db_path, 0) + 1
             self._restored = {key for key in self._restored if key[0] != db_path}
             self._changed = {key: True for key in self._changed if key[0] != db_path}  # the files stay for the next start
-            self._unsaved = {key for key in self._unsaved if key[0] != db_path}
+            self._unsaved = {key: age for key, age in self._unsaved.items() if key[0] != db_path}
             for key in [key for key in self._jobs if key[0] == db_path]:
                 del self._jobs[key]
             for key in [key for key in self._cache if key[0] == db_path]:
@@ -771,11 +772,12 @@ class _LeafPrep:
                            for key in self._changed]
                 self._changed.clear()
             for key, leaves, merges in changed:
-                saved = prep_file.save(*key, leaves, merges, quiet=bool(self._unsaved))  # one warning for failures in a row
+                newer = key in self._unsaved and prep_file.written_at(*key) != self._unsaved[key]  # by another process
+                saved = newer or prep_file.save(*key, leaves, merges, quiet=bool(self._unsaved))  # one warning for all in a row
                 with self._condition:  # it stays in the memory and is saved again, unless its engine has ended meanwhile
-                    self._unsaved.discard(key)
+                    self._unsaved.pop(key, None)
                     if not saved and (key in self._cache or key in self._merges):
-                        self._unsaved.add(key)
+                        self._unsaved[key] = prep_file.written_at(*key)
                         self._changed[key] = True
 
     def forget(self, real_path: str) -> None:
@@ -1290,7 +1292,8 @@ class _LeafPrep:
             safe_end = position + tool_group_safe_end(messages[position:], end - position)
             return leaf_host_unit_end(position, safe_end, len(rows), unit_end) or position
 
-        while freed < need and len(chain) < _PER_CONVERSATION and position < len(rows):
+        starts_early = bounds[0] < job.threshold_tokens - 0.15 * job.context_length
+        while freed < need and len(chain) < (_PER_CONVERSATION_EARLY if starts_early else _PER_CONVERSATION) and position < len(rows):
             if self._foreground_active():
                 return
             if _is_stored_preserved_context(rows[position]):
@@ -1526,7 +1529,7 @@ class _LeafPrep:
             if oldest in self._merge_recency:
                 self._drop_merge_state_locked(oldest)
             if oldest in self._unsaved:
-                self._unsaved.discard(oldest)
+                del self._unsaved[oldest]
                 self._changed.pop(oldest, None)  # its old file is not read again: it holds what was used or refused
             else:
                 self._restored.discard(oldest)

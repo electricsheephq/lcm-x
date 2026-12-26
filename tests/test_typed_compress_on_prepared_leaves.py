@@ -117,6 +117,69 @@ def test_a_merge_that_only_the_ready_leaf_made_due_is_not_asked_for(quiet_chat, 
     assert seen[1] == (["promote", "leaf"], int(merge_ready))
 
 
+def _sized(sizes):
+    """A list whose turns have about these many tokens."""
+    rows = [{"role": "system", "content": "system prompt"}]
+    for number, size in enumerate(sizes):
+        words = " alpha beta gamma delta epsilon" * max(1, round(size / 15.4) - 2)
+        rows += [{"role": "user", "content": f"[T{number}] user turn{words}", "timestamp": float(number + 1)},
+                 {"role": "assistant", "content": f"reply to T{number}{words}", "timestamp": float(number + 1)}]
+    return rows
+
+
+def _covers(engine):
+    return {row for node in engine._dag.get_session_nodes("S", limit=1000) if node.source_type == "messages" and node.depth == 0
+            for row in node.source_ids if node.source_ids and engine._store.get(row) and "Earlier" not in str(engine._store.get(row)["content"])}
+
+
+@pytest.mark.parametrize("ready", [1, 2, 99])
+@pytest.mark.parametrize(("sizes", "largest"), [
+    ([1000] * 3, 4000), ([1000] * 4, 4000), ([1000] * 5, 4000), ([1000] * 6, 4000), ([1900] + [300] * 12, 2000),
+    ([1900] * 2, 4000), ([700] * 5, 4000), ([700] * 9, 4000), ([2500, 700, 700], 4000), ([300] * 40, 4000), ([5000, 500], 4000),
+], ids=str)
+@pytest.mark.parametrize("extra", [{}, {"summary_input_stamps": True}, {"dynamic_leaf_chunk_enabled": True}],
+                         ids=["", "with time stamps", "dynamic"])
+def test_never_less_than_the_one_call_without_preparation(sweep, provider, sizes, largest, ready, extra):
+    """Under the low water. The rest behind the ready leaves can be smaller than a leaf usually has to be, and a ready leaf
+    can end just where the call would have ended."""
+    seen, view = [], _sized([*sizes, 200])
+    for on in (False, True):
+        in_front = []
+
+        def answer(_prompt, in_front=in_front):
+            if threading.current_thread().name != "lcm-leaf-prep":
+                in_front.append(1)
+            return SUMMARY
+
+        provider.result = answer
+        engine = sweep(leaves=64, **{**ON, "background_leaf_prep_enabled": on, "background_merge_prep_enabled": on,
+                                     "dynamic_leaf_chunk_max": largest, **extra})
+        _turn_end(engine, view, tokens_now=36_000)
+        before = _covers(engine)
+        if on and leaf_prep.has_cached_leaf(str(engine._store.db_path), "conv"):
+            _keep_ready(engine, ready)
+        engine.compress(view, current_tokens=36_000, force=True)
+        seen.append((len(in_front), _covers(engine) - before))
+    (calls, ordinary), (now, covered) = seen
+    assert covered >= ordinary and now <= calls
+    if sizes[0] == 1900 and largest == 2000 and not extra:
+        assert now == 0 and calls == 1
+
+
+@pytest.mark.parametrize("told", [0, 50_000])
+def test_a_sweep_goes_on_when_no_leaf_fits_and_the_host_gave_no_count(quiet_chat, told):
+    """Over the trigger. The host's 0 counts as unknown on the way in, so it does on the way back."""
+    seen = []
+    for on in (False, True):
+        engine, view, events = quiet_chat(share=0.85, background_leaf_prep_enabled=on, background_merge_prep_enabled=on)
+        if on:
+            engine._config.custom_instructions = "Write in French."  # no ready leaf fits any more
+            assert leaf_prep.has_cached_leaf(str(engine._store.db_path), "conv")
+        engine.compress(view, current_tokens=told, force=True)
+        seen.append((events.count("leaf"), engine._last_threshold_full_sweep["leaf_passes"]))
+    assert seen[0][0] > 1 and seen[1] == seen[0]
+
+
 @pytest.mark.parametrize("deferred", [False, True])
 def test_no_call_below_the_line_that_a_call_reaches(quiet_chat, monkeypatch, deferred):
     """One call takes two chunks here; three ready leaves are more, so nothing is made although the target is far.
