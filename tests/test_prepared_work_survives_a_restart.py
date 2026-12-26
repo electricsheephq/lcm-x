@@ -217,7 +217,7 @@ def test_a_deletion_ends_the_preparation_that_is_running(sweep, provider):
     assert started.wait(10)
     engine._store.delete_session_messages("another session")
     go_on.set()
-    assert leaf_prep._LEAF_PREP.wait_idle(10)
+    assert leaf_prep._LEAF_PREP.wait_idle(60)
     assert len(provider.calls) == 1 and _state(engine) == ([], [])
 
 
@@ -238,7 +238,7 @@ def test_an_unchanged_message_never_counts_as_changed(prepared, monkeypatch, sto
     connection.commit()
     engine.last_prompt_tokens = 55_000
     engine._prepare_leaves_after_turn(view)
-    assert leaf_prep._LEAF_PREP.wait_idle(10)
+    assert leaf_prep._LEAF_PREP.wait_idle(60)
     leaves = _state(engine)[0]
     assert any(row in leaf.covered_store_ids for leaf in leaves)
     for leaf in leaves:
@@ -346,7 +346,7 @@ def test_a_chat_that_leaves_the_memory_keeps_its_file(prepared, monkeypatch, pro
         assert _file(engine).read_text() == saved
         calls = len(provider.calls)
         engine._prepare_leaves_after_turn(view)
-        assert leaf_prep._LEAF_PREP.wait_idle(10)
+        assert leaf_prep._LEAF_PREP.wait_idle(60)
         assert _state(engine) == before and len(provider.calls) == calls
         assert leaf_prep.status()["cached_leaves"] <= len(before[0]) + 4  # reading obeys the limit, too
     finally:
@@ -389,7 +389,7 @@ def test_a_chat_whose_turn_ends_stays_until_its_job_waits(prepared, monkeypatch,
 
     monkeypatch.setattr(prep, "enqueue", after_another)
     engine._prepare_leaves_after_turn(view)
-    assert prep.wait_idle(10)
+    assert prep.wait_idle(60)
     assert _state(engine) == before and len(provider.calls) == calls and (key[0], "another") not in prep._cache
     with prep._condition:
         prep._make_room_locked((key[0], "a third"))

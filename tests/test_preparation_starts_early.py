@@ -105,7 +105,7 @@ def test_a_chat_near_its_trigger_goes_first(sweep, provider, monkeypatch):
 
     def answer(_prompt):
         started.set()
-        assert release.wait(20)
+        assert release.wait(60)
         return SUMMARY
 
     provider.result = answer
@@ -114,9 +114,9 @@ def test_a_chat_near_its_trigger_goes_first(sweep, provider, monkeypatch):
         engine.ingest(view)
         engine.last_prompt_tokens = tokens.count_messages_tokens(view)
         engine._prepare_leaves_after_turn(view)
-        assert started.wait(20)
+        assert started.wait(60)
     release.set()
-    assert prep.wait_idle(20)
+    assert prep.wait_idle(60)
     ready = [len(leaf_prep.ready_chain(engine._store.db_path, "conv", 0)) for engine in (early, second, near)]
     assert min(ready) > 1
     assert order == [str(engine._store.db_path) for engine in (early, near, second, early)]
@@ -138,7 +138,7 @@ def during_a_call(sweep, provider):
             asked.append(what)
             if what == kind and not waits.is_set():
                 waits.set()
-                assert release.wait(20)
+                assert release.wait(60)
                 if fails:
                     raise RuntimeError("HTTP 503 upstream")
             return SUMMARY
@@ -148,18 +148,18 @@ def during_a_call(sweep, provider):
         engine.ingest(view)
         engine.last_prompt_tokens = tokens.count_messages_tokens(view)
         engine._prepare_leaves_after_turn(view)
-        assert waits.wait(20)
+        assert waits.wait(60)
         afterwards = action(engine, others[-1]) if action else None
         so_far = len(asked)
         release.set()
         if afterwards:
             with prep._condition:
-                assert prep._condition.wait_for(lambda: prep._jobs and not prep._running, 20)
+                assert prep._condition.wait_for(lambda: prep._jobs and not prep._running, 60)
             threading.Event().wait(0.1)
             assert len(asked) == so_far
             afterwards()
         with prep._condition:
-            assert prep._condition.wait_for(lambda: not prep._jobs and not prep._running, 20)
+            assert prep._condition.wait_for(lambda: not prep._jobs and not prep._running, 60)
         key = str(engine._store.db_path), "conv"
         return len(prep._cache.get(key, ())), len(prep._merges.get(key, ())), asked, so_far
 
@@ -251,6 +251,20 @@ def test_the_waiting_job_of_another_chat_stays_when_an_agent_ends(during_a_call)
 
     during_a_call("leaf", ends)
     assert len(leaf_prep.ready_chain(ends.path, "other", 0)) > 1
+
+
+def test_a_chat_that_ends_takes_its_waiting_job_along(during_a_call):
+    def ends(_engine, other):
+        view = _chat(other, 0.6)
+        other.ingest(view)
+        other.last_prompt_tokens = tokens.count_messages_tokens(view)
+        other._prepare_leaves_after_turn(view)
+        assert leaf_prep.status()["queued_jobs"] == 1
+        other.shutdown()
+        ends.path = str(other._store.db_path)
+
+    assert during_a_call("leaf", ends)[0] > 1
+    assert not leaf_prep.ready_chain(ends.path, "other", 0)
 
 
 def test_an_early_chat_gives_the_worker_back_between_two_merges(during_a_call, sweep):

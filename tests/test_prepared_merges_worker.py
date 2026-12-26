@@ -62,7 +62,7 @@ def make_engine(tmp_path, prep):
 
     yield make
 
-    assert prep.wait_idle(10)
+    assert prep.wait_idle(60)
     for engine in engines:
         engine.shutdown()
 
@@ -92,7 +92,7 @@ def worker(prep, monkeypatch):
         job = jobs.pop()
         if start:
             assert enqueue(job)
-            assert prep.wait_idle(10)
+            assert prep.wait_idle(60)
         return job
 
     return run

@@ -301,7 +301,8 @@ def test_detached_close_preserves_live_prepared_leaves(case, monkeypatch, fail_o
     from hermes_lcm import engine as engine_module, leaf_prep
     discarded = []
     monkeypatch.setattr(leaf_prep, "engine_left", lambda _engine, path: discarded.append(str(path)))
-    opened = list(leaf_prep._LEAF_PREP._open)
+    opened = []
+    monkeypatch.setattr(leaf_prep, "engine_opened", lambda _engine, path: opened.append(str(path)))
     failed_paths = []
 
     def fail_dag(path, *, event_time_dates):
@@ -319,7 +320,7 @@ def test_detached_close_preserves_live_prepared_leaves(case, monkeypatch, fail_o
         assert not warnings
         assert_suffix(case, pair())
     assert not discarded
-    assert all(engine in opened for engine in leaf_prep._LEAF_PREP._open)  # it doesn't count as an open engine
+    assert not opened  # it doesn't count as an open engine either
     # Positive control: the same live engine's explicit cleanup still discards.
     case.live._discard_prepared_leaves()
     assert discarded == [str(case.live._store.db_path)]
