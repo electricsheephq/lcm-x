@@ -400,6 +400,14 @@ def test_the_exit_code_and_the_line_that_says_what_to_do(number, value, code, wo
     assert ("text of a day" in said.out and "--cells bangkok-slow --write" in said.out) == (code == 1)
 
 
+def test_the_facts_of_another_day_in_the_first_texts_are_printed(monkeypatch, capsys, tmp_path):
+    none = NUMBERS | {"days": [0, 30], "weeks": [0, 4], "months": [0, 1], "of another day": 0, "used": {}, "error lines": {}}
+    monkeypatch.setattr(run, "play", lambda cell, tree, *_: none | ({"days": [10, 30], "of another day": 45} if tree.name == "bad" else {}))
+    monkeypatch.setattr(run, "unpack", lambda tree, work: tmp_path / tree)
+    monkeypatch.setattr(sys, "argv", ["run", "--work", str(tmp_path / "work"), "--cells", "bangkok-slow", "--tree", "good", "bad"])
+    assert run.main() == 0 and "LOOK: bangkok-slow, the first texts: 45 answers" in capsys.readouterr().out
+
+
 # ---- the whole program, one test for each cell: they run side by side
 @pytest.mark.parametrize("cell", people.CELLS)
 def test_a_month_is_as_recorded(cell, tmp_path):

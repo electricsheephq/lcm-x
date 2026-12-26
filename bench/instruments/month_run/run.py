@@ -115,6 +115,10 @@ def row(results):
     }
 
 
+def texts(numbers):
+    return sum(numbers[name][0] for name in ("days", "weeks", "months") if name in numbers)
+
+
 def changes(before, after):
     """-> the numbers that got worse, and those that got better.
 
@@ -122,10 +126,10 @@ def changes(before, after):
     less was possible, and one is missing as before. If far less was possible, the month used less of the feature: worse.
     A share that was nothing at all has to stay that.
     The worker's requests and minutes count only if they also changed for each text: more of them for more texts is no loss,
-    more of them for no text at all is one. Facts of another day come with the texts: before the first text they say nothing.
+    more of them for no text at all is one. Facts of another day come with the texts: before the first text there is nothing to compare, and main() prints them.
     """
     worse, better = [], []
-    texts = [sum(numbers[name][0] for name in ("days", "weeks", "months") if name in numbers) for numbers in (before, after)]
+    written = [texts(before), texts(after)]
     for name, (more, slack, _) in NUMBERS.items():
         if name not in before:  # a new number that was never recorded
             worse.append(name)
@@ -141,15 +145,15 @@ def changes(before, after):
                 continue
             slack = 0
         elif name in ("requests", "worker minutes"):
-            if not all(texts):
-                if texts[1] or new <= old:
+            if not all(written):
+                if written[1] or new <= old:
                     continue
                 slack = 0
             else:
-                each = [value / count for value, count in zip((old, new), texts)]
+                each = [value / count for value, count in zip((old, new), written)]
                 if (each[1] - each[0]) * (new - old) <= 0 or abs(each[1] - each[0]) <= slack * each[0]:
                     continue
-        elif name == "of another day" and texts[1] and not texts[0]:
+        elif name == "of another day" and written[1] and not written[0]:
             continue
         if abs(new - old) > slack * abs(old) + 1e-9:
             (better if (new > old) == more else worse).append(name)
@@ -235,6 +239,8 @@ def main():
                 print(f"{word}: {name}, {number} ({NUMBERS[number][2]}): {shown(before.get(number, 'no record'))} -> {shown(numbers[number])}, tree {tree}")
             if some and (word == "WORSE" or len(trees) == 1):
                 red[name] = True
+        if texts(numbers) and not texts(before) and numbers["of another day"]:
+            print(f"LOOK: {name}, the first texts: {numbers['of another day']} answers hold a fact of another day. Look at them before you record, tree {tree}")
         if numbers["error lines"]:
             print(f"{name}, the log: {numbers['error lines']}")
     if red and len(trees) == 1:

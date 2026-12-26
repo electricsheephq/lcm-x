@@ -222,9 +222,10 @@ class Month:
     def open_chat(self):
         session = f"chat-{len(self.said):05d}"
         with closing(sqlite3.connect(self.folder / "home" / "state.db")) as db:  # the plugin looks its chat up there
-            db.execute("CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, source TEXT, session_key TEXT, parent_session_id TEXT, end_reason TEXT, model_config TEXT)")
+            db.execute("CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, source TEXT, created_source TEXT, session_key TEXT, parent_session_id TEXT, end_reason TEXT, model_config TEXT)")
             db.execute("UPDATE sessions SET end_reason = 'session_reset' WHERE end_reason IS NULL")
-            db.execute("INSERT INTO sessions (id, source, session_key) VALUES (?, 'telegram', ?)", (session, self.conversation))
+            # Both name the messenger the chat began in (insert_session_row_in_transaction). Only for a chat at the computer they differ: "local", and "cli" or "desktop".
+            db.execute("INSERT INTO sessions (id, source, created_source, session_key) VALUES (?, 'telegram', 'telegram', ?)", (session, self.conversation))
             db.commit()
         self.session, self.chat = session, []
         self.new_agent()

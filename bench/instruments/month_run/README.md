@@ -1,6 +1,6 @@
 # A made-up month for each kind of user
 
-One command plays a month of chat through the real engine at default settings, for a few made-up people, and says in
+One command plays a month of chat through the real engine at default settings (but for the time limit of `lcm_recall`, ten minutes here), for a few made-up people, and says in
 numbers what each of them would get: messages stored, texts for days, weeks and months, facts under the right day,
 facts found by search, the section in the system prompt, and errors in the log. It also prints which feature was used on
 which day. No network, no model, no key. The ordinary test plays all five people, one test for each (up to 2 processor
@@ -33,7 +33,7 @@ restart that release answers, also the first questions.
 | `new-york-quiet` | one short message a day, a model that answers in 20 seconds | a chat that never needs a compaction gets no texts (a known gap); the evening that counts as the next day (#3280) |
 | `utc-slow-older` | as the first, but the store was made by v0.34.2, whose own code plays the first ten days | facts of a month that `lcm_recent` doesn't give in an older store (#3863); an update in the middle of a chat |
 | `bangkok-several` | as the first with a quick model, but three new chats a day, each too short for a compaction | facts of earlier chats that `lcm_recall` doesn't find (#3864); chats too short for a compaction, which get no texts |
-| `new-york-busy` | eight tool steps in each turn, the slow model, and one night without any | a compaction in the middle of a turn, long tool results, and texts that don't come back after the night. Without the repair of #3953 it has the fewest days of all |
+| `new-york-busy` | eight tool steps in each turn, the slow model, and one night without any | a compaction in the middle of a turn, long tool results, and texts that don't come back after the night. It shows compactions that never get done best: without the repair of #3953 it has fewer days with a text than the other slow ones (6 against 12) |
 
 Everybody writes for 33 days, restarts twice, and tells facts at 00:20, 06:30, 12:40, 19:35 and 23:40 of their own day.
 
@@ -45,11 +45,11 @@ Everybody writes for 33 days, restarts twice, and tells facts at 00:20, 06:30, 1
 | `days`, `weeks`, `months` | those with a text, of those that are over and hold a message, on the last evening |
 | `ready when asked` | the same for all three, added up over every moment somebody asks: a text that comes a week late costs here. When the day ends counts too: with the person's own days instead of UTC's, more is missing at 00:40 and 06:50 without any text being late |
 | `facts in days`, `weeks`, `months` | of the facts told in those periods, those that stand in the period's text |
-| `requests`, `worker minutes` | the background worker's requests to the model and its time in them; a change counts only if it is also one for each text, and more than 15 in 100 |
+| `requests`, `worker minutes` | the background worker's requests to the model and its time in them; a change counts only if it is also one for each text, and more than 15 in 100. Without any text, every request more is red |
 | `today`, `yesterday`, `a date`, `7 days` | facts of that day (the person's own) that `lcm_recent` gives, or that it points at and `lcm_load_session` or `lcm_expand` then opens; asked every third day at five times, two of them between midnight and 07:00 |
 | `30 days`, `last week`, `last month` | the same, but only what stands in the answer itself |
 | `in one step` | of the facts of the first four, those that stand in the answer itself |
-| `of another day` | answers that hold a fact of a day that wasn't asked for. Not 0 for a person in UTC either: a day of more than 24,000 tokens is made from summaries that cross midnight, and `lcm_recent` shows such a summary as long as the day has no text |
+| `of another day` | answers that hold a fact of a day that wasn't asked for. Not 0 for a person in UTC either: a day of more than 24,000 tokens is made from summaries that cross midnight, and `lcm_recent` shows such a summary as long as the day has no text. When the first texts appear there is nothing to compare it with: a line that begins with LOOK gives the number |
 | `by words`, `recalled`, `evidence` | up to 10 facts on each day of questions, each at least five days old: found by `lcm_grep` with the name, by `lcm_recall` with a question, by `lcm_expand_query` with both |
 | `answers by words` | five answers of the agent, as old, found by `lcm_grep` |
 | `message opened`, `chat opened`, `summary opened`, `described` | for each of those facts, the first message and the first summary among the hits, opened with `lcm_expand`: the fact is there; the same for the chat around that message, opened with `lcm_load_session`; and `lcm_describe` knows that summary. No hit counts as not opened. A summary's first page doesn't always reach the fact, and with several chats the first message is often a like fact of another one |
