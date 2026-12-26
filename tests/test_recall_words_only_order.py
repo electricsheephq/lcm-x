@@ -26,6 +26,7 @@ from tests.test_lcm_recall import (  # noqa: F401 - recall_engine is a fixture
 
 QUESTION = "At how many degrees does the kiln fire?"
 FACT = "The kiln has to fire at 1240 degrees."
+OLD = time.time() - 120 * 86400  # one moment for the rows and the date they show: a run can pass midnight
 K = retrieval_core._LCM_RECALL_WORDS_ONLY_RRF_K
 
 
@@ -37,7 +38,7 @@ def engine(tmp_path):
     made._store.append("older", {"role": "user", "content": FACT}, conversation_id="older")
     for number in range(20):
         made._store.append(f"older-{number}", {"role": "user", "content": f"The kiln did not fire on day {number}."})
-    made._store.connection.execute("UPDATE messages SET timestamp = ?", (time.time() - 120 * 86400,))
+    made._store.connection.execute("UPDATE messages SET timestamp = ?", (OLD,))
     made._store.connection.commit()
     for number in range(12):
         made._store.append(f"today-{number}", {"role": "user", "content": f"kiln remark number {number}"})
@@ -101,7 +102,7 @@ def test_the_read_only_mcp_server_counts_as_the_model_asking(engine, constants):
     assert dates(json.loads(text)["hits"][0]) == DAY
 
 
-DAY = {"stored": time.strftime("%Y-%m-%d", time.gmtime(time.time() - 120 * 86400))}
+DAY = {"stored": time.strftime("%Y-%m-%d", time.gmtime(OLD))}
 
 
 def dates(hit):
@@ -172,7 +173,7 @@ def test_a_session_delivered_whole_says_when_its_rows_were_stored_while_there_is
 
 
 def test_a_summary_and_a_failed_look_at_the_event_date_say_when_they_were_stored(recall_engine, monkeypatch):  # noqa: F811
-    node = _add_summary(recall_engine, FACT, session_id="older", created_at=time.time() - 120 * 86400)
+    node = _add_summary(recall_engine, FACT, session_id="older", created_at=OLD)
     _seed_summary_vectors(recall_engine, [(node, [1.0, 0.0])])
     recall_engine._store.append("older", {"role": "user", "content": "The kiln did not fire."})
     monkeypatch.setattr(tools, "resolve_provider", lambda *a, **k: MockProvider())
