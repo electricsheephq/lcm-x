@@ -2049,6 +2049,7 @@ def _read_other_chats(conn, engine, window, now, family, enabled, event_time_dat
             if session not in heads:
                 heads.update(dict.fromkeys(_snapshot_raw_sessions(conn, [session], engine)[0], session))
             chats.setdefault(found[heads[session]][1] or heads[session], []).append(session)
+        elsewhere = {heads.get(session) for session in others.elsewhere}
         running = {scope, *_snapshot_raw_sessions(conn, family[:1], engine)[0]}
         branches = _branch_parents(engine, list(found))
         for sessions in chats.values():
@@ -2069,11 +2070,14 @@ def _read_other_chats(conn, engine, window, now, family, enabled, event_time_dat
                     rows = [row for row in rows if row[1] >= own]
                 if rows:
                     # Its summaries can hold words of all it goes on from or was copied from, also from before the window.
-                    line = _snapshot_raw_sessions(conn, [session, *filter(None, [branches.get(session)])], engine)[0]
-                    if others.cut:  # Not every session was looked at.
-                        names.update(conn.rows("SELECT DISTINCT ifnull(conversation_id, ''), ifnull(nullif(source, ''), 'cli') FROM json_each(?) "
-                                               "CROSS JOIN messages INDEXED BY idx_msg_session_ts WHERE session_id = value", (json.dumps(line),)))
-                    unclear |= not others.elsewhere.isdisjoint(line) or not all(_is_local(*name) for name in names)
+                    origin = _snapshot_raw_sessions(conn, [branches[session]], engine)[0] if session in branches else ()
+                    unclear |= (heads[session] in elsewhere or not others.elsewhere.isdisjoint(origin)
+                                or not all(_is_local(*name) for name in names))
+                    if others.cut and not unclear:  # The search didn't come to every session.
+                        unclear = not all(_is_local(*name) for name in conn.rows(
+                            "SELECT DISTINCT conversation_id, ifnull(nullif(source, ''), 'cli') FROM json_each(?) CROSS JOIN messages "
+                            "INDEXED BY idx_msg_session_ts WHERE session_id = value",
+                            (json.dumps([*_snapshot_raw_sessions(conn, [session], engine)[0], *origin]),)))
                     parts.setdefault(heads[session], []).extend(rows)
             rows = [row for part in parts.values() for row in part]
             others.days |= {row[7] for row in rows}
