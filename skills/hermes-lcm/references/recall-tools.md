@@ -261,15 +261,14 @@ A sampled count is a lower bound. For exact raw-message windows, use `lcm_grep` 
 explicit `time_from` and `time_to`. With local days enabled, pass the same
 plain date for both bounds to search the whole day.
 
-#### Other chats at the computer
+#### Other chats
 
-When other chats at this computer hold messages of the window, the answer to a chat there starts with `other_chats_note`,
-which says how many chats and messages. `other_chats` lists them, newest first, each with `platform`, `start`,
+When chats besides the running one hold messages of the window, the answer starts with `other_chats_note`, which says how many chats and messages. `other_chats` lists them, newest first, each with `platform`, `start`,
 `end`, `messages`, how many of these are `tool_results`, and `load_rest`, the calls that read it (one for each of its
 newest four sessions; `load_rest_more_sessions` counts the others). The sessions of one conversation are one chat. What
 Hermes' `/branch` copied counts once, in the first chat, on the day it was said. A day of such a chat is not in
 `empty_ranges`. `coverage` is `incomplete`, with the reason `other_chats`, while a chat stands there without content, does
-not fit or was not read. If the time was over before all chats were looked at, the days without messages so far are in
+not fit or was not read, and when something was left out. If the time was over before all chats were looked at, the days without messages so far are in
 `unknown_ranges` with the reason `other_chats`.
 
 `content` holds what a chat has for the window: for each day its ready day text or its summaries, then the messages
@@ -295,11 +294,22 @@ Whose chats count:
 - Asked at the computer (command line, Desktop): all other local chats of the store. Of the chats from messengers and
   other apps the note says only how many the store holds for the period, that it does not know whose they are, and
   the `lcm_grep` call that searches them.
-- Asked anywhere else (a messenger, a group, a hosted room, any other app): none. There `lcm_recent` reads
-  the running chat and its last finished session, as before, and a day in `empty_ranges` says nothing about other chats.
-- Asked at the computer, but not by the person: none, as anywhere else. That is a turn that another agent wrote (Hermes puts
-  such a question into a Desktop chat), a turn that Hermes starts by itself (a result that wakes the chat, a message sent with
-  `hermes peer dm`), a chat that an agent starts with `hermes chat -q` and a kanban worker. If LCM-X can't see who asks, it also counts as not the person.
+- Asked anywhere else (a direct chat, a group, a channel, a thread, a hosted room, any other app): only the earlier
+  sessions of the same conversation, with exactly the same conversation id. Another topic of the same direct chat is
+  another conversation. A chat that Hermes gave no conversation key keeps the answer of before.
+- Asked at the computer, but not by the person: none, and the answer of before. That is a turn that another agent wrote
+  (Hermes puts such a question into a Desktop chat), a turn that Hermes starts by itself (a result that wakes the chat, a
+  message sent with `hermes peer dm`), a chat that an agent starts with `hermes chat -q` and a kanban worker. If LCM-X can't
+  see who asks, it also counts as not the person.
+
+Outside the computer a session counts only if every message LCM-X stored of it was said in this conversation, Hermes'
+database says that it began in this app, and the same holds for the sessions it goes on from or was copied from. The
+summaries of a day count only if that holds for all messages behind them; otherwise the day's own messages stand there.
+What is not certain is left out, and the note says so. This also goes for the last finished session of the running
+chat: after a chat was handed over from the computer into a group and `/new` was sent there, the group no longer sees
+the summaries of the time at the computer. In the moved chat itself nothing changes. Ready day texts of other sessions
+are used only at the computer. The note ends with one fixed sentence on what the answer covers and gives no hint of
+any other chat, so a day in `empty_ranges`, and `coverage`, speak only of this conversation.
 
 A local chat that also holds messages from a messenger or another app, at whatever time, is only counted, because its
 summaries can cover both. The same goes for a chat that goes on from such a chat, and for a `/branch` whose first chat was
@@ -331,6 +341,10 @@ Known limits:
 - A few turns of the person get the answer without other chats: one that Hermes resumes after a restart, and hidden turns of
   Desktop (goals, preview). A `/branch` of a chat that Hermes keeps as `oneshot` (`hermes chat -q` without a terminal) or `tool` is
   only counted.
+- If a chat was moved within one app (say, from a direct chat into a group) before LCM-X stored anything of it, nothing
+  tells LCM-X of the move: Hermes only keeps the app a session began in. Its history then counts as said in the new place.
+- Hermes keeps the place where a session began since September 2026. Older sessions lack it and are left out. If such an
+  older chat was moved and compacted after that, before LCM-X stored anything of it, Hermes writes down the new place.
 
 ## Exact evidence and computation
 

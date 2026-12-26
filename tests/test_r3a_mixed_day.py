@@ -39,7 +39,7 @@ def reader(tmp_path, monkeypatch):
             _store=stack.enter_context(closing(store.MessageStore(path))),
             _dag=stack.enter_context(closing(SummaryDAG(path))),
             _lifecycle=stack.enter_context(closing(LifecycleStateStore(path))),
-            _config=LCMConfig(database_path=str(path), temporal_rollups_enabled=False),
+            _config=LCMConfig(database_path=str(path), temporal_rollups_enabled=False, recent_other_chats=False),
             current_session_id=CURRENT,
             current_conversation_id=CONVERSATION,
             _session_ignored=False,

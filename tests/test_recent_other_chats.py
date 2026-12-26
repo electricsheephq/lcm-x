@@ -203,13 +203,9 @@ def _place(platform, kind="dm"):
     return dict(key=f"agent:main:{platform}:{kind}:{IDS.get(platform, '1001')}", platform=platform, sender=f"{platform}:api")
 
 
-VIEWERS = {  # Not at the computer.
-    "direct without a sender": dict(key=DM, platform="telegram"), "direct": dict(key=DM, platform="telegram", sender=ONE),
-    "topic": dict(key=DM + ":55", platform="telegram", sender=ONE), "no id": dict(key="agent:main:telegram:dm", platform="telegram"),
-    "a2a": dict(key="agent:main:local:dm:local-2", platform="a2a"), "room": dict(key="agent:main:local:dm:local-2", platform="bot_room"),
-    "local room": dict(key="agent:main:local:room:7", platform="local"), "detached": dict(key="agent:main:detached:s1", platform="telegram"),
-    "moved from the computer": dict(key=GROUP, platform="cli"), "no key": dict(platform="webui"), "no platform": dict(platform=""),
-    **{f"{platform} {kind}": _place(platform, kind) for platform in PLATFORMS for kind in KINDS},
+VIEWERS = {  # Neither at the computer nor in a conversation that Hermes has a key for, and a helper.
+    "no key": dict(platform="webui"), "no platform": dict(platform=""), "a messenger without a key": dict(platform="telegram"),
+    **{f"{platform} {kind}": _place(platform, kind) for platform in ("webhook", "msgraph_webhook") for kind in KINDS},
 }
 
 
@@ -222,7 +218,7 @@ def _statements(chats, period):
 
 
 @pytest.mark.parametrize("viewer", VIEWERS.values(), ids=VIEWERS)
-def test_away_from_the_computer_nothing_changes(tmp_path, monkeypatch, viewer):
+def test_without_a_key_of_hermes_nothing_changes(tmp_path, monkeypatch, viewer):
     """The same bytes and the same SQL statements as with the switch off, which is the answer of before."""
     monkeypatch.setattr(recent, "monotonic", lambda: 0.0)  # The time that is left stands in a statement.
     chats = Chats(tmp_path, temporal_rollups_enabled=False)  # A background build would change the statements.
@@ -345,7 +341,7 @@ def test_a_chat_that_moves_into_a_messenger_loses_the_other_chats(chats):
     chats.start()
     assert _sessions(chats.ask()) == ["desk"]
     chats.start(key=GROUP, platform="telegram")  # Hermes' /handoff: the same session under the key of the group.
-    _never(chats, "deskword", "other_chats")
+    _never(chats, "deskword", "\"desk\"", "\"other_chats\"")
 
 
 @pytest.mark.parametrize("platform", ["a2a", "bot_room"])

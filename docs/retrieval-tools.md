@@ -44,7 +44,7 @@ tool, even when its flag is enabled. The manifest retains all 16 declarations.
 | `lcm_compile_evidence` | Turn one bounded semantic proposal into an exact-source-grounded evidence brief. The proposal may name facets and operands, but product code validates refs, quotes, spans, entities, dates, values, units, distinct keys, roles, and sources; finite coverage is never accepted from the proposal alone. |
 | `lcm_evidence_pack` | Build a bounded, same-`lcm.db` packet from baseline exact refs. It resolves only unique quote spans inside declared windows, validates facets and occurrence time, deduplicates refs, and may emit an immutable canonical computation trace. It returns no prose and never accepts caller-asserted open-cardinality completeness as proof. |
 | `lcm_retrieve` | With `LCM_ADAPTIVE_RETRIEVAL_ENABLED=true`, coordinate one bounded retrieval episode inside the existing answerer turn. Named evidence requirements close only against exact observed refs; at most three calls to `lcm_recall`, `lcm_recent`, `lcm_query_state`, `lcm_load_session`, or `lcm_expand` are allowed. Warm reuse validates exact positive dependencies and the corpus coverage watermark. Final prose is never cached. |
-| `lcm_recent` | Read recent days, in the store's time zone, from ready rollups, summaries, and the words of messages no summary covers yet, and bring the other local chats of those days when asked at the computer. |
+| `lcm_recent` | Read recent days, in the store's time zone, from ready rollups, summaries, and the words of messages no summary covers yet, and bring the other local chats of those days when asked at the computer, elsewhere the earlier sessions of the same conversation. |
 | `lcm_load_session` | Load one ordered raw-message transcript page for an explicit `session_id`. This is not search: it returns raw rows in `store_id` order, bounded by `limit`, with per-message content bounded by `max_content_chars`, and continues with `after_store_id` from `next_cursor`. Set `include_exact_ref=true` when rows will feed exact citation or computation; the default response stays byte-compatible. |
 | `lcm_describe` | Inspect the current-session DAG by default, or pass `session_id` to inspect a known node/DAG in another LCM session; a node must belong to the requested session. Previews an `externalized_ref` without loading full content; `externalized_ref` reads a payload of the current session or of a session it replaced at a compression-boundary rotation, and cannot be combined with `session_id`. |
 | `lcm_expand` | Recover source messages, child summaries, or externalized payloads with pagination. `node_id` lookup defaults to the current session; cross-session DAG expansion requires a matching explicit `session_id` (also accepted with `externalized_ref`, rejected with `store_id`). Use `store_id` to fetch a single raw message regardless of session, suitable for drilling into a cross-session `lcm_grep` result; in `store_id` mode, `include_exact_ref=true` adds the exact returned slice without changing default bytes. `externalized_ref` reads a payload of the current or explicitly requested session, or of a session it replaced at a compression-boundary rotation. Cross-session `store_id` rows referencing a payload carry `externalized_expand_hint` with the exact call. |
@@ -843,15 +843,14 @@ unless it serves the same rollup itself. The one exception to both is a replay
 listed beside a stored text: it adds `uncovered` to that section, and a full
 answer then shortens the text.
 
-#### Other chats at the computer
+#### Other chats
 
-When other chats at this computer hold messages of the window, the answer to a chat there starts with `other_chats_note`,
-which says how many chats and messages. `other_chats` lists them, newest first, each with `platform`, `start`,
+When chats besides the running one hold messages of the window, the answer starts with `other_chats_note`, which says how many chats and messages. `other_chats` lists them, newest first, each with `platform`, `start`,
 `end`, `messages`, how many of these are `tool_results`, and `load_rest`, the calls that read it (one for each of its
 newest four sessions; `load_rest_more_sessions` counts the others). The sessions of one conversation are one chat. What
 Hermes' `/branch` copied counts once, in the first chat, on the day it was said. A day of such a chat is not in
 `empty_ranges`. `coverage` is `incomplete`, with the reason `other_chats`, while a chat stands there without content, does
-not fit or was not read. If the time was over before all chats were looked at, the days without messages so far are in
+not fit or was not read, and when something was left out. If the time was over before all chats were looked at, the days without messages so far are in
 `unknown_ranges` with the reason `other_chats`.
 
 `content` holds what a chat has for the window: for each day its ready day text or its summaries, then the messages
@@ -877,11 +876,22 @@ Whose chats count:
 - Asked at the computer (command line, Desktop): all other local chats of the store. Of the chats from messengers and
   other apps the note says only how many the store holds for the period, that it does not know whose they are, and
   the `lcm_grep` call that searches them.
-- Asked anywhere else (a messenger, a group, a hosted room, any other app): none. There `lcm_recent` reads
-  the running chat and its last finished session, as before, and a day in `empty_ranges` says nothing about other chats.
-- Asked at the computer, but not by the person: none, as anywhere else. That is a turn that another agent wrote (Hermes puts
-  such a question into a Desktop chat), a turn that Hermes starts by itself (a result that wakes the chat, a message sent with
-  `hermes peer dm`), a chat that an agent starts with `hermes chat -q` and a kanban worker. If LCM-X can't see who asks, it also counts as not the person.
+- Asked anywhere else (a direct chat, a group, a channel, a thread, a hosted room, any other app): only the earlier
+  sessions of the same conversation, with exactly the same conversation id. Another topic of the same direct chat is
+  another conversation. A chat that Hermes gave no conversation key keeps the answer of before.
+- Asked at the computer, but not by the person: none, and the answer of before. That is a turn that another agent wrote
+  (Hermes puts such a question into a Desktop chat), a turn that Hermes starts by itself (a result that wakes the chat, a
+  message sent with `hermes peer dm`), a chat that an agent starts with `hermes chat -q` and a kanban worker. If LCM-X can't
+  see who asks, it also counts as not the person.
+
+Outside the computer a session counts only if every message LCM-X stored of it was said in this conversation, Hermes'
+database says that it began in this app, and the same holds for the sessions it goes on from or was copied from. The
+summaries of a day count only if that holds for all messages behind them; otherwise the day's own messages stand there.
+What is not certain is left out, and the note says so. This also goes for the last finished session of the running
+chat: after a chat was handed over from the computer into a group and `/new` was sent there, the group no longer sees
+the summaries of the time at the computer. In the moved chat itself nothing changes. Ready day texts of other sessions
+are used only at the computer. The note ends with one fixed sentence on what the answer covers and gives no hint of
+any other chat, so a day in `empty_ranges`, and `coverage`, speak only of this conversation.
 
 A local chat that also holds messages from a messenger or another app, at whatever time, is only counted, because its
 summaries can cover both. The same goes for a chat that goes on from such a chat, and for a `/branch` whose first chat was
@@ -913,6 +923,10 @@ Known limits:
 - A few turns of the person get the answer without other chats: one that Hermes resumes after a restart, and hidden turns of
   Desktop (goals, preview). A `/branch` of a chat that Hermes keeps as `oneshot` (`hermes chat -q` without a terminal) or `tool` is
   only counted.
+- If a chat was moved within one app (say, from a direct chat into a group) before LCM-X stored anything of it, nothing
+  tells LCM-X of the move: Hermes only keeps the app a session began in. Its history then counts as said in the new place.
+- Hermes keeps the place where a session began since September 2026. Older sessions lack it and are left out. If such an
+  older chat was moved and compacted after that, before LCM-X stored anything of it, Hermes writes down the new place.
 
 ```json
 {"period": "today"}

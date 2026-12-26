@@ -29,7 +29,7 @@ def test_recent_facade_response_bytes(
     timestamp = day.timestamp()
     messages, dag, rollups = MessageStore(path), SummaryDAG(path), RollupStore(path)
     engine = SimpleNamespace(current_session_id="current", _dag=dag,
-                             _config=SimpleNamespace(temporal_rollups_enabled=True))
+                             _config=SimpleNamespace(temporal_rollups_enabled=True, recent_other_chats=False))
     with messages.connection:
         source = messages.connection.execute(
             "INSERT INTO messages(session_id, role, timestamp) VALUES ('current', 'user', ?)",
