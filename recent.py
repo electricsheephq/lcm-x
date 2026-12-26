@@ -1930,6 +1930,7 @@ _NOTE_ROOM, _CHAT_ROOM, _LEAST_ROOM = 800, 800, 2000  # Characters.
 class _OtherChats:
     def __init__(self, search):
         self.search, self.cut, self.chats, self.unclear, self.days, self.elsewhere = search, False, [], [], set(), set()
+        self.unread = False
 
 
 @dataclass
@@ -1949,7 +1950,14 @@ def _is_local(conversation, platform):
 def _person_asks(session):
     """Whether the running turn is the person's own. The platform only says where the agent runs. Hermes' agent object, which stands
     on the stack of every call it makes, knows what started its turn and who wrote it: the person has no author or the id that the
-    agent was made for. A turn that Hermes starts by itself carries that id too, but a display kind as well. A no when that can't be found."""
+    agent was made for. A turn that Hermes' gateway starts by itself carries that id too, but a display kind as well, and one that an
+    agent starts with `hermes chat -q` has a mark of its own. A no when that can't be found."""
+    try:
+        from gateway.session_finite import hermes_launched_turn
+        if hermes_launched_turn():
+            return False
+    except ImportError:  # Every Hermes that LCM-X supports has it.
+        return False
     frame = sys._getframe()
     while frame is not None:
         for name in ("agent", "self"):
@@ -2013,23 +2021,28 @@ def _session_rows(conn, session, later, lo, hi, event, day):
 
 def _branch_parents(conn, engine, sessions):
     """{branch: (the chat it was copied from, every session that one goes back to, whether Hermes held one of them elsewhere)} for
-    Hermes' /branch, from Hermes' own database. LCM-X may never have stored the first chat. Empty when that can't be read."""
-    branches, look = {}, _tools._expand_tools._branch_step
+    Hermes' /branch, from Hermes' own database, and the sessions looked up there before half of the time that is left was over.
+    LCM-X may never have stored the first chat, nor the branch before Hermes compacted it: then the next session carries its
+    marker. Of a session that wasn't looked up, nobody can tell whether it is a branch."""
+    branches, known, look = {}, set(), _tools._expand_tools._branch_step
+    conn = _RecentDayQueries(conn.conn, conn.deadline - max(0, conn.deadline - monotonic()) / 2)
     try:
         with closing(sqlite3.connect(engine._state_db_path().resolve().as_uri() + "?mode=ro", uri=True, timeout=0.05)) as host:
             for session in sessions:
-                step, origin, away = look(host, [session]), {}, False
+                conn.check_deadline()
+                step, origin, away = look(host, [session], True), {}, False
                 parent = step and step[1]
                 while step and step[1] not in origin:
                     away = away or not _is_local("", step[2])
                     chain = _snapshot_raw_sessions(conn, [step[1]], engine)[0]
                     origin.update(dict.fromkeys(chain))
-                    step = look(host, chain)
+                    step = look(host, chain, True)
                 if parent:
                     branches[session] = parent, origin, away
-        return branches
+                known.add(session)
     except Exception:
-        return {}
+        logger.debug("LCM recent could not look up every chat in Hermes' database", exc_info=True)
+    return branches, known
 
 
 def _first_own_message(conn, engine, session, parent):
@@ -2066,14 +2079,15 @@ def _read_other_chats(conn, engine, window, now, family, enabled, event_time_dat
             chats.setdefault(found[heads[session]][1] or heads[session], []).append(session)
         elsewhere = {heads.get(session) for session in others.elsewhere}
         running = {scope, *_snapshot_raw_sessions(conn, family[:1], engine)[0]}
-        branches = _branch_parents(conn, engine, list(heads))
+        branches, known = _branch_parents(conn, engine, sorted(heads, key=lambda session: heads[session] in elsewhere))
+        unread = {heads[session] for session in heads if session not in known}
         origins = {}  # What a chat goes back to can stand in its summaries, also from before the window.
         for session, (_, origin, away) in branches.items():
             origins.setdefault(heads[session], []).extend(origin)
             if away or not others.elsewhere.isdisjoint(origin):
                 elsewhere.add(heads[session])
         for sessions in chats.values():
-            parts, unclear = {}, False
+            parts, unclear, unchecked = {}, False, False
             for session in sessions:
                 if session in running or session.startswith(_HELPER_IDS) or _optional_select(
                     conn, "SELECT 1 FROM session_lineage WHERE child_session_id = ? AND child_role IS NOT 'fork'", (session,)):
@@ -2090,6 +2104,7 @@ def _read_other_chats(conn, engine, window, now, family, enabled, event_time_dat
                     rows = [row for row in rows if row[1] >= own]
                 if rows:
                     unclear |= heads[session] in elsewhere or not all(_is_local(*name) for name in names)
+                    unchecked |= heads[session] in unread
                     if others.cut and not unclear:  # The search didn't come to every session.
                         unclear = not all(_is_local(*name) for name in conn.rows(
                             "SELECT DISTINCT conversation_id, ifnull(nullif(source, ''), 'cli') FROM json_each(?) CROSS JOIN messages "
@@ -2098,8 +2113,9 @@ def _read_other_chats(conn, engine, window, now, family, enabled, event_time_dat
                     parts.setdefault(heads[session], []).extend(rows)
             rows = [row for part in parts.values() for row in part]
             others.days |= {row[7] for row in rows}
-            if unclear:
+            if unclear or unchecked:
                 others.unclear.append(len(rows))
+                others.unread |= not unclear
             elif rows:
                 others.chats.append(_OtherChat(_chat_entry(rows)))
                 if len(others.chats) <= _TEXT_CHATS:
@@ -2130,7 +2146,7 @@ def _chat_entry(rows):
 
 def _read_chat_text(conn, chat, parts, window, now, family, enabled, event_time_dates, sections):
     """Day by day: day texts or summaries, then the messages they do not cover."""
-    calendar, summaries, known = window.calendar, {}, set()
+    calendar, summaries, known, shown = window.calendar, {}, set(), set()
     for rows in parts:
         covering, reads = list(dict.fromkeys(row[0] for row in rows)), []
         for day in sorted({row[7] for row in rows}, reverse=True):
@@ -2151,9 +2167,13 @@ def _read_chat_text(conn, chat, parts, window, now, family, enabled, event_time_
             known |= {(day, store_id) for store_id in words}
             if read.sources.nodes or any(row[1] in words for row in rows):
                 chat.entry["in_sections"] = True
-        for section in _compose_sections(reads, window, covering[0]):
-            for text in section.parts:
-                summaries.setdefault(text, (calendar.day(section.start), 0, text))
+        for read in reads:  # A summary of several days stands once, under the newest. Two days can also have the same words.
+            for section in _compose_sections([read], window, covering[0]):
+                day = calendar.day(section.start)
+                for text, node in zip(section.parts, [day] if read.rollup else section.nodes):
+                    if node not in shown:
+                        summaries.setdefault((day, text), (day, 0, text))
+                    shown.add(node)
     fresh = sorted((row for rows in parts for row in rows if row[6] and (row[7], row[1]) not in known), key=lambda row: (row[5], row[1]))
     chat.left_out, fresh = max(0, len(fresh) - _TEXT_MESSAGES), fresh[-_TEXT_MESSAGES:]
     texts = dict(conn.execute("SELECT store_id, CASE WHEN content GLOB '[[]*' THEN content ELSE substr(content, 1, ?) END "
@@ -2222,7 +2242,8 @@ def _other_chats_note(others, listed):
     if named:
         note += f" {named} without content: call the tool in load_rest to read {'it' if named == 1 else 'them'}."
     if others.unclear:
-        note += (f" Not listed: {_count_chats(others.unclear)} from messengers or other apps. The store does not say whose "
+        note += (f" Not listed: {_count_chats(others.unclear)} from messengers or other apps"
+                 f"{', or not checked for words from there' * others.unread}. The store does not say whose "
                  f"{'it is' if len(others.unclear) == 1 else 'they are'}." + others.search)
     if others.cut:
         note += " Not everything was looked at: ask once more, or for fewer days."
@@ -2231,14 +2252,14 @@ def _other_chats_note(others, listed):
 
 def _others_need(others):
     """How many characters of the answer the other chats would fill."""
-    if others is None:
+    if others is None or not (others.chats or others.unclear or others.cut):
         return 0
     chats = sum(len(_encode_recent(chat.entry)) + 2 + (_text_cost(chat.items) + 100 if chat.items else 0) for chat in others.chats)
     return chats + (_NOTE_ROOM if chats else len(_encode_recent(_other_chats_note(others, 0))) + 100)
 
 
 def _add_other_chats(payload, others):
-    """Put the other chats into the room that the running chat's part leaves. That part keeps every character."""
+    """Put the other chats into the room that the running chat's part leaves. That part is not shortened for them."""
     if others is None or not (others.chats or others.unclear or others.cut):
         return payload
     result, entries = json.loads(payload), []

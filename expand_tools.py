@@ -59,8 +59,9 @@ def _branch_origins(engine: Any) -> list[tuple[list[str], int | None]] | None:
         return None
 
 
-def _branch_step(host: sqlite3.Connection, ids: list[str]) -> tuple[str, str, str] | None:
-    """The branch among ``ids`` (one chat, newest session first), the session it was copied from and that one's platform."""
+def _branch_step(host: sqlite3.Connection, ids: list[str], carried: bool = False) -> tuple[str, str, str] | None:
+    """The branch among ``ids`` (one chat, newest session first), the session it was copied from and that one's platform.
+    With ``carried`` also a session that only carries the marker of the one before it."""
     for sid in ids:
         row = host.execute("SELECT parent_session_id, model_config FROM sessions WHERE id = ?", (sid,)).fetchone()
         try:
@@ -69,7 +70,7 @@ def _branch_step(host: sqlite3.Connection, ids: list[str]) -> tuple[str, str, st
             continue
         parent = config.get("_branched_from") if isinstance(config, dict) else None
         # A session that goes on after a compaction can carry the marker of the one before it.
-        if parent and isinstance(parent, str) and row[0] in (None, "", parent):
+        if parent and isinstance(parent, str) and (carried or row[0] in (None, "", parent)):
             source = host.execute("SELECT source FROM sessions WHERE id = ?", (parent,)).fetchone()
             return sid, parent, str(source[0] or "") if source else ""
     return None

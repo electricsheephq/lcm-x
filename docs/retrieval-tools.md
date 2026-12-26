@@ -862,7 +862,9 @@ Both set `content_truncated`. A chat without `content` has nothing but tool resu
 `in_sections` means that the running chat's `sections` hold summaries or words of this chat, because it is that chat's
 last finished session; they are not repeated. Days that are not in `sections` stand in `content`.
 
-All of it shares the 20,000 characters. The summaries and day texts of the running chat keep every character. What
+All of it shares the 20,000 characters. The summaries and day texts of the running chat have the room of before.
+(One exception: when they fill the answer, a day that only another chat has splits a range in `empty_ranges` in two, which can
+cost them a few characters.) What
 they leave goes half to that chat's own `messages` and half to the other chats, at least 2,000 characters if there are
 so many; each side also gets what the other does not need. Both reads share one time limit, and the running chat is
 read first. If less than about 800 are left, the note says only that they did not fit; an answer that is full to the
@@ -879,11 +881,12 @@ Whose chats count:
   the running chat and its last finished session, as before, and a day in `empty_ranges` says nothing about other chats.
 - Asked at the computer, but not by the person: none, as anywhere else. That is a turn that another agent wrote (Hermes puts
   such a question into a Desktop chat), a turn that Hermes starts by itself (a result that wakes the chat, a message sent with
-  `hermes peer dm`) and a kanban worker. If LCM-X can't see who asks, it also counts as not the person.
+  `hermes peer dm`), a chat that an agent starts with `hermes chat -q` and a kanban worker. If LCM-X can't see who asks, it also counts as not the person.
 
 A local chat that also holds messages from a messenger or another app, at whatever time, is only counted, because its
 summaries can cover both. The same goes for a chat that goes on from such a chat, and for a `/branch` whose first chat was
-elsewhere or is no longer in Hermes' database.
+elsewhere or is no longer in Hermes' database. If that database can't be read, or not in time, the chats it was not asked about
+are only counted, too.
 
 Scheduled jobs, subagents, webhooks, batch runs, `/background` runs, the preview helper of Desktop and sessions on the
 ignore or stateless lists never count.
@@ -892,16 +895,22 @@ Known limits:
 
 - A Desktop chat sees the chats of its own profile and those stored without a profile (older command-line chats, editor
   sessions). A command-line chat has no profile in its id, so it sees the chats of every profile that shares the store.
+- Profiles that share one store are not reliably kept apart: the chats of two of them can have the same profile in their ids.
 - After a profile is renamed, a Desktop chat does not see the chats under the old name.
 - A scheduled run, a kanban worker, or a run started with `--source tool`, that carries a local platform is listed as a
   local chat.
 - A message that was stored after its day stands under the day on which it was said. It can come a second time in the
   summary or day text of the next day. A message that was stored twice can stand there twice.
-- What `/branch` copied is found through Hermes' database. If that can't be read, copies count twice, and the copied words
-  of a group chat count as local. A branch's own summary of copied words can repeat what the first chat says.
+- A `/branch` is known by its marker in Hermes' database. If Hermes has deleted the branch itself, nothing tells that it was one:
+  copies count twice, and the copied words of a group chat count as local. A branch's own summary of copied words can repeat
+  what the first chat says.
+- A day on which only a chat from a messenger or another app has messages is not in `empty_ranges` either.
 - A summary that `/new` carries over from a chat elsewhere that LCM-X never stored counts as local.
 - The answer stays in the record of the chat that asked, so whoever writes or reads there later can get those words.
-- An agent that starts `hermes chat -q` in its terminal looks like the person.
+- An agent that takes Hermes' mark off before it starts `hermes chat -q` in its terminal, or types into an open chat, looks like
+  the person.
+- A few turns of the person get the answer without other chats: one that Hermes resumes after a restart, and hidden turns of
+  Desktop (goals, preview). A `/branch` of a chat that was started with `hermes chat -q` or `--source tool` is only counted.
 
 ```json
 {"period": "today"}

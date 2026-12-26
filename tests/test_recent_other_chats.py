@@ -3,6 +3,7 @@
 import json
 import re
 import sqlite3
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -31,6 +32,14 @@ class Chats:
         self.path = path
         self.config = LCMConfig(database_path=str(path / "lcm.db"), embeddings_enabled=False, **config)
         self.engine = LCMEngine(config=self.config, hermes_home=str(path))
+        with sqlite3.connect(path / "state.db") as host:
+            host.execute("CREATE TABLE IF NOT EXISTS sessions "
+                         "(id TEXT PRIMARY KEY, parent_session_id TEXT, source TEXT, created_source TEXT, model_config TEXT)")
+
+    def hermes(self, *rows):
+        """(id, parent, source, model_config) as Hermes keeps them."""
+        with sqlite3.connect(self.path / "state.db") as host:
+            host.executemany("INSERT INTO sessions (id, parent_session_id, source, model_config) VALUES (?, ?, ?, ?)", rows)
 
     def say(self, session, *texts, key=None, platform="cli", sender=None, at=NOON, stored=None, roles=("user", "assistant")):
         ids = []
@@ -67,6 +76,16 @@ class Chats:
         answer = self.call(self.agent(**turn or {}), period, **args)
         assert len(answer) <= tools._LCM_RECENT_MAX_RESPONSE_CHARS
         return json.loads(answer)
+
+
+def _launched(monkeypatch, mark):
+    """What the running turn is to Hermes' gateway (gateway/session_finite.py): True if an agent started it with `hermes chat -q`."""
+    monkeypatch.setitem(sys.modules, "gateway.session_finite", mark if mark is None else SimpleNamespace(hermes_launched_turn=lambda: mark))
+
+
+@pytest.fixture(autouse=True)
+def hermes(monkeypatch):
+    _launched(monkeypatch, False)
 
 
 @pytest.fixture
@@ -274,6 +293,19 @@ def test_a_turn_that_hermes_starts_or_somebody_else_writes_does_not_see_the_othe
     _as_before(chats, lambda: json.dumps(chats.ask(turn=turn)))
 
 
+@pytest.mark.parametrize("mark", [True, None])
+def test_a_chat_that_an_agent_starts_does_not_see_the_others(chats, monkeypatch, mark):
+    """The agent of a group runs `hermes chat -q` in its terminal and answers in the group. None: a Hermes without that mark."""
+    chats.say("desk", "ownersecret")
+    chats.start()
+
+    def ask():
+        with monkeypatch.context() as patch:
+            _launched(patch, mark)
+            return json.dumps(chats.ask())
+    _as_before(chats, ask)
+
+
 def test_a_kanban_worker_does_not_see_the_others(chats, monkeypatch):
     chats.say("desk", "ownersecret")
     chats.start("card")
@@ -358,10 +390,7 @@ def test_a_local_chat_that_was_a_group_at_another_time_is_only_counted(tmp_path,
     if group == "in the session it goes on from":
         chats.engine._store.write_metadata_json(["rotation_predecessor_session:mixed"], json.dumps("first"))
     elif linked:
-        with sqlite3.connect(tmp_path / "state.db") as host:
-            host.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, parent_session_id TEXT, source TEXT, model_config TEXT)")
-            host.executemany("INSERT INTO sessions VALUES (?, ?, 'desktop', ?)", [
-                ("first", None, None), ("mixed", "first", json.dumps({"_branched_from": "first"}))])
+        chats.hermes(("first", None, "desktop", None), ("mixed", "first", "desktop", json.dumps({"_branched_from": "first"})))
     chats.say("plain", "plainword")
     chats.start(**{**WINDOW, "key": "agent:main:local:dm:w2"})
     if cut:  # The search for the chats ran out of time and says so; it did not see the group.
@@ -377,7 +406,8 @@ def test_a_local_chat_that_was_a_group_at_another_time_is_only_counted(tmp_path,
     assert _sessions(answer) == ["plain"] and "Not listed: 1 other chat (2 messages)" in answer["other_chats_note"]
 
 
-@pytest.mark.parametrize("way", ["a branch", "a branch of a branch", "a compaction after the branch", "a first chat that Hermes deleted"])
+@pytest.mark.parametrize("way", ["a branch", "a branch of a branch", "a compaction after the branch", "a compaction that was not stored",
+                                 "a branch of such a chat", "a first chat that Hermes deleted"])
 def test_a_branch_of_a_group_that_was_never_stored_is_only_counted(chats, way):
     """The group is older than LCM-X or ignored. Only Hermes' database says where the copied words were said."""
     chats.engine._store._ensure_identity_anchor_schema()
@@ -391,17 +421,63 @@ def test_a_branch_of_a_group_that_was_never_stored_is_only_counted(chats, way):
         last = "goes on"
         rows.append(("goes on", "branch", "cli", None))
         chats.engine._store.write_metadata_json(["rotation_predecessor_session:goes on"], json.dumps("branch"))
+    elif way in ("a compaction that was not stored", "a branch of such a chat"):  # Hermes hands the marker on.
+        last = "goes on"
+        rows.append(("goes on", "branch", "cli", json.dumps({"_branched_from": "group"})))
+        if way == "a branch of such a chat":
+            last = "second"
+            rows.append(("second", "goes on", "cli", json.dumps({"_branched_from": "goes on"})))
     elif way == "a first chat that Hermes deleted":
         del rows[0]
-    with sqlite3.connect(chats.path / "state.db") as host:
-        host.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, parent_session_id TEXT, source TEXT, model_config TEXT)")
-        host.executemany("INSERT INTO sessions VALUES (?, ?, ?, ?)", rows)
+    chats.hermes(*rows)
     chats.say(last, "GROUPWORD that the branch copied", "x")
     chats.say("fork", "deskword")
     chats.start()
     _never(chats, "GROUPWORD", f"\"{last}\"")
     answer = chats.ask()
     assert _sessions(answer) == ["fork"] and "Not listed: 1 other chat (2 messages)" in answer["other_chats_note"]
+
+
+@pytest.mark.parametrize("database", ["none", "unreadable", "no table", "locked"])
+def test_without_hermes_database_the_others_are_only_counted(chats, database):
+    """Each of them could be a branch of a group."""
+    chats.say("desk", "deskword", "deskanswer")
+    chats.say("phone", "phoneword", platform="telegram")
+    chats.start()
+    assert _sessions(chats.ask()) == ["desk"]
+    state, lock = chats.path / "state.db", None
+    if database == "locked":
+        lock = sqlite3.connect(state, isolation_level=None)
+        lock.execute("BEGIN EXCLUSIVE")
+    else:
+        state.unlink()
+    if database == "unreadable":
+        state.write_bytes(b"not a database, " * 64)
+    elif database == "no table":
+        sqlite3.connect(state).execute("CREATE TABLE other (id)")
+    _never(chats, "deskword", "\"desk\"")
+    answer = chats.ask()
+    assert "Not listed: 2 other chats (3 messages) from messengers or other apps, or not checked for words from there." in answer["other_chats_note"]
+    assert answer["coverage"] == "incomplete" and "other_chats" not in answer
+    if lock:
+        lock.close()
+
+
+def test_the_look_into_hermes_database_ends_with_its_share_of_the_time(chats, monkeypatch):
+    clock, look = [0.0], tools._expand_tools._branch_step
+
+    def slow(*args):
+        clock[0] += 0.02
+        return look(*args)
+    for n in range(20):
+        chats.say(f"old{n}", f"heronword{n}", at=NOON - timedelta(minutes=10 * n))
+        chats.say(f"phone{n}", "phoneword", at=NOON + timedelta(minutes=10), platform="telegram")  # Newer, but looked up last.
+    chats.start()
+    monkeypatch.setattr(recent, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(tools._expand_tools, "_branch_step", slow)
+    answer = chats.ask()
+    assert clock[0] <= 0.28 and _sessions(answer)[0] == "old0" and "heronword12" in json.dumps(answer) and "heronword13" not in json.dumps(answer)
+    assert "Not listed: 27 other chats (27 messages)" in answer["other_chats_note"] and "not checked" in answer["other_chats_note"]
 
 
 @pytest.mark.parametrize("other", [
@@ -717,6 +793,41 @@ def test_a_text_of_several_days_says_which_day(chats):
     assert "[" + days[0] not in json.dumps(chats.ask()["other_chats"])
 
 
+def test_two_days_with_the_same_summary_both_stand_and_one_of_two_days_stands_once(chats):
+    for back in (0, 1):
+        at = NOON - timedelta(days=back)
+        chats.summary("same", "Nothing new.", chats.say("same", "a", "b", at=at), at=at)
+    first, last = (chats.say("long", word, at=NOON - timedelta(days=back))[0] for back, word in ((1, "c"), (0, "d")))
+    chats.engine._dag.add_node(SummaryNode(
+        session_id="long", summary="Two days of work.", source_ids=[first, last], source_type="messages", depth=0, token_count=9,
+        source_token_count=90, created_at=NOON.timestamp(), earliest_at=NOON.timestamp() - 86400, latest_at=NOON.timestamp()))
+    chats.start()
+    days = [(NOON - timedelta(days=back)).date().isoformat() for back in (0, 1)]
+    texts = {chat["load_rest"][0]["session_id"]: chat["content"] for chat in chats.ask("7d")["other_chats"]}
+    assert texts["same"] == f"[{days[1]}]\nNothing new.\n[{days[0]}]\nNothing new." and texts["long"].count("Two days of work.") == 1
+
+
+def test_the_last_hours_over_midnight_keep_their_days_apart(tmp_path):
+    ahead = 3 - datetime.now(timezone.utc).hour  # Where it is three in the morning now.
+    ahead += 24 * (ahead < -12)
+    zone = f"Etc/GMT{-ahead:+d}"
+    chats = Chats(tmp_path, local_days=True, summary_time_zone=zone)
+    midnight = datetime.now(ZoneInfo(zone)).replace(hour=0, minute=0, second=0, microsecond=0)
+    for at, text in ((midnight - timedelta(hours=1), "Late in the evening."), (midnight + timedelta(hours=1), "After midnight.")):
+        chats.summary("old", text, chats.say("old", "a", "b", at=at), at=at)
+    chats.say("old", "nightword", at=midnight + timedelta(hours=2))
+    chats.start()
+    lines = chats.ask("last 6h")["other_chats"][0]["content"].split("\n")
+    assert lines[:4] == [f"[{(midnight - timedelta(hours=1)).date()}]", "Late in the evening.", f"[{midnight.date()}]", "After midnight."]
+    assert len(lines) == 5 and lines[4].endswith("nightword")
+
+
+def test_without_other_chats_the_running_chat_has_all_the_room(chats, monkeypatch):
+    chats.say("new", *LONG)
+    chats.start()
+    assert chats.ask() == _alone(chats, monkeypatch)
+
+
 def test_tool_results_are_counted_and_a_chat_of_nothing_else_is_not_called_whole(chats):
     chats.say("job", "{}", "{}", "{}", roles=("tool",))
     chats.say("mixed", "heron", "done", "{}", roles=("user", "assistant", "tool"), at=NOON - timedelta(hours=1))
@@ -890,11 +1001,8 @@ def test_what_a_branch_copied_counts_once_on_the_day_it_was_said(chats, who):
     now = datetime.now(timezone.utc)
     if now.hour == 0 and now.minute < 10:
         pytest.skip("the branch would be made yesterday")
-    with sqlite3.connect(chats.path / "state.db") as host:
-        host.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, parent_session_id TEXT, source TEXT, model_config TEXT)")
-        source = who.get("platform", "cli")
-        host.executemany("INSERT INTO sessions VALUES (?, ?, ?, ?)", [
-            ("first", None, source, "not json"), ("branch", "first", source, json.dumps({"_branched_from": "first"}))])
+    source = who.get("platform", "cli")
+    chats.hermes(("first", None, source, "not json"), ("branch", "first", source, json.dumps({"_branched_from": "first"})))
     chats.engine._store._ensure_identity_anchor_schema()
     chats.say("first", "old question", "old answer", **who)
     copied = chats.say("branch", "old question", "old answer", at=NOON, stored=now - timedelta(minutes=8), **who)
