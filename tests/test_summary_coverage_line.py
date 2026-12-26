@@ -603,7 +603,7 @@ def test_merge_with_switches_off_calls_summarizer_like_base(tmp_path, monkeypatc
             depth=1, model=config.summary_model, fallback_models=config.summary_fallback_models,
             reasoning_effort=config.summary_reasoning_effort, l2_budget_ratio=config.l2_budget_ratio,
             l3_truncate_tokens=config.l3_truncate_tokens, focus_topic="", custom_instructions=config.custom_instructions,
-            prompt_version=1, verbatim_small_source=True, circuit_breaker=instance._summary_circuit_breaker,
+            prompt_version=1, verbatim_small_source=True, parts=2, circuit_breaker=instance._summary_circuit_breaker,
             spend_guard=instance._summary_spend_guard, timeout=config.summary_timeout_ms / 1000, provenance={},
         )
         assert _nodes(instance)[-1].summary == MERGE
