@@ -333,6 +333,30 @@ def test_no_uncovered_turn_leaves_while_the_chat_is_under_the_window(chat):
     assert references(out) == ["call-0"] and questions(out) == questions(rows)
 
 
+@pytest.mark.parametrize("reconcile", [False, True])
+@pytest.mark.parametrize("sizes", [[8_000, 1_900, 1_900, 1_900, 1_900] * 8 + [1_900] * 14, [8_000] + [1_900] * 39, MIXED],
+                         ids=["at-risk", "not-at-risk", "references-are-enough"])
+def test_a_cursor_that_must_be_reconciled_is_seen_before_the_plan(chat, monkeypatch, sizes, reconcile):
+    """Then not every row of the list is proven to be stored, and the plan has to know that. The lighter list has the same
+    rows, so on its own it leaves the cursor as it was."""
+    engine, seen = chat.engine, []
+    rows = turns(*sizes)
+    engine.ingest(rows)
+    engine._ingest_cursor_needs_reconcile = reconcile
+    cut = LCMEngine._survival_cut
+
+    def watched(self, result, lead, budget, persisted, *args, **kwargs):
+        seen.append(persisted)
+        return cut(self, result, lead, budget, persisted, *args, **kwargs)
+    monkeypatch.setattr(LCMEngine, "_survival_cut", watched)
+    size = engine._survival_measure(rows) + OVERHEAD
+    out = engine._survival_fit(rows, rows, size, **engine._survival_fit_args(rows, size, "noop", False, automatic=True))
+    assert references(out) or len(out) < len(rows)
+    assert set(seen) == ({not reconcile} if sizes is not MIXED else set())
+    if len(out) == len(rows):
+        assert (engine._ingest_cursor, engine._ingest_cursor_needs_reconcile) == (len(rows), reconcile)
+
+
 @pytest.mark.parametrize("case", ["recovery", "exception", "error", "skipped-row"])
 def test_where_the_list_itself_is_in_doubt_it_is_cut_as_before(chat, today, monkeypatch, case):
     """After the provider's own "too long" error, after an exception in the compaction or a summary that could not be

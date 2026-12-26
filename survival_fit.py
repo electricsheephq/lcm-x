@@ -461,8 +461,9 @@ class SurvivalFitMixin:
             return result
         at_risk, plan = exit_fit and window_budget is not None and before > window_budget, None
         doubt = retry or refit_without_omission or after_exception or self._last_compression_status == "error"
-        lighter = result if doubt else self._stub_large_tool_results_for_active_replay(result)
-        if (size := self._survival_measure(lighter)) < before:
+        lighter = result if doubt or not any(isinstance(row, dict) and row.get("role") == "tool" for row in result) else (
+            self._stub_large_tool_results_for_active_replay(result))
+        if any(row is not old for row, old in zip(lighter, result)) and (size := self._survival_measure(lighter)) < before:
             # Before messages leave: the old large tool outputs as references (#671); a cut starts from that list. Never
             # alone at or over the threshold (during a hold no pass would come back to it), nor when they save 5 % or
             # less: Hermes then says it cannot compress further (agent/turn_context.py, compression_made_progress).
