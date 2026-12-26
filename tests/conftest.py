@@ -136,6 +136,17 @@ def fixed_sqlite(monkeypatch):
 
 
 @pytest.fixture
+def no_look_past_late_messages(monkeypatch):
+    """#1162: a pass takes the summarised part out of the list, though a message in it was stored late. Without that look the
+    chat needs the ways behind it, and the tests that ask for this fixture are about those."""
+    from functools import partialmethod
+
+    from hermes_lcm.engine import LCMEngine
+
+    monkeypatch.setattr(LCMEngine, "_committed_replay_drops", partialmethod(LCMEngine._committed_replay_drops, tries=0))
+
+
+@pytest.fixture
 def rollup_clock(monkeypatch):
     from hermes_lcm import rollup_builder, rollup_store
 
