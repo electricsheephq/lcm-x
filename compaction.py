@@ -3602,10 +3602,15 @@ class CompactionMixin:
                 found = (found[0], ids, *found[2:])
         if not found[0] and tries:
             # #1162: a message that was stored late stands before the end of the run, and its row lies behind F. It stays in
-            # the list, and the others are looked at without it. A tool call or result never stays: its partner could go.
+            # the list, and the others are looked at without it. A tool group stays whole: a call or a result alone is lost.
             last = next((i for i in range(len(working) - 1, head[1], -1) if mapped[i] <= frontier), 0)
-            rest = [i for i, store_id in enumerate(mapped) if not (head[1] <= i < last and store_id > frontier)
-                    or working[i].get("role") == "tool" or working[i].get("tool_calls")]
+            late = {i for i in range(head[1], last) if mapped[i] > frontier}
+            for i in sorted(late):
+                call = next((at for at in range(i, head[1] - 1, -1) if working[at].get("role") != "tool"), i)
+                while working[call].get("tool_calls") and i + 1 < len(working) and working[i + 1].get("role") == "tool":
+                    i += 1
+                late.update(range(call, i + 1))
+            rest = [i for i in range(len(working)) if i not in late]
             if len(rest) < len(working):
                 again = self._committed_replay_drops([working[i] for i in rest], start, uid_first=uid_first,
                                                      exclude_store_ids=exclude_store_ids, tries=tries - 1)
@@ -3678,7 +3683,8 @@ class CompactionMixin:
             refused_replay = has_joined_reply and self._latest_compaction_was_refused()
         # #3802: the row right behind F can be one that left the list. That every later message has its own row proves as much.
         if end == len(working) or any(ids.get(id(message), 0) <= frontier for message in working[end:]):
-            keep = end  # rows that a summary covers can stand behind the result, too: the pass has to get to them
+            if keep < end:  # rows that a summary covers stand behind the result, too: they are found without the tool group
+                return [], ids, 0, 0
             after = self._store.get_session_messages_after(self._session_id, frontier, limit=1)
             if [int(row["store_id"]) for row in after] != ([ids[id(working[end])]] if end < len(working) else []):
                 return [], ids, 0, 0

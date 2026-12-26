@@ -267,6 +267,21 @@ def test_a_missing_row_that_no_summary_holds_stops_it(chat):
     assert not chat.missing()
 
 
+@pytest.mark.parametrize("places", [(9, 5), (5, 9), (9, 5, 1)])
+def test_several_messages_that_were_stored_late(chat, places):
+    """#1162: each one hides those behind it, so one look without a late message is not enough."""
+    chat = chat()
+    while not chat.engine.should_compress(chat.size + 20_000):
+        chat.turn()
+    for at in places:
+        chat.stored_late(at)
+    late = {n for row in chat.rows if row["content"] in {sent["content"] for sent in chat.sent[-len(places):]} for n in _numbers(row["content"])}
+    chat.dropped_compaction("stop")
+    before, after, reason = chat.go_on()
+    assert after < before * 0.7, reason
+    assert {n for text in chat.missing() for n in _numbers(text)} <= late
+
+
 def test_a_listed_row_that_no_summary_holds_stays_in_the_list(chat):
     chat = chat()
     chat.take_back("undo")

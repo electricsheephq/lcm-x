@@ -367,6 +367,12 @@ def test_a_tool_row_that_was_stored_late_keeps_its_partner(chat, what, restart, 
     if route == "refused":
         monkeypatch.setattr(chat.engine, "_summary_route_available", lambda: False)
     chat.go_on()
+    if route == "works":  # a summary reads the late row at once, a later one records it
+        assert LATE in [row["content"] for row in chat.rows] or any(908 in call for call in chat.paid)
+        while not chat.engine.should_compress(chat.size):
+            chat.say("assistant")
+            chat.say("user")
+        chat.go_on()
     _nothing_lost(chat)
 
 
