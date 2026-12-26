@@ -243,12 +243,12 @@ def later(clock):
     return move
 
 
-def _all_its_calls(sweep, provider, **settings):
+def _all_its_calls(sweep, provider, told=35_000, **settings):
     """What a chat at 60 % prepares when the calls don't run out."""
     engine, asked = sweep(leaves=64, **{**ON, **settings}), []
     provider.result = lambda prompt: asked.append(prompt) or SUMMARY
     view = _chat(engine, 0.6)
-    _turn_end(engine, view, tokens_now=35_000)
+    _turn_end(engine, view, tokens_now=told)
     state = leaf_prep.status()
     engine.shutdown()
     return sorted(asked), (state["cached_leaves"], state["cached_merges"])
@@ -383,20 +383,38 @@ def test_every_waiting_chat_gets_calls(sweep, provider, later, chats):
             engine.shutdown()
 
 
+@pytest.mark.parametrize("merges", [False, True], ids=["leaves only", "with merges"])
 @pytest.mark.parametrize("backoff", [False, True], ids=["one call left", "in its backoff"])
-def test_calls_that_the_foreground_may_need_only_delay_a_job(sweep, provider, later, backoff):
-    all_asked, all_ready = _all_its_calls(sweep, provider)
-    engine, asked = sweep(leaves=64, **ON), []
+def test_calls_that_the_foreground_may_need_only_delay_a_job(sweep, provider, later, backoff, merges):
+    all_asked, all_ready = _all_its_calls(sweep, provider, told=36_001, background_merge_prep_enabled=merges)
+    engine, asked = sweep(leaves=64, **{**ON, "background_merge_prep_enabled": merges}), []
     provider.result = lambda prompt: asked.append(prompt) or SUMMARY
     guard = engine._summary_spend_guard
     for _ in range(guard.max_calls - (not backoff)):
         assert guard.try_record_call()
-    _turn_end(engine, _chat(engine, 0.6), tokens_now=35_000)
+    _turn_end(engine, _chat(engine, 0.6), tokens_now=36_001)
     if backoff:
         later(guard.backoff_seconds - 100)
     assert not asked and leaf_prep._LEAF_PREP._jobs
     state = later()
     assert sorted(asked) == all_asked and (state["cached_leaves"], state["cached_merges"]) == all_ready
+
+
+def test_merges_wait_for_the_calls_of_the_foreground_too(sweep, provider, later):
+    """All leaves are ready, so nothing but the merges keeps the job."""
+    _, (leaves, merges) = _all_its_calls(sweep, provider)
+    engine = sweep(leaves=leaves, **ON)
+    provider.result = lambda _prompt: SUMMARY
+    _turn_end(engine, _chat(engine, 0.6), tokens_now=35_000)
+    ready, guard = leaf_prep.status()["cached_merges"], engine._summary_spend_guard
+    assert leaf_prep.status()["cached_leaves"] == leaves and ready < merges
+    later(300)
+    for _ in range(guard.max_calls - 1):
+        assert guard.try_record_call()
+    assert later(301)["cached_merges"] == ready
+    for _ in range(3):
+        state = later()
+    assert state["cached_merges"] == merges and not leaf_prep._LEAF_PREP._jobs
 
 
 def test_a_wait_without_an_end_does_not_end_the_worker(sweep, provider):
