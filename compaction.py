@@ -2111,7 +2111,10 @@ class CompactionMixin:
         ``last_store_id`` marks where later rows begin (default: the store tail now).
         """
         try:
-            self._write_compress_commit_proof_payload(proof, self._compress_commit_proof_payload(proof, last_store_id))
+            own_store = self._is_own_home_store(str(self._hermes_home or ""))
+            self._write_compress_commit_proof_payload(
+                proof, self._compress_commit_proof_payload(proof, last_store_id, own_store=own_store),
+            )
             self._compress_commit_reason, self._compress_commit_publication = "ready", "durable"
             if "durable" in proof:
                 proof["durable"] = True
@@ -2120,7 +2123,9 @@ class CompactionMixin:
             self._compress_commit_reason, self._compress_commit_publication = "publication_failed", "local"
             logger.warning("LCM occurrence-proof publication failed; proof not durable", exc_info=True)
 
-    def _compress_commit_proof_payload(self, proof, last_store_id: Optional[int] = None) -> dict:
+    def _compress_commit_proof_payload(
+        self, proof, last_store_id: Optional[int] = None, *, own_store: bool = False,
+    ) -> dict:
         """The durable record of ``proof`` that _persist_compress_commit_proof writes."""
         effective = [_commit_proof_identity_digest(identity) for identity in proof["output_effective"]]
         full = [_commit_proof_identity_digest(identity) for identity in proof["output"]]
@@ -2159,6 +2164,8 @@ class CompactionMixin:
             payload["scaffold_sha256"] = proof.get("output_sha256_v3", full)
         if not effective:
             payload["scaffold_sha256_v4"] = full
+        if own_store:
+            payload["own_store"] = True
         return payload
 
     def _rekey_durable_commit_proof(self, messages) -> None:
@@ -2221,7 +2228,10 @@ class CompactionMixin:
             if not self._is_replayed_context_scaffold_message(m)
         ]
         self._prepare_compress_commit_proof(proof, messages)
-        self._write_compress_commit_proof_payload(proof, self._compress_commit_proof_payload(proof))
+        own_store = self._is_own_home_store(str(self._hermes_home or ""))
+        self._write_compress_commit_proof_payload(
+            proof, self._compress_commit_proof_payload(proof, own_store=own_store),
+        )
         logger.info("LCM durable commit proof re-keyed after an out-of-order store: session=%s rows=%d",
                     self._session_id, len(messages))
 
@@ -2635,6 +2645,11 @@ class CompactionMixin:
             if full_map.get(row_id) in represented:
                 continue
             if (ids := claimed.get(row_id)) and represented.issuperset(ids):
+                continue
+            # A row Hermes joined, stored in parts only, which are its text word for word: every part is a source of the leaf
+            # or of an earlier summary of this session.
+            if (ids := self._host_uid_joined_parts([row]).get(row_id)) and (
+                    not (rest := ids - represented) or rest <= self._dag.covered_leaf_source_ids(self._session_id, sorted(rest))):
                 continue
             if not self._retained_escape_covered_view(row):
                 return False

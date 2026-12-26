@@ -430,6 +430,7 @@ def _condensation_summary_args(nodes, config, focus_topic, *, source=None) -> di
         custom_instructions=config.custom_instructions,
         prompt_version=getattr(config, "summary_prompt_version", 1),
         verbatim_small_source=True,  # #605 F2
+        parts=len(nodes),
         **({"policy_context": policy_context} if policy_context else {}),
     )
 

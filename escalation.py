@@ -1621,9 +1621,15 @@ _V5_L2_CONTRACT = _V4_L2_CONTRACT + (
 )
 
 
+def _parts_line(parts: int) -> str:
+    """Tell the model how many summaries a merge holds; without it some merges told only the first (#3982)."""
+    return (f"\nThe segment holds {parts} earlier summaries, oldest first, separated by ---. Cover every one of them."
+            if parts >= 2 else "")
+
+
 def _build_l1_prompt(text: str, token_budget: int, depth: int,
                      focus_topic: str = "", custom_instructions: str = "",
-                     prompt_version: int = 1, *, policy_context: str = "", prompt_scope: str = "") -> str:
+                     prompt_version: int = 1, *, policy_context: str = "", prompt_scope: str = "", parts: int = 0) -> str:
     """Level 1: preserve details."""
     if prompt_version == 2:
         return _build_l1_prompt_v2(
@@ -1672,12 +1678,12 @@ def _build_l1_prompt(text: str, token_budget: int, depth: int,
 {context_block}{custom_block}
 
 Target ~{token_budget} tokens."""
-    return _surround_stamped_text(text, policy + _SUMMARY_CONTENT_SEPARATOR, untrusted_focus_data)
+    return _surround_stamped_text(text, policy + _parts_line(parts) + _SUMMARY_CONTENT_SEPARATOR, untrusted_focus_data)
 
 
 def _build_l2_prompt(text: str, token_budget: int,
                      focus_topic: str = "", custom_instructions: str = "",
-                     prompt_version: int = 1, *, depth: int = 0, policy_context: str = "") -> str:
+                     prompt_version: int = 1, *, depth: int = 0, policy_context: str = "", parts: int = 0) -> str:
     """Level 2: aggressive bullet points."""
     if prompt_version == 2:
         return _build_l2_prompt_v2(
@@ -1704,7 +1710,7 @@ Keep only: decisions made, files changed, errors hit, current state.
 {merge_rules}Drop all reasoning, alternatives considered, and process detail.
 {contract}End with: "Expand for details about: <what was compressed>"
 {context_block}{custom_block}"""
-    return _surround_stamped_text(text, policy + _SUMMARY_CONTENT_SEPARATOR, untrusted_focus_data)
+    return _surround_stamped_text(text, policy + _parts_line(parts) + _SUMMARY_CONTENT_SEPARATOR, untrusted_focus_data)
 
 
 @lru_cache(maxsize=256)
@@ -1861,6 +1867,7 @@ def summarize_with_escalation(
     one_try: bool = False,
     attempt_outcomes: list | None = None,
     accept_tokens: int = 0,
+    parts: int = 0,
 ) -> tuple[str, int]:
     """Run 3-level escalation. Returns (summary, level_used).
 
@@ -1887,6 +1894,7 @@ def summarize_with_escalation(
     size, unless it is the source word for word. An echo with the closing line a summary needs is accepted.
     Without it the prompts of a rollup name at most half of ``source_tokens`` (#3778). The output limits follow
     ``token_budget`` alone, so asking for less never cuts a reply sooner.
+    ``parts`` is the number of summaries a merge holds (0: no merge). Prompt version 2 doesn't name it.
     """
     verbatim_small_source = verbatim_small_source and not one_try
     prompt_text = text
@@ -1900,7 +1908,7 @@ def summarize_with_escalation(
     whole_if_not_shorter = verbatim_small_source and count_tokens(text) <= 2 * l3_truncate_tokens
     if prompt_version in (4, 5) and prompt_scope == "repair":
         prompt_version = 1
-    context_kwargs = {"policy_context": policy_context} if policy_context else {}
+    context_kwargs = {**({"policy_context": policy_context} if policy_context else {}), **({"parts": parts} if parts else {})}
     rollup_kwargs = {"prompt_scope": "rollup"} if prompt_version in (4, 5) and prompt_scope == "rollup" else {}
     asked = _asked_summary_tokens(token_budget, source_tokens, route_key_prefix, accept_tokens)
 
