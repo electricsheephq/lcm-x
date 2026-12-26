@@ -3261,7 +3261,7 @@ class ReconcileMixin:
 
     def _durable_proof_home_matches(self, payload: Mapping[str, Any], current_home: str) -> bool:
         """#3925: accept a proof written for ``current_home``, for a link/alias to the same directory,
-        or for this home's own unshared ``<home>/lcm.db`` after the home folder moved or was copied."""
+        or for an unshared own-home ``<home>/lcm.db`` store after the home folder moved or was copied."""
         proof_home = payload.get("hermes_home")
         if proof_home == current_home:
             return True
@@ -3272,7 +3272,7 @@ class ReconcileMixin:
                 return True
         except OSError:
             pass
-        return not payload.get("shared_store") and self._is_own_home_store(current_home)
+        return payload.get("own_store") is True and self._is_own_home_store(current_home)
 
     def _durable_commit_proof_payload(
         self, session_id: str | None = None, *, binding: dict | None = None, reowned: bool = False,
@@ -3325,8 +3325,8 @@ class ReconcileMixin:
             if moved_home:
                 emissions = [
                     {**item, "scope": {**item["scope"], "hermes_home": current_home}}
-                    if item["scope"] == original_binding else item
                     for item in emissions
+                    if item["scope"] == original_binding
                 ]
             payload["emissions"] = emissions
             for key in ("effective_sha256", "scaffold_sha256"):  # this reader's projection digests

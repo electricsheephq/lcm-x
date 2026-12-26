@@ -357,8 +357,9 @@ def test_two_homes_on_owners_store_refuse_each_others_proofs_both_ways(
         assert reader._cursor_from_durable_commit_proof(incoming) is None
 
 
-def test_copied_home_does_not_rebind_foreign_scoped_descriptor(tmp_path, monkeypatch, summaries):
-    """A descriptor whose scope names a third home must stay rejected when adopting a moved-home proof."""
+def test_copied_home_drops_foreign_and_destination_scoped_descriptors(tmp_path, monkeypatch, summaries):
+    """Descriptors whose scope differs from the original proof binding (including a third home or the
+    destination home itself) must be dropped rather than kept or rebound when adopting a moved-home proof."""
     monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "shadow")
     home_a = tmp_path / "home-a"
     home_b = tmp_path / "home-b"
@@ -369,13 +370,80 @@ def test_copied_home_does_not_rebind_foreign_scoped_descriptor(tmp_path, monkeyp
         key = engine._replay_snapshot_metadata_key(_COMPACTION_COMMIT_PROOF_METADATA_PREFIX)
         raw = engine._store.read_metadata_json(key)
         assert raw is not None and raw["emissions"]
-        forged = deepcopy(raw["emissions"][0])
-        forged["scope"]["hermes_home"] = str(tmp_path / "third-home")
-        raw["emissions"].append(forged)
+        original_count = len(raw["emissions"])
+        forged_third = deepcopy(raw["emissions"][0])
+        forged_third["scope"]["hermes_home"] = str(tmp_path / "third-home")
+        forged_third["output_occurrence"]["index"] = 9001
+        forged_dest = deepcopy(raw["emissions"][0])
+        forged_dest["scope"]["hermes_home"] = str(home_b)
+        forged_dest["output_occurrence"]["index"] = 9002
+        raw["emissions"].extend([forged_third, forged_dest])
         engine._store.write_metadata_json([key], json.dumps(raw, sort_keys=True))
 
         loaded = engine._durable_commit_proof_payload()
         assert loaded is not None
         assert loaded["hermes_home"] == str(home_b)
-        assert loaded["emissions"][0]["scope"]["hermes_home"] == str(home_b)
-        assert loaded["emissions"][-1]["scope"]["hermes_home"] == str(tmp_path / "third-home")
+        assert len(loaded["emissions"]) == original_count
+        assert all(item["scope"]["hermes_home"] == str(home_b) for item in loaded["emissions"])
+        assert all(item["output_occurrence"]["index"] not in (9001, 9002) for item in loaded["emissions"])
+
+
+def test_legacy_guest_proof_without_own_store_marker_is_refused_by_owner(tmp_path, monkeypatch, summaries):
+    """A legacy proof written by guest B into A/lcm.db without any ownership marker must be refused by A."""
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "shadow")
+    home_a = tmp_path / "home-a"
+    home_b = tmp_path / "home-b"
+    owner_db = str(home_a / "lcm.db")
+
+    view, _before_count, next_turn = _build_chat(
+        home_b,
+        compactions=1,
+        with_meta=False,
+        database_path=owner_db,
+        allow_shared_database=False,
+    )
+    with _opened(home_b, database_path=owner_db, allow_shared_database=False) as writer:
+        key = writer._replay_snapshot_metadata_key(_COMPACTION_COMMIT_PROOF_METADATA_PREFIX)
+        raw = writer._store.read_metadata_json(key)
+        assert raw is not None and "own_store" not in raw
+        raw.pop("own_store", None)
+        raw.pop("shared_store", None)
+        writer._store.write_metadata_json([key], json.dumps(raw, sort_keys=True))
+
+    incoming = [*deepcopy(view), *_turn(next_turn, with_meta=False)]
+    with _opened(home_a, allow_shared_database=False) as owner:
+        assert owner._durable_commit_proof_payload() is None
+        assert owner._cursor_from_durable_commit_proof(incoming) is None
+
+
+def test_rekeyed_proof_after_moving_only_db_to_other_home_is_refused(tmp_path, monkeypatch, summaries):
+    """If A writes an own-home proof, moves only its DB to B/lcm.db, and rekeys via database_path,
+    the rekeyed proof must not carry own_store and B must refuse it."""
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "shadow")
+    home_a = tmp_path / "home-a"
+    home_b = tmp_path / "home-b"
+    view, _before_count, next_turn = _build_chat(home_a, compactions=1, with_meta=True)
+
+    moved_db = home_b / "lcm.db"
+    _backup_sqlite(home_a / "lcm.db", moved_db)
+
+    with _opened(home_a, database_path=str(moved_db), allow_shared_database=False) as engine_a:
+        key = engine_a._replay_snapshot_metadata_key(_COMPACTION_COMMIT_PROOF_METADATA_PREFIX)
+        before_raw = engine_a._store.read_metadata_json(key)
+        assert before_raw is not None and before_raw.get("own_store") is True
+        engine_a.ingest(deepcopy(view))
+        # Insert an unstamped user row before the tail so an out-of-order ingest triggers proof rekeying.
+        rekey_view = deepcopy(view)
+        rekey_view.insert(-2, {"role": "user", "content": "steer: out-of-order insert before tail"})
+        rekey_view.extend(_turn(next_turn, with_meta=True))
+        engine_a.ingest(deepcopy(rekey_view))
+        after_raw = engine_a._store.read_metadata_json(key)
+        assert after_raw is not None
+        assert after_raw["created_at"] != before_raw["created_at"]
+        assert after_raw["hermes_home"] == str(home_a)
+        assert "own_store" not in after_raw
+
+    incoming = [*deepcopy(rekey_view), *_turn(next_turn + 1, with_meta=True)]
+    with _opened(home_b, allow_shared_database=False) as engine_b:
+        assert engine_b._durable_commit_proof_payload() is None
+        assert engine_b._cursor_from_durable_commit_proof(incoming) is None
