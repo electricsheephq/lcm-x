@@ -586,6 +586,75 @@ def test_a_stopped_turn_behind_a_picture_is_stored(tmp_path, monkeypatch, shown)
         assert stored(engine)[4:] == ([] if shown == "another picture" else [m["content"] for m in stopped])
 
 
+@pytest.mark.parametrize("restart", [False, True], ids=["next turn", "after a restart"])
+@pytest.mark.parametrize("marked", [False, True], ids=["joined", "joined, with Hermes' sign"])
+def test_words_joined_to_a_picture_whose_caption_holds_an_open_item_are_stored(tmp_path, marked, restart):
+    """The caption quotes the heading of a task list and an item without a status. Behind such an item everything counted as
+    the list: the path, the picture and the words Hermes joined to them after a turn that failed."""
+    words = f"explain {_PRESERVED_TODO_CONTEXT_PREFIX}\n- [ ] Check the booking"
+    joined = {**row(3, saved(words, 1) + "\n\nCancel the booking"), **({"_merged_turn_prefix": saved(words, 1)} if marked else {})}
+    with opened(tmp_path) as engine:
+        turn(engine, OPENING, row(3, asked(words, 1)))
+        if not restart:
+            turn(engine, OPENING, joined, ANSWER)
+            assert sum("Cancel the booking" in text for text in stored(engine)) == 1
+    with opened(tmp_path) as engine:
+        turn(engine, OPENING, joined, ANSWER, row(5, "and now?"))
+        assert sum("Cancel the booking" in text for text in stored(engine)) == 1
+    with opened(tmp_path / "plain") as engine:  # without joined words it keeps its one row
+        turn(engine, OPENING, row(3, asked(words, 1)), ANSWER)
+        turn(engine, OPENING, row(3, saved(words, 1)), ANSWER, row(5, "and now?"))
+        assert len(stored(engine)) == 5
+
+
+def test_two_long_pastes_that_name_different_models_stay_two(tmp_path):
+    """Each paste begins like Hermes' note about a changed model, and that is the only difference."""
+    def paste(model):
+        return f"[Note: model was just switched from A to {model}]\n" + "log line\n" * 13_000
+    with opened(tmp_path) as engine:
+        turn(engine, OPENING, row(3, paste("B")), row(4, "ok", "assistant"))
+        assert stored(engine)[2].startswith("[Externalized payload: ")
+    with opened(tmp_path) as engine:
+        turn(engine, OPENING, row(5, paste("C")), row(6, "ok", "assistant"), row(7, "thanks"))
+        held = {engine._message_replay_identity(r, stored_row=True)[1][:60] for r in engine._store.get_session_messages("S", limit=50) if r["role"] == "user"}
+        assert sum(text.startswith("[Externalized payload: ") for text in stored(engine)) == 2, held
+
+
+def test_words_joined_to_a_question_behind_an_older_proof_are_stored(tmp_path, monkeypatch, summaries):
+    """The last message of the older version's compaction quotes a mark; the turn failed and Hermes joined the next words."""
+    settings = {**SMALL, "fresh_tail_count": 3}
+    with _older(monkeypatch), opened(tmp_path, **settings) as engine:
+        turn(engine, OPENING, row(3, asked("look", 1)), ANSWER)
+        quote = f"what is {stored(engine)[2]} there?"
+        messages = turn(engine, OPENING, row(3, asked("look", 1)), ANSWER, *TALK, row(15, quote))
+        engine.note_turn_complete()
+        history = engine.compress(messages, current_tokens=engine.threshold_tokens + 1)
+        assert engine._durable_commit_proof_payload() and "quoted_marks" not in engine._durable_commit_proof_payload()
+        assert history[-1]["content"].endswith(quote)
+        before = stored(engine)
+    with opened(tmp_path, **settings) as engine:
+        turn(engine, [*history[:-1], {**history[-1], "content": history[-1]["content"] + "\n\nCancel the booking"}])
+        now = stored(engine)
+        assert sum("Cancel the booking" in text for text in now) == 1 and now[:len(before)] == before and len(now) == len(before) + 1
+    with opened(tmp_path, **settings) as engine:  # the words are not stored again at the next start
+        turn(engine, [*history[:-1], {**history[-1], "content": history[-1]["content"] + "\n\nCancel the booking"}], row(16, "done", "assistant"))
+        assert sum("Cancel the booking" in text for text in stored(engine)) == 1
+
+
+def test_a_stopped_turn_behind_a_picture_with_what_a_memory_added_is_stored(tmp_path, monkeypatch):
+    """Hermes gives the picture's text back without the memory's block."""
+    monkeypatch.setattr(ContextEngine, "on_turn_complete", lambda *a, **k: None, raising=False)
+    parts = asked("look", 1)
+    with_memory = [parts[0], {"type": "text", "text": MEMORY}, parts[1]]
+    shown = _host_media_cut(_host_media_forms(json.dumps(with_memory))[0])
+    assert "memory-context" not in shown
+    with opened(tmp_path) as engine:
+        turn(engine, OPENING, row(3, with_memory), ANSWER)
+        stopped = [row(5, "read the note"), row(6, "reading", "assistant"), row(7, "Operation interrupted", "assistant")]
+        engine.on_turn_complete([*OPENING, row(3, shown), ANSWER, *stopped], interrupted=True)
+        assert stored(engine)[4:] == [m["content"] for m in stopped]
+
+
 @pytest.fixture
 def send_times(monkeypatch):
     """A Hermes that shows the send time in front of a person's text (``gateway.message_timestamps``, off by default)."""

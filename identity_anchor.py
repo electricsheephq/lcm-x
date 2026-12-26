@@ -142,7 +142,7 @@ def _without_send_time(text: str, timestamp) -> str:
 
 def _host_media_shown(stored: str, shown: str, timestamp) -> bool:
     """``shown`` is a saved text of the picture or sound message ``stored``, each with its send time in front or without."""
-    return _without_send_time(shown, timestamp) in _host_media_forms(stored, timestamp)
+    return any(_without_send_time(shown, timestamp) in (form, _host_media_cut(form)) for form in _host_media_forms(stored, timestamp))
 
 
 def _host_media_forms(content: str, timestamp=None) -> list:
@@ -189,6 +189,20 @@ def _host_media_cut(form):
     except Exception:  # no Hermes, or one that does it another way: nothing is known about the cut
         return form
     return cut.strip() or form if isinstance(cut, str) else form
+
+
+def _host_media_uncut(form, raw: str, joined: bool) -> bool:
+    """The texts compared are without what counts as Hermes' task list. Where the heading of one stands in either of them, or
+    Hermes says that it joined messages, they must be equal before that cut too, but for a whole list of Hermes behind the
+    form: behind a quoted heading everything can count as the list, words of the person too."""
+    from .reconcile import _PRESERVED_TODO_CONTEXT_PREFIX, _TODO_CLOSING_LINE
+
+    form = normalize_content_value(form) or ""
+    if not joined and _PRESERVED_TODO_CONTEXT_PREFIX not in form and _PRESERVED_TODO_CONTEXT_PREFIX not in raw:
+        return True
+    behind = raw.strip()[len(form.strip()):]
+    return raw.strip().startswith(form.strip()) and (not behind or not joined and behind.startswith(
+        "\n" + _PRESERVED_TODO_CONTEXT_PREFIX + "\n") and behind.endswith("\n" + _TODO_CLOSING_LINE) and "\n\n" not in behind)
 
 
 def _host_media_grown(stored: str, shown: str, timestamp=None) -> bool:
@@ -1680,14 +1694,16 @@ class IdentityAnchorMixin:
         # In parts also uncut: Hermes adds its task list as one part more, and joins no message of the person to parts.
         raw = normalize_content_value(message.get("content")) or ""
         views, sent = {identity[1], raw} if raw.startswith("[{") else {identity[1]}, _clock(message)
+        uncut, joined = _without_send_time(raw, sent), bool(message.get("_merged_turn_prefix"))
         asked = _proof_user_identity((identity[0], _without_send_time(identity[1], sent), *identity[2:]))
         kept = {"role": "user", "content": redact_sensitive_value(message.get("content"), self._config)}
         for row, forms in rows:
             if row.get("role") != "user" or int(row["store_id"]) in consumed:
                 continue
             shown = {_proof_user_identity(self._message_replay_identity({"role": "user", "content": text}, strip_carrier=False))
-                     for stored in forms for form in _host_media_forms(stored[1], sent) for text in (form, _host_media_cut(form))}
-            if ((asked in shown or not message.get("_merged_turn_prefix") and any(
+                     for stored in forms for form in _host_media_forms(stored[1], sent) for text in (form, _host_media_cut(form))
+                     if _host_media_uncut(text, uncut, joined)}
+            if ((asked in shown or not joined and any(
                     _host_media_grown(stored[1], view, sent) for stored in forms for view in views))
                     and self._identity_anchor_same_uid(message, row)):
                 found = self._message_replay_identity(kept, stored_row=True)

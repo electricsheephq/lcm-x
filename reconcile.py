@@ -1887,8 +1887,8 @@ class ReconcileMixin:
             )
             if payload is not None and isinstance(payload.get("content"), str):
                 content = payload["content"].strip() if strip_payload else payload["content"]
-                if role in ("user", "assistant"):  # without Hermes' additions, like the other side (#3907)
-                    content = _strip_volatile_host_scaffolding(content)
+                if role == "user" and content.startswith("[{") and "\n" not in content:
+                    content = _strip_volatile_host_scaffolding(content)  # parts: Hermes' task list is one of them, as in the list
         tool_calls_identity = self._stable_tool_calls_identity(tool_calls)
         # WHICH TOOL RAN is part of a tool row's identity. A tool result
         # carries no ``tool_calls``, so without the name the only distinguishing
@@ -3666,6 +3666,17 @@ class ReconcileMixin:
             return False
         return payload is not None and "quoted_marks" not in payload
 
+    def _grown_behind_a_quoted_mark(self, message) -> bool:
+        """In the old reading a text that quotes a mark is the file, whatever stands behind the quotation. The text is not the
+        stored row of its time when it is longer than each of them: Hermes joined new words to it."""
+        text = normalize_content_value(message.get("content")) or ""
+        if not _QUOTED_MARKS_AS_FILES.get() or message.get("role") != "user" or not has_embedded_externalized_placeholder(text):
+            return False
+        text, at = self._generated_context_carrier_remainder(message) or text, _clock(message)
+        rows = self._store.find_rows_by_observed_at(
+            str(self._conversation_id or ""), [str(self._session_id), *self._identity_anchor_chain()], [at]) if at is not None else ()
+        return bool(rows) and all(len(str(row.get("content") or "")) < len(text) for row in rows if row.get("role") == "user")
+
     def _walk_durable_commit_proof(
         self, messages, allow_replaced_tail: Optional[list] = None, *, payload, provisional_owners=(),
         emitted_only: bool = False,
@@ -3736,6 +3747,10 @@ class ReconcileMixin:
                 if _has_lossy_redacted_identity(identity):
                     return None
                 digest = _commit_proof_identity_digest(identity)
+                if digest == target[matched] and matched == len(target) - 1 and self._grown_behind_a_quoted_mark(messages[index - 1]):
+                    index -= 1  # as in #535, where the old reading took the question and the words behind it for one file
+                    matched += 1
+                    break
                 if digest != target[matched] and matched == len(target) - 1 and _merge_append_cut(
                     identity, lambda head: _commit_proof_identity_digest(proof_identity(head)) == target[matched]
                 ):
