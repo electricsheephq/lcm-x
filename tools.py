@@ -4780,19 +4780,16 @@ def _recall_index_reach(engine, deadline: float) -> tuple[int, int, int, int] | 
     """Oldest and newest message of the finished part of the local message index, how many lie between them, and all.
 
     Counts on an index of ``messages``, so it stays fast in a big store. Tool results count like every other
-    message. ``None`` when the last pass left no bounds, the read fails or the time is over: then recall keeps to
-    words only.
+    message. ``None`` when the last pass left no bounds, their proof is gone (a vector was deleted since), the read
+    fails or the time is over: then recall keeps to words only.
     """
     from . import command
 
     try:
         with closing(command._embedding_read_connection(engine._store.db_path)) as conn:
+            conn.execute(f"PRAGMA busy_timeout = {max(0, int((deadline - time.monotonic()) * 1000))}")
             conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
-            profile = command._chunk_current_profile(conn)
-            record = json.loads(conn.execute(
-                "SELECT value FROM metadata WHERE key = ?", (f"embedding_catchup:chunk:{profile['identity_hash']}",)
-            ).fetchone()[0])
-            low, high = int(record["indexed_from"]), int(record["indexed_through"])
+            low, high = command._proven_chunk_range(conn, command._chunk_current_profile(conn)["identity_hash"])
             reached, total = conn.execute(
                 "SELECT COUNT(CASE WHEN store_id BETWEEN ? AND ? THEN 1 END), COUNT(*) FROM messages", (low, high),
             ).fetchone()
@@ -6378,7 +6375,8 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                               for entry in fused if fts_arm_index in entry["ranks"]])
         if history_missing:
             chunk = arm_order.index("chunk") if "chunk" in arm_order else -1
-            nearest = sorted((entry for entry in ordered if chunk in entry["ranks"]), key=lambda entry: entry["ranks"][chunk])
+            nearest = sorted((entry for entry in ordered if chunk in entry["ranks"] and arm_weights[chunk] > 0),
+                             key=lambda entry: entry["ranks"][chunk])
             joined = {_hit_identity(entry["hit"]): entry for entry in ordered}
             ordered = words_then_meaning(word_order, window_rows_last(window_rows_last(nearest, window), own), ordered, limit)
             ordered = window_rows_last(window_rows_last(ordered, window), own)

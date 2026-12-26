@@ -1,0 +1,1 @@
+- Fix: while the index for the search by meaning is being built, a locked database no longer holds a `lcm_recall` question up for as long as five seconds, a search by meaning whose weight is 0 gets no places on the page, and a message whose vector was deleted no longer counts as indexed. A summary with a very long run of blanks behind a `<` no longer costs seconds.

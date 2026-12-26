@@ -127,7 +127,9 @@ complete after connectivity returns. A missing/disabled companion and an uncache
 or loading model keep `lcm_recall` on full text, with `degraded=true`, a precise
 reason and actual coverage. An incomplete index is used together with full text,
 also with `degraded=true` and the reason; only a summaries-only request keeps to
-full text until the index of the summaries is complete. Full-text coverage of `none` is not a successful fallback.
+full text until the index of the summaries is complete. Two other cases keep a question
+on full text during the build: `LCM_EMBED_CONTENT_POLICY=full`, which proves no finished part, and a
+question for which counting the finished part fails or takes too long. Full-text coverage of `none` is not a successful fallback.
 `lcm_doctor` reports preparing, unavailable (with the remedy), or model ready
 with separate summary coverage and chunk coverage/backlog. Model ready does not
 mean index ready. Manual `/lcm embed warmup` and `/lcm embed backfill --apply`

@@ -325,9 +325,7 @@ def local_index_note(engine: Any, conn: sqlite3.Connection, chunk_profile: Any) 
         try:
             if "chunk" in waiting:
                 used = ""  # without a proven range in the record lcm_recall keeps to words for every message
-                named = conn.execute("SELECT json_extract(value, '$.indexed_through') FROM metadata WHERE key = ?",
-                                     (f"embedding_catchup:chunk:{chunk_profile['identity_hash']}",)).fetchone()
-                if named and named[0] is not None:
+                if command._proven_chunk_range(conn, chunk_profile["identity_hash"]):
                     used = "; meanwhile lcm_recall finds the others by their words only"
                 done = conn.execute("SELECT COUNT(DISTINCT store_id) FROM lcm_chunk_meta WHERE identity_hash = ?",
                                     (chunk_profile["identity_hash"],)).fetchone()[0]
