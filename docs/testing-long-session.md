@@ -1,7 +1,8 @@
 # Long real-host regression
 
 `tests/test_real_long_session.py` runs 300 seeded turns through the real Hermes
-`AIAgent.run_conversation` loop, with a cold process restart after turn 150.
+`AIAgent.run_conversation` loop, with a cold process restart after turn 200, right
+behind the compaction that the large files of that turn bring.
 The restart uses `SessionDB.get_messages_as_conversation(...,
 repair_alternation=True)`, the reader used by ACP's session restore path.
 The test skips without a prepared host, like the other real-host regressions.
