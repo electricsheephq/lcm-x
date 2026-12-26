@@ -120,7 +120,8 @@ def test_a_day_a_week_and_a_month_ask_as_before(model, kind):
     rollup_builder._summarize_capped(
         text, kind=kind, target_tokens=900, max_tokens=2000, config=LCMConfig(rollup_from_first_level=True),
         summarizer=escalation.summarize_with_escalation, circuit_breaker=None, spend_guard=None)
-    assert _prompts(model)[0] == _level_1(0, 900) + text
+    dated = f'compressed>"\n\n{rollup_builder._FIRST_DATE_POLICY}\n'
+    assert _prompts(model)[0] == _level_1(0, 900).replace('compressed>"\n', dated) + text
 
 
 @pytest.mark.parametrize("version", [1, 5])
