@@ -6,6 +6,7 @@ from datetime import timedelta
 import pytest
 
 from hermes_lcm import day_sources, recent, rollup_builder, tools
+from hermes_lcm.adaptive_retrieval import _extract_search_leads
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.escalation import LargeSummaryInputRejected
 from hermes_lcm.rollup_builder import build_day, build_month, build_week, run_rollup_maintenance
@@ -492,3 +493,161 @@ def test_a_chat_that_changed_its_session(world):
     monday, tuesday = world.day(MONDAY), world.day(TUESDAY)
     assert "Make it six." in monday and "ordered" in monday and "taxi" not in monday
     assert "taxi is booked" in tuesday and "It is warm." in tuesday and "six" not in tuesday
+
+
+# The second round of reviews (#3333).
+
+def busy(world):
+    """A Monday whose first and last hour stand in summaries with Sunday and Tuesday; one of them doesn't fit."""
+    def many(start, tag):
+        return [world.say(start + timedelta(minutes=n), f"{tag}{n} " + "word " * 100) for n in range(40)]
+
+    for start, tag in ((MONDAY - timedelta(minutes=20), "a"), (MONDAY + NINE, "b"), (TUESDAY - timedelta(minutes=20), "c")):
+        world.leaf(*many(start, tag), text=" ".join(f"{tag}{n}" for n in range(40)))
+    world.engine._config.leaf_chunk_tokens = 3000
+
+
+@pytest.mark.parametrize("why", ["no-room", "refused"])
+@pytest.mark.parametrize("built_with", [False, True], ids=["built-off", "built-on"])
+def test_with_the_switch_off_no_message_is_missing(world, monkeypatch, built_with, why):
+    """Nobody names what a text lacks then, so a text holds its shared summaries whole, as before."""
+    config = world.engine._config
+    busy(world)
+    if why == "refused":
+        config.leaf_chunk_tokens = 20_000
+        tell = world.model
+
+        def model(text, **kwargs):
+            if kwargs.get("one_try"):
+                raise LargeSummaryInputRejected("too much")
+            return tell(text)
+
+        world.model = model
+    config.event_time_dates = built_with
+    world.build(MONDAY, week=True)
+    config.event_time_dates = False
+    words = [f"a{n}" for n in range(20, 40)] + [f"b{n}" for n in range(40)] + [f"c{n}" for n in range(20)]
+    asked = []
+    world.engine._schedule_rollup_maintenance = lambda scope, seed=(): asked.append(seed)
+    for period in (label(MONDAY), WEEK):
+        text = world.text(period)
+        assert [word for word in words if f"{word} " not in text and f'{word}"' not in text] == []
+    assert bool(asked) == built_with  # A text made with the switch on lacks what stood beside it.
+    if built_with:
+        world.maintain(MONDAY, monkeypatch=monkeypatch)
+        asked.clear()
+        assert read(world.engine, label(MONDAY))[1]["sections"][0]["kind"] == "rollup" and asked == []
+
+
+@pytest.mark.parametrize("senders, two", [(("anna", "ben"), True), (("anna", "anna"), False), (("anna", None), False), ((None, "ben"), False)],
+                         ids=["two", "one", "copy-unknown", "first-unknown"])
+def test_the_same_word_of_two_people_is_no_copy(world, senders, two):
+    rows = [world.say(day + NINE, "Yes.", MONDAY + NINE) for day in (MONDAY, THURSDAY)]
+    with world.engine._store.connection as conn:
+        conn.executemany("UPDATE messages SET sender_id = ?, sender_source = 'host' WHERE store_id = ?", list(zip(senders, rows)))
+    monday, = world.parts(MONDAY)
+    assert monday["uncovered"]["store_ids"] == (rows[::-1] if two else rows[:1])
+
+
+def test_a_carried_time_proves_no_copy(world):
+    """The first "Yes." only got the time of the question; the second one was sent then."""
+    world.say(MONDAY + NINE, "Shall we?")
+    first = world.say(MONDAY + NINE + timedelta(minutes=20), "Yes.", MONDAY + NINE)
+    with world.engine._store.connection as conn:
+        conn.execute("INSERT INTO message_relations (store_id, kind) VALUES (?, 'carried_stamp')", (first,))
+    second = world.say(THURSDAY + NINE, "Yes.", MONDAY + NINE)
+    assert f"#{second} 09:00 user: Yes." in world.day(MONDAY)
+
+
+def test_a_copy_of_a_row_two_sessions_ago_is_not_listed_beside_it(world):
+    world.engine._store.write_metadata_json([f"rotation_predecessor_session:{CURRENT}"], json.dumps("oldest"))
+    first = world.say(WEDNESDAY + NINE, "Good night.", session="oldest")
+    world.say(THURSDAY + NINE, "Good night.", WEDNESDAY + NINE)
+    wednesday, = world.parts(WEDNESDAY)
+    assert wednesday["uncovered"]["store_ids"] == [first]
+
+
+def test_a_text_of_cut_messages_can_turn_out_wrong_too(world, monkeypatch):
+    ids = [world.say(TUESDAY + NINE, "The flight is cancelled."), world.say(TUESDAY + NINE, "valve " * 900), world.say(WEDNESDAY, "Next day.")]
+    with world.engine._store.connection as conn:
+        conn.execute("UPDATE messages SET observed_at = NULL WHERE store_id = ?", ids[:1])
+    world.leaf(*ids, text="Cancelled, valves.")
+    world.engine._config.leaf_chunk_tokens = 400
+    world.build(TUESDAY)
+    assert "cancelled" in world.parts(TUESDAY)[0]["content"]
+    asked = []
+    world.engine._schedule_rollup_maintenance = lambda scope, seed=(): asked.append(seed)
+    world.day(TUESDAY)
+    assert asked == []
+    assert world.engine._store.backfill_observed_at(ids[0], SENT.timestamp())
+    assert "cancelled" not in world.day(TUESDAY) and asked == [(("day", "2026-07-07"),)]
+    world.maintain(TUESDAY, monkeypatch=monkeypatch)
+    tuesday, = world.parts(TUESDAY)
+    assert "valve" in tuesday["content"] and "cancelled" not in tuesday["content"] and len(asked) == 1
+
+
+@pytest.mark.parametrize("limit, first", [(20_000, None), (9_000, 9_000)], ids=["refused", "too-long"])
+def test_a_request_with_cut_messages_is_really_small(world, limit, first):
+    """No single message is cut below 3,000 characters, so of many short ones some are left out, and named."""
+    ids = [world.say(TUESDAY + NINE + timedelta(minutes=n), f"n{n} " + "word " * 400) for n in range(40)]
+    world.leaf(*ids, world.say(WEDNESDAY, "Next day."), text="Notes.")
+    world.engine._config.leaf_chunk_tokens = limit
+    sizes = []
+
+    def model(text, **kwargs):
+        sizes.append(rollup_builder.count_tokens(text))
+        if kwargs.get("one_try"):
+            raise LargeSummaryInputRejected("too much")
+        return "Some notes.", 2
+
+    world.model = model
+    world.build(TUESDAY)
+    assert len(sizes) == 2 and 1000 < sizes[1] <= 4000 and sizes[0] <= (first or 20_000) + 200
+    tuesday, = world.parts(TUESDAY)
+    assert tuesday["content"] == "Some notes." and tuesday["uncovered"]["count"] == 40
+
+
+@pytest.mark.parametrize("built", [False, True], ids=["summaries", "texts"])
+@pytest.mark.parametrize("loose", [False, True], ids=["all-in-summaries", "one-loose"])
+def test_the_evidence_tool_still_gets_a_lead_to_a_shared_summary(world, built, loose):
+    """It follows summaries and calls, not the numbers of single messages."""
+    node = crossing(world)
+    if loose:
+        world.say(MONDAY + timedelta(hours=22), "Loose.")
+    if built:
+        world.build(MONDAY, TUESDAY)
+    for period in (label(MONDAY), label(TUESDAY), WEEK):
+        result = json.loads(tools.lcm_recent({"period": period}, engine=world.engine, require_summary_leads=True))
+        assert not {"2026-07-06", "2026-07-07"}.intersection(gap["start"] for gap in result.get("empty_ranges", []))
+        assert node in [lead.payload.get("node_id") for lead in _extract_search_leads(result, exact_store_ids=set())]
+
+
+def test_a_wrong_text_does_not_return_when_the_time_runs_out(world, monkeypatch):
+    ids = [world.say(TUESDAY + NINE, "It was cancelled."), world.say(TUESDAY + NINE, "It is warm.")]
+    world.leaf(world.say(MONDAY + NINE, "The boiler was ordered."), text="The boiler.")
+    world.leaf(*ids, text="Cancelled, warm.")
+    world.build(MONDAY, TUESDAY, week=True)
+    with world.engine._store.connection as conn:
+        conn.execute("UPDATE messages SET observed_at = ? WHERE store_id = ?", (SENT.timestamp() - 3 * 86_400, ids[0]))
+    probe = recent._probe_recent_day
+
+    def until_monday(conn, family, start, *args, **kwargs):
+        if start == MONDAY:
+            raise recent._RecentQueryDeadline
+        return probe(conn, family, start, *args, **kwargs)
+
+    monkeypatch.setattr(recent, "_probe_recent_day", until_monday)
+    result = read(world.engine, WEEK)[1]
+    text = json.dumps(result["sections"])
+    assert "ancelled" not in text and "It is warm." in text and result["incomplete"]
+
+
+@pytest.mark.xfail(strict=True, reason="Known (#3932 and v0.35.0 have it, too): the earlier chats of the same place close it.")
+@pytest.mark.parametrize("sent, stored", [(TUESDAY + timedelta(hours=10),) * 2, (TUESDAY - timedelta(minutes=1), TUESDAY + timedelta(minutes=2))],
+                         ids=["ordinary", "over-midnight"])
+def test_a_loose_message_of_two_sessions_ago_on_a_day_with_other_news(world, sent, stored):
+    for session, before in ((FINALIZED, "oldest"), (CURRENT, FINALIZED)):
+        world.engine._store.write_metadata_json([f"rotation_predecessor_session:{session}"], json.dumps(before))
+    world.say(TUESDAY + timedelta(hours=15), "The taxi is booked.")
+    world.say(stored, "The key is under the third pot.", sent, session="oldest")
+    assert "third pot" in world.day(TUESDAY)
