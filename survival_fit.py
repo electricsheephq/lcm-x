@@ -454,8 +454,8 @@ class SurvivalFitMixin:
                 retry[1] is not None and self._survival_measure(result[_survival_list_start(result):]) <= retry[1])):
             return result
         at_risk, plan = exit_fit and window_budget is not None and before > window_budget, None
-        lighter = result if retry or refit_without_omission or after_exception else (
-            self._stub_large_tool_results_for_active_replay(result))
+        doubt = retry or refit_without_omission or after_exception or self._last_compression_status == "error"
+        lighter = result if doubt else self._stub_large_tool_results_for_active_replay(result)
         if (size := self._survival_measure(lighter)) < before:
             # Before messages leave: the old large tool outputs as references (#671); a cut starts from that list. Never
             # alone at or over the threshold (during a hold no pass would come back to it), nor when they save 5 % or

@@ -219,10 +219,13 @@ def test_a_child_session_stores_nothing_twice(chat):
     assert held == contents(new)
 
 
-def test_a_cut_starts_from_the_lighter_list(chat, today):
+def test_a_cut_starts_from_the_lighter_list(chat, today, caplog):
     """The references are not enough: fewer turns leave than before."""
     rows = turns(*[8_000, 1_900, 1_900, 1_900, 1_900] * 8, *[1_900] * 14)
+    lighter = chat.engine._survival_measure(chat.engine._stub_large_tool_results_for_active_replay(rows))
+    caplog.set_level("INFO")
     out = chat.compact(rows)
+    assert f"tokens={lighter}->{chat.after - OVERHEAD}," in caplog.text  # the log names the size the cut started from
     before, _ = today(rows)
     assert references(out) and chat.after < THRESHOLD
     assert len(questions(before)) < len(questions(out)) < len(questions(rows))
@@ -262,6 +265,13 @@ def test_references_alone_never_stand_at_or_over_the_threshold(chat, today):
     assert contents(out) == contents(before) != contents(rows)
 
 
+def test_the_second_pass_of_a_long_turn_drops_nothing_when_references_are_enough(chat, monkeypatch):
+    monkeypatch.setattr(LCMEngine, "_count_pass_over_threshold", lambda *_: True)
+    rows = long_turn(*[8_000] * 3, *[1_900] * 39)
+    out = chat.compact(rows)
+    assert references(out) and len(out) == len(rows)
+
+
 def test_the_second_pass_of_a_long_turn_drops_fewer_steps(chat, today, monkeypatch):
     """Hermes allows a turn three compactions. From the second one on LCM-X drops the oldest finished steps (#3448)."""
     monkeypatch.setattr(LCMEngine, "_count_pass_over_threshold", lambda *_: True)
@@ -281,13 +291,17 @@ def test_a_forced_compaction_after_a_refused_request_fits_under_it(chat, rows):
     assert chat.after - OVERHEAD <= LIMIT and chat.after < chat.size
 
 
-@pytest.mark.parametrize("case", ["recovery", "exception"])
+@pytest.mark.parametrize("case", ["recovery", "exception", "error", "skipped-row"])
 def test_where_the_list_itself_is_in_doubt_it_is_cut_as_before(chat, today, monkeypatch, case):
-    """After the provider's own "too long" error, and after an exception in the compaction."""
-    if case == "exception":  # the fit that follows one, without the way there
+    """After the provider's own "too long" error, after an exception in the compaction or a summary that could not be
+    saved, and in the first cut after a summary that skipped a stored row."""
+    if case != "recovery":  # the fit alone, without the way there
+        doubts = {"exception": {"after_exception": True}, "error": {}, "skipped-row": {"refit_without_omission": lambda rows: None}}
+
         def compress(self, messages, current_tokens):
             self.ingest(messages)
-            return self._survival_fit(messages, messages, current_tokens, "exception", after_exception=True)
+            self._last_compression_status = "error" if case == "error" else "noop"
+            return self._survival_fit(messages, messages, current_tokens, case, **doubts[case])
         monkeypatch.setattr(LCMEngine, "compress", compress)
     rows, more = turns(*MIXED), {"bypass_cooldown": True} if case == "recovery" else {}
     out = chat.compact(rows, **more)
