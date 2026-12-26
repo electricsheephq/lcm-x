@@ -3628,6 +3628,7 @@ class CompactionMixin:
             # #1162: a message that was stored late stands before the end of the run, and its row lies behind F. It stays in
             # the list, and the others are looked at without it. A tool group stays whole: a call or a result alone is lost.
             # Not with LCM_HOST_MESSAGE_UID=on: there the next leaf can hold the late message alone, and F jumps over the rest.
+            # A message without a row counts as covered: the map names no row for most of those that a summary holds.
             last = next((i for i in range(len(working) - 1, head[1], -1) if mapped[i] <= frontier), 0)
             late = {i for i in range(head[1], last) if mapped[i] > frontier}
             for i in sorted(late):
@@ -3636,10 +3637,14 @@ class CompactionMixin:
                     i += 1
                 late.update(range(call, i + 1))
             rest = [i for i in range(len(working)) if i not in late]
-            if len(rest) < len(working):
+            # Nearly all late: an ordinary chat with a message near its end that no row holds, and nothing to find.
+            # Our own block, joined to a late question, is not set aside: it would stand in the list twice.
+            if 0 < len(late) <= 4 * (last + 1 - head[1] - len(late)) and not any(
+                    self._verified_lcm_summary_prefix(normalize_content_value(working[i].get("content")) or "")[1] for i in late):
                 again = self._committed_replay_drops([working[i] for i in rest], start, uid_first=uid_first,
                                                      exclude_store_ids=exclude_store_ids, tries=tries - 1)
-                if again[0]:
+                # Words behind a payload marker: the message counts as the payload's row, and they would go unread (#3191).
+                if again[0] and not any(_has_embedded_payload_marker(working[rest[i]].get("content")) for i in again[0]):
                     found = ([rest[i] for i in again[0]], *again[1:])
         return found
 
@@ -6233,7 +6238,8 @@ class CompactionMixin:
         covers it. Alone in a leaf (a large picture stands behind it) it has no row left to take, and the pass would stop.
         It leaves the list, if the block covers all rows up to the frontier and each of its messages is one of them."""
         chunk, frontier = leaf.selected_raw_chunk, self._store_complete_frontier()
-        if leaf.prepared is not None or not chunk or any(row.get("role") not in {"assistant", "tool"} for row in chunk):
+        if leaf.prepared is not None or not chunk or any(
+                row.get("role") not in {"assistant", "tool"} or _has_embedded_payload_marker(row.get("content")) for row in chunk):
             return False
         at = next((i for i, row in enumerate(state.anchor_source_messages) if row is chunk[0]), 0)
         if self._shown_coverage_end(state.anchor_source_messages[:at]) != frontier:

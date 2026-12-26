@@ -8,6 +8,8 @@ from copy import deepcopy
 
 import pytest
 
+from hermes_lcm import escalation
+from hermes_lcm.engine import LCMEngine
 from hermes_lcm.tool_pairs import repair_tool_pairs
 from tests.invariants.test_issue_3802_cut_after_undo import _forget, _goes_on, chat
 
@@ -409,3 +411,48 @@ def test_the_summarised_part_never_ends_inside_a_tool_group(chat, what, restart,
     if route == "refused" and not (mode == "on" and late_question):  # with ids on, a late message hides the summaries as before
         assert "node 1" in chat.rows[0]["content"]
         assert [str(row["content"]) for row in chat.rows].count(LATE) == 1
+
+
+def _torn(state, leaf):
+    """Calls that this leaf takes out of the list without a result that stands behind them there."""
+    held = {(str(row.get("tool_call_id") or ""), str(row.get("content"))) for row in leaf.summary_input_chunk if row.get("role") == "tool"}
+    calls = {call["id"] for row in leaf.summary_input_chunk for call in row.get("tool_calls") or ()}
+    listed = state.working_messages
+    return [row["tool_call_id"] for at, row in enumerate(listed) if row.get("role") == "tool" and row.get("tool_call_id") in calls
+            and any(row["tool_call_id"] in {call["id"] for call in before.get("tool_calls") or ()} for before in listed[:at])
+            and (row["tool_call_id"], str(row["content"])) not in held]
+
+
+@pytest.mark.parametrize("leaves", [1, 2, None], ids=["one leaf", "two leaves", "all"])
+@pytest.mark.parametrize("mode", ["shadow", "off"])
+@pytest.mark.parametrize("what", ["result", "one of two results", "a result that came later"])
+def test_a_call_is_never_summarised_without_its_late_result(chat, what, mode, leaves, monkeypatch):
+    """#1162: the call's own row is summarised, and its result lies behind all others. A leaf that ends before the result does not
+    take the call either: the result would stand in the list alone, and the repair of tool pairs takes it out."""
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+    chat = chat(2)
+    shown, chat.taken_back = _late_tool_row(chat, what), []
+    chat.turn()
+    chat.dropped_compaction("stop")
+    shown()
+    chat.engine.shutdown()
+    chat.open()
+    chat.say("assistant")
+    chat.say("user")
+    torn, real, summary, left = [], LCMEngine._build_leaf_publication, chat.summary, [leaves]
+
+    def publish(engine, state, leaf, *args):
+        torn.extend(_torn(state, leaf))
+        return real(engine, state, leaf, *args)
+
+    def answers(*args, **kwargs):  # after so many summaries the model is down
+        if left[0] == 0:
+            raise ConnectionError("no answer from the model")
+        left[0] = left[0] and left[0] - 1
+        return summary(*args, **kwargs)
+
+    monkeypatch.setattr(LCMEngine, "_build_leaf_publication", publish)
+    monkeypatch.setattr(escalation, "_call_llm_for_summary", answers)
+    chat.go_on()
+    assert torn == []
+    assert any(908 in call for call in chat.paid) or LATE in [str(row["content"]) for row in chat.rows]

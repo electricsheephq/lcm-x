@@ -8,6 +8,7 @@ from copy import deepcopy
 
 import pytest
 
+from hermes_lcm import externalize
 from hermes_lcm.engine import LCMEngine
 from tests.invariants.test_issue_3802_cut_after_undo import SID, STALL, _forget, _numbers, chat, row_of  # noqa: F401
 
@@ -124,7 +125,8 @@ def test_what_no_shown_summary_covers_stays(chat, log, what):  # noqa: F811
         assert c.missing() == []
 
 
-@pytest.mark.parametrize("what", ["nothing", "an older block", "a row without a summary", "the same words in a new row", "a joined part"])
+@pytest.mark.parametrize("what", ["nothing", "an older block", "a row without a summary", "the same words in a new row", "a joined part",
+                                  "words behind a marker"])
 def test_each_message_needs_a_row_that_the_block_covers(chat, log, what, monkeypatch):  # noqa: F811
     """The pass stands before the reply that it took out in the first test, and one thing has changed: the reply stays."""
     c, seen = chat(), []
@@ -146,6 +148,11 @@ def test_each_message_needs_a_row_that_the_block_covers(chat, log, what, monkeyp
                 part, = engine._store.append_batch(SID, [{"role": "assistant", "content": "[m9010] a second part", "timestamp": c.now()}])
                 held = {id(leaf.selected_raw_chunk[0]): {row_of(c, reply[0]), part}}
                 monkeypatch.setattr(engine, "_host_uid_joined_parts", lambda _rows: held)
+            if what == "words behind a marker":  # the marker stands for the reply's payload, the words are new
+                row = leaf.selected_raw_chunk[-1]
+                marker = externalize.maybe_externalize_payload(
+                    row["content"], role="assistant", session_id=SID, config=engine._config, hermes_home=engine._hermes_home, force=True)
+                row["content"] = marker["placeholder"] + "\n\n[m9011] new words"
         seen.append(real(engine, state, leaf))
         return seen[-1]
 

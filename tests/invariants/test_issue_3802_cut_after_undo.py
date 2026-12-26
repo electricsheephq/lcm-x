@@ -11,7 +11,7 @@ from copy import deepcopy
 
 import pytest
 
-from hermes_lcm import escalation, host_uid_emit, maintenance_scheduler
+from hermes_lcm import escalation, externalize, host_uid_emit, maintenance_scheduler
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.tokens import count_messages_tokens
@@ -348,6 +348,40 @@ def test_with_host_ids_on_a_late_message_is_handled_as_before(chat, covered, mon
         chat.dropped_compaction("stop")
     assert chat.engine._committed_replay_drops(chat.rows, 0)[0]
     monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "on")
+    assert chat.engine._committed_replay_drops(chat.rows, 0)[0] == []
+
+
+@pytest.mark.parametrize("mode", ["shadow", "off"])
+def test_one_of_two_equal_messages_stays(chat, mode, monkeypatch):
+    """#1162: the last message that the summaries cover says "ok". The next stored one does too, but stands early in the list.
+    One goes, one stays."""
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+    chat = chat()
+    chat.dropped_compaction("stop")
+    at = next(at for at, row in enumerate(chat.rows) if row_of(chat, row) == chat.engine._last_compacted_store_id)
+    db = chat.engine._store._conn
+    for row in chat.rows[at:at + 2]:
+        db.execute("UPDATE messages SET content = 'ok', role = 'user' WHERE store_id = ?", (row_of(chat, row),))
+        row.update(content="ok", role="user")
+    db.commit()
+    chat.rows.insert(1, chat.rows.pop(at + 1))
+    drops = chat.engine._committed_replay_drops(chat.rows, 0)[0]
+    assert len(drops) > 5
+    assert [row["content"] for at, row in enumerate(chat.rows) if at not in drops].count("ok") == 1
+
+
+def test_words_behind_a_payload_marker_stay(chat):
+    """#3191: Hermes joined new words to the marker of a summarised message. LCM-X takes that for the message's own row."""
+    chat = chat()
+    while not chat.engine.should_compress(chat.size + 9_000):
+        chat.turn()
+    chat.stored_late(5)
+    chat.dropped_compaction("stop")
+    assert 0 in chat.engine._committed_replay_drops(chat.rows, 0)[0]
+    marker = externalize.maybe_externalize_payload(chat.rows[0]["content"], role="user", session_id=SID, config=chat.engine._config,
+                                                   hermes_home=chat.engine._hermes_home, force=True)["placeholder"]
+    chat.rows[0] = {**chat.rows[0], "content": marker + "\n\n[m9001] new words"}
+    assert chat.engine._replay_row_admits(chat.rows[0], chat.stored[0])
     assert chat.engine._committed_replay_drops(chat.rows, 0)[0] == []
 
 
