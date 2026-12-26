@@ -143,7 +143,7 @@ def _with_and_without_preparation(sweep, provider, sizes, ready, *, earlier=(), 
     summarised, the tokens of the list afterwards; at last the messages that the ready leaves held.
 
     ``earlier``: the turns of earlier compactions, which leave their summary in the list. ``late``: turns after the
-    preparation, which push the fresh tail on."""
+    preparation, which push the fresh tail on. ``longest``: the model refuses longer texts."""
     seen, held, long_summary = [], set(), SUMMARY + " It went on about alpha and beta, then about gamma." * 100
     for on in (False, True):
         in_front, number = [], 0
@@ -190,10 +190,9 @@ def _with_and_without_preparation(sweep, provider, sizes, ready, *, earlier=(), 
 ], ids=str)
 @pytest.mark.parametrize("settings", [
     {}, {"summary_input_stamps": True}, {"dynamic_leaf_chunk_enabled": True}, {"earlier": ([1500] * 4,)},
-    {"summary_input_stamps": True, "dynamic_leaf_chunk_enabled": True},
     {"dynamic_leaf_chunk_enabled": True, "deferred_maintenance_enabled": True, "several": True},
     {"dynamic_leaf_chunk_enabled": True, "deferred_maintenance_enabled": True, "several": True, "critical_budget_pressure_ratio": 0.4},
-], ids=["", "with time stamps", "dynamic", "a summary in the list", "time stamps, dynamic", "several calls", "under pressure a small one too"])
+], ids=["", "with time stamps", "dynamic", "a summary in the list", "several calls", "under pressure a small one too"])
 def test_under_the_low_water_never_less_than_without_preparation(sweep, provider, sizes, largest, ready, settings):
     """Under the low water. The rest behind the ready leaves can be smaller than a leaf usually has to be, and a ready leaf
     can end just where the call would have ended."""
@@ -281,14 +280,26 @@ def test_the_rest_goes_although_the_chunk_got_smaller(sweep, provider):
     assert calls == now == 1 and covered >= ordinary
 
 
-@pytest.mark.parametrize("sizes", [[500] * 12, [300] * 24, [400] * 16])
+@pytest.mark.parametrize("longest", [4300, 5000])
+@pytest.mark.parametrize("late", [12, 20, 28])
 @pytest.mark.parametrize("several", [False, True], ids=["one call", "several calls"])
-def test_no_more_calls_when_the_model_refuses_long_texts(sweep, provider, sizes, several):
-    """Each call takes less then, with and without preparation. What is left of the chosen messages waits for the next command."""
+def test_no_more_calls_when_the_model_refuses_long_texts(sweep, provider, several, late, longest):
+    """The ready leaf was made while little was waiting, so the command chooses more than that leaf and a shortened call take.
+    What is left of it waits for the next command."""
     (calls, _, _), (now, covered, _), held = _with_and_without_preparation(
-        sweep, provider, sizes, 1, longest=3000, several=several, dynamic_leaf_chunk_enabled=True, dynamic_leaf_chunk_max=4000,
-        deferred_maintenance_enabled=several)
+        sweep, provider, [500] * 6, 1, late=[500] * late, longest=longest, several=several,
+        dynamic_leaf_chunk_enabled=True, dynamic_leaf_chunk_max=8000, deferred_maintenance_enabled=several)
     assert held and held <= covered and 0 < now <= calls
+
+
+@pytest.mark.parametrize("late", [12, 20, 28])
+@pytest.mark.parametrize("size", [200, 300, 500])
+def test_dates_count_when_more_is_left_than_a_leaf_would_take_now(sweep, provider, size, late):
+    """Less is waiting behind the ready leaves, so an ordinary leaf would be smaller than what the command has chosen."""
+    (calls, ordinary, _), (now, covered, _), held = _with_and_without_preparation(
+        sweep, provider, [500] * 6, 1, late=[size] * late, summary_input_stamps=True, dynamic_leaf_chunk_enabled=True,
+        dynamic_leaf_chunk_max=8000)
+    assert held and covered >= ordinary and now <= calls
 
 
 def test_when_no_ready_leaf_fits_it_makes_as_many_calls_as_before(sweep, provider):

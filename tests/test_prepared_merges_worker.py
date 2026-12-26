@@ -375,7 +375,7 @@ def test_merge_gates_after_leaf_step(make_engine, prep, worker, model, monkeypat
 
             monkeypatch.setattr(escalation, "summary_route_available", unavailable)
         elif gate == "foreground-guard":
-            monkeypatch.setattr(job.foreground_guard, "remaining", lambda: leaf_prep._MIN_FOREGROUND_SLOTS - 1)
+            job.foreground_guard._calls = [leaf_prep.time.monotonic()] * (job.foreground_guard.max_calls - 1)
         elif gate == "background-guard":
             guard = prep._guard(job)
             assert guard.remaining() > guard.max_calls // 2

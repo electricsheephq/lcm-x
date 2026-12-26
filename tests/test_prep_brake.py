@@ -177,6 +177,15 @@ def test_only_a_chain_with_nothing_left_to_use_counts_as_passed_over(_isolated):
     assert dict(_isolated._refused_passes) == {("db", "conv"): 1}
 
 
+def test_a_pass_whose_count_fails_still_wakes_the_worker(_isolated, monkeypatch):
+    woken = []
+    monkeypatch.setattr(_isolated, "settle_pass", lambda _used: 1 / 0)
+    monkeypatch.setattr(_isolated._condition, "notify_all", lambda: woken.append(1))
+    with pytest.raises(ZeroDivisionError), leaf_prep.compress_in_flight(_On):
+        pass
+    assert woken and _isolated._compressing == 0
+
+
 def test_the_same_chat_name_in_another_store_is_another_chat(_isolated):
     for _ in range(2):
         with leaf_prep.compress_in_flight(_On):
