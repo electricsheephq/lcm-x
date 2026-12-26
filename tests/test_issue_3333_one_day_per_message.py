@@ -243,6 +243,14 @@ def test_a_copy_has_the_day_of_its_original(world, known):
     assert "Good night." not in world.day(THURSDAY)
 
 
+def test_a_late_message_of_an_earlier_session_is_no_news_of_an_empty_day(world):
+    world.engine._store.write_metadata_json([f"rotation_predecessor_session:{CURRENT}"], json.dumps("oldest"))
+    world.say(TUESDAY + NINE, "Make it six.", SENT, session="oldest")
+    world.say(WEDNESDAY + NINE, "It is warm.", session="oldest")
+    assert "Make it six." in world.day(MONDAY) and "It is warm." in world.day(WEDNESDAY)
+    assert read(world.engine, label(TUESDAY))[1]["sections"] == []
+
+
 @pytest.mark.parametrize("held", [True, False], ids=["in-a-summary", "in-none"])
 def test_a_copy_of_a_row_two_sessions_ago_has_its_day_only_if_that_day_has_it(world, held):
     """As above, but no answer lists that session's messages: without a summary the copy is the only way to the words."""
@@ -368,6 +376,20 @@ def test_a_wrong_text_is_not_served_where_the_day_would_not_take_a_text(world, w
     asked = []
     world.engine._schedule_rollup_maintenance = lambda scope, seed=(): asked.append(seed)
     assert "ancelled" not in world.text(label(TUESDAY)) and asked == [(("day", "2026-07-07"),)]
+
+
+def test_a_long_answer_takes_no_week_with_a_wrong_day(world, monkeypatch):
+    days = [MONDAY + timedelta(days=n, hours=9) for n in range(7)]
+    ids = [[world.say(day, f"Quiet {n}."), world.say(day, f"Calm {n}.")] for n, day in enumerate(days)]
+    for pair in ids:
+        world.leaf(*pair)
+    world.build(*days, week=True)
+    monkeypatch.setattr(tools, "_LCM_RECENT_MAX_RESPONSE_CHARS", 1500)
+    assert [part["period"] for part in read(world.engine, "14d")[1]["sections"]] == [WEEK]
+    with world.engine._store.connection as conn:
+        conn.execute("UPDATE messages SET observed_at = ? WHERE store_id = ?", (SENT.timestamp(), ids[1][1]))
+    sections = read(world.engine, "14d")[1]["sections"]
+    assert sections and WEEK not in [part["period"] for part in sections]
 
 
 def test_nothing_is_written_anew_because_a_message_came_late_or_again(world, monkeypatch):

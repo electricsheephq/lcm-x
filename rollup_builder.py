@@ -877,15 +877,13 @@ def build_day(
         if attempt_cutoff is not None and token.source_fingerprint == park_key:
             store.park_refused(token, _PARK_REASON, park_key)
             return None
-        stored, stored_ids, right = fingerprint, source_ids, True
+        stored, stored_ids = fingerprint, source_ids
         if any(own for *_, own in first_sources):
-            # A text of the day alone stays with the summaries that it was made of, unless one of them changed.
+            # A text stays with the summaries that it was made of, unless one changed or it holds other messages now.
             stored_ids = [node for node, in store.connection.execute(
                 "SELECT node_id FROM lcm_rollup_sources WHERE rollup_id = ?", (token.rollup_id,))]
             stored = _mark(fingerprint, first_sources, stored_ids)
-            right = day_text_messages(
-                store.connection, config, scope, day, token.rollup_id, token.source_fingerprint, store.calendar) is not None
-        if attempt_cutoff is not None and right and (restored := _restore_unchanged_rollup(
+        if attempt_cutoff is not None and (restored := _restore_unchanged_rollup(
             store, token, stored_ids, stored, max_tokens=max_tokens, **publication,
         )) is not False:
             return store.get_rollup("day", day.isoformat(), scope, **page) if restored else None
