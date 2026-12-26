@@ -2022,21 +2022,20 @@ def _session_rows(conn, session, later, lo, hi, event, day):
 def _branch_parents(conn, engine, sessions):
     """{branch: (the chat it was copied from, every session that one goes back to, whether Hermes held one of them elsewhere)} for
     Hermes' /branch, from Hermes' own database, and the sessions looked up there before half of the time that is left was over.
-    LCM-X may never have stored the first chat, nor the branch before Hermes compacted it: then the next session carries its
-    marker. Of a session that wasn't looked up, nobody can tell whether it is a branch."""
+    LCM-X may never have stored the first chat. Of a session that wasn't looked up, nobody can tell whether it is a branch."""
     branches, known, look = {}, set(), _tools._expand_tools._branch_step
     conn = _RecentDayQueries(conn.conn, conn.deadline - max(0, conn.deadline - monotonic()) / 2)
     try:
         with closing(sqlite3.connect(engine._state_db_path().resolve().as_uri() + "?mode=ro", uri=True, timeout=0.05)) as host:
             for session in sessions:
                 conn.check_deadline()
-                step, origin, away = look(host, [session], True), {}, False
+                step, origin, away = look(host, [session]), {}, False
                 parent = step and step[1]
                 while step and step[1] not in origin:
                     away = away or not _is_local("", step[2])
                     chain = _snapshot_raw_sessions(conn, [step[1]], engine)[0]
                     origin.update(dict.fromkeys(chain))
-                    step = look(host, chain, True)
+                    step = look(host, chain)
                 if parent:
                     branches[session] = parent, origin, away
                 known.add(session)
@@ -2170,7 +2169,7 @@ def _read_chat_text(conn, chat, parts, window, now, family, enabled, event_time_
         for read in reads:  # A summary of several days stands once, under the newest. Two days can also have the same words.
             for section in _compose_sections([read], window, covering[0]):
                 day = calendar.day(section.start)
-                for text, node in zip(section.parts, [day] if read.rollup else section.nodes):
+                for text, node in zip(section.parts, [(covering[0], day)] if read.rollup else section.nodes):
                     if node not in shown:
                         summaries.setdefault((day, text), (day, 0, text))
                     shown.add(node)

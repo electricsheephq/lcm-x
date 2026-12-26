@@ -406,8 +406,7 @@ def test_a_local_chat_that_was_a_group_at_another_time_is_only_counted(tmp_path,
     assert _sessions(answer) == ["plain"] and "Not listed: 1 other chat (2 messages)" in answer["other_chats_note"]
 
 
-@pytest.mark.parametrize("way", ["a branch", "a branch of a branch", "a compaction after the branch", "a compaction that was not stored",
-                                 "a branch of such a chat", "a first chat that Hermes deleted"])
+@pytest.mark.parametrize("way", ["a branch", "a branch of a branch", "a compaction after the branch", "a first chat that Hermes deleted"])
 def test_a_branch_of_a_group_that_was_never_stored_is_only_counted(chats, way):
     """The group is older than LCM-X or ignored. Only Hermes' database says where the copied words were said."""
     chats.engine._store._ensure_identity_anchor_schema()
@@ -421,12 +420,6 @@ def test_a_branch_of_a_group_that_was_never_stored_is_only_counted(chats, way):
         last = "goes on"
         rows.append(("goes on", "branch", "cli", None))
         chats.engine._store.write_metadata_json(["rotation_predecessor_session:goes on"], json.dumps("branch"))
-    elif way in ("a compaction that was not stored", "a branch of such a chat"):  # Hermes hands the marker on.
-        last = "goes on"
-        rows.append(("goes on", "branch", "cli", json.dumps({"_branched_from": "group"})))
-        if way == "a branch of such a chat":
-            last = "second"
-            rows.append(("second", "goes on", "cli", json.dumps({"_branched_from": "goes on"})))
     elif way == "a first chat that Hermes deleted":
         del rows[0]
     chats.hermes(*rows)
@@ -595,6 +588,21 @@ def test_a_ready_day_text_is_used(chats, monkeypatch):
     chats.start()
     content = chats.ask()["other_chats"][0]["content"]
     assert "The day text about herons." in content and "a plain summary" not in content
+
+
+def test_two_sessions_of_one_chat_each_with_a_day_text_both_stand(chats, monkeypatch):
+    from hermes_lcm import rollup_builder
+
+    monkeypatch.setattr(rollup_builder, "summarize_with_escalation",
+                        lambda text, **_: ("The day text about herons." if "heron" in text else "The day text about otters.", 1))
+    for n, animal in enumerate(("heron", "otter")):
+        at = NOON + timedelta(hours=n)
+        chats.summary(animal, f"a plain summary of the {animal}", chats.say(animal, animal, "yes", at=at, **WINDOW), at=at)
+        for _ in range(4):
+            rollup_builder.run_rollup_maintenance(chats.engine._dag, chats.config, animal)
+    chats.start()
+    (chat,) = chats.ask()["other_chats"]
+    assert "about herons." in chat["content"] and "about otters." in chat["content"] and "plain summary" not in chat["content"]
 
 
 @pytest.mark.parametrize("own", [True, False])

@@ -902,7 +902,8 @@ Known limits:
 - A message that was stored after its day stands under the day on which it was said. It can come a second time in the
   summary or day text of the next day. A message that was stored twice can stand there twice.
 - A `/branch` is known by its marker in Hermes' database. If Hermes has deleted the branch itself, nothing tells that it was one:
-  copies count twice, and the copied words of a group chat count as local. A branch's own summary of copied words can repeat
+  copies count twice, and the copied words of a group chat count as local. The same goes for a branch that Hermes compacted
+  before LCM-X was installed. A branch's own summary of copied words can repeat
   what the first chat says.
 - A day on which only a chat from a messenger or another app has messages is not in `empty_ranges` either.
 - A summary that `/new` carries over from a chat elsewhere that LCM-X never stored counts as local.
@@ -910,7 +911,8 @@ Known limits:
 - An agent that takes Hermes' mark off before it starts `hermes chat -q` in its terminal, or types into an open chat, looks like
   the person.
 - A few turns of the person get the answer without other chats: one that Hermes resumes after a restart, and hidden turns of
-  Desktop (goals, preview). A `/branch` of a chat that was started with `hermes chat -q` or `--source tool` is only counted.
+  Desktop (goals, preview). A `/branch` of a chat that Hermes keeps as `oneshot` (`hermes chat -q` without a terminal) or `tool` is
+  only counted.
 
 ```json
 {"period": "today"}
