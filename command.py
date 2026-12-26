@@ -4962,6 +4962,19 @@ def _chunk_coverage(conn, identity_hash, low):
     return None
 
 
+def _proven_chunk_range(conn, identity_hash) -> tuple[int, int] | None:
+    """Oldest and newest message of the finished part, as the last pass noted them.
+
+    ``None`` too once their proof is gone: a deleted vector deletes the proof, not the note.
+    """
+    row = conn.execute(
+        "SELECT json_extract(value, '$.indexed_from'), json_extract(value, '$.indexed_through') FROM metadata "
+        "WHERE key = ? AND EXISTS (SELECT 1 FROM metadata WHERE key = ?)",
+        (f"embedding_catchup:chunk:{identity_hash}", f"chunk_policy_revision_through:{identity_hash}"),
+    ).fetchone()
+    return (int(row[0]), int(row[1])) if row and row[0] is not None and row[1] is not None else None
+
+
 def _chunk_coverage_value(conn, identity_hash, low, through, policy):
     previous = _chunk_coverage(conn, identity_hash, low)
     if previous and previous[2] == policy:
