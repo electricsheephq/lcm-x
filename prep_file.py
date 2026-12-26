@@ -6,6 +6,7 @@ when a session is deleted. It may go at any other moment too: without it the bac
 from __future__ import annotations
 
 import hashlib
+import errno
 import json
 import logging
 import os
@@ -23,6 +24,7 @@ from .summary_stamps import DateAudit
 logger = logging.getLogger(__name__)
 
 _FORMAT = 1
+_PASSES = {errno.EMFILE, errno.ENFILE, errno.EAGAIN, errno.EBUSY, errno.ENOMEM, errno.EIO}  # errors that can end by themselves
 _OUR_NAMES = re.compile(r"[0-9a-f]{32}\.(json|\d+\.tmp)")  # what ``_file`` and ``save`` make; a folder of this name can be somebody's
 
 
@@ -35,15 +37,15 @@ def _file(db_path, conversation_id: str) -> Path:
     return folder(db_path) / f"{hashlib.sha256(conversation_id.encode('utf-8')).hexdigest()[:32]}.json"
 
 
-def save(db_path, conversation_id: str, leaves, merges) -> None:
-    """Replace the chat's file as a whole; with nothing prepared there is none."""
+def save(db_path, conversation_id: str, leaves, merges, quiet: bool = False) -> bool:
+    """Replace the chat's file as a whole; with nothing prepared there is none. False: it couldn't be written."""
     if str(db_path) == ":memory:":
-        return
+        return True
     path = _file(db_path, conversation_id)
     try:
         if not leaves and not merges:
             path.unlink(missing_ok=True)
-            return
+            return True
         path.parent.mkdir(mode=0o700, exist_ok=True)
         text = json.dumps({
             "format": _FORMAT, "leaves": [asdict(leaf) for leaf in leaves], "merges": [asdict(merge) for merge in merges],
@@ -56,7 +58,18 @@ def save(db_path, conversation_id: str, leaves, merges) -> None:
         if not _still_stored(db_path, leaves, merges):
             path.unlink(missing_ok=True)
     except (OSError, ValueError, TypeError) as exc:
-        logger.warning("LCM could not keep its prepared summaries for a restart: %s", type(exc).__name__)
+        if not quiet:
+            logger.warning("LCM could not keep its prepared summaries for a restart: %s", type(exc).__name__)
+        return False
+    return True
+
+
+def written_at(db_path, conversation_id: str):
+    """When the chat's file was written; None when there is none."""
+    try:
+        return _file(db_path, conversation_id).stat().st_mtime_ns
+    except OSError:
+        return None
 
 
 def _still_stored(db_path, leaves, merges) -> bool:
@@ -72,11 +85,12 @@ def _still_stored(db_path, leaves, merges) -> bool:
 
 
 def load(db_path, conversation_id: str) -> tuple[list[dict], list[dict]]:
-    """The fields of the saved leaves and merges; nothing when there is no file or it can't be read."""
+    """The fields of the saved leaves and merges; nothing when there is no file or it is of no use. An error that can
+    end by itself, as with too many open files, goes to the caller."""
     path = _file(db_path, conversation_id)
     try:
         for left in path.parent.glob(f"{path.stem}.*.tmp"):  # a write that a crash cut off
-            if time.time() - left.stat().st_mtime > 60:
+            if _OUR_NAMES.fullmatch(left.name) and time.time() - left.stat().st_mtime > 60:
                 left.unlink(missing_ok=True)
         saved = json.loads(path.read_text(encoding="utf-8", errors="surrogatepass"))
         if saved["format"] != _FORMAT:
@@ -90,6 +104,8 @@ def load(db_path, conversation_id: str) -> tuple[list[dict], list[dict]]:
     except FileNotFoundError:
         return [], []
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        if isinstance(exc, OSError) and exc.errno in _PASSES:
+            raise
         logger.warning("LCM could not read its prepared summaries: %s", type(exc).__name__)
         return [], []
 

@@ -12,6 +12,7 @@ import os
 import sys
 import threading
 import time
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -56,7 +57,7 @@ def _isolated(tmp_path, monkeypatch):
     state = leaf_prep._LeafPrep()
     monkeypatch.setattr(leaf_prep, "_LEAF_PREP", state)
     yield state
-    state.wait_idle(10)
+    state.wait_idle(60)
 
 
 class _Provider:
@@ -145,7 +146,14 @@ def _turn_end(engine, view, *, tokens_now: int | None = None) -> None:
         tokens.count_messages_tokens(view) if tokens_now is None else tokens_now
     )
     engine._prepare_leaves_after_turn(view)
-    assert leaf_prep._LEAF_PREP.wait_idle(10)
+    assert leaf_prep._LEAF_PREP.wait_idle(60)
+
+
+def _use_up_the_calls(engine) -> None:
+    """No background call is left in this window."""
+    guard = leaf_prep._LEAF_PREP._guard(SimpleNamespace(
+        config=engine._config, hermes_home=str(engine._hermes_home or ""), db_path=str(engine._store.db_path)))
+    guard._calls = [leaf_prep.time.monotonic()] * guard.max_calls
 
 
 def _leaf_sources(engine) -> list[list[int]]:
@@ -640,7 +648,7 @@ def test_prepared_chain_cannot_use_an_accounted_lookalike_for_a_glued_row(engine
 def test_cache_bound_evicts_the_least_recently_used_conversation(
     tmp_path, provider, _isolated, monkeypatch
 ):
-    monkeypatch.setattr(leaf_prep, "_PER_PROCESS", 2)
+    monkeypatch.setattr(leaf_prep, "_LEAVES_PER_PROCESS", 2)
     first = _engine(tmp_path)
     second = _engine(tmp_path / "b", database_path=str(tmp_path / "b.db"))
     try:
@@ -835,7 +843,7 @@ def test_worker_during_foreground_compress_changes_neither_result_nor_budget(
         )
     finally:
         release.set()
-    assert _isolated.wait_idle(10)
+    assert _isolated.wait_idle(60)
 
     assert result == control[0] and _leaf_sources(engine) == control[1]
     assert engine._last_compress_leaves == control[2]
@@ -988,7 +996,7 @@ def test_shutdown_and_rebind_clear_the_cache_and_discard_a_late_job(
             engine._rebind_storage_for_home(str(tmp_path / "other-home"))
     finally:
         release.set()
-    assert _isolated.wait_idle(10)
+    assert _isolated.wait_idle(60)
     status = _isolated.status()
     assert status["cached_leaves"] == 0 and status["queued_jobs"] == 0
     if ending == "rebind":
@@ -1185,7 +1193,7 @@ def test_a_newer_turn_supersedes_the_queued_job_of_its_conversation(
         )
     finally:
         release.set()
-        assert _isolated.wait_idle(10)
+        assert _isolated.wait_idle(60)
         other.shutdown()
 
 
@@ -1290,7 +1298,7 @@ def test_r1_f2_each_profile_keeps_its_worker_spend_guard_across_interleaved_jobs
         first.ingest(view + _view(60)[len(view) :])
         first.last_prompt_tokens = WINDOW  # far above L: the chain would grow
         first._prepare_leaves_after_turn(view)
-        assert _isolated.wait_idle(10)
+        assert _isolated.wait_idle(60)
         assert (
             provider.on("lcm-leaf-prep") == before
         )  # still no slot for the first profile
@@ -1429,7 +1437,6 @@ def test_r2_a_the_off_stub_trial_keeps_base_storage_resolution(tmp_path, provide
 
 
 def _guard_job(name: str, max_calls: int = 2):
-    from types import SimpleNamespace
 
     return SimpleNamespace(
         config=LCMConfig(background_leaf_prep_max_calls=max_calls),

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -12,7 +13,7 @@ import pytest
 import hermes_lcm.leaf_prep as leaf_prep
 import hermes_lcm.tokens as tokens
 from tests import test_787_slice1_background_leaf_prep as prep_cases
-from tests.test_787_slice1_background_leaf_prep import PAD, _turn_end
+from tests.test_787_slice1_background_leaf_prep import PAD, _crossing_view, _turn_end
 
 _isolated, engine, provider = prep_cases._isolated, prep_cases.engine, prep_cases.provider
 
@@ -176,6 +177,15 @@ def test_only_a_chain_with_nothing_left_to_use_counts_as_passed_over(_isolated):
     assert dict(_isolated._refused_passes) == {("db", "conv"): 1}
 
 
+def test_a_pass_whose_count_fails_still_wakes_the_worker(_isolated, monkeypatch):
+    woken = []
+    monkeypatch.setattr(_isolated, "settle_pass", lambda _used: 1 / 0)
+    monkeypatch.setattr(_isolated._condition, "notify_all", lambda: woken.append(1))
+    with pytest.raises(ZeroDivisionError), leaf_prep.compress_in_flight(_On):
+        pass
+    assert woken and _isolated._compressing == 0
+
+
 def test_the_same_chat_name_in_another_store_is_another_chat(_isolated):
     for _ in range(2):
         with leaf_prep.compress_in_flight(_On):
@@ -186,3 +196,23 @@ def test_the_same_chat_name_in_another_store_is_another_chat(_isolated):
 
 class _On:
     background_leaf_prep_enabled = True
+
+
+def test_a_job_that_waits_for_the_end_of_the_compaction_finds_the_brake_on(engine, provider, _isolated, monkeypatch):
+    """The end of the compaction wakes the worker, and by then the refusal counts. The refused leaves don't come back from
+    their file, which still holds them at that moment."""
+    view = _crossing_view(engine)
+    _turn_end(engine, view)
+    key, settle = (str(engine._store.db_path), "conv"), _isolated.settle_pass
+    chain = leaf_prep.ready_chain(*key, 0)
+    assert len(chain) > 1
+    calls = provider.on("lcm-leaf-prep")
+    _isolated._refused_passes[key] = 1
+    monkeypatch.setattr(_isolated, "settle_pass", lambda used: (time.sleep(0.2), settle(used)))
+    with leaf_prep.compress_in_flight(_On):
+        leaf_prep.reject(*key, chain, "host_unit_split")
+        engine._prepare_leaves_after_turn(view)  # another agent of the same chat ends its turn just now
+        assert not leaf_prep.ready_chain(*key, 0)
+    assert _isolated.wait_idle(60)
+    assert provider.on("lcm-leaf-prep") == calls + 1  # made again, not read from the file
+    assert len(leaf_prep.ready_chain(*key, 0)) == 1 and _isolated.counters["brake_trips"] == 1

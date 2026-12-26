@@ -7,6 +7,7 @@ import hashlib
 import fnmatch
 import os
 import sys
+import threading
 import time
 import importlib.util
 from datetime import datetime, timezone
@@ -233,6 +234,28 @@ def _no_pace_of_earlier_tests():
     escalation = sys.modules.get("hermes_lcm.escalation")
     if escalation is not None:
         escalation._kept_estimates.clear()
+
+
+@pytest.fixture(autouse=True)
+def _no_preparation_worker_outlives_its_test():
+    """A test's own ``_LeafPrep`` starts a worker that would sleep until the process ends: hundreds of threads per run."""
+    def end():
+        if threading.current_thread().name == "lcm-leaf-prep":
+            raise SystemExit
+        return []
+
+    ours = getattr(sys.modules.get("hermes_lcm.leaf_prep"), "_LEAF_PREP", None)
+    yield
+    report = threading.excepthook  # pytest's own also reports a thread that was asked to end
+    for thread in threading.enumerate():
+        prep = getattr(getattr(thread, "_target", None), "__self__", None) if thread.name == "lcm-leaf-prep" else None
+        if prep is not None and ours is not None and prep is not ours:
+            with pytest.MonkeyPatch.context() as patch:  # taken back: a plugin copy under another name serves several tests
+                patch.setattr(threading, "excepthook", lambda args: args.exc_type is SystemExit or report(args))
+                patch.setattr(prep, "_jobs_due", end)
+                with prep._condition:
+                    prep._condition.notify_all()
+                thread.join(5)
 
 
 _MAINTENANCE_SCHEDULERS = ("_ROLLUP_MAINTENANCE_SCHEDULER", "_EMBEDDING_MAINTENANCE_SCHEDULER")

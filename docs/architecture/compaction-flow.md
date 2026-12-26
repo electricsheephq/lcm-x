@@ -128,7 +128,22 @@ is due but not prepared waits for the worker while the summaries stay within
 twice their budget; above that the sweep makes it at once. The worker then keeps
 up to eight merges instead of four, and plans behind a group that still waits
 for a leaf, so deeper merges are prepared too. A sweep that used no prepared
-leaf, a forced one and one with a focus topic work as before.
+leaf and one with a focus topic work as before.
+
+A typed `/compress` without a topic takes the same way, also below the trigger,
+if at least one prepared leaf is ready (`_typed_compress_uses_prepared`). It uses
+them down to the depth target, or to the line that the same `/compress` reaches
+without this rule, if that is lower. Above the ordinary low water that line is
+the low water; below it, it is what the one call takes (`_typed_compress_reach`).
+If the leaves got that far, it ends without a call. Otherwise, or if none fits,
+it goes on as without the rule and asks the model for a leaf. In both cases it
+stores the merges that are ready. Below the trigger it asks for one of its own
+only if no ready leaf fitted and the summaries take more than twice their
+target; above it, it merges as the ordinary sweep does. What its calls would take
+is chosen by the pass itself before the first ready leaf is used (`typed_calls`).
+Below the ordinary low water, the ready leaves are enough once none of those
+messages is left. If some are, the next call takes at least them, also if they
+are fewer than one chunk.
 
 A compaction can run while the worker waits for the model. What is finished
 then is kept if it still fits (`_still_fits`): a leaf that starts exactly where
@@ -137,6 +152,20 @@ sources all stand and are in no other merge. The session and the database
 generation must be the same as at the start of the job. Text, order, model and
 settings are checked before use, as for every prepared leaf and merge. The job
 then ends, and the next turn's job starts from the new frontier.
+
+Nothing that happens in another chat ends a job for good. A turn in any chat
+stops the calls; the job waits for its end and goes on where it stopped
+(`_next_job`). A job that finds no background call left waits until enough of them
+are free, without a new turn of its chat (`_goes_on_with_calls`); it doesn't look
+earlier, also if a call that was kept for another chat is free before. Among the
+jobs that can go on, the chat near its trigger is first, then the one whose last
+call is longest ago. The same wait applies while the foreground has fewer than two
+calls left. The job ends when all is ready, when its chat goes on, or at a summary
+that failed or found no call for its next try twice. A quota stop delays all jobs of
+the profile. The summary that ran into it counts as begun: after a second quota stop
+at the same summary its job ends until its chat's next turn. An engine that closes takes only the job of its own chat along (`engine_left`), unless
+another engine has the same chat; the last engine of a database drops everything
+that is in memory.
 
 ### Between turns
 
@@ -149,7 +178,7 @@ flowchart TD
   G -->|no| WAIT["Stop; the next turn tries again"]
   G -->|yes| SUM["One summary call, result kept in memory"]
   SUM -->|"more to cover"| SL
-  SUM -->|"covered, or 16 leaves"| RDY["Prepared chain ready for the next pass"]
+  SUM -->|"covered, or no room for more leaves"| RDY["Prepared chain ready for the next pass"]
 ```
 
 - **Preparation due:** preparation is on, no turn is in flight, no ignore
@@ -228,8 +257,9 @@ condensation before foreground leaves, after any ready chain promoted by the
 sweep. Prepared leaves and merges live in memory. A small file per chat beside
 the database (`prep_file.py`) carries them over a restart: it is written whole
 after each change. `leaf_prep.restore` reads it while nothing is in memory: once
-after a start, and again after any engine on this database has ended, because
-that empties the memory for all its chats. It looks at the session start, at a
+after a start, again after any engine on this database has ended, because that
+empties the memory for all its chats, and again after this chat had to leave the
+memory because the process holds too many leaves. It looks at the session start, at a
 turn end and at the start of a compaction, and drops what no longer matches the
 frontier, the messages or the summary settings. When the cache is empty, the next turn above the
 preparation line prepares the chain again. Preparation does not
@@ -257,7 +287,7 @@ The detail line is followed by up to eight unmapped host-row diagnostics with me
 | `route_fingerprint_mismatch` | The summary route or its settings changed after the leaf was prepared |
 | `coverage_digest_mismatch` | The stored rows the leaf covers changed after it was prepared |
 | `fence_conflict` | Another publication took that position first, found while the leaf was being published |
-| `stale_evicted` | The process-wide cache of prepared leaves passed 64 and this conversation's chain was dropped to make room. It shows in the status counters only; no log line is written |
+| `stale_evicted` | The process-wide cache of prepared leaves passed 256 and this conversation's chain was dropped to make room. It shows in the status counters only; no log line is written |
 
 The tool-group check treats a call and its result as one unit. It follows the
 rows the leaf reads, including stored rows the host list no longer shows, and
