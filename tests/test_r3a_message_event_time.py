@@ -181,7 +181,7 @@ def test_recent_bytes(engine, monkeypatch, live, event_time_dates):
                 day_period = f"date:{day.date()}"
                 if period == day_period or period.startswith(("week:", "month:")):
                     assert sections[day_period]["uncovered"]["store_ids"] == [ids[SESSION, day]]
-        expected = "8c4a679e58dede8eb40ec863ff4c2ae02b720951e417933fedd1ab18b6e26da3"
+        expected = "5f33adaae267e3ec088b1cf2f3c715b6a2e0cd06ce87ce7fa3ab34270aca3eb8"
     assert _digest(responses) == expected
 
 

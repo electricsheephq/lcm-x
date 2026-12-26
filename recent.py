@@ -1527,9 +1527,9 @@ def _fit_messages(result, field, section, calendar, limit):
 
 def _words_room(said, budget):
     """The room that the person's own words get before the texts take theirs."""
-    words = sum(_json_text_cost(item.text[:_MESSAGE_CUTS[1]]) + 40 for _, section in said
-                for item in section.said if item.role == "user")
-    return min(words, budget // 4)
+    words = [_json_text_cost(item.text[:_MESSAGE_CUTS[1]]) + 40 for _, section in said
+             for item in section.said if item.role == "user"]
+    return min(sum(words) + 200 * len(said), budget // 4) if words else 0  # 200 for the names and counts around them.
 
 
 def _fit_said(result, said, calendar, limit):
