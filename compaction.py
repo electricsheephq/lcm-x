@@ -4087,9 +4087,9 @@ class CompactionMixin:
         return 0
 
     def _covers_less_than_its_calls(self, state: _CompressionState) -> bool:
-        """A typed /compress below the ordinary low water goes on with ready leaves, also under the depth target, as long as
-        something is left of what its calls would take."""
-        return state.typed_on_prepared and not state.typed_low_water and (
+        """A typed /compress goes on with ready leaves, also under the depth target, as long as something is left of what its
+        calls would take."""
+        return state.typed_on_prepared and state.typed_opened_sweep and (
             state.typed_calls is None or self._left_of_the_typed_call(state, state.working_messages) > 0)
 
     def _ordinary_low_water(self, raw_tokens_outside_tail: int) -> float:
@@ -4106,7 +4106,7 @@ class CompactionMixin:
             state.sweep_summary_prefix_before = 0
             self._last_threshold_full_sweep = state.sweep_status_before
             self._set_leaf_pass_limit(state)
-            state.max_leaf_passes = max(state.max_leaf_passes, len(state.typed_calls or ())) + state.leaf_passes
+            state.max_leaf_passes += state.leaf_passes
 
     def _prepared_work_is_enough(self, state: _CompressionState, *, saved: int = 0) -> bool:
         """#3439: such a pass asks the model for nothing more once the prompt is at or under the ordinary low water (or

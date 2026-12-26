@@ -1612,8 +1612,7 @@ class _LeafPrep:
             if oldest in self._merge_recency:
                 self._drop_merge_state_locked(oldest)
             if oldest in self._unsaved:
-                del self._unsaved[oldest]
-                self._changed.pop(oldest, None)  # its old file is not read again: it holds what was used or refused
+                del self._unsaved[oldest]  # its old file is not read again: it holds what was used or refused
             else:
                 self._restored.discard(oldest)
 
