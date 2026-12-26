@@ -3518,7 +3518,10 @@ class CompactionMixin:
 
     def _match_replay_in_any_order(self, working, stored, covered):
         """#1162: the run's rows when a summary covers a message that was stored late: list and store hold the same messages in
-        another order. Each needs a covered row of its own that says the same, and no row between them may be uncovered."""
+        another order. Each needs a covered row of its own that says the same, and no row between them may be uncovered. Words
+        behind a payload marker say more than the payload's row, which is all that the comparison sees (#3191)."""
+        if any(_has_embedded_payload_marker(message.get("content")) for message in working):
+            return []
         self._load_host_rewrite_overrides(stored)
         said, used, rows = {}, set(), []
         try:
