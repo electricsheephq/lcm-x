@@ -3,6 +3,7 @@
 import json
 import sqlite3
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -540,6 +541,51 @@ def test_a_word_search_without_weight_gets_no_page(engine):
     say(engine, "recent", *(f"The kiln did fire, day {number}." for number in range(9)), age_days=1)
     index(engine, limit=20)
     assert set(shown(ask(engine))) <= set(meant)
+
+
+def test_a_search_by_meaning_without_weight_gets_no_places(engine):
+    history(engine)
+    say(engine, "recent", *(f"The kiln did fire, day {number}." for number in range(9)), age_days=1)
+    say(engine, "recent", *(f"{SAME_MEANING} Day {number}." for number in range(9)), age_days=1)
+    index(engine, limit=20)
+    engine._config.recall_arm_weights = {"fts": 1.0, "summary": 1.0, "chunk": 0.0}
+    words = words_only(engine)
+    result = ask(engine)
+    assert "indexed" in result and len(words) == 8 and shown(result) == words
+
+
+def test_a_locked_database_holds_the_count_up_no_longer_than_its_time(engine, tmp_path):
+    history(engine)
+    index(engine, limit=20)
+    copy = tmp_path / "copy.db"
+    with sqlite3.connect(copy) as target:
+        engine._store.connection.backup(target)
+    target.execute("PRAGMA journal_mode = DELETE")
+    there = SimpleNamespace(_store=SimpleNamespace(db_path=copy))
+    assert tools._recall_index_reach(there, time.monotonic() + 5)[2:] == (20, 300)
+    target.execute("BEGIN EXCLUSIVE")
+    started = time.monotonic()
+    assert tools._recall_index_reach(there, started + 0.3) is None
+    assert time.monotonic() - started < 1.5
+    target.close()
+
+
+def test_a_deleted_vector_takes_the_range_with_it_until_the_next_pass(engine):
+    history(engine)
+    [fact] = say(engine, "recent", SAME_MEANING, age_days=1)
+    say(engine, "recent", *(f"The kiln did fire, day {number}." for number in range(9)), age_days=1)
+    index(engine, limit=20)
+    assert fact in shown(ask(engine))
+    with sqlite3.connect(engine._store.db_path) as conn:
+        assert conn.execute("DELETE FROM lcm_chunk_meta WHERE store_id = ?", (fact,)).rowcount == 1
+
+    result = ask(engine)
+
+    assert "indexed" not in result and result["provenance"]["arms_run"] == ["fts"]
+    assert result["degraded_reason"] == FILLING
+    for _ in range(3):
+        command._chunk_backfill_run(engine._config, engine._store.db_path, limit=20, policy="", incremental=True, apply=True, retry_uncertain=False)
+    assert "indexed" in ask(engine) and fact in shown(ask(engine))
 
 
 def test_a_cut_search_still_comes_first(engine, monkeypatch):

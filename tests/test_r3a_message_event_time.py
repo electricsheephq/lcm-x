@@ -229,10 +229,10 @@ def test_unbounded_sql_bytes(engine, monkeypatch):
             conn.set_trace_callback(None)
     selects = [statement for statement in trace if statement.lstrip().startswith(("SELECT", "WITH"))]
     assert len(selects) >= 5
-    # The head-copy port (#3324) adds one bounded copy probe, the first statement (the session-load count's copy check);
-    # every other statement is unchanged, except for one key: answers of LCM-X's own tools go last.
+    # No probe for stored summary heads in a store that never marked one. The statements are those from before, except
+    # for one key: answers of LCM-X's own tools go last.
     selects = [without_own_answer_key(statement) for statement in selects]
-    assert _digest(selects) == "76e65742760718dbfcf9e233d925e49b047ef02158f16d8e3c0dfe018545a9e9"
+    assert _digest(selects) == "efe0121d66bffb4478c85603a68eaa79b1dce6b3505849afae763125b74589fd"
 
 
 @pytest.mark.parametrize("mode", ("adjacent", "session", "hint"))

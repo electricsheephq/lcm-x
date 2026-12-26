@@ -335,10 +335,15 @@ def _older_step_ends(body, start):
 class SurvivalFitMixin:
     """Mixed into LCMEngine; reads ``self._store``, ``self._config`` and ``self.context_length``."""
 
-    def _survival_measure(self, messages) -> int:
-        host = _host_estimate(messages)
-        counted = count_messages_tokens(messages)
+    def _survival_measure(self, messages, budget=None) -> int:
+        messages = self._as_the_host_shows(messages, budget)
+        host, counted = _host_estimate(messages), count_messages_tokens(messages)
         return counted if host is None else max(host, counted)
+
+    def _as_the_host_shows(self, messages, budget=None):
+        """#3774: these rows of the pass as they go back, with the send times. ``budget``: that of the pass, once it is over."""
+        as_shown = getattr(budget or getattr(self, "_foreground_budget", None), "as_shown", None)
+        return as_shown(messages) if as_shown else messages
 
     def _survival_fit_budget(self, messages, observed_tokens, window_cap: Optional[int] = None,
                              request_cap: Optional[int] = None) -> Optional[int]:
@@ -357,6 +362,7 @@ class SurvivalFitMixin:
 
     def _survival_host_overhead(self, messages, observed_tokens) -> int:
         """Largest observed overhead for this binding, capped at half the window (#1012 F4, #671)."""
+        messages = self._as_the_host_shows(messages)
         counted = _host_estimate(messages)
         counted = count_messages_tokens(messages) if counted is None else counted
         overhead = max(0, int(observed_tokens or 0) - counted)

@@ -9,9 +9,11 @@ import ast
 import importlib
 import inspect
 from itertools import product
+import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import textwrap
 from types import ModuleType
@@ -244,6 +246,33 @@ def _public_method_differences(real, stub):
 def test_ci_stub_has_every_real_public_method(monkeypatch):
     differences = _public_method_differences(_real_engine(monkeypatch), _stub_engine())
     assert not differences, "ContextEngine stand-in method differences:\n" + "\n".join(differences)
+
+
+@pytest.mark.issue(3774)
+@pytest.mark.skipif(
+    not os.environ.get("LCM_REAL_HERMES_SRC"), reason="LCM_REAL_HERMES_SRC is not set"
+)
+@pytest.mark.parametrize("zone", ["", "Atlantic/Reykjavik", "America/New_York", "Asia/Kolkata"])
+def test_the_send_time_is_the_one_the_real_host_shows(tmp_path, zone):
+    """LCM asks the host for the words it puts before a user row. They must be what the host really puts there."""
+    probe = """
+import json, sys
+from gateway.message_timestamps import render_user_content_with_timestamp
+from hermes_time import get_timezone
+sys.path.append(sys.argv[1])
+from message_content import host_send_time
+print(json.dumps([[host_send_time(at) + "disk full", render_user_content_with_timestamp("disk full", at, tz=get_timezone())]
+                  for at in (1_790_000_000.25, 1_800_000_000, "2026-09-21T14:13:20+00:00")]))
+"""
+    completed = subprocess.run(
+        [os.environ.get("LCM_REAL_HERMES_PYTHON") or sys.executable, "-c", probe, str(REPO_ROOT)],
+        capture_output=True, text=True, timeout=60, check=False,
+        env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "HERMES_HOME": str(tmp_path), "HERMES_TIMEZONE": zone, "TZ": "UTC",
+             "PYTHONPATH": os.environ["LCM_REAL_HERMES_SRC"], "PYTHONDONTWRITEBYTECODE": "1", "HERMES_DISABLE_LAZY_INSTALLS": "1"},
+    )
+    assert completed.returncode == 0, completed.stderr[-4000:]
+    for ours, hosts in json.loads(completed.stdout.strip().splitlines()[-1]):
+        assert ours == hosts != "disk full"
 
 
 def test_optional_completion_still_checks_override_call_shapes():

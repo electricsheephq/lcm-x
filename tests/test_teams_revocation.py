@@ -48,7 +48,7 @@ def _context(**overrides) -> AccessContextV1:
         read_policy_ref="policy-a",
         lease_id="lease-a",
         issued_at=datetime(2025, 1, 1, tzinfo=timezone.utc),
-        expires_at=datetime(2027, 1, 1, tzinfo=timezone.utc),
+        expires_at=datetime(2100, 1, 1, tzinfo=timezone.utc),
     )
     fields.update(overrides)
     return AccessContextV1.from_host(**fields)

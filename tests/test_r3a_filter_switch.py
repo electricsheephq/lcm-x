@@ -200,15 +200,16 @@ def test_filter_switch_bytes(tmp_path, monkeypatch, live, enabled):
 # other chats: a hit counts as found only when its whole text holds every term, so ``grep-like-all`` and
 # ``grep-like-session`` read a row by its id. They were written anew when SQLite's own reads of the word index's settings
 # left the trace (#3280): with this trace, main at 2bec27a2d and the change gave the same fingerprints on one machine.
+# And for ``load-page`` and ``load-anchor`` alone: the page no longer searches the chat for a stored summary head.
 BASELINES = {
     ("off", "replay", "response"): "6c128982bb07518ba23ce8180c82459c901a2b127199985eb1b8bd3f8568063d",
-    ("off", "replay", "sql"): "6342056a3d9b21a9390f276590a6c5546b640d0a90e6f0566e9e8751053c1eac",
+    ("off", "replay", "sql"): "eaac2fa9914c9163fc124a4fed8ab52b9f0a6db6914fc9f3982d43029f205911",
     ("off", "live", "response"): "0d3c05408c04c81565171d9f918d92d91390fea156a38416c29425d7208c2d98",
-    ("off", "live", "sql"): "d63469cb92bee8256c8976e95687c7be9fa37ad4742b426a01d2c7ec8edde06a",
+    ("off", "live", "sql"): "70ceeddd9f7796602d82234826dd95af5e80271967d7ae2d4b8806877c293e2d",
     ("on", "replay", "response"): "cfc90e55353b4fe0097357b54bfbf02e325a50153406eb180154c24e8972a4f9",
-    ("on", "replay", "sql"): "ae0b429e5a0c2cbb516388b8297a7941b43cd5cfe20a31ad42f4be77dd936a0b",
+    ("on", "replay", "sql"): "0db3a66da871305b796a3893505265073847f33dd41d25ec29aba7c55d2f64aa",
     ("on", "live", "response"): "0d3c05408c04c81565171d9f918d92d91390fea156a38416c29425d7208c2d98",
-    ("on", "live", "sql"): "ae5e7d4e65facb090081984814a3f816602ab2b1a985a764e265b7c40977b2ae",
+    ("on", "live", "sql"): "38be5e00e490b03408e251837de75eff854d453da38ca216910d8c865f535743",
 }
 
 

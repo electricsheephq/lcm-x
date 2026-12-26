@@ -1241,6 +1241,14 @@ class _LeafPrep:
             int(row["store_id"]): rows[index + 1] if index + 1 < len(rows) else None
             for index, row in enumerate(rows)
         }
+        # A piece that ends behind one of these rows can cut a row that Hermes joins: from two questions in a row, or from a
+        # message that was sent into a turn, which is stored behind the turn's answer, and the row it stood beside.
+        joined_behind, sent = set(), False
+        for row in reversed(rows):
+            after = (following[row["store_id"]] or {}).get("role", "user")
+            sent = after != "user" and (sent or row["role"] == after == "assistant")
+            if sent or following[row["store_id"]] and row["role"] == after == "user":
+                joined_behind.add(row["store_id"])
         merge_append_bases = _stored_merge_append_bases(rows) if config.summary_input_stamps else {}
         stamp_rows = {row["store_id"]: row for row in rows} if config.summary_input_stamps else {}
         messages = _summary_input(rows, config, job.hermes_home, job.session_id)
@@ -1389,9 +1397,10 @@ class _LeafPrep:
                 if not (config.dynamic_leaf_chunk_enabled or config.threshold_full_sweep_enabled):
                     context_cap = int(job.context_length * 0.4) if job.context_length >= 50_000 else None
                     limit = stamped_static_leaf_ceiling(config, context_cap, focus_topic=job.focus_topic)
-            used, end = 0, position
+            used, end, sums = 0, position, [0]
             while end < len(messages):
                 used += measure(end)
+                sums.append(used)
                 if used > limit and end > position:
                     break
                 end += 1
@@ -1400,6 +1409,10 @@ class _LeafPrep:
             if used < minimum:
                 return position  # never a partial chunk: the next turn brings more rows
             safe_end = position + tool_group_safe_end(messages[position:], end - position)
+            whole = next((at for at in range(safe_end, position, -1)
+                          if unit_end(at) and rows[at - 1]["store_id"] not in joined_behind), position)
+            if 2 * sums[min(whole - position, len(sums) - 1)] >= minimum:  # not a call for a few words
+                return whole
             return leaf_host_unit_end(position, safe_end, len(rows), unit_end) or position
 
         starts_early = bounds[0] < job.threshold_tokens - 0.15 * job.context_length

@@ -436,7 +436,8 @@ def test_rebuild_command_warns_first_and_builds_with_apply(make, home, model, ap
     assert f"`/lcm {command}`" in text
     assert model.calls == [] and _rows(engine) == before
     assert "requires <day|week|month|all>" in handle_lcm_command("rollups rebuild apply", engine)  # still checked first
-    assert f"rebuild week {TODAY.isoformat()} apply`" in handle_lcm_command("rollups rebuild week", engine)
+    today = datetime.now(timezone.utc).date()  # not TODAY: a run can pass midnight after this file was loaded
+    assert f"rebuild week {today.isoformat()} apply`" in handle_lcm_command("rollups rebuild week", engine)
 
     text = handle_lcm_command(command.replace("apply", apply), engine)
     assert "status: complete" in text and f"- day {MONDAY.isoformat()}: ready" in text and model.calls

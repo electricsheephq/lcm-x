@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import random
 import re
+import time
 from copy import deepcopy
 
 import pytest
@@ -110,6 +111,24 @@ def test_hermes_leaves_a_made_up_summary_message_as_it_is(seed):
     assert _loaded([{"role": "user", "content": shown}])[0]["content"].strip() == shown
     assert _known(shown, *nodes)[1] == [1, 2]
     assert summary_prefix._without_host_triggers(shown) == shown
+
+
+def test_the_tag_is_found_in_the_same_places_as_with_two_runs_of_blanks():
+    before = re.compile("|".join([*map(re.escape, summary_prefix._HOST_FIXED_TEXTS), r"<\s*/?\s*memory-context\s*>"]), re.IGNORECASE)
+    rng, found = random.Random(3962), 0
+    for _ in range(20_000):
+        text = "".join(rng.choices([" ", "\n", "\t", "/", "<", ">", "memory-context", "Memory-Context"], k=12))
+        spans = [match.span() for match in before.finditer(text)]
+        assert [match.span() for match in summary_prefix._HOST_TRIGGER_RE.finditer(text)] == spans
+        found += len(spans)
+    assert found > 1000
+
+
+def test_a_long_run_of_blanks_behind_a_bracket_costs_no_time():
+    text = "memory-context <" + " " * 100_000
+    started = time.monotonic()
+    assert summary_prefix._without_host_triggers(text) == text
+    assert time.monotonic() - started < 2
 
 
 def test_an_old_confirmation_is_marked_as_expired():
