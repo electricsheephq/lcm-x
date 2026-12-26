@@ -42,12 +42,15 @@ vary even between identical runs, including before the summary zone existed.
 With stamps and the coverage line enabled, a zone with an offset makes stored
 summaries a few characters longer. This changes how near-identical summaries
 rank in the capped reference lists and adds a merge in one synthetic store, so
-the tests omit individual arm outcomes in that comparison.
+the tests omit individual arm outcomes, and the rule that follows from them, in
+that comparison.
 
 The recent tool is also run with rollups off. The report records whether a
 ready rollup or fallback served each answer, along with any reported fallback
 reason. If the result includes textless raw handles, the cell reads the
-referenced rows for scoring. A raw day with rows and no usable evidence is
+referenced rows for scoring. A message whose words stand in `messages` counts
+as returned by its store ID, also when it is shortened. A line of tool calls
+doesn't count, because it shows no output. A raw day with rows and no usable evidence is
 `unusable`.
 
 `boundary.json` contains all arm outcomes, event IDs, summary lineage and

@@ -94,6 +94,7 @@ BOOLEAN_POLICIES = {
         LCM_SUMMARY_INPUT_STAMPS LCM_SUMMARY_COVERAGE_LINE
         LCM_RECALL_EXACT_RERUN_ENABLED LCM_ROLLUP_PAGED_READ_ENABLED
         LCM_ROLLUP_FROM_FIRST_LEVEL LCM_LOCAL_DAYS LCM_COVER_NOTES_ENABLED
+        LCM_RECENT_OTHER_CHATS
         LCM_SUMMARY_CITATION_DATES
         LCM_SUMMARY_COVERAGE_LINE_LEGACY
     """.split(), (None, TRUE_VALUES, FALSE_VALUES)),
@@ -124,6 +125,7 @@ RAW_READERS = {
     # The default-off recorder (#2243): its directory in install, its byte cap and
     # the profile-scoped HERMES_SESSION_* fallback in _command_context.
     "recorder.py": {"install", "start", "_command_context"},
+    "recent.py": {"_person_asks"},  # HERMES_KANBAN_TASK is the id of the card that Hermes' kanban worker runs (#3280).
     "rollup_periods.py": {"host_zone"},  # Was LCM_SUMMARY_TIME_ZONE given as "UTC", or is that the default (#3280)?
 }
 

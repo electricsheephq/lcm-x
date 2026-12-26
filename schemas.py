@@ -962,11 +962,18 @@ LCM_RECENT = {
     "name": "lcm_recent",
     "description": (
         "Read recent conversation history composed by UTC day. Closed days may use ready rollups. "
-        "The open day uses summaries and uncovered message handles. Newly composed sections name their "
+        "The open day uses summaries. Where messages are in no summary yet, the newest such section gives "
+        "their own words in `messages` (store id, time, role; tool calls by name, tool outputs as a count) "
+        "as far as they fit; messages_left_out and messages_shortened count what did not. "
+        "Open one message or tool output with lcm_expand(store_id=...). "
+        "Newly composed sections name their "
         "input in source. Carried legacy rollup sections have kind, period_kind and period_start instead. "
-        "Coverage reports probe completeness, and ranges identify verified empty days or days without a "
-        "coverage result. When uncovered.load_rest is present, call the named tool with those values, "
-        "and follow next_cursor, to read the rest. "
+        "Coverage reports probe completeness, and ranges identify empty days or days without a "
+        "coverage result. If you need more than the answer shows and uncovered.load_rest is present, call the "
+        "named tool with those values, and follow next_cursor. "
+        "At the computer other_chats brings the other local chats of the period, so this also answers in a new chat there; "
+        "other_chats_note says what is not in it. An empty day means none in the chats looked at, elsewhere only the running one. "
+        "Read a chat without content, or with cut content, with its load_rest. "
         "If the answer has `incomplete`, some days were not read: ask once more, or for fewer days. "
         "If it is cut off again, tell the person which days are missing."
     ),
@@ -984,7 +991,7 @@ LCM_RECENT = {
             "scope": {
                 "type": "string",
                 "enum": ["conversation"],
-                "description": "Use the active conversation. Cross-session rollups are future work.",
+                "description": "The only value is conversation.",
                 "default": "conversation",
             },
             "limit": {

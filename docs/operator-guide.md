@@ -749,6 +749,7 @@ Useful environment variables:
 | `LCM_ROLLUP_BUILDS_PER_TURN` | `0` | A positive value enables turn-end requests and sets the session's build-start allowance. Zero and negative values keep the default behavior. |
 | `LCM_ROLLUP_FROM_FIRST_LEVEL` | by store | Unset or invalid: on for a store whose rollup tables this release made, off for every store that already had them. `true` or `false` wins on every store. See [Which stores build from first-level summaries](#first-level-stores). When on, build day rollups from dated first-level summaries, weeks from ready days, and months from ready whole weeks and edge days. Existing rows stay readable. To replace older rows for a month, rebuild its content days first, its whole weeks second, and the month last. Each `/lcm rollups rebuild` command takes one date, in the days of the store. |
 | `LCM_LOCAL_DAYS` | by store | Unset or invalid: a store that Hermes opens empty and with rollups on counts in its own time zone, every other store in UTC days. `true`: the days of `LCM_SUMMARY_TIME_ZONE` on every store. `false`: UTC days on every store. See [Local days](#local-days). |
+| `LCM_RECENT_OTHER_CHATS` | `true` | At the computer `lcm_recent` also brings the text of the other local chats. `false`: it reads the running chat only, as before. See [whose chats count](retrieval-tools.md#other-chats-at-the-computer). |
 | `LCM_COVER_NOTES_ENABLED` | `false` | If hidden stored messages exceed the threshold (80,000 tokens at defaults), write cover notes so compaction can reach the visible chat sooner. A note records the date range and message count. Each pass writes up to eight notes. |
 | `LCM_ROLLUP_LOOKBACK_DAYS` | `90` | With per-turn builds on, bounds how far back automatic catch-up looks, measured from today's date in the store's days. Zero or negative removes the limit. |
 | `LCM_EXPANSION_TIMEOUT_MS` | `120000` | Timeout for one `lcm_expand_query` synthesis call |
@@ -1157,7 +1158,7 @@ leave those slots available. A closed day is eligible once a check proves that
 summaries cover all of its messages, or once it has been closed for 24 hours. The check covers at most 2,000
 messages per session, so a larger day waits the 24 hours. Until a ready daily summary can answer for a closed day,
 `lcm_recent` answers for it from the day's stored summaries instead, within the same length limit; the
-[retrieval tools](retrieval-tools.md) page describes those responses and their uncovered-message handles.
+[retrieval tools](retrieval-tools.md) page describes those responses and how they give messages that no summary covers.
 Automatic attempts use the
 rollup spend guard and a 60-minute cooldown per row. With the default
 `LCM_ROLLUP_BUILDS_PER_TURN=0`, after compaction,

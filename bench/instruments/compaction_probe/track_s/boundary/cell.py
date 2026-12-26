@@ -27,6 +27,7 @@ SEARCH_ARGS = {
     "lcm_grep": dict(query=QUERY, limit=100, mode="full_text", content_scope="history"),
     "lcm_recall": dict(query=QUERY, limit=25),
 }
+SHOWN_MESSAGE = re.compile(r"#(\d+) \d\d:\d\d (?!tools: )\w+: ")  # A message line of lcm_recent, by store id.
 READ_TIME = datetime(2026, 12, 5, 12, tzinfo=UTC)
 CELL_KEYS = ("store", "shape", "level", "day", "tool", "rollups")
 RECENT_PENDING = "lcm_recent PENDING the local-day setting"
@@ -172,7 +173,7 @@ def _recent_reasons(response):
 
 
 def score_raw(response, tool, rows, gold, traps, *, day_has_rows=True):
-    """Score only returned raw evidence, resolving recent's textless handles."""
+    """Score only returned raw evidence, resolving recent's textless handles and the messages it shows by store id."""
     text = []
     handles = set()
     for row in _tool_rows(response, tool):
@@ -180,6 +181,7 @@ def score_raw(response, tool, rows, gold, traps, *, day_has_rows=True):
             handles.update(row.get("uncovered", {}).get("store_ids", []))
             if row.get("store_id") is not None:
                 handles.add(row["store_id"])
+            handles.update(int(shown[1]) for shown in map(SHOWN_MESSAGE.match, row.get("messages", [])) if shown)
         elif row.get("node_id") is None:
             text.append(_text(row))
     text.extend(rows[handle]["content"] for handle in sorted(handles) if handle in rows)
