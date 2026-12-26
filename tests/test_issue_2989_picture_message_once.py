@@ -11,6 +11,7 @@ from copy import deepcopy
 from types import ModuleType
 
 import pytest
+from agent.context_engine import ContextEngine
 
 from hermes_lcm import escalation, host_uid_emit, reconcile
 from hermes_lcm.compaction import CompactionMixin
@@ -525,6 +526,19 @@ def test_a_quoting_message_without_its_last_blank_keeps_its_one_row(tmp_path):
         engine._load_host_rewrite_overrides([own])
         assert engine._message_replay_identity(view[4]) in engine._stored_row_forms(own)
         assert len(stored(engine)) == 8
+
+
+@pytest.mark.parametrize("shown", ["parts", "saved text", "another picture"])
+def test_a_stopped_turn_behind_a_picture_is_stored(tmp_path, monkeypatch, shown):
+    """Hermes reports a stopped turn once, and an /undo right after it takes the turn out of the list for good. By then an
+    earlier picture stands there as its saved text. A list that shows another picture there is not the one LCM-X knows."""
+    monkeypatch.setattr(ContextEngine, "on_turn_complete", lambda *a, **k: None, raising=False)
+    form = {"parts": asked("look", 1), "saved text": saved("look", 1), "another picture": saved("look", 2)}[shown]
+    with opened(tmp_path) as engine:
+        turn(engine, OPENING, row(3, asked("look", 1)), ANSWER)
+        stopped = [row(5, "read the note"), row(6, "reading", "assistant"), row(7, "Operation interrupted", "assistant")]
+        engine.on_turn_complete([*OPENING, row(3, form), ANSWER, *stopped], interrupted=True)
+        assert stored(engine)[4:] == ([] if shown == "another picture" else [m["content"] for m in stopped])
 
 
 def test_two_pictures_with_the_same_words_stay_two(tmp_path):
