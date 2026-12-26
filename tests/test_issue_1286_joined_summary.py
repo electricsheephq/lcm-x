@@ -131,15 +131,18 @@ def test_only_our_own_untouched_summary_counts(cut, change):
 
 def test_a_fault_stores_it(cut, monkeypatch):
     from hermes_lcm.store import MessageStore
+    real = MessageStore.get_batch
 
-    def broken(self, store_id):
-        raise RuntimeError("a fault")
+    def broken(self, ids):
+        if len(ids) == 1:
+            raise RuntimeError("a fault")
+        return real(self, ids)
 
     head = joined(cut.block, cut.question)
     with opened(cut.path) as engine:
         before = len(stored(engine))
         with monkeypatch.context() as patch:
-            patch.setattr(MessageStore, "get", broken)
+            patch.setattr(MessageStore, "get_batch", broken)
             engine.ingest([deepcopy(head), *loaded(cut.rest)])
         assert head["content"] in [row[1] for row in stored(engine)[before:]]
 
@@ -210,20 +213,20 @@ def edited(cut, *texts, uid="edited"):
     return cut.row(uid, "user", texts[-1])
 
 
+@pytest.mark.parametrize("shown", [0, 1])
 @pytest.mark.parametrize("texts", [("ok", "ok\n\nand a word more"), ("ok\n\nand a word more", "ok"), ("ok", "fine")])
-def test_only_the_newest_text_of_an_edited_message_counts(cut, texts):
-    new = edited(cut, *texts)
-    with opened(cut.path) as engine:
-        before, old = len(stored(engine)), joined(cut.block, {**new, "content": texts[0]})
-        engine.ingest([joined(cut.block, new)])
-        assert stored(engine)[before:] == []
-    assert start(cut, old) == keys([old])
+def test_an_edited_message_is_stored(cut, texts, shown):
+    """Two texts under one id: nothing says which of them the list means, so the row is stored as before."""
+    head = joined(cut.block, {**edited(cut, *texts), "content": texts[shown]})
+    assert start(cut, head) == keys([head])
 
 
-def test_an_outdated_text_never_stands_for_a_new_one(cut):
-    """The old texts of two messages together say what the list says, but the second message was edited since: that text is new."""
-    first, second = edited(cut, "Yes\n\nPlease", "Yes"), edited(cut, "wait", uid="second")
-    head = joined(cut.block, first, {**second, "content": "Please\n\nwait"})
+@pytest.mark.parametrize("first", [("Yes\n\nPlease", "Yes"), ("Yes", "Yes\n\nPlease", "Yes")], ids=["edited", "and-back"])
+@pytest.mark.parametrize("second", [("wait",), ("wait", "Please\n\nwait")], ids=["not-seen", "stored"])
+def test_an_outdated_text_never_stands_for_a_new_one(cut, first, second):
+    """An old text of one message and an old text of the next one can together say what the list says."""
+    one, two = edited(cut, *first), edited(cut, *second, uid="second")
+    head = joined(cut.block, one, {**two, "content": "Please\n\nwait"})
     assert start(cut, head) == keys([head])
 
 

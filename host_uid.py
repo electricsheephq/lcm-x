@@ -538,9 +538,10 @@ class HostUidShadowMixin:
         if end is None or len(set(nodes)) != len(nodes):
             return False
         carry = self._load_compression_carry_ranges() if joined else ()
-        for uid in joined:  # an edited message has several rows: the newest one counts
-            row = self._store.get(max((sid for sid, _kind in (bound or {}).get(uid, ())), default=0))
-            if row is None or row["role"] != "user" or not self._identity_anchor_owned(row, carry):
+        for uid in joined:
+            rows = self._store.get_batch([sid for sid, _kind in (bound or {}).get(uid, ())]).values()
+            row = next((row for row in rows if row["role"] == "user" and self._identity_anchor_owned(row, carry)), None)
+            if row is None or len({(one["content"] or "").rstrip() for one in rows}) > 1:  # edited: which text is meant?
                 return False
             said = [said for said in (row["content"] or "", (row["content"] or "").rstrip())  # Hermes cuts blanks off the end
                     if text.startswith(f"\n\n{said}", end) and text[end + 2 + len(said):][:2] in ("", "\n\n")]
