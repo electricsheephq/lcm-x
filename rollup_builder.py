@@ -816,7 +816,7 @@ def _own_day_text(dag, config, scope, sources, hermes_home, limit):
             if parts and (clipped or size > room):
                 whole = False
                 continue
-            room -= size
+            room = -1 if clipped else room - size  # Beside cut messages stands nothing else.
             whole = whole and not clipped
             held |= set() if clipped else {node}
             parts[node] = f"[Summary node {node}]\n{header.partition('; whole ')[0]}\n{body}"
