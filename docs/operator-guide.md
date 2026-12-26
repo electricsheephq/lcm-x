@@ -399,11 +399,11 @@ Expected signals:
 - ordinary skill discovery includes `hermes-lcm`; plugin-qualified explicit
   loading is `hermes-lcm-x:hermes-lcm` on hosts that support plugin skills
 
-On the `main` line, output with all three opt-in flags enabled is:
+For v0.35.0, output with all three opt-in flags enabled is:
 
 ```text
 Plugins (1):
-  ✓ hermes-lcm-x v0.30.0 (16 tools)
+  ✓ hermes-lcm-x v0.35.0 (16 tools)
 
 Provider Plugins:
   Context Engine: lcm-x
@@ -411,17 +411,28 @@ Provider Plugins:
 
 Older `v0.23.x` stable tags report `hermes-lcm v0.23.x (15 tools)` and
 engine `lcm`. Version text alone is not release proof; verify the loaded commit
-and tag. A `main` checkout reports the version in its `plugin.yaml`, which can be older than
-the latest release.
+and tag. v0.35.0 is a minor release cut from `main` at `a23c99e0`
+on `release/v0.35.0`. The `v0.35.0-rc1` tag carries it first. It requires Hermes 1.0.3 or newer,
+as v0.34.2 does. Real-host CI checks Hermes 1.0.3, 1.0.5, 1.0.7, 1.0.8, 1.1.0
+and Hermes `main`.
+The gauntlet runs at the last rc tag. The GA tree must be that rc tree plus the
+GA release-notes file.
 
 ### Going back to an earlier release
 
-The current stable release is the one marked **Latest** on the
-[releases page](https://github.com/electricsheephq/lcm-x/releases/latest). The notes of each
-release name the release to go back to and what changes on the way. Take a SQLite-safe backup
-first, reinstall the earlier release (`--force --ref <its commit>`) and keep the database as it is:
-restoring the backup instead drops the rows stored since. Compare ordered raw messages and summary
-provenance through upgrade, rollback and re-upgrade.
+At the v0.35.0 cut, the latest stable release was v0.34.2, tagged at
+`4b3751247251bf63a3a38417bd5739f2e46aee9d`. v0.35.0 adds no table and no column.
+
+Take a SQLite-safe backup first, and keep the current database: restoring the
+backup instead drops the rows stored since. If you sign in with Codex, first run
+`hermes config set compression.codex_responses_native false`. Then stop every Hermes process,
+reinstall v0.34.2 with
+`hermes plugins install https://github.com/electricsheephq/lcm-x --force --ref 4b3751247251bf63a3a38417bd5739f2e46aee9d`
+and keep the database. Then start the processes again.
+
+Each release's notes name its rollback target and what changes on the way.
+Compare ordered raw messages and summary provenance through upgrade, rollback
+and re-upgrade.
 
 - **If `scripts/install.sh` linked the plugin to a checkout,** Hermes refuses to replace it. Run
   `git checkout <tag>` in that checkout instead.
@@ -432,6 +443,11 @@ provenance through upgrade, rollback and re-upgrade.
 These points apply when you go back past the release they name. The notes of the releases in between
 can add more:
 
+- **v0.35.0.** With a Codex sign-in, the command above comes first: without it OpenAI's own compaction is on again, and
+  LCM-X makes few or no summaries (#1068).
+  Restart every Hermes process that uses the store after going back. A store that began empty with v0.35.0
+  counts days in your own time zone; an older release counts them in UTC and rebuilds the day, week and month summaries. While
+  both run on one store, each keeps changing them back. Messages and other summaries are not touched.
 - **v0.33.0.** It changes no tables or columns; keep the database. v0.32.1 ignores the profile stamp, so the guard
   against a store stamped for another profile is off again. It treats rollups that v0.33.0 set aside as out of date
   and builds them again: in a session with more than 4,096 summaries those fail on its old limit, and rollups that
@@ -920,6 +936,7 @@ and each move rebuilds the rollups. Turning the setting off is a change to UTC a
 
 A release from v0.33.1 on that does not know the store's own zone moves the rollups to UTC days, and this release
 moves them back to the store's days when you return. Each way costs about one model call for each period with content.
+The same happens again and again if two releases, one of them older than v0.35.0, run on one store at the same time.
 Before you go back to a release older than v0.33.1, set `LCM_LOCAL_DAYS=false`, let one maintenance pass run and
 check that `/lcm rollups` shows `time_zone: UTC`. Such a release does not read the note and
 would serve rollups of local days as UTC days.
@@ -2718,6 +2735,8 @@ clean one in `user_message`, and the one the model sees in the last user row of
 `conversation_history` (with an image description, a quoted reply or a restart
 note, for example). LCM-X stores one or the other, depending on when it first
 reads the turn. If the two differ, make a key for each and try both.
+If both keys find a message and the two answers differ, the match is ambiguous: use neither. With an image link and text
+that a memory or another plugin added, neither of the two texts may equal the stored one, and both keys find nothing.
 
 Use `b` if you stamp before storage. It returns the earliest match from 5 seconds
 before the stamp to 24 hours after it. Use `a` if you stamp after storage. It
@@ -2729,6 +2748,7 @@ An answer names a stored message with the same session, role and text. If that
 text occurs more than once in the window, it can be another occurrence: a "Done."
 repeated within 5 seconds of the stamp, or an earlier or later one when the
 message itself was not stored with the same text.
+The key holds only 12 digits of the checksum. That is enough to find a message, but it is no proof that the text is the same.
 
 Some messages can remain unresolved because storage changes the content: text of
 more than about 100,000 characters or 25,000 tokens, tool results over the
