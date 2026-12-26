@@ -524,3 +524,201 @@ def test_a_rotated_child_without_rows_of_its_own_goes_on_after_an_unsaved_compac
             assert engine._last_compression_status == "compacted", engine._last_compression_noop_reason
         said = "\n".join(row["content"] for sid in ("S", "S1") for row in engine._store.get_session_messages(sid, limit=100_000))
         assert said.count(SENT) == said.count("sent-n" + PAD) == 1
+
+
+@pytest.mark.parametrize("moment", ["before-plain", "before-final", "in-tool"])
+@pytest.mark.parametrize("timed", [False, True], ids=["untimed", "timed"])
+def test_a_reply_mentioning_context_summary_still_stores_its_delivery_once(tmp_path, moment, timed, mode):
+    """#3927 shape 1: ordinary reply prose mentioning CONTEXT SUMMARY beside a delivery is not an LCM scaffold."""
+    _state_db(tmp_path, [("S", None, None)])
+    chat = Chat()
+    reply_text = "Here is the CONTEXT SUMMARY you asked for." + PAD
+    with opened(tmp_path) as engine:
+        for name in ("a", "b"):
+            turn = chat.turn(name, "read")
+            engine.ingest([*loaded(chat.rows, timed=timed), *deepcopy(turn)])
+            chat.rows += turn
+        seen, saved = delivered(chat, moment, SENT)
+        target = seen[1] if moment == "in-tool" else seen[-1]
+        target["content"] = reply_text
+        for row in saved:
+            if row["message_uid"] == target["message_uid"]:
+                row["content"] = reply_text
+        engine.ingest([*loaded(chat.rows, timed=timed), *deepcopy(seen)])
+        chat.rows += saved
+        before = stored(engine)
+        turn = chat.turn("c", "read")
+        engine.ingest([*loaded(chat.rows, timed=timed), *deepcopy(turn)])
+        chat.rows += turn
+        new = [(row["role"], row["content"], tuple(call["id"] for call in row.get("tool_calls") or ()) or row.get("tool_call_id"))
+               for row in turn]
+        assert stored(engine) == [*before, ("assistant", SENT, None), *new]
+        after = stored(engine)
+        engine.ingest(loaded(chat.rows, timed=timed))
+        assert stored(engine) == after
+    with opened(tmp_path) as engine:
+        turn = chat.turn("d")
+        engine.ingest([*loaded(chat.rows, timed=timed), *deepcopy(turn)])
+        chat.rows += turn
+        assert [row for row in Counter(stored(engine)).items() if row[1] > 1] == []
+        assert sum(SENT in text for text in texts(engine)) == 1
+        assert sum(reply_text in text for text in texts(engine)) == 1
+
+
+@pytest.mark.parametrize("kind", ["plain", "call-text", "call-empty"])
+def test_deliveries_on_both_sides_then_a_late_delivery_stores_only_what_is_new(tmp_path, kind, mode):
+    """#3927 shape 2: deliveries on both sides of a stored reply are stored together as one spanning row; a later
+    delivery arriving before the user writes again must store only the new delivery, not the whole exchange."""
+    _state_db(tmp_path, [("S", None, None)])
+    chat = Chat()
+    with opened(tmp_path) as engine:
+        if kind == "plain":
+            turn = chat.turn("t")
+            engine.ingest(deepcopy(turn))
+            chat.rows = [turn[0], chat.row("sent-0", "assistant", SENT), turn[1], chat.row("sent-1", "assistant")]
+            first_expected = "\n".join([SENT, turn[1]["content"], "sent-1" + PAD])
+        else:
+            turn = chat.turn("t", "one")
+            said = "I will send it." if kind == "call-text" else ""
+            turn[1]["content"] = said
+            engine.ingest(deepcopy(turn))
+            chat.rows = [turn[0], chat.row("sent-0", "assistant", SENT), turn[1], chat.row("sent-1", "assistant")]
+            first_expected = "\n".join(filter(None, [SENT, said, "sent-1" + PAD]))
+        engine.ingest(loaded(chat.rows))
+        assert texts(engine).count(first_expected) == 1
+        for late in ("late-0", "late-1"):
+            before = stored(engine)
+            chat.rows.append(chat.row(late, "assistant"))
+            engine.ingest(loaded(chat.rows))
+            assert stored(engine) == [*before, ("assistant", late + PAD, None)]
+        if kind != "plain":
+            chat.rows.extend(turn[2:])
+        go_on(engine, chat, "c", "read")
+        assert texts(engine).count(first_expected) == 1
+        assert texts(engine).count("late-0" + PAD) == 1
+        assert texts(engine).count("late-1" + PAD) == 1
+    with opened(tmp_path) as engine:
+        before = stored(engine)
+        go_on(engine, chat, "d")
+        assert stored(engine) == [*before, *[(row["role"], row["content"], None) for row in chat.rows[-2:]]]
+        assert sum(SENT in text for text in texts(engine)) == 1
+
+
+@pytest.mark.parametrize("moment", ["before-plain", "before-final"])
+def test_a_joined_plain_reply_that_keeps_its_time_stores_the_delivery_once(tmp_path, moment, mode):
+    """#3927 shape 3: a stamped delivery directly before a plain reply on a host that keeps timestamps."""
+    _state_db(tmp_path, [("S", None, None)])
+    chat = Chat()
+    with opened(tmp_path) as engine:
+        seen, chat.rows = delivered(chat, moment, SENT)
+        engine.ingest(deepcopy(seen))
+        for name in ("c", "d"):
+            turn = chat.turn(name)
+            engine.ingest([*loaded(chat.rows, timed=True), *deepcopy(turn)])
+            chat.rows += turn
+            assert texts(engine).count(SENT) == 1
+            assert sum("t-answer" in text for text in texts(engine)) == 1
+            assert [row for row in Counter(stored(engine)).items() if row[1] > 1] == []
+    with opened(tmp_path) as engine:
+        engine.ingest(loaded(chat.rows, timed=True))
+        turn = chat.turn("e")
+        engine.ingest([*loaded(chat.rows, timed=True), *deepcopy(turn)])
+        chat.rows += turn
+        assert sum(SENT in text for text in texts(engine)) == 1
+        assert sum("t-answer" in text for text in texts(engine)) == 1
+        assert [row for row in Counter(stored(engine)).items() if row[1] > 1] == []
+
+
+def test_a_stamped_plain_joined_row_without_uids_keeps_stamped_audit(tmp_path, monkeypatch):
+    """Guardrail for #3927 shape 3: when UIDs are disabled or absent, an unstored stamped joined row before the cursor
+    still falls through to stamped audit rather than being silently dropped."""
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "off")
+    _state_db(tmp_path, [("S", None, None)])
+    chat = Chat()
+    with opened(tmp_path) as engine:
+        seen, chat.rows = delivered(chat, "before-plain", SENT)
+        engine.ingest(deepcopy(seen))
+        turn = chat.turn("c")
+        engine.ingest([*loaded(chat.rows, timed=True), *deepcopy(turn)])
+        assert any(SENT in text for text in texts(engine))
+
+
+def test_a_stamped_plain_joined_row_is_not_duplicated_when_an_earlier_change_re_audits_it(tmp_path, mode):
+    """#3927 shape 3 follow-up: once the stamped joined plain reply is stored in parts, a later host edit before it
+    that forces _identity_anchor_audit to revisit it must not store the joined row again."""
+    _state_db(tmp_path, [("S", None, None)])
+    chat = Chat()
+    with opened(tmp_path) as engine:
+        turn_a = chat.turn("a")
+        engine.ingest(deepcopy(turn_a))
+        chat.rows += turn_a
+        seen, saved = delivered(chat, "before-plain", SENT)
+        engine.ingest([*loaded(chat.rows, timed=True), *deepcopy(seen)])
+        chat.rows += saved
+        turn_c = chat.turn("c")
+        engine.ingest([*loaded(chat.rows, timed=True), *deepcopy(turn_c)])
+        chat.rows += turn_c
+        assert texts(engine).count(SENT) == 1
+        # Insert an earlier delivery ahead of the already-stored joined row so audit_from covers both.
+        earlier = "earlier parcel" + PAD
+        chat.rows.insert(1, chat.row("sent-early", "assistant", earlier))
+        turn_d = chat.turn("d")
+        engine.ingest([*loaded(chat.rows, timed=True), *deepcopy(turn_d)])
+        chat.rows += turn_d
+        assert texts(engine).count(earlier) == 1
+        assert texts(engine).count(SENT) == 1
+        assert sum("t-answer" in text for text in texts(engine)) == 1
+        assert [row for row in Counter(stored(engine)).items() if row[1] > 1] == []
+
+
+def test_host_uid_part_texts_covers_spanned_parts_linearly(tmp_path):
+    """Spanned stored parts between two ids naming the same stored row yield [''], while unstored parts stay None."""
+    _state_db(tmp_path, [("S", None, None)])
+    with opened(tmp_path) as engine:
+        row1 = {"store_id": 1, "content": "alpha\nbeta"}
+        row2 = {"store_id": 2, "content": "inner"}
+        row3 = {"store_id": 3, "content": "tail"}
+        assert engine._host_uid_part_texts([[row1], [row2], [], [row1], [row3]]) == [
+            ["alpha\nbeta"], [""], None, [""], ["tail"]
+        ]
+        many = [[row1] for _ in range(800)] + [[]]
+        got = engine._host_uid_part_texts(many)
+        assert got[0] == ["alpha\nbeta"]
+        assert all(item == [""] for item in got[1:-1])
+        assert got[-1] is None
+
+
+def test_whole_row_host_rewrite_replay_wins_when_one_joined_uid_binding_is_missing(tmp_path, mode):
+    """When all parts of a stamped joined plain reply are already stored but one UID binding does not match,
+    whole-row timestamp+content replay still recognizes the row and avoids duplicating that part."""
+    _state_db(tmp_path, [("S", None, None)])
+    chat = Chat()
+    with opened(tmp_path) as engine:
+        q = chat.row("t-question", "user")
+        a1 = chat.row("t-part-1", "assistant", "first stored part" + PAD)
+        a2 = chat.row("t-part-2", "assistant", "second stored part" + PAD)
+        engine.ingest([deepcopy(q), deepcopy(a1), deepcopy(a2)])
+        chat.rows = [q, a1, a2]
+        # Replace t-part-1's binding with a different UID so the stored row stays named (forcing plan["joined"]
+        # to propose a1 as a new part) while t-part-1 itself is unbound.
+        engine._store._conn.execute("UPDATE host_uid_bindings SET uid = ? WHERE uid = ?", ("t-part-1-other", "t-part-1"))
+        engine._store._conn.commit()
+        turn_c = chat.turn("c")
+        engine.ingest([*loaded(chat.rows, timed=True), *deepcopy(turn_c)])
+        chat.rows += turn_c
+        assert texts(engine).count(a1["content"]) == 1
+        assert texts(engine).count(a2["content"]) == 1
+        assert [row for row in Counter(stored(engine)).items() if row[1] > 1] == []
+
+
+def test_joined_row_read_failure_does_not_suppress_stamped_audit_fallback(tmp_path, monkeypatch):
+    """If joined-row analysis raises mid-loop and falls back to None, explained_merged must not suppress stamped audit."""
+    _state_db(tmp_path, [("S", None, None)])
+    chat = Chat()
+    with opened(tmp_path) as engine:
+        seen, chat.rows = delivered(chat, "before-plain", SENT)
+        engine.ingest(deepcopy(seen))
+        monkeypatch.setattr(engine, "_host_uid_part_texts", lambda _parts: (_ for _ in ()).throw(RuntimeError("boom")))
+        turn_c = chat.turn("c")
+        engine.ingest([*loaded(chat.rows, timed=True), *deepcopy(turn_c)])
+        assert any(SENT in text for text in texts(engine))
