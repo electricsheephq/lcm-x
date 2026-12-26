@@ -317,6 +317,13 @@ def test_a_task_that_is_not_stored_like_this_is_stored(cut, task):
     assert start(cut, head) == keys([head])
 
 
+@pytest.mark.parametrize("line", ["\n\nok?\n\n", "\n---ok\n", "\n\n---\n\n\n", "\n---\n"])
+def test_words_between_the_task_and_our_summary_are_stored(cut, line):
+    head = with_task(covered_question(cut), cut.block)
+    head["content"] = head["content"].replace("\n\n---\n\n", line, 1)
+    assert start(cut, head) == keys([head])
+
+
 def test_a_task_that_no_summary_covers_yet_is_stored(cut, mode):
     """With ids that decide, our own id was enough for such a block before."""
     head = with_task(cut.question["content"], cut.block)
