@@ -40,7 +40,7 @@ _HOST_FIXED_TEXTS = (
 _EXPIRED_MARK = " (expired: ask again)"
 _HOST_MEMORY_TAG = "memory-context"
 _HOST_TRIGGER_RE = re.compile(
-    "|".join([*map(re.escape, _HOST_FIXED_TEXTS), rf"<\s*/?\s*{_HOST_MEMORY_TAG}\s*>"]), re.IGNORECASE)
+    "|".join([*map(re.escape, _HOST_FIXED_TEXTS), rf"<\s*(?:/\s*)?{_HOST_MEMORY_TAG}\s*>"]), re.IGNORECASE)
 
 
 def _without_host_triggers(text: str) -> str:

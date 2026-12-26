@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Dict
 
 from . import tools as _tools
-from .store import get_recall_message
+from .head_copy import words_start
 
 logger = logging.getLogger(__name__)
 
@@ -414,13 +414,16 @@ def lcm_expand(args: Dict[str, Any], **kwargs: Any) -> str:
             store_id = int(raw_store_id_arg)
         except (TypeError, ValueError, OverflowError):
             return _tools.json.dumps({"error": "store_id must be an integer"})  # type: ignore[attr-defined, no-any-return]
-        stored = get_recall_message(engine._store, store_id)
+        stored = engine._store.get(store_id)
         if stored is None:
             return _tools.json.dumps({"error": f"Message store_id {store_id} not found"})  # type: ignore[attr-defined, no-any-return]
         transcript_content = stored.get("content", "") or ""
+        start = words_start(getattr(engine._store, "connection", None), stored)
         sliced = _tools._slice_content_for_response(
-            transcript_content, max_tokens, content_offset
+            transcript_content, max_tokens, max(content_offset, start or 0)
         )
+        if start is not None and content_offset < start:
+            sliced["content"] = _tools._SUMMARY_TAKEN_OFF + sliced["content"]
         engine_session_id = engine.current_session_id
         stored_session_id = stored.get("session_id", "")
         result: Dict[str, Any] = {

@@ -138,6 +138,14 @@ def cloud_bad_requests(db_path: str | Path, identity: str, rejected=()) -> froze
         return frozenset(active)
 
 
+def held_rejection_times(db_path: str | Path, identity: str) -> dict[str, float]:
+    """Rows this process still holds for the database and embedding identity, with the wall-clock end of each hold."""
+    with _STATE_LOCK:
+        now, wall = time.monotonic(), time.time()
+        held = _CLOUD_REJECTED_UNTIL.get((database_identity(db_path), identity), {})
+        return {row: wall + until - now for row, until in held.items() if now < until}
+
+
 def incremental_embedding_state(db_path: str | Path) -> tuple[tuple[float, str] | None, int]:
     """Return this database's last pass ``(time, outcome)`` and its failure count."""
     with _STATE_LOCK:
@@ -741,7 +749,7 @@ def _run_pass(
         if other:
             logger.warning(
                 "LCM local embedding model changed from %s to %s; the store is indexed again in the background. "
-                "Until that is done, search finds messages by their words only",
+                "Until that is done, search finds messages it has not reached by their words only",
                 other, effective_embedding_model(config.embedding_provider, config.embedding_model))
     if local and (profile is None or embedding_provider_id(str(profile["provider"])) == "fastembed"):
         # From here on another model in the store is another process's choice.
