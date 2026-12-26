@@ -293,7 +293,7 @@ def test_the_end_of_another_engine_costs_nothing(prepared, provider):
     other.on_session_start("T", platform="telegram", context_length=60_000, conversation_id="another chat")
     assert _state(engine) == before
     other.shutdown()
-    assert _state(engine) == ([], [])
+    assert _state(engine) == before
     calls = len(provider.calls)
     engine.compress(view, current_tokens=tokens.count_messages_tokens(view))
     assert len(provider.calls) == calls and leaf_prep.status()["promoted"]

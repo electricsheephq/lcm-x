@@ -1,6 +1,9 @@
 """With a depth target the background starts as soon as one whole leaf lies above it, without harm to other chats."""
 
+import contextvars
 import threading
+import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -117,6 +120,162 @@ def test_a_chat_near_its_trigger_goes_first(sweep, provider, monkeypatch):
     ready = [len(leaf_prep.ready_chain(engine._store.db_path, "conv", 0)) for engine in (early, second, near)]
     assert min(ready) > 1
     assert order == [str(engine._store.db_path) for engine in (early, near, second, early)]
+
+
+@pytest.fixture
+def during_a_call(sweep, provider):
+    """Start the preparation of a chat, do something while its first call of this kind runs, and see what it makes."""
+    others = []
+
+    def make(kind, action, fails=False, share=0.6):
+        asked, waits, release, prep = [], threading.Event(), threading.Event(), leaf_prep._LEAF_PREP
+        engine = sweep(leaves=64, **ON)
+        others.append(LCMEngine(config=engine._config))
+        others[-1].on_session_start("other", platform="telegram", context_length=WINDOW, conversation_id="other")
+
+        def answer(prompt):
+            what = "merge" if "group " in prompt or "Earlier" in prompt else "leaf"
+            asked.append(what)
+            if what == kind and not waits.is_set():
+                waits.set()
+                assert release.wait(20)
+                if fails:
+                    raise RuntimeError("HTTP 503 upstream")
+            return SUMMARY
+
+        provider.result = answer
+        view = _chat(engine, share)
+        engine.ingest(view)
+        engine.last_prompt_tokens = tokens.count_messages_tokens(view)
+        engine._prepare_leaves_after_turn(view)
+        assert waits.wait(20)
+        afterwards = action(engine, others[-1]) if action else None
+        so_far = len(asked)
+        release.set()
+        if afterwards:
+            with prep._condition:
+                assert prep._condition.wait_for(lambda: prep._jobs and not prep._running, 20)
+            threading.Event().wait(0.1)
+            assert len(asked) == so_far
+            afterwards()
+        with prep._condition:
+            assert prep._condition.wait_for(lambda: not prep._jobs and not prep._running, 20)
+        key = str(engine._store.db_path), "conv"
+        return len(prep._cache.get(key, ())), len(prep._merges.get(key, ())), asked, so_far
+
+    yield make
+    for other in others:
+        other.shutdown()
+
+
+def _turn_in_the_other_chat(*_engines):
+    prep = leaf_prep._LEAF_PREP
+    prep.mark_turn("other", "t", active=True)
+    return lambda: prep.mark_turn("other", "t")
+
+
+def _compaction_in_the_other_chat(_engine, other):
+    running = leaf_prep.compress_in_flight(other._config)
+    running.__enter__()
+    return running.__exit__
+
+
+@pytest.mark.parametrize("fails", [False, True], ids=["", "the call fails"])
+@pytest.mark.parametrize("kind", ["leaf", "merge"])
+@pytest.mark.parametrize("what", [_turn_in_the_other_chat, _compaction_in_the_other_chat])
+def test_it_goes_on_after_a_turn_in_another_chat(during_a_call, monkeypatch, what, kind, fails):
+    undisturbed = during_a_call(kind, None, fails)
+    prep, prepare = leaf_prep._LEAF_PREP, leaf_prep._LEAF_PREP._prepare
+
+    def counted(job):
+        counted.calls += 1
+        prepare(job)
+
+    counted.calls = 0
+    monkeypatch.setattr(prep, "_prepare", counted)
+    leaves, merges, _asked, _ = during_a_call(kind, what, fails)
+    assert undisturbed[0] > 1 and undisturbed[1] > 1
+    assert counted.calls == 2  # it waits for the end and doesn't try again and again
+    assert leaves == undisturbed[0] and merges >= undisturbed[1] - fails
+
+
+def test_a_turn_whose_end_nobody_reports_ends_with_its_mark(during_a_call, clock):
+    def begins(*_engines):
+        leaf_prep._LEAF_PREP.mark_turn("other", "t", active=True)
+        return later
+
+    def later():
+        clock.offset += leaf_prep._TURN_MARK_MAX_SECONDS
+        with leaf_prep._LEAF_PREP._condition:  # the real clock would have waked it
+            leaf_prep._LEAF_PREP._condition.notify_all()
+
+    assert during_a_call("leaf", begins)[0] == during_a_call("leaf", None)[0]
+
+
+def test_the_worker_wakes_when_a_mark_runs_out(monkeypatch):
+    prep, ran = leaf_prep._LeafPrep(), threading.Event()
+    monkeypatch.setattr(prep, "_prepare", lambda _job: ran.set())
+    prep._turns["other", "t"] = time.monotonic() + 0.5
+    assert prep.enqueue(SimpleNamespace(db_path="db", key=("db", "chat"), generation=0, merge_plan=(), early=False,
+                                        interrupted=False, context=contextvars.copy_context()))
+    assert not ran.wait(0.2) and ran.wait(10)
+
+
+@pytest.mark.parametrize(("who", "goes_on"), [("another chat", True), ("a second agent of the chat", True), ("the chat", False),
+                                               ("everybody", False)])
+def test_whose_end_ends_a_preparation(during_a_call, who, goes_on):
+    """A cron job, a subagent or another chat ends: nothing of this chat is dropped. Its own end, and the last one's, stop it."""
+    def ends(engine, other):
+        if who == "a second agent of the chat":
+            other.on_session_start("S", platform="telegram", context_length=WINDOW, conversation_id="conv")
+        if who in ("another chat", "a second agent of the chat", "everybody"):
+            other.shutdown()
+        if who in ("the chat", "everybody"):
+            engine.shutdown()
+
+    leaves, merges, asked, so_far = during_a_call("leaf", ends)
+    if goes_on:
+        assert (leaves, merges) == during_a_call("leaf", None)[:2] and leaves > 1
+    else:
+        assert leaves == merges == 0 and len(asked) == so_far == 1
+
+
+def test_the_waiting_job_of_another_chat_stays_when_an_agent_ends(during_a_call):
+    def ends(engine, other):
+        view = _chat(other, 0.6)
+        other.ingest(view)
+        other.last_prompt_tokens = tokens.count_messages_tokens(view)
+        other._prepare_leaves_after_turn(view)
+        engine.shutdown()
+        ends.path = str(other._store.db_path)
+
+    during_a_call("leaf", ends)
+    assert len(leaf_prep.ready_chain(ends.path, "other", 0)) > 1
+
+
+def test_an_early_chat_gives_the_worker_back_between_two_merges(during_a_call, sweep):
+    """The other chat is near its trigger. Its pieces come before the second merge of the early one."""
+    near = sweep(leaves=64, **ON)
+
+    def comes(*_engines):
+        view = _chat(near, 0.7)
+        near.ingest(view)
+        near.last_prompt_tokens = tokens.count_messages_tokens(view)
+        near._prepare_leaves_after_turn(view)
+
+    leaves, merges, asked, so_far = during_a_call("merge", comes, share=0.55)
+    assert merges > 1 and asked[so_far] == "leaf"
+
+
+@pytest.mark.parametrize("other_chat", [False, True])
+def test_early_merges_leave_the_calls_of_other_chats(sweep, provider, monkeypatch, other_chat):
+    """Merges that go first may take every call of an ordinary job, not those that an early one leaves to the others."""
+    monkeypatch.setattr(leaf_prep._LEAF_PREP, "_merges_go_first", lambda _job: True)
+    engine = sweep(leaves=4, **ON)
+    if other_chat:
+        _another_turn(engine, 0)
+    _turn_end(engine, _chat(engine, 0.55))
+    assert len(provider.calls) == (2 if other_chat else 4)
 
 
 @pytest.mark.parametrize(("settings", "room"), [
