@@ -81,6 +81,12 @@ def authorize(invocation: CommandInvocation) -> Decision:
         and invocation.session_profile != invocation.engine_profile
         and not invocation.session_engine_resolved
         and path in READ_LCM_SUBCOMMANDS
+        # Plain doctor and doctor retention stay gated cold: doctor's FTS
+        # check is an INSERT (savepoint rollback aside), and retention
+        # reports from a session scope a cold clone does not have, which
+        # would read as a false empty result. Same-profile behavior is
+        # unchanged.
+        and path not in ("doctor", "doctor retention")
     )
     if profiles_known and invocation.session_profile != invocation.engine_profile:
         return Decision.ALLOW_COLD_PROFILE_READ if cold_profile_read else Decision.PROFILE_MISMATCH

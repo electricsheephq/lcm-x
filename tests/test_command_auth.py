@@ -18,8 +18,10 @@ def test_authorize_ownership_table(raw, is_read, case):
     )
     if case.refusal == PROFILE_REFUSAL:
         # Unresolved cross-profile reads take the cold-read decision (#2125);
-        # writes and resolved mismatches stay PROFILE_MISMATCH.
-        if is_read and not case.kwargs.get("session_engine_resolved"):
+        # writes and resolved mismatches stay PROFILE_MISMATCH. Plain doctor
+        # and doctor retention are excluded from the cold allowance (FTS
+        # INSERT path; retention needs a bound session scope).
+        if is_read and not case.kwargs.get("session_engine_resolved") and (raw or "").strip().lower() not in ("doctor", "doctor retention"):
             expected = Decision.ALLOW_COLD_PROFILE_READ
         else:
             expected = Decision.PROFILE_MISMATCH
