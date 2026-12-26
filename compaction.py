@@ -74,6 +74,7 @@ from .reconcile import (
     _COMPACTION_COMMIT_PROOF_VERSION,
     _COMPACTION_COMMIT_PROOF_WIRE_VERSION,
     _PRESERVED_OBJECTIVE_CONTEXT_PREFIX,
+    SessionRebound,
     _carrier_emission_key,
     _commit_proof_identity_digest,
     _emitted_user_replay_digest,
@@ -594,6 +595,14 @@ class CompactionMixin:
         if self.threshold_tokens > 0 and rough < self.threshold_tokens:
             self._note_fresh_tail_pressure_relieved()
             self._clear_compaction_streaks_below_threshold()
+        # #3774: the list is sized as the host sends it, and read as it is stored.
+        try:
+            rows, host_pairs = self._with_send_times_as_stored(messages, host_view.get("host_pairs", ()))
+        except SessionRebound as exc:
+            self._record_ingest_failure("preflight", exc)
+            return False
+        if rows is not messages:
+            messages, host_view = rows, {"host_pairs": host_pairs}
         pre_ingest_placeholder_ambiguous_noop = False
         pre_ingest_noop_reason = ""
         pre_ingest_placeholder_cleanup_requested = False
@@ -1205,8 +1214,20 @@ class CompactionMixin:
                         self._emission_handle = None
                     # #1931: store a delegated child's rows before the host rewrites its view.
                     return self._compress_delegate_child_bypassed(messages, current_tokens, focus_topic, force)
-            return self._compress_owned(messages, current_tokens, focus_topic, force, bypass_cooldown,
-                                        host_pairs=host_pairs, caller_messages=caller_messages)
+            # #3774: the rows are read as they are stored, and sized and handed back as the host shows them.
+            budget, old_proof = self._new_foreground_budget(), self._compress_commit_proof  # #605 K1: the clock starts here
+            try:
+                rows, host_pairs = self._with_send_times_as_stored(messages, host_pairs, budget)
+            except SessionRebound:
+                return caller_messages
+            result = self._compress_owned(rows, current_tokens, focus_topic, force, bypass_cooldown, budget,
+                                          host_pairs=host_pairs, caller_messages=caller_messages)
+            if rows is messages or result is caller_messages:
+                return result
+            if (proof := self._compress_commit_proof) is not None and proof is not old_proof:
+                proof["input_read"] = {index: (message["content"], row["content"])
+                                       for index, (message, row) in enumerate(zip(messages, rows)) if row is not message}
+            return messages if result is rows else budget.as_shown(result)
         finally:
             # Keep the store open and the owner held through the pass's finalizers.
             with self._compaction_gate:
@@ -1232,7 +1253,7 @@ class CompactionMixin:
         return (1 if bypass_cooldown else None), mark
 
     @_uid_recognition_pass
-    def _compress_owned(self, messages, current_tokens, focus_topic, force, bypass_cooldown, *,
+    def _compress_owned(self, messages, current_tokens, focus_topic, force, bypass_cooldown, budget, *,
                         host_pairs, caller_messages):
         handle = self._emission_handle
         if handle is not None and handle.session_id == self._session_id:
@@ -1250,7 +1271,7 @@ class CompactionMixin:
         self._recovery_floor_shortfall = False
         self._last_compression_noop_reason = ""  # #1162: a fit's cause belongs to this pass
         _summary_call.error = None  # the thread-local summary failure must not outlive its pass
-        budget = self._foreground_budget = self._new_foreground_budget()  # #605 K1: the clock starts here
+        self._foreground_budget = budget
         thread_context = getattr(self, "_thread_context", None)  # D5: per thread; the engine is shared with live children
         outer_refusal = getattr(thread_context, "compress_refusal", None)
         refusal = None
@@ -1306,7 +1327,7 @@ class CompactionMixin:
                     and (hold[1] != "no_progress" or not getattr(self, "_no_progress_hold_persisted", False))
                 ))
                 and self._no_progress_hold_blocks(
-                    current_tokens if current_tokens is not None else count_messages_tokens(messages))
+                    current_tokens if current_tokens is not None else count_messages_tokens(self._as_the_host_shows(messages)))
             ):
                 # #677: an automatic call the #651 hold blocks (a caller that skipped the host gate) is held
                 # maintenance; the survival ceiling and forced overflow are never blocked, so they summarise.
@@ -1314,7 +1335,7 @@ class CompactionMixin:
             # #618 item 3: at or over the survival ceiling a held automatic call runs no sweep, only the fit below
             # (forced overflow is decided in _compress_impl and still summarises).
             self._compaction_request.hold_fit_only_requested = bool(not force and not bypass_cooldown and self._hold_fit_only_applies(
-                current_tokens if current_tokens is not None else count_messages_tokens(messages)))
+                current_tokens if current_tokens is not None else count_messages_tokens(self._as_the_host_shows(messages))))
             with self._fresh_tail_pressure_yield_invocation(binding_changed):
                 strict_scope = _strict_reset_attribution.set(None)
                 try:
@@ -1591,7 +1612,7 @@ class CompactionMixin:
                     finally:
                         if returned is not None and budget.sweep_active and "depth_target_tokens" in self._last_threshold_full_sweep:
                             sweep = self._last_threshold_full_sweep
-                            whole_prompt = self._survival_measure(returned) + sweep["fixed_load_tokens"]
+                            whole_prompt = self._survival_measure(returned, budget) + sweep["fixed_load_tokens"]
                             sweep["whole_prompt_tokens_after"] = whole_prompt
                             sweep["provider_prompt_tokens_next_request"] = None
                             self._pending_after_pass_prompt = (sweep, whole_prompt, sweep["depth_target_tokens"])
@@ -1606,7 +1627,8 @@ class CompactionMixin:
                                     "LCM depth target missed: target=%d whole_prompt_after=%d leaves=%d reason=%s figure=estimate",
                                     sweep["depth_target_tokens"], whole_prompt, sweep["leaf_passes"], sweep["stop_reason"],
                                 )
-                        self._finish_foreground_budget(budget, returned, current_tokens if (current_tokens or 0) > 0 else messages,
+                        observed = current_tokens if (current_tokens or 0) > 0 else self._as_the_host_shows(messages, budget)
+                        self._finish_foreground_budget(budget, returned, observed,
                                                        automatic=automatic and exit_written and not self._compaction_is_closing())
             finally:
                 if thread_context is not None:
@@ -2076,7 +2098,10 @@ class CompactionMixin:
         ``last_store_id`` marks where later rows begin (default: the store tail now).
         """
         try:
-            self._write_compress_commit_proof_payload(proof, self._compress_commit_proof_payload(proof, last_store_id))
+            own_store = self._is_own_home_store(str(self._hermes_home or ""))
+            self._write_compress_commit_proof_payload(
+                proof, self._compress_commit_proof_payload(proof, last_store_id, own_store=own_store),
+            )
             self._compress_commit_reason, self._compress_commit_publication = "ready", "durable"
             if "durable" in proof:
                 proof["durable"] = True
@@ -2085,7 +2110,9 @@ class CompactionMixin:
             self._compress_commit_reason, self._compress_commit_publication = "publication_failed", "local"
             logger.warning("LCM occurrence-proof publication failed; proof not durable", exc_info=True)
 
-    def _compress_commit_proof_payload(self, proof, last_store_id: Optional[int] = None) -> dict:
+    def _compress_commit_proof_payload(
+        self, proof, last_store_id: Optional[int] = None, *, own_store: bool = False,
+    ) -> dict:
         """The durable record of ``proof`` that _persist_compress_commit_proof writes."""
         effective = [_commit_proof_identity_digest(identity) for identity in proof["output_effective"]]
         full = [_commit_proof_identity_digest(identity) for identity in proof["output"]]
@@ -2124,6 +2151,8 @@ class CompactionMixin:
             payload["scaffold_sha256"] = proof.get("output_sha256_v3", full)
         if not effective:
             payload["scaffold_sha256_v4"] = full
+        if own_store:
+            payload["own_store"] = True
         return payload
 
     def _rekey_durable_commit_proof(self, messages) -> None:
@@ -2186,7 +2215,10 @@ class CompactionMixin:
             if not self._is_replayed_context_scaffold_message(m)
         ]
         self._prepare_compress_commit_proof(proof, messages)
-        self._write_compress_commit_proof_payload(proof, self._compress_commit_proof_payload(proof))
+        own_store = self._is_own_home_store(str(self._hermes_home or ""))
+        self._write_compress_commit_proof_payload(
+            proof, self._compress_commit_proof_payload(proof, own_store=own_store),
+        )
         logger.info("LCM durable commit proof re-keyed after an out-of-order store: session=%s rows=%d",
                     self._session_id, len(messages))
 
@@ -2600,6 +2632,11 @@ class CompactionMixin:
             if full_map.get(row_id) in represented:
                 continue
             if (ids := claimed.get(row_id)) and represented.issuperset(ids):
+                continue
+            # A row Hermes joined, stored in parts only, which are its text word for word: every part is a source of the leaf
+            # or of an earlier summary of this session.
+            if (ids := self._host_uid_joined_parts([row]).get(row_id)) and (
+                    not (rest := ids - represented) or rest <= self._dag.covered_leaf_source_ids(self._session_id, sorted(rest))):
                 continue
             if not self._retained_escape_covered_view(row):
                 return False
@@ -3781,7 +3818,7 @@ class CompactionMixin:
         state.observed_prompt_tokens = (
             current_tokens
             if current_tokens is not None
-            else count_messages_tokens(messages)
+            else count_messages_tokens(self._as_the_host_shows(messages))
         )
         self._no_progress_observed_tokens = int(state.observed_prompt_tokens or 0)
         state.force_overflow = self._should_force_overflow_recovery(
