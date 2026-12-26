@@ -539,6 +539,26 @@ def test_with_the_switch_off_no_message_is_missing(world, monkeypatch, built_wit
         assert read(world.engine, label(MONDAY))[1]["sections"][0]["kind"] == "rollup" and asked == []
 
 
+@pytest.mark.parametrize("why", ["fits", "unknown-size", "many-behind-a-summary", "long-summary", "no-file"])
+def test_with_the_switch_off_a_day_is_built_as_before(world, monkeypatch, why):
+    """Its own messages in place of a shared summary, or all summaries whole."""
+    from hermes_lcm import engine
+    world.engine._config.event_time_dates = False
+    crossing(world, whole=True)
+    with world.engine._store.connection as conn:
+        if why in ("unknown-size", "many-behind-a-summary"):
+            conn.execute("UPDATE summary_nodes SET source_token_count = ? WHERE node_id = 1", (0 if why == "unknown-size" else 10**6,))
+        if why == "long-summary":
+            conn.execute("UPDATE summary_nodes SET summary = summary || ? WHERE node_id = 1", (" word" * 25_000,))
+    if why == "no-file":
+        def gone(*args, **kwargs):
+            raise engine.LeafPrepUnavailable("no file")
+        monkeypatch.setattr(engine, "_serialize_leaf_input", gone)
+    world.build(MONDAY)
+    assert ["The boiler was ordered." in world.requests[0], "Boiler ordered, plumber cancelled." in world.requests[0]] == [
+        why == "fits", why != "fits"] and "The early summary." in world.requests[0]
+
+
 @pytest.mark.parametrize("senders, two", [(("anna", "ben"), True), (("anna", "anna"), False), (("anna", None), False), ((None, "ben"), False)],
                          ids=["two", "one", "copy-unknown", "first-unknown"])
 def test_the_same_word_of_two_people_is_no_copy(world, senders, two):
@@ -653,3 +673,13 @@ def test_a_loose_message_of_two_sessions_ago_on_a_day_with_other_news(world, sen
     world.say(TUESDAY + timedelta(hours=15), "The taxi is booked.")
     world.say(stored, "The key is under the third pot.", sent, session="oldest")
     assert "third pot" in world.day(TUESDAY)
+
+
+def test_a_summary_without_an_end_is_found_like_the_others(world):
+    """One look finds the summaries for all days of an answer."""
+    nodes = [world.leaf(world.say(day + NINE, f"Noon of {day:%A}."), text=f"All of {day:%A}.") for day in (MONDAY, TUESDAY, WEDNESDAY)]
+    world.say(THURSDAY, "In no summary, so the long answer is made of days.")
+    before = world.text("14d")
+    with world.engine._store.connection as conn:
+        conn.execute("UPDATE summary_nodes SET latest_at = NULL, created_at = earliest_at WHERE node_id = ?", nodes[1:2])
+    assert world.text("14d") == before and all(f"All of {day}." in before for day in ("Monday", "Tuesday", "Wednesday"))
