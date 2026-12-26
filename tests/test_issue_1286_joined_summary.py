@@ -169,6 +169,26 @@ def test_odd_texts_that_are_stored_under_their_id(cut, text):
     assert start(cut, joined(cut.block, odd)) == []
 
 
+@pytest.mark.parametrize("texts", [("ok", "ok\n\nand a word more"), ("ok\n\nand a word more", "ok")], ids=["longer", "shorter"])
+def test_an_edited_message(cut, texts):
+    """The host keeps the id of a message that was edited, and the store holds both texts under it. Each of them is known,
+    also when one begins with the other; a third one is not."""
+    for text in texts:
+        with opened(cut.path) as engine:
+            engine.ingest([*deepcopy(cut.rows), cut.row("edited", "user", text)])
+    with opened(cut.path) as engine:
+        assert {text for _, text, *_ in stored(engine)} >= set(texts)
+    cut.rest = []
+    for number, text in enumerate(texts):
+        head = joined(cut.block, cut.row("edited", "user", text))
+        with opened(cut.path) as engine:
+            before = len(stored(engine))
+            engine.ingest([head, cut.row(f"next-{number}", "user", f"next {number}")])
+            assert [row[1] for row in stored(engine)[before:]] == [f"next {number}"]
+    head = joined(cut.block, cut.row("edited", "user", "ok\n\nand a word"))
+    assert start(cut, head) == keys([head])
+
+
 def test_a_long_message_that_is_stored_in_a_file_is_stored_as_before(cut):
     """Its row holds only a reference, so nothing proves the words here."""
     with opened(cut.path) as engine:

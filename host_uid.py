@@ -536,7 +536,7 @@ class HostUidShadowMixin:
                     and text.startswith(f"\n\n{row['content']}", end)]
             if not said:
                 return False
-            end += 2 + len(said[0])
+            end += 2 + max(map(len, said))  # an edited message has several rows: the one that says the most here
         return end == len(text)
 
     def _host_uid_known_rows(self, messages, identities, rows, remainders=()) -> set:
@@ -557,8 +557,7 @@ class HostUidShadowMixin:
             if mode == "on" and not joined:
                 return set()
             wanted.update(uid for uids in joined.values() for uid in uids)
-            wanted.update(uid for idx, _row in rows if messages[idx].get("role") == "user"
-                          for uid in messages[idx].get("_absorbed_message_uids") or () if _valid_uid(uid))
+            wanted.update(uid for idx, _row in rows for uid in messages[idx].get("_absorbed_message_uids") or () if _valid_uid(uid))
             if not wanted or (lineage := self._host_uid_lineage_key()[0]) is None:
                 return set()
             pending = self.__dict__.get("_engine_uids_pending", {})
