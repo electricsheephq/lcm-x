@@ -397,6 +397,43 @@ def test_the_boundary_never_passes_a_row_without_a_summary(chat, behind, mode, i
     assert STALL not in str(engine._last_compression_noop_reason)
 
 
+@pytest.mark.parametrize("mode", ["shadow", "on"])
+def test_the_end_of_a_pass_looks_again_for_messages_behind_a_late_one(chat, mode, monkeypatch):
+    """#1162: only then, and not with host ids on."""
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+    chat, again = chat(), []
+    while not chat.engine.should_compress(chat.size + 9_000):
+        chat.turn()
+    chat.say("user")
+    real = LCMEngine._get_store_id_map_for_messages
+
+    def look(engine, messages, *args, **options):
+        if "exclude_store_ids" in options and "uid_first" not in options:
+            again.append(len(messages))
+        return real(engine, messages, *args, **options)
+
+    monkeypatch.setattr(LCMEngine, "_get_store_id_map_for_messages", look)
+    chat.engine._record_compress_commit_proof(chat.rows, chat.rows)
+    assert not again
+    chat.rows.insert(0, chat.rows.pop())  # the last one stored stands in front
+    chat.engine._record_compress_commit_proof(chat.rows, chat.rows)
+    assert bool(again) == (mode == "shadow")
+
+
+def test_an_ordinary_chat_is_looked_at_once(chat, monkeypatch):
+    """#1162: a plugin changed the newest question, so no row holds it. That does not make all others late."""
+    chat = chat(6)
+    chat.engine.compress(deepcopy(chat.rows), current_tokens=chat.engine.threshold_tokens + 1, force=True)
+    assert chat.engine._last_compacted_store_id
+    chat.rows = [row for row in chat.rows if row_of(chat, row) > chat.engine._last_compacted_store_id]
+    while len(chat.rows) < 12:
+        chat.turn()
+    chat.rows[-2] = {**chat.rows[-2], "content": chat.rows[-2]["content"] + " and a note"}
+    asked, real = [], LCMEngine._committed_run_drops
+    monkeypatch.setattr(LCMEngine, "_committed_run_drops", lambda engine, *args, **options: asked.append(1) or real(engine, *args, **options))
+    assert chat.engine._committed_replay_drops(chat.rows, 0)[0] == [] and len(asked) == 1
+
+
 @pytest.mark.parametrize("mode", ["shadow", "off"])
 def test_one_of_two_equal_messages_stays(chat, mode, monkeypatch):
     """#1162: the last message that the summaries cover says "ok". The next stored one does too, but stands early in the list.

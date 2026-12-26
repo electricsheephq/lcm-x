@@ -11,7 +11,7 @@ import pytest
 from hermes_lcm import escalation
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.tool_pairs import repair_tool_pairs
-from tests.invariants.test_issue_3802_cut_after_undo import _forget, _goes_on, chat
+from tests.invariants.test_issue_3802_cut_after_undo import _forget, _goes_on, chat, row_of
 
 __all__ = ["chat"]  # the fixture
 STOPPED = '{"output": "[Command interrupted]", "exit_code": 130, "error": null}'
@@ -421,6 +421,32 @@ def _torn(state, leaf):
     return [row["tool_call_id"] for at, row in enumerate(listed) if row.get("role") == "tool" and row.get("tool_call_id") in calls
             and any(row["tool_call_id"] in {call["id"] for call in before.get("tool_calls") or ()} for before in listed[:at])
             and (row["tool_call_id"], str(row["content"])) not in held]
+
+
+@pytest.mark.parametrize("what, next_row", [("result", False), ("a result that came later", False), ("a result that came later", True)])
+def test_everything_but_the_group_of_a_late_result_goes(chat, what, next_row):
+    """#1162: the summaries cover messages in front of the late result and behind it. Only its call and its results stay."""
+    chat = chat(2)
+    shown = _late_tool_row(chat, what)
+    chat.turn()
+    chat.dropped_compaction("stop")
+    if next_row:  # nothing else was stored since, and the call has no second row
+        frontier, db = chat.engine._last_compacted_store_id, chat.engine._store._conn
+        chat.rows = [row for row in chat.rows if row_of(chat, row) <= frontier]
+        db.execute("DELETE FROM messages WHERE store_id > ?", (frontier,))
+        db.commit()
+    shown()
+    if not next_row:
+        chat.engine.shutdown()
+        chat.open()
+    chat.say("assistant")
+    covered = {store_id for node in chat.leaves for store_id in node.source_ids}
+    held = {row["observed_at"] for row in chat.stored if row["store_id"] in covered}
+    drops = chat.engine._committed_replay_drops(chat.rows, 0)[0]
+    call = next(at for at, row in enumerate(chat.rows) if row.get("tool_calls"))
+    stays = [at for at, row in enumerate(chat.rows) if at not in drops and row["timestamp"] in held]
+    assert drops and max(drops) > call + 1
+    assert set(stays) <= {call, call + 1}
 
 
 @pytest.mark.parametrize("leaves", [1, 2, None], ids=["one leaf", "two leaves", "all"])
