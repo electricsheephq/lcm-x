@@ -189,7 +189,7 @@ from .reconcile import _HERMES_PRUNED_TOOL_PLACEHOLDER, _QUOTED_MARKS_AS_FILES, 
 from .reconcile import _hermes_salvage_protected_positions
 from .reconcile import (
     _OOB_MESSAGE_BLOCK_MARKER, _commit_proof_identity_digest, _emitted_user_replay_digest,
-    _has_lossy_redacted_identity, _host_row_key, _merge_append_cut, _proof_user_identity, SessionRebound,
+    _clock, _has_lossy_redacted_identity, _host_row_key, _merge_append_cut, _proof_user_identity, SessionRebound,
 )
 from . import compaction
 from .compaction import (
@@ -3588,7 +3588,7 @@ class LCMEngine(
                         or active_engine._ingest_cursor_needs_reconcile or cached is None
                         or len(as_read) < len(cached) or any(  # a picture may stand there in its saved form by now
                             was != now and ((was[0], was[2:]) != (now[0], now[2:])
-                                            or not _host_media_shown(was[1], now[1], message.get("timestamp")))
+                                            or not _host_media_shown(was[1], now[1], _clock(message)))
                             for was, now, message in ((was, active_engine._message_replay_identity(message, strip_carrier=False), message)
                                                       for was, message in zip(cached, as_read)))):
                     # Check under the lease: a reset/rebind may have won admission.

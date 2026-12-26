@@ -1675,11 +1675,11 @@ class IdentityAnchorMixin:
         if identity[0] != "user" or not identity[1].strip():
             return None
         from .ingest_protection import redact_sensitive_value
-        from .reconcile import _proof_user_identity
+        from .reconcile import _clock, _proof_user_identity
 
         # In parts also uncut: Hermes adds its task list as one part more, and joins no message of the person to parts.
         raw = normalize_content_value(message.get("content")) or ""
-        views, sent = {identity[1], raw} if raw.startswith("[{") else {identity[1]}, message.get("timestamp")
+        views, sent = {identity[1], raw} if raw.startswith("[{") else {identity[1]}, _clock(message)
         asked = _proof_user_identity((identity[0], _without_send_time(identity[1], sent), *identity[2:]))
         kept = {"role": "user", "content": redact_sensitive_value(message.get("content"), self._config)}
         for row, forms in rows:
@@ -1701,9 +1701,11 @@ class IdentityAnchorMixin:
         Also where an older version stored that form as a row of its own: the message then stands for its first row again."""
         if not identity_anchor_enabled() or not self._session_id:
             return
+        from .reconcile import _clock
+
         asked = {}
         for message in messages:
-            stamp = _normalize_observed_at(message.get("timestamp"))
+            stamp = _clock(message)
             if message.get("role") == "user" and stamp is not None and _MEDIA_MARK_RE.search(
                     normalize_content_value(message.get("content")) or ""):
                 asked[stamp] = message
