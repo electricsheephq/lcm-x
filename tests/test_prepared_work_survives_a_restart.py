@@ -504,6 +504,27 @@ def test_a_disk_that_stays_full_does_not_fill_the_memory(prepared, monkeypatch, 
     assert not prep._changed and not prep._unsaved and prep_file._file(*others[2]).exists()
 
 
+def test_a_second_try_replaces_no_newer_file(prepared, monkeypatch):
+    """Another process prepared more for the same chat while this one could not write."""
+    ready, _ = prepared
+    engine, _ = ready()
+    prep, key = leaf_prep._LEAF_PREP, (str(engine._store.db_path), "conv")
+    path, newer = _file(engine), _file(engine).read_text().replace(SUMMARY[:5], "Newer")
+
+    def full(*_args):
+        raise OSError(errno.ENOSPC, "disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(prep_file.os, "replace", full)
+        with prep._condition:
+            prep._changed[key] = True
+        prep.save_changed()
+    path.write_text(newer)
+    os.utime(path, (2_000_000_000, 2_000_000_000))
+    prep.save_changed()
+    assert path.read_text() == newer and not prep._changed and not prep._unsaved
+
+
 def test_a_file_is_read_after_the_write_that_has_begun(prepared, monkeypatch):
     """A leaf is refused, and the chat leaves the memory while the file still holds the old state."""
     ready, _ = prepared

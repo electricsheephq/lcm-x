@@ -317,6 +317,8 @@ class _CompressionState:
     prep_low_water: float = 0.0
     promoted_message_tokens: int = 0
     typed_reach: int = 0
+    typed_leaves: Optional[int] = None  # messages behind those that its call or calls would take without this rule
+    typed_opened_sweep: bool = False
     typed_low_water: float = 0.0
     sweep_status_before: Any = None
     prep_stop_line: float = 0.0  # #3439: set once the pass ends on prepared work alone
@@ -4089,6 +4091,33 @@ class CompactionMixin:
             reach = min(reach, cap) if cap else reach
         return max(1, reach)
 
+    def _typed_compress_leaves(self, state: _CompressionState) -> int:
+        """How many messages before the fresh tail such a /compress leaves without prepared leaves, chosen as its calls choose."""
+        config, rest = self._config, self._raw_backlog_messages(state.working_messages)
+        passes = 1
+        if config.dynamic_leaf_chunk_enabled and self._should_run_deferred_maintenance(
+                state.working_messages, observed_tokens=state.observed_prompt_tokens):
+            passes = max(1, int(config.deferred_maintenance_max_passes))
+        cost = self._stamped_selection_cost(rest) if self._stamp_budget_enabled() else None
+        for _ in range(passes):
+            waiting = count_messages_tokens(rest)
+            if cost is not None and waiting < self._working_leaf_chunk_tokens(waiting):
+                waiting = sum(cost(row) for row in rest)
+            least = self._working_leaf_chunk_tokens(waiting)
+            if not rest or (waiting < least and self._pressure_yield_tail_token_limit <= 0):
+                break
+            most = least if config.dynamic_leaf_chunk_enabled else self._typed_compress_reach(state)
+            if cost is not None and not config.dynamic_leaf_chunk_enabled and self._pressure_yield_tail_token_limit <= 0:
+                most = leaf_prep.stamped_static_leaf_ceiling(config, self._context_aware_leaf_cap(), focus_topic=state.focus_topic)
+            rest = rest[len(self._select_oldest_leaf_chunk(rest, most)):]
+        return len(rest)
+
+    def _rest_of_the_typed_call(self, state: _CompressionState, candidate_raw: List[Dict[str, Any]]) -> int:
+        """Messages that the call would have taken beside the ready leaves. They go although they are few."""
+        if state.typed_leaves is None or state.typed_on_prepared or not state.promoted_leaves:
+            return 0
+        return max(0, len(candidate_raw) - state.typed_leaves)
+
     def _ordinary_low_water(self, raw_tokens_outside_tail: int) -> float:
         levels = leaf_prep.levels(
             self.threshold_tokens, self.context_length, self._working_leaf_chunk_tokens(raw_tokens_outside_tail))
@@ -4098,7 +4127,7 @@ class CompactionMixin:
         """No prepared leaf fitted, or they reached less than a typed /compress reaches with calls: it goes on as it does
         without preparation and asks the model."""
         state.typed_on_prepared, state.depth_target_tokens = False, 0
-        if state.observed_prompt_tokens < self.threshold_tokens:
+        if state.typed_opened_sweep:
             state.threshold_full_sweep_active = state.budget.sweep_active = False
             state.sweep_summary_prefix_before = 0
             self._last_threshold_full_sweep = state.sweep_status_before
@@ -4114,7 +4143,8 @@ class CompactionMixin:
             state.prep_stop_line = state.depth_target_tokens
             if state.typed_low_water:
                 return state.estimated_active_tokens <= state.typed_low_water
-            return state.promoted_message_tokens >= state.typed_reach
+            return bool(state.promoted_message_tokens) and (
+                len(self._raw_backlog_messages(state.working_messages)) <= state.typed_leaves)
         levels = leaf_prep.levels(self.threshold_tokens, self.context_length, self._working_leaf_chunk_tokens(0))
         line = max(state.depth_target_tokens, levels[1] if levels else 0)
         recall = int(self._config.proactive_recall_budget_tokens) if self._config.proactive_recall_enabled else 0
@@ -4174,6 +4204,7 @@ class CompactionMixin:
             else count_messages_tokens(messages)
         )
         state.typed_on_prepared = self._typed_compress_uses_prepared(state, recovery_attempt)
+        state.typed_opened_sweep = state.typed_on_prepared and state.estimated_active_tokens < self.threshold_tokens
         state.sweep_status_before = self._last_threshold_full_sweep
         state.threshold_full_sweep_active = bool(
             self._config.threshold_full_sweep_enabled
@@ -4196,6 +4227,7 @@ class CompactionMixin:
             if state.typed_on_prepared:
                 # Never above what the same /compress reaches without this rule. Above the ordinary low water it uses ready
                 # leaves down to that; below it one call summarises ``typed_reach`` tokens of messages.
+                state.typed_leaves = self._typed_compress_leaves(state)
                 low_water = int(self._ordinary_low_water(self._raw_backlog_tokens(state.working_messages)))
                 if 0 < low_water < state.estimated_active_tokens:
                     state.typed_low_water = line = low_water
@@ -6191,6 +6223,7 @@ class CompactionMixin:
                 and not state.force_overflow
                 and self._pressure_yield_tail_token_limit <= 0
                 and not state.fit_would_strand
+                and not self._rest_of_the_typed_call(state, candidate_raw)
             ):
                 if not (state.deferred_maintenance_active and state.critical_budget_pressure):
                     if self._maybe_engage_fresh_tail_pressure_yield(
@@ -6213,6 +6246,7 @@ class CompactionMixin:
                 and not state.force_overflow
                 and self._pressure_yield_tail_token_limit <= 0
                 and not state.fit_would_strand
+                and not self._rest_of_the_typed_call(state, candidate_raw)
             ):
                 if not (state.deferred_maintenance_active and state.critical_budget_pressure):
                     if self._maybe_engage_fresh_tail_pressure_yield(

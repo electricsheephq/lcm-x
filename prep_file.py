@@ -64,6 +64,14 @@ def save(db_path, conversation_id: str, leaves, merges, quiet: bool = False) -> 
     return True
 
 
+def written_at(db_path, conversation_id: str):
+    """When the chat's file was written; None when there is none."""
+    try:
+        return _file(db_path, conversation_id).stat().st_mtime_ns
+    except OSError:
+        return None
+
+
 def _still_stored(db_path, leaves, merges) -> bool:
     """False if the messages or summaries were deleted while the file was being written, also by another process."""
     first = [("messages", "store_id", leaf.covered_store_ids[0]) for leaf in leaves]
