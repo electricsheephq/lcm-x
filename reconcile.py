@@ -3380,8 +3380,7 @@ class ReconcileMixin:
             logger.debug("LCM durable compaction-commit proof load failed", exc_info=True)
             return None
         cursor = self._walk_durable_commit_proof(messages, allow_replaced_tail, payload=payload, **options)
-        if cursor is None and payload is not None and "quoted_marks" not in payload and any(
-                has_embedded_externalized_placeholder(normalize_content_value(m.get("content")) or "") for m in messages):
+        if cursor is None and self._quotes_marks_behind_an_older_proof(messages, payload):
             token = _QUOTED_MARKS_AS_FILES.set(True)
             try:
                 if allow_replaced_tail:
@@ -3392,6 +3391,16 @@ class ReconcileMixin:
             finally:
                 _QUOTED_MARKS_AS_FILES.reset(token)
         return cursor
+
+    def _quotes_marks_behind_an_older_proof(self, messages, payload=None) -> bool:
+        """Whether a message quotes a file mark and the last compaction's proof is of a version that took it for the file."""
+        if not any(has_embedded_externalized_placeholder(normalize_content_value(m.get("content")) or "") for m in messages):
+            return False
+        try:
+            payload = self._durable_commit_proof_payload() if payload is None else payload
+        except Exception:
+            return False
+        return payload is not None and "quoted_marks" not in payload
 
     def _walk_durable_commit_proof(
         self, messages, allow_replaced_tail: Optional[list] = None, *, payload, provisional_owners=(),
@@ -4202,6 +4211,17 @@ class ReconcileMixin:
             **({"content_cut": content_cut, "cut_budget": _UID_ON_CURSOR_CUT_BUDGET, "uid_cursor": uid_cursor}
                if budgeted else {}),
         )
+        if not cursor and not uid_cursor and self._quotes_marks_behind_an_older_proof(messages):
+            token = _QUOTED_MARKS_AS_FILES.set(True)  # a store from before: found as the version that wrote it found it
+            try:
+                cursor = self._find_reconciled_cursor_for_store_tail(
+                    messages, [self._message_replay_identity(row, stored_row=True, allow_pruned_tool_alias=False)
+                               for row in stored_tail_rows],
+                    stored_tail_rows=stored_tail_rows, allow_empty_prefix=True, session_count=len(stored_tail),
+                    raw_session_count=session_count, allow_session_end_replay_proof=allow_session_end_replay_proof,
+                )
+            finally:
+                _QUOTED_MARKS_AS_FILES.reset(token)
         head_cursor = self._cursor_from_host_rewrite_head(messages, session_count)
         if head_cursor is not None and head_cursor > (cursor or 0):
             cursor = head_cursor  # the greatest independently proven cursor wins

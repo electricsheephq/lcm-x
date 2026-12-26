@@ -441,18 +441,57 @@ def test_messages_that_quote_one_file_mark_stay_different_messages(tmp_path, ses
         assert [ids.get(id(message)) for message in messages] == list(range(1, 18))
 
 
-@pytest.mark.parametrize("then", ["goes on", "quotes it again", "sent again", "another reply"])
-def test_a_store_from_before_with_a_quoted_mark_goes_on_without_second_rows(tmp_path, monkeypatch, summaries, then):
-    """An older version took a text that quotes a mark for the file, in the proof of its last compaction too. The first start
-    after an update still accepts that proof. Hermes hands the replies of a saved chat over without a time. A message
-    that was taken back and sent again, or a reply that quotes the same mark in other words, is new."""
-    settings = {**SMALL, "fresh_tail_count": 4}
+def _calls(at, *outputs):
+    """One tool call and its result for each output."""
+    return [m for n, output in enumerate(outputs) for m in (
+        {**row(at + 2 * n, "", "assistant"), "tool_calls": [{"id": f"c{at}{n}", "type": "function", "function": {"name": "read", "arguments": "{}"}}]},
+        {**row(at + 2 * n + 1, output, "tool"), "tool_call_id": f"c{at}{n}", "tool_name": "read"})]
+
+
+@contextmanager
+def _older(monkeypatch):
+    """The version before: a text that quotes a mark is the file, a picture's saved text is a second row, no key in the proof."""
     with monkeypatch.context() as older:
         older.setattr(reconcile, "_mark_stands_alone", lambda text: True)
         older.setattr(IdentityAnchorMixin, "_identity_anchor_media_row", lambda *args: None)
         payload = CompactionMixin._compress_commit_proof_payload
         older.setattr(CompactionMixin, "_compress_commit_proof_payload",
                       lambda self, *args: {k: v for k, v in payload(self, *args).items() if k != "quoted_marks"})
+        yield
+
+
+def test_a_store_from_before_whose_list_starts_with_joined_messages_is_found_again(tmp_path, monkeypatch, summaries, id_mode):
+    """Hermes joins the summary and two messages of the person; one of them quotes a mark. The last turn is taken back, so the
+    proof covers more than the list. The older version found the list in the middle of the store; the first start after an
+    update does too, and stores no reply again."""
+    settings = {**SMALL, "fresh_tail_count": 12}
+    with _older(monkeypatch), opened(tmp_path, **settings) as engine:
+        turn(engine, OPENING, row(3, asked("look", 1)), ANSWER)
+        quote = f"what is {stored(engine)[2]} there?"
+        tail = [row(15, "one more"), row(16, quote), *_calls(17, "line a", "line b", "line c"), row(23, "a dog", "assistant")]
+        last = [row(25, "and now?"), row(26, "a bird", "assistant")]
+        messages = turn(engine, OPENING, row(3, asked("look", 1)), ANSWER, *TALK, *tail, *last)
+        engine.note_turn_complete()
+        history = engine.compress(messages, current_tokens=engine.threshold_tokens + 1)
+        assert engine._dag.get_session_nodes("S", limit=10) and "quoted_marks" not in engine._durable_commit_proof_payload()
+        before = stored(engine)
+    at = next(n for n, m in enumerate(history) if quote in str(m["content"]))
+    head = {**history[at], "content": f"{history[0]['content']}\n\none more\n\n{quote}"}
+    view = [{k: v for k, v in m.items() if k not in ("timestamp", "message_uid")} if m["role"] != "user" else m
+            for m in [head, *history[at + 1:-2]]]
+    with opened(tmp_path, **settings) as engine:
+        turn(engine, view, row(27, "thanks"))
+        assert stored(engine)[:len(before)] == before and stored(engine).count("thanks") == 1
+        assert not any(text in stored(engine)[len(before):] for text in ("line a", "line b", "line c", "a dog"))
+
+
+@pytest.mark.parametrize("then", ["goes on", "quotes it again", "sent again", "another reply"])
+def test_a_store_from_before_with_a_quoted_mark_goes_on_without_second_rows(tmp_path, monkeypatch, summaries, then):
+    """An older version took a text that quotes a mark for the file, in the proof of its last compaction too. The first start
+    after an update still accepts that proof. Hermes hands the replies of a saved chat over without a time. A message
+    that was taken back and sent again, or a reply that quotes the same mark in other words, is new."""
+    settings = {**SMALL, "fresh_tail_count": 4}
+    with _older(monkeypatch):
         with opened(tmp_path, **settings) as engine:
             turn(engine, OPENING, row(3, asked("look", 1)), ANSWER)
             mark = stored(engine)[2]
@@ -596,16 +635,13 @@ def test_the_same_picture_again_keeps_both_rows_in_the_list_and_behind_a_compact
             messages = turn(engine, messages[:-2], row(17, saved("look", 1)), row(18, "cats again", "assistant"))
         assert len(stored(engine)) == 14
         ids = engine._get_store_id_map_for_messages(messages)
-        print("MAP", again, [ids.get(id(m)) for m in messages])
         engine.note_turn_complete()
         history = engine.compress(messages, current_tokens=engine.threshold_tokens + 1)
         payload = engine._durable_commit_proof_payload()
-        print("CARRY", payload.get("carry_ranges"), "covered", [n.source_ids for n in engine._dag.get_session_nodes("S", limit=9)])
         carried = {n for _, start, end in payload["carry_ranges"] for n in range(start + 1, end + 1)}
     bare_replies = [{k: v for k, v in m.items() if k != "timestamp"} if m["role"] == "assistant" else m for m in history]
     with opened(tmp_path, **settings) as engine:
         turn(engine, bare_replies, row(19, "thanks"))
-        print("AFTER", len(stored(engine)), stored(engine)[14:])
         assert len(stored(engine)) == 15
     assert 13 in carried  # the first one can be left out of it; the restart above finds its row by its time
 
