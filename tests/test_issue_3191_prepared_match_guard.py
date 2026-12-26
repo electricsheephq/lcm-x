@@ -863,8 +863,10 @@ def test_prepared_payload_marker_cannot_use_retained_escape(tmp_path, monkeypatc
         assert escape_checks[0] == ((3, 4), (), False)
 
 
-def test_prepared_leaf_over_retained_escape_rows(tmp_path, monkeypatch, caplog):
+@pytest.mark.parametrize("host_ids", [False, True], ids=["host-without-ids", "host-with-ids"])
+def test_prepared_leaf_over_retained_escape_rows(tmp_path, monkeypatch, caplog, host_ids):
     _home(tmp_path)
+    monkeypatch.setattr(host_uid_emit, "_host_uid_capability", host_ids)
     monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "on")
     seed, history, prompts, backlog, _ = _barrier_view(twins=True)
     replay = deepcopy(history)
@@ -902,12 +904,24 @@ def test_prepared_leaf_over_retained_escape_rows(tmp_path, monkeypatch, caplog):
         narration, call = history[-3:-1]
         emission = "\n".join(row["content"].strip() for row in (narration, call))
         print("retained escape:", frontier, len(escaped), matches[0][1:], escape_checks, published[-1])
-        assert escape_checks == [(tuple(range(39, 63)), ((emission, False),), False)]
-        assert matches[0][1:] == ([(26, None)], None)
-        assert prep.counters["promoted"] == 0
-        assert prep.counters["rejected_host_unit_split"] == 1
-        assert published[-1] == (tuple(range(39, 62)), {})
-        assert len(second) == 24
+        if host_ids:  # Hermes' ids lead every row to its own stored row: the leaf holds them all and is used
+            assert {check for check in escape_checks} == {(tuple(range(39, 63)), (), True)}
+            assert matches[0][1:] == ([(24, (list(range(39, 63)), list(range(39, 63))))], 24)
+            assert prep.counters["promoted"] == 1 and prep.counters["rejected_host_unit_split"] == 0
+            assert published[-2:] == [(tuple(range(39, 63)), {}), (tuple(range(63, 83)), {})]
+            assert len(second) == 3
+        else:
+            assert escape_checks == [(tuple(range(39, 63)), ((emission, False),), False)]
+            assert matches[0][1:] == ([(26, None)], None)
+            assert prep.counters["promoted"] == 0
+            assert prep.counters["rejected_host_unit_split"] == 1
+            assert published[-1] == (tuple(range(39, 62)), {})
+            assert len(second) == 24
+        # In both: every row is in the list or under a summary, itself or as the copy of one that is.
+        held = {store_id for sources, copies in published for store_id in (*sources, *copies)}
+        shown = "\n".join(str(row["content"]) for row in second)
+        rows = engine._store.get_session_messages(engine._session_id, limit=999)
+        assert not [row["store_id"] for row in rows if row["store_id"] not in held and str(row["content"]).strip() not in shown]
 
 
 @pytest.mark.parametrize("shape", ["unmapped", "inside", "partly-inside", "outside"])
