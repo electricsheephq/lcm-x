@@ -155,7 +155,7 @@ def _summarise_group(engine, rows, group, result, spend_guard) -> tuple[dict[int
                 text=text, source_tokens=source_tokens, token_budget=budget, depth=depth, model=cfg.summary_model,
                 fallback_models=cfg.summary_fallback_models, reasoning_effort=cfg.summary_reasoning_effort,
                 circuit_breaker=engine._summary_circuit_breaker, spend_guard=spend_guard,  # never the live budget
-                prompt_version=version, provenance=provenance,
+                prompt_version=version, provenance=provenance, parts=0 if source_type == "messages" else len(children),
                 **({"prompt_scope": "repair"} if version in (4, 5) else {}),
                 timeout=cfg.summary_timeout_ms / 1000, l2_budget_ratio=cfg.l2_budget_ratio,
                 l3_truncate_tokens=cfg.l3_truncate_tokens, custom_instructions=cfg.custom_instructions,

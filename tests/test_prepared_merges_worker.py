@@ -181,7 +181,7 @@ def test_extracted_summary_arguments(make_engine, monkeypatch, worker):
         text="one\n\n---\n\ntwo", source_tokens=3000, token_budget=1200, depth=2,
         model="primary", fallback_models=["fallback"], reasoning_effort="low",
         l2_budget_ratio=0.25, l3_truncate_tokens=42, focus_topic="topic",
-        custom_instructions="Keep facts.", prompt_version=2, verbatim_small_source=True,
+        custom_instructions="Keep facts.", prompt_version=2, verbatim_small_source=True, parts=2,
     )
     assert lcm_engine._condensation_summary_args(nodes, engine._config, "topic") == expected
     worker(engine)
