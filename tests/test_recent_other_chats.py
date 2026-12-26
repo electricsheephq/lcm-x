@@ -299,12 +299,20 @@ def test_a_peer_or_a_room_hosted_as_local_is_not_the_local_user(chats, platform)
 
 
 def test_an_old_row_without_a_platform_does_not_hide_a_local_chat(chats):
-    chats.say("desk", "an old word", platform="", at=NOON - timedelta(days=40))
+    chats.say("desk", "an old word", key="an older id", platform="", at=NOON - timedelta(days=40))
     chats.say("desk", "deskword")
     with chats.engine._store.connection as conn:
-        conn.execute("UPDATE messages SET source = ''  WHERE content = 'an old word'")
+        conn.execute("UPDATE messages SET source = '' WHERE content = 'an old word'")
     chats.start()
     assert _sessions(chats.ask()) == ["desk"]
+
+
+def test_a_session_said_on_two_platforms_under_one_id_is_only_counted(chats):
+    chats.say("both", "phoneword", platform="telegram")
+    chats.say("both", "deskword", at=NOON + timedelta(minutes=5))
+    chats.start()
+    _never(chats, "phoneword", "deskword", "\"both\"")
+    assert "Not listed: 1 other chat (2 messages)" in chats.ask()["other_chats_note"]
 
 
 @pytest.mark.parametrize("cut", [False, True])
