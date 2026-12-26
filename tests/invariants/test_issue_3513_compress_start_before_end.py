@@ -213,7 +213,7 @@ def test_a_locked_binding_read_uses_the_bounded_end_and_saves_sidecars(make, mon
 
     assert elapsed < engine_module._SESSION_END_BUSY_TIMEOUT_MS / 1000 + 1
     assert lifecycle.execute("PRAGMA busy_timeout").fetchone()[0] == 1200
-    engine._retry_session_end_tails()
+    engine._retry_session_end_tails(deadline=time.monotonic() + 30)  # the 10 ms above are for the locked read only
     sidecars = engine._store.get_session_messages(f"lcm-sidecar:{SESSION}")
     assert [row["content"] for row in sidecars] == [block]
     assert stored(engine) == before + Counter([block])
