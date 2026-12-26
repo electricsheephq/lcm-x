@@ -19,27 +19,38 @@ from tests.test_recent_other_chats import (  # noqa: F401
 HERE = dict(key=GROUP, platform="telegram", sender=ONE)
 DIRECT = dict(key=DM, platform="telegram", sender=ONE)
 LEFT_OUT = "Something is left out, because it is not certain that all of it was said in this chat."
-# What Hermes 364f658202's own code ran for these moves: the statements of its sessions table, recorded while they ran.
-MOVES = json.loads((Path(__file__).parent / "fixtures" / "hermes_session_moves_364f658202.json").read_text())
 
 
-def _hermes(chats, *sessions, app="telegram", parent=None, **more):
-    """Rows of sessions that began in `app`. `more` overrides columns of the last one."""
+def _hermes(chats, *sessions, app="telegram", parent=None, said=1, **more):
+    """Rows of sessions in Hermes' own database, each with `said` messages. `more` overrides columns."""
     with sqlite3.connect(chats.path / "state.db") as host:
         for session in sessions:
             row = {"id": session, "parent_session_id": parent, "source": app, "created_source": app,
                    "model_config": json.dumps({"_branched_from": parent} if parent else {}), "started_at": None, "handoff_state": None, **more}
             host.execute("INSERT OR REPLACE INTO sessions VALUES (:id, :parent_session_id, :source, :created_source, :model_config, "
                          ":started_at, :handoff_state)", row)
+            host.executemany("INSERT INTO messages (session_id, role) VALUES (?, 'user')", [(session,)] * said)
 
 
-def _replay(chats, story):
-    """Hermes' database as its own code leaves it after this story."""
-    with sqlite3.connect(chats.path / "state.db") as host:
-        host.execute("DROP TABLE sessions")
-        host.execute(MOVES[story]["schema"])
-        for sql in MOVES[story]["sql"]:
-            host.execute(sql)
+def _bind(chats, session, key=None, platform="cli", sender=None, **more):
+    """What Hermes calls when it makes an agent for the session, before the turn."""
+    chats.engine.on_session_start(session, platform=platform, context_length=200000, hermes_home=str(chats.path),
+                                  **({"conversation_id": key} if key else {}), **more)
+
+
+def _begin(chats, place, *sessions, **more):
+    """Sessions that begin in `place`: Hermes makes the row, then the agent, and the first turn writes the first message."""
+    for session in sessions:
+        _hermes(chats, session, app=place["platform"], said=0, **more)
+        _bind(chats, session, **place)
+        with sqlite3.connect(chats.path / "state.db") as host:
+            host.execute("INSERT INTO messages (session_id, role) VALUES (?, 'user')", (session,))
+
+
+def _began(chats):
+    """{session: where it began, by LCM-X's note}"""
+    return {key.split(":", 1)[1]: json.loads(value) for key, value in chats.engine._store.connection.execute(
+        "SELECT key, value FROM metadata WHERE key LIKE 'session_began:%'")}
 
 
 def _node(chats, session, text, sources, kind="messages", at=NOON):
@@ -52,7 +63,7 @@ def _node(chats, session, text, sources, kind="messages", at=NOON):
 
 @pytest.mark.parametrize("viewer", [DIRECT, HERE, _place("api_server"), _place("teams")])
 def test_a_new_chat_in_a_messenger_gets_the_earlier_sessions_of_its_conversation(chats, viewer):
-    _hermes(chats, "before", app=viewer["platform"])
+    _begin(chats, viewer, "before")
     ids = chats.say("before", "rawone", "rawtwo", **viewer)
     chats.summary("before", "The heron pump was repaired.", ids)
     chats.say("before", "afterwards we ate", at=NOON + timedelta(hours=1), **viewer)
@@ -65,7 +76,7 @@ def test_a_new_chat_in_a_messenger_gets_the_earlier_sessions_of_its_conversation
 
 
 def test_the_topics_of_a_direct_chat_do_not_reach_each_other(chats):
-    _hermes(chats, "topic")
+    _begin(chats, {**DIRECT, "key": DM + ":55"}, "topic")
     chats.say("topic", "topicword", **{**DIRECT, "key": DM + ":55"})
     chats.start(**DIRECT)
     _never(chats, "topicword", "\"topic\"")
@@ -90,13 +101,15 @@ def _neighbours(viewer):
 def test_the_answer_is_the_same_byte_for_byte_with_and_without_somebody_elses_chats(chats, viewer, own):
     others = [dict(), dict(platform="desktop"), dict(key=DM_TWO, platform="telegram", sender=TWO), dict(key=DM_TWO, platform="telegram"),
               dict(key=GROUP + "8", platform="telegram", sender=TWO), dict(platform="api_server"), dict(platform=""), WINDOW, *_neighbours(viewer)]
-    _hermes(chats, "own", *(f"other{n}" for n in range(len(others))), app=viewer["platform"])
+    _begin(chats, viewer, "own")
     chats.start(**viewer)
     if own:
         chats.say("own", "ownword", at=NOON - timedelta(hours=2), **viewer)
     periods = ("yesterday", "7d", "month", f"date:{NOON.date()}", f"date:{(NOON - timedelta(days=3)).date()}")
     before = [chats.call(chats.agent(), period) for period in periods]
     for n, other in enumerate(others):
+        _hermes(chats, f"other{n}", app=other.get("platform", "cli"))
+        chats.engine._store.write_metadata_json([f"session_began:other{n}"], json.dumps(other.get("key", "")))
         for days in (0, 1, 3):
             chats.say(f"other{n}", "othersecret", "x" * 3000, at=NOON - timedelta(days=days), **other)
     after = [chats.call(chats.agent(), period) for period in periods]
@@ -119,7 +132,7 @@ def _strangers(chats, viewer, count=1600):
 def test_other_peoples_chats_cost_no_time_and_change_no_statement(tmp_path, monkeypatch, viewer):
     chats = Chats(tmp_path, temporal_rollups_enabled=False)  # A background build would change the statements.
     chats.engine._store._ensure_identity_anchor_schema()
-    _hermes(chats, "own", app=viewer["platform"])
+    _begin(chats, viewer, "own")
     chats.start(**viewer)
     chats.say("own", "ownword", **viewer)
     monkeypatch.setattr(recent, "monotonic", lambda: 0.0)  # The time that is left stands in a statement.
@@ -138,7 +151,7 @@ def test_a_cut_read_gives_no_number(chats, monkeypatch, slow_clock, cut_text):
         def cut(*args):
             raise recent._RecentQueryDeadline
         monkeypatch.setattr(recent, "_read_chat_text", cut)
-    _hermes(chats, *(f"own{n}" for n in range(12)))
+    _begin(chats, DIRECT, *(f"own{n}" for n in range(12)))
     for n in range(1 if cut_text else 12):
         chats.say(f"own{n}", f"heronword{n}", *["filler"] * (1 if cut_text else 90), at=NOON - timedelta(minutes=50 * n), **DIRECT)
     chats.start(**DIRECT)
@@ -147,287 +160,324 @@ def test_a_cut_read_gives_no_number(chats, monkeypatch, slow_clock, cut_text):
     assert "Not everything was looked at" in note and not re.search(r"[0-9]", note) and answer["coverage"] == "incomplete"
 
 
-# Where a chat began. Hermes overwrites `source` when it moves a chat, for the older parts too; only `created_source` stays.
+# Where a chat began. LCM-X writes it down when Hermes makes the chat's first agent, before the first turn.
 
-def test_what_a_real_move_leaves_in_hermes_database():
-    """The fixture is what these tests rest on: after a move `source` names the new place for every part."""
-    host = sqlite3.connect(":memory:")
-    host.execute(MOVES["handoff"]["schema"])
-    for sql in MOVES["handoff"]["sql"]:
-        host.execute(sql)
-    rows = host.execute("SELECT id, source, created_source FROM sessions ORDER BY id").fetchall()
-    assert rows == [("fourth", "telegram", "telegram"), ("moved", "telegram", "cli"), ("moved2", "telegram", "cli"), ("third", "telegram", "telegram")]
+COMPUTER = dict(key="agent:main:local:dm:s1", platform="cli")
+IGNORED = dict(temporal_rollups_enabled=False, ignore_session_patterns=["cli:*"])
 
 
-@pytest.mark.parametrize("known", ["the last part", "both parts"])
-def test_a_handover_whose_first_part_lcm_x_never_saw_is_not_shown(chats, known):
-    """Command line chats are ignored, or LCM-X came in later: the first turn in the group stores the whole history under its id."""
-    _replay(chats, "handoff")
-    if known == "both parts":
-        chats.say("moved", "PRIVATE words at the computer", at=NOON - timedelta(hours=1), **HERE)
-        chats.engine._store.write_metadata_json(["rotation_predecessor_session:moved2"], json.dumps("moved"))
-    chats.say("moved2", "PRIVATE words at the computer", "PRIVATE answer", "now in the group", **HERE)
-    chats.start("fourth", **HERE)
-    _never(chats, "PRIVATE", "now in the group", "\"moved2\"")
-    answer, day = chats.ask("7d"), NOON.date().isoformat()
-    assert LEFT_OUT in answer["other_chats_note"] and answer["coverage"] == "incomplete"
-    assert not any(r["start"] <= day <= r["end"] for r in answer["empty_ranges"])
+def _user(text, ago):
+    return {"role": "user", "content": text, "timestamp": datetime.now(timezone.utc).timestamp() - ago}
 
 
-def test_a_handover_by_the_engine_with_command_line_chats_ignored(tmp_path):
-    chats = Chats(tmp_path, temporal_rollups_enabled=False, ignore_session_patterns=["cli:*"])
-    engine, history = chats.engine, [{"role": "user", "content": "PRIVATE words at the computer"}, {"role": "assistant", "content": "PRIVATE answer"}]
-    _replay(chats, "handoff")
-
-    def bind(session, key, platform):
-        engine.on_session_start(session, platform=platform, context_length=200000, hermes_home=str(tmp_path), conversation_id=key)
-
-    def stored():
-        return [row[0] for row in engine._store.connection.execute("SELECT content FROM messages WHERE conversation_id = ?", (GROUP,))]
-
-    bind("moved2", "moved2", "cli")
-    engine.ingest(history)
-    assert engine._store.connection.execute("SELECT count(*) FROM messages").fetchone() == (0,)
-    bind("moved2", GROUP, "telegram")
-    engine.ingest([*history, {"role": "user", "content": "now in the group"}])
-    assert "PRIVATE words at the computer" in stored()  # The first turn there stores all of it as the group's.
-    for session in ("third", "fourth"):
-        engine.on_session_end(engine.current_session_id, [])
-        bind(session, GROUP, "telegram")
-        engine.ingest([{"role": "user", "content": f"hello from {session}"}])
-        _never(chats, "PRIVATE", "now in the group", periods=("7d",))
-        assert LEFT_OUT in chats.ask("7d")["other_chats_note"]
-    assert _sessions(chats.ask("7d")) == ["third"]
+def _agent(text, ago):
+    return {**_user(text, ago), "role": "assistant"}
 
 
-def test_a_chat_begun_after_the_handover_is_shown(chats):
-    _replay(chats, "handoff")
-    chats.say("moved2", "PRIVATE words at the computer", at=NOON - timedelta(hours=2), **HERE)
-    chats.say("third", "groupword", **HERE)
-    chats.start("fourth", **HERE)
-    answer = chats.ask()
-    assert _sessions(answer) == ["third"] and "groupword" in json.dumps(answer) and LEFT_OUT in answer["other_chats_note"]
-
-
-def test_a_branch_of_a_chat_that_was_moved_is_not_shown(chats):
-    _replay(chats, "branch")
-    copies = chats.say("branch", "PRIVATE words at the computer", "PRIVATE answer", "here", **HERE)
-    chats.summary("branch", "PRIVATE summary", copies[:2])
-    chats.start(**HERE)
-    _never(chats, "PRIVATE", "\"branch\"")
-
-
-@pytest.mark.parametrize("stored", [False, True])
-def test_a_branch_of_a_chat_that_was_never_stored_is_not_shown(chats, stored):
-    """Hermes says only which app the first chat was held in, not in which conversation."""
-    _hermes(chats, "first")
-    _hermes(chats, "branch", parent="first")
-    if stored:
-        chats.say("first", "the first word", **HERE)
-    chats.say("branch", "COPIED word", at=NOON + timedelta(hours=1), **HERE)
-    chats.start(**HERE)
-    answer = chats.ask()
-    assert ("COPIED" in json.dumps(answer)) is stored and (LEFT_OUT in answer["other_chats_note"]) is not stored
-
-
-def test_a_direct_chat_with_its_compaction_and_new_is_shown(chats):
-    _replay(chats, "direct")
-    chats.engine._store.write_metadata_json(["rotation_predecessor_session:two"], json.dumps("one"))
-    for n, session in enumerate(("one", "two", "three")):
-        chats.say(session, f"word{n}", at=NOON + timedelta(hours=n), **DIRECT)
-    chats.start(**DIRECT)
-    answer = chats.ask()
-    assert all(f"word{n}" in json.dumps(answer) for n in range(3)) and LEFT_OUT not in answer["other_chats_note"]
-
-
-@pytest.mark.parametrize("began, viewer, shown", [
-    ("telegram", HERE, True), ("cli", HERE, False), ("discord", HERE, False), (None, HERE, False), ("", HERE, False), ("unknown", HERE, False), ("local", HERE, False),
-    ("a client's own name", _place("api_server"), True), ("api_server", _place("api_server"), True), ("cli", _place("api_server"), False),
-    ("tool", _place("api_server"), False), (None, _place("api_server"), False), ("webui", _place("webui"), True),
-])
-def test_only_what_hermes_says_began_here_is_shown(chats, began, viewer, shown):
-    _hermes(chats, "before", app=viewer["platform"], created_source=began)
-    chats.say("before", "earlier words", **viewer)
-    chats.start(**viewer)
-    answer = chats.ask()
-    assert ("earlier words" in json.dumps(answer)) is shown and (LEFT_OUT in answer["other_chats_note"]) is not shown
-
-
-@pytest.mark.parametrize("database", ["none", "unreadable", "no row", "no column"])
-def test_a_beginning_nobody_can_check_is_not_shown(chats, database):
-    if database not in ("no row", "no column"):
-        (chats.path / "state.db").unlink()
-    if database == "unreadable":
-        (chats.path / "state.db").write_bytes(b"not a database, " * 64)
-    elif database == "no row":
-        _hermes(chats, "another")
-    elif database == "no column":
-        with sqlite3.connect(chats.path / "state.db") as host:
-            host.execute("ALTER TABLE sessions DROP COLUMN created_source")
-            host.execute("INSERT INTO sessions VALUES ('before', NULL, 'telegram', '{}', NULL, NULL)")
-    chats.say("before", "earlier words", **HERE)
-    chats.start(**HERE)
-    _never(chats, "earlier words")
-    assert LEFT_OUT in chats.ask()["other_chats_note"]
-
-
-# Whether LCM-X was there when it was said. Hermes writes the new place into a chat without a noted beginning at the first turn there.
-
-def _in_one_go(chats, session, *said, after=timedelta(hours=1), **where):
-    """The turn stores all of it at its end: what was said before, and the message it answers."""
-    ids = chats.say(session, *said, at=NOON, **where)
-    with chats.engine._store.connection as conn:
-        conn.executemany("UPDATE messages SET timestamp = ?, ingested_at = ? WHERE store_id = ?",
-                         [(*[(NOON + after).timestamp() + n / 1000] * 2, store_id) for n, store_id in enumerate(ids)])
-    return ids
-
-
-@pytest.mark.parametrize("news", [1, 2])
-@pytest.mark.parametrize("timed", [True, False])
-@pytest.mark.parametrize("viewer", [HERE, _place("api_server"), {**HERE, "key": GROUP + ":7"}])
-def test_a_finished_history_is_not_shown(chats, viewer, timed, news):
-    """An old or an imported chat that is handed over, a direct chat resumed in the group before LCM-X had it, private words at the
-    computer while LCM-X ignored that: the first turn here stores all of it as this conversation's."""
-    _hermes(chats, "moved", *(f"new{n}" for n in range(news)), app=viewer["platform"])
-    ids = _in_one_go(chats, "moved", "PRIVATE words", "PRIVATE answer", "now in here", "good", **viewer)
-    if not timed:
-        with chats.engine._store.connection as conn:
-            conn.execute("UPDATE messages SET observed_at = NULL WHERE store_id < ?", (ids[2],))
-    chats.start("moved", **viewer)
-    for n in range(news):
+def _after_new(chats, place, *words, shown=False, left_out=None, news=(1, 2)):
+    """After one and after two /new: are the words there, and does the answer say that something is left out?"""
+    for n in range(1, max(news) + 1):
         chats.engine.on_session_end(chats.engine.current_session_id, [])
-        chats.start(f"new{n}", **viewer)
-    _never(chats, "PRIVATE", "now in here", "\"moved\"")
-    assert LEFT_OUT in chats.ask()["other_chats_note"]
+        _begin(chats, place, f"new{n}")
+        chats.engine.ingest([_user(f"what did we do? {n}", 0)])
+        if n in news:
+            answer = json.dumps(chats.ask("7d"))
+            assert all((word in answer) is shown for word in words), (n, answer[:3000])
+            assert (LEFT_OUT in answer) is (not shown if left_out is None else left_out), n
 
 
-def test_private_words_of_the_time_between_are_not_shown(chats):
-    """The group's chat goes on at the computer, where LCM-X ignores it, and comes back."""
-    _hermes(chats, "old")
-    chats.say("old", "begun in here", "good", at=NOON - timedelta(hours=5), **HERE)
-    _in_one_go(chats, "old", "PRIVATE words", "PRIVATE answer", "back in here", "good", **HERE)
-    chats.start(**HERE)
-    _never(chats, "PRIVATE")
+# What must never stand there: a session that brings words from elsewhere.
+
+HISTORIES = {
+    "days ago": lambda: [_user("PRIVATE one", 86400), _agent("PRIVATE answer", 86390), _user("PRIVATE two", 86000), _agent("PRIVATE more", 85990)],
+    "just now": lambda: [_user("PRIVATE one", 60), _agent("PRIVATE answer", 50)],  # An import from Claude Code has the time of the import.
+    "one question": lambda: [_user("PRIVATE one", 86400)],
+    "one long answer": lambda: [_user("PRIVATE one", 86400), *(_agent(f"PRIVATE part {n}", 86390 - n) for n in range(40))],
+    "only the agent": lambda: [_agent("PRIVATE report", 86400)],
+    "no times": lambda: [{"role": "user", "content": "PRIVATE one"}, {"role": "assistant", "content": "PRIVATE answer"}],
+    "times to come": lambda: [_user("PRIVATE one", -86400), _agent("PRIVATE answer", -86390)],
+}
 
 
-def test_private_words_said_after_a_branch_was_made_are_not_shown(chats):
-    """Only what is older than the branch is a copy."""
-    _hermes(chats, "own")
-    _hermes(chats, "branch", parent="own", started_at=(NOON - timedelta(hours=1)).timestamp())
-    chats.say("own", "ownword", at=NOON - timedelta(hours=2), **HERE)
-    _in_one_go(chats, "branch", "PRIVATE words", "PRIVATE answer", "back in here", "good", **HERE)
-    chats.start(**HERE)
-    _never(chats, "PRIVATE")
-    assert "ownword" in json.dumps(chats.ask())
+@pytest.mark.parametrize("viewer", [HERE, _place("api_server"), {**HERE, "key": GROUP + ":7"}])
+@pytest.mark.parametrize("history", HISTORIES)
+def test_a_history_that_lcm_x_first_sees_here_is_not_shown(tmp_path, viewer, history):
+    """An old or an imported chat that is handed over, or a direct chat resumed in the group before LCM-X had it: the first turn
+    here stores all of it as this conversation's. When it was said tells nothing."""
+    chats = Chats(tmp_path, temporal_rollups_enabled=False)
+    _hermes(chats, "moved", app=viewer["platform"], said=len(HISTORIES[history]()))
+    _bind(chats, "moved", **viewer)
+    chats.engine.ingest([*HISTORIES[history](), _user("now in here", 1), _agent("good", 0)])
+    _after_new(chats, viewer, "PRIVATE", "now in here", "\"moved\"")
+    assert _began(chats) == {"moved": "", "new1": viewer["key"], "new2": viewer["key"]}
 
 
-def test_a_history_that_begins_with_the_agents_words_is_not_shown(chats):
-    _hermes(chats, "moved")
-    _in_one_go(chats, "moved", "PRIVATE summary", "now in here", roles=("assistant", "user"), **HERE)
-    chats.start(**HERE)
-    _never(chats, "PRIVATE")
+@pytest.mark.parametrize("seen", [True, False])
+def test_a_direct_chat_whose_only_question_failed_is_not_shown_in_the_group(tmp_path, seen):
+    chats = Chats(tmp_path, temporal_rollups_enabled=False)
+    (_begin if seen else lambda chats, _, session: _hermes(chats, session))(chats, DIRECT, "dm")  # LCM-X may have been off then.
+    _bind(chats, "dm", **HERE)
+    chats.engine.ingest([_user("PRIVATE one", 86400), _agent("Your request was not processed.", 86390), _user("now in here", 1), _agent("good", 0)])
+    _after_new(chats, HERE, "PRIVATE", "now in here")
 
 
-def test_a_branch_whose_first_chat_is_named_only_by_its_mark_is_followed(chats):
-    _hermes(chats, "moved", created_source="cli")
-    _hermes(chats, "branch", parent="moved", parent_session_id=None)
-    chats.say("moved", "the last word that LCM-X has of it")
-    chats.say("branch", "PRIVATE words", at=NOON + timedelta(hours=1), **HERE)
-    chats.start(**HERE)
-    _never(chats, "PRIVATE")
+@pytest.mark.parametrize("back", ["itself", "as a branch"])
+def test_words_said_where_lcm_x_looks_away_are_not_shown(tmp_path, back):
+    """The group's chat goes on at the computer, where LCM-X ignores it, and comes back. LCM-X stores those words only now."""
+    chats = Chats(tmp_path, **IGNORED)
+    _begin(chats, HERE, "own")
+    begun = [_user("begun in here", 9000), _agent("good", 8990)]
+    chats.engine.ingest(begun)
+    _bind(chats, "own", key="agent:main:detached:own", platform="cli")
+    between = [_user("PRIVATE one", 3600), _agent("PRIVATE answer", 3590)]
+    chats.engine.ingest([*begun, *between])
+    assert "PRIVATE" not in "".join(row[0] for row in chats.engine._store.connection.execute("SELECT content FROM messages"))
+    if back == "as a branch":
+        _hermes(chats, "branch", parent="own")
+    _bind(chats, "own" if back == "itself" else "branch", **HERE)
+    chats.engine.ingest([*begun, *between, _user("back in here", 1), _agent("good", 0)])
+    _after_new(chats, HERE, "PRIVATE", "back in here")
 
 
-def test_a_chat_that_was_handed_over_just_after_its_import_is_not_shown(chats):
-    """Hermes gives the messages of a chat from Claude Code the time of the import, so nothing is late."""
-    _hermes(chats, "taken", handoff_state="completed")
-    chats.say("taken", "PRIVATE words", **HERE)
-    chats.start(**HERE)
-    _never(chats, "PRIVATE")
+def test_a_handover_with_command_line_chats_ignored_is_not_shown(tmp_path):
+    chats = Chats(tmp_path, **IGNORED)
+    history = [_user("PRIVATE words at the computer", 900), _agent("PRIVATE answer", 890)]
+    _begin(chats, COMPUTER, "moved")
+    chats.engine.ingest(history)
+    assert chats.engine._store.connection.execute("SELECT count(*) FROM messages").fetchone() == (0,)
+    _bind(chats, "moved", **HERE)
+    chats.engine.ingest([*history, _user("now in the group", 1)])
+    _after_new(chats, HERE, "PRIVATE", "now in the group")
 
 
-@pytest.mark.parametrize("failed", [True, False])
-def test_a_message_whose_turn_failed_stays(chats, failed):
-    """The provider was away. LCM-X gets the message only with the next turn, which can be hours later."""
-    _hermes(chats, "own")
-    said = [(NOON + timedelta(minutes=n)).timestamp() for n in (0, 1, 110, 111)]
-    _in_one_go(chats, "own", "ownword", "Your request was not processed.", "again", "good", after=timedelta(hours=2), **HERE)
-    with sqlite3.connect(chats.path / "state.db") as host, chats.engine._store.connection as conn:
-        host.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, timestamp REAL, display_kind TEXT)")
-        for role, kind, at in zip(("user", "assistant") * 2, (None, "failed_turn" if failed else None, None, None), said):
-            host.execute("INSERT INTO messages (session_id, role, timestamp, display_kind) VALUES ('own', ?, ?, ?)", (role, at, kind))
-        conn.executemany("UPDATE messages SET observed_at = ? WHERE store_id = ?", [(at, n + 1) for n, at in enumerate(said)])
-    chats.start(**HERE)
-    assert ("ownword" in json.dumps(chats.ask())) is failed
-
-
-@pytest.mark.parametrize("case", ["interrupted", "waiting", "compacted here", "a branch in here"])
-def test_what_was_said_here_stays_though_it_was_not_stored_at_once(chats, case):
-    _hermes(chats, "own")
-    if case == "interrupted":  # The second message stops the first turn; both are stored at the end of the second.
-        _in_one_go(chats, "own", "ownword", "wait, one more thing", "good", after=timedelta(minutes=8), roles=("user", "user", "assistant"), **HERE)
-    elif case == "waiting":  # It was sent while the computer slept.
-        chats.say("own", "ownword", "good", stored=NOON + timedelta(hours=7), **HERE)
-        chats.say("own", "good morning", "good", at=NOON + timedelta(hours=8), **HERE)
-    else:  # The new session starts with a copy of what the old one kept.
-        made = (NOON + timedelta(minutes=50)).timestamp()
-        chats.say("own", "ownword", "good", **HERE)
-        _hermes(chats, "next", parent="own", started_at=made, model_config="{}" if case == "compacted here" else json.dumps({"_branched_from": "own"}))
-        _in_one_go(chats, "next", "ownword", "good", "go on", "good", **HERE)
-        with chats.engine._store.connection as conn:
-            conn.execute("UPDATE messages SET observed_at = ? WHERE content = 'go on'", (made + 60,))
-    chats.start(**HERE)
-    answer = chats.ask()
-    assert "ownword" in json.dumps(answer["other_chats"]) and LEFT_OUT not in answer["other_chats_note"]
-
-
-@pytest.mark.parametrize("known", ["in another chat", "never stored"])
-def test_a_compaction_that_only_hermes_recorded_is_followed(chats, known):
-    """The record failed, the gateway ended before it, or LCM-X came later. The new part is fresh and holds the summary."""
-    _hermes(chats, "dm")
-    _hermes(chats, "part", parent="dm", model_config="{}", started_at=NOON.timestamp())
-    if known == "in another chat":
-        chats.say("dm", "PRIVATE words", at=NOON - timedelta(minutes=5), **DIRECT)
-    chats.say("part", "PRIVATE summary of before", "good", "go on", "good", **HERE)
-    chats.start(**HERE)
-    _never(chats, "PRIVATE")
-    assert LEFT_OUT in chats.ask()["other_chats_note"]
-
-
-@pytest.mark.parametrize("known", ["to this engine", "to another engine"])
-def test_a_compaction_whose_record_failed_is_a_no(chats, monkeypatch, known):
-    _hermes(chats, "part")
-    chats.say("part", "PRIVATE summary of before", "good", **HERE)
-    if known == "to this engine":
-        monkeypatch.setattr(chats.engine, "_rotation_lineage_unrecorded", {"part"}, raising=False)
+@pytest.mark.parametrize("first", ["seen in another chat", "seen at the computer", "never seen", "seen, and moved here since", "stored there before the notes"])
+@pytest.mark.parametrize("way", ["compacted", "branched", "branched and then compacted"])
+def test_a_session_that_goes_on_from_one_elsewhere_is_not_shown(tmp_path, first, way):
+    """Hermes copies what the older one kept. LCM-X's record of the compaction may be missing: it failed, the gateway ended
+    before it, or LCM-X came later."""
+    chats = Chats(tmp_path, temporal_rollups_enabled=False)
+    place = COMPUTER if "computer" in first else DIRECT
+    if first in ("never seen", "stored there before the notes"):
+        _hermes(chats, "first")
+        if first != "never seen":
+            chats.say("first", "PRIVATE one", "PRIVATE answer", **DIRECT)
     else:
-        monkeypatch.setattr(recent.identity_anchor, "_ROTATION_LINEAGE_UNRECORDED", {("a store", "part")})
-    chats.start(**HERE)
-    _never(chats, "PRIVATE")
+        _begin(chats, place, "first")
+        chats.engine.ingest([_user("PRIVATE one", 9000), _agent("PRIVATE answer", 8990)])
+    if "moved" in first:
+        _bind(chats, "first", **HERE)
+    older = "first"
+    if way.startswith("branched and"):
+        _hermes(chats, "between", parent=older)
+        older = "between"
+    _hermes(chats, "part", parent=older, model_config="{}" if "compacted" in way else json.dumps({"_branched_from": older}))
+    _bind(chats, "part", **HERE)
+    chats.engine.ingest([_user("PRIVATE summary of before", 1), _agent("good", 0)])
+    _after_new(chats, HERE, "PRIVATE")
+
+
+# What an ordinary person must not lose.
+
+LATER = {
+    "said and answered": lambda: [_user("ownword", 600), _agent("good", 590)],
+    "stopped, and on after a quarter of an hour": lambda: [
+        _user("ownword look for flights", 900), {**_agent("I am looking", 870), "finish_reason": "interrupted"}, _user("no, trains", 8), _agent("Here", 0)],
+    "a first turn of a quarter of an hour, the next message waits": lambda: [
+        _user("ownword build it", 900), _agent("Built", 1), _user("and send it", 300), _agent("Sent", 0)],
+    "two quick messages and a long turn": lambda: [_user("ownword build it", 1500), _user("wait, one more thing", 1490), _agent("Built", 0)],
+    "the gateway ended in the first turn": lambda: [_user("ownword look for flights", 1200), _user("are you there?", 8), _agent("Yes", 0)],
+    "the first turn failed": lambda: [_user("ownword", 7200), _agent("Your request was not processed.", 7190), _user("again", 8), _agent("good", 0)],
+    "it waited while the computer slept": lambda: [_user("ownword", 25200), _user("good morning", 8), _agent("good", 0)],
+}
+
+
+@pytest.mark.parametrize("again", [False, True])
+@pytest.mark.parametrize("case", LATER)
+def test_what_was_said_here_stays_whenever_it_was_stored(tmp_path, case, again):
+    """`again`: a new agent for the same chat, after a restart, an hour of silence, /stop or /resume in here."""
+    chats = Chats(tmp_path, temporal_rollups_enabled=False)
+    _begin(chats, DIRECT, "own")
+    if again:
+        _bind(chats, "own", **DIRECT)
+    chats.engine.ingest(LATER[case]())
+    _after_new(chats, DIRECT, "ownword", shown=True)
+    assert _began(chats)["own"] == DM
+
+
+@pytest.mark.parametrize("record", ["written", "failed", "the gateway ended before it"])
+@pytest.mark.parametrize("last", ["its row", "its message"])
+def test_a_session_that_goes_on_from_one_of_this_chat_is_shown(tmp_path, monkeypatch, record, last):
+    chats = Chats(tmp_path, temporal_rollups_enabled=False)
+    _begin(chats, DIRECT, "own")
+    said = [_user("ownword", 9000), _agent("good", 8990)]
+    chats.engine.ingest(said)
+    _hermes(chats, "next", parent="own", model_config=None, said=0 if last == "its row" else 2)
+    if record == "failed":
+        monkeypatch.setattr(chats.engine, "_record_rotation_predecessor", lambda *args: None)
+    _bind(chats, "next", **DIRECT, **({} if record.startswith("the gateway") else dict(boundary_reason="compression", old_session_id="own")))
+    chats.engine.ingest([*said, _user("latterword", 60), _agent("yes", 50)])
+    _after_new(chats, DIRECT, "ownword", "latterword", shown=True)
+    assert _began(chats)["next"] == DM
+
+
+def test_a_branch_in_the_same_chat_is_shown_without_its_copies(tmp_path):
+    chats = Chats(tmp_path, temporal_rollups_enabled=False)
+    _begin(chats, HERE, "own")
+    said = [_user("ownword", 9000), _agent("good", 8990)]
+    chats.engine.ingest(said)
+    _hermes(chats, "branch", parent="own")
+    _bind(chats, "branch", **HERE)
+    chats.engine.ingest([*said, _user("branchword", 60), _agent("yes", 50)])
+    _after_new(chats, HERE, "ownword", "branchword", shown=True)
+    assert json.dumps(chats.ask("7d")).count("ownword") == 1
 
 
 def test_a_chat_with_very_many_compactions_is_shown(chats):
     names = [f"part{n}" for n in range(300)]
-    with sqlite3.connect(chats.path / "state.db") as host:
-        host.executemany("INSERT INTO sessions VALUES (?, ?, 'telegram', 'telegram', '{}', NULL, NULL)", zip(names, [None, *names]))
+    _begin(chats, DIRECT, names[0])
     for name in names:
-        chats.engine._store.append(name, {"role": "user", "content": "ownword"}, source="telegram", conversation_id=DM)
-    with chats.engine._store.connection as conn:
-        conn.execute("UPDATE messages SET timestamp = ? + store_id, ingested_at = ? + store_id, observed_at = ? + store_id", (NOON.timestamp(),) * 3)
-    for new, old in zip(names[1:], names):
-        chats.engine._store.write_metadata_json([f"rotation_predecessor_session:{new}"], json.dumps(old))
+        if name != names[0]:
+            _hermes(chats, name, parent=before, model_config="{}")  # noqa: F821
+            _bind(chats, name, **DIRECT, boundary_reason="compression", old_session_id=before)  # noqa: F821
+        before = name  # noqa: F841
+        chats.say(name, "ownword", **DIRECT)
     chats.start(**DIRECT)
     answer = chats.ask()
     assert "ownword" in json.dumps(answer["other_chats"]) and LEFT_OUT not in answer["other_chats_note"]
 
 
-def test_a_chat_after_new_does_not_hang_on_the_chat_before_it(chats):
-    """Hermes names it as the parent of a chat that /new begins, and nothing is taken over."""
-    _hermes(chats, "moved", created_source="cli")
-    _hermes(chats, "own", parent="moved", model_config=json.dumps({"_reset_from": "moved"}))
-    chats.say("moved", "PRIVATE words")
-    chats.say("own", "ownword", **HERE)
+def test_a_chat_begun_after_a_handover_is_shown(tmp_path):
+    """Hermes names the moved chat as its parent, and nothing is taken over."""
+    chats = Chats(tmp_path, temporal_rollups_enabled=False)
+    steps = _handover(chats)
+    assert "third" in (step for step in steps if step == "third") and _began(chats)["third"] == GROUP
+    chats.engine.ingest([_user("groupword", 60), _agent("yes", 50)])
+    _after_new(chats, HERE, "groupword", shown=True, left_out=True)
+    assert "PRIVATE" not in json.dumps(chats.ask("7d"))
+
+
+# What is known to be missing. The answer says so.
+
+@pytest.mark.parametrize("way", ["it goes on in the Desktop after /new", "it goes on with hermes --resume", "it was opened with /branch from the channel"])
+def test_a_session_of_two_conversations_is_shown_in_neither(tmp_path, way):
+    chats, thread = Chats(tmp_path, temporal_rollups_enabled=False), {**HERE, "key": GROUP + ":7"}
+    _begin(chats, HERE, "own")
+    chats.engine.ingest([_user("groupword", 900), _agent("yes", 890)])
+    if "goes on" in way:  # Hermes gives both this key (gateway/session_detached.py) and the platform of the messenger.
+        _bind(chats, "own", key="agent:main:detached:own", platform="telegram")
+        _after_new(chats, HERE, "groupword")
+    else:
+        _hermes(chats, "thread", parent="own")
+        _bind(chats, "thread", **thread)
+        chats.engine.ingest([_user("groupword", 900), _agent("yes", 890), _user("threadword", 1), _agent("yes", 0)])
+        _after_new(chats, thread, "groupword", "threadword")
+
+
+def test_sessions_from_before_the_notes_are_left_out_except_the_last_one(tmp_path):
+    chats = Chats(tmp_path, temporal_rollups_enabled=False)
+    for session in ("older", "old"):
+        _hermes(chats, session)
+        ids = chats.say(session, f"{session}word", "good", "a third word", **HERE)
+        chats.summary(session, f"{session} summary", ids[:2])
+        _bind(chats, session, **HERE)  # The update came in the middle of it: LCM-X has it from before.
+        chats.engine.on_session_end(session, [])
+    assert _began(chats) == {}
+    _begin(chats, HERE, "new")
+    chats.say("new", "what did we do?", at=datetime.now(timezone.utc), **HERE)
+    answer = chats.ask()
+    assert "old summary" in json.dumps(answer["sections"]) and "olderword" not in json.dumps(answer) and "older summary" not in json.dumps(answer)
+    assert LEFT_OUT in answer["other_chats_note"]
+    chats.engine.on_session_end("new", [])
+    _begin(chats, HERE, "newer")
+    _never(chats, "old summary", "oldword")
+
+
+def test_a_compaction_of_a_session_from_before_the_notes_keeps_the_last_one(tmp_path):
+    chats = Chats(tmp_path, temporal_rollups_enabled=False)
+    _hermes(chats, "old")
+    ids = chats.say("old", "oldword", "good", **HERE)
+    _bind(chats, "old", **HERE)
+    chats.summary("old", "old summary", ids)
+    _hermes(chats, "next", parent="old", model_config=None)
+    _bind(chats, "next", **HERE, boundary_reason="compression", old_session_id="old")
+    chats.say("next", "nextword", at=NOON + timedelta(hours=1), **HERE)
+    chats.engine.on_session_end("next", [])
+    _begin(chats, HERE, "new")
+    chats.say("new", "what did we do?", at=datetime.now(timezone.utc), **HERE)
+    assert _began(chats) == {"new": GROUP} and "old summary" in json.dumps(chats.ask()["sections"])
+
+
+# The note itself.
+
+def test_one_note_per_session_and_none_on_a_turn(chats, monkeypatch):
+    writes, write = [], chats.engine._store.write_metadata_json
+    monkeypatch.setattr(chats.engine._store, "write_metadata_json", lambda keys, *args, **more: (writes.extend(keys), write(keys, *args, **more))[1])
+    _begin(chats, HERE, "own")
+    chats.engine.ingest([_user("one", 9), _agent("two", 8)])
+    (chats.path / "state.db").unlink()  # Nothing is looked up a second time either.
+    for _ in range(3):
+        _bind(chats, "own", **HERE)
+        chats.engine.ingest([_user("one", 9), _agent("two", 8), _user("three", 7)])
+    assert [key for key in writes if key.startswith("session_began:")] == ["session_began:own"] and _began(chats) == {"own": GROUP}
+
+
+def test_only_a_note_of_this_very_conversation_counts(chats):
+    _begin(chats, dict(platform="cli"), "no key")
+    _begin(chats, HERE, "own")
+    assert _began(chats) == {"own": GROUP}
+    chats.say("own", "PRIVATE words", **HERE)
+    chats.engine._store.write_metadata_json(["session_began:own"], json.dumps(DM))
     chats.start(**HERE)
-    assert "ownword" in json.dumps(chats.ask()["other_chats"])
+    _never(chats, "PRIVATE")
+
+
+@pytest.mark.parametrize("known", [True, False])
+def test_an_agent_that_only_compacts_changes_no_note(tmp_path, known):
+    """Hermes makes it without a conversation id, for the platform "cli" (gateway/run_turn_hygiene.py). What /stop left behind is stored by it."""
+    chats = Chats(tmp_path, temporal_rollups_enabled=False)
+    _begin(chats, HERE, "own")
+    if not known:
+        chats.engine._lifecycle.connection.execute("DELETE FROM lcm_lifecycle_state")
+    _bind(chats, "own")
+    if known:
+        chats.engine.ingest([_user("ownword", 60), _agent("good", 50)])
+        assert chats.engine._store.connection.execute("SELECT DISTINCT source, conversation_id FROM messages").fetchall() == [("cli", GROUP)]
+        _bind(chats, "own", **HERE)
+        _after_new(chats, HERE, "ownword", shown=True)
+    assert _began(chats)["own"] == GROUP
+
+
+def test_the_starts_of_a_real_gateway_give_these_notes(chats):
+    """Hermes' own calls, in their order, with what stood in its database at each: first messages, /new, /stop, a refused turn, /branch,
+    /resume here and from elsewhere, a compaction with a new id, two handovers, the Desktop, a restart, a gateway that was killed."""
+    real = json.loads((Path(__file__).parent / "fixtures" / "hermes_session_starts_364f658202.json").read_text())
+    for session, key, platform, old, said, parent, mark in real["calls"]:
+        _hermes(chats, session, app=platform, parent=parent, model_config=json.dumps({mark: parent} if mark else {}), said=0)
+        with sqlite3.connect(chats.path / "state.db") as host:
+            host.execute("DELETE FROM messages WHERE session_id = ?", (session,))
+            host.executemany("INSERT INTO messages (session_id, role) VALUES (?, 'user')", [(session,)] * said)
+        _bind(chats, session, key, platform, **({"boundary_reason": "compression", "old_session_id": old} if old else {}))
+    assert _began(chats) == real["began"] and sorted(real["began"].values()).count("") == 5
+
+
+@pytest.mark.parametrize("trouble", ["no database", "unreadable", "no messages table", "no row", "a broken row", "the store is locked"])
+def test_a_beginning_that_cannot_be_noted_stops_no_chat(chats, monkeypatch, trouble):
+    _hermes(chats, "own", said=0, **({"model_config": "not json", "parent_session_id": "x"} if trouble == "a broken row" else {}))
+    if trouble in ("no database", "unreadable"):
+        (chats.path / "state.db").unlink()
+    if trouble == "unreadable":
+        (chats.path / "state.db").write_bytes(b"not a database, " * 64)
+    elif trouble in ("no messages table", "no row"):
+        with sqlite3.connect(chats.path / "state.db") as host:
+            host.execute("DROP TABLE messages" if trouble == "no messages table" else "DELETE FROM sessions")
+    elif trouble == "the store is locked":
+        def locked(*args, **more):
+            raise sqlite3.OperationalError("database is locked")
+        monkeypatch.setattr(chats.engine._store, "write_metadata_json", locked)
+    _bind(chats, "own", **HERE)
+    assert chats.engine.current_session_id == "own" and _began(chats) == {}
+    chats.engine.ingest([_user("ownword", 9), _agent("good", 8)])
+    assert chats.engine._store.get_session_count("own") == 2
 
 
 # A text is shown only if every message behind it was said in this conversation.
@@ -435,11 +485,13 @@ def test_a_chat_after_new_does_not_hang_on_the_chat_before_it(chats):
 @pytest.mark.parametrize("before, viewer", [
     (dict(), HERE), (dict(key=DM_TWO, platform="telegram", sender=TWO), HERE), (dict(key=GROUP + "8", platform="telegram"), HERE),
     (dict(key="agent:work:telegram:dm:1001", platform="telegram", sender=ONE), DIRECT),
-    (dict(key=GROUP, platform="cli"), HERE),  # `hermes --resume` of the group's session at the computer.
 ])
-def test_a_session_with_words_from_elsewhere_is_not_shown(chats, before, viewer):
-    _hermes(chats, "moved")
+@pytest.mark.parametrize("noted", [True, False])
+def test_a_session_with_words_from_elsewhere_is_not_shown(chats, before, viewer, noted):
+    _begin(chats, before or dict(platform="cli"), "moved")
     chats.say("moved", "PRIVATE words", at=NOON - timedelta(days=30), **before)
+    if noted:  # It has the note all the same: LCM-X wasn't running when it was held elsewhere.
+        chats.engine._store.write_metadata_json(["session_began:moved"], json.dumps(viewer["key"]))
     chats.say("moved", "myword", **viewer)
     chats.start(**viewer)
     _never(chats, "PRIVATE", "myword", "\"moved\"")
@@ -449,7 +501,7 @@ def test_a_session_with_words_from_elsewhere_is_not_shown(chats, before, viewer)
 @pytest.mark.parametrize("record", ["reowned_session_rows", "session_route_names"])
 def test_messages_that_a_compaction_took_over_are_not_shown(chats, record):
     """#1250: their conversation id is the new one now. Only LCM-X's record of the move still tells it."""
-    _hermes(chats, "moved")
+    _begin(chats, HERE, "moved")
     chats.say("moved", "PRIVATE words", **HERE)
     chats.engine._store.write_metadata_json([f"{record}:moved"], json.dumps([]))
     chats.start(**HERE)
@@ -459,9 +511,11 @@ def test_messages_that_a_compaction_took_over_are_not_shown(chats, record):
 @pytest.mark.parametrize("hops", [1, 40])
 def test_a_chat_that_goes_on_from_one_elsewhere_is_not_shown(chats, hops):
     """What a compaction keeps can be stored once more, under the id of the conversation it goes on in."""
-    _hermes(chats, *(f"seg{n}" for n in range(hops + 1)))
+    _begin(chats, dict(platform="cli"), "seg0")
     chats.say("seg0", "PRIVATE words", at=NOON - timedelta(days=30))
     for n in range(1, hops + 1):
+        _hermes(chats, f"seg{n}", parent=f"seg{n - 1}", model_config=None)
+        _bind(chats, f"seg{n}", **HERE)
         chats.say(f"seg{n}", "PRIVATE words", "groupword", at=NOON - timedelta(hours=n - hops), **HERE)
         chats.engine._store.write_metadata_json([f"rotation_predecessor_session:seg{n}"], json.dumps(f"seg{n - 1}"))
     chats.start(**HERE)
@@ -471,7 +525,8 @@ def test_a_chat_that_goes_on_from_one_elsewhere_is_not_shown(chats, hops):
 @pytest.mark.parametrize("merged", [False, True])
 @pytest.mark.parametrize("before", [dict(), dict(key=DM_TWO, platform="telegram", sender=TWO)])
 def test_a_summary_of_words_from_elsewhere_is_not_shown(chats, before, merged):
-    _hermes(chats, "before", "after")
+    _begin(chats, before or dict(platform="cli"), "before")
+    _begin(chats, HERE, "after")
     private = chats.say("before", "PRIVATE words", "PRIVATE answer", **before)
     here = chats.say("after", "now in here", "good", at=NOON + timedelta(hours=1), **HERE)
     node = _node(chats, "before" if merged else "after", "PRIVATE summary", private)
@@ -487,7 +542,8 @@ def test_a_summary_of_words_from_elsewhere_is_not_shown(chats, before, merged):
 def test_a_summary_that_reaches_back_to_words_from_elsewhere_is_not_shown(tmp_path, event_time_dates):
     """Only a message of another day is from elsewhere: the summary of the asked day covers it too."""
     chats = Chats(tmp_path, event_time_dates=event_time_dates)
-    _hermes(chats, "before", "after")
+    _begin(chats, dict(platform="cli"), "before")
+    _begin(chats, HERE, "after")
     private = chats.say("before", "PRIVATE words", at=NOON - timedelta(days=3))
     _node(chats, "after", "PRIVATE summary", private + chats.say("after", "now in here", **HERE))
     chats.start(**HERE)
@@ -498,7 +554,7 @@ def test_a_summary_that_reaches_back_to_words_from_elsewhere_is_not_shown(tmp_pa
 @pytest.mark.parametrize("ruin", ["DELETE FROM messages WHERE store_id = 1", "DELETE FROM summary_nodes WHERE source_type = 'messages'",
                                   "UPDATE summary_nodes SET source_ids = '[]'", "UPDATE summary_nodes SET source_type = 'other'"])
 def test_a_summary_whose_messages_are_gone_is_not_shown(chats, ruin):
-    _hermes(chats, "before", "after")
+    _begin(chats, HERE, "before", "after")
     ids = chats.say("before", "rawone", "rawtwo", **HERE)
     _node(chats, "after", "SUMMARY of it", [_node(chats, "before", "SUMMARY", ids)], "nodes")
     chats.say("after", "later", at=NOON + timedelta(hours=1), **HERE)
@@ -513,7 +569,7 @@ def test_a_day_text_is_never_used_outside_the_computer(chats, monkeypatch):
     from hermes_lcm import rollup_builder
 
     monkeypatch.setattr(rollup_builder, "summarize_with_escalation", lambda text, **_: ("The day text about herons.", 1))
-    _hermes(chats, "old")
+    _begin(chats, HERE, "old")
     chats.summary("old", "a plain summary", chats.say("old", "rawone", "rawtwo", **HERE))
     for _ in range(4):
         rollup_builder.run_rollup_maintenance(chats.engine._dag, chats.config, "old")
@@ -523,7 +579,7 @@ def test_a_day_text_is_never_used_outside_the_computer(chats, monkeypatch):
 
 @pytest.mark.parametrize("before", ["", "a question first: "])
 def test_a_copy_of_a_summary_that_cannot_be_taken_off_is_not_shown(chats, before):
-    _hermes(chats, "old")
+    _begin(chats, HERE, "old")
     copy = "[Recent Summary (d0, node 99)]\nPRIVATE summary" + " and more" * 200 + "\n[Expand for details: node link]\n\nmy words"
     chats.say("old", before + copy, "good", **HERE)
     chats.start(**HERE)
@@ -534,7 +590,7 @@ def test_a_copy_of_a_summary_that_cannot_be_taken_off_is_not_shown(chats, before
 
 
 def test_no_call_is_named_for_a_chat_of_which_nothing_can_be_shown(chats):
-    _hermes(chats, "old")
+    _begin(chats, HERE, "old")
     chats.say("old", "[Recent Summary (d0, node 99)]\nPRIVATE summary\n[Expand for details: node link]\n\nmy words", **HERE)
     chats.start(**HERE)
     answer = chats.ask()
@@ -545,22 +601,18 @@ def test_no_call_is_named_for_a_chat_of_which_nothing_can_be_shown(chats):
 
 def _handover(chats):
     """A chat at the computer with a summary, handed over into the group; after each /new there one more chat."""
-    _replay(chats, "handoff")
-    engine, home = chats.engine, str(chats.path)
-
-    def bind(session, key=GROUP, platform="telegram", **more):
-        engine.on_session_start(session, platform=platform, context_length=200000, hermes_home=home, conversation_id=key, **more)
-
-    bind("moved", "moved", "cli")
-    chats.summary("moved", "PRIVATE summary of the time at the computer", chats.say("moved", "PRIVATE words", "PRIVATE answer"))
-    bind("moved")
+    engine, computer = chats.engine, dict(key="agent:main:local:dm:moved", platform="cli")
+    _begin(chats, computer, "moved")
+    chats.summary("moved", "PRIVATE summary of the time at the computer", chats.say("moved", "PRIVATE words", "PRIVATE answer", **computer))
+    _bind(chats, "moved", **HERE)
     chats.say("moved", "now in the group", at=NOON + timedelta(hours=1), **HERE)
     yield "moved"
-    bind("moved2", boundary_reason="compression", old_session_id="moved")
+    _hermes(chats, "moved2", parent="moved", model_config=None)
+    _bind(chats, "moved2", **HERE, boundary_reason="compression", old_session_id="moved")
     yield "compacted"
-    for session in ("third", "fourth"):
+    for before, session in (("moved2", "third"), ("third", "fourth")):
         engine.on_session_end(engine.current_session_id, [])
-        bind(session)
+        _begin(chats, HERE, session, parent=before, model_config=json.dumps({"_reset_from": before}))
         chats.say(session, "hello", at=datetime.now(timezone.utc), **HERE)
         yield session
 
@@ -591,14 +643,14 @@ def test_a_proof_that_runs_out_of_time_is_none(tmp_path, monkeypatch):
 
     def cut(*args, **kwargs):
         raise recent._RecentQueryDeadline
-    monkeypatch.setattr(recent, "_parents_from_here", cut)
+    monkeypatch.setattr(recent, "session_began_key", cut)
     answer = chats.ask()
     assert "PRIVATE" not in json.dumps(answer) and LEFT_OUT in answer["other_chats_note"]
 
 
 def test_a_chat_after_new_keeps_the_last_session_of_its_place(tmp_path):
     chats = Chats(tmp_path, temporal_rollups_enabled=False)
-    _hermes(chats, "first", "second")
+    _begin(chats, HERE, "first", "second")
     chats.start("first", **HERE)
     chats.summary("first", "The heron pump was repaired.", chats.say("first", "one", "two", **HERE))
     chats.engine.on_session_end("first", [])
@@ -610,7 +662,8 @@ def test_a_chat_after_new_keeps_the_last_session_of_its_place(tmp_path):
 @pytest.mark.parametrize("text", ["a summary", "a stored copy"])
 def test_the_last_finished_session_shows_no_text_from_elsewhere(tmp_path, text):
     chats = Chats(tmp_path, temporal_rollups_enabled=False)
-    _hermes(chats, "dm", "first", "second")
+    _begin(chats, DIRECT, "dm")
+    _begin(chats, HERE, "first", "second")
     private = chats.say("dm", "PRIVATE words", "PRIVATE answer", **DIRECT)
     chats.start("first", **HERE)
     copy = "[Recent Summary (d0, node 99)]\nPRIVATE summary\n[Expand for details: node link]\n\nmy words"
@@ -627,7 +680,8 @@ def test_the_last_finished_session_shows_no_text_from_elsewhere(tmp_path, text):
 def test_the_running_chat_keeps_a_summary_of_words_from_elsewhere(tmp_path):
     """Hermes has loaded it there anyway."""
     chats = Chats(tmp_path, temporal_rollups_enabled=False)
-    _hermes(chats, "dm", "first", "second")
+    _begin(chats, DIRECT, "dm")
+    _begin(chats, HERE, "first", "second")
     chats.start("first", **HERE)
     chats.summary("first", "The heron pump was repaired.", chats.say("first", "one", "two", **HERE))
     chats.engine.on_session_end("first", [])

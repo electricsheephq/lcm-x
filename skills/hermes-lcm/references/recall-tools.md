@@ -315,12 +315,15 @@ Whose chats count:
 
 Outside the computer a session counts only if all of this is certain:
 
+- **It began in this conversation.** LCM-X writes that down when Hermes makes the session's first agent, before the first
+  turn: at that moment Hermes' database has no message of the session yet. When something was said or stored plays no part,
+  so a turn that was stopped, failed or ran for an hour costs nothing. A session that a compaction or `/branch` made from
+  another one takes over what is noted for that one. If LCM-X sees that a session is also held in another conversation, or
+  if it came with messages that LCM-X doesn't have (an old, an imported or a moved chat), it is noted as not from here.
 - Every message LCM-X stored of it was said in this conversation.
-- LCM-X was there when it was said. If a message was stored in one go with the person's next one although it was said more
-  than ten minutes before, LCM-X got a finished history: an old or an imported chat, or one that was moved here. A message
-  whose turn failed is stored so, too; Hermes' note of the failure tells it apart.
-- Hermes' database says that it began in this app and was not handed over with `/handoff`.
-- The same holds for the sessions it goes on from or was copied from, by LCM-X's own record and by Hermes'.
+- LCM-X has no record that messages in it were taken over from another conversation.
+
+Sessions from before this version have no such note. They are left out, except the last finished session of the running chat.
 
 The summaries of a day count only if that holds for all messages behind them; otherwise the day's own messages stand there,
 and there is no `load_rest`, which would open what is left out. What is not certain is left out, and the note says so. This
@@ -359,14 +362,19 @@ Known limits:
 - A few turns of the person get the answer without other chats: one that Hermes resumes after a restart, and hidden turns of
   Desktop (goals, preview). A `/branch` of a chat that Hermes keeps as `oneshot` (`hermes chat -q` without a terminal) or `tool` is
   only counted.
-- Outside the computer: if a chat was moved here less than ten minutes after its last words, before LCM-X stored any of them, and
-  Hermes has no note of another app or of a `/handoff`, its words count as said here. For a chat imported from another program
-  the time of the import counts.
-- Hermes keeps the app in which a session began since September 2026. Older sessions of a messenger lack it and are left out.
-- A session is also left out if its first turn ran for more than ten minutes and was then stopped by the next message, or if
-  several messages waited while Hermes was off and were answered together.
-- If a group's chat goes on in Desktop after `/new`, what was said in the group in that session is left out there. A thread that
-  was opened with `/branch` loses its first session after `/new`.
+- Outside the computer these sessions are left out, and the answer says that something is:
+  - sessions from before this version, except the last finished one, which stands there as before: if it was moved here before
+    this version and before LCM-X had it, with its words from elsewhere, until the next `/new`;
+  - one that was held in two conversations, as a whole: handed over with `/handoff`, resumed elsewhere with `/resume`, or a group's
+    chat that somebody goes on with in Desktop after `/new`. What `/new` starts there afterwards counts;
+  - the first session of a thread that was opened with `/branch`;
+  - one that had a message before its first turn: a turn that failed before Hermes could make an agent (a login that ran out),
+    a message that an agent sent into the chat right after `/new`, a scheduled job's message that Hermes puts into the chat
+    (`cron.mirror_delivery`), and in Telegram groups with `observe_unmentioned_group_messages` whatever was written before
+    somebody addressed the agent;
+  - one of an API client that Hermes first hears of with the message itself (`/v1/chat/completions`), except the last finished one.
+- If LCM-X is switched off while a chat that began here goes on in another conversation, and the chat then comes back, LCM-X
+  can't know it: those words count as said here.
 - One very long conversation can use up the half second before any of its text is read. The note says so.
 
 ## Exact evidence and computation

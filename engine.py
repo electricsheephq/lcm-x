@@ -212,6 +212,7 @@ from .survival_fit import SurvivalFitMixin, _carries_survival_notice, _host_esti
 from .db_bootstrap import (
     refresh_legacy_conversation_ids,
     rotation_predecessor_metadata_key,
+    session_began_key,
     session_route_names_key,
     walk_rotation_predecessors,
 )
@@ -4152,6 +4153,7 @@ class LCMEngine(
             self.__dict__.pop("_hidden_only_streaks", None)
         self._conversation_id = state.conversation_id
         self._record_session_route_names(session_id, state.conversation_id)
+        self._record_where_it_began(session_id, state.conversation_id, named=bool(conversation_id))
         try:
             state = self._lifecycle.resume_behind_own_summary(state, session_id)
         except sqlite3.DatabaseError:  # the row of the conversation then says where the session goes on
@@ -7261,6 +7263,35 @@ class LCMEngine(
                     [key], json.dumps({"conversation": conversation_id, "names": names}), skip_unchanged=True)
         except Exception:
             logger.debug("LCM could not read which routes Hermes gave session %s", session_id, exc_info=True)
+
+    def _record_where_it_began(self, session_id: str, conversation_id: str, *, named: bool) -> None:
+        """#3280: Hermes calls before a session's first turn, so this is when it can be seen that nothing was said in it yet: it
+        begins in this conversation. A session that goes on from another one or copies it (a compaction, ``/branch``) takes that
+        one's note. "" is a session with words from elsewhere: it was held in another conversation, too, or came with messages
+        that LCM-X doesn't have. No note: nobody can tell, or the session is older than these notes. Only ids are written, for an
+        ignored chat too: it can go on where it isn't ignored."""
+        try:
+            key = session_began_key(session_id)
+            began = self._store.read_metadata_json(key)
+            if began is None:
+                if not conversation_id.startswith("agent:"):
+                    return
+                with closing(sqlite3.connect(self._state_db_path().resolve().as_uri() + "?mode=ro", uri=True, timeout=1.0)) as host:
+                    parent, config, said = host.execute(
+                        "SELECT parent_session_id, model_config, EXISTS (SELECT 1 FROM messages WHERE session_id = sessions.id) "
+                        "FROM sessions WHERE id = ?", (session_id,)).fetchone()
+                if parent and json.loads(config or "{}").get("_reset_from") != parent:  # /new names a parent and takes nothing over.
+                    began = self._store.read_metadata_json(session_began_key(parent))
+                else:
+                    parent, began = session_id, None if said else conversation_id
+                if began is None and self._store.connection.execute(
+                        "SELECT 1 FROM messages WHERE session_id = ? AND conversation_id = ?", (parent, conversation_id)).fetchone():
+                    return
+            elif not named or began in ("", conversation_id):  # An agent that only compacts has no conversation id.
+                return
+            self._store.write_metadata_json([key], json.dumps(began if began == conversation_id else ""))
+        except Exception:
+            logger.debug("LCM could not note where session %s began", session_id, exc_info=True)
 
     @staticmethod
     def _host_window_ids(host: sqlite3.Connection, session_id: str) -> list[str]:

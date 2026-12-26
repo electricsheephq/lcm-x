@@ -36,6 +36,7 @@ class Chats:
             host.execute("CREATE TABLE IF NOT EXISTS sessions "
                          "(id TEXT PRIMARY KEY, parent_session_id TEXT, source TEXT, created_source TEXT, model_config TEXT, "
                          "started_at REAL, handoff_state TEXT)")
+            host.execute("CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT)")
 
     def hermes(self, *rows):
         """(id, parent, source, model_config) as Hermes keeps them."""
