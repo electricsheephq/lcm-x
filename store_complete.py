@@ -685,8 +685,10 @@ class StoreCompleteMixin:
             if fresh_tail_start is not None:
                 stop = min((full_map[id(m)] - 1 for m in view[fresh_tail_start:]
                             if frontier < full_map.get(id(m), 0) <= prepared_end), default=prepared_end)
-            # A prepared slice may narrow the host prefix's scan, never extend it.
-            end = stop if end is None else min(end, stop)
+            # A prepared slice may narrow the host prefix's scan, never extend it. The prefix reaches as far as the stored parts
+            # of its joined rows: a message sent into a turn is stored behind the turn's answer.
+            parts = self._host_uid_joined_parts([m for m in chunk if id(m) not in full_map and id(m) not in claims])
+            end = stop if end is None else min(max([end, *(sid for ids in parts.values() for sid in ids)]), stop)
         rows, truncated = scanned if scanned is not None else (
             self._store_complete_owned_rows(frontier, end, carry, scale, passive)
             if end is None or end > frontier else ([], False))
