@@ -1713,7 +1713,7 @@ class _PrepCall:
             )
             if quota_stop:
                 backoff = max(0.0, self.guard.backoff_seconds)
-                self.state._quota_until[self.profile] = time.monotonic() + backoff
+                self.state._quota_until[self.profile] = self.job.again_at = time.monotonic() + backoff  # as the other chats' jobs
                 logger.warning(
                     "LCM background %s preparation quota stop: conversation=%s %s=%d backoff_seconds=%g",
                     kind, self.conversation_id, ordinal, self.leaf, backoff,

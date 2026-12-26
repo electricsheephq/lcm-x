@@ -161,8 +161,9 @@ earlier, also if a call that was kept for another chat is free before. Among the
 jobs that can go on, the chat near its trigger is first, then the one whose last
 call is longest ago. The same wait applies while the foreground has fewer than two
 calls left. The job ends when all is ready, when its chat goes on, or at a summary
-that failed or found no call for its next try twice. A quota stop only delays the
-jobs of the other chats. An engine that closes takes only the job of its own chat along (`engine_left`), unless
+that failed or found no call for its next try twice. A quota stop delays all jobs of
+the profile. The summary that ran into it counts as begun: after a second quota stop
+at the same summary its job ends until its chat's next turn. An engine that closes takes only the job of its own chat along (`engine_left`), unless
 another engine has the same chat; the last engine of a database drops everything
 that is in memory.
 
