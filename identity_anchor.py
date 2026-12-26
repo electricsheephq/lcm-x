@@ -455,7 +455,7 @@ class IdentityAnchorMixin:
             self._identity_anchor_audit(messages, identity_messages, cursor, start, stamps, identity_at, consumed, plan,
                                         matched, excluded=ledger_pairs)
         for idx in range(start, n):
-            if idx in plan["replayed"] or idx in ledger_pairs or idx in plan["remainders"] or idx in plan.get("joined", {}):
+            if idx in plan["replayed"] or idx in ledger_pairs or idx in plan["remainders"]:
                 continue
             message, candidates = messages[idx], []
             text, stamp = message.get("content"), stamps.get(idx)
@@ -503,6 +503,9 @@ class IdentityAnchorMixin:
         for idx in list(plan["remainders"]):
             if idx in plan["replayed"]:
                 del plan["remainders"][idx]
+        for idx in list(plan.get("joined", ())):
+            if idx in plan["replayed"]:
+                del plan["joined"][idx]
         plan["explained"] = (plan["replayed"] - plan.get("positional", set())) | ledger_pairs.keys()
         plan["replayed"] = {idx for idx in plan["replayed"] if idx >= plan["cursor"]}
         plan["carry"] = [row for idx in plan["replayed"] | set(plan["remainders"]) for row in matched.get(idx, ())]
@@ -576,6 +579,8 @@ class IdentityAnchorMixin:
         if merged:
             joined = self._identity_anchor_joined_rows(
                 messages, identity_messages, merged, held, explained=explained_merged)
+            if joined is None:
+                explained_merged.clear()
             plan["unread"] = joined is None
             plan["joined"] = joined or {}
         inserted = None
@@ -714,7 +719,7 @@ class IdentityAnchorMixin:
         from .config import host_message_uid_mode
         from .host_uid import _joined_new_text, _valid_uid
 
-        out, ids_of = {}, {}
+        out, ids_of, local_explained = {}, {}, set()
         for idx in indexes:
             uid, absorbed = messages[idx].get("message_uid"), messages[idx]["_absorbed_message_uids"]
             if isinstance(absorbed, (list, tuple)) and all(_valid_uid(part) for part in (uid, *absorbed)):
@@ -746,7 +751,7 @@ class IdentityAnchorMixin:
                     continue
                 if not new:
                     if explained is not None and self._host_uid_joined_match(message, parts) is not None:
-                        explained.add(idx)
+                        local_explained.add(idx)
                     continue
                 if len(new) == len(ids):
                     continue
@@ -754,7 +759,7 @@ class IdentityAnchorMixin:
                 if not {_tool_call_id(call) for call in calls} <= stored_calls:
                     continue
                 if explained is not None:
-                    explained.add(idx)
+                    local_explained.add(idx)
                 if not self._host_uid_calls_stored(calls, {row["store_id"]: row for part in parts for row in part}.values()):
                     out[idx] = (None, new)
                     continue
@@ -770,6 +775,8 @@ class IdentityAnchorMixin:
             self._raise_ingest_busy(exc)
             logger.warning("LCM joined-row ids unavailable (%s); keeping positional replays", type(exc).__name__)
             return None
+        if explained is not None:
+            explained.update(local_explained)
         return out
 
     def _identity_anchor_trip_unproven(self, messages, start, cursor, plan, matched, excluded, missed,

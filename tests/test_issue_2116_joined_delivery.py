@@ -669,3 +669,56 @@ def test_a_stamped_plain_joined_row_is_not_duplicated_when_an_earlier_change_re_
         assert texts(engine).count(SENT) == 1
         assert sum("t-answer" in text for text in texts(engine)) == 1
         assert [row for row in Counter(stored(engine)).items() if row[1] > 1] == []
+
+
+def test_host_uid_part_texts_covers_spanned_parts_linearly(tmp_path):
+    """Spanned stored parts between two ids naming the same stored row yield [''], while unstored parts stay None."""
+    _state_db(tmp_path, [("S", None, None)])
+    with opened(tmp_path) as engine:
+        row1 = {"store_id": 1, "content": "alpha\nbeta"}
+        row2 = {"store_id": 2, "content": "inner"}
+        row3 = {"store_id": 3, "content": "tail"}
+        assert engine._host_uid_part_texts([[row1], [row2], [], [row1], [row3]]) == [
+            ["alpha\nbeta"], [""], None, [""], ["tail"]
+        ]
+        many = [[row1] for _ in range(800)] + [[]]
+        got = engine._host_uid_part_texts(many)
+        assert got[0] == ["alpha\nbeta"]
+        assert all(item == [""] for item in got[1:-1])
+        assert got[-1] is None
+
+
+def test_whole_row_host_rewrite_replay_wins_when_one_joined_uid_binding_is_missing(tmp_path, mode):
+    """When all parts of a stamped joined plain reply are already stored but one UID binding does not match,
+    whole-row timestamp+content replay still recognizes the row and avoids duplicating that part."""
+    _state_db(tmp_path, [("S", None, None)])
+    chat = Chat()
+    with opened(tmp_path) as engine:
+        q = chat.row("t-question", "user")
+        a1 = chat.row("t-part-1", "assistant", "first stored part" + PAD)
+        a2 = chat.row("t-part-2", "assistant", "second stored part" + PAD)
+        engine.ingest([deepcopy(q), deepcopy(a1), deepcopy(a2)])
+        chat.rows = [q, a1, a2]
+        # Replace t-part-1's binding with a different UID so the stored row stays named (forcing plan["joined"]
+        # to propose a1 as a new part) while t-part-1 itself is unbound.
+        engine._store._conn.execute("UPDATE host_uid_bindings SET uid = ? WHERE uid = ?", ("t-part-1-other", "t-part-1"))
+        engine._store._conn.commit()
+        turn_c = chat.turn("c")
+        engine.ingest([*loaded(chat.rows, timed=True), *deepcopy(turn_c)])
+        chat.rows += turn_c
+        assert texts(engine).count(a1["content"]) == 1
+        assert texts(engine).count(a2["content"]) == 1
+        assert [row for row in Counter(stored(engine)).items() if row[1] > 1] == []
+
+
+def test_joined_row_read_failure_does_not_suppress_stamped_audit_fallback(tmp_path, monkeypatch):
+    """If joined-row analysis raises mid-loop and falls back to None, explained_merged must not suppress stamped audit."""
+    _state_db(tmp_path, [("S", None, None)])
+    chat = Chat()
+    with opened(tmp_path) as engine:
+        seen, chat.rows = delivered(chat, "before-plain", SENT)
+        engine.ingest(deepcopy(seen))
+        monkeypatch.setattr(engine, "_host_uid_part_texts", lambda _parts: (_ for _ in ()).throw(RuntimeError("boom")))
+        turn_c = chat.turn("c")
+        engine.ingest([*loaded(chat.rows, timed=True), *deepcopy(turn_c)])
+        assert any(SENT in text for text in texts(engine))

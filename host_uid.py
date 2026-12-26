@@ -603,18 +603,21 @@ class HostUidShadowMixin:
         stored rows (messages that were stored together): the first says their text, the others — and any stored part already
         spanned between them (#3927) — nothing."""
         ids = [{row["store_id"] for row in part} for part in parts]
-        covered = {at for i in range(len(ids)) for j in range(i + 1, len(ids))
-                   if ids[i] & ids[j] for at in range(i + 1, j)}
+        last = {sid: at for at, sids in enumerate(ids) for sid in sids}
         seen: set = set()
+        cover_end = -1
         out = []
         for at, part in enumerate(parts):
             if not part:
                 out.append(None)
-            elif at in covered or ids[at] <= seen:
+            elif at < cover_end or ids[at] <= seen:
                 out.append([""])
             else:
                 out.append(self._host_uid_texts(part))
             seen |= ids[at]
+            for sid in ids[at]:
+                if last[sid] > cover_end:
+                    cover_end = last[sid]
         return out
 
     def _host_uid_joined_match(self, message, parts):
