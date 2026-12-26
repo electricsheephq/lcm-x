@@ -741,7 +741,7 @@ def _run_pass(
         if other:
             logger.warning(
                 "LCM local embedding model changed from %s to %s; the store is indexed again in the background. "
-                "Until that is done, search finds messages by their words only",
+                "Until that is done, search finds messages it has not reached by their words only",
                 other, effective_embedding_model(config.embedding_provider, config.embedding_model))
     if local and (profile is None or embedding_provider_id(str(profile["provider"])) == "fastembed"):
         # From here on another model in the store is another process's choice.

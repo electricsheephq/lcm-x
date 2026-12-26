@@ -1285,112 +1285,112 @@
   },
   "backfill": {
     "chunks/apply-empty": {
-      "outcome_sha": "b6b3d0bc8f35211b1131b9cf8c3cf8137761b6e8b0953fd18d39c97aa5467a8b",
-      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed."
+      "outcome_sha": "02a4c0c9029caaab6cefc3dbbdf688c9560163e443288fbcebc7dfdf8f915eda",
+      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed. PR #3949 (#3937): the record of the last index pass also names the range proven free of gaps (indexed_from, indexed_through); no other outcome changed"
     },
     "chunks/apply-one": {
-      "outcome_sha": "b4bf448fda5cc0558a28479de114e304a8026f78ee842df1b5519926b3ca5808",
-      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed."
+      "outcome_sha": "a589eed4dbddab163f0109135dcfad4d6594512a841a3fef1312c46728afc22e",
+      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed. PR #3949 (#3937): the record of the last index pass also names the range proven free of gaps (indexed_from, indexed_through); no other outcome changed"
     },
     "chunks/budget-after-page": {
-      "outcome_sha": "e2e89b73d537290e87e831ff2b66cd023073a97d7a5b7599823060b8bde4bcdf",
-      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed."
+      "outcome_sha": "57450f7870ac79cc3a392497ca57b1899adab3c7077622de692110a2b5df4686",
+      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed. PR #3949 (#3937): the record of the last index pass also names the range proven free of gaps (indexed_from, indexed_through); no other outcome changed"
     },
     "chunks/cloud-apply-consent-on": {
-      "outcome_sha": "9b721ca06a1f7e21df9060e8f95d289337568cf731c35093ab9c95190ded48d4",
-      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed."
+      "outcome_sha": "37883cff44d60793e5b92de81d452ea503970aefbdcf0388f4ccfcff2cf33227",
+      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed. PR #3949 (#3937): the record of the last index pass also names the range proven free of gaps (indexed_from, indexed_through); no other outcome changed"
     },
     "chunks/contextual-model-cap-and-estimates": {
-      "outcome_sha": "00d57bcd60897529745f4f74bbf2b803008562363b9e0aabc77129f3e628b230",
-      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed."
+      "outcome_sha": "1382c6586012a85597bd036e7cb64bbae81ea7f2e9c3b936577012f6a23d182b",
+      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed. PR #3949 (#3937): the record of the last index pass also names the range proven free of gaps (indexed_from, indexed_through); no other outcome changed"
     },
     "chunks/identity-switch-before-dispatch": {
-      "outcome_sha": "02b97213eeb9999133acadf3c56404f091a529bf1a5844f679b43f3b4beb770e",
-      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed."
+      "outcome_sha": "9fe26e72c4555292e66cbe6144774158bd37a162a7ad518a9a7c38603af09343",
+      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed. PR #3949 (#3937): the record of the last index pass also names the range proven free of gaps (indexed_from, indexed_through); no other outcome changed"
     },
     "chunks/incremental-boundary-resume": {
-      "outcome_sha": "76df4ba7cb9d98e23dff2c9ba0930bd67ad64a533f830170b951abc352909c2b",
-      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed."
+      "outcome_sha": "66d03cff150dd179226e16a1d1cf13afe00b14d7a5b40d45f66d74a28466c8bd",
+      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed. PR #3949 (#3937): the record of the last index pass also names the range proven free of gaps (indexed_from, indexed_through); no other outcome changed"
     },
     "chunks/incremental-revision-gap-checkpoint": {
-      "outcome_sha": "d78e6e2c83e6d524a032c8ad266a1674bac95a62835da6cf110b5133ad57cb26",
-      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed."
+      "outcome_sha": "9c2823204cf8db2f1c6367fca9f488b7d4ba98e3030a92a95db28c4824465874",
+      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed. PR #3949 (#3937): the record of the last index pass also names the range proven free of gaps (indexed_from, indexed_through); no other outcome changed"
     },
     "chunks/invalid-accepted-index": {
-      "outcome_sha": "c81d63529fc70becb8d81a09956700266aed2cc36ddcadfc6628f27507de01d8",
-      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed."
+      "outcome_sha": "f6407eae7af50fbc2d3787870207ab7569fbe29c097679fb0ac2bc946c6c6a45",
+      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed. PR #3949 (#3937): the record of the last index pass also names the range proven free of gaps (indexed_from, indexed_through); no other outcome changed"
     },
     "chunks/invalid-dispatch-index": {
-      "outcome_sha": "987c555d60c7ba5377c58f06d90d87b6a0e015df4203ef30557de2d765797a17",
-      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed."
+      "outcome_sha": "723819802eac3673c3d1b7859102d6ff57c44b5a9af9ea5903bf6927f9f1e93b",
+      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed. PR #3949 (#3937): the record of the last index pass also names the range proven free of gaps (indexed_from, indexed_through); no other outcome changed"
     },
     "chunks/lease-renew-lost-after-page": {
-      "outcome_sha": "e6d2738131eaac056d7f903db4119ea5b7d55125c75f61275f57d9bfdc37a7c0",
-      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed."
+      "outcome_sha": "57b16799ab9feb13a88d321d14627c035d28d143cfeb43900d89bd9ccbaf188b",
+      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed. PR #3949 (#3937): the record of the last index pass also names the range proven free of gaps (indexed_from, indexed_through); no other outcome changed"
     },
     "chunks/limit-then-reopen-resume": {
-      "outcome_sha": "841ef5d8a10b414bb128005650d1664721ef61429067c21944cf37f85e73161c",
-      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed."
+      "outcome_sha": "5d4304ba13596cfb3103f80aac511bc80f41c7d50bf0e7da43e346647af15fa0",
+      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed. PR #3949 (#3937): the record of the last index pass also names the range proven free of gaps (indexed_from, indexed_through); no other outcome changed"
     },
     "chunks/page-B": {
-      "outcome_sha": "092e729a7a54bb4a7c3c610a8f90ecab20c6bca2516b8867187afca01b26c5de",
-      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed."
+      "outcome_sha": "5ac5c8d24ec0787e7b99ec1fbd1270b21d6ca77d3d6500755345c60ec12e598c",
+      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed. PR #3949 (#3937): the record of the last index pass also names the range proven free of gaps (indexed_from, indexed_through); no other outcome changed"
     },
     "chunks/page-B-minus-1": {
-      "outcome_sha": "a2681c39d28b6412593fcc6f00825b4195848018814e3a35555d6eb548f8df2a",
-      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed."
+      "outcome_sha": "7f8eb6cce73627431b72c482e743045dcb60b33840173141268c65592a463774",
+      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed. PR #3949 (#3937): the record of the last index pass also names the range proven free of gaps (indexed_from, indexed_through); no other outcome changed"
     },
     "chunks/page-B-plus-1": {
-      "outcome_sha": "7a8c45797df42be042ad2397960c2e69f1f82ee3d992edddcd2e532ee513fc00",
-      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed."
+      "outcome_sha": "f3d770504b9665424d6b7355da32649ce6b7a2070e478b673ec48d8c83350d25",
+      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed. PR #3949 (#3937): the record of the last index pass also names the range proven free of gaps (indexed_from, indexed_through); no other outcome changed"
     },
     "chunks/provider-ambiguous-after-subbatch": {
-      "outcome_sha": "f96c62f8ef1a43f40995bceb54b2d477c6829254e805d17882910c1ce16ba503",
-      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed."
+      "outcome_sha": "91cfb72d703460863e4ccb41c33027a59b7837a26d080ec422325f1675bddf37",
+      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed. PR #3949 (#3937): the record of the last index pass also names the range proven free of gaps (indexed_from, indexed_through); no other outcome changed"
     },
     "chunks/provider-auth-rejection": {
-      "outcome_sha": "c01696700618d39dfcc2ea9988252e6af894e12c38eea54ce22dd1aa4b6d47eb",
-      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed."
+      "outcome_sha": "e0b3e8bbcf7897a699dec861d97705fc3b9f0c902ec149665ed16db42fcceb60",
+      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed. PR #3949 (#3937): the record of the last index pass also names the range proven free of gaps (indexed_from, indexed_through); no other outcome changed"
     },
     "chunks/provider-mismatch": {
-      "outcome_sha": "5250e8151ba582f74221e616107e08aab5199cb423c151df0a0e3afa0f1b89f6",
-      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed."
+      "outcome_sha": "f463591aa203f22067ee2970ea5e7be619d5a73d6535ae8fe548843306c0d0b9",
+      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed. PR #3949 (#3937): the record of the last index pass also names the range proven free of gaps (indexed_from, indexed_through); no other outcome changed"
     },
     "chunks/provider-missing": {
-      "outcome_sha": "be95e905ea089e7f4592939c639e91f1b0a1f7f3c6de91686425bbed93090401",
-      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed."
+      "outcome_sha": "0d892544582d27e16fe33f770a04f14e89727ebc79ada774f4a4e8d99bdf096a",
+      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed. PR #3949 (#3937): the record of the last index pass also names the range proven free of gaps (indexed_from, indexed_through); no other outcome changed"
     },
     "chunks/publication-identity-superseded": {
-      "outcome_sha": "49ea6e377c70722f8aa5db42b684aafc72b0f5bbfef5b3c5cda7c0e2714285d1",
-      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed."
+      "outcome_sha": "051991eb82b57df5f4c3b2bf3628bb22e925ccd3b91895093a2402e5001362aa",
+      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed. PR #3949 (#3937): the record of the last index pass also names the range proven free of gaps (indexed_from, indexed_through); no other outcome changed"
     },
     "chunks/publication-owner-loss": {
-      "outcome_sha": "ea1a4259ce78b7674058305c68f6c21ce49301c7e6db0f9be68223a2a21c72f8",
-      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed."
+      "outcome_sha": "cd267f0e8c270193121fed4f0c841bc9bd0817ec028e5b16a21b0db5760296eb",
+      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed. PR #3949 (#3937): the record of the last index pass also names the range proven free of gaps (indexed_from, indexed_through); no other outcome changed"
     },
     "chunks/publish-call-error": {
-      "outcome_sha": "028e77b97641bdaadf5ee9cf6d30d0c9907d9e8534b8ff6710050449bcf3405a",
-      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed."
+      "outcome_sha": "e5118f1a02f85721499403c789c1a4276dcc11e79aa296088ef68b95f992b141",
+      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed. PR #3949 (#3937): the record of the last index pass also names the range proven free of gaps (indexed_from, indexed_through); no other outcome changed"
     },
     "chunks/publish-row-error": {
-      "outcome_sha": "6cab0e8eedf126c233bf70502ce38dab44c04afcb11bc7be07489021a3b834c9",
-      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed."
+      "outcome_sha": "3c7b88a9f25f8568af941507c89385419edd5df7b6e1b2ca53cc15cff716fd0f",
+      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed. PR #3949 (#3937): the record of the last index pass also names the range proven free of gaps (indexed_from, indexed_through); no other outcome changed"
     },
     "chunks/release-failure": {
-      "outcome_sha": "457fba9d934a8818afedceae177a7096f4432e6ee528423b68505e3fc97852e1",
-      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed."
+      "outcome_sha": "e53b54ec4f31c3db3049cc0124e65eed889bf851f475bf278ab8b0931dcafcb1",
+      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed. PR #3949 (#3937): the record of the last index pass also names the range proven free of gaps (indexed_from, indexed_through); no other outcome changed"
     },
     "chunks/stop-after-accepted-subbatch": {
-      "outcome_sha": "3e887e6503249b5a060583763212bceb855155e928510b31c43198f7f76b7bb2",
-      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed."
+      "outcome_sha": "f1d755f8595a5549145a15a1c273e46bf176f68485e137ea2c0e04d44623e9d9",
+      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed. PR #3949 (#3937): the record of the last index pass also names the range proven free of gaps (indexed_from, indexed_through); no other outcome changed"
     },
     "chunks/stop-before-dispatch": {
-      "outcome_sha": "e3c2a2a7e8aaca5428f3845c2d14c200e4b0b906bd1f49e1a8a163e0ad041d58",
-      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed."
+      "outcome_sha": "fd7fa257dd8b86783b3536395e2c21f8537588ee7ff5ed45c405da9567629eb8",
+      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed. PR #3949 (#3937): the record of the last index pass also names the range proven free of gaps (indexed_from, indexed_through); no other outcome changed"
     },
     "chunks/unresolved-request": {
-      "outcome_sha": "70633d0bcad6b9cf4b1bcdcadd853782c622e53827b98c67e71577326352a7e3",
-      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed."
+      "outcome_sha": "1ae38bb0e9ebd86da02a8ec9a98600282e456eca2d33e9da2bc5c33ce3ee91db",
+      "reason": "#3359: the chunk catch-up record gains scan_max_store_id and pending_at_scan; no event was added or removed and no other outcome changed. PR #3949 (#3937): the record of the last index pass also names the range proven free of gaps (indexed_from, indexed_through); no other outcome changed"
     }
   }
 }

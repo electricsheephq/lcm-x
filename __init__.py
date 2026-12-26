@@ -6,7 +6,7 @@ that persists every message and provides structured retrieval tools.
 Based on the LCM paper by Ehrlich & Blackman (Voltropy PBC, Feb 2026).
 """
 
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 import importlib.util
 import json
 import logging
@@ -71,6 +71,13 @@ LCM_WHEN_TO_LOOK_NOTE = (
     "If results differ, the newest counts; say so if somebody may go by the old one. "
     "Leave out what is not needed. "
     "If nothing is found, say so."
+)
+
+# Behind the note where the store counts in the person's own days, in the words that were measured (same test file).
+# In UTC days the sentence brought nothing: "yesterday" is then another day than the person's.
+LCM_ASK_THE_DAY_FIRST_NOTE = (
+    "When the question is about a day or a stretch of time (today so far, yesterday, last week, since Monday), "
+    "call lcm_recent first: the messages you see can be from several days."
 )
 
 
@@ -708,6 +715,10 @@ def register(ctx):
                 if (getattr(resolved._config, "recall_guidance", "v1") == "look"
                         and not disabled & {"lcm_recall", "lcm_grep"}):  # the paragraph names both
                     note += "\n\n" + LCM_WHEN_TO_LOOK_NOTE
+                with suppress(Exception):  # then the note without the sentence
+                    days = resolved.tool_calendar()  # the days the tool descriptions name
+                    if days.enabled and days.name != "UTC" and "lcm_recent" not in disabled:
+                        note += "\n\n" + LCM_ASK_THE_DAY_FIRST_NOTE
                 return note
             except Exception:
                 return ""
