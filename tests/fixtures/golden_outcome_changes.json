@@ -105,8 +105,8 @@
       "reason": "#1894: trace config fingerprints keep only values that differ from the pinned defaults; no other outcome changed. #2126 / PR #2162: add the IPv4 Ollama default observation to the pinned trace config. PR 3631: rollup_paged_read_enabled defaults to true; the pinned trace baseline keeps false, so config observations record the change"
     },
     "durable-metadata-conflict": {
-      "outcome_sha": "ed6e327546df20a80875dedd46fbd1f40655245ed07d79fe4b8186f1a00029e5",
-      "reason": "#2378: re-stamped carried row linked possible_replay_of; stored rows unchanged. #2126 / PR #2162: add the IPv4 Ollama default observation to the pinned trace config. PR 3631: rollup_paged_read_enabled defaults to true; the pinned trace baseline keeps false, so config observations record the change"
+      "outcome_sha": "51bae0423b5027e4f3a00422095db9245776fc92ca1be834fe1484f2fad40a24",
+      "reason": "#2378: re-stamped carried row linked possible_replay_of; stored rows unchanged. #2126 / PR #2162: add the IPv4 Ollama default observation to the pinned trace config. PR 3631: rollup_paged_read_enabled defaults to true; the pinned trace baseline keeps false, so config observations record the change; #2989: the only cause is the new key `quoted_marks` in the compaction's record; without it the old recording matches"
     },
     "durable-v2-allow-end": {
       "outcome_sha": "38be34a01c4896c2337749ea3d00f84a20fe232e0c3609c01f115e2d8e0b6c81",
@@ -617,20 +617,20 @@
       "reason": "#1894: trace config fingerprints keep only values that differ from the pinned defaults; no other outcome changed. #2126 / PR #2162: add the IPv4 Ollama default observation to the pinned trace config. PR 3631: rollup_paged_read_enabled defaults to true; the pinned trace baseline keeps false, so config observations record the change"
     },
     "sequence-compaction": {
-      "outcome_sha": "e872efb10286f9959e90da024c9b5d8a3de43dec930a4599463f4862e2724af5",
-      "reason": "PR 3631: rollup_paged_read_enabled defaults to true; the pinned trace baseline keeps false, so config observations record the change"
+      "outcome_sha": "60838dfe2413ca1145582243138f0a738d1b3102af4132158f217fda5ce020ae",
+      "reason": "PR 3631: rollup_paged_read_enabled defaults to true; the pinned trace baseline keeps false, so config observations record the change; #2989: the only cause is the new key `quoted_marks` in the compaction's record; without it the old recording matches"
     },
     "sequence-host-merge": {
-      "outcome_sha": "8e9a6273c524fbc1918be3b2e14ed5096a46ce56d5e4568b01d1b7e9e5fde295",
-      "reason": "PR 3631: rollup_paged_read_enabled defaults to true; the pinned trace baseline keeps false, so config observations record the change"
+      "outcome_sha": "c23e6c403c055517dbdede474b928c5a874b891e4a8e595701dcd269641fea30",
+      "reason": "PR 3631: rollup_paged_read_enabled defaults to true; the pinned trace baseline keeps false, so config observations record the change; #2989: the only cause is the new key `quoted_marks` in the compaction's record; without it the old recording matches"
     },
     "sequence-rewrite": {
-      "outcome_sha": "a44a427925f0a635375c64789cbcf32b928da5db7bad2f5eea95e14e11707ca3",
-      "reason": "PR 3631: rollup_paged_read_enabled defaults to true; the pinned trace baseline keeps false, so config observations record the change"
+      "outcome_sha": "54b2a2d159dea7c270e3addbe4f59b0c16dabc41cf623412b8356dd4a09c5d0e",
+      "reason": "PR 3631: rollup_paged_read_enabled defaults to true; the pinned trace baseline keeps false, so config observations record the change; #2989: the only cause is the new key `quoted_marks` in the compaction's record; without it the old recording matches"
     },
     "sequence-rotation": {
-      "outcome_sha": "d0a636674f0f67b0ce269ca5c5bf902a2dc3d60df20bc6e82c126f925100ff88",
-      "reason": "PR 3631: rollup_paged_read_enabled defaults to true; the pinned trace baseline keeps false, so config observations record the change"
+      "outcome_sha": "f15c09f18008591869f4e556ecbead70f3ff3630f89bb3a1be70ae0faea2d72e",
+      "reason": "PR 3631: rollup_paged_read_enabled defaults to true; the pinned trace baseline keeps false, so config observations record the change; #2989: the only cause is the new key `quoted_marks` in the compaction's record (two records here); without it the old recording matches"
     },
     "sqlite-append": {
       "outcome_sha": "df7a233b3e7f88c4048a0c38b47b7561b3e0a7aaea55b52cd50094f8ec8ce05d",

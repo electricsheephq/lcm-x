@@ -184,7 +184,7 @@ from . import aux_session as _aux_session
 from .aux_session import _DELEGATE_SOURCE, AuxiliarySessionMixin, DelegateChildMixin, drain_live_child_stores
 from .placeholder_ledger import PlaceholderLedgerMixin
 from .reconcile import _COMPACTION_COMMIT_PROOF_METADATA_PREFIX, ReconcileMixin, _PRESERVED_OBJECTIVE_CONTEXT_PREFIX
-from .reconcile import _HERMES_PRUNED_TOOL_PLACEHOLDER, _emission_identity, _strip_volatile_host_scaffolding
+from .reconcile import _HERMES_PRUNED_TOOL_PLACEHOLDER, _QUOTED_MARKS_AS_FILES, _emission_identity, _strip_volatile_host_scaffolding
 from .reconcile import _hermes_salvage_protected_positions
 from .reconcile import (
     _OOB_MESSAGE_BLOCK_MARKER, _commit_proof_identity_digest, _emitted_user_replay_digest,
@@ -198,7 +198,9 @@ from .stuck_window import load_keys as load_stuck_window_keys
 from . import leaf_prep, native_compaction
 from .compaction_request import CompactionRequest
 from .compress_run import CompressRun
-from .identity_anchor import IdentityAnchorMixin, _ROTATION_LINEAGE_UNRECORDED, _raw_remainder, _trip_key
+from .identity_anchor import (
+    IdentityAnchorMixin, _ROTATION_LINEAGE_UNRECORDED, _host_media_shown, _raw_remainder, _trip_key,
+)
 from .host_uid import HostUidShadowMixin, _uid_recognition_pass, _valid_uid
 from .host_row_recovery import HostPersistenceReader, HostRowRecoveryMixin
 from .unended_catchup import UnendedCatchupMixin
@@ -3552,8 +3554,10 @@ class LCMEngine(
                 cached = getattr(active_engine, "_last_active_replay_source_identities", None)
                 if (active_engine._ingest_cursor <= 0 or active_engine._pending_reset_session_id
                         or active_engine._ingest_cursor_needs_reconcile or cached is None
-                        or cached != [active_engine._message_replay_identity(message, strip_carrier=False)
-                                      for message in messages[:len(cached)]]):
+                        or len(messages) < len(cached) or any(  # a picture may stand there in its saved form by now
+                            was != now and ((was[0], was[2:]) != (now[0], now[2:]) or not _host_media_shown(was[1], now[1]))
+                            for was, now in zip(cached, (active_engine._message_replay_identity(message, strip_carrier=False)
+                                                         for message in messages)))):
                     # Check under the lease: a reset/rebind may have won admission.
                     logger.debug("LCM stopped-turn ownership unproven; defer to completed-turn catch-up")
                     return
@@ -8655,7 +8659,13 @@ class LCMEngine(
         if not target:
             return {}
         result, matched = {}, 0
-        projection, identities = self._occurrence_replay_identities(messages[:cursor], proof, restore_objective=True)
+        # In the reading in which the walk proved these digests.
+        known = getattr(self, "_proof_read_with_marks_as_files", None)
+        reading = _QUOTED_MARKS_AS_FILES.set(known is not None and proof.get("created_at") == known)
+        try:
+            projection, identities = self._occurrence_replay_identities(messages[:cursor], proof, restore_objective=True)
+        finally:
+            _QUOTED_MARKS_AS_FILES.reset(reading)
         for index, identity in enumerate(identities):
             if identity is None:
                 continue
@@ -10486,6 +10496,7 @@ class LCMEngine(
         provisional_tool_rewind: set[int] = set()
         if self._ingest_cursor_needs_reconcile:
             reconcile_messages = self._cold_reader_replay_messages(messages, replay_messages, ignored_original_messages)
+            self._identity_anchor_note_media(messages)
 
             @lru_cache(maxsize=1)
             def ingest_drop_decisions() -> list[bool]:

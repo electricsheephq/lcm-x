@@ -77,7 +77,8 @@ CACHE_ATTRIBUTES = frozenset({
 })
 # Attempt-local receipt state is covered by the #1250 replay invariants. It
 # is reset at transaction entry and is not a durable or published observation.
-ATTEMPT_ATTRIBUTES = frozenset({"_reowned_receipt_ids", "_reowned_receipt_pairs"})
+# So is the reading in which a walk proved an older version's commit proof (#2989): every walk sets it anew.
+ATTEMPT_ATTRIBUTES = frozenset({"_reowned_receipt_ids", "_reowned_receipt_pairs", "_proof_read_with_marks_as_files"})
 Trace = list[str]
 Message = dict[str, Any]
 NOTE: Message = {"role": "system", "content": (

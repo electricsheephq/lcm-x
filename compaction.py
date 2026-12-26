@@ -50,6 +50,7 @@ from .escalation import (
 from .externalize import (
     _is_standalone_externalized_placeholder,
     extract_externalized_ref,
+    has_embedded_externalized_placeholder,
     ingest_payload_writes,
     is_externalized_placeholder,
     payload_lookup_scope,
@@ -2117,6 +2118,8 @@ class CompactionMixin:
             ],
             "emissions": copy.deepcopy(proof.get("emissions") or []),
         }
+        # A text that quotes a file mark is itself in these digests. An older version took it for the file and wrote no such key.
+        payload["quoted_marks"] = any(has_embedded_externalized_placeholder(identity[1]) for identity in proof["output"])
         if proof.get("filtered_row_keys") is not None:
             payload["filtered_row_keys"] = [list(key) for key in proof["filtered_row_keys"]]
         if not payload["effective_sha256"]:
