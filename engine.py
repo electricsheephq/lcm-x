@@ -36,8 +36,8 @@ from .compaction_policy import (
     threshold_tokens,
 )
 from .config import (
-    LCMConfig, _disabled_tool_names, _parse_float_env, containment_base_dir, host_message_uid_mode,
-    identity_anchor_enabled, ingest_ledger_mode, lcm_env_get, profile_bound, uid_recognition_enabled,
+    LCMConfig, _disabled_tool_names, _parse_float_env, containment_base_dir, hermes_auxiliary_compression_route,
+    host_message_uid_mode, identity_anchor_enabled, ingest_ledger_mode, lcm_env_get, profile_bound, uid_recognition_enabled,
 )
 from .dag import CondensationPublicationRejected, SummaryDAG, SummaryNode
 from . import ingest_ledger, sender_capture, survival_codec
@@ -70,6 +70,7 @@ from .escalation import (
     _build_l1_prompt,
     _summary_model_chain,
     closed_summary_route_status,
+    kept_estimates,
     larger_input_paused_until,
     pause_larger_input,
     summarize_with_escalation,
@@ -2671,6 +2672,19 @@ class LCMEngine(
         """#605: a leaf or condensation call inside compress() runs under that compress()'s budget, sweep on or
         off, forced or not; outside compress() there is none."""
         return getattr(self, "_foreground_budget", None)
+
+    def _estimates_of_this_route(self) -> ForegroundEstimates:
+        """What this process knows about the pace of the summary model in this chat. The route names all we can see that
+        decides which model answers and how long it thinks, so that another model never starts with a slow one's pace."""
+        own = self.__dict__.setdefault("_foreground_estimates", ForegroundEstimates())
+        chat, store, config = self._hold_conversation_key(), str(self._db_path), self._config
+        if chat and store != ":memory:":
+            self._foreground_estimates = kept_estimates(chat, (
+                store, config.summary_model, tuple(config.summary_fallback_models or ()), config.summary_reasoning_effort,
+                hermes_auxiliary_compression_route(str(self._hermes_home or "")),
+                self.provider, self.model, self.base_url,  # Hermes can take the chat's own model for summaries
+            ), own)
+        return self._foreground_estimates
 
     def _primary_summary_route(self) -> str:
         """#605: the route key whose estimate an engine-level admission reads: the first one the circuit allows."""
@@ -5792,6 +5806,7 @@ class LCMEngine(
                 self._cold_compress_binding = False
             self._on_session_start_unlocked(session_id, **kwargs)
             self._pending_host_session_id = ""
+            leaf_prep.restore(self)
             if not self._cold_compress_binding:
                 self._enqueue_host_row_recovery(session_id, kwargs)
                 self._enqueue_unended_catchup(session_id, kwargs)

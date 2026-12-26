@@ -130,6 +130,14 @@ up to eight merges instead of four, and plans behind a group that still waits
 for a leaf, so deeper merges are prepared too. A sweep that used no prepared
 leaf, a forced one and one with a focus topic work as before.
 
+A compaction can run while the worker waits for the model. What is finished
+then is kept if it still fits (`_still_fits`): a leaf that starts exactly where
+the ready leaves end, or at the frontier when none is ready; a merge whose
+sources all stand and are in no other merge. The session and the database
+generation must be the same as at the start of the job. Text, order, model and
+settings are checked before use, as for every prepared leaf and merge. The job
+then ends, and the next turn's job starts from the new frontier.
+
 ### Between turns
 
 ```mermaid
@@ -217,8 +225,14 @@ do not use up the first summary call, which starts without the time estimate che
 
 With merge preparation off, an oversized prefix still gets foreground
 condensation before foreground leaves, after any ready chain promoted by the
-sweep. Prepared leaves live in memory only. When the cache is empty, the next
-turn above the preparation line prepares the chain again. Preparation does not
+sweep. Prepared leaves and merges live in memory. A small file per chat beside
+the database (`prep_file.py`) carries them over a restart: it is written whole
+after each change. `leaf_prep.restore` reads it while nothing is in memory: once
+after a start, and again after any engine on this database has ended, because
+that empties the memory for all its chats. It looks at the session start, at a
+turn end and at the start of a compaction, and drops what no longer matches the
+frontier, the messages or the summary settings. When the cache is empty, the next turn above the
+preparation line prepares the chain again. Preparation does not
 run for a window whose preparation line is at or below 30% of the window.
 
 | Log line | Meaning |

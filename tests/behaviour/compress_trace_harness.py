@@ -617,7 +617,9 @@ class Canonical:
                     for f in dataclasses.fields(value)}
         if isinstance(value, escalation.ForegroundEstimates):
             # #3081: the larger-leaf pace has its own regressions. Keep the legacy budget counters in the trace.
-            return self.value({k: v for k, v in vars(value).items() if k != "leaf_seconds_per_token"}, path)
+            # Their route holds the store's path; test_slow_model_an_hour_apart.py covers it.
+            return self.value({k: v for k, v in vars(value).items()
+                               if k not in ("leaf_seconds_per_token", "route")}, path)
         if isinstance(value, escalation.ForegroundBudget):
             return self.value(vars(value), path)
         if isinstance(value, dict):

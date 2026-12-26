@@ -42,7 +42,6 @@ from .db_bootstrap import conversation_owns_stored_id, session_route_names_key
 from .escalation import (
     _THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS,
     ForegroundBudget,
-    ForegroundEstimates,
     SweepBudgetExhausted,
     UnattributedRescueRefused,
     _summary_call,
@@ -143,6 +142,10 @@ _THRESHOLD_FULL_SWEEP_PARTIAL_STOP_REASONS = frozenset({
     "source_missing",
     "source_wrong_depth",
     "source_already_claimed",
+})
+# #3439: a pass that takes prepared merges only still reports that storing one failed.
+_CACHED_MERGE_FAILURES = frozenset({
+    "condensation_error", "source_missing", "source_wrong_depth", "source_already_claimed", "shutdown",
 })
 
 
@@ -1717,7 +1720,7 @@ class CompactionMixin:
             host_hard = max(idle - max(30.0, 0.1 * idle), 0.5 * idle)
             hard = min(hard, host_hard)
         return ForegroundBudget(soft=min(soft, hard), hard=hard, configured_timeout=self._config.summary_timeout_ms / 1000,
-                                estimates=self.__dict__.setdefault("_foreground_estimates", ForegroundEstimates()),
+                                estimates=self._estimates_of_this_route(),
                                 host_hard=host_hard)
 
     def _finish_foreground_budget(self, budget: ForegroundBudget, result, observed=None, *, automatic=False) -> None:
@@ -4084,6 +4087,7 @@ class CompactionMixin:
                                    force: bool = False,
                                    recovery_attempt: bool = False) -> tuple[Literal["next", "return"], Optional[List[Dict[str, Any]]]]:
         """Prepare sweep views, budget and pass limits, or take the free exit."""
+        leaf_prep.restore(self)  # the end of another chat's engine empties the memory for the whole database
         # #651: an automatic threshold pass that stores no leaf is a no-progress
         # candidate; compress() arms the hold if neither rows nor tokens fell.
         self._no_progress_candidate = bool(
@@ -5148,9 +5152,11 @@ class CompactionMixin:
                         condensation_reason == "time_budget_exhausted"
                         or (not state.condensation_passes and condensation_reason == "summary_prefix_target_reached")
                     )
-                    if cached_only:
-                        state.sweep_stop_reason = (
-                            "depth_target_reached" if self._depth_target_reached(state) else "prepared_leaves_promoted")
+                    target_reached = self._depth_target_reached(state)
+                    if target_reached:  # also by merges that were stored before the leaves were counted
+                        self._last_threshold_full_sweep["depth_target_met"] = True
+                    if cached_only and condensation_reason not in _CACHED_MERGE_FAILURES:
+                        state.sweep_stop_reason = "depth_target_reached" if target_reached else "prepared_leaves_promoted"
                     elif not preserve_depth_stop:
                         state.sweep_stop_reason = condensation_reason
             else:
@@ -6169,11 +6175,12 @@ class CompactionMixin:
 
 
     def _skip_unprojected_summary_head(self, head: dict) -> bool:
-        """Recognize a durable engine summary for this pass's candidate selection."""
+        """Recognize a durable engine summary for this pass's candidate selection. The emission mark may be missing or older
+        than the block (a later pass added a summary): the checks below read the whole block."""
         registry = self._compress_occurrences
         entry, identity = (registry or {}).get(id(head), (None, None))
         uid, content = head.get("message_uid"), head.get("content")
-        if (entry is None or entry.generated_span is not None or identity is None
+        if (entry is None or identity is None
                 or not isinstance(uid, str) or not uid
                 or head.get("role") != "user"
                 or any(head.get(key) for key in (
@@ -6203,6 +6210,8 @@ class CompactionMixin:
             end, nodes = self._verified_lcm_summary_prefix(content)
             if end != len(content):
                 return False
+        if entry.generated_span is not None and len(set(nodes)) != len(nodes):
+            return False  # behind the marked part a summary stands a second time: somebody quotes it
         covered = self._dag.coverage_end(
             nodes, conversation_id=self._conversation_id, session_id=self._session_id,
         )
