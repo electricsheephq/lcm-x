@@ -1076,7 +1076,9 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                     conn.execute("BEGIN DEFERRED")
                 store = _SnapshotStoreReads(conn)
                 said_here = None if require_summary_leads else _said_here(_RecentDayQueries(conn, deadline), engine)
-                family, rollup_family_error = _snapshot_family(store, engine, scope, said_here) if enabled else ([scope], None)
+                from_here = said_here and (lambda session: session == scope or said_here(session) and _texts_from_here(
+                    _RecentDayQueries(conn, deadline), said_here, session, window, now))
+                family, rollup_family_error = _snapshot_family(store, engine, scope, from_here) if enabled else ([scope], None)
                 # Read the zone note in the rollups' snapshot. Rollups of another
                 # zone are missing for every path below, the legacy one included.
                 mismatch = enabled and (calendar.unknown or (stored_rollup_zone(conn) or "UTC") != calendar.name)
@@ -1091,7 +1093,7 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                 if not rollups:
                     # Main resolves the family again on the leaf path, including
                     # when the earlier rollup lookup failed transiently.
-                    family, leaf_family_error = _snapshot_family(store, engine, scope, said_here)
+                    family, leaf_family_error = _snapshot_family(store, engine, scope, from_here)
                 # Main's bounded read keeps its own SQLite waits and frontier
                 # semantics even when acquiring the lock spent the deadline.
                 legacy_bytes, frontier_count = _legacy_response(
@@ -1928,6 +1930,16 @@ _HELPER_PLATFORMS = frozenset({"cron", "subagent", "curator", "batch", "webhook"
 _HELPER_IDS = ("cron_", "bg_", "preview_", "lcm-sidecar:")
 _NAMED_CHATS, _TEXT_CHATS, _TEXT_MESSAGES, _MESSAGE_CHARS, _SHORTEST_TEXT = 10, 24, 400, 1200, 80
 _NOTE_ROOM, _CHAT_ROOM, _LEAST_ROOM = 800, 800, 2000  # Characters.
+# A message that was stored in one go with the person's next one, although it was said more than ten minutes before: LCM-X got a
+# finished history (a chat that is older than LCM-X or was moved here). A busy person's two messages can come in one go too, and so
+# does a message whose turn failed: the last ? holds their times.
+# `made` is when the session was made from another one: what was said before that is a copy, and the other one is checked itself.
+_STORED_LATER = (
+    "WITH ask(session, made, failed) AS (SELECT ?, ?, ?) SELECT 1 FROM (SELECT made, failed, observed_at said, ingested_at kept, "
+    "lead(ingested_at) OVER (ORDER BY store_id) next FROM ask CROSS JOIN messages ON session_id = session "
+    "WHERE role = 'user' OR store_id = (SELECT min(store_id) FROM messages WHERE session_id = session)) "
+    "WHERE next - kept < 5 AND CASE WHEN made THEN said >= made AND kept - said > 600 ELSE ifnull(kept - said > 600, 1) END "
+    "AND NOT EXISTS (SELECT 1 FROM json_each(failed) WHERE abs(value - said) < 0.001) LIMIT 1")
 _NO_ORIGIN = frozenset({None, "", "unknown", "local"})  # Hermes' values of `created_source` that don't say where a session began.
 # This stands in every answer to a chat of a messenger or another app, so that nothing tells it whether others have chats here.
 _THIS_ONLY = (" This covers this chat only: not its other topics, not chats on the computer, in other groups or in other apps. "
@@ -1980,7 +1992,8 @@ def _person_asks(session):
 
 def _said_here(conn, engine):
     """For a chat that has a key of Hermes and is not at the computer: a function that tells for a session whether all of its
-    messages were said in this conversation, and those of all it goes on from or was copied from. What nobody can tell is a no.
+    messages were said in this conversation, and those of all it goes on from or was copied from, and whether LCM-X was there when
+    they were said: Hermes writes the new place into an old chat that was moved. What nobody can tell is a no.
     Where a compaction took over messages from before a move they have this conversation's id now, but its record is left."""
     key, app = str(getattr(engine, "current_conversation_id", None) or ""), getattr(engine, "current_session_platform", "")
     if (not getattr(engine._config, "recent_other_chats", True) or not key.startswith("agent:") or _is_local(key, app)
@@ -1988,6 +2001,8 @@ def _said_here(conn, engine):
         return None
     # The running session and those it goes on from are its own, wherever that was said: Hermes has loaded all of it.
     checked = dict.fromkeys(_snapshot_raw_sessions(conn.conn, [str(engine.current_session_id or "")], engine)[0], True)
+    # Sessions of a compaction whose record could not be written.
+    unrecorded = {*getattr(engine, "_rotation_lineage_unrecorded", ()), *(session for _, session in identity_anchor._ROTATION_LINEAGE_UNRECORDED)}
 
     def said_here(session):
         if session in checked:
@@ -2004,10 +2019,13 @@ def _said_here(conn, engine):
                     "(SELECT count(*) FROM messages WHERE source = ? AND session_id = one)) FROM line",
                     (one, key, _normalize_source_value(app))).fetchall()
                 lineage.update(row[0] for row in rows)
-                parents = _parents_from_here(engine, [row[0] for row in rows], app)
+                began, parents = _parents_from_here(engine, [row[0] for row in rows], app)
                 # Of a first chat that was never stored, nobody can tell where it was held.
-                checked[session] = parents is not None and not any(row[1] for row in rows) and (
-                    one == session or conn.execute("SELECT 1 FROM messages WHERE session_id = ?", (one,)).fetchone() is not None)
+                checked[session] = began is not None and not any(row[1] for row in rows) and (
+                    one == session or conn.execute("SELECT 1 FROM messages WHERE session_id = ?", (one,)).fetchone() is not None
+                ) and unrecorded.isdisjoint(row[0] for row in rows) and not any(
+                    conn.execute(_STORED_LATER, (*part, "[]")).fetchone() and conn.execute(
+                        _STORED_LATER, (*part, json.dumps(_failed_turns(engine, part[0])))).fetchone() for part in began.items())
                 todo = (todo | parents) - lineage if checked[session] else ()
         except Exception:  # The time is over, or the store can't be read.
             checked[session] = False
@@ -2094,19 +2112,59 @@ def _branch_parents(conn, engine, sessions):
     return branches, known
 
 
-def _parents_from_here(engine, sessions, app):
-    """The chats these sessions were copied from with Hermes' /branch. None unless Hermes says of each session that it began in
-    this app. `source` can't tell: a move overwrites it."""
+def _texts_from_here(conn, said_here, session, window, now):
+    """Whether the summaries that the last finished session has for the window are made of what was said here, and no stored copy of
+    a summary hides where it is from. If not, the session is read like the earlier ones, without them."""
+    lo, hi = window.start.timestamp(), min(window.end, now).timestamp()
+    try:
+        return _made_from_here(conn, said_here, day_sources(
+            conn, [session], lo, hi, cap=_tools._LCM_RECENT_FRONTIER_WORK_LIMIT, include_other_sources=True)) and all(
+            text_behind_head(conn, dict(zip(("store_id", "session_id", "role", "content"), row))) is not None for row in conn.rows(
+                "SELECT store_id, session_id, role, content FROM messages INDEXED BY idx_msg_session_ts WHERE session_id = ? "
+                "AND timestamp >= ? AND timestamp < ? AND instr(content, '[Expand for details:')", (session, lo, hi)))
+    except _RecentQueryDeadline:
+        return False
+
+
+def _made_from_here(conn, said_here, sources):
+    return not sources.nodes or not sources.uncertain and all(said_here(row[0]) for row in conn.execute(
+        "SELECT DISTINCT session_id FROM json_each(?) source CROSS JOIN messages ON store_id = source.value",
+        (json.dumps([*sources.covered_ids, *sources.other_source_ids]),)).fetchall())
+
+
+def _failed_turns(engine, session):
+    """When the messages were said whose turns failed, by Hermes' own database: LCM-X gets them only with the next turn."""
     try:
         with closing(sqlite3.connect(engine._state_db_path().resolve().as_uri() + "?mode=ro", uri=True, timeout=0.05)) as host:
+            return [row[0] for row in host.execute(
+                "SELECT (SELECT timestamp FROM messages WHERE session_id = one.session_id AND id < one.id AND role = 'user' "
+                "ORDER BY id DESC LIMIT 1) FROM messages one WHERE session_id = ? AND display_kind = 'failed_turn'", (session,)) if row[0]]
+    except sqlite3.Error:
+        return []
+
+
+def _parents_from_here(engine, sessions, app):
+    """({session: when it was made from another one, or None}, those others), by a compaction or Hermes' /branch. (None, ()) unless
+    Hermes says of each session that it began in this app. `source` can't tell: a move overwrites it."""
+    began, parents = {}, set()
+    try:
+        with closing(sqlite3.connect(engine._state_db_path().resolve().as_uri() + "?mode=ro", uri=True, timeout=0.05)) as host:
+            host.row_factory = sqlite3.Row
             for session in sessions:
-                began = (host.execute("SELECT created_source FROM sessions WHERE id = ?", (session,)).fetchone() or (None,))[0]
+                row = dict(host.execute("SELECT * FROM sessions WHERE id = ?", (session,)).fetchone())
+                origin, config = row["created_source"], json.loads(row["model_config"] or "{}")
                 # Clients of the API server give their sessions names of their own.
-                if began in _NO_ORIGIN or began != app and (app != "api_server" or began in _LOCAL_PLATFORMS | {"tool", "oneshot"}):
-                    return None
-            return {step[1] for session in sessions if (step := _tools._expand_tools._branch_step(host, [session]))}
+                if (origin in _NO_ORIGIN or origin != app and (app != "api_server" or origin in _LOCAL_PLATFORMS | {"tool", "oneshot"})
+                        or row.get("handoff_state")):  # /handoff leaves it. A chat that was just imported has no other trace.
+                    return None, ()
+                parent = row["parent_session_id"] or config.get("_branched_from")
+                if parent == config.get("_reset_from"):  # /new names the chat before it, too, and takes nothing over.
+                    parent = None
+                began[session] = row.get("started_at") if parent else None
+                parents |= {parent} - {None, ""}
+        return began, parents
     except Exception:
-        return None
+        return None, ()
 
 
 def _first_own_message(conn, engine, session, parent):
@@ -2217,7 +2275,7 @@ def _chat_entry(rows):
 def _read_chat_text(conn, others, said_here, parts, window, now, family, enabled, event_time_dates, sections):
     """Day by day: day texts or summaries, then the messages they do not cover. Outside the computer a text stands here only if
     all that is behind it is proven to be said in this chat; day texts are left to the summaries they are made of."""
-    chat, calendar, summaries, known, shown = others.chats[-1], window.calendar, {}, set(), set()
+    chat, calendar, summaries, known, shown, partly = others.chats[-1], window.calendar, {}, set(), set(), False
     for rows in parts:
         covering, reads = list(dict.fromkeys(row[0] for row in rows)), []
         for day in sorted({row[7] for row in rows}, reverse=True):
@@ -2228,10 +2286,9 @@ def _read_chat_text(conn, others, said_here, parts, window, now, family, enabled
             read = _probe_recent_day(conn, list(dict.fromkeys((*covering, *family))) if given else covering, max(window.start, start),
                                      min(now, end), end <= now, enabled and not said_here, True,
                                      event_time_dates or bool(said_here), calendar)
-            if said_here and read.sources.nodes and not given and (read.sources.uncertain or not all(said_here(row[0]) for row in conn.execute(
-                "SELECT DISTINCT session_id FROM json_each(?) source CROSS JOIN messages ON store_id = source.value",
-                    (json.dumps([*read.sources.covered_ids, *read.sources.other_source_ids]),)).fetchall())):
+            if said_here and not given and not _made_from_here(conn, said_here, read.sources):
                 others.hidden.add(day)
+                partly = True
                 read.sources = DaySources((), frozenset())  # The day's messages stand here instead.
             held = read.sources.covered_ids
             if not read.rollup or not _made_of_own_messages(read.rollup):  # Such a day text lacks what was stored after its day.
@@ -2265,6 +2322,7 @@ def _read_chat_text(conn, others, said_here, parts, window, now, family, enabled
         words = behind.get(row[1], texts[row[1]])
         if said_here and row[1] not in behind and "[Expand for details:" in words:
             others.hidden.add(row[7])  # A summary of LCM-X that can't be taken off: nobody knows where it is from.
+            partly = True
             continue
         if row[1] in behind:
             if not words.strip() or (row[5], words[:_MESSAGE_CHARS + 1]) in seen:
@@ -2273,6 +2331,8 @@ def _read_chat_text(conn, others, said_here, parts, window, now, family, enabled
         chat.cut |= len(words) > _MESSAGE_CHARS
         chat.items.append((row[7], 1 if row[4] == "user" else 2, f"#{row[1]} {row[4]}: {' '.join(words[:_MESSAGE_CHARS].split())}"))
     chat.items.sort(key=lambda item: (item[0], item[1] > 0))
+    if partly:  # No call either that opens what is left out.
+        chat.entry = {key: value for key, value in chat.entry.items() if not key.startswith("load_rest")}
 
 
 def _text_cost(items):
@@ -2318,7 +2378,7 @@ def _other_chats_note(others, listed):
         note = f"This window also has {_count_chats(counts)} {'in this same conversation' if others.about else 'on this computer'}" + (
             ", newest first in other_chats." if not unlisted else " that did not fit" + days if not listed
             else f". The newest {listed} are in other_chats, {unlisted} did not fit" + days)
-    named = sum("content" not in chat.entry and bool(chat.items or "in_sections" not in chat.entry) for chat in others.chats[:listed])
+    named = sum("content" not in chat.entry and "load_rest" in chat.entry and bool(chat.items or "in_sections" not in chat.entry) for chat in others.chats[:listed])
     if named and note:
         note += f" {named} without content: call the tool in load_rest to read {'it' if named == 1 else 'them'}."
     if others.unclear:

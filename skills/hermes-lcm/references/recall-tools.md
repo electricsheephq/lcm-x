@@ -296,20 +296,28 @@ Whose chats count:
   the `lcm_grep` call that searches them.
 - Asked anywhere else (a direct chat, a group, a channel, a thread, a hosted room, any other app): only the earlier
   sessions of the same conversation, with exactly the same conversation id. Another topic of the same direct chat is
-  another conversation. A chat that Hermes gave no conversation key keeps the answer of before.
+  another conversation, unless Hermes is set to join them. A chat that Hermes gave no conversation key keeps the answer of before.
 - Asked at the computer, but not by the person: none, and the answer of before. That is a turn that another agent wrote
   (Hermes puts such a question into a Desktop chat), a turn that Hermes starts by itself (a result that wakes the chat, a
   message sent with `hermes peer dm`), a chat that an agent starts with `hermes chat -q` and a kanban worker. If LCM-X can't
   see who asks, it also counts as not the person.
 
-Outside the computer a session counts only if every message LCM-X stored of it was said in this conversation, Hermes'
-database says that it began in this app, and the same holds for the sessions it goes on from or was copied from. The
-summaries of a day count only if that holds for all messages behind them; otherwise the day's own messages stand there.
-What is not certain is left out, and the note says so. This also goes for the last finished session of the running
-chat: after a chat was handed over from the computer into a group and `/new` was sent there, the group no longer sees
-the summaries of the time at the computer. In the moved chat itself nothing changes. Ready day texts of other sessions
-are used only at the computer. The note ends with one fixed sentence on what the answer covers and gives no hint of
-any other chat, so a day in `empty_ranges`, and `coverage`, speak only of this conversation.
+Outside the computer a session counts only if all of this is certain:
+
+- Every message LCM-X stored of it was said in this conversation.
+- LCM-X was there when it was said. If a message was stored in one go with the person's next one although it was said more
+  than ten minutes before, LCM-X got a finished history: an old or an imported chat, or one that was moved here. A message
+  whose turn failed is stored so, too; Hermes' note of the failure tells it apart.
+- Hermes' database says that it began in this app and was not handed over with `/handoff`.
+- The same holds for the sessions it goes on from or was copied from, by LCM-X's own record and by Hermes'.
+
+The summaries of a day count only if that holds for all messages behind them; otherwise the day's own messages stand there,
+and there is no `load_rest`, which would open what is left out. What is not certain is left out, and the note says so. This
+also goes for the last finished session of the running chat: after a chat was handed over from the computer into a group and
+`/new` was sent there, the group no longer sees the summaries of the time at the computer. In the moved chat itself nothing
+changes. Ready day texts of other sessions are used only at the computer. The note ends with one fixed sentence on what the
+answer covers (only an answer that is full to the last characters lacks it) and gives no hint of any other chat, so a day in
+`empty_ranges`, and `coverage`, speak only of this conversation.
 
 A local chat that also holds messages from a messenger or another app, at whatever time, is only counted, because its
 summaries can cover both. The same goes for a chat that goes on from such a chat, and for a `/branch` whose first chat was
@@ -331,8 +339,7 @@ Known limits:
   summary or day text of the next day. A message that was stored twice can stand there twice.
 - A `/branch` is known by its marker in Hermes' database. If Hermes has deleted the branch itself, nothing tells that it was one:
   copies count twice, and the copied words of a group chat count as local. The same goes for a branch that Hermes compacted
-  before LCM-X was installed. A branch's own summary of copied words can repeat
-  what the first chat says.
+  before LCM-X was installed. A branch's own summary of copied words can repeat what the first chat says.
 - A day on which only a chat from a messenger or another app has messages is not in `empty_ranges` either.
 - A summary that `/new` carries over from a chat elsewhere that LCM-X never stored counts as local.
 - The answer stays in the record of the chat that asked, so whoever writes or reads there later can get those words.
@@ -341,10 +348,15 @@ Known limits:
 - A few turns of the person get the answer without other chats: one that Hermes resumes after a restart, and hidden turns of
   Desktop (goals, preview). A `/branch` of a chat that Hermes keeps as `oneshot` (`hermes chat -q` without a terminal) or `tool` is
   only counted.
-- If a chat was moved within one app (say, from a direct chat into a group) before LCM-X stored anything of it, nothing
-  tells LCM-X of the move: Hermes only keeps the app a session began in. Its history then counts as said in the new place.
-- Hermes keeps the place where a session began since September 2026. Older sessions lack it and are left out. If such an
-  older chat was moved and compacted after that, before LCM-X stored anything of it, Hermes writes down the new place.
+- Outside the computer: if a chat was moved here less than ten minutes after its last words, before LCM-X stored any of them, and
+  Hermes has no note of another app or of a `/handoff`, its words count as said here. For a chat imported from another program
+  the time of the import counts.
+- Hermes keeps the app in which a session began since September 2026. Older sessions of a messenger lack it and are left out.
+- A session is also left out if its first turn ran for more than ten minutes and was then stopped by the next message, or if
+  several messages waited while Hermes was off and were answered together.
+- If a group's chat goes on in Desktop after `/new`, what was said in the group in that session is left out there. A thread that
+  was opened with `/branch` loses its first session after `/new`.
+- One very long conversation can use up the half second before any of its text is read. The note says so.
 
 ## Exact evidence and computation
 

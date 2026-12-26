@@ -34,7 +34,8 @@ class Chats:
         self.engine = LCMEngine(config=self.config, hermes_home=str(path))
         with sqlite3.connect(path / "state.db") as host:
             host.execute("CREATE TABLE IF NOT EXISTS sessions "
-                         "(id TEXT PRIMARY KEY, parent_session_id TEXT, source TEXT, created_source TEXT, model_config TEXT)")
+                         "(id TEXT PRIMARY KEY, parent_session_id TEXT, source TEXT, created_source TEXT, model_config TEXT, "
+                         "started_at REAL, handoff_state TEXT)")
 
     def hermes(self, *rows):
         """(id, parent, source, model_config) as Hermes keeps them."""
@@ -49,8 +50,8 @@ class Chats:
             sent = at.timestamp() + 60 * n
             who = (sender, "gateway_principal") if sender and roles[n % len(roles)] == "user" else (None, None)
             with self.engine._store.connection as conn:
-                conn.execute("UPDATE messages SET timestamp=?, observed_at=?, sender_id=?, sender_source=? WHERE store_id=?",
-                             ((stored or at).timestamp() + 60 * n, sent, *who, store_id))
+                conn.execute("UPDATE messages SET timestamp=?, ingested_at=?, observed_at=?, sender_id=?, sender_source=? WHERE store_id=?",
+                             (*[(stored or at).timestamp() + 60 * n] * 2, sent, *who, store_id))
             ids.append(store_id)
         return ids
 
