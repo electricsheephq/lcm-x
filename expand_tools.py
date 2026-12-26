@@ -453,9 +453,9 @@ def lcm_expand(args: Dict[str, Any], **kwargs: Any) -> str:
                 f"Everything before content_offset={start} in this row is LCM-X's own summary, not the person's words."
                 + (" content_offset=0 shows it." if taken_off else "")
             )
-        if include_exact_ref and sliced["content_returned_chars"] > 0:
-            exact_start = sliced["content_offset"]
-            exact_end = exact_start + sliced["content_returned_chars"]
+        exact_start = max(sliced["content_offset"], start)  # A reference stands for the row's role, so for its own words only.
+        exact_end = sliced["content_offset"] + sliced["content_returned_chars"]
+        if include_exact_ref and exact_end > exact_start:
             result["exact_ref"] = f"lcm:{store_id}:{exact_start}-{exact_end}"
         # Surface externalized-payload metadata when the row references one. Content
         # is not hydrated by default, mirroring the existing _expand_message_sources

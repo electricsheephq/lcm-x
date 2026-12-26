@@ -90,7 +90,7 @@ Recommended current-session escalation:
 Use as low-level drill-down after a known handle:
 
 - `node_id` expands a current-session summary with source pagination;
-- `store_id` recovers one raw message and works across LCM sessions; if the answer has `summary_in_front`, the message begins with LCM-X's own summary, which the person did not write, and the key says where the person's words begin;
+- `store_id` recovers one raw message and works across LCM sessions; if the answer has `summary_in_front`, the message begins with LCM-X's own summary, and the key says where the person's words begin; `exact_ref` covers only those;
 - `externalized_ref` opens a payload of the current session, or of a session it replaced at a compression-boundary rotation, with content pagination; use `lcm_expand(externalized_ref=..., session_id=...)` to select another session under the same ownership/rotation checks, bounded by `max_tokens` and paged by `content_offset`.
 - In a chat made with `/branch`, a `node_id` or `externalized_ref` without `session_id` also opens what belongs to the chat it was branched from, up to the branching point. The answer names the session that holds it now (`session_id`) and that point (`branch_point_store_id`). With Hermes' `compression.in_place: false` that can be a later session of the first chat. `/new` in the first chat changes nothing here. If nothing opens, the error names the first chat's session and, if it is known, the point (not for an excluded chat): read it with `lcm_load_session(session_id=...)`.
 - A call that names a `session_id` or `store_id` works as in any chat and also opens messages after the branching point. If it reads the first chat, `branch_point_store_id` says which messages the branch has seen; the later ones were said there afterwards; `null` means that the point can't be told. `branch_point_error` means that this could not be checked now.
@@ -218,7 +218,9 @@ A composed response also carries the legacy rollup sections unchanged (with `kin
 composed section serves the same ready rollup, for example with an uncovered tail,
 it serves that rollup once. A replay listed beside a stored text is the one
 exception to both: it adds `uncovered` to that section, and a full answer shortens
-the text.
+the text. A stored text returned alone, because the days don't fit beside it, also
+gets `uncovered` for the messages no summary holds: the three newest by number, the
+count of all of them, and `load_rest` calls for up to four sessions.
 With more than eight runs, a range list gives their count and first and last dates.
 `limit` is the maximum number of returned sections. `more_days` lists older periods
 with content, and `total_sections` includes them.

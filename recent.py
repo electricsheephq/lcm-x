@@ -902,7 +902,7 @@ def _stored_text_coverage(days, end, rollup):
     """
     proof = next((level for level in ("uncertain", "sampled") if any(day.raw.proof == level for day in days)), "exact")
     own = _made_of_own_messages(rollup)
-    copies = frozenset().union(*(day.copies for day in days)) if own else frozenset()
+    copies = frozenset().union(*(day.copies for day in days))
     late = [pair for day in days for pair in day.late if own and pair[1] >= end.timestamp() and pair[0] not in copies]
     pairs = {*late, *(pair for day in days for pair in day.raw.uncovered if pair[0] not in copies)}
     pairs = sorted(pairs, key=lambda pair: (pair[1], pair[0]), reverse=True)
@@ -1124,7 +1124,7 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                         write_probes_complete = True
                         if event_time_dates:
                             _guard_recent_days(queries, days, family, engine, conversation_id, calendar)
-                            if any(_made_of_own_messages(row) for row in (*rollups, *(day.rollup or {} for day in days))):
+                            if rollups or any(_made_of_own_messages(day.rollup or {}) for day in days):
                                 _find_late_copies(queries, days, conversation_id)
                             legacy_bytes = _name_late_messages(
                                 queries, legacy, legacy_bytes, rollups, days, event_time_dates, calendar)

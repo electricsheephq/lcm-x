@@ -16,7 +16,7 @@ def model(text, **kwargs):
     return "Dated account.", 1
 
 
-def june(world, days, loose, *, own=True):
+def june(world, days, loose, *, own=True, again=False):
     """*days* active days up to the 28th, each in a summary, with their stored texts, and *loose* messages in none."""
     engine, rollups = world
     engine._config.rollup_from_first_level = own
@@ -27,6 +27,8 @@ def june(world, days, loose, *, own=True):
         engine._dag.add_node(SummaryNode(
             session_id=CURRENT, summary="The boiler.", token_count=4, source_token_count=40, source_ids=ids,
             source_type="messages", earliest_at=low, latest_at=high, created_at=high))
+    if again:  # the message of nine o'clock on the 27th, stored once more on the 28th
+        append(engine, LAST + timedelta(hours=10), LAST - timedelta(hours=15), content="The boiler, part 0.")
     left = [append(engine, LAST + timedelta(hours=22, minutes=n), content=f"Correction {n}.") for n in range(loose)]
     mondays = sorted({(day - timedelta(days=day.weekday())).date() for day in dates})
     for build, dates in ((build_day, [day.date() for day in dates]), (build_week, mondays),
@@ -55,6 +57,16 @@ def test_beside_its_days_the_month_does_not_name_them_again(reader):  # noqa: F8
     *days, month = result["sections"]
     assert len(days) == 9 and month["period_kind"] == "month" and "uncovered" not in month
     assert days[0]["uncovered"]["store_ids"] == left[:0:-1]
+
+
+@pytest.mark.parametrize("own", [True, False], ids=["own-messages", "older-form"])
+def test_a_message_that_was_only_stored_again_is_not_named(reader, own):  # noqa: F811
+    """Its first row is in a summary, and the stored text has it from there."""
+    engine, _ = reader
+    june(reader, 10, 1, own=own, again=True)
+    _, result = read(engine, "month:2026-06")
+    text, = result["sections"]
+    assert text["uncovered"]["count"] == 1
 
 
 def test_a_text_that_lacks_nothing_says_nothing(reader):  # noqa: F811

@@ -1,3 +1,4 @@
-- Fix: `lcm_recent` now also names the messages that no summary holds yet when a finished month or week has more active
-  days than sections and is answered with its stored text alone, at the default limit from ten active days in a month.
-  Before, that answer didn't say that anything was missing.
+- Fix: a finished month or week can have too many active days to show beside its stored text, at the default limit a
+  month with ten or more. `lcm_recent` then answers with that text alone, and now it also names the three newest
+  messages that no summary holds yet, counts all of them and gives calls to load the rest from up to four sessions.
+  Before, it didn't say that anything was missing.
