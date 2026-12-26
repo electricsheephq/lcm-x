@@ -936,11 +936,11 @@ def _legacy_represents_day(sections, day, rollups, calendar):
                and section["earliest_at"] < day.end.timestamp() for section in sections)
 
 
-def _use_legacy_floor(conn, legacy, frontier_count, rollups, days, now, scope, enabled, incomplete, calendar):
+def _use_legacy_floor(conn, legacy, cut, frontier_count, rollups, days, now, scope, enabled, incomplete, calendar):
     # Temporary compatibility floor (#3286). Remove after one release with composition.
     return (
         not incomplete
-        and not legacy["truncated"]
+        and not cut
         and len(legacy["sections"]) == frontier_count
         and all(section.get("earliest_at", float("-inf")) < now.timestamp()
                 for section in legacy["sections"])
@@ -1107,6 +1107,7 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                                 day.rollup = None
                             days.append(day)
                         write_probes_complete = True
+                        cut = legacy["truncated"]
                         if event_time_dates:
                             _guard_recent_days(queries, days, family, sessions, chain_complete, conversation_id, own)
                         if own:
@@ -1122,11 +1123,12 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                             if len(legacy_sections) < len(legacy["sections"]):
                                 legacy.update(sections=legacy_sections, returned_sections=len(legacy_sections), truncated=True)
                                 legacy_bytes = _encode_recent(legacy)
+                            cut = legacy["truncated"]  # A text that only gives room to what stands beside it still counts.
                             legacy_bytes = _name_beside(
                                 queries, legacy, legacy_bytes, days, event_time_dates, own, calendar)
                         queries.check_deadline()
                         floor = len(legacy_bytes) <= _tools._LCM_RECENT_MAX_RESPONSE_CHARS and _use_legacy_floor(
-                            queries, legacy, frontier_count, rollups, days, now, scope, enabled, count > visits, calendar,
+                            queries, legacy, cut, frontier_count, rollups, days, now, scope, enabled, count > visits, calendar,
                         )
                         if not floor:
                             sections = _coarsen_recent(
@@ -1357,7 +1359,7 @@ def _recent_load_rest(conn, sections, event_time_dates):
 
 _PAUSE_SECONDS = 1800  # A longer silence starts a new stretch of the day.
 _STRETCH_MESSAGES = 12  # So does this many messages without one; more on a day with very many.
-_MOST_WORDS = 1000  # A busy month can have many thousands beside its text; the late ones come first.
+_MOST_WORDS = 2000  # A busy month can have many thousands beside its text; the late ones come first.
 _MESSAGE_CUTS = (60, 200, 600, 2000, 5000, 10_000, 15_000, 20_000)
 
 
