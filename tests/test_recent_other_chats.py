@@ -22,6 +22,10 @@ ONE, TWO = "telegram:1001", "telegram:2002"
 WINDOW = dict(key="agent:main:local:dm:w1", platform="desktop")  # /new goes on under the key of the window.
 
 
+# What Hermes' gateway notes as the author of the person's own turn (gateway/run_turn_runner.py, parse_turn_author).
+PERSON = {"id": "uid:501", "name": None, "is_bot": False}
+
+
 class Chats:
     def __init__(self, path, **config):
         self.path = path
@@ -55,11 +59,12 @@ class Chats:
         """Hermes' tool executor hands its agent on, so that stands on the call stack."""
         return tools.lcm_recent({"period": period, **args}, engine=self.engine)
 
-    def agent(self, author=None):
-        return SimpleNamespace(session_id=self.engine.current_session_id, _turn_author=author)
+    def agent(self, **turn):
+        return SimpleNamespace(**{"session_id": self.engine.current_session_id, "_user_id": PERSON["id"], "_turn_author": PERSON,
+                                  "_turn_display_kind": None, **turn})
 
-    def ask(self, period="yesterday", author=None, **args):
-        answer = self.call(self.agent(author), period, **args)
+    def ask(self, period="yesterday", turn=None, **args):
+        answer = self.call(self.agent(**turn or {}), period, **args)
         assert len(answer) <= tools._LCM_RECENT_MAX_RESPONSE_CHARS
         return json.loads(answer)
 
@@ -245,7 +250,28 @@ def test_another_agent_that_asks_in_a_local_chat_does_not_see_the_others(chats, 
     """`hermes peer dm` puts another machine's question into the Bot Chat, which is a Desktop chat of the person."""
     chats.say("desk", "ownersecret")
     chats.start("botchat", **viewer)
-    _as_before(chats, lambda: json.dumps(chats.ask(author=BOT)))
+    _as_before(chats, lambda: json.dumps(chats.ask(turn=dict(_turn_author=BOT))))
+
+
+@pytest.mark.parametrize("turn", [
+    dict(), dict(_turn_author=None), dict(_turn_author=None, _user_id=None), dict(_turn_author={**PERSON, "id": None, "name": "Ada"}),
+])
+def test_the_persons_own_turn_sees_the_others(chats, turn):
+    chats.say("desk", "deskword")
+    chats.start()
+    assert _sessions(chats.ask(turn=turn)) == ["desk"]
+
+
+@pytest.mark.parametrize("turn", [
+    dict(_turn_display_kind="internal_notification"), dict(_turn_display_kind="internal_notification", _turn_author=None),
+    dict(_turn_author={**PERSON, "id": "somebody-else"}), dict(_user_id=None), dict(_turn_author={**PERSON, "is_bot": True}),
+    dict(_turn_author={"id": None, "name": "helper", "is_bot": True}),
+])
+def test_a_turn_that_hermes_starts_or_somebody_else_writes_does_not_see_the_others(chats, turn):
+    """A result that wakes the chat, a scheduled question and a `peer dm` typed by hand carry the person's id and a display kind."""
+    chats.say("desk", "ownersecret")
+    chats.start()
+    _as_before(chats, lambda: json.dumps(chats.ask(turn=turn)))
 
 
 def test_a_kanban_worker_does_not_see_the_others(chats, monkeypatch):
@@ -259,7 +285,10 @@ def test_a_kanban_worker_does_not_see_the_others(chats, monkeypatch):
     _as_before(chats, worker)
 
 
-@pytest.mark.parametrize("agent", [None, SimpleNamespace(session_id="new"), SimpleNamespace(session_id="another", _turn_author=None)])
+@pytest.mark.parametrize("agent", [
+    None, SimpleNamespace(session_id="new"), SimpleNamespace(session_id="new", _turn_author=None),
+    SimpleNamespace(session_id="another", _turn_author=None, _turn_display_kind=None),
+])
 def test_without_hermes_word_on_who_asks_the_answer_is_the_one_of_before(chats, agent):
     chats.say("desk", "ownersecret")
     chats.start()
@@ -331,7 +360,8 @@ def test_a_local_chat_that_was_a_group_at_another_time_is_only_counted(tmp_path,
     elif linked:
         with sqlite3.connect(tmp_path / "state.db") as host:
             host.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, parent_session_id TEXT, source TEXT, model_config TEXT)")
-            host.execute("INSERT INTO sessions VALUES ('mixed', 'first', 'desktop', ?)", (json.dumps({"_branched_from": "first"}),))
+            host.executemany("INSERT INTO sessions VALUES (?, ?, 'desktop', ?)", [
+                ("first", None, None), ("mixed", "first", json.dumps({"_branched_from": "first"}))])
     chats.say("plain", "plainword")
     chats.start(**{**WINDOW, "key": "agent:main:local:dm:w2"})
     if cut:  # The search for the chats ran out of time and says so; it did not see the group.
@@ -345,6 +375,33 @@ def test_a_local_chat_that_was_a_group_at_another_time_is_only_counted(tmp_path,
     _never(chats, "GROUPSUMMARY", "GROUPRAW", periods=("yesterday",))
     answer = chats.ask()
     assert _sessions(answer) == ["plain"] and "Not listed: 1 other chat (2 messages)" in answer["other_chats_note"]
+
+
+@pytest.mark.parametrize("way", ["a branch", "a branch of a branch", "a compaction after the branch", "a first chat that Hermes deleted"])
+def test_a_branch_of_a_group_that_was_never_stored_is_only_counted(chats, way):
+    """The group is older than LCM-X or ignored. Only Hermes' database says where the copied words were said."""
+    chats.engine._store._ensure_identity_anchor_schema()
+    rows = [("group", None, "telegram", None), ("branch", "group", "cli", json.dumps({"_branched_from": "group"})),
+            ("own", None, "cli", None), ("fork", "own", "cli", json.dumps({"_branched_from": "own"}))]
+    last = "branch"
+    if way == "a branch of a branch":
+        last = "second"
+        rows.append(("second", "branch", "cli", json.dumps({"_branched_from": "branch"})))
+    elif way == "a compaction after the branch":
+        last = "goes on"
+        rows.append(("goes on", "branch", "cli", None))
+        chats.engine._store.write_metadata_json(["rotation_predecessor_session:goes on"], json.dumps("branch"))
+    elif way == "a first chat that Hermes deleted":
+        del rows[0]
+    with sqlite3.connect(chats.path / "state.db") as host:
+        host.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, parent_session_id TEXT, source TEXT, model_config TEXT)")
+        host.executemany("INSERT INTO sessions VALUES (?, ?, ?, ?)", rows)
+    chats.say(last, "GROUPWORD that the branch copied", "x")
+    chats.say("fork", "deskword")
+    chats.start()
+    _never(chats, "GROUPWORD", f"\"{last}\"")
+    answer = chats.ask()
+    assert _sessions(answer) == ["fork"] and "Not listed: 1 other chat (2 messages)" in answer["other_chats_note"]
 
 
 @pytest.mark.parametrize("other", [

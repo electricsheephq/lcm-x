@@ -1947,14 +1947,17 @@ def _is_local(conversation, platform):
 
 
 def _person_asks(session):
-    """Whether the running turn is the person's own. The platform only says where the agent runs. Hermes' agent object knows who
-    wrote its turn, and it stands on the stack of every call it makes: no author is the person. A no when it can't be found."""
+    """Whether the running turn is the person's own. The platform only says where the agent runs. Hermes' agent object, which stands
+    on the stack of every call it makes, knows what started its turn and who wrote it: the person has no author or the id that the
+    agent was made for. A turn that Hermes starts by itself carries that id too, but a display kind as well. A no when that can't be found."""
     frame = sys._getframe()
     while frame is not None:
         for name in ("agent", "self"):
             agent = frame.f_locals.get(name)
             if hasattr(agent, "_turn_author") and getattr(agent, "session_id", None) == session:
-                return agent._turn_author is None and not os.environ.get("HERMES_KANBAN_TASK")
+                author = agent._turn_author or {}
+                return (getattr(agent, "_turn_display_kind", "") is None and not author.get("is_bot")
+                        and author.get("id") in (None, "", getattr(agent, "_user_id", None)) and not os.environ.get("HERMES_KANBAN_TASK"))
         frame = frame.f_back
     return False
 
@@ -2008,11 +2011,23 @@ def _session_rows(conn, session, later, lo, hi, event, day):
     return [(*row, day(row[5] // 900)) for row in conn.rows(sql, params) if lo <= row[5] < hi]
 
 
-def _branch_parents(engine, sessions):
-    """{branch: the chat it was copied from} for Hermes' /branch, from Hermes' own database. Empty when that can't be read."""
+def _branch_parents(conn, engine, sessions):
+    """{branch: (the chat it was copied from, every session that one goes back to, whether Hermes held one of them elsewhere)} for
+    Hermes' /branch, from Hermes' own database. LCM-X may never have stored the first chat. Empty when that can't be read."""
+    branches, look = {}, _tools._expand_tools._branch_step
     try:
         with closing(sqlite3.connect(engine._state_db_path().resolve().as_uri() + "?mode=ro", uri=True, timeout=0.05)) as host:
-            return {step[0]: step[1] for session in sessions if (step := _tools._expand_tools._branch_step(host, [session]))}
+            for session in sessions:
+                step, origin, away = look(host, [session]), {}, False
+                parent = step and step[1]
+                while step and step[1] not in origin:
+                    away = away or not _is_local("", step[2])
+                    chain = _snapshot_raw_sessions(conn, [step[1]], engine)[0]
+                    origin.update(dict.fromkeys(chain))
+                    step = look(host, chain)
+                if parent:
+                    branches[session] = parent, origin, away
+        return branches
     except Exception:
         return {}
 
@@ -2051,7 +2066,12 @@ def _read_other_chats(conn, engine, window, now, family, enabled, event_time_dat
             chats.setdefault(found[heads[session]][1] or heads[session], []).append(session)
         elsewhere = {heads.get(session) for session in others.elsewhere}
         running = {scope, *_snapshot_raw_sessions(conn, family[:1], engine)[0]}
-        branches = _branch_parents(engine, list(found))
+        branches = _branch_parents(conn, engine, list(heads))
+        origins = {}  # What a chat goes back to can stand in its summaries, also from before the window.
+        for session, (_, origin, away) in branches.items():
+            origins.setdefault(heads[session], []).extend(origin)
+            if away or not others.elsewhere.isdisjoint(origin):
+                elsewhere.add(heads[session])
         for sessions in chats.values():
             parts, unclear = {}, False
             for session in sessions:
@@ -2066,18 +2086,15 @@ def _read_other_chats(conn, engine, window, now, family, enabled, event_time_dat
                 if _other_profile(conversation, names):
                     continue
                 if session in branches:
-                    own = _first_own_message(conn, engine, session, branches[session])
+                    own = _first_own_message(conn, engine, session, branches[session][0])
                     rows = [row for row in rows if row[1] >= own]
                 if rows:
-                    # Its summaries can hold words of all it goes on from or was copied from, also from before the window.
-                    origin = _snapshot_raw_sessions(conn, [branches[session]], engine)[0] if session in branches else ()
-                    unclear |= (heads[session] in elsewhere or not others.elsewhere.isdisjoint(origin)
-                                or not all(_is_local(*name) for name in names))
+                    unclear |= heads[session] in elsewhere or not all(_is_local(*name) for name in names)
                     if others.cut and not unclear:  # The search didn't come to every session.
                         unclear = not all(_is_local(*name) for name in conn.rows(
                             "SELECT DISTINCT conversation_id, ifnull(nullif(source, ''), 'cli') FROM json_each(?) CROSS JOIN messages "
                             "INDEXED BY idx_msg_session_ts WHERE session_id = value",
-                            (json.dumps([*_snapshot_raw_sessions(conn, [session], engine)[0], *origin]),)))
+                            (json.dumps([*_snapshot_raw_sessions(conn, [session], engine)[0], *origins.get(heads[session], ())]),)))
                     parts.setdefault(heads[session], []).extend(rows)
             rows = [row for part in parts.values() for row in part]
             others.days |= {row[7] for row in rows}
