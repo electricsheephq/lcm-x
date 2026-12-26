@@ -641,6 +641,8 @@ class _StoreCursorRun:
 def _strip_volatile_host_scaffolding(content: str) -> str:
     """Strip only the deterministic todo span (#516), then model-switch prefix."""
     _todo_idx = content.find(_PRESERVED_TODO_CONTEXT_PREFIX)
+    if _todo_idx > 0 and content.startswith("[{") and "\n" not in content[:_todo_idx] and not content[:_todo_idx].endswith('}, {"text": "'):
+        return content  # parts are one line: a caption quotes the heading, and behind it stand the path and the picture
     if _todo_idx > 0:
         _tail = content[_todo_annotation_span(content, _todo_idx):]
         _rest = _tail[2:] if _tail.startswith("\n\n") else _tail  # one host delimiter, never user newlines
@@ -1663,9 +1665,7 @@ class ReconcileMixin:
             )
             if payload is not None and isinstance(payload.get("content"), str):
                 content = payload["content"].strip() if strip_payload else payload["content"]
-                # Without Hermes' additions, like the other side (#3907). Parts are one line of JSON: a heading that a caption
-                # quotes would cut off everything behind it, the picture and its path too.
-                if role in ("user", "assistant") and not content.startswith("[{"):
+                if role in ("user", "assistant"):  # without Hermes' additions, like the other side (#3907)
                     content = _strip_volatile_host_scaffolding(content)
         tool_calls_identity = self._stable_tool_calls_identity(tool_calls)
         # WHICH TOOL RAN is part of a tool row's identity. A tool result

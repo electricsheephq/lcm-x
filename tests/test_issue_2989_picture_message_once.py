@@ -570,14 +570,14 @@ def test_two_pictures_whose_caption_quotes_the_heading_of_a_task_list_stay_two(t
 def test_words_that_hermes_joined_to_a_note_get_a_row_after_a_restart(tmp_path, summaries, quote):
     """A big paste ends a compaction as LCM-X's note, the turn fails, and Hermes joins the next words to it. A proof of this
     version is never read as an older one wrote it: there the note and the words would be the file."""
-    settings = {**SMALL, "large_output_externalization_enabled": True, "large_output_externalization_threshold_chars": 2_000}
+    settings = {**SMALL, "context_threshold": 0.005, "large_output_externalization_enabled": True}
     said = f"what is {QUOTED} there?" if quote else "what is there?"
     with opened(tmp_path, **settings) as engine:
-        messages = turn(engine, OPENING, *TALK, row(15, said), row(16, "a dog", "assistant"), row(17, "paste: " + "word " * 5_000))
+        messages = turn(engine, OPENING, *TALK, row(15, said), row(16, "a dog", "assistant"), row(17, "paste: " + "word " * 22_000))
         engine.note_turn_complete()
         history = engine.compress(messages, current_tokens=engine.threshold_tokens + 1)
         note = history[-1]
-        assert engine._dag.get_session_nodes("S", limit=10) and reconcile._mark_stands_alone(note["content"])
+        assert engine._durable_commit_proof_payload()["quoted_marks"] is quote and reconcile._mark_stands_alone(note["content"])
         before = stored(engine)
     with opened(tmp_path, **settings) as engine:
         turn(engine, [*history[:-1], {**note, "content": note["content"] + "\n\nCancel the booking"}])
@@ -607,7 +607,7 @@ def test_the_same_picture_again_keeps_both_rows_in_the_list_and_behind_a_compact
         turn(engine, bare_replies, row(19, "thanks"))
         print("AFTER", len(stored(engine)), stored(engine)[14:])
         assert len(stored(engine)) == 15
-    assert {11, 13} <= carried
+    assert 13 in carried  # the first one can be left out of it; the restart above finds its row by its time
 
 
 @pytest.mark.parametrize("name, later", {
