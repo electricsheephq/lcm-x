@@ -453,7 +453,23 @@ class SurvivalFitMixin:
         if before <= budget and (retry is None or retry[0] == 1 or (
                 retry[1] is not None and self._survival_measure(result[_survival_list_start(result):]) <= retry[1])):
             return result
-        if exit_fit and window_budget is not None and before > window_budget:
+        at_risk, plan = exit_fit and window_budget is not None and before > window_budget, None
+        lighter = result if retry or refit_without_omission or after_exception else (
+            self._stub_large_tool_results_for_active_replay(result))
+        if (size := self._survival_measure(lighter)) < before:
+            # Before messages leave: the old large tool outputs as references (#671); a cut starts from that list. Never a
+            # changed list that is still over the threshold: during a hold no pass would come back to it.
+            if size > budget and (at_risk or not exit_fit):
+                plan, persisted = self._plan_survival_fit(
+                    messages, lighter, observed_tokens, size, budget, reason.removeprefix("exit_fit:"), exit_fit=exit_fit,
+                    window_cap=window_cap, request_cap=request_cap, log_skip=False)
+            if plan is not None:
+                result, before, reason, exit_fit = lighter, size, reason.removeprefix("exit_fit:"), False
+            elif size < (self._survival_fit_budget(messages, observed_tokens, window_cap, self.threshold_tokens) or 0):
+                return lighter
+        if plan is not None:
+            pass
+        elif at_risk:
             # #2039: keep exit headroom when whole turns suffice, with the plain at-risk semantics.
             reason = reason[len("exit_fit:"):]
             # No whole-turn cut: the plain fit below applies and logs its own fit, so no "skipped" line here.

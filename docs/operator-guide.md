@@ -2225,6 +2225,11 @@ and a trailing `failure=` field names the known cause (#1180). Recovery attempts
 below the threshold never take this exit; when the cuts miss the target the
 compaction runs as before.
 
+When the summary then fails and the list is over the limit of the survival fit, the fit takes the aged-tier stubs before
+it drops any message. If they are enough, or if no whole turn can leave and the list is under the threshold, nothing is
+dropped; otherwise the drop starts from the list with the stubs. A list that is still at or over the threshold is never
+returned with stubs alone.
+
 A published retained-occurrence escape logs one WARNING per pass naming the stored rows and the host/store order mismatch (#1162). The stop line adds `escaped=store_id:<id>,role:<role>,kind:<shown|mapped>,n:<count>` for published escapes only. The host copies stay live and the source rows stay stored; a failed summary emits neither this WARNING nor the token.
 
 `LCM_STUB_FIRST_EXIT_TARGET_RATIO` (default `0`, env only) lowers that target to a
