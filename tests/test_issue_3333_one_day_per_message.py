@@ -353,6 +353,23 @@ def test_a_text_of_an_older_version_is_written_anew_once(world, monkeypatch):
     assert "The boiler was ordered." in world.day(MONDAY)
 
 
+@pytest.mark.parametrize("why", ["earlier-session", "very-many"])
+def test_a_wrong_text_is_not_served_where_the_day_would_not_take_a_text(world, why):
+    """A stored section answers also for a day that two sessions share, or that has too many messages to count."""
+    ids = [world.say(TUESDAY + NINE, "It was cancelled."), world.say(TUESDAY + NINE, "It is warm.", session=FINALIZED)]
+    world.leaf(*ids, text="Cancelled, warm.")
+    world.build(TUESDAY)
+    with world.engine._store.connection as conn:
+        conn.execute("UPDATE messages SET observed_at = ? WHERE store_id = ?", (SENT.timestamp(), ids[0]))
+        if why == "very-many":
+            conn.execute("UPDATE messages SET session_id = ?", (CURRENT,))
+            conn.executemany("INSERT INTO messages (session_id, conversation_id, role, content, timestamp) VALUES (?, ?, 'tool', 'x', ?)",
+                             [(CURRENT, CONVERSATION, TUESDAY.timestamp() + n) for n in range(2010)])
+    asked = []
+    world.engine._schedule_rollup_maintenance = lambda scope, seed=(): asked.append(seed)
+    assert "ancelled" not in world.text(label(TUESDAY)) and asked == [(("day", "2026-07-07"),)]
+
+
 def test_nothing_is_written_anew_because_a_message_came_late_or_again(world, monkeypatch):
     world.leaf(world.say(MONDAY + NINE, "The boiler was ordered."), text="The boiler.")
     world.build(MONDAY, week=True, month=True)

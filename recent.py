@@ -741,17 +741,16 @@ def _rollup_for_interval(conn, scope, kind, start, end, days, calendar=UTC_CALEN
     return row, None, int(sources[0][0]) if sources else None
 
 
-def _text_messages(conn, config, scope, day, calendar):
+def _text_messages(conn, config, scope, day, rollup_id, mark, calendar):
     """The messages of the day that its stored text holds; None if the text holds another day's words."""
-    sources, mark = day.sources, str(day.rollup["source_fingerprint"] or "")
+    sources, mark = day.sources, str(mark or "")
     config = resolve_first_level(conn, config)
     first = mark.removeprefix(CATCHUP_FINGERPRINT_PREFIX).startswith("first:")
     if not (first or config.rollup_from_first_level):  # Made of whole summaries, and this store builds no other.
         return sources.covered_ids.union(sources.other_source_ids, (pair[0] for pair in sources.mixed))
     if first and not sources.crossing and mark.count(":") == 1 + mark.startswith(CATCHUP_FINGERPRINT_PREFIX):
         return sources.covered_ids
-    held = day_text_messages(
-        conn, config, scope, calendar.day(day.start), day.rollup["rollup_id"], mark, calendar)
+    held = day_text_messages(conn, config, scope, calendar.day(day.start), rollup_id, mark, calendar)
     return held if held is not None or config.rollup_from_first_level else frozenset()
 
 
@@ -768,10 +767,15 @@ def _probe_recent_day(conn, family, start, end, closed, enabled, family_known, o
             day.rollup, day.miss, day.lead = _rollup_for_interval(
                 conn, family[0], "day", start, end, [day], calendar,
             )
-            if day.rollup and own:
-                day.held = _text_messages(conn, config, family[0], day, calendar)
-                if day.held is None:
-                    day.rollup, day.miss, day.lead, day.held = None, "other_day", None, sources.covered_ids
+            # Also a text that isn't taken here: the stored sections and the week can still hold it.
+            for text in own and _optional_select(conn, (
+                    "SELECT rollup_id, source_fingerprint FROM lcm_rollups WHERE scope = ? AND period_kind = 'day' "
+                    "AND period_start = ? AND status = 'ready'"), (family[0], calendar.day(start).isoformat())) or ():
+                held = _text_messages(conn, config, family[0], day, *text, calendar)
+                if held is None:
+                    day.rollup, day.miss, day.lead = None, "other_day", None
+                elif day.rollup:
+                    day.held = held
         else:
             day.miss = "family"
     day.beside = tuple(pair for pair in sources.mixed if pair[0] not in day.held)
