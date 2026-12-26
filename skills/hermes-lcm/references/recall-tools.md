@@ -242,6 +242,8 @@ how much it leaves out, a shortened message how many characters.
 messages left out. If everything stands there, no `load_rest` is given. If the
 section has a `coverage_proof`, perhaps not all messages were read: the first line
 says so, there is no `messages_left_out`, and `omitted` doesn't count what is missing.
+Of more than 2,000 such messages in one section only 2,000 are read, the late ones first, then the newest; the first
+line counts the others.
 If a stored message begins with one of LCM-X's own summaries, `messages` shows only
 the words behind it.
 When `uncovered.load_rest` is present, follow its named `lcm_load_session` calls

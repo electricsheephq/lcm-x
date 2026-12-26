@@ -118,9 +118,10 @@ def scope_own_times(conn, scope, calendar) -> OwnTimes | None:
     return own_times(conn, calendar, conversation, sessions)
 
 
-@lru_cache(maxsize=1024)
-def _end_of_day(calendar, day) -> float:
-    return calendar.bounds("day", day)[1].timestamp()
+@lru_cache(maxsize=8192)
+def _end_of_day(calendar, quarter) -> float:
+    # A day begins on a full quarter of an hour in every zone at the times that are trusted (since 2000).
+    return calendar.bounds("day", calendar.day(quarter * 900.0))[1].timestamp()
 
 
 def message_moment(stored, sent, calendar):
@@ -129,7 +130,7 @@ def message_moment(stored, sent, calendar):
     It is the time at which the message was sent, if it was stored at least five minutes after that day had ended,
     else the time at which it was stored. ``sent`` comes from ``OwnTimes.sent``.
     """
-    if sent is None or stored < _end_of_day(calendar, calendar.day(sent)) + _EVENT_TIME_LATE_TOLERANCE_S:
+    if sent is None or stored < _end_of_day(calendar, sent // 900) + _EVENT_TIME_LATE_TOLERANCE_S:
         return stored
     return sent
 
@@ -341,9 +342,11 @@ def _split_sources(nodes, roots, selected, result, times, in_day, start, end, sp
         return {source for part in parts if part in nodes and nodes[part].source_type == "messages"
                 for source in nodes[part].source_ids or () if source in times}
 
-    def outside(messages, low, high):
-        return any(not low <= times[source][1] < high for source in messages)
+    def outside(low, high):
+        return {source for source, (_, moment) in times.items() if not low <= moment < high}
 
+    strays = outside(*span) | {source for source, (at, moment) in times.items() if at != moment}
+    beyond = outside(*(span if wide else (start, end))) - in_day
     whole, covered, others, mixed = set(), set(), set(), set()
     for node_id in selected:
         messages = held(node_id)
@@ -355,16 +358,15 @@ def _split_sources(nodes, roots, selected, result, times, in_day, start, end, sp
         if not messages <= in_day:
             others |= messages - in_day
             mixed |= messages & in_day
-        if not outside(messages - in_day, *(span if wide else (start, end))):
+        if messages.isdisjoint(beyond):
             whole.add(node_id)
             covered |= messages
     leaves = ((node.node_id, node.source_ids) for node in nodes.values() if node.source_type == "messages")
-    moved = {source for source, (at, moment) in times.items() if at != moment}
     return whole, covered, dict(
         other_source_ids=frozenset(others), mixed=tuple((source, times[source][0]) for source in mixed),
         leaves=tuple((leaf, () if in_day.issuperset(ids) else tuple(sorted(in_day.intersection(ids))))
                      for leaf, ids in leaves if ids and not in_day.isdisjoint(ids)),
-        strays=frozenset(root for root in roots if (ids := held(root)) & moved or outside(ids, *span)))
+        strays=frozenset(root for root in roots if strays and not strays.isdisjoint(held(root))))
 
 
 def _legacy_span_sources(conn, sessions, start, end, cap):
