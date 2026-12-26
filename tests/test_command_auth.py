@@ -17,7 +17,13 @@ def test_authorize_ownership_table(raw, is_read, case):
         **case.kwargs,
     )
     if case.refusal == PROFILE_REFUSAL:
-        expected = Decision.PROFILE_MISMATCH
+        # Unresolved cross-profile reads take the cold-read decision (#2125);
+        # writes and resolved mismatches stay PROFILE_MISMATCH. Plain doctor
+        # is excluded from the cold allowance (FTS INSERT path).
+        if is_read and not case.kwargs.get("session_engine_resolved") and (raw or "").strip().lower() != "doctor":
+            expected = Decision.ALLOW_COLD_PROFILE_READ
+        else:
+            expected = Decision.PROFILE_MISMATCH
     elif not is_read and not case.write_allowed:
         expected = Decision.OWNERSHIP_UNPROVEN
     elif case.disclose:

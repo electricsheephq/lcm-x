@@ -6679,6 +6679,11 @@ def handle_lcm_command(
         decision = authorize(invocation)
     if decision in (Decision.PROFILE_MISMATCH, Decision.OWNERSHIP_UNPROVEN):
         return decision.value
+    if decision is Decision.ALLOW_COLD_PROFILE_READ and session_profile != engine_profile:
+        # The cold-read allowance is only actionable once the caller has
+        # substituted a profile-bound engine; on a mismatched engine it
+        # remains a refusal (direct handle_lcm_command callers, tests).
+        return Decision.PROFILE_MISMATCH.value
     if tokens and tuple(part.lower() for part in tokens[:3]) == ("doctor", "repair", "stuck-window"):
         if ((session_context_present and not session_engine_resolved)
                 or (context_session_id and context_session_id != engine._session_id)

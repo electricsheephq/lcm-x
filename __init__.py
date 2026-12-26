@@ -237,20 +237,163 @@ def _command_engine_profile(engine) -> str:
         return ""
 
 
+def _dispose_transient_engine(_eng) -> None:
+    """Close only a transient cold-read clone's own helpers.
+
+    Full shutdown() would drain the process-wide live-child queue (and
+    consume its one-shot protection for unrelated engines) and discard
+    background preparation by database path, including work a live
+    sibling chat queued. A transient reader must do neither. The clone
+    is marked closed and its helper references cleared, so a later lazy
+    access cannot silently reopen the target store.
+    """
+    with suppress(Exception):
+        _eng._unregister_active_engine_binding()
+    for _attr in getattr(_eng, "_CLOSING_ORDER", ()):
+        _helper = _eng.__dict__.get(_attr)
+        if _helper is None:
+            continue
+        if _attr == "_store" and any(
+            _tail["store"] is _helper
+            for _tail in getattr(_eng, "_pending_session_tails", ())
+        ):
+            continue
+        with suppress(Exception):
+            _helper.close()
+    with suppress(Exception):
+        _eng._detach_storage()
+    _eng._storage_ready = False
+    _eng._stable_use_closed = True
+
+
 def _make_command_handler(handle_lcm_command, engine, resolve_active_lcm_engine, *, unlocked=True):
     def _full(raw_args: str):
         active_engine, resolved, context_present = _command_engine_for_current_session(
             engine, resolve_active_lcm_engine, with_resolution=True,
         )
+        session_profile = _session_context_value("HERMES_SESSION_PROFILE")
+        engine_profile = _command_engine_profile(active_engine)
+        context_session_id = _session_context_value("HERMES_SESSION_ID")
+        context_conversation_id = _session_context_value("HERMES_SESSION_KEY")
+        transient_engine = None
         try:
-            return handle_lcm_command(
+            # Classification precedes fallback construction. A cold cross-profile
+            # write therefore returns the existing refusal without opening or
+            # rebinding a second engine.
+            if (
+                not resolved
+                and session_profile
+                and engine_profile
+                and session_profile != engine_profile
+            ):
+                # Package-relative imports fail when the plugin is loaded
+                # standalone (no package context); resolve the sibling module
+                # through this file's own directory, as elsewhere below.
+                # Registered in sys.modules first: dataclass processing looks
+                # the module up there during exec.
+                _auth_mod = sys.modules.get("lcm_command_auth_sibling")
+                if _auth_mod is None:
+                    import importlib.util as _ilu
+
+                    _auth_spec = _ilu.spec_from_file_location(
+                        "lcm_command_auth_sibling",
+                        os.path.join(os.path.dirname(os.path.abspath(__file__)), "command_auth.py"),
+                    )
+                    _auth_mod = _ilu.module_from_spec(_auth_spec)
+                    sys.modules["lcm_command_auth_sibling"] = _auth_mod
+                    _auth_spec.loader.exec_module(_auth_mod)
+                READ_LCM_SUBCOMMANDS = _auth_mod.READ_LCM_SUBCOMMANDS
+                _normalized_command_path = _auth_mod._normalized_command_path
+
+                tokens = tuple(
+                    part.strip().lower()
+                    for part in (raw_args or "").strip().split()
+                    if part.strip()
+                )
+                _cmd_path = _normalized_command_path(tokens)
+                if _cmd_path not in READ_LCM_SUBCOMMANDS or _cmd_path == "doctor":
+                    return handle_lcm_command(
+                        raw_args, active_engine,
+                        session_engine_resolved=resolved,
+                        session_context_present=context_present,
+                        session_profile=session_profile,
+                        engine_profile=engine_profile,
+                        context_session_id=context_session_id,
+                        context_conversation_id=context_conversation_id,
+                    )
+                try:
+                    from hermes_cli.profiles import get_profile_dir
+                    from pathlib import Path as _Path
+
+                    target_home = str(get_profile_dir(session_profile))
+                    # Selection is proven BEFORE any clone exists, so an
+                    # unprovable store refuses without constructing or
+                    # opening anything. The target profile must exist
+                    # (profile_name_for_home is shape-only), and the
+                    # resolved destination must stay inside it (a symlinked
+                    # relative path must not escape the target home).
+                    if not _Path(target_home).is_dir():
+                        raise ValueError("cold-read target profile does not exist")
+                    _cfg_path = str(getattr(engine._config, "database_path", "") or "")
+                    _proto_home = str(getattr(engine, "_hermes_home", "") or "")
+                    _selected = None
+                    if not _cfg_path:
+                        _candidate = (_Path(target_home) / "lcm.db").resolve()
+                        try:
+                            _candidate.relative_to(_Path(target_home).resolve())
+                            _selected = _candidate
+                        except ValueError:
+                            _selected = None
+                    elif _proto_home:
+                        try:
+                            _rel = _Path(_cfg_path).resolve().relative_to(
+                                _Path(_proto_home).resolve()
+                            )
+                            _selected = (_Path(target_home) / _rel).resolve()
+                            _selected.relative_to(_Path(target_home).resolve())
+                        except ValueError:
+                            _selected = None
+                    if _selected is None:
+                        raise ValueError("cold-read store selection is not provable")
+                    transient_engine = engine.clone_for_agent()
+                    # Never inherit the launch profile's sharing opt-in: the
+                    # transient reader is strictly own-path/stamp-matched.
+                    transient_engine._config.allow_shared_database = False
+                    if _cfg_path:
+                        transient_engine._config.database_path = str(_selected)
+                    # Default branch: leave database_path empty so status
+                    # reports the honest source (hermes_home, not config).
+                    transient_engine._db_path = _selected
+                    transient_engine._rebind_storage_for_home(target_home)
+                    if _command_engine_profile(transient_engine) != session_profile:
+                        _dispose_transient_engine(transient_engine)
+                        transient_engine = None
+                    else:
+                        active_engine = transient_engine
+                        engine_profile = session_profile
+                except Exception:
+                    logger.debug(
+                        "LCM cold-profile read fallback could not be prepared",
+                        exc_info=True,
+                    )
+                    if transient_engine is not None:
+                        with suppress(Exception):
+                            _dispose_transient_engine(transient_engine)
+                        transient_engine = None
+            result = handle_lcm_command(
                 raw_args, active_engine,
                 session_engine_resolved=resolved, session_context_present=context_present,
-                session_profile=_session_context_value("HERMES_SESSION_PROFILE"),
-                engine_profile=_command_engine_profile(active_engine),
-                context_session_id=_session_context_value("HERMES_SESSION_ID"),
-                context_conversation_id=_session_context_value("HERMES_SESSION_KEY"),
+                session_profile=session_profile,
+                engine_profile=engine_profile,
+                context_session_id=context_session_id,
+                context_conversation_id=context_conversation_id,
             )
+            if transient_engine is not None and not result.startswith(("The command could not", "LCM-X refused")):
+                # Cold answers render with launch-profile configuration
+                # provenance; disclose the store actually read, mirroring
+                # the ALLOW_WITH_STORE fallback line.
+                result += f"\nstore: {_selected}"
+            return result
         except sqlite3.DatabaseError as exc:
             from .diagnostics import damaged_store_answer
 
@@ -258,6 +401,17 @@ def _make_command_handler(handle_lcm_command, engine, resolve_active_lcm_engine,
             if answer is None:
                 raise
             return answer
+        except Exception as exc:
+            # A version-skewed target store raises SchemaVersionTooNewError
+            # (RuntimeError) at bind time; answer with it instead of letting
+            # the host log-and-swallow the failure.
+            if type(exc).__name__ != "SchemaVersionTooNewError":
+                raise
+            return str(exc)
+        finally:
+            if transient_engine is not None:
+                with suppress(Exception):
+                    _dispose_transient_engine(transient_engine)
 
     if unlocked:
         return _full

@@ -46,6 +46,7 @@ class CommandInvocation:
 class Decision(Enum):
     ALLOW = "allow"
     ALLOW_WITH_STORE = "allow_with_store"
+    ALLOW_COLD_PROFILE_READ = "allow_cold_profile_read"
     READ_BINDINGS = "read_bindings"
     CHECK_RESIDENT = "check_resident"
     PROFILE_MISMATCH = (
@@ -59,6 +60,13 @@ class Decision(Enum):
     )
 
 
+def _normalized_command_path(command: tuple[str, ...]) -> str:
+    path = " ".join(part.lower() for part in command) or "status"
+    if path.startswith("preset show "):
+        path = "preset show"
+    return path
+
+
 def authorize(invocation: CommandInvocation) -> Decision:
     """Decide using values only; request missing observations in their old order.
 
@@ -67,12 +75,21 @@ def authorize(invocation: CommandInvocation) -> Decision:
     Re-evaluating with those facts keeps I/O and exceptions out of this policy.
     """
     profiles_known = bool(invocation.session_profile and invocation.engine_profile)
+    path = _normalized_command_path(invocation.command)
+    cold_profile_read = (
+        profiles_known
+        and invocation.session_profile != invocation.engine_profile
+        and not invocation.session_engine_resolved
+        and path in READ_LCM_SUBCOMMANDS
+        # Plain doctor stays gated cold: its FTS check is an INSERT (savepoint
+        # rollback aside), and the cold allowance is for reads whose renderers
+        # never open a write transaction. Same-profile behavior is unchanged.
+        and path != "doctor"
+    )
     if profiles_known and invocation.session_profile != invocation.engine_profile:
-        return Decision.PROFILE_MISMATCH
+        return Decision.ALLOW_COLD_PROFILE_READ if cold_profile_read else Decision.PROFILE_MISMATCH
     if invocation.session_context_present:
-        path = " ".join(part.lower() for part in invocation.command) or "status"
-        if path.startswith("preset show "):
-            path = "preset show"
+        path = _normalized_command_path(invocation.command)
         if invocation.bound_session_id is None:
             return Decision.READ_BINDINGS
         bound_to_invoker = bool(
