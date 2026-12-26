@@ -353,9 +353,9 @@ def held_chunks_note(engine: Any, conn: sqlite3.Connection, chunk_profile: Any) 
     if not waiting:
         return ""
     next_try = datetime.fromtimestamp(min(held[row] for row in waiting), tz=timezone.utc).isoformat(timespec="seconds")
-    manual = "/lcm embed backfill --corpus chunks --apply"
+    manual = "`/lcm embed backfill --corpus chunks --apply`"
     if not command._is_local_embedding_provider(str(chunk_profile["provider"])):
-        manual += " --confirm-raw-text (sends raw message text to the provider)"
+        manual = "`/lcm embed backfill --corpus chunks --apply --confirm-raw-text` (sends raw message text to the provider)"
     return (f"{len(waiting)} held after a rejected request; automatic passes wait until {next_try} to try the first again; "
             f"to skip the wait, run {manual}")
 

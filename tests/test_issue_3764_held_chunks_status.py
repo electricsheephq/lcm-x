@@ -16,7 +16,6 @@ from tests.test_issue_3751_oversized_chunk_batch import _APPLY, _automatic_pass,
 
 pytestmark = pytest.mark.issue(3764)
 
-_MANUAL = "/lcm embed backfill --corpus chunks --apply"
 _LINE = "embedding_held_chunks: "
 
 
@@ -59,9 +58,13 @@ def test_status_shows_held_chunks_next_try_and_the_manual_command(tmp_path, monk
     note = _held(engine)
     assert note.startswith(f"{len(chunks)} held after a rejected request;") and len(chunks) == 32
     assert before + 3600 - 2 <= _next_try(note) <= after + 3600 + 2
-    assert _MANUAL in note
-    # A manual chunk run on a cloud provider is refused without this flag.
-    assert ("--confirm-raw-text" in note) is cloud
+    # The backticks hold a command that runs as copied; the cloud disclosure stays behind them.
+    manual, disclosure = re.search(r"run `/lcm embed backfill ([^`]+)`(.*)$", note).groups()
+    options = command._embedding_backfill_options(manual.split())
+    assert not isinstance(options, str), options
+    apply, _, _, corpus, _, confirm_raw_text, _ = options
+    assert (apply, corpus, confirm_raw_text) == (True, "chunks", cloud)
+    assert disclosure == (" (sends raw message text to the provider)" if cloud else "")
 
 
 def test_status_is_unchanged_with_nothing_held(tmp_path, monkeypatch):
