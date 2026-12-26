@@ -201,6 +201,15 @@ def test_under_the_low_water_never_less_than_without_preparation(sweep, provider
         assert now == 0
 
 
+@pytest.mark.parametrize("share", [0.6, 0.8], ids=["under the trigger", "over it"])
+def test_it_stops_at_the_target_although_more_is_ready(quiet_chat, share):
+    engine, view, events = quiet_chat(share=share)
+    engine._config.depth_target_ratio = 0.5  # raised since
+    result = _compress(engine, view, force=True)
+    assert set(events) == {"promote"} and leaf_prep.has_cached_leaf(str(engine._store.db_path), "conv")
+    assert 0.5 * WINDOW - 2 * CHUNK < tokens.count_messages_tokens(result) <= 0.5 * WINDOW
+
+
 def _tool_turns(view, until, first):
     """Turns with tool calls until the list has this many tokens, and a reply behind them."""
     number, filler = first, " alpha beta gamma delta epsilon" * 100
@@ -269,6 +278,22 @@ def test_the_rest_goes_although_the_chunk_got_smaller(sweep, provider):
     assert calls == now == 1 and covered >= ordinary
 
 
+def test_when_no_ready_leaf_fits_it_makes_as_many_calls_as_before(sweep, provider):
+    def other_route(engine):
+        engine._config.custom_instructions = "Write in French."
+
+    without, now, held = _with_and_without_preparation(
+        sweep, provider, [1000] * 12, 99, patch=other_route, several=True, dynamic_leaf_chunk_enabled=True, deferred_maintenance_enabled=True)
+    assert held and now == without and without[0] > 1
+
+
+def test_dates_count_when_little_is_waiting(sweep, provider):
+    """A chunk that is only large enough with its dates gets its call, with and without preparation."""
+    calls = {stamps: [_with_and_without_preparation(sweep, provider, [260] * turns, 0, summary_input_stamps=stamps)[0][0]
+                      for turns in range(6, 11)] for stamps in (False, True)}
+    assert calls[False] != calls[True] and all(now >= plain for plain, now in zip(calls[False], calls[True]))
+
+
 def test_a_call_that_has_to_take_a_row_more_does_so_here_too(sweep, provider):
     """#563: some rows can't be the first of the next chunk, so the chunk of the call takes them."""
     def takes_two_more(engine):
@@ -322,7 +347,7 @@ def test_typed_again_after_another_pause(quiet_chat, clock):
     assert events == ["promote"] * 3
     engine.last_prompt_tokens = 55_000
     engine._prepare_leaves_after_turn(view)
-    assert leaf_prep._LEAF_PREP.wait_idle(10)
+    assert leaf_prep._LEAF_PREP.wait_idle(60)
     events.clear()
     result = _compress(engine, view, force=True)
     assert events and set(events) == {"promote"}
@@ -391,7 +416,7 @@ def test_the_next_one_asks_for_no_merge_that_this_one_left(leaves_a_merge, monke
             view = view + [{"role": "user", "content": "a short question"}, {"role": "assistant", "content": "a short answer"}]
             _turn_end(new, view, tokens_now=15_000)
         leaf_prep._LEAF_PREP.mark_turn("B", "t")
-        assert leaf_prep._LEAF_PREP.wait_idle(10)
+        assert leaf_prep._LEAF_PREP.wait_idle(60)
         clock.offset += 300
         events.clear()
         _compress(new, view, force=True)

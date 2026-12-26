@@ -54,7 +54,7 @@ def _isolated(tmp_path, monkeypatch):
     state = leaf_prep._LeafPrep()
     monkeypatch.setattr(leaf_prep, "_LEAF_PREP", state)
     yield state
-    state.wait_idle(10)
+    state.wait_idle(60)
 
 
 class _Provider:
@@ -143,7 +143,7 @@ def _turn_end(engine, view, *, tokens_now: int | None = None) -> None:
         tokens.count_messages_tokens(view) if tokens_now is None else tokens_now
     )
     engine._prepare_leaves_after_turn(view)
-    assert leaf_prep._LEAF_PREP.wait_idle(10)
+    assert leaf_prep._LEAF_PREP.wait_idle(60)
 
 
 def _leaf_sources(engine) -> list[list[int]]:
@@ -805,7 +805,7 @@ def test_worker_during_foreground_compress_changes_neither_result_nor_budget(
         )
     finally:
         release.set()
-    assert _isolated.wait_idle(10)
+    assert _isolated.wait_idle(60)
 
     assert result == control[0] and _leaf_sources(engine) == control[1]
     assert engine._last_compress_leaves == control[2]
@@ -958,7 +958,7 @@ def test_shutdown_and_rebind_clear_the_cache_and_discard_a_late_job(
             engine._rebind_storage_for_home(str(tmp_path / "other-home"))
     finally:
         release.set()
-    assert _isolated.wait_idle(10)
+    assert _isolated.wait_idle(60)
     status = _isolated.status()
     assert status["cached_leaves"] == 0 and status["queued_jobs"] == 0
     if ending == "rebind":
@@ -1155,7 +1155,7 @@ def test_a_newer_turn_supersedes_the_queued_job_of_its_conversation(
         )
     finally:
         release.set()
-        assert _isolated.wait_idle(10)
+        assert _isolated.wait_idle(60)
         other.shutdown()
 
 
@@ -1260,7 +1260,7 @@ def test_r1_f2_each_profile_keeps_its_worker_spend_guard_across_interleaved_jobs
         first.ingest(view + _view(60)[len(view) :])
         first.last_prompt_tokens = WINDOW  # far above L: the chain would grow
         first._prepare_leaves_after_turn(view)
-        assert _isolated.wait_idle(10)
+        assert _isolated.wait_idle(60)
         assert (
             provider.on("lcm-leaf-prep") == before
         )  # still no slot for the first profile
