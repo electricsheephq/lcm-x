@@ -459,7 +459,41 @@ class SurvivalFitMixin:
         if before <= budget and (retry is None or retry[0] == 1 or (
                 retry[1] is not None and self._survival_measure(result[_survival_list_start(result):]) <= retry[1])):
             return result
-        if exit_fit and window_budget is not None and before > window_budget:
+        at_risk, plan = exit_fit and window_budget is not None and before > window_budget, None
+        doubt = retry or refit_without_omission or after_exception or self._last_compression_status == "error"
+        lighter = result if doubt else self._stub_large_tool_results_for_active_replay(result)
+        if (size := self._survival_measure(lighter)) < before:
+            # Before messages leave: the old large tool outputs as references (#671); a cut starts from that list. Never
+            # alone at or over the threshold (during a hold no pass would come back to it), nor when they save 5 % or
+            # less: Hermes then says it cannot compress further (agent/turn_context.py, compression_made_progress).
+            enough = (size < (self._survival_fit_budget(messages, observed_tokens, window_cap, self.threshold_tokens) or 0)
+                      and size < before - 0.05 * (before + self._survival_host_overhead(messages, observed_tokens)))
+            plain = reason.removeprefix("exit_fit:") if at_risk else reason  # not at risk: only covered turns leave (#738)
+            if size > budget:
+                plan, persisted = self._plan_survival_fit(
+                    messages, lighter, observed_tokens, size, budget, plain, exit_fit=exit_fit,
+                    window_cap=window_cap, request_cap=request_cap, log_skip=False)
+                if plan is not None and self._survival_measure(plan.fitted) >= size:
+                    plan = None  # nothing left the list: these are references alone
+            if plan is None and enough:
+                count = sum(row is not old for row, old in zip(lighter, result))
+                logger.info("LCM survival fit: %d old tool outputs became references, no message left (reason=%s, "
+                            "tokens=%d->%d, budget=%d)", count, reason, before, size, budget)
+                self._last_survival_fit = {"reason": reason, "dropped_rows": 0, "references": count, "notice": "",
+                                           "at": time.time(), "uncovered_rows": 0, "reached_budget": size <= budget}
+                if self._last_compression_status == "noop":  # a rewrite that Hermes commits: it gets a commit proof (#1286)
+                    self._last_compression_status = "sanitized"
+                return lighter
+            if plan is None and exit_fit and drop_steps:
+                plain = reason.removeprefix("exit_fit:")
+                plan, persisted = self._plan_step_cut(messages, lighter, observed_tokens, size, budget, plain, request_cap)
+                if plan is not None and self._survival_measure(plan.fitted) >= size:
+                    plan = None
+            if plan is not None:
+                result, before, reason, exit_fit = lighter, size, plain, plain.startswith("exit_fit:")
+        if plan is not None:
+            pass
+        elif at_risk:
             # #2039: keep exit headroom when whole turns suffice, with the plain at-risk semantics.
             reason = reason[len("exit_fit:"):]
             # No whole-turn cut: the plain fit below applies and logs its own fit, so no "skipped" line here.
