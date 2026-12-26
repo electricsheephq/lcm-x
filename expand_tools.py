@@ -418,11 +418,14 @@ def lcm_expand(args: Dict[str, Any], **kwargs: Any) -> str:
         if stored is None:
             return _tools.json.dumps({"error": f"Message store_id {store_id} not found"})  # type: ignore[attr-defined, no-any-return]
         transcript_content = stored.get("content", "") or ""
-        start = words_start(getattr(engine._store, "connection", None), stored)
+        start = words_start(getattr(engine._store, "connection", None), stored) or 0
+        # A search quotes the stored row, and what it quotes can stand in the summary: only a call without a place goes
+        # straight to the person's words.
+        taken_off = content_offset < start and args.get("content_offset") is None
         sliced = _tools._slice_content_for_response(
-            transcript_content, max_tokens, max(content_offset, start or 0)
+            transcript_content, max_tokens, start if taken_off else content_offset
         )
-        if start is not None and content_offset < start:
+        if taken_off:
             sliced["content"] = _tools._SUMMARY_TAKEN_OFF + sliced["content"]
         engine_session_id = engine.current_session_id
         stored_session_id = stored.get("session_id", "")
@@ -445,6 +448,11 @@ def lcm_expand(args: Dict[str, Any], **kwargs: Any) -> str:
             "next_content_offset": sliced["next_content_offset"],
             "has_more": sliced["has_more"],
         }
+        if content_offset < start:
+            result["summary_in_front"] = (
+                f"Everything before content_offset={start} in this row is LCM-X's own summary, not the person's words."
+                + (" content_offset=0 shows it." if taken_off else "")
+            )
         if include_exact_ref and sliced["content_returned_chars"] > 0:
             exact_start = sliced["content_offset"]
             exact_end = exact_start + sliced["content_returned_chars"]

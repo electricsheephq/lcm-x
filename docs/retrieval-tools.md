@@ -1012,6 +1012,7 @@ be recovered in deterministic pages.
 - `lcm_expand(node_id=..., session_id=...)` pages immediate sources with `source_offset` and `source_limit`; omit `session_id` for the active-session default
 - `lcm_load_session(session_id=...)` pages ordered raw session rows with `after_store_id` and `next_cursor`; each row includes bounded content plus truncation metadata, and large individual rows can be recovered with `lcm_expand(store_id=...)` using `content_offset`
 - oversized raw messages continue with `content_offset`
+- `summary_in_front` appears if a stored message begins with LCM-X's own summary. `lcm_expand(store_id=...)` opens it at the person's words; with a `content_offset` inside the summary, as `lcm_recall` names one, it shows the stored text from there. The key says where the words begin.
 - `lcm_expand(externalized_ref=..., session_id=...)` pages payload content bounded by `max_tokens` with `content_offset`; omit `session_id` for the current-session default
 - `lcm_expand_query` uses `context_max_tokens` for answer or evidence context and reports truncation/pagination hints when needed
 

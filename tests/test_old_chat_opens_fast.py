@@ -10,6 +10,7 @@ import pytest
 from hermes_lcm import tools
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryDAG, SummaryNode
+from hermes_lcm.engine import LCMEngine
 from hermes_lcm.store import MessageStore
 from hermes_lcm.summary_prefix import _summary_part_text
 
@@ -199,11 +200,64 @@ def test_positions_are_those_of_the_stored_row(chat):
     assert part["exact_ref"] == f"lcm:{row}:{begin}-{begin + 100}"
     rest = expand(engine, row, content_offset=part["next_content_offset"])
     assert words[:100] + rest["content"] == words and rest["has_more"] is False
-    # A search names a place in the stored row; one inside the head leads to the first word.
-    for offset in (0, 3, begin):
-        opened = expand(engine, row, content_offset=offset, include_exact_ref=True)
-        assert (opened["content"], opened["content_offset"]) == ((MARK if offset < begin else "") + words, begin)
+    # Without a place the row opens at the first word. The offsets are always those of the stored row.
+    for offset in (None, begin):
+        opened = expand(engine, row, include_exact_ref=True, **({} if offset is None else {"content_offset": offset}))
+        assert (opened["content"], opened["content_offset"]) == ((MARK if offset is None else "") + words, begin)
         assert opened["exact_ref"] == f"lcm:{row}:{begin}-{begin + len(words)}"
+
+
+@pytest.mark.parametrize("offset", [0, 3])
+def test_a_place_in_the_summary_shows_the_stored_text_and_says_whose_it_is(chat, offset):
+    engine, old, ours, _ = chat
+    row = marked(engine, 9, ours + "\n\ngo ahead")
+    begin = len(ours) + 2
+
+    opened = expand(engine, row, content_offset=offset, include_exact_ref=True)
+
+    assert (opened["content"], opened["content_offset"]) == ((ours + "\n\ngo ahead")[offset:], offset)
+    assert opened["exact_ref"] == f"lcm:{row}:{offset}-{begin + len('go ahead')}"
+    whose = f"Everything before content_offset={begin} in this row is LCM-X's own summary, not the person's words."
+    assert opened["summary_in_front"] == whose
+    assert expand(engine, row)["summary_in_front"] == whose + " content_offset=0 shows it."
+    for ordinary in (expand(engine, row, content_offset=begin), expand(engine, old), expand(engine, old, content_offset=0)):
+        assert "summary_in_front" not in ordinary
+
+
+@pytest.fixture
+def other_chat(tmp_path):
+    """Seen from another chat: a row whose words behind the summary have no provable original, so searches still show it."""
+    engine = LCMEngine(config=LCMConfig(database_path=str(tmp_path / "lcm.db"), embeddings_enabled=False), hermes_home=str(tmp_path))
+    engine._store._ensure_identity_anchor_schema()
+    ours = head(engine, [say(engine, 0, "the first question")], "Ada keeps the quillwort key.")
+    row = marked(engine, 9, ours + "\n\nWhat about the garden?")
+    engine.on_session_start("another", conversation_id="another", context_length=200_000)
+    yield row, len(ours) + 2, lambda tool, **args: json.loads(engine.handle_tool_call(tool, args))
+    engine.shutdown()
+
+
+def test_what_recall_quotes_from_the_summary_stands_in_what_its_hint_opens(other_chat):
+    row, _, ask = other_chat
+    hit, = ask("lcm_recall", query="quillwort")["hits"]
+    assert hit["store_id"] == row and "quillwort" in hit["snippet"]
+    assert hit["expand_hint"] == f"lcm_expand(store_id={row}, content_offset=0)"
+
+    opened = ask("lcm_expand", store_id=row, content_offset=0)
+
+    assert "Ada keeps the quillwort key." in opened["content"] and "summary_in_front" in opened
+
+
+def test_a_grep_hit_from_the_summary_opens_with_a_word_on_whose_it_is(other_chat):
+    row, begin, ask = other_chat
+    hit, = ask("lcm_grep", query="quillwort", session_scope="all")["results"]
+    assert (hit["type"], hit["store_id"], hit["role"]) == ("message", row, "user") and "quillwort" in hit["snippet"]
+
+    opened = ask("lcm_expand", store_id=hit["store_id"])
+
+    assert opened["content"] == MARK + "What about the garden?"
+    assert opened["summary_in_front"] == (f"Everything before content_offset={begin} in this row is LCM-X's own summary, "
+                                          "not the person's words. content_offset=0 shows it.")
+    assert "quillwort" in ask("lcm_expand", store_id=row, content_offset=0)["content"]
 
 
 @pytest.mark.parametrize("filters", [{}, {"roles": ["user"]}, {"time_from": START}])
