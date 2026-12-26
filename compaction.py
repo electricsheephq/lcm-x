@@ -1884,7 +1884,19 @@ class CompactionMixin:
                     budget.hidden_visible_ids = None  # unknown, unless the mapping by id succeeds
                     with suppress(Exception):
                         budget.hidden_visible_ids = self._get_store_id_map_for_messages(result, occurrences)
-            carried_rows = self._store.get_batch(sorted({store_ids[id(m)] for m in result if id(m) in store_ids}))
+            visible = {store_ids[id(m)] for m in result if id(m) in store_ids}
+            behind = result[next((i for i, m in enumerate(result) if id(m) in store_ids), len(result)):]
+            for _ in range(0 if recognize else 3):
+                # #1162: a message that was stored late takes the rows of all messages behind it out of the map. A new session
+                # would not know them, and its first summary would move F past them: match them again on their own. Not with
+                # LCM_HOST_MESSAGE_UID=on, where late messages are handled as before.
+                behind = [m for m in behind if id(m) not in store_ids]
+                again = self._get_store_id_map_for_messages(behind, exclude_store_ids=frozenset(visible)) if behind else {}
+                if not again:
+                    break
+                visible.update(again.values())
+                behind = [m for m in behind if id(m) not in again]
+            carried_rows = self._store.get_batch(sorted(visible))
             proof = {
                 "version": _COMPACTION_COMMIT_PROOF_VERSION,
                 **emission_binding,

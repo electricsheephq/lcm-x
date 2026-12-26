@@ -351,6 +351,52 @@ def test_with_host_ids_on_a_late_message_is_handled_as_before(chat, covered, mon
     assert chat.engine._committed_replay_drops(chat.rows, 0)[0] == []
 
 
+@pytest.mark.parametrize("ids", [True, False], ids=["ids", "no-ids"])
+@pytest.mark.parametrize("mode", ["shadow", "off"])
+@pytest.mark.parametrize("behind", range(-1, 2))
+def test_the_boundary_never_passes_a_row_without_a_summary(chat, behind, mode, ids, monkeypatch):
+    """#1162: the late message stands at the end of the summarised part. A pass takes that part out and can store nothing, so the
+    late message is joined to the summaries at the top, and Hermes gives the chat a new session. The new session has to know the
+    rows of all other messages in the list. Else the next leaf covers the late row alone, and F jumps over them.
+    A summary reads the late message itself, but only a session that goes on records its row later."""
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+    chat = chat(ids=ids)
+    chat.dropped_compaction("stop", 1)
+    covered = {store_id for node in chat.leaves for store_id in node.source_ids}
+    end = next(at for at, row in enumerate(chat.rows) if row_of(chat, row) not in covered)
+    chat.say("assistant")
+    chat.say("user")
+    chat.stored_late(end + behind)
+    late, engine, db = chat.rows[end + behind]["content"], chat.engine, chat.engine._store._conn
+    works, refused = engine._summary_route_available, [True]
+    monkeypatch.setattr(engine, "_summary_route_available", lambda: not refused and works())
+    for turn in range(9):
+        if chat.rows[-1]["role"] == "user":
+            chat.say("assistant")
+        chat.say("user")
+        after = chat.compress()
+        if turn == 0:
+            assert "node 1" in after[0]["content"] and (behind or late in after[0]["content"])
+            refused.clear()
+        if after != chat.rows:
+            engine.on_session_end(engine._session_id, deepcopy(chat.rows))
+            with sqlite3.connect(chat.home / "state.db") as hermes:
+                hermes.execute("UPDATE sessions SET end_reason = 'compression' WHERE id = ?", (engine._session_id,))
+                hermes.execute("INSERT INTO sessions VALUES (?, ?, NULL, 'cli', NULL)", (f"S{turn}", engine._session_id))
+            hermes.close()
+            engine.on_session_start(f"S{turn}", platform="cli", context_length=128_000, conversation_id="conv",
+                                    boundary_reason="compression", old_session_id=engine._session_id)
+            chat.rows = [row if "timestamp" in row else {**row, "timestamp": chat.now()} for row in after]
+        covered = {store_id for (ids_,) in db.execute("SELECT source_ids FROM summary_nodes WHERE source_type = 'messages'")
+                   for store_id in json.loads(ids_)}
+        assert {content for store_id, content in db.execute("SELECT store_id, content FROM messages")
+                if store_id <= engine._last_compacted_store_id and store_id not in covered} <= {late}
+        while turn and not engine.should_compress(chat.size + 9_000):
+            chat.turn()
+    assert len(covered) > 40 and any(_numbers(late) <= call for call in chat.paid)
+    assert STALL not in str(engine._last_compression_noop_reason)
+
+
 @pytest.mark.parametrize("mode", ["shadow", "off"])
 def test_one_of_two_equal_messages_stays(chat, mode, monkeypatch):
     """#1162: the last message that the summaries cover says "ok". The next stored one does too, but stands early in the list.
