@@ -452,6 +452,25 @@ def test_what_could_not_be_saved_stays_and_is_saved_later(prepared, monkeypatch)
     assert replace is os.replace and _state(restart(engine, monkeypatch)) == engine_state
 
 
+def test_a_refused_leaf_does_not_come_back_from_a_file_that_stays(prepared, monkeypatch):
+    """The compaction's end can't delete the file, and the chat's next turn looks for prepared leaves."""
+    ready, _ = prepared
+    engine, view = ready()
+    leaves, _ = _state(engine)
+
+    def stays(*_args, **_kwargs):
+        raise PermissionError("no")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(prep_file.Path, "unlink", stays)
+        patch.setattr(prep_file.os, "replace", stays)
+        with leaf_prep.compress_in_flight(engine._config):
+            leaf_prep.reject(str(engine._store.db_path), "conv", leaves, "host_unit_split")
+        assert _file(engine).exists()
+        leaf_prep.restore(engine)
+        assert not _state(engine)[0]
+
+
 @pytest.mark.parametrize("unsaved", [False, True])
 def test_a_chat_whose_merges_left_the_memory_reads_its_file_again(prepared, unsaved):
     """The 65th chat with merges pushes the oldest one out. What this one has used or refused meanwhile stays gone."""
@@ -482,6 +501,7 @@ def test_a_disk_that_stays_full_does_not_fill_the_memory(prepared, monkeypatch, 
     prep, key = leaf_prep._LEAF_PREP, (str(engine._store.db_path), "conv")
     leaves, _ = _state(engine)
     others = [(key[0], f"chat {number}") for number in range(3)]
+    prep_file.save(*others[0], leaves, [])
 
     def full(*_args):
         raise OSError(errno.ENOSPC, "disk full")
@@ -502,6 +522,7 @@ def test_a_disk_that_stays_full_does_not_fill_the_memory(prepared, monkeypatch, 
     assert len([line for line in caplog.messages if "could not keep" in line]) == 1
     prep.save_changed()
     assert not prep._changed and not prep._unsaved and prep_file._file(*others[2]).exists()
+    assert prep_file._file(*others[0]).exists()  # what still fits in it is there after a restart
 
 
 def test_a_second_try_replaces_no_newer_file(prepared, monkeypatch):

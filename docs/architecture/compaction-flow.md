@@ -155,9 +155,13 @@ then ends, and the next turn's job starts from the new frontier.
 
 Nothing that happens in another chat ends a job for good. A turn in any chat
 stops the calls; the job waits for its end and goes on where it stopped
-(`_wait_for_turns`). An engine that closes takes only the job of its own chat
-along (`engine_left`), unless another engine has the same chat; the last engine
-of a database drops everything that is in memory.
+(`_next_job`). A job that finds no background call left waits until enough of them
+are free, without a new turn of its chat (`_goes_on_with_calls`). It ends when all
+is ready, when its chat goes on, or at a summary that failed or found no call for its
+next try twice. A quota stop only delays the jobs of the other chats. An engine
+that closes takes only the job of its own chat along (`engine_left`), unless
+another engine has the same chat; the last engine of a database drops everything
+that is in memory.
 
 ### Between turns
 

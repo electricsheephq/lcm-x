@@ -132,6 +132,7 @@ def during_a_call(sweep, provider):
         engine = sweep(leaves=64, **ON)
         others.append(LCMEngine(config=engine._config))
         others[-1].on_session_start("other", platform="telegram", context_length=WINDOW, conversation_id="other")
+        others[-1]._prepare_leaves_after_turn([])  # its last turn was too small to prepare anything
 
         def answer(prompt):
             what = "merge" if "group " in prompt or "Earlier" in prompt else "leaf"
@@ -199,6 +200,139 @@ def test_it_goes_on_after_a_turn_in_another_chat(during_a_call, monkeypatch, wha
     assert leaves == undisturbed[0] and merges >= undisturbed[1] - fails
 
 
+def test_it_goes_on_when_the_turn_ends_between_the_leaves_and_the_merges(during_a_call, monkeypatch):
+    """The merges don't begin then, and what is left of the leaves is made without a new turn of the chat."""
+    undisturbed = during_a_call("leaf", None)
+    prep, prepare_on = leaf_prep._LEAF_PREP, leaf_prep._LEAF_PREP._prepare_on
+
+    def then_the_turn_ends(job, conn):
+        prepare_on(job, conn)
+        prep.mark_turn("other", "t")
+
+    monkeypatch.setattr(prep, "_prepare_on", then_the_turn_ends)
+    leaves, merges, asked, _ = during_a_call("leaf", lambda *_: prep.mark_turn("other", "t", active=True))
+    assert (leaves, merges) == undisturbed[:2] and leaves > 1
+    assert asked.index("merge") == leaves
+
+
+def test_an_agent_that_changed_its_home_still_counts_as_open(during_a_call):
+    """With a database path in the settings it keeps its store. Its next turn registers it again."""
+    def changes(engine, other):
+        engine._reset_profile_runtime_state()
+        engine.on_session_start("S", platform="telegram", context_length=WINDOW, conversation_id="conv")
+        view = _chat(engine, 0.6)
+        engine.ingest(view)
+        engine.last_prompt_tokens = tokens.count_messages_tokens(view)
+        engine._prepare_leaves_after_turn(view)
+        other.shutdown()
+
+    assert during_a_call("leaf", changes)[0] == during_a_call("leaf", None)[0]
+
+
+@pytest.fixture
+def later(clock):
+    """Move the clock; the worker would wake by itself at that time."""
+    prep = leaf_prep._LEAF_PREP
+
+    def move(seconds=601):
+        clock.offset += seconds
+        with prep._condition:
+            prep._condition.notify_all()
+        assert prep.wait_idle(60)
+        return leaf_prep.status()
+    return move
+
+
+def _all_its_calls(sweep, provider, **settings):
+    """What a chat at 60 % prepares when the calls don't run out."""
+    engine, asked = sweep(leaves=64, **{**ON, **settings}), []
+    provider.result = lambda prompt: asked.append(prompt) or SUMMARY
+    view = _chat(engine, 0.6)
+    _turn_end(engine, view, tokens_now=35_000)
+    state = leaf_prep.status()
+    engine.shutdown()
+    return sorted(asked), (state["cached_leaves"], state["cached_merges"])
+
+
+@pytest.mark.parametrize("others", [False, True], ids=["alone", "another chat with turns"])
+def test_a_quiet_chat_goes_on_when_there_are_calls_again(sweep, provider, later, others):
+    """Without a turn of its own, until all is ready. Nothing is asked twice, and no more than the limit in a window."""
+    all_asked, all_ready = _all_its_calls(sweep, provider)
+    engine, asked, prep = sweep(leaves=4, **ON), [], leaf_prep._LEAF_PREP
+    provider.result = lambda prompt: asked.append((prompt, leaf_prep.time.monotonic())) or SUMMARY
+    if others:
+        _another_turn(engine, 0)
+    _turn_end(engine, _chat(engine, 0.6), tokens_now=35_000)  # an early one: it leaves half of them to the others
+    for _ in range(400):
+        if not prep._jobs:
+            break
+        if others:
+            prep.mark_turn("another", "t", active=True)
+            later(10)
+            _another_turn(engine, 0)
+            prep.mark_turn("another", "t")
+        state = later(10)
+    assert not prep._jobs and sorted(prompt for prompt, _ in asked) == all_asked
+    assert (state["cached_leaves"], state["cached_merges"]) == all_ready
+    assert max(sum(0 <= at - start < 600 for _, at in asked) for _, start in asked) == (2 if others else 4)
+    assert asked[-1][1] - asked[0][1] > 1800
+
+
+def test_merges_that_may_never_have_a_call_wait_for_none(sweep, provider, later):
+    engine = sweep(leaves=1, **ON)  # one call per window, which belongs to the leaves
+    _turn_end(engine, _chat(engine, 0.9))
+    engine._config.depth_target_ratio = 0.0
+    for _ in range(40):
+        if not leaf_prep._LEAF_PREP._jobs:
+            break
+        later()
+    assert not leaf_prep._LEAF_PREP._jobs
+
+
+@pytest.mark.parametrize("limit", [1, 2, 5])
+def test_a_model_that_never_answers_is_not_asked_for_ever(sweep, provider, later, limit):
+    """A job that waits comes back to a summary that failed or found no call for its next try: once."""
+    engine, asked = sweep(leaves=limit, **ON), []
+    provider.result = lambda prompt: asked.append(prompt) or ""
+    _turn_end(engine, _chat(engine, 0.6))
+    for _ in range(12):
+        later()
+    assert 0 < len(asked) <= 8 and not leaf_prep._LEAF_PREP._jobs  # one leaf and one merge, twice, at two levels
+
+
+def test_a_waiting_job_ends_when_its_chat_goes_on(sweep, provider, later):
+    engine, asked = sweep(leaves=2, **ON), []
+    provider.result = lambda prompt: (threading.current_thread().name == "lcm-leaf-prep" and asked.append(prompt)) or SUMMARY
+    view = _chat(engine, 0.9)
+    _turn_end(engine, view)
+    assert len(asked) == 2 and leaf_prep._LEAF_PREP._jobs
+    engine.compress(view, current_tokens=tokens.count_messages_tokens(view))
+    later()
+    assert len(asked) == 2 and not leaf_prep._LEAF_PREP._jobs
+
+
+def test_a_quota_stop_in_another_chat_only_delays(sweep, provider, later):
+    all_asked, _ = _all_its_calls(sweep, provider)
+    engine, asked = sweep(leaves=64, **ON), []
+    provider.result = lambda prompt: asked.append(prompt) or SUMMARY
+    prep = leaf_prep._LEAF_PREP
+    prep._quota_until[str(engine._hermes_home), str(engine._store.db_path)] = leaf_prep.time.monotonic() + 1800
+    _turn_end(engine, _chat(engine, 0.6), tokens_now=35_000)
+    later()
+    assert not asked and prep._jobs
+    later(1800)
+    assert sorted(asked) == all_asked and not prep._jobs
+
+
+def test_an_early_chat_does_not_give_way_to_a_job_that_waits_for_calls():
+    prep = leaf_prep._LeafPrep()
+    early, near = SimpleNamespace(early=True, interrupted=False), SimpleNamespace(early=False, again_at=0.0)
+    prep._jobs["near"] = near
+    assert prep._gives_way(early)
+    early.interrupted, near.again_at = False, leaf_prep.time.monotonic() + 60
+    assert not prep._gives_way(early)
+
+
 def test_a_turn_whose_end_nobody_reports_ends_with_its_mark(during_a_call, clock):
     def begins(*_engines):
         leaf_prep._LEAF_PREP.mark_turn("other", "t", active=True)
@@ -217,7 +351,7 @@ def test_the_worker_wakes_when_a_mark_runs_out(monkeypatch):
     monkeypatch.setattr(prep, "_prepare", lambda _job: ran.set())
     prep._turns["other", "t"] = time.monotonic() + 0.5
     assert prep.enqueue(SimpleNamespace(db_path="db", key=("db", "chat"), generation=0, merge_plan=(), early=False,
-                                        interrupted=False, context=contextvars.copy_context()))
+                                        interrupted=False, again_at=0.0, context=contextvars.copy_context()))
     assert not ran.wait(0.2) and ran.wait(10)
 
 

@@ -539,6 +539,12 @@ class SummarySpendGuard:
             cutoff = current_time - self.window_seconds
             return max(0, self.max_calls - sum(1 for t in self._calls if t >= cutoff))
 
+    def free_at(self, calls: int = 1) -> float:
+        """#3439: when that many calls are free again if none is made until then."""
+        with self._lock:
+            leaving = len(self._calls) - self.max_calls + calls
+            return max(self._backoff_until, self._calls[leaving - 1] + self.window_seconds if leaving > 0 else 0.0)
+
     def clear(self) -> None:
         with self._lock:
             self._calls.clear()

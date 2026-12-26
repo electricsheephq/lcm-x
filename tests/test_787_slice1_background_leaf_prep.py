@@ -12,6 +12,7 @@ import os
 import sys
 import threading
 import time
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -146,6 +147,13 @@ def _turn_end(engine, view, *, tokens_now: int | None = None) -> None:
     )
     engine._prepare_leaves_after_turn(view)
     assert leaf_prep._LEAF_PREP.wait_idle(60)
+
+
+def _use_up_the_calls(engine) -> None:
+    """No background call is left in this window."""
+    guard = leaf_prep._LEAF_PREP._guard(SimpleNamespace(
+        config=engine._config, hermes_home=str(engine._hermes_home or ""), db_path=str(engine._store.db_path)))
+    guard._calls = [leaf_prep.time.monotonic()] * guard.max_calls
 
 
 def _leaf_sources(engine) -> list[list[int]]:
@@ -1429,7 +1437,6 @@ def test_r2_a_the_off_stub_trial_keeps_base_storage_resolution(tmp_path, provide
 
 
 def _guard_job(name: str, max_calls: int = 2):
-    from types import SimpleNamespace
 
     return SimpleNamespace(
         config=LCMConfig(background_leaf_prep_max_calls=max_calls),

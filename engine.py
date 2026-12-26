@@ -1787,8 +1787,6 @@ class LCMEngine(
         except Exception:
             self._close_storage()
             raise
-        if "_discard_prepared_leaves" not in self.__dict__:  # a detached copy leaves the preparation alone
-            leaf_prep.engine_opened(self, self._store.db_path)
         self._publish_ingest_context_window()
 
     def _publish_ingest_context_window(self) -> int:
@@ -3197,6 +3195,7 @@ class LCMEngine(
         if not getattr(self._config, "background_leaf_prep_enabled", False):
             return
         try:
+            leaf_prep.engine_opened(self, self._store.db_path)
             leaf_prep.enqueue_after_turn(self, history)
         except Exception:
             logger.debug("LCM background leaf preparation enqueue failed", exc_info=True)
