@@ -1330,10 +1330,11 @@ shortened, and secrets are redacted if you switched that on.
 Such a summary is left out, and `lcm_recent` names the day's own messages in it beside the text, if:
 
 - Its messages do not fit beside the rest of the day into `LCM_LEAF_CHUNK_TOKENS`, the newest summary first. If the day
-  has nothing else to tell, they are cut to that length instead.
+  has nothing else to tell, long ones are cut to that length instead, and if that is not enough, every second one is left
+  out until they fit.
 - The request with the day's own messages brings no usable answer. LCM-X makes one such request, to the first available
-  model only, and then asks from the day's whole summaries in the same build, or, if it has none, from its messages cut to
-  4,000 tokens. So a fallback model normally gets those.
+  model only, and then asks from the day's whole summaries in the same build, or, if it has none, from so many of its
+  messages as have at most 4,000 tokens. So a fallback model normally gets those.
   While the first model is paused after failures, the next one gets that one request with the messages.
 - A long tool result in it has lost its saved file.
 
@@ -1341,7 +1342,12 @@ A message that was stored after its day stands beside the text as well; it makes
 message of another day, because an older release wrote it or a sending time was filled in later, is written anew with
 its week and month once `lcm_recent` is asked for that day. This takes one to three requests for the day and one or two
 each for the week and the month. An older release marks no text that shares a summary with another day, so such a text
-is written anew once, too.
+is written anew once, too. A chat whose summaries cross every midnight loses the texts of its months for a while that way:
+30 such days took 15 passes of the background worker and 30 requests, and until then the answer for the month held 10 of
+the 30 days and named the others in `more_days`.
+
+With `LCM_EVENT_TIME_DATES=false` none of this applies: a summary whose messages do not fit stays in the text whole, and
+the text of a day with such a summary is written anew once, when asked for, if it was made with the setting on.
 
 A day that shares a first-level summary with another day and has at most 512 tokens with
 its own messages is stored in its own words, without a model call, unless a tool result,

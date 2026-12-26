@@ -6,4 +6,5 @@
 - Changed: the person's own words in messages beside a text get some room of their own, also on older days of a longer period.
 - Changed: a stored text that holds another day's messages is not served and is written anew when you ask for its day
   (one to three requests for the day, one or two each for its week and month). This also happens once to each day text
-  from v0.34 and v0.35 that shares a summary with another day. Stores that build their texts the older way keep them.
+  from v0.34 and v0.35 that shares a summary with another day; a chat whose summaries cross every midnight gets its month
+  back after about 15 passes of the background worker. Stores that build their texts the older way keep them.

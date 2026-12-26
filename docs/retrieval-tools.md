@@ -770,17 +770,21 @@ Each message counts for one day: the day it was sent, if its host time can be tr
 minutes (300 seconds) after that day had ended, else the day it was stored. A time that Hermes carried over from an
 earlier message is not trusted, nor is one of a row that belongs to another conversation or to a session the reader
 does not reach. A copy, stored again later with the same chat, sending time, role, text and tool fields, has the day of
-the first row.
+the first row, unless it was stored again in the first five minutes after that day: then it counts for the new day.
+Two senders that are both known make two messages, not a message and its copy.
+A message sent at 23:59 and stored at 00:02 counts for the new day and is shown there with its own time, 23:59.
 A stored text and the summaries of a day hold only messages of that day. A summary that also holds others is not shown
 there: the day's own messages in it stand beside the text, and so does a message that was stored later. A copy is no
 news of the day it was stored again, and on its own day it is left out if the first row stands in that answer.
+`lcm_retrieve` still gets such a summary as a lead.
 Messages beside a text do not keep a week or month from its own text; they are named beside that, too.
 A text that turns out to hold another day's message (an older release wrote it, or a sending time was filled in later)
 is not served, and neither are its week and month: `rollup_miss` says `other_day`, the answer comes from the summaries,
-and the reader asks for a background build of that day, its week and its month. A store that builds its texts the older
-way keeps serving them, made of whole summaries.
+and the reader asks for a background build of that day, its week and its month. Until those are built, a long answer is
+made of days. A store that builds its texts the older way keeps serving them, made of whole summaries.
 Without the observed-time index, the reader uses the
-stored-time index once per session for the window, and leaves out no copy on the day it was sent.
+stored-time index once per session for the window, and finds no copies: one is listed beside its first row, and a copy
+of a 23:59 message that was first stored at 00:02 stands on both days.
 A `/new` carry-over without a predecessor link, raw rows absent from the store,
 and a failed write of a predecessor link can leave earlier content out of reach.
 `unknown_ranges` lists unvisited dates and dates whose event-time check could
@@ -791,7 +795,9 @@ A deadline during the stored-time pass reports `deadline` in `incomplete_reasons
 and dates already read but not yet event-checked read `uncertain`. A deadline
 during the event-time checks reports `uncertain` only.
 Set `LCM_EVENT_TIME_DATES=false` to check raw rows in the current conversation
-family by stored time without following predecessors.
+family by stored time without following predecessors. Then each message counts for the day it was stored, and texts and
+answers are made as before this rule, with whole shared summaries. If a day shares a summary with another one, a text
+made with the setting on is written anew once.
 Range endpoints are inclusive dates in the same days.
 When a range list has more than eight runs, it gives their count and the first
 and last dates.
@@ -809,11 +815,12 @@ or an uncovered message with `lcm_expand(store_id=...)`. Open omitted summary
 parts through their leads.
 `uncovered` names the messages that a section's text lacks: no summary covers them yet, they were stored late, or their
 summary also holds another day's. The newest section with such messages gives their words in `messages`, and so does
-each older one that lacks late messages or some from a shared summary. They stand in the order they were sent: a line with the
+each older one that lacks late messages or some from a shared summary. An older one with nothing but messages that no
+summary covers yet names up to three of them, with their count and the call that loads the others. They stand in the order they were sent: a line with the
 date and its time zone, then `#<store_id> HH:MM <role>: <text>`. Tool calls stand by
 name, tool outputs only as a count; open one with `lcm_expand(store_id=...)`.
-Up to a quarter of the free room is kept for the person's own words in them; else summaries and rollups keep their
-text, and the messages get the room that is left of the 20,000 characters. If they don't all fit, a few words of each
+Up to a quarter of the room is kept for the person's own words in them, so a long text can be shortened for them; else
+summaries and rollups keep their text, and the messages get the room that is left of the 20,000 characters. If they don't all fit, a few words of each
 stretch of the day (ended by a pause of 30 minutes or after 12 messages) come first as far as
 there is room, then the person's words, the answers, and more of each. A gap says
 how much it leaves out, a shortened message how many characters.
