@@ -449,6 +449,32 @@ def test_a_quota_stop_in_another_chat_only_delays(sweep, provider, later):
     assert sorted(asked) == all_asked and not prep._jobs
 
 
+@pytest.mark.parametrize("stops", [1, 2])
+@pytest.mark.parametrize("kind", ["leaf", "merge"])
+def test_the_chat_that_runs_into_the_quota_goes_on_too(sweep, provider, later, kind, stops):
+    """After the pause, without a turn. A second quota stop at the same summary ends its job."""
+    _, all_ready = _all_its_calls(sweep, provider)
+    engine, asked = sweep(leaves=64, **ON), []
+    quota = RuntimeError("synthetic limit")
+    quota.status_code = 429
+
+    def answer(prompt):
+        asked.append("merge" if "group " in prompt or "Earlier" in prompt else "leaf")
+        if asked[-1] == kind and 2 <= asked.count(kind) < 2 + stops:
+            raise quota
+        return SUMMARY
+
+    provider.result = answer
+    _turn_end(engine, _chat(engine, 0.6), tokens_now=35_000)
+    so_far = len(asked)
+    later()
+    assert len(asked) == so_far and leaf_prep._LEAF_PREP._jobs  # the pause lasts 1,800 seconds
+    for _ in range(3):
+        state = later(1801)
+    ready = (state["cached_leaves"], state["cached_merges"])
+    assert not leaf_prep._LEAF_PREP._jobs and (ready == all_ready if stops == 1 else ready < all_ready)
+
+
 def test_an_early_chat_does_not_give_way_to_a_job_that_waits_for_calls():
     prep = leaf_prep._LeafPrep()
     early, near = SimpleNamespace(early=True, interrupted=False), SimpleNamespace(early=False, again_at=0.0)
