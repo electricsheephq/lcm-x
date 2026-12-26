@@ -52,8 +52,8 @@ KNOWN = {  # step: what is known about it, how the fault looks, what the log say
                               lambda week: set("EF") <= set(_told(week)) and bool(set(_told(week)) & set("ABD"))
                               and "C" not in _told(week) and not _own_turns_missing(week),
                               lambda week: f"told for the 19th: {_told(week)}, copied: {week['branch']['copied']}, "
-                                           f"the summary of that day was ready: {week['after']['day ready']}, turns of the "
-                                           f"branch neither told nor counted as left out: {_own_turns_missing(week)}"),
+                                           f"the summary of that day was ready: {week['after']['day ready']}, "
+                                           f"{_what_is_missing(week)}"),
     "branch_dates": ("#3809, a named limit of v0.35.0: a copied answer shows the day of the branch as `stored`",
                      lambda week: set(_plumber_days(week)) == {(life.LAST, "2026-11-16"), (life.SIDE, "2026-11-19")} and not any(
                          hit.get("event_time") for hit in _plumber(week) if hit.get("session_id") == life.SIDE),
@@ -114,6 +114,14 @@ def _own_turns_missing(week: dict[str, Any]) -> int:
     told, own = json.dumps(answer), week["branch"]["said"]["F"]
     summarised = next((number for number in range(own) if life.talk("F", number)[0][:5] not in told), own)
     return max(0, own - summarised - left_out // 2)
+
+
+def _what_is_missing(week: dict[str, Any]) -> str:
+    """For whoever reads a red run: a loss, or only an answer that had no time to count."""
+    sections = week["after"]["answers"]["branch day"].get("sections") or []
+    if any("count" not in section["uncovered"] for section in sections if section.get("uncovered") is not None):
+        return "the answer gives no count of what it leaves out (no time to look?), so a lost turn can't be told from one left out"
+    return f"turns of the branch neither told nor counted as left out: {_own_turns_missing(week)}"
 
 
 def _plumber(week: dict[str, Any]) -> list[dict[str, Any]]:
@@ -397,6 +405,10 @@ def test_the_branch_steps_tell_right_from_wrong() -> None:
         # the last one was the newest message then, and 25 messages are left out: the first answer and all of the other turns
         assert branch_day_is_its_own(week("[E03] [F00] [F12]", said=13, left_out=left_out)) is whole
         assert fault(week("[A07] [E03] [F00] [F12]", said=13, left_out=left_out)) is whole
+    lost_turn, no_count = week("[E03] [F00] [F12]", said=13, left_out=23), week("[E03] [F00] [F12]", said=13, left_out=25)
+    del no_count["after"]["answers"]["branch day"]["sections"][0]["uncovered"]["count"]
+    assert "left out: 1" in _what_is_missing(lost_turn) and "no count" in _what_is_missing(no_count)
+    assert not branch_day_is_its_own(no_count) and not fault(no_count)
     stamped = week("[E03] [F00]", "2026-11-16", "2026-11-19", key="event_time")
     assert not branch_dates(stamped) and not KNOWN["branch_dates"][1](stamped)
     assert branch_keeps_the_older_talk(right) and branch_keeps_the_older_talk(wrong) and not branch_keeps_the_older_talk(lost)
