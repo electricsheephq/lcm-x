@@ -189,7 +189,7 @@ from .reconcile import _HERMES_PRUNED_TOOL_PLACEHOLDER, _QUOTED_MARKS_AS_FILES, 
 from .reconcile import _hermes_salvage_protected_positions
 from .reconcile import (
     _OOB_MESSAGE_BLOCK_MARKER, _commit_proof_identity_digest, _emitted_user_replay_digest,
-    _has_lossy_redacted_identity, _host_row_key, _merge_append_cut, _proof_user_identity,
+    _has_lossy_redacted_identity, _host_row_key, _merge_append_cut, _proof_user_identity, SessionRebound,
 )
 from . import compaction
 from .compaction import (
@@ -200,7 +200,7 @@ from . import leaf_prep, native_compaction
 from .compaction_request import CompactionRequest
 from .compress_run import CompressRun
 from .identity_anchor import (
-    IdentityAnchorMixin, _ROTATION_LINEAGE_UNRECORDED, _host_media_forms, _raw_remainder, _trip_key,
+    IdentityAnchorMixin, _ROTATION_LINEAGE_UNRECORDED, _host_media_shown, _raw_remainder, _trip_key,
 )
 from .host_uid import HostUidShadowMixin, _uid_recognition_pass, _valid_uid
 from .host_row_recovery import HostPersistenceReader, HostRowRecoveryMixin
@@ -226,6 +226,7 @@ from .message_content import (
     canonical_value,
     decode_canonical_content,
     normalize_content_value,
+    only_repaired,
     own_letters,
     stored_text_content_for_pattern_matching,
     text_content_for_pattern_matching,
@@ -3582,12 +3583,14 @@ class LCMEngine(
                         or active_engine._session_stateless or active_engine._thread_context_stateless()):
                     return
                 cached = getattr(active_engine, "_last_active_replay_source_identities", None)
+                as_read, _pairs = active_engine._with_send_times_as_stored(messages)  # #3774: `cached` holds the rows as read
                 if (active_engine._ingest_cursor <= 0 or active_engine._pending_reset_session_id
                         or active_engine._ingest_cursor_needs_reconcile or cached is None
-                        or len(messages) < len(cached) or any(  # a picture may stand there in its saved form by now
-                            was != now and ((was[0], was[2:]) != (now[0], now[2:]) or now[1] not in _host_media_forms(was[1]))
-                            for was, now in zip(cached, (active_engine._message_replay_identity(message, strip_carrier=False)
-                                                         for message in messages)))):
+                        or len(as_read) < len(cached) or any(  # a picture may stand there in its saved form by now
+                            was != now and ((was[0], was[2:]) != (now[0], now[2:])
+                                            or not _host_media_shown(was[1], now[1], message.get("timestamp")))
+                            for was, now, message in ((was, active_engine._message_replay_identity(message, strip_carrier=False), message)
+                                                      for was, message in zip(cached, as_read)))):
                     # Check under the lease: a reset/rebind may have won admission.
                     logger.debug("LCM stopped-turn ownership unproven; defer to completed-turn catch-up")
                     return
@@ -3809,6 +3812,7 @@ class LCMEngine(
                     messages,
                     conversation_id=self._conversation_id,
                 )
+                messages, host_pairs = self._with_send_times_as_stored(messages, host_pairs)
                 self._ingest_messages(messages, **({"host_pairs": host_pairs} if host_pairs else {}))
                 self._record_ingest_success()
                 note_companion_hint(self._store)
@@ -6904,6 +6908,7 @@ class LCMEngine(
         with self._attribution_span("classifier"):
             replaced = getattr(self, "_replaced_list_proof", None)
             proof = getattr(self, "_compress_commit_proof", None) or replaced
+            given = self._as_compress_read_it(messages, proof)
             reason = next((reason for reason, gate in (
                 ("no_proof", lambda: proof),
                 ("session_mismatch", lambda: proof.get("session_id") == session_id),
@@ -6912,7 +6917,7 @@ class LCMEngine(
                 ("input_unavailable", lambda: proof.get("input") is not None),
                 ("length_mismatch", lambda: len(messages) == len(proof["input"])),
                 ("identity_mismatch", lambda: [self._proof_replay_identity(m, strip_carrier=False)
-                                              for m in messages] == proof["input"]),
+                                              for m in given] == proof["input"]),
                 ("occurrence_mismatch", lambda: proof is not replaced or not newest_row_exchanged()),
                 # Last, because it reads the store: the replaced list is stored only where compress() stored it.
                 ("binding_mismatch", lambda: proof is not replaced or replaced_binding_matches()),
@@ -6925,7 +6930,7 @@ class LCMEngine(
             # finalize: the end may be a real exit after a cancelled commit, and
             # the compression start rebinds this session's own frontier (C3).
             self._persist_ingest_sidecars(
-                session_id, self._conversation_id, self._session_platform, messages,
+                session_id, self._conversation_id, self._session_platform, given,
                 busy_timeout=_SESSION_END_BUSY_TIMEOUT_MS,
             )
             self._frontier_holder().mark_end_consumed(proof)  # one-shot; a second identical end re-ingests
@@ -6980,6 +6985,7 @@ class LCMEngine(
                     # consume session-end replay proof; ordinary ingest never
                     # does, so a host-supplied history cannot skip a fresh delta.
                     self._session_end_flush_active = True
+                    messages, host_pairs = self._with_send_times_as_stored(messages, host_pairs)
                     with self._attribution_span("ingest"):
                         self._ingest_messages(
                             messages,
@@ -7419,10 +7425,11 @@ class LCMEngine(
                 if self._maybe_reclassify_current_session_as_auxiliary_before_message_ingest():
                     self._remember_lcm_bypass_message_prefix(self._bypass_lcm_session_id(), messages)
                 elif not (self._session_ignored or self._session_stateless or self._thread_context_stateless()):
-                    self._ingest_messages(messages, **host_view)
+                    messages, host_pairs = self._with_send_times_as_stored(messages, host_view.get("host_pairs", ()))
+                    self._ingest_messages(messages, **({"host_pairs": host_pairs} if host_pairs else {}))
                     self._record_ingest_success()
                     self._clear_foreground_rebind_candidate_if_bound_session_confirmed()
-            except StoreOwnerRefused as exc:
+            except (StoreOwnerRefused, SessionRebound) as exc:
                 return json.dumps({"error": str(exc)})
             except Exception as e:
                 self._record_ingest_failure("tool-call ingest", e)
@@ -11056,10 +11063,12 @@ class LCMEngine(
         if prepared is not None:
             prepared.update(protected=protected_messages, replay=replay_messages)
 
+        # #3774: the sender was noted for the host's own row, with its send time.
+        sent = {id(copy): raw for raw, copy in host_pairs if not only_repaired(raw, copy)}
         store_ids = self._store_ingest_rows(
             messages_to_store_with_index=messages_to_store_with_index,
             protected_messages=protected_messages,
-            sender_originals=[(idx, messages[idx]) for idx, _msg in messages_to_store_with_index],
+            sender_originals=[(idx, sent.get(id(messages[idx]), messages[idx])) for idx, _msg in messages_to_store_with_index],
             sender_excluded=anchor_remainders,
             after_commit=after_commit,
             view_only=(prepared or {}).get("view_only"),

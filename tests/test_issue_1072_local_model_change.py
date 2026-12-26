@@ -163,6 +163,8 @@ def test_the_status_line_counts_until_the_index_answers(store, monkeypatch):
                                  "lcm_recall finds messages by their words only"]
     with sqlite3.connect(store._store.db_path) as conn:
         conn.execute("UPDATE metadata SET value = ? WHERE key = ?", (value, key))
+        conn.execute("DELETE FROM lcm_chunk_meta WHERE store_id = (SELECT MIN(store_id) FROM lcm_chunk_meta)")  # its range goes too
+    assert index_line(store)[0].endswith("lcm_recall finds messages by their words only")
     monkeypatch.setattr(tools, "_recall_catchup_reason", lambda *_args: "chunk semantic index catching up (coverage not certified; x)")
     assert index_line(store)[0].endswith("lcm_recall finds messages by their words only")
 

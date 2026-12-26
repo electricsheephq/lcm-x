@@ -50,7 +50,7 @@ from .recognition_matching import (
 from .config import identity_anchor_enabled, uid_recognition_enabled
 from .fresh_tail import tool_group_safe_end
 from .message_analysis import _tool_call_id
-from .message_content import canonical_value, normalize_content_value, text_content_for_pattern_matching
+from .message_content import canonical_value, host_send_time, normalize_content_value, text_content_for_pattern_matching
 from .store import _normalize_observed_at
 from .tokens import count_messages_tokens
 
@@ -134,7 +134,18 @@ def _host_names_every_file(parts) -> bool:
     return files == named
 
 
-def _host_media_forms(content: str) -> list:
+def _without_send_time(text: str, timestamp) -> str:
+    """A user's text without the send time that Hermes can put in front of it (``gateway.message_timestamps``, #3774)."""
+    shown = host_send_time(timestamp) if timestamp is not None and text.startswith("[") else ""
+    return text[len(shown):] if shown and text.startswith(shown) else text
+
+
+def _host_media_shown(stored: str, shown: str, timestamp) -> bool:
+    """``shown`` is a saved text of the picture or sound message ``stored``, each with its send time in front or without."""
+    return _without_send_time(shown, timestamp) in _host_media_forms(stored, timestamp)
+
+
+def _host_media_forms(content: str, timestamp=None) -> list:
     """The other forms in which Hermes hands over the user message stored as ``content``, [] if it holds no picture and no
     sound, or one that no path names. Everybody's: its saved text. Hermes Desktop's: at the end of the turn it writes
     ``@image:<path>`` for each ``[Image attached at: <path>]`` (``_build_persist_user_message``), pictures kept, and saves
@@ -150,6 +161,9 @@ def _host_media_forms(content: str) -> list:
         return []
     if not _host_names_every_file(parts):
         return []
+    if timestamp is not None:  # the forms are without the send time
+        parts = [{**part, "text": _without_send_time(str(part.get("text", "")), timestamp)} if part.get("type") == "text" else part
+                 for part in parts]
     forms = [_host_saved_text(parts)]
     text = str(parts[0].get("text", "")) if kinds[0] == "text" and all(kind in _IMAGE_PARTS for kind in kinds[1:]) else ""
     asked, hints = _host_file_hints(text)
@@ -177,14 +191,15 @@ def _host_media_cut(form):
     return cut.strip() or form if isinstance(cut, str) else form
 
 
-def _host_media_grown(stored: str, shown: str) -> bool:
+def _host_media_grown(stored: str, shown: str, timestamp=None) -> bool:
     """``shown`` is the picture or sound message ``stored`` with text parts more at its end: Hermes adds there what a memory
     or a plugin says for this turn (``_append_multimodal_context``). To plain text it adds that in a field LCM never stores.
     In the saved text such a part follows the last mark on the next line. A blank line anywhere behind the mark can mean that
     Hermes joined another message of the person to this one: that is new and gets a row."""
-    forms = _host_media_forms(stored)
+    forms = _host_media_forms(stored, timestamp)
     if not forms:
         return False
+    shown = _without_send_time(shown, timestamp)
     if not shown.startswith("[{"):
         return any(isinstance(form, str) and form.endswith("]") and shown.startswith(form + "\n")
                    and shown[len(form) + 1:].strip() and "\n\n" not in shown[len(form):] for form in forms)
@@ -1664,15 +1679,16 @@ class IdentityAnchorMixin:
 
         # In parts also uncut: Hermes adds its task list as one part more, and joins no message of the person to parts.
         raw = normalize_content_value(message.get("content")) or ""
-        views = {identity[1], raw} if raw.startswith("[{") else {identity[1]}
+        views, sent = {identity[1], raw} if raw.startswith("[{") else {identity[1]}, message.get("timestamp")
+        asked = _proof_user_identity((identity[0], _without_send_time(identity[1], sent), *identity[2:]))
         kept = {"role": "user", "content": redact_sensitive_value(message.get("content"), self._config)}
         for row, forms in rows:
             if row.get("role") != "user" or int(row["store_id"]) in consumed:
                 continue
             shown = {_proof_user_identity(self._message_replay_identity({"role": "user", "content": text}, strip_carrier=False))
-                     for stored in forms for form in _host_media_forms(stored[1]) for text in (form, _host_media_cut(form))}
-            if ((_proof_user_identity(identity) in shown or not message.get("_merged_turn_prefix") and any(
-                    _host_media_grown(stored[1], view) for stored in forms for view in views))
+                     for stored in forms for form in _host_media_forms(stored[1], sent) for text in (form, _host_media_cut(form))}
+            if ((asked in shown or not message.get("_merged_turn_prefix") and any(
+                    _host_media_grown(stored[1], view, sent) for stored in forms for view in views))
                     and self._identity_anchor_same_uid(message, row)):
                 found = self._message_replay_identity(kept, stored_row=True)
                 looked_for = self._message_replay_identity(message, strip_carrier=False)

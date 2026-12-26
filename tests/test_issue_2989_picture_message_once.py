@@ -13,7 +13,7 @@ from types import ModuleType
 import pytest
 from agent.context_engine import ContextEngine
 
-from hermes_lcm import escalation, host_uid_emit, reconcile
+from hermes_lcm import escalation, host_uid_emit, message_content, reconcile
 from hermes_lcm.compaction import CompactionMixin
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
@@ -459,7 +459,7 @@ def _older(monkeypatch):
         older.setattr(IdentityAnchorMixin, "_identity_anchor_media_row", lambda *args: None)
         payload = CompactionMixin._compress_commit_proof_payload
         older.setattr(CompactionMixin, "_compress_commit_proof_payload",
-                      lambda self, *args: {k: v for k, v in payload(self, *args).items() if k != "quoted_marks"})
+                      lambda self, *args, **more: {k: v for k, v in payload(self, *args, **more).items() if k != "quoted_marks"})
         yield
 
 
@@ -584,6 +584,62 @@ def test_a_stopped_turn_behind_a_picture_is_stored(tmp_path, monkeypatch, shown)
         stopped = [row(5, "read the note"), row(6, "reading", "assistant"), row(7, "Operation interrupted", "assistant")]
         engine.on_turn_complete([*OPENING, row(3, form), ANSWER, *stopped], interrupted=True)
         assert stored(engine)[4:] == ([] if shown == "another picture" else [m["content"] for m in stopped])
+
+
+@pytest.fixture
+def send_times(monkeypatch):
+    """A Hermes that shows the send time in front of a person's text (``gateway.message_timestamps``, off by default)."""
+    stamps, clock = ModuleType("gateway.message_timestamps"), ModuleType("hermes_time")
+    stamps.format_message_timestamp, clock.get_timezone = lambda at, tz=None: f"[time {at:.0f}]", lambda: None
+    monkeypatch.setitem(sys.modules, stamps.__name__, stamps)
+    monkeypatch.setitem(sys.modules, clock.__name__, clock)
+    monkeypatch.setattr(message_content, "_host_time", None)  # looked up once per process
+
+
+def timed(message):
+    """The person's message with its time in front, in a text and in the first part of one with a picture."""
+    shown, content = f"[time {message['timestamp']:.0f}] ", message["content"]
+    if isinstance(content, str):
+        return {**message, "content": shown + content}
+    return {**message, "content": [{**content[0], "text": shown + content[0]["text"]}, *content[1:]]}
+
+
+@pytest.mark.parametrize("before", [False, True], ids=["stored without", "stored with"])
+@pytest.mark.parametrize("later", [False, True], ids=["shown without", "shown with"])
+def test_a_picture_keeps_its_one_row_with_and_without_its_send_time(tmp_path, send_times, before, later):
+    sent, shown = row(3, asked("look", 1)), row(3, saved("look", 1))
+    with opened(tmp_path) as engine:
+        turn(engine, OPENING, timed(sent) if before else sent, ANSWER)
+        turn(engine, OPENING, timed(shown) if later else shown, ANSWER, row(5, "and now?"), row(6, "a dog", "assistant"))
+    with opened(tmp_path) as engine:
+        messages = turn(engine, OPENING, timed(shown) if later else shown, ANSWER, row(5, "and now?"), row(6, "a dog", "assistant"), row(7, "bye"))
+        ids = engine._get_store_id_map_for_messages(messages)
+        assert len(stored(engine)) == 7 and [ids.get(id(m)) for m in messages] == [1, 2, 3, 4, 5, 6, 7]
+        other = timed(row(8, saved("look", 2)))
+        turn(engine, messages, row(8, "yes", "assistant"), other)
+        assert sum("/m/2.png" in text for text in stored(engine)) == 1
+
+
+@pytest.mark.parametrize("picture_form, times", [("parts", "on"), *[(form, times) for form in ("saved text", "another picture")
+                                                                    for times in ("on", "turned on", "turned off")]])
+def test_a_stopped_turn_behind_a_picture_and_a_row_stored_in_another_form(tmp_path, monkeypatch, send_times, times, picture_form):
+    """The first message is stored with a line break at its end that Hermes takes off (#3774), the second as parts. In front of
+    both the send time is there before the stop, after it, or both times. Hermes never puts it into parts afterwards."""
+    monkeypatch.setattr(ContextEngine, "on_turn_complete", lambda *a, **k: None, raising=False)
+    first, second = row(1, "hello\n"), row(3, asked("look", 1))
+    form = {"parts": asked("look", 1), "saved text": saved("look", 1), "another picture": saved("look", 2)}[picture_form]
+    was = timed if times != "turned on" else dict
+    now = timed if times != "turned off" else dict
+    stopped = [row(5, "read the note"), row(6, "reading", "assistant"), row(7, "Operation interrupted", "assistant")]
+    with opened(tmp_path) as engine:
+        turn(engine, [was(first), OPENING[1], was(second), ANSWER])
+        shown = [now(row(1, "hello")), OPENING[1], now(row(3, form)), ANSWER, now(stopped[0]), *stopped[1:]]
+        engine.on_turn_complete(deepcopy(shown), interrupted=True)
+        added = stored(engine)[4:]
+        assert [text.split("] ")[-1] for text in added] == ([] if picture_form == "another picture" else [m["content"] for m in stopped])
+        if picture_form != "another picture":
+            engine.ingest(deepcopy([*shown, now(row(8, "next"))]))
+            assert len(stored(engine)) == 8
 
 
 def test_two_pictures_with_the_same_words_stay_two(tmp_path):
