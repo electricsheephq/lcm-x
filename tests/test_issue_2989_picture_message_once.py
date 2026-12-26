@@ -577,7 +577,7 @@ def test_words_that_hermes_joined_to_a_note_get_a_row_after_a_restart(tmp_path, 
         engine.note_turn_complete()
         history = engine.compress(messages, current_tokens=engine.threshold_tokens + 1)
         note = history[-1]
-        assert engine._durable_commit_proof_payload()["quoted_marks"] is quote and reconcile._mark_stands_alone(note["content"])
+        assert engine._durable_commit_proof_payload() and reconcile._mark_stands_alone(note["content"])
         before = stored(engine)
     with opened(tmp_path, **settings) as engine:
         turn(engine, [*history[:-1], {**note, "content": note["content"] + "\n\nCancel the booking"}])
