@@ -415,8 +415,8 @@ def test_a_summary_in_front_of_messages_that_the_list_still_shows(tmp_path, monk
 @pytest.mark.parametrize("mode", ["shadow", "off"])
 @pytest.mark.usefixtures("no_look_past_late_messages")
 def test_chat_that_stays_stuck_says_so(tmp_path, monkeypatch, summaries, lines, mode):  # noqa: F811
-    """Without the look past a late message this form is stuck: the first pass summarises messages that the list still shows, and after it the second
-    choice could not be stored either. No call is paid for it, and the status names the chat as stuck."""
+    """Without the look past a late message this form is stuck: the first pass summarises messages that the list still shows,
+    and after it the second choice could not be stored either. No call is paid for it, and the status names the chat as stuck."""
     monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
     monkeypatch.setattr(store_complete, "_SCAN_LIMIT", 12)
     engine, head, waiting, _late = _chat(tmp_path, turns=24)

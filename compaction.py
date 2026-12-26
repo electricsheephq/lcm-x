@@ -3650,9 +3650,9 @@ class CompactionMixin:
                 late.update(range(call, i + 1))
             rest = [i for i in range(len(working)) if i not in late]
             # Nearly all late: an ordinary chat with a message near its end that no row holds, and nothing to find.
-            # Our own block, joined to a late question, is not set aside: it would stand in the list twice.
-            if 0 < len(late) <= 4 * (last + 1 - head[1] - len(late)) and not any(
-                    self._verified_lcm_summary_prefix(normalize_content_value(working[i].get("content")) or "")[1] for i in late):
+            # Our own block, joined to a late question, is not set aside if it shows all summaries: it would stand there twice.
+            if (0 < len(late) <= 4 * (last + 1 - head[1] - len(late))
+                    and all(self._shown_coverage_end([working[i]]) < frontier for i in late)):
                 again = self._committed_replay_drops([working[i] for i in rest], start, uid_first=uid_first,
                                                      exclude_store_ids=exclude_store_ids, tries=tries - 1)
                 # Words behind a payload marker: the message counts as the payload's row, and they would go unread (#3191).

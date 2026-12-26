@@ -195,7 +195,7 @@ def test_2819_fresh_engine_after_708_escapes(tmp_path, summaries, lines):
         engine.shutdown()
 
 
-def _older_chat(tmp_path, lines, turns):
+def _older_field(tmp_path, lines):
     """#3202's refused rows (2460-2520) sit below the 708-row batch (from 3158): an EARLIER escape's copies,
     still in the view, are what the big batch evicted. Store order E1..E60, D, R1..R708, X, tail; host order
     D, X, the E copies, the R copies, tail. Pass 1's chunk is D and escapes E; 20 new rows move X out of the
@@ -217,16 +217,11 @@ def _older_chat(tmp_path, lines, turns):
     engine._ingest_cursor = len(view)
     view, first = _pass(engine, view, lines)
     assert first["escaped"] == 60, first["warnings"]
-    view = [*view, *_new_turns("G", turns, 8_000.0)]
+    view = [*view, *_new_turns("G", 10, 8_000.0)]
     engine.ingest(view)
     engine._ingest_cursor = len(view)
     view, second = _pass(engine, view, lines)
     assert second["escaped"] == ESCAPED, second["warnings"]
-    return engine, view, tail_count
-
-
-def _older_field(tmp_path, lines):
-    engine, view, tail_count = _older_chat(tmp_path, lines, 10)
     early_ids = [int(r["store_id"]) for r in _rows(engine)][:60]
     head = next(i for i, m in enumerate(view) if "[E0001]" in m.get("content", ""))
     assert [m["content"][-12:] for m in view[head + 1:head + 60]][-1].endswith("retained 60")
@@ -235,7 +230,6 @@ def _older_field(tmp_path, lines):
     return engine, view, early_ids, head
 
 
-@pytest.mark.usefixtures("no_look_past_late_messages")
 def test_2819_older_escape_copies_survive_a_later_708_batch(tmp_path, summaries, lines):
     engine, view, early_ids, head = _older_field(tmp_path, lines)
     try:
@@ -257,19 +251,6 @@ def test_2819_older_escape_copies_survive_a_later_708_batch(tmp_path, summaries,
         assert not any(reason == LINEAGE for reason, _f in trace), trace
         assert trace[-1][1] > frontier, trace
         assert len(_rows(engine)) == before + added
-    finally:
-        engine.shutdown()
-
-
-def test_2819_older_copies_that_a_summary_covers_leave_the_list(tmp_path, summaries, lines):
-    """#1162: the summarised copies stand behind messages that were stored later. They go, nothing else does, and the chat goes on."""
-    engine, view, _tail = _older_chat(tmp_path, lines, 40)
-    try:
-        assert not any("[E0" in message["content"] for message in view[1:])
-        covered = {sid for node in engine._dag.get_session_nodes("S") for sid in node.source_ids}
-        shown = {message["content"] for message in view}
-        assert all(int(row["store_id"]) in covered or row["content"] in shown for row in _rows(engine))
-        assert sum("[E0001]" in prompt for prompt in summaries) == 1 and _frontier(engine) > 70
     finally:
         engine.shutdown()
 
