@@ -855,11 +855,12 @@ def _find_late_copies(conn, day, late, listed, family, conversation_id, own, sto
 
     A copy has the same chat, trusted sending time, role, text and tool fields as an earlier row that stands in the
     answer for this day, or that another day of this chat has: then it belongs to that day, as the earlier row does.
-    Two known senders make two messages, and a time carried over from an earlier message proves nothing.
+    Two known senders make two messages, a row without one belongs to the first of them, and a time carried over from an
+    earlier message proves nothing.
     Without the index of sending times, or when half of the time left is not enough, nothing counts as a copy.
     """
     shown = listed.union(day.sources.covered_ids, (pair[0] for pair in (*day.sources.mixed, *day.raw.uncovered)))
-    first, messages = {}, {}
+    alike, copies = {}, set()
     lo, hi = day.start.timestamp(), day.end.timestamp()
     try:
         for store_id, session, sender, stored, sent, *fields in conn.execute(
@@ -874,14 +875,19 @@ def _find_late_copies(conn, day, late, listed, family, conversation_id, own, sto
                 return set()
             if store_id in shown or not lo <= message_moment(stored, sent, own.calendar) < hi and (
                     session in family or store_id in day_sources(conn, family, stored, stored + 1, cap=_DAY_SAMPLE).covered_ids):
-                message = fields[0], content_hash(*fields[1:])
-                first.setdefault(message, []).append((store_id, sender))
-                if store_id in late:
-                    messages[store_id] = message, sender
+                alike.setdefault((fields[0], content_hash(*fields[1:])), []).append((store_id, sender))
     except (_RecentQueryDeadline, sqlite3.Error):
         return set()
-    return {store_id for store_id, (message, sender) in messages.items() if any(
-        earlier < store_id and (None in (sender, other) or sender == other) for earlier, other in first[message])}
+    for rows in alike.values():
+        senders = []
+        for store_id, sender in sorted(rows):
+            same = next((n for n, other in enumerate(senders) if None in (sender, other) or sender == other), None)
+            if same is None:
+                senders.append(sender)
+            else:
+                copies.add(store_id)
+                senders[same] = senders[same] or sender
+    return copies & late
 
 
 def _uncovered(days, *, stored=False):

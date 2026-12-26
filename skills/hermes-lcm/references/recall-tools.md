@@ -193,7 +193,8 @@ minutes (300 seconds) after that day had ended, else the day it was stored. A ti
 earlier message is not trusted, nor is one of a row that belongs to another conversation or to a session the reader
 does not reach. A copy, stored again later with the same chat, sending time, role, text and tool fields, has the day of
 the first row, unless it was stored again in the first five minutes after that day: then it counts for the new day.
-Two senders that are both known make two messages, not a message and its copy.
+Two senders that are both known make two messages, not a message and its copy; a first row without a sender counts as
+the first row of one of them only.
 A message sent at 23:59 and stored at 00:02 counts for the new day and is shown there with its own time, 23:59.
 A stored text and the summaries of a day hold only messages of that day. A summary that also holds others is not shown
 there: the day's own messages in it stand beside the text, and so does a message that was stored later. A copy is no
@@ -208,8 +209,9 @@ Without the observed-time index, the reader uses the
 stored-time index once per session for the window, and finds no copies: one is listed beside its first row, and a copy
 of a 23:59 message that was first stored at 00:02 stands on both days. Setting `LCM_EVENT_TIME_DATES`
 to `false` limits the reader to stored-time checks in the conversation family: each message counts for the day it was
-stored, and texts and answers are made as before this rule, with whole shared summaries. If a day shares a summary with
-another one, a text made with the setting on is written anew once.
+stored, and texts and answers are made as before this rule: a summary is shown whole on each day it touches, and a day's
+text is made of all its summaries whole unless its own messages in the shared ones fit. So a text can hold another day's
+news. A text made with the setting on is written anew once if it takes a summary apart or leaves one out.
 A `/new` carry-over without a predecessor link, raw rows absent from the store,
 and a failed write of a predecessor link can leave earlier content out of reach.
 `unknown_ranges` identifies unvisited dates and dates whose event-time check

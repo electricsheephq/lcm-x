@@ -47,7 +47,7 @@ _AGGREGATE_SECOND_FORM_TOKENS = 4_000
 # A period's own text up to this size is stored without a call, as a small first-level source is (#605).
 _OWN_TEXT_MAX_TOKENS = 512
 # The second request of a day that has nothing but messages from shared summaries gives them cut to this size.
-_CUT_DAY_TOKENS = 3_800  # With its headings a second request stays below 4,000.
+_CUT_DAY_TOKENS = 4_000
 # A complete answer up to this size is stored even if it is not shorter than what the model was given.
 _ACCEPTED_ANSWER_TOKENS = 5_000
 _FRONTIER_WORK_LIMIT = 4_096
@@ -688,14 +688,15 @@ def _first_day_input(connection, config, scope, day, cap, calendar):
     return sorted(source[0] for source in sources), fingerprint, text, sources
 
 
-def _mark(fingerprint, sources, nodes):
+def _mark(fingerprint, sources, nodes, late=False):
     """The fingerprint of a day's text; it also names the messages taken from summaries that hold other days' as well.
 
-    A text that names no summary at all was made of cut messages of all of those.
+    A text that names no summary at all was made of cut messages of all of those. ``late``: a summary with nothing but
+    other days' messages was stored on the day, too, which a text made with ``event_time_dates`` off would hold.
     """
     shared = [[node, list(own)] for node, *_, own in sources if own]
     own = sorted(part for part in shared if part[0] in nodes or not nodes)
-    return f"{fingerprint}:{_stable_hash(own)[:16]}" if shared else fingerprint
+    return f"{fingerprint}:{_stable_hash(own)[:16]}" if shared or late else fingerprint
 
 
 def day_text_messages(connection, config, scope, day, rollup_id, mark, calendar, leaves=()):
@@ -715,7 +716,8 @@ def day_text_messages(connection, config, scope, day, rollup_id, mark, calendar,
     def held(sources):
         messages = frozenset(message for node, *_, own in sources if node in nodes for message in own)
         if nodes <= {source[0] for source in sources} and (
-                mark == _mark(plain, sources, nodes) or mark == plain and nodes and not messages):
+                mark in (_mark(plain, sources, nodes), _mark(plain, sources, nodes, True))
+                or mark == plain and nodes and not messages):
             return messages
 
     if leaves and (messages := held(leaves)) is not None:
@@ -807,19 +809,22 @@ def _own_day_text(dag, config, scope, sources, hermes_home, limit):
                 if not config.event_time_dates:
                     parts[node] = f"[Summary node {node}]\n{header}\n{body}"
                 continue
-            size = count_tokens(body)
+            top = f"[Summary node {node}]\n{header.partition('; whole ')[0]}\n"
+            heading = count_tokens(top + "\n\n") if limit < config.leaf_chunk_tokens else 0  # Counts in a second request.
+            size = count_tokens(body) + heading
             if not config.event_time_dates and (clipped or size > room):
                 return "", set(), None
             while not parts and size > limit and len(messages) > 1:  # The cut leaves 3,000 characters of each message.
-                messages, clipped = messages[::2], True
-                size = count_tokens(body := serialize(messages)[0])
+                # Every second pair goes, so that both sides stay.
+                messages, clipped = [m for n, m in enumerate(messages) if n % 4 < 2] if len(messages) > 2 else messages[:1], True
+                size = count_tokens(body := serialize(messages)[0]) + heading
             if parts and (clipped or size > room):
                 whole = False
                 continue
             room = -1 if clipped else room - size  # Beside cut messages stands nothing else.
             whole = whole and not clipped
             held |= set() if clipped else {node}
-            parts[node] = f"[Summary node {node}]\n{header.partition('; whole ')[0]}\n{body}"
+            parts[node] = top + body
     texts = [parts[node] for node, *_ in sources if node in parts]
     return "\n\n".join(texts), held, "\n\n".join(reversed(texts)) if whole else None
 
@@ -909,11 +914,13 @@ def build_day(
             store.park_refused(token, _PARK_REASON, park_key)
             return None
         stored, stored_ids = fingerprint, source_ids
-        if config.event_time_dates and any(own for *_, own in first_sources):
+        late = config.event_time_dates and first_sources and len(source_ids) < len(_read_first(dag, lambda connection: (
+            _first_day_sources(connection, replace(config, event_time_dates=False), scope, day, cap, calendar=store.calendar))) or ())
+        if config.event_time_dates and (late or any(own for *_, own in first_sources)):
             # A text stays with the summaries that it was made of, unless one changed or it holds other messages now.
             stored_ids = [node for node, in store.connection.execute(
                 "SELECT node_id FROM lcm_rollup_sources WHERE rollup_id = ?", (token.rollup_id,))]
-            stored = _mark(fingerprint, first_sources, stored_ids)
+            stored = _mark(fingerprint, first_sources, stored_ids, late)
         if attempt_cutoff is not None and (restored := _restore_unchanged_rollup(
             store, token, stored_ids, stored, max_tokens=max_tokens, **publication,
         )) is not False:
@@ -956,12 +963,15 @@ def build_day(
                     logger.info("LCM rollup day %s: no text from its own messages (%s), using less of them", day, exc)
                     text = alone
                     if config.event_time_dates:
-                        text, held, _ = own_input(whole or first_sources, min(_CUT_DAY_TOKENS, config.leaf_chunk_tokens))
+                        text, held, _ = own_input(
+                            whole or first_sources, min(_CUT_DAY_TOKENS, config.leaf_chunk_tokens) - count_tokens(heading))
             if not text:
                 store.defer_incomplete(token, f"incomplete: own messages of {day} not readable")
                 return None
             if config.event_time_dates:
                 source_ids, fingerprint = sorted(held), _mark(fingerprint, first_sources, held)
+        elif late:
+            fingerprint = _mark(fingerprint, first_sources, source_ids, late)
         if summary is None:
             summary, token_count = summarize_day(text)
         published = store.mark_ready(token, summary, token_count, source_ids, fingerprint, **publication)

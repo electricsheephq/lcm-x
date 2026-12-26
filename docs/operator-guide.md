@@ -1330,11 +1330,11 @@ shortened, and secrets are redacted if you switched that on.
 Such a summary is left out, and `lcm_recent` names the day's own messages in it beside the text, if:
 
 - Its messages do not fit beside the rest of the day into `LCM_LEAF_CHUNK_TOKENS`, the newest summary first. If the day
-  has nothing else to tell, long ones are cut to that length instead, and if that is not enough, every second one is left
-  out until they fit.
+  has nothing else to tell, long ones are cut to that length instead, and if that is not enough, every second pair of
+  messages is left out until they fit.
 - The request with the day's own messages brings no usable answer. LCM-X makes one such request, to the first available
   model only, and then asks from the day's whole summaries in the same build, or, if it has none, from so many of its
-  messages as have at most 4,000 tokens. So a fallback model normally gets those.
+  messages as have at most 4,000 tokens with their headings. So a fallback model normally gets those.
   While the first model is paused after failures, the next one gets that one request with the messages.
 - A long tool result in it has lost its saved file.
 
@@ -1346,8 +1346,10 @@ is written anew once, too. A chat whose summaries cross every midnight loses the
 30 such days took 15 passes of the background worker and 30 requests, and until then the answer for the month held 10 of
 the 30 days and named the others in `more_days`.
 
-With `LCM_EVENT_TIME_DATES=false` none of this applies: a summary whose messages do not fit stays in the text whole, and
-the text of a day with such a summary is written anew once, when asked for, if it was made with the setting on.
+With `LCM_EVENT_TIME_DATES=false` a message counts for the day it was stored. A day's own messages still stand in for
+a shared summary, but only if all of them fit; else its text is made of all its summaries whole, and can hold another
+day's news. A text made with the setting on that takes a summary apart or leaves one out is written anew once, when its
+day is asked for.
 
 A day that shares a first-level summary with another day and has at most 512 tokens with
 its own messages is stored in its own words, without a model call, unless a tool result,

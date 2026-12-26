@@ -539,6 +539,26 @@ def test_with_the_switch_off_no_message_is_missing(world, monkeypatch, built_wit
         assert read(world.engine, label(MONDAY))[1]["sections"][0]["kind"] == "rollup" and asked == []
 
 
+def test_with_the_switch_off_a_text_without_the_late_ones_is_wrong(world, monkeypatch):
+    """Tuesday has a summary with nothing but Monday's messages. With the switch on Tuesday's text says nothing of them."""
+    world.leaf(world.say(MONDAY + NINE, "Book the table for four."), text="A table for four.")
+    world.leaf(world.say(TUESDAY + NINE, "Make it six.", SENT), world.say(TUESDAY + NINE, "Cancel the taxi.", SENT), text="Six, no taxi.")
+    world.leaf(world.say(TUESDAY + timedelta(hours=10), "It is warm."), text="It is warm.")
+    world.build(MONDAY, TUESDAY, week=True, month=True)
+    world.requests.clear()
+    asked = []
+    world.engine._schedule_rollup_maintenance = lambda scope, seed=(): asked.append(seed)
+    assert "Six, no taxi." not in world.day(TUESDAY) and "Make it six." in world.day(MONDAY)
+    world.maintain(MONDAY, TUESDAY, monkeypatch=monkeypatch)
+    assert asked == [] and world.requests == []  # With the switch on it is right, and stays.
+    world.engine._config.event_time_dates = False
+    for _ in range(2):
+        assert "Six, no taxi." in world.day(TUESDAY) and "Six, no taxi." in world.text(WEEK)
+        world.maintain(MONDAY, TUESDAY, monkeypatch=monkeypatch)
+    asked.clear()
+    assert read(world.engine, WEEK)[1]["sections"][0]["kind"] == "rollup" and asked == []
+
+
 @pytest.mark.parametrize("why", ["fits", "unknown-size", "many-behind-a-summary", "long-summary", "no-file"])
 def test_with_the_switch_off_a_day_is_built_as_before(world, monkeypatch, why):
     """Its own messages in place of a shared summary, or all summaries whole."""
@@ -567,6 +587,16 @@ def test_the_same_word_of_two_people_is_no_copy(world, senders, two):
         conn.executemany("UPDATE messages SET sender_id = ?, sender_source = 'host' WHERE store_id = ?", list(zip(senders, rows)))
     monday, = world.parts(MONDAY)
     assert monday["uncovered"]["store_ids"] == (rows[::-1] if two else rows[:1])
+
+
+@pytest.mark.parametrize("senders, copies", [((None, "anna", "ben"), [1]), ((None, "anna", "anna"), [1, 2]), ((None, "anna", "ben", "anna"), [1, 3]),
+                                             (("anna", None, "ben"), [1])], ids=["two-people", "one", "two-and-a-copy", "copy-unknown"])
+def test_a_row_without_a_sender_is_the_first_of_one_message_only(world, senders, copies):
+    rows = [world.say(day + NINE, "Yes.", MONDAY + NINE) for day in (MONDAY, *[THURSDAY] * (len(senders) - 1))]
+    with world.engine._store.connection as conn:
+        conn.executemany("UPDATE messages SET sender_id = ?, sender_source = 'host' WHERE store_id = ?", list(zip(senders, rows)))
+    monday, = world.parts(MONDAY)
+    assert monday["uncovered"]["store_ids"] == [row for n, row in enumerate(rows) if n not in copies][::-1]
 
 
 def test_a_carried_time_proves_no_copy(world):
@@ -627,6 +657,40 @@ def test_a_request_with_cut_messages_is_really_small(world, limit, first):
     assert len(sizes) == 2 and 1000 < sizes[1] <= 4000 and sizes[0] <= (first or 20_000) + 200
     tuesday, = world.parts(TUESDAY)
     assert tuesday["content"].endswith("Some notes.") and tuesday["uncovered"]["count"] == 41
+
+
+def refusing(world):
+    """A model that takes no request with a day's own messages; the second request is the last one."""
+    def model(text, **kwargs):
+        world.requests.append(text)
+        if kwargs.get("one_try"):
+            raise LargeSummaryInputRejected("too much")
+        return "Some notes.", 2
+
+    world.model = model
+
+
+def test_the_headings_count_for_the_size_of_the_second_request(world):
+    """Many shared summaries with few words each."""
+    for n in range(40):
+        world.leaf(world.say(TUESDAY + NINE + timedelta(minutes=n), f"n{n} " + "word " * 60),
+                   world.say(TUESDAY + NINE + timedelta(minutes=n), f"Late {n}.", SENT), text="Notes.")
+    refusing(world)
+    world.build(TUESDAY)
+    assert 3000 < rollup_builder.count_tokens(world.requests[1]) <= 4000
+    text = world.day(TUESDAY)
+    assert all(f"n{n} " in world.requests[1] or f"n{n} " in text for n in range(40))
+
+
+@pytest.mark.parametrize("first", ["user", "assistant"])
+def test_the_second_request_keeps_both_sides(world, first):
+    roles = [first, "assistant" if first == "user" else "user"]
+    ids = [world.say(TUESDAY + NINE + timedelta(minutes=n), f"n{n} " + "word " * 200, role=roles[n % 2]) for n in range(40)]
+    world.leaf(*ids, world.say(WEDNESDAY, "Next day."), text="Notes.")
+    refusing(world)
+    world.build(TUESDAY)
+    said = [world.requests[1].count(side) for side in ("[USER]", "[ASSISTANT]")]
+    assert said[0] == said[1] > 3
 
 
 @pytest.mark.parametrize("built", [False, True], ids=["summaries", "texts"])
