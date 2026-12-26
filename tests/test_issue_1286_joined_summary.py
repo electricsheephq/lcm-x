@@ -271,6 +271,7 @@ class Hermes:
         real = time.monotonic
         monkeypatch.setattr(time, "monotonic", lambda: real() + self.ahead)
         monkeypatch.setitem(sys.modules, "agent.auxiliary_client", SimpleNamespace(call_llm=self.model))
+        self.sessions = ["S"]
         _state_db(folder, [("S", None, None)])
         self.restart()
 
@@ -284,13 +285,13 @@ class Hermes:
 
     def restart(self):
         self.engine = LCMEngine(config=LCMConfig(database_path=str(self.folder / "lcm.db")), hermes_home=str(self.folder))
-        self.engine.on_session_start("S", platform="telegram", model="made-up", context_length=200_000, conversation_id="conv",
-                                     hermes_home=str(self.folder))
+        self.engine.on_session_start(self.sessions[-1], platform="telegram", model="made-up", context_length=200_000,
+                                     conversation_id="conv", hermes_home=str(self.folder))
 
-    def say(self, view, role):
+    def say(self, view, role, **more):
         self.now += 60
         row = {"role": role, "content": f"{len(self.said):05d} {self.text}".strip(), "message_uid": f"uid-{len(self.said):05d}",
-               "timestamp": self.now}
+               "timestamp": self.now, **more}
         self.said.append((role, row["content"]))
         self.chat.append(dict(row))
         view.append(row)
@@ -302,20 +303,33 @@ class Hermes:
             row.setdefault("timestamp", times.get(row["message_uid"], self.now + number * 1e-6))
         self.chat = [{key: value for key, value in row.items() if key[0] != "_" or key == "_absorbed_message_uids"} for row in view]
 
-    def turn(self):
+    def compact(self, view, child=False):
+        """``child``: with Hermes' setting ``compression.in_place: false`` the chat goes on in a new session."""
+        tokens = 25_000 + count_messages_tokens(view)
+        if not self.engine.should_compress(tokens) or (after := self.engine.compress(view, current_tokens=tokens)) == view:
+            return view
+        self.cuts += bool(self.away)
+        old = self.sessions[-1]
+        self.engine.on_session_end(old, view)
+        self.store(after)
+        if child:
+            self.sessions.append(f"S{len(self.sessions) + 1}")
+            _state_db(self.folder, [(old, self.sessions[-3] if len(self.sessions) > 2 else None, "compression"), (self.sessions[-1], old, None)])
+        self.engine.on_session_start(self.sessions[-1], boundary_reason="compression", old_session_id=old, platform="telegram",
+                                     conversation_id="conv")
+        return after
+
+    def turn(self, tools=None):
+        """``tools``: the agent goes on calling a tool until this says so."""
         view = [{key: value for key, value in row.items() if key != "timestamp" or row["role"] == "user"} | {"_db_persisted": True}
                 for row in self.chat]
         self.say(view, "user")
-        tokens = 25_000 + count_messages_tokens(view)
-        if self.engine.should_compress(tokens):
-            after = self.engine.compress(view, current_tokens=tokens)
-            if after != view:
-                self.cuts += bool(self.away)
-                self.engine.on_session_end("S", view)
-                self.store(after)
-                view = after
-                self.engine.on_session_start("S", boundary_reason="compression", old_session_id="S", platform="telegram",
-                                             conversation_id="conv")
+        view = self.compact(view)
+        while tools and not tools():
+            call = f"call-{len(self.said)}"
+            self.say(view, "assistant", tool_calls=[{"id": call, "type": "function", "function": {"name": "look", "arguments": "{}"}}])
+            self.say(view, "tool", tool_call_id=call, tool_name="look")
+            view = self.compact(view)
         self.say(view, "assistant")
         self.engine.ingest(view)
         self.engine.on_turn_complete([dict(row) for row in view])
@@ -350,3 +364,23 @@ def test_a_restart_after_an_emergency_cut(tmp_path, monkeypatch, default_mode, l
         assert [text[:40] for _, text in set(texts) - set(host.said)] == []
         assert sorted(texts) == sorted(host.said)  # every message once
     assert len(seen) >= 2  # each cut joined another message
+
+
+def test_the_joined_message_of_a_parent_session_is_stored_in_the_child(tmp_path, monkeypatch, default_mode):  # noqa: F811
+    """The child's compactions cover the child's rows only: a message that stays in the parent alone would never be covered."""
+    host = Hermes(tmp_path, monkeypatch, 116)
+    host.until(host.joined)
+    host.away = "gone"
+    while not host.cuts:
+        view = loaded(host.chat)
+        host.say(view, "user")
+        view = host.compact(view, child=True)
+        if not host.cuts:
+            host.say(view, "assistant")
+            host.engine.ingest(view)
+    (uid,), head = host.joined(), host.chat[0]
+    host.restart()  # before the child holds a row
+    host.turn()
+    text = next(content for _, content in host.said if head["content"].endswith(content))
+    assert uid not in {row["message_uid"] for row in host.chat[1:]}
+    assert [content for _, content, *_ in stored(host.engine) if text in content] == [head["content"]]

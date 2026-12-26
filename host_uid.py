@@ -529,9 +529,11 @@ class HostUidShadowMixin:
         end, nodes = self._verified_lcm_summary_prefix(text)
         if end is None or len(set(nodes)) != len(nodes):
             return False
+        carry = self._load_compression_carry_ranges() if joined else ()
         for uid in joined:
             rows = self._store.get_batch([sid for sid, _kind in (bound or {}).get(uid, ())]).values()
-            said = [row["content"] for row in rows if row["role"] == "user" and text.startswith(f"\n\n{row['content']}", end)]
+            said = [row["content"] for row in rows if row["role"] == "user" and self._identity_anchor_owned(row, carry)
+                    and text.startswith(f"\n\n{row['content']}", end)]
             if not said:
                 return False
             end += 2 + len(said[0])
