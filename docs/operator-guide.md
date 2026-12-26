@@ -413,7 +413,8 @@ Older `v0.23.x` stable tags report `hermes-lcm v0.23.x (15 tools)` and
 engine `lcm`. Version text alone is not release proof; verify the loaded commit
 and tag. v0.35.0 is a minor release cut from `main` at `a23c99e0`
 on `release/v0.35.0`. The `v0.35.0-rc1` tag carries it first. It requires Hermes 1.0.3 or newer,
-as v0.34.2 does. Real-host CI also checks Hermes 1.0.7 and 1.1.0.
+as v0.34.2 does. Real-host CI checks Hermes 1.0.3, 1.0.5, 1.0.7, 1.0.8, 1.1.0
+and Hermes `main`.
 The gauntlet runs at the last rc tag. The GA tree must be that rc tree plus the
 GA release-notes file.
 
@@ -423,7 +424,8 @@ At the v0.35.0 cut, the latest stable release was v0.34.2, tagged at
 `4b3751247251bf63a3a38417bd5739f2e46aee9d`. v0.35.0 adds no table and no column.
 
 Take a SQLite-safe backup first, and keep the current database: restoring the
-backup instead drops the rows stored since. Stop every Hermes process, then
+backup instead drops the rows stored since. If you sign in with Codex, first run
+`hermes config set compression.codex_responses_native false`. Then stop every Hermes process,
 reinstall v0.34.2 with
 `hermes plugins install https://github.com/electricsheephq/lcm-x --force --ref 4b3751247251bf63a3a38417bd5739f2e46aee9d`
 and keep the database. Then start the processes again.
@@ -441,8 +443,8 @@ and re-upgrade.
 These points apply when you go back past the release they name. The notes of the releases in between
 can add more:
 
-- **v0.35.0.** If you sign in with Codex, first run `hermes config set compression.codex_responses_native false`. Otherwise
-  OpenAI's own compaction is on again, and LCM-X makes few or no summaries (#1068).
+- **v0.35.0.** With a Codex sign-in, the command above comes first: without it OpenAI's own compaction is on again, and
+  LCM-X makes few or no summaries (#1068).
   Restart every Hermes process that uses the store after going back. A store that began empty with v0.35.0
   counts days in your own time zone; an older release counts them in UTC and rebuilds the day, week and month summaries. While
   both run on one store, each keeps changing them back. Messages and other summaries are not touched.

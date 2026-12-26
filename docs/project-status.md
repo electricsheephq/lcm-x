@@ -21,9 +21,9 @@ The rename is a breaking change with a documented migration path; see the operat
 Each release since v0.27.0 has its own notes on the [releases page](https://github.com/electricsheephq/lcm-x/releases) and in [`.github/release-notes/`](../.github/release-notes): what changed, the known issues, how to go back and what was tested. The [changelog](../CHANGELOG.md) goes back to v0.16.
 
 v0.35.0 is a minor release cut from main. It requires Hermes 1.0.3 or newer,
-as v0.34.2 does. Real-host CI also checks Hermes 1.0.7 and 1.1.0.
+as v0.34.2 does. Real-host CI checks Hermes 1.0.3, 1.0.5, 1.0.7, 1.0.8, 1.1.0 and Hermes `main`.
 
-- **Compaction:** a chat goes on compacting after Stop during a compaction, `/undo`, `/retry`, `/handoff` and `/branch`, and after a large tool result that was stored twice (#3781, #3820, #3831, #3843, #3899). Messages stored late are taken by a later pass, with `LCM_HOST_MESSAGE_UID` at `shadow` or `off` (#3865).
+- **Compaction:** most chats go on compacting after Stop during a compaction, `/undo`, `/retry`, `/handoff` and `/branch`, and after a large tool result that was stored twice (#3781, #3820, #3831, #3843, #3899). Messages stored late are taken by a later pass, with `LCM_HOST_MESSAGE_UID` at `shadow` or `off` (#3865).
 - **Full prompts:** the summaries fit the room the prompt leaves, and messages that left the prompt without a summary get one later (#3842, #3870).
 - **Recall:** without hits by meaning, old facts rank higher (#3864). Messages the model still has in its context and LCM-X's own earlier answers go last (#3860, #3887). An answer that was cut off says so first (#3828).
 - **Big histories:** a question with a date reads only its own range of the store (#3833, #3945).
@@ -33,10 +33,10 @@ as v0.34.2 does. Real-host CI also checks Hermes 1.0.7 and 1.1.0.
 - **Commands:** `/lcm status`, `/lcm map`, `/lcm doctor` and `/lcm help` work without a setting and change nothing (#3929).
 - **Not finished, off by default:** background preparation of summaries (#3439).
 
-No table and no column is new. To go back, stop every Hermes process (with a Codex sign-in, first run
-`hermes config set compression.codex_responses_native false`), reinstall v0.34.2 with
+No table and no column is new. To go back: with a Codex sign-in, first run
+`hermes config set compression.codex_responses_native false`. Then stop every Hermes process, reinstall v0.34.2 with
 `hermes plugins install https://github.com/electricsheephq/lcm-x --force --ref 4b3751247251bf63a3a38417bd5739f2e46aee9d`
-and keep the database. The [operator guide](operator-guide.md#going-back-to-an-earlier-release) says what changes on the way.
+keep the database, and start them again. The [operator guide](operator-guide.md#going-back-to-an-earlier-release) says what changes on the way.
 
 The following summary of v0.30.0 comes from its GA (2026-11-12, `6260c31fbce11e4cd542878f1f6a37410d678ae8`). The stable release before it was `v0.29.2` at `261d41ea928eec3dc5b8db13c70f044392adf124`.
 

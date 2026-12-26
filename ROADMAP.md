@@ -16,7 +16,7 @@ This version was written on 26 December 2026, and "today" below means that day.
 |---|---|---|
 | **v0.34.2** | Compactions in long chats with many large tool outputs lose less time. | shipped 24 December |
 | **v0.34.3** | With a Codex sign-in, LCM-X makes its summaries again. A message sent with `hermes send` while the agent works is stored. | 29 December; the test version is out |
-| **v0.35.0** | The agent finds what was said, and you wait less for compactions. Details below. | 14 January 2027; the first test version comes on 27 December |
+| **v0.35.0** | The agent finds what was said, and fewer chats stop compacting. Details below. | 14 January 2027; the first test version comes on 27 December |
 | **v0.36.0** | Features that are still switched off become the default or leave the code. Older stores get what new stores get in v0.35.0. | no date yet; we name it here when v0.35.0 ships |
 | **After that** | The list further down. | no dates |
 
@@ -32,7 +32,7 @@ Everything before v0.34.2 is on the [releases page](https://github.com/electrics
 - **Tool outputs.** `lcm_grep` also looks into large outputs that LCM-X keeps as files ([#3661](https://github.com/electricsheephq/lcm-x/issues/3661)).
 - **Days, in stores that v0.35.0 creates.** A day ends at midnight in the time zone Hermes uses, no longer in UTC, and its summary is written from what was said on that day ([#3280](https://github.com/electricsheephq/lcm-x/issues/3280), [#3666](https://github.com/electricsheephq/lcm-x/issues/3666)). In a made-up month, replies that told something of another day fell from 51 to 18 of 132. A store that exists already stays as it is until v0.36.0.
 
-**2. You wait less for compactions, and fewer chats get stuck.**
+**2. Fewer chats get stuck. Some wait less for compactions, but long chats still wait.**
 
 - **Still open in this release: no waiting at all.** LCM-X can write its summaries in the background, before a compaction needs them. By 29 December we decide from tests of whole chats whether that comes on for everybody. If any kind of chat would wait longer than before, v0.35.0 ships without it.
 - **Fewer chats stop compacting:** after `/handoff` or `/resume` ([#1250](https://github.com/electricsheephq/lcm-x/issues/1250)), after `/undo` or a Stop ([#3802](https://github.com/electricsheephq/lcm-x/issues/3802)), when a large tool result is stored twice ([#3761](https://github.com/electricsheephq/lcm-x/issues/3761)), and when messages were stored late ([#1162](https://github.com/electricsheephq/lcm-x/issues/1162)): of 201 made-up chats of that last kind 10 are still stuck after 25 compactions, without the repair 16.
@@ -48,10 +48,10 @@ P0 means: a message can be missing from LCM-X, or a chat cannot go on. On 19 Dec
 |---|---|---|---|
 | With a Codex sign-in, LCM-X makes almost no summaries ([#1068](https://github.com/electricsheephq/lcm-x/issues/1068)) | repaired in our tests ([#3826](https://github.com/electricsheephq/lcm-x/pull/3826)), not yet tried against OpenAI's real server | `hermes config set compression.codex_responses_native false`, then restart Hermes | v0.34.3 |
 | A message sent with `hermes send` while the agent works is missing once the chat is compacted ([#2116](https://github.com/electricsheephq/lcm-x/issues/2116)) | the usual case is repaired ([#3803](https://github.com/electricsheephq/lcm-x/pull/3803)); two messages sent in a row still wait for a restart | don't send into a chat while its agent works | v0.34.3; the rest has no date |
-| A chat stops compacting after Hermes ended in the middle of a compaction, or after it moved from one messenger to another ([#1250](https://github.com/electricsheephq/lcm-x/issues/1250)) | most parts are repaired on `main` | `/new`; the old messages stay searchable | v0.35.0; the move between two messengers has no date |
+| A chat stops compacting after Hermes ended in the middle of a compaction, or after it moved from one messenger to another ([#1250](https://github.com/electricsheephq/lcm-x/issues/1250)) | most parts are repaired on `main` | `/new`; the old messages stay searchable | most of it in v0.35.0; the move between two messengers and the other forms on the release page have no date |
 | A compaction stops at every step and frees nothing ([#1162](https://github.com/electricsheephq/lcm-x/issues/1162)) | part of these chats go on with `main` | `/new` | part in v0.35.0, the rest has no date |
-| A summary is refused again and again ([#1555](https://github.com/electricsheephq/lcm-x/issues/1555)) | the cause we know was repaired in v0.32.1 | `/new` | open until a reported store compacts again |
-| A question you cut off with `/new`, or with Stop and then `/new`, is missing from the search ([#3805](https://github.com/electricsheephq/lcm-x/issues/3805)) | only in short chats; Hermes keeps it, and `/resume` brings it back | wait for the answer before `/new` | no date; a draft is parked ([#3819](https://github.com/electricsheephq/lcm-x/pull/3819)) |
+| A summary is refused again and again ([#1555](https://github.com/electricsheephq/lcm-x/issues/1555)) | the causes we found are repaired, the last one in v0.35.0 ([#3781](https://github.com/electricsheephq/lcm-x/pull/3781)) | `/new` | open until a reported store compacts again |
+| A question you cut off with `/new`, or with Stop and then `/new`, is missing from the search ([#3805](https://github.com/electricsheephq/lcm-x/issues/3805)) | in short chats, and in long ones soon after a compaction; tool results can be missing in longer chats too. Hermes keeps it; `/resume` and one new message bring the question back | wait for the answer before `/new` | no date; a draft is parked ([#3819](https://github.com/electricsheephq/lcm-x/pull/3819)) |
 | A message that comes from outside into a quiet chat is missing if `/new` follows ([#2853](https://github.com/electricsheephq/lcm-x/issues/2853)) | not repaired | write one more message in that chat first | no date; same draft |
 
 ## After v0.35.0

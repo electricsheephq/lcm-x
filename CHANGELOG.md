@@ -336,6 +336,7 @@ the local embedding model, day, week and month summaries from first-level summar
   from the summaries. `/lcm rollups` says so. To get automatic rollups back, set the value to 2 or more if the model
   can serve two requests at once, or remove the line. There, `/lcm rollups rebuild` warns first and builds with `apply`.
   Build missing days first there, then the week and the month: no later pass does it.
+- Fix: In a store that counts in your own days, a plain date in a search across several stores means the same hours in all of them: those of your own time zone (#3692). Before, a store with other settings refused the date or searched other hours.
 - New: In a store that counts in your own days, the agent's instructions have one more sentence: for a question about a day
   or a stretch of time, call `lcm_recent` first (#3280).
 
@@ -369,7 +370,7 @@ the local embedding model, day, week and month summaries from first-level summar
 
 ### Behind a setting, not finished
 
-These changes do nothing unless you set the setting they name. They are not finished, and the release page does not announce them.
+These changes do nothing unless you set the setting they name. They are not finished, and the release page does not present them as finished features.
 
 - Fix: Background preparation spends less on summaries that are never used (#1145, off by default).
   When a chat's prepared summaries are refused or passed over twice in a row, only one at a time is prepared
@@ -392,7 +393,6 @@ These changes do nothing unless you set the setting they name. They are not fini
   waits for the model once the prompt is low enough. It stays above the depth target then. A summary merge that is due waits
   for the background, unless the summaries have grown to twice their budget. The background now also prepares deeper merges
   and keeps up to eight. Without one of the three settings nothing changes (#3439).
-- Fix: With local days on, a plain date in a search across several stores means the same hours in all of them: those of your own time zone (#3692). Before, a store with other settings refused the date or searched other hours.
 - Fixed: a summary that the background had finished while a compaction ran was thrown away, although it was paid for. It
   is now kept and used by the next compaction if it still fits. `/lcm status` and the log count what was kept late and
   what was dropped (#3439).
