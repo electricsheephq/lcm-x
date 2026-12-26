@@ -3633,6 +3633,10 @@ class CompactionMixin:
 
     def _committed_run_drops(self, working, scaffold, start, carrier, end, frontier, ids, *, by_id=False):
         """``_committed_replay_drops`` for the run ``working[start:end]``."""
+        keep = end
+        if end < len(working) and working[end].get("role") == "tool":
+            # #3802: the result behind the run belongs to a call in it. That tool group stays in the list, whole.
+            keep = next((i for i in range(end - 1, start - 1, -1) if working[i].get("role") != "tool"), start)
         # #2116: a row Hermes joined can be stored in parts; the first part stands in its place, the others anywhere up to F.
         parts = self._host_uid_joined_parts(working[start:end])
         others = {store_id for held in parts.values() for store_id in held - {min(held)}}
@@ -3674,6 +3678,7 @@ class CompactionMixin:
             refused_replay = has_joined_reply and self._latest_compaction_was_refused()
         # #3802: the row right behind F can be one that left the list. That every later message has its own row proves as much.
         if end == len(working) or any(ids.get(id(message), 0) <= frontier for message in working[end:]):
+            keep = end  # rows that a summary covers can stand behind the result, too: the pass has to get to them
             after = self._store.get_session_messages_after(self._session_id, frontier, limit=1)
             if [int(row["store_id"]) for row in after] != ([ids[id(working[end])]] if end < len(working) else []):
                 return [], ids, 0, 0
@@ -3709,9 +3714,10 @@ class CompactionMixin:
         dropped = {
             start + offset: int(row["store_id"])
             for offset, row in enumerate(rows)
-            if int(row["store_id"]) in lineage
-            # After a refusal, with gaps or joined questions, consume only rows leaf lineage covers (#3006), never an uncovered reply.
-            or (not (refused_replay or gaps or asked) and int(row["store_id"]) > low and str(row.get("role") or "") in replies)
+            if start + offset < keep and (
+                int(row["store_id"]) in lineage
+                # After a refusal, with gaps or joined questions, consume only rows leaf lineage covers (#3006), never an uncovered reply.
+                or (not (refused_replay or gaps or asked) and int(row["store_id"]) > low and str(row.get("role") or "") in replies))
         }
         if gaps and by_id:  # with LCM_HOST_MESSAGE_UID=on every dropped message is checked by its row once more
             ids.update((id(message), int(row["store_id"])) for message, row in zip(replay, rows))

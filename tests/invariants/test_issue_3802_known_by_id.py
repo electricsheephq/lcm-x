@@ -295,7 +295,7 @@ def test_the_same_plain_words_said_again_stop_it(chat):
     assert not chat.missing()
 
 
-def _late_tool_row(chat, what):
+def _late_tool_row(chat, what, answered=True):
     """A stopped call whose rows the summaries cover, and what the list shows of it later."""
     result = called(chat, STOPPED)
     call = chat.rows[-2]
@@ -314,7 +314,8 @@ def _late_tool_row(chat, what):
         db = chat.engine._store._conn
         db.execute("DELETE FROM messages WHERE store_id = ?", (chat.stored[-1 if late is result else -2]["store_id"],))
         db.commit()
-    chat.say("assistant")
+    if answered:
+        chat.say("assistant")
 
     def shown():
         if late is result:
@@ -329,6 +330,19 @@ def _late_tool_row(chat, what):
 LATE = "[m908] The export is done: 14 rows."
 
 
+def _nothing_lost(chat):
+    """Every stored row is under a leaf or in the list, in a form that the repair of tool pairs keeps. A question can stand in
+    the row of the summaries."""
+    kept = repair_tool_pairs(chat.rows, stub=lambda call: {"role": "tool", "tool_call_id": call, "content": "none"}).rows
+    listed = {(row["role"], str(row["content"]), row.get("tool_call_id")) for row in kept}
+    asked = "\n".join(str(row["content"]) for row in kept if row["role"] == "user")
+    under = {store_id for node in chat.leaves for store_id in node.source_ids}
+    gone = {row["timestamp"] for row in chat.taken_back}
+    assert [(row["store_id"], row["role"], str(row["content"])[:40]) for row in chat.stored if row["store_id"] not in under
+            and row["observed_at"] not in gone and (row["role"], str(row["content"]), row.get("tool_call_id") or None) not in listed
+            and not (row["role"] == "user" and str(row["content"]).strip() in asked)] == []
+
+
 @pytest.mark.parametrize("route", ["works", "refused"])
 @pytest.mark.parametrize("mode", ["shadow", "on"])
 @pytest.mark.parametrize("what, restart", [
@@ -339,7 +353,7 @@ def test_a_tool_row_that_was_stored_late_keeps_its_partner(chat, what, restart, 
     cover. Every row is in the list, in a form that the repair of tool pairs keeps, or under a leaf."""
     monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
     chat = chat(2)
-    shown = _late_tool_row(chat, what)
+    shown, chat.taken_back = _late_tool_row(chat, what), []
     chat.turn()
     chat.dropped_compaction("stop")
     frontier = chat.engine._last_compacted_store_id
@@ -353,8 +367,40 @@ def test_a_tool_row_that_was_stored_late_keeps_its_partner(chat, what, restart, 
     if route == "refused":
         monkeypatch.setattr(chat.engine, "_summary_route_available", lambda: False)
     chat.go_on()
-    kept = repair_tool_pairs(chat.rows, stub=lambda call: {"role": "tool", "tool_call_id": call, "content": "none"}).rows
-    listed = {(row["role"], str(row["content"]), row.get("tool_call_id")) for row in kept}
-    under = {store_id for node in chat.leaves for store_id in node.source_ids}
-    assert [(row["store_id"], row["role"], str(row["content"])[:40]) for row in chat.stored if row["store_id"] not in under
-            and (row["role"], str(row["content"]), row.get("tool_call_id") or None) not in listed] == []
+    _nothing_lost(chat)
+
+
+@pytest.mark.parametrize("mode, route", [("shadow", "works"), ("shadow", "refused"), ("on", "refused")])
+@pytest.mark.parametrize("late_question", [False, True], ids=["", "a late question in front"])
+@pytest.mark.parametrize("what, restart", [
+    ("result", True), ("call", True), ("one of two results", True), ("a result that came later", True),
+    ("a result that came later", False)])
+def test_the_summarised_part_never_ends_inside_a_tool_group(chat, what, restart, late_question, mode, route, monkeypatch):
+    """#3802: /undo takes the turns behind a stopped tool call. Its new result stands right behind what the summaries cover. Then
+    the call stays with it, and the summaries in front of it are used."""
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+    chat = chat(2)
+    shown = _late_tool_row(chat, what, answered=False)
+    at = len(chat.rows)
+    chat.turn()
+    chat.dropped_compaction("stop")
+    frontier = chat.engine._last_compacted_store_id
+    chat.taken_back, chat.rows = chat.rows[at:], chat.rows[:at]
+    if late_question:
+        chat.stored_late(0)
+    shown()
+    if restart:
+        chat.engine.shutdown()
+        chat.open()
+    chat.say("assistant")
+    for _ in range(12):
+        chat.turn()
+    chat.say("user")
+    assert [row["store_id"] > frontier for row in chat.stored if row["content"] == LATE] == [True]
+    if route == "refused":
+        monkeypatch.setattr(chat.engine, "_summary_route_available", lambda: False)
+    chat.go_on()
+    _nothing_lost(chat)
+    if route == "refused":
+        assert "node 1" in chat.rows[0]["content"]
+        assert [str(row["content"]) for row in chat.rows].count(LATE) == 1
