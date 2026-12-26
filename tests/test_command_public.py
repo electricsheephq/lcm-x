@@ -198,6 +198,25 @@ def test_a_recommended_action_names_the_way_to_it():
     assert command_public._WHAT_TO_DO not in ask("ok", "telegram") + ask("action-recommended", "cli")
 
 
+@pytest.mark.parametrize("advice, locked", [
+    ("run `/lcm embed warmup` if preparation fails", True), ("run /lcm backup before `/lcm doctor repair apply`", True),
+    ("`/lcm embed backfill --corpus chunks --apply`", True), ("inspect candidate sessions with `/lcm doctor clean`", True),
+    ("rerun `/lcm doctor` with read-write SQLite access", False), ("/lcm doctor reports why", False), ("nothing to do", False)])
+def test_advice_that_names_a_locked_command_says_how_to_unlock_it(advice, locked):
+    text = f"LCM doctor\n- {advice}"
+    said = command_public.answer("doctor", "cli", lambda: text)
+    assert said.startswith(text) and ("LCM_ENABLE_SLASH_COMMAND 1" in said) is locked and (said == text) is not locked
+
+
+def test_the_doctor_of_a_store_with_a_broken_word_index_names_the_way(plugin, monkeypatch, engine):
+    engine._store.connection.execute("DELETE FROM messages_fts_docsize WHERE id = (SELECT max(id) FROM messages_fts_docsize)")
+    engine._store.connection.commit()
+    ask = handler(plugin, monkeypatch, engine)
+    assert "/lcm doctor repair apply" in (said := ask("doctor", platform="cli")) and "LCM_ENABLE_SLASH_COMMAND 1" in said
+    unlocked = handler(plugin, monkeypatch, engine, unlocked=True)("doctor", platform="cli")
+    assert "/lcm doctor repair apply" in unlocked and "LCM_ENABLE_SLASH_COMMAND 1" not in unlocked
+
+
 def test_the_map_of_a_shared_chat_names_no_store():
     assert command_public.answer("map", "telegram", lambda: "Prompt\nstore: /Users/real.name/lcm.db") == "Prompt"
 

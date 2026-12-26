@@ -16,6 +16,7 @@ import threading
 
 from .command_auth import Decision
 from .command_doctor import WHOLE_STORE_CHECKS
+from .command_router import ROUTES
 from .diagnostics import DAMAGED_STORE
 
 logger = logging.getLogger(__name__)
@@ -44,14 +45,19 @@ _NOT_LOADED = "LCM-X is not loaded for this chat yet. Send the agent one message
 _FAILED = "LCM-X could not answer here. Type the same command in Hermes' terminal or desktop app to see why."
 _BUSY = "LCM-X is already checking its database. Wait for that answer, then type the command again."
 _UNKNOWN = "This /lcm command is locked, or there is no such command."
-HELP = """LCM-X commands
+_TO_UNLOCK = "run\n`hermes config set LCM_ENABLE_SLASH_COMMAND 1` and restart Hermes."
+HELP = f"""LCM-X commands
 - /lcm or /lcm status: how this chat's memory is doing
 - /lcm map: what fills the prompt and what the last compaction did, in numbers
 - /lcm doctor: checks the database and the settings; it repairs nothing itself
 - /lcm help: this list
 The other commands list, copy, change or delete stored data (backup, rollups, embed, doctor repair and more) and are
-locked. To unlock them for everybody who may type commands to this agent, run
-`hermes config set LCM_ENABLE_SLASH_COMMAND 1` and restart Hermes."""
+locked. To unlock them for everybody who may type commands to this agent, {_TO_UNLOCK}"""
+# The advice of status and doctor names commands that repair or fill something. They are locked where this file answers.
+_NAMES_A_LOCKED_ONE = re.compile("/lcm (?:%s)(?![\\w-])" % "|".join(sorted(
+    {" ".join(route.path[:2]) for route in ROUTES} - READING - {"help"})))
+_LOCKED_ADVICE = ("Only /lcm status, map, doctor and help answer now; the other /lcm commands named above are locked. To unlock "
+                  f"them for everybody who may type commands to this agent, {_TO_UNLOCK}")
 
 _doctor_running = threading.Lock()
 
@@ -78,7 +84,9 @@ def answer(raw_args: str | None, platform: str, run: Callable[[], str]) -> str:
     # In a local window a message to the agent cannot cure another profile: there that refusal keeps its own words.
     if text == Decision.OWNERSHIP_UNPROVEN.value or (text == Decision.PROFILE_MISMATCH.value and not local):
         return _NOT_LOADED
-    return text if local else _shared(path, text)
+    if not local:
+        return _shared(path, text)
+    return f"{text}\n\n{_LOCKED_ADVICE}" if _NAMES_A_LOCKED_ONE.search(text) else text
 
 
 def _run(run: Callable[[], str], path: str, local: bool) -> str:
