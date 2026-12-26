@@ -1,7 +1,7 @@
 {
  "known gaps": {
   "texts only after a compaction, no issue yet": "a chat that never needs a compaction gets no day, week or month text: new-york-quiet and bangkok-several",
-  "only the open chat, no issue yet": "lcm_grep looks only in the open chat, lcm_recent also in the last one that was ended properly, and a chat that only falls silent never is: 'today', 'yesterday', 'a date', '7 days', the longer periods, 'by words' and 'answers by words' in bangkok-several"
+  "only the open chat, no issue yet": "lcm_grep looks only in the open chat: 'by words' and 'answers by words' in bangkok-several"
  },
  "cells": {
   "bangkok-slow": {
@@ -124,14 +124,14 @@
    "facts in months": [0, 150],
    "requests": 0,
    "worker minutes": 0,
-   "today": [58, 135],
-   "yesterday": [31, 225],
-   "a date": [10, 225],
-   "7 days": [134, 1485],
-   "30 days": [0, 4360],
-   "last week": [0, 1450],
-   "last month": [0, 750],
-   "in one step": [0, 2070],
+   "today": [135, 135],
+   "yesterday": [225, 225],
+   "a date": [225, 225],
+   "7 days": [1082, 1485],
+   "30 days": [1005, 4360],
+   "last week": [1228, 1450],
+   "last month": [120, 750],
+   "in one step": [1634, 2070],
    "of another day": 0,
    "by words": [0, 86],
    "answers by words": [0, 45],
