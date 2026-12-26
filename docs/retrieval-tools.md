@@ -242,10 +242,10 @@ person, and a search can go through all chats of the profile, whoever wrote in t
 could always search there; now it does so more often, and one person's facts can get into
 another's answer. This hasn't been measured. With a profile for each person, LCM-X searches only
 that person's chats, as long as each profile has a store of its own. That is the default
-(`lcm.db` in the profile's home). If you set `LCM_DATABASE_PATH` yourself, check that no two
-profiles share a store. This keeps LCM-X's search apart, nothing more: in Hermes the agent can reach
-the files of every profile of the same system user. People who must not see each other's chats need
-separate system users or containers.
+(`lcm.db` in the profile's home). If a setting names another store (`LCM_DATABASE_PATH`, or
+`database_path` in `config.yaml`), check that no two profiles share it. All this keeps LCM-X's search
+apart, nothing more: in Hermes the agent can reach the files of every profile of the same system user.
+People who must not see each other's chats need separate system users or containers.
 
 Measured on a made-up chat of about 3,600 messages with one model: 80 messages that
 need an old fact and 57 that don't, each answered twice.
