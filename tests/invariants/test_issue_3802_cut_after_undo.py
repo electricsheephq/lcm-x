@@ -246,6 +246,10 @@ def _goes_on(chat):
     assert not [n for n, times in Counter(n for call in chat.paid for n in call).items() if times > 1 and n not in listed], "summarized twice"
 
 
+def row_of(chat, message):
+    return next(row["store_id"] for row in chat.stored if row["observed_at"] == message["timestamp"])
+
+
 def _forget(chat, store_id):
     """No summary holds this row any more."""
     db = chat.engine._store._conn
@@ -280,6 +284,66 @@ def test_several_messages_that_were_stored_late(chat, places):
     before, after, reason = chat.go_on()
     assert after < before * 0.7, reason
     assert {n for text in chat.missing() for n in _numbers(text)} <= late
+
+
+def _covered_late(chat, at=5, words=None):
+    """A message that was stored late and that the summaries cover: the list has the same messages in another order."""
+    for _ in range(4):
+        chat.turn()
+    chat.say("user", words)
+    late = chat.rows.pop()
+    chat.rows.insert(at, late)
+    chat.dropped_compaction("stop")
+    row = next(row for row in chat.stored if row["observed_at"] == late["timestamp"])
+    assert any(row["store_id"] in node.source_ids for node in chat.leaves)
+    return late, row
+
+
+@pytest.mark.parametrize("ids", [True, False], ids=["ids", "no-ids"])
+@pytest.mark.parametrize("mode", ["shadow", "on", "off"])
+@pytest.mark.parametrize("at", [0, 5])
+def test_a_late_message_that_the_summaries_cover(chat, at, mode, ids, monkeypatch):
+    """#1162: the next compaction goes on, and nothing is summarised twice."""
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+    chat = chat(2, ids=ids)
+    _covered_late(chat, at)
+    _goes_on(chat)
+
+
+@pytest.mark.parametrize("what", ["nothing", "the first listed one", "listed", "taken back", "said twice", "a tool result behind it"])
+def test_another_order_needs_a_covered_row_for_each_message(chat, what):
+    """#1162: "nothing" is wrong in the first case, and all of the run is taken out. In the others all of it stays.
+    Without ids, because the comparison by Hermes' ids would come first."""
+    chat = chat(2, ids=False)
+    _covered_late(chat, words="ok" if what == "said twice" else None)
+    covered = {store_id for node in chat.leaves for store_id in node.source_ids}
+    end = next(at for at, row in enumerate(chat.rows) if row_of(chat, row) > max(covered))
+    db = chat.engine._store._conn
+    if what in {"the first listed one", "listed", "taken back"}:  # no summary holds it
+        _forget(chat, row_of(chat, chat.rows[0 if what == "the first listed one" else 8]))
+    if what == "taken back":
+        del chat.rows[8]
+    if what == "said twice":  # "ok" stands in the list twice, and there is one row for it
+        db.execute("DELETE FROM messages WHERE store_id = ?", (gone := row_of(chat, chat.rows[7]),))
+        _forget(chat, gone)
+        chat.rows[7] = {**chat.rows[7], "content": "ok"}
+        del chat.rows[10]  # /undo took out a covered one, so there are as many rows as messages
+    if what == "a tool result behind it":
+        db.execute("UPDATE messages SET role = 'tool', tool_call_id = 'call-1' WHERE store_id = ?", (row_of(chat, chat.rows[end]),))
+        chat.rows[end] = {**chat.rows[end], "role": "tool", "tool_call_id": "call-1"}
+    db.commit()
+    drops = chat.engine._committed_replay_drops(chat.rows, 0)[0]
+    assert drops == (list(range(end)) if what == "nothing" else [])
+
+
+def test_a_run_in_the_same_order_is_not_looked_at_again(chat, monkeypatch):
+    asked = []
+    monkeypatch.setattr(LCMEngine, "_match_replay_in_any_order", lambda self, *_: asked.append(1) or [])
+    chat = chat()
+    chat.take_back("undo")
+    chat.dropped_compaction("stop")
+    _goes_on(chat)
+    assert not asked
 
 
 def test_a_listed_row_that_no_summary_holds_stays_in_the_list(chat):

@@ -3481,6 +3481,29 @@ class CompactionMixin:
             return [], set()
         return (matched[::-1], passed) if offset < 0 else ([], set())
 
+    def _match_replay_in_any_order(self, working, stored, covered):
+        """#1162: the run's rows when a summary covers a message that was stored late: list and store hold the same messages in
+        another order. Each needs a covered row of its own that says the same, and no row between them may be uncovered."""
+        self._load_host_rewrite_overrides(stored)
+        said, used, rows = {}, set(), []
+        try:
+            for row in stored:
+                if int(row["store_id"]) in covered:
+                    for form in self._stored_row_forms(row):
+                        said.setdefault(form, []).append(row)
+            for message in working:
+                same = said.get(self._message_replay_identity(message, strip_carrier=False), [])
+                while same and int(same[-1]["store_id"]) in used:
+                    same.pop()
+                if not same:
+                    return []
+                rows.append(same.pop())
+                used.add(int(rows[-1]["store_id"]))
+        except RecursionError:
+            return []
+        first = min(used, default=0)
+        return rows if all(int(row["store_id"]) in covered for row in stored if int(row["store_id"]) > first) else []
+
     def _match_replay_by_host_id(self, working, stored, spare, parts, *, carrier):
         """#3802: the run's rows when the chat holds the same messages as the store in another order or form: a message sent
         into a running turn, a picture question, a stopped tool call whose result Hermes shows as a notice. Hermes' id names
@@ -3705,6 +3728,8 @@ class CompactionMixin:
                 rows, merged_ids = self._match_replay_with_gaps(replay, stored, lineage, parts, carrier=carrier)
                 if by_id := by_id and not rows:
                     rows, merged_ids = self._match_replay_by_host_id(replay, stored, lineage, parts, carrier=carrier)
+                if not rows and not parts and not carrier and keep == end:
+                    rows = self._match_replay_in_any_order(replay, stored, lineage)
             else:
                 rows = []
             if not rows:
