@@ -109,7 +109,7 @@ def test_a_held_job_counts_once_logs_once_per_window_and_stays_retriable(
     status = _isolated.status()
     assert provider.on("lcm-leaf-prep") == 2 and status["held_by_spend_guard"] == 2
     assert len(held_lines()) == 1
-    assert (status["failed"], status["wasted"], status["jobs_superseded"]) == (0, 0, 0)
+    assert (status["failed"], status["wasted"], status["jobs_superseded"]) == (0, 0, 1)  # the first job was still waiting
     assert status["cached_leaves"] == 2  # nothing held back is dropped
 
     now.value += 301  # both calls aged out: the next enqueue tries again, with no backoff to wait out

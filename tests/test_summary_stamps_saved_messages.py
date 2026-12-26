@@ -17,7 +17,7 @@ from hermes_lcm.summary_stamps import quote_summary_label_lines, stamped_leaf_co
 from tests.invariants import test_issue_1555_repeated_text as repeated_text
 from tests.invariants import test_issue_3548_summary_text_order as summary_text_order
 from tests.test_issue_1162_retained_escape import lines  # noqa: F401 (pytest fixture)
-from tests.test_787_slice1_background_leaf_prep import PAD, _engine, _frontier, _turn_end
+from tests.test_787_slice1_background_leaf_prep import PAD, _engine, _frontier, _turn_end, _use_up_the_calls
 from tests.test_issue_1409_background_previews import (
     IMAGE_BYTES,
     _large,
@@ -142,11 +142,10 @@ def test_e_held_guard_and_cached_sizing(worker, monkeypatch):
     assert len(first) == len(set(first)) == 2 and not prompts
     _turn_end(engine, view[:12], tokens_now=46_000)
     assert reads == first and not prompts
-    with monkeypatch.context() as held:
-        held.setattr(escalation.SummarySpendGuard, "allows", lambda _: False)
-        _turn_end(engine, view, tokens_now=46_000)
-        assert state.counters["held_by_spend_guard"] == 1
-        assert reads == first and not prompts
+    _use_up_the_calls(engine)
+    _turn_end(engine, view, tokens_now=46_000)
+    assert state.counters["held_by_spend_guard"] == 1
+    assert reads == first and not prompts
 
 
 def test_held_stamped_worker_counts_warm_media_and_labels(worker, monkeypatch):
@@ -171,7 +170,7 @@ def test_held_stamped_worker_counts_warm_media_and_labels(worker, monkeypatch):
     engine._config.leaf_chunk_tokens = stored_sizes[-1] + sum(state._saved_sizes.values()) + 1
     assert 0 < engine._config.leaf_chunk_tokens < 20_000
     reads.clear()
-    monkeypatch.setattr(escalation.SummarySpendGuard, "allows", lambda _: False)
+    _use_up_the_calls(engine)
     _turn_end(engine, view, tokens_now=46_000)
     assert state.counters["held_by_spend_guard"] == 1
     assert not reads and not prompts

@@ -138,7 +138,7 @@ def _covered_contents(engine):
     return {row[4] for row in _rows(engine) if row[0] in rows}
 
 
-def _with_and_without_preparation(sweep, provider, sizes, ready, *, earlier=(), late=(), told=36_000, several=False, patch=None, **settings):
+def _with_and_without_preparation(sweep, provider, sizes, ready, *, earlier=(), late=(), told=36_000, several=False, patch=None, longest=0, **settings):
     """The same chat and the same typed /compress twice, without and with ready leaves: the calls, the messages it
     summarised, the tokens of the list afterwards; at last the messages that the ready leaves held.
 
@@ -148,9 +148,11 @@ def _with_and_without_preparation(sweep, provider, sizes, ready, *, earlier=(), 
     for on in (False, True):
         in_front, number = [], 0
 
-        def answer(_prompt, in_front=in_front):
+        def answer(prompt, in_front=in_front):
             if threading.current_thread().name != "lcm-leaf-prep":
                 in_front.append(1)
+            if longest and tokens.count_tokens(prompt) > longest:
+                raise RuntimeError("prompt is too long: 210000 tokens > 200000 maximum")
             return SUMMARY if number is None else long_summary
 
         provider.result = answer
@@ -188,9 +190,10 @@ def _with_and_without_preparation(sweep, provider, sizes, ready, *, earlier=(), 
 ], ids=str)
 @pytest.mark.parametrize("settings", [
     {}, {"summary_input_stamps": True}, {"dynamic_leaf_chunk_enabled": True}, {"earlier": ([1500] * 4,)},
+    {"summary_input_stamps": True, "dynamic_leaf_chunk_enabled": True},
     {"dynamic_leaf_chunk_enabled": True, "deferred_maintenance_enabled": True, "several": True},
     {"dynamic_leaf_chunk_enabled": True, "deferred_maintenance_enabled": True, "several": True, "critical_budget_pressure_ratio": 0.4},
-], ids=["", "with time stamps", "dynamic", "a summary in the list", "several calls", "under pressure a small one too"])
+], ids=["", "with time stamps", "dynamic", "a summary in the list", "time stamps, dynamic", "several calls", "under pressure a small one too"])
 def test_under_the_low_water_never_less_than_without_preparation(sweep, provider, sizes, largest, ready, settings):
     """Under the low water. The rest behind the ready leaves can be smaller than a leaf usually has to be, and a ready leaf
     can end just where the call would have ended."""
@@ -276,6 +279,16 @@ def test_the_rest_goes_although_the_chunk_got_smaller(sweep, provider):
     (calls, ordinary, _), (now, covered, _), _held = _with_and_without_preparation(
         sweep, provider, [1500, (700, 1600), 150], 1, late=[900, 200], dynamic_leaf_chunk_enabled=True, dynamic_leaf_chunk_max=4000)
     assert calls == now == 1 and covered >= ordinary
+
+
+@pytest.mark.parametrize("sizes", [[500] * 12, [300] * 24, [400] * 16])
+@pytest.mark.parametrize("several", [False, True], ids=["one call", "several calls"])
+def test_no_more_calls_when_the_model_refuses_long_texts(sweep, provider, sizes, several):
+    """Each call takes less then, with and without preparation. What is left of the chosen messages waits for the next command."""
+    (calls, _, _), (now, covered, _), held = _with_and_without_preparation(
+        sweep, provider, sizes, 1, longest=3000, several=several, dynamic_leaf_chunk_enabled=True, dynamic_leaf_chunk_max=4000,
+        deferred_maintenance_enabled=several)
+    assert held and held <= covered and 0 < now <= calls
 
 
 def test_when_no_ready_leaf_fits_it_makes_as_many_calls_as_before(sweep, provider):

@@ -78,6 +78,7 @@ _MERGES_WITH_DEPTH_TARGET = 8  # #3439
 _MERGE_CONVERSATIONS_PER_PROCESS = 64
 _SCAN_LIMIT = 2000
 _MIN_FOREGROUND_SLOTS = 2
+_TRIES_PER_JOB = 2  # a job that waits comes back: a summary that fails is not asked for again and again
 _TURN_MARK_MAX_SECONDS = 3600
 _ROW_COLUMNS = (
     "store_id, session_id, source, role, content, tool_call_id, "
@@ -172,6 +173,8 @@ class _Job:
     merges_first: bool = False
     early: bool = False  # more than 15 % of the window below the trigger
     interrupted: bool = False  # by a turn, or an early job by a chat near its trigger; it goes on afterwards
+    again_at: float = 0.0  # it found no background call left; it goes on at this time
+    tries: Counter = field(default_factory=Counter)  # how often a leaf or merge was begun, without those that a turn stopped
 
     @property
     def key(self) -> tuple:
@@ -516,13 +519,27 @@ class _LeafPrep:
             self._prune_turns(time.monotonic())
             return bool(self._turns or self._compressing)
 
-    def _wait_for_turns(self) -> bool:
-        """The worker sleeps while a turn or a compaction runs; its end, or the end of a mark that nobody took back, wakes it."""
-        if not self._foreground_active():
-            return False
-        ends = [deadline - time.monotonic() for deadline in self._turns.values()]
-        self._condition.wait(max(1.0, min(ends)) if ends and not self._compressing else None)
-        return True
+    def _jobs_due(self) -> list[_Job]:
+        now = time.monotonic()
+        return [job for job in self._jobs.values() if job.again_at <= now]
+
+    def _next_job(self) -> _Job:
+        """The worker sleeps while no job can run: during a turn or a compaction, and while every job waits for a background
+        call. The end of the turn, of a mark that nobody took back, or of that wait wakes it."""
+        while True:
+            jobs, busy = self._jobs_due(), self._foreground_active()
+            if jobs and not busy:
+                job = self._jobs.pop(next((job for job in jobs if not job.early), jobs[0]).key)
+                job.again_at = 0.0
+                return job
+            times = list(self._turns.values()) if busy else [job.again_at for job in self._jobs.values()]
+            self._condition.wait(max(1.0, min(times) - time.monotonic()) if times and not self._compressing else None)
+
+    def _goes_on_with_calls(self, job: _Job, guard, calls: int = 1) -> None:
+        """The job found no background call left: it goes on when that many are free, without a new turn of its chat."""
+        if calls <= guard.max_calls:
+            at = max(time.monotonic(), guard.free_at(calls)) + 1.0
+            job.again_at = min(job.again_at or at, at)
 
     def generation(self, db_path: str) -> int:
         with self._condition:
@@ -788,6 +805,7 @@ class _LeafPrep:
         if not cached:
             return
         self._changed[key] = True
+        self._restored.add(key)  # its file isn't read any more, or a refused leaf would come back before the file is written
         drop = [leaf for leaf in cached if leaf in leaves]
         if reason is not None:
             self.counters[f"rejected_{reason}"] += len(drop)
@@ -847,10 +865,11 @@ class _LeafPrep:
     # -- worker --------------------------------------------------------------------------------------------
 
     def wait_idle(self, timeout: float) -> bool:
-        """True once no job runs or could run now: those that wait for the end of a turn don't count (tests, diagnostics)."""
+        """True once no job runs or could run now: those that wait for the end of a turn or for a background call don't count
+        (tests, diagnostics)."""
         with self._condition:
             return self._condition.wait_for(
-                lambda: not self._running and (not self._jobs or self._foreground_active()), timeout
+                lambda: not self._running and (not self._jobs_due() or self._foreground_active()), timeout
             )
 
     def _run(self) -> None:
@@ -858,10 +877,7 @@ class _LeafPrep:
             with self._condition:
                 self._running, self._job = False, None
                 self._condition.notify_all()
-                while not self._jobs or self._wait_for_turns():
-                    if not self._jobs:
-                        self._condition.wait()
-                job = self._jobs.pop(next((key for key, job in self._jobs.items() if not job.early), next(iter(self._jobs))))
+                job = self._next_job()
                 self._running, self._job = True, job
             try:
                 job.context.run(
@@ -875,9 +891,9 @@ class _LeafPrep:
                     exc_info=True,
                 )
             self.save_changed()
-            if job.interrupted:
+            if job.interrupted or job.again_at:
                 job.interrupted = False
-                with self._condition:  # it goes on after the turn or the other chat, unless its own next turn has asked meanwhile
+                with self._condition:  # it goes on after that, unless its own next turn has asked meanwhile
                     if self._generations.get(job.db_path, 0) == job.generation:
                         self._jobs.setdefault(job.key, job)
 
@@ -981,11 +997,12 @@ class _LeafPrep:
     def _gives_way(self, job: _Job) -> bool:
         """To a turn in any chat, and an early job to a chat near its trigger."""
         with self._condition:
-            job.interrupted = self._foreground_active() or job.early and any(not other.early for other in self._jobs.values())
-        return job.interrupted
+            if self._foreground_active() or job.early and any(not other.early for other in self._jobs_due()):
+                job.interrupted = True  # only the dispatcher takes it back: the next phase of the job must not go on
+            return job.interrupted
 
     def _held_by_spend_guard(self, profile: tuple[str, str], conversation_id: str, guard) -> None:
-        """#3443: the job returns because its own guard has no room; the next enqueue tries again."""
+        """#3443: the job returns because its own guard has no room; it goes on when there is some."""
         now = time.monotonic()
         with self._condition:
             if not self._job_held:
@@ -1006,7 +1023,9 @@ class _LeafPrep:
         self._job_held = False
         if self.generation(job.db_path) != job.generation:
             return
-        if time.monotonic() < self._quota_until.get((job.hermes_home, job.db_path), 0):
+        quota = self._quota_until.get((job.hermes_home, job.db_path), 0)
+        if time.monotonic() < quota:
+            job.again_at = quota  # another chat ran into it: this one tries for itself afterwards
             return
         if (
             hermes_auxiliary_compression_max_concurrency(job.hermes_home) == 1
@@ -1019,7 +1038,7 @@ class _LeafPrep:
             if job.merges_first:
                 self._prepare_merges(job, conn)
             self._prepare_on(job, conn)
-            if job.merge_plan and not job.merges_first:
+            if job.merge_plan and not job.merges_first and not job.interrupted:
                 self._prepare_merges(job, conn)
         finally:
             conn.close()
@@ -1067,12 +1086,15 @@ class _LeafPrep:
             guard = self._guard(job)
             if guard is None:
                 return
-            if not guard.allows():
-                self._held_by_spend_guard((job.hermes_home, job.db_path), job.conversation_id, guard)
-                return
             first = job.merges_first and not (job.early and self._calls_kept_for_others(guard, job.key))
-            if not _merge_call_available(guard, first) or not self._call_slot.acquire(blocking=False):
+            if guard.remaining() <= _calls_kept_for_leaves(guard, first):
+                if not guard.allows():
+                    self._held_by_spend_guard((job.hermes_home, job.db_path), job.conversation_id, guard)
+                self._goes_on_with_calls(job, guard, _calls_kept_for_leaves(guard, first) + 1)
                 return
+            if job.tries[True, index] >= _TRIES_PER_JOB or not self._call_slot.acquire(blocking=False):
+                return
+            job.tries[True, index] += 1
             provenance: dict[str, str] = {}
             try:
                 summary, level = summarize_with_escalation(
@@ -1343,16 +1365,17 @@ class _LeafPrep:
             if job.foreground_guard.remaining() < _MIN_FOREGROUND_SLOTS:
                 return
             kept = self._calls_kept_for_others(guard, job.key) if job.early else 0
-            if kept and guard.remaining() <= kept:
-                return  # these calls are for the chats that come close to their trigger
-            if not guard.allows():
+            if guard.remaining() <= kept:  # what is kept is for the chats that come close to their trigger
                 if chunk_end(lambda index: measure(index, cached=True)) > position:  # opens no file
-                    self._held_by_spend_guard((job.hermes_home, job.db_path), job.conversation_id, guard)
+                    if not guard.allows():
+                        self._held_by_spend_guard((job.hermes_home, job.db_path), job.conversation_id, guard)
+                    self._goes_on_with_calls(job, guard, kept + 1)
                 return
-            if not self._call_slot.acquire(
+            if job.tries[False, len(chain) + 1] >= _TRIES_PER_JOB or not self._call_slot.acquire(
                 blocking=False
             ):  # D-7: one worker model call per process
                 return
+            job.tries[False, len(chain) + 1] += 1
             date_audits: list[DateAudit] = []
             try:
                 if self.generation(job.db_path) != job.generation:
@@ -1563,7 +1586,8 @@ class _LeafPrep:
             if oldest in self._merge_recency:
                 self._drop_merge_state_locked(oldest)
             if oldest in self._unsaved:
-                del self._unsaved[oldest]  # its old file is not read again: it holds what was used or refused
+                del self._unsaved[oldest]
+                self._changed.pop(oldest, None)  # its old file is not read again: it holds what was used or refused
             else:
                 self._restored.discard(oldest)
 
@@ -1583,15 +1607,17 @@ class _PrepCall:
         from .engine import LeafPrepUnavailable
 
         with self.state._condition:
+            job = self.state._job
             if self.state._foreground_active():
-                self.state._job.interrupted = True
+                job.interrupted = True
+                job.tries[self.sources > 0, self.leaf] -= 1
                 raise LeafPrepUnavailable("foreground turn in flight")
-            if self.sources and not _merge_call_available(self.guard, self.first):
-                raise LeafPrepUnavailable("background merge call reserve reached")
-            if self.kept and self.guard.remaining() <= self.kept:
-                raise LeafPrepUnavailable("the remaining background calls are kept for other chats")
-            if self.guard.try_record_call():
+            reserve = _calls_kept_for_leaves(self.guard, self.first) if self.sources else self.kept
+            if self.guard.remaining() > reserve and self.guard.try_record_call():
                 return True
+            self.state._goes_on_with_calls(job, self.guard, self.guard.max_calls)  # it begins again with all calls free
+        if self.guard.allows():
+            raise LeafPrepUnavailable("the remaining background calls are kept for others")
         # #3443: a later attempt of an admitted call found no room: a hold, not a level-3 truncation
         self.state._held_by_spend_guard(self.profile, self.conversation_id, self.guard)
         raise LeafPrepUnavailable("background preparation spend guard full")
@@ -1637,9 +1663,9 @@ def _merges_kept(config) -> int:
     return _MERGES_WITH_DEPTH_TARGET if config.depth_target_ratio > 0 else _MERGES_PER_CONVERSATION
 
 
-def _merge_call_available(guard, first: bool = False) -> bool:
+def _calls_kept_for_leaves(guard, first: bool = False) -> int:
     # Keep at least one slot even when a one-call window rounds half down to zero.
-    return guard.remaining() > (0 if first else max(1, guard.max_calls // 2))
+    return 0 if first else max(1, guard.max_calls // 2)
 
 
 class compress_in_flight:

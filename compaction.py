@@ -5758,8 +5758,10 @@ class CompactionMixin:
                 return "break", None
             return "continue", None
 
-        # A typed /compress that went on behind ready leaves: something is left of what its calls would take.
-        if state.promoted_leaves and self._left_of_the_typed_call(state, state.working_messages):
+        # A typed /compress that went on behind ready leaves: something is left of what its calls would take. Never more calls
+        # than those, also when the model refuses a long text and a call takes less.
+        if (state.promoted_leaves and state.leaf_passes - state.promoted_leaves < len(state.typed_calls or ())
+                and self._left_of_the_typed_call(state, state.working_messages)):
             return "continue", None
 
         if not self._config.dynamic_leaf_chunk_enabled:

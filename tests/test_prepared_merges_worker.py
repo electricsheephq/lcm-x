@@ -379,7 +379,7 @@ def test_merge_gates_after_leaf_step(make_engine, prep, worker, model, monkeypat
         elif gate == "background-guard":
             guard = prep._guard(job)
             assert guard.remaining() > guard.max_calls // 2
-            monkeypatch.setattr(guard, "allows", lambda: False)
+            guard._calls = [leaf_prep.time.monotonic()] * guard.max_calls
         elif gate == "call-slot":
             assert prep._call_slot.acquire(blocking=False)
         elif gate == "generation":
