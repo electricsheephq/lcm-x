@@ -203,13 +203,13 @@ def test_filter_switch_bytes(tmp_path, monkeypatch, live, enabled):
 # And for ``load-page`` and ``load-anchor`` alone: the page no longer searches the chat for a stored summary head.
 BASELINES = {
     ("off", "replay", "response"): "6c128982bb07518ba23ce8180c82459c901a2b127199985eb1b8bd3f8568063d",
-    ("off", "replay", "sql"): "fd41dc180f2411a151d30464623c7d9bce4c325d0516e01e7a897525defdbff2",
+    ("off", "replay", "sql"): "eaac2fa9914c9163fc124a4fed8ab52b9f0a6db6914fc9f3982d43029f205911",
     ("off", "live", "response"): "0d3c05408c04c81565171d9f918d92d91390fea156a38416c29425d7208c2d98",
-    ("off", "live", "sql"): "57e285ba22cd871725e5fbc3a8647d79159e586ec6b093be49dc9165af3d3a04",
+    ("off", "live", "sql"): "70ceeddd9f7796602d82234826dd95af5e80271967d7ae2d4b8806877c293e2d",
     ("on", "replay", "response"): "cfc90e55353b4fe0097357b54bfbf02e325a50153406eb180154c24e8972a4f9",
-    ("on", "replay", "sql"): "df900154a78564d29d69fde986995672755dc1f6a547d3c918719cf0c222c53f",
+    ("on", "replay", "sql"): "0db3a66da871305b796a3893505265073847f33dd41d25ec29aba7c55d2f64aa",
     ("on", "live", "response"): "0d3c05408c04c81565171d9f918d92d91390fea156a38416c29425d7208c2d98",
-    ("on", "live", "sql"): "670710f5b78b58654cdfc50dfdb8ec36ee739696866f2262574593f0fb5aff40",
+    ("on", "live", "sql"): "38be5e00e490b03408e251837de75eff854d453da38ca216910d8c865f535743",
 }
 
 

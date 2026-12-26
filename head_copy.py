@@ -255,11 +255,13 @@ def head_copies_in_list(conn, where, args) -> tuple[set[int], dict[int, int]]:
     the same host time. The cost follows the marked rows, not the length of the chat, and a row in doubt stays.
     """
     stamp = "observed_at" if _has_observed_at(conn) else "NULL AS observed_at"
-    in_list = f"+{' AND '.join(where)}"  # "+": session_id is the first condition, and its index would walk the chat
+    # "+": session_id is the first condition, and its index would walk the chat. The list stands before the shape,
+    # so that the text of other chats' marked rows is not read.
+    in_list = f"+{' AND '.join(where)}"
     found = _read_head_copy_candidates(
         conn, "SELECT store_id, session_id, conversation_id, role, content, tool_call_id, tool_calls, tool_name, "
         f"{stamp} FROM messages WHERE store_id IN (SELECT store_id FROM message_relations "
-        f"WHERE kind='generated_unproven') AND {_head_copy_shape_sql()} AND {in_list} ORDER BY store_id", args,
+        f"WHERE kind='generated_unproven') AND {in_list} AND {_head_copy_shape_sql()} ORDER BY store_id", args,
     )
     copies: set[int] = set()
     starts: dict[int, int] = {}

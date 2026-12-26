@@ -1218,12 +1218,11 @@ def lcm_load_session(args: Dict[str, Any], **kwargs) -> str:
                 session_id, roles=roles or None, time_from=time_from, time_to=time_to,
             )
 
-            copies_in_chat, _ = head_copies_in_list(store.connection, *store._session_load_where(session_id))
             copies, starts = head_copies_in_list(store.connection, where, where_args)
             copy_filter = {"_copy_ids": copies} if copies else {}
             total_messages = store._count_session_rows(where, where_args) - len(copies)
             rows = store.load_session_window(
-                session_id, anchor_store_id=anchor, window_cap=40, _snapshot_copy_ids=lambda _: copies_in_chat, **window)
+                session_id, anchor_store_id=anchor, window_cap=40, _snapshot_copy_ids=lambda _: copies, **window)
             window_end = rows[-1]["store_id"] if rows else anchor
             if rows and (roles or time_from is not None or time_to is not None):
                 rows = [r for r in store.load_session_page(

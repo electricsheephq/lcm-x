@@ -222,6 +222,26 @@ def test_a_window_follows_the_same_rule(chat, filters):
         twin: "carry on", own: MARK + "go ahead"}
 
 
+def test_a_walk_from_a_window_shows_every_message_once(chat):
+    engine, _, ours, _ = chat
+    first = say(engine, 8, "the second question")
+    copy = marked(engine, 9, ours + "\n\ncarry on", sent=5)
+    rest = [say(engine, 10, "The answer.", "assistant"), say(engine, 11, "the third question"),
+            say(engine, 12, "The last answer.", "assistant")]
+    engine._store._event_time_dates = False  # so the filter leaves the original out and lets the copy through
+    since = {"time_from": START + 60 * 6}
+
+    found, page = [], load(engine, anchor_store_id=first, before=0, after=2, **since)
+    while True:
+        assert page["total_messages"] == 5
+        found += shown(page)
+        if not page["has_more"]:
+            break
+        page = load(engine, after_store_id=page["next_cursor"], **since)
+
+    assert found == [first, copy, *rest]
+
+
 def test_a_window_around_nothing_is_empty(engine):
     old = say(engine, 0, "the first question", session="elsewhere")
     alone = marked(engine, 1, head(engine, [old]))
@@ -283,3 +303,22 @@ def test_only_named_rows_are_read(chat):
         assert not any(step.startswith("SCAN") for step in plan), plan
         assert any("INTEGER PRIMARY KEY" in step or "idx_msg_conversation_observed (conversation_id=? AND observed_at=?" in step
                    or "idx_msg_relations_store" in step for step in plan), plan
+
+
+def test_the_text_of_marked_rows_in_other_chats_is_not_read(chat):
+    engine, _, ours, _ = chat
+    own = marked(engine, 9, ours + "\n\ngo ahead")
+    for number in range(5):
+        marked(engine, 10 + number, f"{ours}\n\nelsewhere {number}", session=f"other {number}")
+    read = []
+
+    def glob(pattern, text):
+        read.append(text)
+        return text.startswith("[")
+
+    engine._store.connection.create_function("glob", 2, glob)
+    for args in ({}, {"anchor_store_id": own}):
+        assert shown(load(engine, **args))[own] == MARK + "go ahead"
+
+    assert any("go ahead" in text for text in read)
+    assert not any("elsewhere" in text for text in read)
