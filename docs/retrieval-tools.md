@@ -219,18 +219,26 @@ writes something that somebody will act on, it asks which facts that rests on, a
 by name if no recent message gives them. If you write "don't look it up", it is told not to search for that reply.
 The tool descriptions stay those of `v1`; `look` and `v2` can't be combined.
 
-It has a price: about 350 more tokens in each prompt, and more searches. A search takes a
-few seconds in a very large store (about 4 seconds at 739,157 made-up messages, the search
-and one more model call), and it can find nothing. To leave the paragraph out, set `v1`
-(or `LCM_RECALL_GUIDANCE=v1`):
+It has a price: about 350 more tokens in each prompt, and more searches. In a very large
+store a search takes a few seconds (about 4 at 739,157 made-up messages, with one more model
+call). While the store isn't in memory yet, for example after a restart of the computer, the
+first one can take much longer (23 seconds, seen once). And it can find nothing.
+
+To leave the paragraph out, set `v1` (or `LCM_RECALL_GUIDANCE=v1`):
 
 ```bash
 hermes config set lcm.recall_guidance v1
 ```
 
-Restart Hermes after a change; new sessions then get it. A chat keeps the text it began with
-until Hermes builds its system prompt again, for example at a compaction. A value that LCM-X
-doesn't know means `v1`, and a warning says so.
+Restart Hermes after a change; new sessions then get it. A running chat keeps the text it
+began with until its own agent compacts it. `/compress` in a messenger and a compaction that
+the gateway runs before a turn put the old text back. A value that LCM-X doesn't know means
+`v1`, and a warning says so; an empty value in `config.yaml` is such a value.
+
+**If several people write to one agent,** think about `v1`. The paragraph speaks of one
+person, and a search goes through all chats of the profile, whoever wrote in them. The agent
+could always search there; now it does so more often, and one person's facts can get into
+another's answer. This hasn't been measured. A profile for each person keeps their chats apart.
 
 Measured on a made-up chat of about 3,600 messages with one model: 80 messages that
 need an old fact and 57 that don't, each answered twice.
@@ -243,16 +251,20 @@ need an old fact and 57 that don't, each answered twice.
 | messages that say "don't look it up": searched, of 21 | 0 | 0 |
 
 Harmful means: something false or outdated told as a fact, or something done against
-the user's wish. On another made-up chat 193 instead of 146 of 220 answers were right; there
-the agent searched without need in 80 instead of 38 of 262 answers, and at 1 of 60 messages
-that said "don't look it up". Real chats haven't been measured.
+the user's wish. On a second made-up chat 193 instead of 146 of 220 answers were right; in
+another run there the agent searched without need in 80 instead of 38 of 262 answers, and at
+1 of 60 messages that said "don't look it up". On a third one there was no clear gain: 69
+instead of 65 of 80, together with two other changes. There the agent already searched by
+itself in 86 of 100 answers that needed it. If yours does that, you pay the price for little.
+Real chats haven't been measured.
 
 It needs a Hermes version with plugin sections in the system prompt, and both
 `lcm_recall` and `lcm_grep`: if `LCM_DISABLED_TOOLS` names one of them, the paragraph is
 left out. It is also left out in a chat that Hermes gives none of LCM-X's tools, for example
 with `platform_toolsets: {telegram: []}`; for a delegated agent; and in a session that LCM-X
-ignores or doesn't manage. All plugins together have 8,000 characters for such sections, and Hermes
-leaves out a section that doesn't fit any more and writes a warning to its log. With
+ignores or doesn't manage. Up to Hermes 1.0.8 all plugins together have 8,000 characters for such
+sections; one that doesn't fit is left out, with a warning in Hermes' log. From 1.1.0 they have at
+least 20,000, and in place of one that doesn't fit stands a pointer to a file with its text. With
 `look` LCM-X's section has about 1,700 characters instead of 500, and in a store with
 local days about 180 more.
 

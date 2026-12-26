@@ -250,6 +250,8 @@ def run(first: int, last: int, out: Path) -> None:
                     # must still precede it, unchanged and in order.
                     assert canonical(messages[-1]) == canonical({"role": "user", "content": user_text(first)}), \
                         "I5 continuity: first request newest user changed"
+                    assert not any(c["turn"] == turn and c["status"] == "compacted" for c in compactions), \
+                        f"I5 continuity: a compaction ran before the first request after the restart (turn {turn})"
                     restored = messages[-len(terminal["history"]) - 1:-1]
                     (out / "resume-request.json").write_text(json.dumps(restored, indent=2))
                     assert_restored_history(restored, terminal["history"])
@@ -352,7 +354,7 @@ def run(first: int, last: int, out: Path) -> None:
         if last == 300:
             assert checks[-1]["max_depth"] >= 1, "I4 DAG: no condensation above leaf level"
             assert list((home / "lcm_externalized").rglob("*.json")), "I3 recall: no large outputs externalized"
-        if last == 150:
+        if first == 1:
             terminal_path.write_text(json.dumps({"history": [canonical(m) for m in history],
                                                  "tail": [canonical(m) for m in history[-TAIL:]]}, indent=2))
     finally:
