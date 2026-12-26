@@ -241,7 +241,9 @@ Hermes 1.1.0). A value that LCM-X doesn't know means
 person, and a search can go through all chats of the profile, whoever wrote in them. The agent
 could always search there; now it does so more often, and one person's facts can get into
 another's answer. This hasn't been measured. With a profile for each person, LCM-X searches only
-that person's chats.
+that person's chats, as long as each profile has a store of its own. That is the default
+(`lcm.db` in the profile's home). If you set `LCM_DATABASE_PATH` yourself, check that no two
+profiles share a store.
 
 Measured on a made-up chat of about 3,600 messages with one model: 80 messages that
 need an old fact and 57 that don't, each answered twice.
