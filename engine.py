@@ -10619,6 +10619,7 @@ class LCMEngine(
         provisional_tool_rewind: set[int] = set()
         if self._ingest_cursor_needs_reconcile:
             reconcile_messages = self._cold_reader_replay_messages(messages, replay_messages, ignored_original_messages)
+            self._identity_anchor_note_media(messages)
 
             @lru_cache(maxsize=1)
             def ingest_drop_decisions() -> list[bool]:
