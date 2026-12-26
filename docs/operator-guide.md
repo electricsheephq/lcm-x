@@ -441,7 +441,9 @@ and re-upgrade.
 These points apply when you go back past the release they name. The notes of the releases in between
 can add more:
 
-- **v0.35.0.** Restart every Hermes process that uses the store after going back. A store that began empty with v0.35.0
+- **v0.35.0.** If you sign in with Codex, first run `hermes config set compression.codex_responses_native false`. Otherwise
+  OpenAI's own compaction is on again, and LCM-X makes few or no summaries (#1068).
+  Restart every Hermes process that uses the store after going back. A store that began empty with v0.35.0
   counts days in your own time zone; an older release counts them in UTC and rebuilds the day, week and month summaries. While
   both run on one store, each keeps changing them back. Messages and other summaries are not touched.
 - **v0.33.0.** It changes no tables or columns; keep the database. v0.32.1 ignores the profile stamp, so the guard

@@ -33,7 +33,8 @@ as v0.34.2 does. Real-host CI also checks Hermes 1.0.7 and 1.1.0.
 - **Commands:** `/lcm status`, `/lcm map`, `/lcm doctor` and `/lcm help` work without a setting and change nothing (#3929).
 - **Not finished, off by default:** background preparation of summaries (#3439).
 
-No table and no column is new. To go back, stop every Hermes process, reinstall v0.34.2 with
+No table and no column is new. To go back, stop every Hermes process (with a Codex sign-in, first run
+`hermes config set compression.codex_responses_native false`), reinstall v0.34.2 with
 `hermes plugins install https://github.com/electricsheephq/lcm-x --force --ref 4b3751247251bf63a3a38417bd5739f2e46aee9d`
 and keep the database. The [operator guide](operator-guide.md#going-back-to-an-earlier-release) says what changes on the way.
 
