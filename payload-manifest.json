@@ -1,12 +1,12 @@
 {
-  "source_sha": "8407fa155c26b75904b79e0f5fc432dcc1142e59",
-  "tooling_sha": "8407fa155c26b75904b79e0f5fc432dcc1142e59",
+  "source_sha": "af631e53ed63fa3d38ed64cdedafb3aff83164d1",
+  "tooling_sha": "af631e53ed63fa3d38ed64cdedafb3aff83164d1",
   "allowlist_sha256": "83b8bf2418d229639abd5bd72bae468b6263549fa601bb763943864add830f07",
   "builder_version": 2,
   "tooling_dirty": false,
   "readme_omitted_links": [],
   "file_count": 136,
-  "total_bytes": 6160992,
+  "total_bytes": 6163560,
   "files": [
     {
       "path": "LICENSE",
@@ -16,7 +16,7 @@
     {
       "path": "README.md",
       "bytes": 1094,
-      "sha256": "738d27d9d88a205cf86845d58efeebe2e49dbea7d7b088428c0deb8747dccf75"
+      "sha256": "c1f33393871f873b08051c4c2e4615e04ce90cfc13c2b55077bca49f17bf922e"
     },
     {
       "path": "__init__.py",
@@ -635,8 +635,8 @@
     },
     {
       "path": "summary_prefix.py",
-      "bytes": 9480,
-      "sha256": "3822b1519d93adb44d8f827aa90f3758c1ea9affac97fd9cc13065c308e45196"
+      "bytes": 12048,
+      "sha256": "dad843ffe7de551d55d4bc7ac95ab761037cfe918e80c802fd06f5ae2579d5a9"
     },
     {
       "path": "summary_stamps.py",
