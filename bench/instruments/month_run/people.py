@@ -42,6 +42,7 @@ class Cell:
     older: bool = False  # the last release made the store and played the days up to the first restart
     asks: bool = False  # a question about a day starts work on missing days; without it only the compactions do
     why: str = ""
+    stretches: int = 3  # from a start to the next restart; with two the month ends after 21 days
 
 
 CELLS = {
@@ -49,7 +50,7 @@ CELLS = {
     "new-york-quiet": Cell("America/New_York", "quiet", asks=True, why="a chat that never needs a compaction gets no texts; #3280: New York's evening"),
     "utc-slow-older": Cell("UTC", "normal", "slow", older=True, why="#3863: months in a store of the last release; an update in the middle of a chat"),
     "bangkok-several": Cell("Asia/Bangkok", "several", why="#3864: facts of earlier chats are found; chats too short for a compaction get no texts"),
-    "new-york-busy": Cell("America/New_York", "busy", "slow and away", why="tool steps, a compaction in the middle of a turn, and a night without the model"),
+    "new-york-busy": Cell("America/New_York", "busy", "slow and away", stretches=2, why="tool steps, a compaction in the middle of a turn, and a night without the model"),
 }
 
 

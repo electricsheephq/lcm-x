@@ -10,6 +10,7 @@ import importlib.util
 import json
 import logging
 import os
+import re
 import sqlite3
 import sys
 import threading
@@ -69,7 +70,7 @@ class Hermes:
 
 class Log(logging.Handler):
     def __init__(self):
-        super().__init__(logging.WARNING)
+        super().__init__()  # every level: the product tells of most exceptions it goes on after only with DEBUG
         self.errors = Counter()
 
     def emit(self, record):
@@ -171,6 +172,7 @@ class Month:
         self.model, self.log = Model(cell, self.clock), Log()
         logger = logging.getLogger("hermes_lcm")
         logger.addHandler(self.log)
+        logger.setLevel(logging.DEBUG)
         logger.propagate = False
         self.hermes = load(tree, folder / "home", self.clock, self.model)
         self.said = self.read("said.json", [])
@@ -255,18 +257,24 @@ class Month:
 
     def read_prompt(self):
         """What the model is sent: the section, the newest messages word for word, and a summary as soon as an older one is missing."""
-        said, here = [content for _, content, _ in self.said[int(self.session[-5:]):]], {row["content"] for row in self.chat}
+        said, here = [content for _, content, _ in self.said[int(self.session[-5:]):]], set()
+        for row in self.view:
+            text, known = row["content"], [self.said[int(number)][1] for number in re.findall(r"(?:^|\n\n)(\d{5}) ", row["content"])]
+            here.update(content for content in known if content in text)  # joined messages stand in one row
+            for content in known:
+                text = text.replace(content, "", 1)
+            here |= {text} if text.strip() else set()
         self.note("section in the prompt", "lcm_recall" in self.prompt)
         self.note("the prompt", here.issuperset(said[-2:]) and (here.issuperset(said) or not here.issubset(said)))
 
     def say(self, role, tokens, fact=None, **more):
         content = people.padded(f"{len(self.said):05d} {fact.text if fact else ''} ", tokens).strip()  # as Hermes reads it back
         row = {"role": role, "content": content, "message_uid": f"uid-{len(self.said):05d}", "timestamp": self.clock.now, **more}
+        sent = self.size() if role == "assistant" else 0  # what the provider was sent: the answer isn't in it (agent/turn_usage.py)
         self.view, self.chat = [*self.view, row], [*self.chat, dict(row)]
         self.said.append([role, content, self.clock.now])
         if role == "assistant":  # the provider's own count, as Hermes passes it on after each answer
-            size = self.size()
-            self.engine.update_from_response({"prompt_tokens": size, "completion_tokens": tokens, "total_tokens": size + tokens})
+            self.engine.update_from_response({"prompt_tokens": sent, "completion_tokens": tokens, "total_tokens": sent + tokens})
 
     def compress(self, tokens):
         """One compaction, and what Hermes does with its list (agent/conversation_compression.py: _commit_compaction, _finish_compaction_boundary)."""
@@ -341,6 +349,7 @@ class Month:
 
         A person who doesn't ask is only read here: the answer must not start the work that a real question starts.
         """
+        active = self.active
         if self.idle():
             self.new_agent()
         with closing(sqlite3.connect(self.database)) as db:
@@ -352,7 +361,7 @@ class Month:
             self.read_days()
         finally:
             vars(self.engine).pop("_schedule_rollup_maintenance", None)
-            self.active = self.clock.now
+            self.active = self.clock.now if self.cell.asks else active  # reading isn't a message: it keeps no agent alive
         if datetime.fromtimestamp(self.clock.now, self.zone).hour == 13:
             self.search()
 

@@ -26,16 +26,16 @@ RECORDED = Path(__file__).with_name("recorded.json")
 MINUTES = 30  # for one stretch; far more than any takes
 # Name of a number -> whether more is better, how much of a change says nothing (a share: of the whole; a count: of
 # itself), and the feature it stands for. Measured in bangkok-slow and new-york-busy with another size of the summarised pieces, 23,000
-# or 25,000 tokens instead of 24,000: "summary opened" moves by 0.105, the minutes by 0.12, other counts by 0.1 and other shares by 0.02
-# at most. Where a 0 stands nothing moved.
+# or 25,000 tokens instead of 24,000: "summary opened" moves by 0.105, the minutes by 0.12, "yesterday" and "in one step" by 0.033, other
+# counts by 0.1 and other shares by 0.02 at most. Where a 0 stands nothing moved.
 NUMBERS = {
     "lost": (False, 0, "storing each message"), "extra": (False, 0, "storing each message once"),
     "days": (True, 0, "text of a day"), "weeks": (True, 0, "text of a week"), "months": (True, 0, "text of a month"),
     "ready when asked": (True, 0.02, "texts in time"), "facts in days": (True, 0.02, "text of a day"), "facts in weeks": (True, 0.02, "text of a week"),
     "facts in months": (True, 0.02, "text of a month"), "requests": (False, 0.15, "the background worker"), "worker minutes": (False, 0.15, "the background worker"),
-    "today": (True, 0.02, "lcm_recent"), "yesterday": (True, 0.02, "lcm_recent"), "a date": (True, 0.02, "lcm_recent"), "7 days": (True, 0.02, "lcm_recent"),
+    "today": (True, 0.02, "lcm_recent"), "yesterday": (True, 0.04, "lcm_recent"), "a date": (True, 0.02, "lcm_recent"), "7 days": (True, 0.02, "lcm_recent"),
     "30 days": (True, 0.02, "lcm_recent"), "last week": (True, 0.02, "lcm_recent"), "last month": (True, 0.02, "lcm_recent"),
-    "in one step": (True, 0.02, "lcm_recent"), "of another day": (False, 0.1, "lcm_recent"),
+    "in one step": (True, 0.04, "lcm_recent"), "of another day": (False, 0.1, "lcm_recent"),
     "by words": (True, 0, "lcm_grep"), "answers by words": (True, 0, "lcm_grep"), "recalled": (True, 0.02, "lcm_recall"),
     "message opened": (True, 0, "lcm_expand after a search"), "chat opened": (True, 0, "lcm_load_session after a search"),
     "summary opened": (True, 0.12, "lcm_expand after a search"),
@@ -70,7 +70,7 @@ def play(name, tree, older, folder):
     env = {"PATH": os.environ["PATH"], "HOME": str(folder / "home"), "HERMES_HOME": str(folder / "home"), "TMPDIR": str(folder),
            "TZ": cell.zone, "LCM_RECALL_QUERY_TIMEOUT_S": "600",  # it counts real seconds, and a busy machine isn't what is played here
            "PYTHONPATH": str(REPO), "PYTHONDONTWRITEBYTECODE": "1", "PYTHONHASHSEED": "0"}
-    for stretch in range(len(people.RESTARTS) + 1):
+    for stretch in range(cell.stretches):
         used = older if cell.older and stretch == 0 else tree
         with open(folder / f"log-{stretch}.txt", "w") as log:
             code = subprocess.run([sys.executable, "-B", "-m", "bench.instruments.month_run.play", name, str(used), str(folder), str(stretch)],
@@ -141,7 +141,7 @@ def changes(before, after):
                 continue
             missing = (new[1] - new[0]) - (old[1] - old[0])
             old, new = (value[0] / (value[1] or 1) for value in (old, new))
-            if (new - old) * missing >= 0 or old and abs(new - old) <= slack:
+            if old and new and ((new - old) * missing >= 0 or abs(new - old) <= slack):  # the first one ever, or the last one gone, always counts
                 continue
             slack = 0
         elif name in ("requests", "worker minutes"):
@@ -227,7 +227,8 @@ def main():
         text = json.dumps({"known gaps": gaps, "cells": recorded | numbers}, indent=1)
         RECORDED.write_text(re.sub(r"\[\s+(\d+),\s+(\d+)\s+\]", r"[\1, \2]", text) + "\n")
         return 0
-    red, command = {}, "python -B -m bench.instruments.month_run.run --work FOLDER --cells"
+    other = [f"--tree {asked.tree[0]}"] * (asked.tree != [str(REPO)]) + [f"--older {asked.older}"] * (asked.older != people.OLDER_RELEASE)
+    red, command = {}, " ".join(["python -B -m bench.instruments.month_run.run --work FOLDER", *other, "--cells"])
     for (tree, name), numbers in results.items():
         before = measure(tree, name)
         if before is None:

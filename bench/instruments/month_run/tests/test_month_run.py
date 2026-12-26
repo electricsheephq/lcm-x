@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -165,6 +166,25 @@ def test_a_date_of_the_tools_that_is_not_the_persons_is_counted():
     assert noted(this)["the tools' date"] == [0, 1]
 
 
+def test_the_provider_counts_the_request_without_the_answer():
+    told = []
+    this = month(engine=SimpleNamespace(update_from_response=told.append))
+    this.size = lambda: 1000 + sum(len(row["content"]) for row in this.view)
+    this.say("user", 100)
+    this.say("assistant", 50)
+    assert told == [{"prompt_tokens": 1400, "completion_tokens": 50, "total_tokens": 1450}]
+
+
+@pytest.mark.parametrize("asks", [True, False])
+def test_reading_a_day_keeps_an_agent_only_for_a_person_who_asks(asks, tmp_path):
+    with sqlite3.connect(tmp_path / "lcm.db") as db:
+        db.executescript("CREATE TABLE metadata(key, value); CREATE TABLE lcm_rollups(period_kind, period_start, status, summary);")
+    this = month(replace(NEW_YORK, asks=asks), engine=SimpleNamespace(), database=tmp_path / "lcm.db", on_time=[0, 0], active=100.0, clock=SimpleNamespace(now=1000.0))
+    this.read_days = lambda: None
+    this.ask()
+    assert this.active == (1000.0 if asks else 100.0)
+
+
 @pytest.mark.parametrize("asks", [True, False])
 def test_only_a_person_who_asks_starts_the_work_of_a_question(asks, tmp_path):
     class Engine:
@@ -207,9 +227,12 @@ def test_every_old_fact_and_answer_counts_whether_the_search_finds_it_or_not():
                            "a message is opened": [1, 9], "a summary is opened": [0, 9], "lcm_describe": [1, 9], "lcm_grep: an answer": [1, 3]}
 
 
-@pytest.mark.parametrize("prompt, good", [("ABCD", 1), ("SCD", 1), ("CD", 0), ("SD", 0), ("SC", 0)])
+@pytest.mark.parametrize("prompt, good", [("ABCD", 1), ("SCD", 1), ("CD", 0), ("SD", 0), ("SC", 0), ("(SC)D", 1), ("(BC)D", 0), ("A(BC)D", 1)])
 def test_the_prompt_needs_the_newest_messages_and_a_summary_for_what_is_gone(prompt, good):
-    this = month(said=[["user", letter, 0] for letter in "ABCD"], chat=[{"role": "user", "content": letter} for letter in prompt])
+    said = dict(zip("ABCD", ("00000 one", "00001 two", "00002 three", "00003 four")))
+    rows = [group.strip("()") for group in re.findall(r"\(\w+\)|\w", prompt)]  # in brackets: joined to one message; S: a summary
+    this = month(said=[["user", text, 0] for text in said.values()], chat=[],  # what the model is sent is the list, not the database
+                 view=[{"role": "user", "content": "\n\n".join(said.get(letter, "[Recent Summary]") for letter in row)} for row in rows])
     this.read_prompt()
     assert noted(this) == {"section in the prompt": [1, 1], "the prompt": [good, 1]}
     this.prompt = ""
@@ -289,7 +312,8 @@ def test_only_errors_and_swallowed_exceptions_of_the_log_count():
         raise ValueError("inside")
     except ValueError:
         logger.warning("went on", exc_info=True)
-    assert log.errors == Counter({"a fault in %s": 2, "went on <- ValueError('inside')": 1})
+        logger.debug("went on without a word", exc_info=True)
+    assert log.errors == Counter({"a fault in %s": 2, "went on <- ValueError('inside')": 1, "went on without a word <- ValueError('inside')": 1})
 
 
 # ---- the stand-in for the model
@@ -344,7 +368,7 @@ def test_each_number_can_turn_red_and_green(number):
 
 @pytest.mark.parametrize(("before", "after", "worse"), [
     ([32, 33], [31, 32], False), ([31, 32], [32, 33], False), ([0, 32], [0, 31], False), ([2, 2], [1, 1], False), ([0, 0], [0, 0], False),
-    ([1007, 1065], [926, 995], True), ([33, 33], [32, 33], True), ([0, 33], [0, 33], False), ([5, 5], [0, 0], True), ([1, 1], [0, 0], True),
+    ([1007, 1065], [926, 995], True), ([33, 33], [32, 33], True), ([0, 33], [0, 33], False), ([1, 33], [0, 32], True), ([5, 5], [0, 0], True), ([1, 1], [0, 0], True),
     ([38, 90], [0, 52], True), ([90, 90], [9, 9], True), ([68, 68], [2, 2], True), ([46, 90], [1, 45], True)])
 def test_a_day_less_that_was_possible_is_no_loss_but_far_less_is(before, after, worse):
     assert run.changes(NUMBERS | {"weeks": before}, NUMBERS | {"weeks": after}) == (["weeks"] if worse else [], [])
@@ -352,7 +376,7 @@ def test_a_day_less_that_was_possible_is_no_loss_but_far_less_is(before, after, 
 
 @pytest.mark.parametrize(("name", "before", "after", "worse"), [
     ("summary opened", [44, 86], [35, 86], False), ("summary opened", [44, 86], [29, 86], True), ("in one step", [1129, 2070], [1100, 2070], False),
-    ("in one step", [1129, 2070], [1080, 2070], True), ("yesterday", [225, 225], [221, 225], False), ("yesterday", [225, 225], [217, 225], True),
+    ("in one step", [1129, 2070], [1040, 2070], True), ("yesterday", [225, 225], [221, 225], False), ("yesterday", [225, 225], [214, 225], True),
     ("yesterday", [0, 225], [2, 225], None), ("prompt", [429, 429], [428, 429], True), ("weeks", [5, 5], [4, 5], True), ("compactions", 65, 70, False), ("compactions", 65, 80, True)])
 def test_what_a_harmless_change_moves_is_no_loss_but_the_first_facts_ever_are_a_gain(name, before, after, worse):
     assert run.changes(NUMBERS | {name: before}, NUMBERS | {name: after}) == ([name] if worse else [], [name] if worse is None else [])
@@ -365,6 +389,10 @@ def test_more_requests_are_a_loss_only_without_more_texts():
     assert run.changes(some, some | {"requests": 30}) == (["requests"], [])
     assert run.changes(none, none | {"requests": 340}) == (["requests"], []) and run.changes(some, none | {"requests": 340})[0] == ["days", "requests"]
     assert run.changes(none | {"of another day": 0}, some | {"of another day": 45}) == ([], ["days"])
+
+
+def test_the_first_text_ever_is_a_gain_also_when_as_many_are_missing_as_before():
+    assert run.changes(NUMBERS | {"weeks": [0, 32]}, NUMBERS | {"weeks": [1, 33]}) == ([], ["weeks"])
 
 
 def test_a_number_without_a_record_is_red():
@@ -398,6 +426,15 @@ def test_the_exit_code_and_the_line_that_says_what_to_do(number, value, code, wo
     said = capsys.readouterr()
     assert word in said.out + said.err
     assert ("text of a day" in said.out and "--cells bangkok-slow --write" in said.out) == (code == 1)
+
+
+def test_the_command_to_play_again_names_the_same_trees(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(run, "play", lambda *_: NUMBERS | {"error lines": {}, "used": {}, "days": [30, 100]})
+    monkeypatch.setattr(run, "unpack", lambda tree, work: tmp_path / tree)
+    monkeypatch.setattr(run, "RECORDED", tmp_path / "recorded.json")
+    run.RECORDED.write_text(json.dumps({"known gaps": {}, "cells": {"bangkok-slow": NUMBERS}}))
+    monkeypatch.setattr(sys, "argv", ["run", "--work", str(tmp_path / "work"), "--cells", "bangkok-slow", "--tree", "abc", "--older", "def"])
+    assert run.main() == 1 and "run --work FOLDER --tree abc --older def --cells bangkok-slow --write" in capsys.readouterr().out
 
 
 def test_the_facts_of_another_day_in_the_first_texts_are_printed(monkeypatch, capsys, tmp_path):

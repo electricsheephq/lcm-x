@@ -4,7 +4,7 @@ One command plays a month of chat through the real engine at default settings (b
 numbers what each of them would get: messages stored, texts for days, weeks and months, facts under the right day,
 facts found by search, the section in the system prompt, and errors in the log. It also prints which feature was used on
 which day. No network, no model, no key. The ordinary test plays all five people, one test for each (up to 2 processor
-minutes, `new-york-busy` about 8).
+minutes, `new-york-busy` about 5).
 
 ```sh
 python -B -m bench.instruments.month_run.run --work "$OUT"                       # all cells, against recorded.json
@@ -33,9 +33,9 @@ restart that release answers, also the first questions.
 | `new-york-quiet` | one short message a day, a model that answers in 20 seconds | a chat that never needs a compaction gets no texts (a known gap); the evening that counts as the next day (#3280) |
 | `utc-slow-older` | as the first, but the store was made by v0.34.2, whose own code plays the first ten days | facts of a month that `lcm_recent` doesn't give in an older store (#3863); an update in the middle of a chat |
 | `bangkok-several` | as the first with a quick model, but three new chats a day, each too short for a compaction | facts of earlier chats that `lcm_recall` doesn't find (#3864); chats too short for a compaction, which get no texts |
-| `new-york-busy` | eight tool steps in each turn, the slow model, and one night without any | a compaction in the middle of a turn, long tool results, and texts that don't come back after the night. It shows compactions that never get done best: without the repair of #3953 it has fewer days with a text than the other slow ones (6 against 12) |
+| `new-york-busy` | eight tool steps in each turn, the slow model, and one night without any | a compaction in the middle of a turn, long tool results, and texts that don't come back after the night. It shows compactions that never get done best: without the repair of #3953 only 6 of its 20 days have a text |
 
-Everybody writes for 33 days, restarts twice, and tells facts at 00:20, 06:30, 12:40, 19:35 and 23:40 of their own day.
+Everybody writes for 33 days, restarts twice (`new-york-busy` 21 days with one restart, because its days take the machine longest), and tells facts at 00:20, 06:30, 12:40, 19:35 and 23:40 of their own day.
 
 ## What the numbers mean
 
@@ -58,7 +58,7 @@ Everybody writes for 33 days, restarts twice, and tells facts at 00:20, 06:30, 1
 | `facts in the prompt` | facts of the open chat that still stand in what the model is sent, in a message or in a summary |
 | `section` | turns with the plugin's section in the system prompt, which Hermes writes for a new chat and after each compaction |
 | `same date` | "today" of `lcm_recent` is the date Hermes writes into the prompt |
-| `errors` | errors, and exceptions the product went on after |
+| `errors` | errors, and exceptions the product went on after, at every level of the log. An exception that is only named in the words of a line doesn't count: on `main` those are failures of the summary model and parts of Hermes the stand-in lacks |
 
 **The table of days** has one line for each feature and one mark for each day: `+` it gave what it should, `-` in part, `!` not at all,
 `.` not used. A text stands on the day it was last written, not on the day it is about.
