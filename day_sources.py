@@ -343,7 +343,7 @@ def _split_sources(nodes, roots, selected, result, times, in_day, start, end, sp
                 for source in nodes[part].source_ids or () if source in times}
 
     def outside(low, high):
-        return {source for source, (_, moment) in times.items() if not low <= moment < high}
+        return {source for source, (_, moment) in times.items() if moment is None or not low <= moment < high}
 
     strays = outside(*span) | {source for source, (at, moment) in times.items() if at != moment}
     beyond = outside(*(span if wide else (start, end))) - in_day
