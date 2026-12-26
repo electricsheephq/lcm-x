@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import logging
 import threading
-import time
 from types import SimpleNamespace
 
 import pytest
@@ -208,11 +207,12 @@ def test_a_job_that_waits_for_the_end_of_the_compaction_finds_the_brake_on(engin
     assert len(chain) > 1
     calls = provider.on("lcm-leaf-prep")
     _isolated._refused_passes[key] = 1
-    monkeypatch.setattr(_isolated, "settle_pass", lambda used: (time.sleep(0.2), settle(used)))
+    locked = []  # the woken worker can't look at the brake before this pass is counted
+    monkeypatch.setattr(_isolated, "settle_pass", lambda used: (locked.append(_isolated._condition._is_owned()), settle(used)))
     with leaf_prep.compress_in_flight(_On):
         leaf_prep.reject(*key, chain, "host_unit_split")
         engine._prepare_leaves_after_turn(view)  # another agent of the same chat ends its turn just now
         assert not leaf_prep.ready_chain(*key, 0)
-    assert _isolated.wait_idle(60)
+    assert locked == [True] and _isolated.wait_idle(60)
     assert provider.on("lcm-leaf-prep") == calls + 1  # made again, not read from the file
     assert len(leaf_prep.ready_chain(*key, 0)) == 1 and _isolated.counters["brake_trips"] == 1

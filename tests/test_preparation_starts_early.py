@@ -2,7 +2,6 @@
 
 import contextvars
 import threading
-import time
 from types import SimpleNamespace
 
 import pytest
@@ -498,12 +497,22 @@ def test_a_turn_whose_end_nobody_reports_ends_with_its_mark(during_a_call, clock
 
 
 def test_the_worker_wakes_when_a_mark_runs_out(monkeypatch):
-    prep, ran = leaf_prep._LeafPrep(), threading.Event()
+    prep, ran, now, waits = leaf_prep._LeafPrep(), threading.Event(), [1000.0], []
+    really_wait = prep._condition.wait
+
+    def wait(timeout=None):
+        if timeout is None:
+            return really_wait()
+        waits.append(timeout)  # nobody wakes it, so it sleeps to the end
+        now[0] += timeout
+
+    monkeypatch.setattr(leaf_prep, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(prep._condition, "wait", wait)
     monkeypatch.setattr(prep, "_prepare", lambda _job: ran.set())
-    prep._turns["other", "t"] = time.monotonic() + 0.5
+    prep._turns["other", "t"] = now[0] + 30
     assert prep.enqueue(SimpleNamespace(db_path="db", key=("db", "chat"), generation=0, merge_plan=(), early=False,
                                         interrupted=False, again_at=0.0, context=contextvars.copy_context()))
-    assert not ran.wait(0.2) and ran.wait(10)
+    assert ran.wait(60) and waits == [30]
 
 
 @pytest.mark.parametrize(("who", "goes_on"), [("another chat", True), ("a second agent of the chat", True), ("the chat", False),
