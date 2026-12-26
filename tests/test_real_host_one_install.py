@@ -52,7 +52,8 @@ KNOWN = {  # step: what is known about it, how the fault looks, what the log say
                               lambda week: set("EF") <= set(_told(week)) and bool(set(_told(week)) & set("ABD"))
                               and "C" not in _told(week) and not _own_turns_missing(week),
                               lambda week: f"told for the 19th: {_told(week)}, copied: {week['branch']['copied']}, "
-                                           f"the summary of that day was ready: {week['after']['day ready']}"),
+                                           f"the summary of that day was ready: {week['after']['day ready']}, turns of the "
+                                           f"branch neither told nor counted as left out: {_own_turns_missing(week)}"),
     "branch_dates": ("#3809, a named limit of v0.35.0: a copied answer shows the day of the branch as `stored`",
                      lambda week: set(_plumber_days(week)) == {(life.LAST, "2026-11-16"), (life.SIDE, "2026-11-19")} and not any(
                          hit.get("event_time") for hit in _plumber(week) if hit.get("session_id") == life.SIDE),
@@ -105,11 +106,14 @@ def _told(week: dict[str, Any]) -> str:
 
 def _own_turns_missing(week: dict[str, Any]) -> int:
     """How many turns of the branch's own talk are lost in the answer for its day. That answer tells the turns that were
-    summarised, says how many messages it leaves out, and names the call that loads them: those are not lost."""
+    summarised, from the first one on, says how many messages it leaves out, and names the call that loads them: those are not
+    lost. A turn that is named behind a gap was only the person's newest message when the summary was written: its messages are
+    left out, too, and counted. Without a count, because LCM-X had no time to look, all that is not told counts as lost."""
     answer = week["after"]["answers"]["branch day"]
     left_out = sum((section.get("uncovered") or {}).get("count", 0) for section in answer.get("sections") or [])
-    told, own = json.dumps(answer), range(week["branch"]["said"]["F"])
-    return max(0, sum(life.talk("F", number)[0][:5] not in told for number in own) - left_out // 2)
+    told, own = json.dumps(answer), week["branch"]["said"]["F"]
+    summarised = next((number for number in range(own) if life.talk("F", number)[0][:5] not in told), own)
+    return max(0, own - summarised - left_out // 2)
 
 
 def _plumber(week: dict[str, Any]) -> list[dict[str, Any]]:
@@ -139,26 +143,29 @@ def compacted(week: dict[str, Any]) -> bool:
         for number, (_, chat, status, reason) in enumerate(tried) if status == "error")
 
 
+KEY = "Where does the spare key hang?"
+
+
 def _said() -> dict[str, list[tuple[str, str]]]:
-    """What was said on the first two days, for each chat in its order: by whom, and the words."""
-    said = {life.CHAT: [("user", text) for text in (life.FIRST, life.OLD, life.VET)], life.OTHER: [("user", life.NEW)]}
-    for chat, tag, turns in life.SMALL_TALK:
-        for number in range(turns):
-            said[chat] += zip(("user", "assistant"), life.talk(tag, number))
-    return said
+    """All that was said on the first two days, for each chat in its order: by whom, and the words."""
+    turns = {life.CHAT: [(text, "All right.") for text in (life.FIRST, life.OLD, life.VET)],
+             life.OTHER: [("Good morning, a new subject.", "All right."), (life.NEW, "All right.")]}
+    turns[life.CHAT].append(("Please read the list of the valves.", "Done."))
+    for chat, tag, number in life.SMALL_TALK:
+        turns[chat] += [life.talk(tag, n) for n in range(number)]
+    turns[life.CHAT].append((KEY, "Done."))
+    return {chat: [line for turn in said for line in zip(("user", "assistant"), turn)] for chat, said in turns.items()}
 
 
 def stored_once(week: dict[str, Any]) -> bool:
-    """What was said on the first two days is stored once, as the words of the one who said them, in their order and under the
-    chat in which they were said. The answer that the agent gave again and again stands behind each of its questions. Looked at
-    on the third day. Not looked at: tool results, and the few other words between, such as "All right."."""
+    """Every line of the first two days is stored once, as the words of the one who said it, in its order and under the chat in
+    which it was said, and nothing else stands between. The answer that the agent gave again and again stands behind each of its
+    questions. Looked at on the third day, whose own chat repeats two of the lines. Not looked at: tool calls and their results."""
     said = _said()
-    words = {text for lines in said.values() for _, text in lines}
-    stored: dict[str, list[tuple[str, str]]] = {}
-    for chat, role, content in week["last"]["rows"]:
-        if role in ("user", "assistant") and content in words:
-            stored.setdefault(chat, []).append((role, content))
-    return stored == said
+    rows = [(chat, role, text) for chat, role, text in week["last"]["rows"] if role in ("user", "assistant") and text]
+    elsewhere = {text for chat, _, text in rows if chat not in said} - {KEY, "Done."}
+    return not elsewhere & {text for lines in said.values() for _, text in lines} and said == {
+        chat: [(role, text) for where, role, text in rows if where == chat] for chat in said}
 
 
 def new_chat_is_empty(week: dict[str, Any]) -> bool:
@@ -386,6 +393,10 @@ def test_the_branch_steps_tell_right_from_wrong() -> None:
     for left_out, whole in ((0, False), (1, False), (2, True)):  # the second turn of the branch: question and answer
         assert branch_day_is_its_own(week("[E03] [F00]", said=2, left_out=left_out)) is whole
         assert fault(week("[A07] [E03] [F00]", said=2, left_out=left_out)) is whole
+    for left_out, whole in ((25, True), (23, False), (0, False)):  # as in the played weeks: of 13 turns the first is summarised,
+        # the last one was the newest message then, and 25 messages are left out: the first answer and all of the other turns
+        assert branch_day_is_its_own(week("[E03] [F00] [F12]", said=13, left_out=left_out)) is whole
+        assert fault(week("[A07] [E03] [F00] [F12]", said=13, left_out=left_out)) is whole
     stamped = week("[E03] [F00]", "2026-11-16", "2026-11-19", key="event_time")
     assert not branch_dates(stamped) and not KNOWN["branch_dates"][1](stamped)
     assert branch_keeps_the_older_talk(right) and branch_keeps_the_older_talk(wrong) and not branch_keeps_the_older_talk(lost)
@@ -428,10 +439,12 @@ def test_the_order_of_two_decisions_is_known_only_with_both_and_their_days() -> 
 
 def test_a_changed_store_a_lock_and_a_missing_day_are_told_apart() -> None:
     """Without a Hermes: seen are one repeated answer stored twice while another is lost, the words of one side stored as the
-    other's, two whole turns in the wrong order, and a turn in another chat. A database that was locked for a moment is no
-    failed compaction if a later one of that chat does the work. A known fault of the third day is judged when the fourth broke off."""
+    other's, two whole turns in the wrong order, a turn in another chat, one that stands in the third chat, too, a stray word and
+    a piece of an answer. A database that was locked for a moment is no failed compaction if a later one of that chat does the
+    work. A known fault of the third day is judged when the fourth broke off."""
     rows = [[chat, role, text] for chat, lines in _said().items() for role, text in lines]
-    other = [[life.CHAT, "assistant", "All right."], [life.CHAT, "tool", life.FIRST]]
+    other = [[life.CHAT, "assistant", ""], [life.CHAT, "assistant", None], [life.CHAT, "tool", life.FIRST],
+             [life.LAST, "user", KEY], [life.LAST, "assistant", "Done."], [life.LAST, "user", "Open it there, please."]]
 
     def right(*rows: list[str]) -> bool:
         return stored_once({"last": {"rows": [*rows]}})
@@ -441,7 +454,9 @@ def test_a_changed_store_a_lock_and_a_missing_day_are_told_apart() -> None:
     for wrong in ([*rows[:at + 1], *rows[at + 2:later + 2], rows[later + 1], *rows[later + 2:]],
                   [*rows[:at], [life.CHAT, "assistant", rows[at][2]], *rows[at + 1:]],
                   [*rows[:at], *rows[at + 2:at + 4], *rows[at:at + 2], *rows[at + 4:]],
-                  [*rows[:at], [life.OTHER, "user", rows[at][2]], *rows[at + 1:]], [*rows, rows[0]], rows[1:]):
+                  [*rows[:at], [life.OTHER, "user", rows[at][2]], *rows[at + 1:]], [*rows, rows[0]], rows[1:],
+                  [*rows, [life.LAST, *rows[at][1:]]], [*rows[:at + 1], [life.CHAT, "assistant", "Done."], *rows[at + 1:]],
+                  [*rows[:at + 1], [life.CHAT, "assistant", rows[at + 1][2][:300]], *rows[at + 1:]]):
         assert not right(*wrong)
 
     done, lock = [[chat, "compacted", ""] for chat in (life.CHAT, life.OTHER, life.BRANCH)], "summary publication blocked by SQLite lock"
