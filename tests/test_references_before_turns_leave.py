@@ -228,9 +228,19 @@ def test_a_cut_starts_from_the_lighter_list(chat, today):
     assert len(questions(before)) < len(questions(out)) < len(questions(rows))
 
 
-def test_the_lighter_list_stays_when_no_turn_can_leave_it(chat, today):
+def test_turns_leave_when_the_lighter_list_is_only_under_the_threshold(chat):
+    """A list just under it would be compacted again with the next turn, and that waits for the summary model again."""
+    rows = turns(*[8_000] * 3, *[1_900] * 39)
+    lighter = chat.engine._stub_large_tool_results_for_active_replay(rows)
+    assert LIMIT < chat.engine._survival_measure(lighter) < THRESHOLD - OVERHEAD
+    out = chat.compact(rows)
+    assert len(out) < len(rows) and chat.after - OVERHEAD <= LIMIT
+
+
+@pytest.mark.parametrize("sizes", [[8_000] * 3 + [1_900] * 39, [8_000] + [1_900] * 39], ids=["window-at-risk", "over-the-threshold"])
+def test_the_lighter_list_stays_when_no_turn_can_leave_it(chat, sizes):
     """Over the limit of the cut, but under the threshold."""
-    rows = long_turn(*[8_000] * 3, *[1_900] * 39)
+    rows = long_turn(*sizes)
     out = chat.compact(rows)
     assert len(out) == len(rows) and references(out)
     assert LIMIT < chat.after - OVERHEAD and chat.after < THRESHOLD, (chat.size, chat.after)
@@ -250,6 +260,25 @@ def test_references_alone_never_stand_at_or_over_the_threshold(chat, today):
     before, _ = today(rows)
     assert chat.size > WINDOW * 0.85
     assert contents(out) == contents(before) != contents(rows)
+
+
+def test_the_second_pass_of_a_long_turn_drops_fewer_steps(chat, today, monkeypatch):
+    """Hermes allows a turn three compactions. From the second one on LCM-X drops the oldest finished steps (#3448)."""
+    monkeypatch.setattr(LCMEngine, "_count_pass_over_threshold", lambda *_: True)
+    rows = long_turn(*[1_900] * 20, *[8_000] * 3, *[1_900] * 30)
+    out = chat.compact(rows)
+    before, _ = today(rows)
+    assert references(out) and chat.after - OVERHEAD <= LIMIT
+    assert len(before) < len(out) < len(rows)
+
+
+@pytest.mark.parametrize("rows", [turns(*MIXED), turns(*[8_000] * 3, *[1_900] * 40)], ids=["enough", "not-enough"])
+def test_a_forced_compaction_after_a_refused_request_fits_under_it(chat, rows):
+    """``/compress`` with Hermes' recovery mark may take the lighter list, too. Hermes asked for less than it had sent and
+    for less than the threshold."""
+    out = chat.compact(rows, force=True, bypass_cooldown=True)
+    assert references(out) or len(out) < len(rows)
+    assert chat.after - OVERHEAD <= LIMIT and chat.after < chat.size
 
 
 @pytest.mark.parametrize("case", ["recovery", "exception"])

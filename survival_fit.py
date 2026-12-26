@@ -460,14 +460,13 @@ class SurvivalFitMixin:
             # Before messages leave: the old large tool outputs as references (#671); a cut starts from that list. Never
             # alone at or over the threshold (during a hold no pass would come back to it), nor when they save 5 % or
             # less: Hermes then says it cannot compress further (agent/turn_context.py, compression_made_progress).
+            enough = (size < (self._survival_fit_budget(messages, observed_tokens, window_cap, self.threshold_tokens) or 0)
+                      and size < before - 0.05 * (before + self._survival_host_overhead(messages, observed_tokens)))
             if size > budget and (at_risk or not exit_fit):
                 plan, persisted = self._plan_survival_fit(
                     messages, lighter, observed_tokens, size, budget, reason.removeprefix("exit_fit:"), exit_fit=exit_fit,
                     window_cap=window_cap, request_cap=request_cap, log_skip=False)
-            if plan is not None:
-                result, before, reason, exit_fit = lighter, size, reason.removeprefix("exit_fit:"), False
-            elif (size < (self._survival_fit_budget(messages, observed_tokens, window_cap, self.threshold_tokens) or 0)
-                  and size < before - 0.05 * (before + self._survival_host_overhead(messages, observed_tokens))):
+            if plan is None and enough:
                 count = sum(row is not old for row, old in zip(lighter, result))
                 logger.info("LCM survival fit: %d old tool outputs became references, no message left (reason=%s, "
                             "tokens=%d->%d, budget=%d)", count, reason, before, size, budget)
@@ -476,6 +475,11 @@ class SurvivalFitMixin:
                 if self._last_compression_status == "noop":  # a rewrite that Hermes commits: it gets a commit proof (#1286)
                     self._last_compression_status = "sanitized"
                 return lighter
+            if plan is None and exit_fit and drop_steps:
+                plan, persisted = self._plan_step_cut(messages, lighter, observed_tokens, size, budget,
+                                                      reason.removeprefix("exit_fit:"), request_cap)
+            if plan is not None:
+                result, before, reason, exit_fit = lighter, size, reason.removeprefix("exit_fit:"), False
         if plan is not None:
             pass
         elif at_risk:
