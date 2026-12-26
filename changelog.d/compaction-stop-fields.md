@@ -1,0 +1,1 @@
+- New: Foreground compaction stop records expose the trigger, timeout count, published leaf count and stop reason to Python logging handlers.
