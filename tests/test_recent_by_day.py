@@ -210,9 +210,15 @@ def test_sparse_week_rollup_keeps_uncovered_tail_and_empty_days(reader, monkeypa
         {"start": "2026-07-09", "end": "2026-07-12", "days": 4},
     ]
     assert result["unknown_ranges"] == []
-    assert _read(engine, period, limit=1)[0] == _legacy(engine, period, limit=1)
+
+    def assert_the_week_alone_names_the_tail(**limit):
+        _, alone = _read(engine, period, **limit)
+        assert alone["sections"][0].pop("uncovered")["store_ids"] == [tail]
+        assert alone == json.loads(_legacy(engine, period, **limit))
+
+    assert_the_week_alone_names_the_tail(limit=1)
     monkeypatch.setattr(tools, "_LCM_RECENT_MAX_RESPONSE_CHARS", len(payload) - 100)
-    assert _read(engine, period)[0] == _legacy(engine, period)
+    assert_the_week_alone_names_the_tail()
 
 
 def test_week_keeps_main_rollup_while_daily_rollup_rebuilds(reader):

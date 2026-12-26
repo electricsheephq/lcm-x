@@ -903,7 +903,9 @@ keep their original bytes. A composed answer also carries, unchanged, every roll
 section the legacy answer returned (fields `kind`, `period_kind`, `period_start`)
 unless it serves the same rollup itself. The one exception to both is a replay
 listed beside a stored text: it adds `uncovered` to that section, and a full
-answer then shortens the text.
+answer then shortens the text. If the days don't fit beside a stored text (a month
+with ten or more active days at the default `limit`) and it is returned alone, it
+names every message it lacks in the same way.
 
 ```json
 {"period": "today"}
