@@ -1,5 +1,4 @@
-- Fix: when Hermes' home folder moves, is copied to a new path, or is reached through a link, a chat that was
-  compacted before no longer stores its open messages a second time on the first turn (#3925). A home opening its own
-  unshared `<home>/lcm.db` (or a link to the same directory) now accepts a compaction proof written by an unshared
-  own-home store and its joined summary descriptors under the new home path, while two distinct homes sharing one
-  database still refuse each other's proofs.
+- Fix: once this version compacts a chat in its own unshared `<home>/lcm.db`, moving or copying Hermes' home folder
+  no longer stores the chat's open messages a second time on the first turn (#3925). Reaching the same home directory
+  through a link or alias works immediately too. Chats compacted only by an earlier version behave as before until
+  their next compaction here, and two distinct homes sharing one database still refuse each other's proofs.

@@ -14,6 +14,7 @@ import pytest
 
 from hermes_lcm import host_uid_emit
 from hermes_lcm.config import LCMConfig
+from hermes_lcm.emission_projection import _descriptor_shape_is_well_formed
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.reconcile import _COMPACTION_COMMIT_PROOF_METADATA_PREFIX
 from tests.test_host_uid_shadow import _state_db
@@ -374,9 +375,13 @@ def test_copied_home_drops_foreign_and_destination_scoped_descriptors(tmp_path, 
         forged_third = deepcopy(raw["emissions"][0])
         forged_third["scope"]["hermes_home"] = str(tmp_path / "third-home")
         forged_third["output_occurrence"]["index"] = 9001
+        forged_third["output_occurrence"]["of"] = 9003
         forged_dest = deepcopy(raw["emissions"][0])
         forged_dest["scope"]["hermes_home"] = str(home_b)
         forged_dest["output_occurrence"]["index"] = 9002
+        forged_dest["output_occurrence"]["of"] = 9003
+        assert _descriptor_shape_is_well_formed(forged_third)
+        assert _descriptor_shape_is_well_formed(forged_dest)
         raw["emissions"].extend([forged_third, forged_dest])
         engine._store.write_metadata_json([key], json.dumps(raw, sort_keys=True))
 
