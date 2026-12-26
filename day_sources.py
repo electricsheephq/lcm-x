@@ -337,6 +337,7 @@ def _finest_sources(nodes, roots, sessions, found, in_day, start, end):
 
 def _split_sources(nodes, roots, selected, result, times, in_day, start, end, span, wide):
     """Keep the summaries whose messages all belong to the day, or to the ``wide`` span; name the day's in the others."""
+    @lru_cache(maxsize=None)
     def held(node_id):
         parts = {node_id, *(result[node_id][2] if node_id in result else ())}
         return {source for part in parts if part in nodes and nodes[part].source_type == "messages"
