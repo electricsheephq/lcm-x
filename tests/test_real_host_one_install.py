@@ -16,8 +16,7 @@ branch is asked for; weeks and months are not.
 
 ``KNOWN`` names the steps that do not work yet, with their issue and how the fault looks. It may only get shorter: a step
 that begins to work turns red until its line is taken out, and so does a step that fails in another way than the known
-one. ``KNOWN_AT_TIMES`` is for a fault that depends on how fast the machine is: it only counts as known when the answer
-itself names the reason.
+one.
 """
 from __future__ import annotations
 
@@ -50,7 +49,8 @@ PYTHONPATH="$PWD:$LCM_REAL_HERMES_SRC" python -m pytest tests/test_real_host_one
 # (branch_dates does, for one answer): a repair of the copied summaries alone turns it green.
 KNOWN = {  # step: what is known about it, how the fault looks, what the log says about it
     "branch_day_is_its_own": ("#3809, a named limit of v0.35.0: the day of a branch also tells what the copied summaries tell",
-                              lambda week: set("EF") <= set(_told(week)) and bool(set(_told(week)) & set("ABD")) and "C" not in _told(week),
+                              lambda week: set("EF") <= set(_told(week)) and bool(set(_told(week)) & set("ABD"))
+                              and "C" not in _told(week) and not _own_turns_missing(week),
                               lambda week: f"told for the 19th: {_told(week)}, copied: {week['branch']['copied']}, "
                                            f"the summary of that day was ready: {week['after']['day ready']}"),
     "branch_dates": ("#3809, a named limit of v0.35.0: a copied answer shows the day of the branch as `stored`",
@@ -65,14 +65,11 @@ KNOWN = {  # step: what is known about it, how the fault looks, what the log say
                                     f"{which} {_place(week['last']['answers']['decision'], said)}"
                                     for which, said in (("new", life.NEW), ("old", life.OLD)))),
 }
-KNOWN_AT_TIMES = {  # step: the answer, what it says when the fault is there, since when
-    "fact_in_other_words": ("meaning", "catching up", "since #1956: right after another question the search by meaning is off for "
-                            "all chats, until the newest messages are read"),
-}
-# Both together; may only go down. It rose from 1 to 3 when the two steps for a branched chat came in, and to 4 with the step
-# for the order of two decisions: these are new steps for faults that were there before, not new faults. The order has no
-# simple repair: with "the newer one first", a later message that only mentions the old value stands above the correction.
-MOST_KNOWN = 4
+# May only go down. It rose from 1 to 3 when the two steps for a branched chat came in, and to 4 with the step for the order of
+# two decisions: these were new steps for faults that were there before, not new faults. It fell to 3 when the search by meaning
+# began to answer from the part of its index that is ready (#1956). The order of the decisions has no simple repair: with "the
+# newer one first", a later message that only mentions the old value stands above the correction.
+MOST_KNOWN = 3
 
 
 class Week(dict[str, Any]):
@@ -106,6 +103,15 @@ def _told(week: dict[str, Any]) -> str:
     return life.talk_in(json.dumps(week["after"]["answers"]["branch day"]))
 
 
+def _own_turns_missing(week: dict[str, Any]) -> int:
+    """How many turns of the branch's own talk are lost in the answer for its day. That answer tells the turns that were
+    summarised, says how many messages it leaves out, and names the call that loads them: those are not lost."""
+    answer = week["after"]["answers"]["branch day"]
+    left_out = sum((section.get("uncovered") or {}).get("count", 0) for section in answer.get("sections") or [])
+    told, own = json.dumps(answer), range(week["branch"]["said"]["F"])
+    return max(0, sum(life.talk("F", number)[0][:5] not in told for number in own) - left_out // 2)
+
+
 def _plumber(week: dict[str, Any]) -> list[dict[str, Any]]:
     """The answer stands in the third chat and as a copy in its branch."""
     return [hit for hit in _hits(week["after"]["answers"]["plumber"]) if life.PLUMBER in _shown(hit)]
@@ -125,28 +131,34 @@ def every_turn_is_answered(week: dict[str, Any]) -> bool:
 def compacted(week: dict[str, Any]) -> bool:
     """Also the first chat after /new, /resume and two restarts, when other chats have used the same place (#1250). None fails
     on the way: there the summary was paid for and thrown away, turn after turn, until the old messages had left the list.
-    A database that was locked for a moment is no such failure: the next compaction does the work."""
-    tried = {(day, chat, status, str(reason)) for day in DAYS for chat, status, reason, *_ in week[day]["compactions"]}
+    A database that was locked for a moment is no such failure if the next compactions of that chat do the work."""
+    tried = [(day, chat, status, str(reason)) for day in DAYS for chat, status, reason, *_ in week[day]["compactions"]]
     done = {(day, chat) for day, chat, status, _ in tried if status == "compacted"}
-    return {("first", life.CHAT), ("second", life.OTHER), ("branch", life.CHAT), ("branch", life.BRANCH)} <= done and not any(
-        status == "error" and "SQLite lock" not in reason for *_, status, reason in tried)
+    return {("first", life.CHAT), ("second", life.OTHER), ("branch", life.CHAT), ("branch", life.BRANCH)} <= done and all(
+        "SQLite lock" in reason and any(later[1:3] == (chat, "compacted") for later in tried[number + 1:])
+        for number, (_, chat, status, reason) in enumerate(tried) if status == "error")
+
+
+def _said() -> dict[str, list[tuple[str, str]]]:
+    """What was said on the first two days, for each chat in its order: by whom, and the words."""
+    said = {life.CHAT: [("user", text) for text in (life.FIRST, life.OLD, life.VET)], life.OTHER: [("user", life.NEW)]}
+    for chat, tag, turns in life.SMALL_TALK:
+        for number in range(turns):
+            said[chat] += zip(("user", "assistant"), life.talk(tag, number))
+    return said
 
 
 def stored_once(week: dict[str, Any]) -> bool:
-    """What was said on the first two days is stored exactly as often as it was said, under the chat in which it was said: once,
-    but for the answer that the agent gave again and again; that one stands behind each of its questions. Looked at on the third
-    day. Tool results are not looked at."""
-    said = [(life.CHAT, text) for text in (life.FIRST, life.OLD, life.VET)] + [(life.OTHER, life.NEW)]
-    for chat, tag, turns in life.SMALL_TALK:
-        said += [(chat, text) for number in range(turns) for text in life.talk(tag, number)]
-    stored = [(chat, content) for chat, role, content in week["last"]["rows"] if role in ("user", "assistant")]
-    rows = Counter(stored)
-    if any(not rows[line] == times == sum(count for (_, text), count in rows.items() if text == line[1])
-           for line, times in Counter(said).items()):
-        return False
-    first_chat = [text for chat, text in stored if chat == life.CHAT]
-    repeated = (life.talk("A", number) for number in range(life.SMALL_TALK[0][2]))
-    return all(first_chat[first_chat.index(asked) + 1:][:1] == [answer] for asked, answer in repeated)
+    """What was said on the first two days is stored once, as the words of the one who said them, in their order and under the
+    chat in which they were said. The answer that the agent gave again and again stands behind each of its questions. Looked at
+    on the third day. Not looked at: tool results, and the few other words between, such as "All right."."""
+    said = _said()
+    words = {text for lines in said.values() for _, text in lines}
+    stored: dict[str, list[tuple[str, str]]] = {}
+    for chat, role, content in week["last"]["rows"]:
+        if role in ("user", "assistant") and content in words:
+            stored.setdefault(chat, []).append((role, content))
+    return stored == said
 
 
 def new_chat_is_empty(week: dict[str, Any]) -> bool:
@@ -224,8 +236,9 @@ def branch_keeps_the_older_talk(week: dict[str, Any]) -> bool:
 
 
 def branch_day_is_its_own(week: dict[str, Any]) -> bool:
-    """Asked for the day of the branch, LCM-X tells of that day only. A branch that has lost the older talk proves nothing."""
-    return branch_keeps_the_older_talk(week) and _told(week) == "EF"
+    """Asked for the day of the branch, LCM-X tells of that day only, and no turn of the branch is lost in the answer. A branch
+    that has lost the older talk proves nothing."""
+    return branch_keeps_the_older_talk(week) and _told(week) == "EF" and not _own_turns_missing(week)
 
 
 def branch_dates(week: dict[str, Any]) -> bool:
@@ -320,10 +333,6 @@ def _what_happened(root: Path, days: dict[str, Any]) -> str:
 def test_step(week: dict[str, Any], step: Any) -> None:
     works, name = step(week), step.__name__
     answers = {key: answer for day in week.values() for key, answer in day.get("answers", {}).items()}
-    if not works and name in KNOWN_AT_TIMES:
-        key, words, issue = KNOWN_AT_TIMES[name]
-        if words in str(answers[key].get("degraded_reason")):
-            pytest.xfail(issue)
     seen = [f"{key}: {json.dumps(answers.get(key), ensure_ascii=False)[:7_000]}" for key in STEPS[step]]
     seen += [f"{day}: vectors ready {found.get('vectors')}, compactions {found['compactions'][-4:]}" for day, found in week.items()]
     seen += [f"{day}: a compaction failed: {tried}" for day, found in week.items() for tried in found["compactions"] if tried[1] == "error"]
@@ -342,8 +351,8 @@ def test_step(week: dict[str, Any], step: Any) -> None:
 
 
 def test_the_list_of_known_faults_only_gets_shorter() -> None:
-    assert len(KNOWN) + len(KNOWN_AT_TIMES) == MOST_KNOWN
-    assert {*KNOWN, *KNOWN_AT_TIMES} <= {step.__name__ for step in STEPS}
+    assert len(KNOWN) == MOST_KNOWN
+    assert {*KNOWN} <= {step.__name__ for step in STEPS}
 
 
 @pytest.mark.parametrize("step", STEPS, ids=lambda step: step.__name__)
@@ -359,20 +368,25 @@ def test_a_week_without_answers_passes_no_step(step: Any) -> None:
 
 def test_the_branch_steps_tell_right_from_wrong() -> None:
     """Without a Hermes: each step is green for the right answer, and its known fault is seen only in the wrong one. A branch
-    that has lost the older talk, an answer of which only the copy is left, a day without the branch's own talk, an original
-    that has taken the day of its copy and a copy that says it was sent on the day of the branch are neither repaired nor the
-    known fault."""
+    that has lost the older talk, an answer of which only the copy is left, a day without the branch's own talk or with a turn
+    of it lost, an original that has taken the day of its copy and a copy that says it was sent on the day of the branch are
+    neither repaired nor the known fault."""
     def week(told: str, *days: str, older: str = "ABDE", chats: tuple[str, ...] = (life.LAST, life.SIDE),
-             key: str = "stored") -> dict[str, Any]:
+             key: str = "stored", said: int = 1, left_out: int = 0) -> dict[str, Any]:
         hits = [{"snippet": f">>>{life.PLUMBER[:3]}<<<{life.PLUMBER[3:]}", "session_id": chat, key: day}
                 for chat, day in zip(chats, days)]
-        answers = {"branch day": {"sections": [{"content": told}]}, "plumber": {"hits": hits}}
-        return {"branch": {"copied": {"summaries": older, "messages": "E"}, "knows": older + "F"}, "after": {"answers": answers}}
+        day = {"content": told, "uncovered": {"count": left_out} if left_out else None}
+        return {"branch": {"copied": {"summaries": older, "messages": "E"}, "knows": older + "F", "said": {"E": 4, "F": said}},
+                "after": {"answers": {"branch day": {"sections": [day]}, "plumber": {"hits": hits}}}}
 
-    right, wrong = week("[E03] [F11]", "2026-11-16", "2026-11-16"), week("[A07] [E03] [F11]", "2026-11-16", "2026-11-19")
-    lost, new = week("[E03] [F11]", "2026-11-19", older="", chats=(life.SIDE,)), week("[A07] [E03]", "2026-11-19", "2026-11-16")
+    right, wrong = week("[E03] [F00]", "2026-11-16", "2026-11-16"), week("[A07] [E03] [F00]", "2026-11-16", "2026-11-19")
+    lost, new = week("[E03] [F00]", "2026-11-19", older="", chats=(life.SIDE,)), week("[A07] [E03]", "2026-11-19", "2026-11-16")
     assert not branch_day_is_its_own(week("[E03]"))
-    stamped = week("[E03] [F11]", "2026-11-16", "2026-11-19", key="event_time")
+    fault = KNOWN["branch_day_is_its_own"][1]
+    for left_out, whole in ((0, False), (1, False), (2, True)):  # the second turn of the branch: question and answer
+        assert branch_day_is_its_own(week("[E03] [F00]", said=2, left_out=left_out)) is whole
+        assert fault(week("[A07] [E03] [F00]", said=2, left_out=left_out)) is whole
+    stamped = week("[E03] [F00]", "2026-11-16", "2026-11-19", key="event_time")
     assert not branch_dates(stamped) and not KNOWN["branch_dates"][1](stamped)
     assert branch_keeps_the_older_talk(right) and branch_keeps_the_older_talk(wrong) and not branch_keeps_the_older_talk(lost)
     for step in (branch_day_is_its_own, branch_dates):
@@ -412,20 +426,28 @@ def test_the_order_of_two_decisions_is_known_only_with_both_and_their_days() -> 
         assert not step(wrong) and not fault(wrong)
 
 
-def test_a_swapped_answer_a_lock_and_a_missing_day_are_told_apart() -> None:
-    """Without a Hermes: one repeated answer stored twice and another lost is seen, although their number is right. A database
-    that was locked for a moment is no failed compaction. A known fault of the third day is judged when the fourth broke off."""
-    rows = [[life.CHAT, "user", text] for text in (life.FIRST, life.OLD, life.VET)] + [[life.OTHER, "user", life.NEW]]
-    for chat, tag, turns in life.SMALL_TALK:
-        rows += [[chat, role, text] for number in range(turns) for role, text in zip(("user", "assistant"), life.talk(tag, number))]
-    assert stored_once({"last": {"rows": rows}})
-    lost, doubled = (next(n for n, row in enumerate(rows) if row[2] == life.talk("A", number)[0]) + 1 for number in (7, 9))
-    rows.insert(doubled, rows[lost])
-    assert not stored_once({"last": {"rows": rows[:lost] + rows[lost + 1:]}})
+def test_a_changed_store_a_lock_and_a_missing_day_are_told_apart() -> None:
+    """Without a Hermes: seen are one repeated answer stored twice while another is lost, the words of one side stored as the
+    other's, two whole turns in the wrong order, and a turn in another chat. A database that was locked for a moment is no
+    failed compaction if a later one of that chat does the work. A known fault of the third day is judged when the fourth broke off."""
+    rows = [[chat, role, text] for chat, lines in _said().items() for role, text in lines]
+    other = [[life.CHAT, "assistant", "All right."], [life.CHAT, "tool", life.FIRST]]
 
-    for reason, harmless in (("summary publication blocked by SQLite lock", True), ("no contiguous source coverage", False)):
-        done = [[chat, "compacted", ""] for chat in (life.CHAT, life.OTHER, life.BRANCH)] + [[life.CHAT, "error", reason]]
-        assert compacted(dict.fromkeys(DAYS, {"compactions": done})) is harmless
+    def right(*rows: list[str]) -> bool:
+        return stored_once({"last": {"rows": [*rows]}})
+
+    assert right(*rows) and right(*rows[:3], *other, *rows[3:])
+    at, later = (next(n for n, row in enumerate(rows) if row[2] == life.talk("A", number)[0]) for number in (7, 9))
+    for wrong in ([*rows[:at + 1], *rows[at + 2:later + 2], rows[later + 1], *rows[later + 2:]],
+                  [*rows[:at], [life.CHAT, "assistant", rows[at][2]], *rows[at + 1:]],
+                  [*rows[:at], *rows[at + 2:at + 4], *rows[at:at + 2], *rows[at + 4:]],
+                  [*rows[:at], [life.OTHER, "user", rows[at][2]], *rows[at + 1:]], [*rows, rows[0]], rows[1:]):
+        assert not right(*wrong)
+
+    done, lock = [[chat, "compacted", ""] for chat in (life.CHAT, life.OTHER, life.BRANCH)], "summary publication blocked by SQLite lock"
+    for failed, reason, harmless in ((0, lock, True), (3, lock, False), (0, "no contiguous source coverage", False)):
+        day = {"compactions": [*done[:failed], [life.CHAT, "error", reason], *done[failed:]]}
+        assert compacted({**dict.fromkeys(DAYS, {"compactions": done}), "after": day}) is harmless
 
     said = [{"snippet": text, "event_time": day} for text, day in ((life.OLD, "2026-11-10"), (life.NEW, "2026-11-13"))]
     days = Week(last={"answers": {"decision": {"hits": said}}, "compactions": []})
