@@ -322,3 +322,42 @@ def test_the_text_of_marked_rows_in_other_chats_is_not_read(chat):
 
     assert any("go ahead" in text for text in read)
     assert not any("elsewhere" in text for text in read)
+
+
+@pytest.mark.parametrize("anchored", [False, True])
+def test_no_marked_row_of_another_chat_is_read(chat, anchored):
+    engine, _, ours, twin = chat
+    marked(engine, 9, ours + "\n\ncarry on", sent=5)
+    marked(engine, 10, f"{ours}\n\nelsewhere", session="elsewhere")
+    conn = engine._store.connection
+    statements = []
+    conn.set_trace_callback(statements.append)
+    load(engine, **({"anchor_store_id": twin} if anchored else {}))
+    conn.set_trace_callback(None)
+
+    look, = [sql for sql in statements if "message_relations" in sql and sql.startswith("SELECT store_id")]
+    # Which rows are read is a list that comes from the ledger and the index on chat and number alone.
+    ids = look[look.index("(") + 1:look.index(f") AND +session_id = '{CHAT}'")]
+    plan = [step[3] for step in conn.execute(f"EXPLAIN QUERY PLAN {ids}")]
+    seek = "USING COVERING INDEX idx_msg_session (session_id=? AND store_id=?"  # Older SQLite writes "TABLE messages AS m" before it.
+    assert any(step.startswith("SEARCH ") and seek in step for step in plan), plan
+    assert conn.execute(ids).fetchall() == [(twin + 1,)]
+
+
+@pytest.mark.parametrize("args", [{}, {"limit": 1}, {"roles": ["user"]}, {"roles": ["assistant"]}, {"time_from": START + 60 * 6}])
+@pytest.mark.parametrize("anchored", [False, True])
+def test_without_the_index_on_chats_the_answer_is_the_same(chat, args, anchored):
+    engine, _, ours, twin = chat
+    marked(engine, 6, ours)
+    marked(engine, 7, ours + "\n\ncarry on", sent=5)
+    say(engine, 8, "Done.", "assistant")
+    marked(engine, 9, ours + "\n\ngo ahead")
+    marked(engine, 10, f"{ours}\n\nelsewhere", session="elsewhere")
+    if anchored:
+        args = {**args, "anchor_store_id": twin}
+
+    with_index = load(engine, **args)
+    engine._store.connection.execute("DROP INDEX idx_msg_session")
+
+    assert load(engine, **args) == with_index
+    assert with_index["messages"]
