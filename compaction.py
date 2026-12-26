@@ -2601,6 +2601,11 @@ class CompactionMixin:
                 continue
             if (ids := claimed.get(row_id)) and represented.issuperset(ids):
                 continue
+            # A row Hermes joined, stored in parts only, which are its text word for word: every part is a source of the leaf
+            # or of an earlier summary of this session.
+            if (ids := self._host_uid_joined_parts([row]).get(row_id)) and (
+                    not (rest := ids - represented) or rest <= self._dag.covered_leaf_source_ids(self._session_id, sorted(rest))):
+                continue
             if not self._retained_escape_covered_view(row):
                 return False
         return True
