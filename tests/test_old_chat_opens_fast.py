@@ -339,7 +339,8 @@ def test_no_marked_row_of_another_chat_is_read(chat, anchored):
     # Which rows are read is a list that comes from the ledger and the index on chat and number alone.
     ids = look[look.index("(") + 1:look.index(f") AND +session_id = '{CHAT}'")]
     plan = [step[3] for step in conn.execute(f"EXPLAIN QUERY PLAN {ids}")]
-    assert any(step.startswith("SEARCH m USING COVERING INDEX idx_msg_session (session_id=? AND store_id=?") for step in plan), plan
+    seek = "USING COVERING INDEX idx_msg_session (session_id=? AND store_id=?"  # Older SQLite writes "TABLE messages AS m" before it.
+    assert any(step.startswith("SEARCH ") and seek in step for step in plan), plan
     assert conn.execute(ids).fetchall() == [(twin + 1,)]
 
 

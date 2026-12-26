@@ -238,8 +238,9 @@ room, or because the lookup failed or ran out of time.
 Replayed rows are also listed on the day of their trusted host time. These bounds
 use the same trusted host time or stored-time fallback as `lcm_load_session`.
 A stored row can carry LCM-X's own summary in front of the person's words. If
-LCM-X marked the row as a possible copy when it stored it, and the summary matches
-a stored one letter by letter, `lcm_load_session` shows the row without it: its
+LCM-X marked the row as a possible copy when it stored it, the summary matches one
+stored for this chat, or for a chat that it continues, letter by letter, and a
+blank line or nothing follows, `lcm_load_session` shows the row without it: its
 content starts with `[summary taken off]`, and `content_offset` says where the
 words begin in the stored row. Such a row is left out if nothing stands behind the
 summary, or if an earlier message of the user in the same list and conversation
