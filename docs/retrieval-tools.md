@@ -879,7 +879,15 @@ If uncovered messages were left out and `uncovered.load_rest` is missing, ask
 room, or because the lookup failed or ran out of time.
 Replayed rows are also listed on the day of their trusted host time. These bounds
 use the same trusted host time or stored-time fallback as `lcm_load_session`.
-Proven head copies may be omitted by `lcm_load_session`.
+A stored row can carry LCM-X's own summary in front of the person's words. If
+LCM-X marked the row as a possible copy when it stored it, `lcm_load_session`
+shows it without that summary: its content starts with `[summary taken off]`, and
+`content_offset` says where the words begin in the stored row. Such a row is left
+out if nothing stands behind the summary, or if an earlier message of the user in
+the same list and conversation has the same words and host time. In doubt it stays.
+`lcm_expand(store_id=...)` opens such a row in the same form, a left-out one too.
+A row without that mark is shown as it is stored. If it begins with a summary of
+LCM-X, that summary is not the person's words.
 A `partial` entry gives a lower bound on the range to read in a sampled or
 uncertain section. `load_rest_more_sessions` counts additional sessions without
 a named call. That count is also a lower bound for a partial section.

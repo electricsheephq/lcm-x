@@ -83,6 +83,7 @@ from .head_copy import (
     _head_copy_candidate,
     _head_copy_shape_sql,
     exclude_head_copies,
+    head_copies_in_list,
     is_known_head_copy,
     known_head_copy_ids,
 )
@@ -1959,16 +1960,7 @@ class MessageStore:
             time_to=time_to,
         )
         with self._read_snapshot():
-            exclude_head_copies(where, args, self._session_load_copy_ids(session_id, roles, where, args))
-            return self._count_session_rows(where, args)
-
-    def _session_load_copy_ids(self, session_id, roles, where, args):
-        if roles and "user" not in roles:
-            return set()
-        has_candidate = self._conn.execute(
-            f"SELECT 1 FROM messages WHERE {' AND '.join(where)} AND {_head_copy_shape_sql()} LIMIT 1", args
-        ).fetchone()
-        return known_head_copy_ids(self._conn, session_id) if has_candidate else set()
+            return self._count_session_rows(where, args) - len(head_copies_in_list(self._conn, where, args)[0])
 
     def _count_session_rows(self, where, args):
         return int(
@@ -1979,12 +1971,15 @@ class MessageStore:
         )
 
     def load_recall_session_page(self, session_id, *, after_store_id, limit, roles, time_from, time_to):
-        """Return the recallable row count and page from one read snapshot."""
+        """Return the recallable row count, the page and where the words begin behind a stored summary head,
+        by row id, from one read snapshot."""
         where, args = self._session_load_where(session_id, roles=roles, time_from=time_from, time_to=time_to)
         with self._read_snapshot():
-            exclude_head_copies(where, args, self._session_load_copy_ids(session_id, roles, where, args))
-            total = self._count_session_rows(where, args)
-            return total, self._load_session_page(where, args, after_store_id, limit)
+            copies, starts = head_copies_in_list(self._conn, where, args)
+            total = self._count_session_rows(where, args) - len(copies)
+            exclude_head_copies(where, args, copies)
+            rows = self._load_session_page(where, args, after_store_id, limit)
+            return total, rows, starts
 
     def load_session_page(
         self,
