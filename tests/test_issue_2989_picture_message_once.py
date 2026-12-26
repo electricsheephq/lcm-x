@@ -169,13 +169,14 @@ def test_the_added_text_in_the_saved_form_is_no_new_message(tmp_path, restart):
         assert [ids.get(id(m)) for m in messages] == [1, 2, 3, 4, 5]
 
 
+@pytest.mark.parametrize("words", ["look", f"explain {_PRESERVED_TODO_CONTEXT_PREFIX}"], ids=["look", "the heading quoted"])
 @pytest.mark.parametrize("restart", [False, True], ids=["next turn", "after a restart"])
-def test_a_task_list_that_hermes_adds_to_a_picture_message(tmp_path, restart):
+def test_a_task_list_that_hermes_adds_to_a_picture_message(tmp_path, restart, words):
     """A compaction that starts with the picture message adds the open task list to it, as one part more."""
     tasks = f"{_PRESERVED_TODO_CONTEXT_PREFIX}\n- [>] 1. look at the lamp (in_progress)\n{_TODO_CLOSING_LINE}"
-    folded = row(3, [*asked("look", 1), {"type": "text", "text": tasks}])
+    folded = row(3, [*asked(words, 1), {"type": "text", "text": tasks}])
     with opened(tmp_path) as engine:
-        turn(engine, OPENING, row(3, asked("look", 1)))
+        turn(engine, OPENING, row(3, asked(words, 1)))
         if not restart:
             turn(engine, OPENING, folded, ANSWER)
     with opened(tmp_path) as engine:
@@ -183,8 +184,10 @@ def test_a_task_list_that_hermes_adds_to_a_picture_message(tmp_path, restart):
         assert stored(engine)[3:] == ["two cats", "and now?"]
         ids = engine._get_store_id_map_for_messages(messages)
         assert [ids.get(id(m)) for m in messages] == [1, 2, 3, 4, 5]
+    if words != "look":
+        return  # as text, the quoted heading and the real one look the same: a second row, as before
     with opened(tmp_path) as engine:
-        turn(engine, OPENING, row(3, f"{saved('look', 1)}\n{tasks}"), ANSWER, row(5, "and now?"), row(6, "a dog", "assistant"))
+        turn(engine, OPENING, row(3, f"{saved(words, 1)}\n{tasks}"), ANSWER, row(5, "and now?"), row(6, "a dog", "assistant"))
         assert stored(engine)[3:] == ["two cats", "and now?", "a dog"]
 
 
@@ -460,7 +463,8 @@ def _older(monkeypatch):
         yield
 
 
-def test_a_store_from_before_whose_list_starts_with_joined_messages_is_found_again(tmp_path, monkeypatch, summaries, id_mode):
+@pytest.mark.parametrize("alone", [False, True], ids=["joined to the summary", "behind the summary"])
+def test_a_store_from_before_whose_list_starts_with_joined_messages_is_found_again(tmp_path, monkeypatch, summaries, alone):
     """Hermes joins the summary and two messages of the person; one of them quotes a mark. The last turn is taken back, so the
     proof covers more than the list. The older version found the list in the middle of the store; the first start after an
     update does too, and stores no reply again."""
@@ -477,8 +481,10 @@ def test_a_store_from_before_whose_list_starts_with_joined_messages_is_found_aga
         before = stored(engine)
     at = next(n for n, m in enumerate(history) if quote in str(m["content"]))
     head = {**history[at], "content": f"{history[0]['content']}\n\none more\n\n{quote}"}
+    if alone:
+        head = {**head, "content": f"one more\n\n{quote}"}
     view = [{k: v for k, v in m.items() if k not in ("timestamp", "message_uid")} if m["role"] != "user" else m
-            for m in [head, *history[at + 1:-2]]]
+            for m in [*[history[0]][:alone], head, *history[at + 1:-2]]]
     with opened(tmp_path, **settings) as engine:
         turn(engine, view, row(27, "thanks"))
         assert stored(engine)[:len(before)] == before and stored(engine).count("thanks") == 1

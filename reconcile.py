@@ -641,8 +641,13 @@ class _StoreCursorRun:
 def _strip_volatile_host_scaffolding(content: str) -> str:
     """Strip only the deterministic todo span (#516), then model-switch prefix."""
     _todo_idx = content.find(_PRESERVED_TODO_CONTEXT_PREFIX)
-    if _todo_idx > 0 and content.startswith("[{") and "\n" not in content[:_todo_idx] and not content[:_todo_idx].endswith('}, {"text": "'):
-        return content  # parts are one line: a caption quotes the heading, and behind it stand the path and the picture
+    if _todo_idx > 0 and content.startswith("[{") and "\n" not in content[:_todo_idx]:
+        # Parts are one line. Hermes adds its list as a part of its own; a caption that quotes the heading cuts nothing off:
+        # behind it stand the path and the picture.
+        _todo_idx = content.rfind('}, {"text": "' + _PRESERVED_TODO_CONTEXT_PREFIX)
+        if _todo_idx < 0:
+            return content
+        _todo_idx += len('}, {"text": "')
     if _todo_idx > 0:
         _tail = content[_todo_annotation_span(content, _todo_idx):]
         _rest = _tail[2:] if _tail.startswith("\n\n") else _tail  # one host delimiter, never user newlines
@@ -4200,9 +4205,7 @@ class ReconcileMixin:
         # Later cuts can mistake new rows for older equal content (#1511). Earlier ones keep their own proof.
         content_cut = (self._host_uid_tail_cut(messages, stored_tail_rows[-1], reowned=receipt_ids)
                        if budgeted and stored_tail_rows else None)
-        cursor = self._find_reconciled_cursor_for_store_tail(
-            messages,
-            stored_tail,
+        search = dict(
             stored_tail_rows=stored_tail_rows,
             allow_empty_prefix=True,
             session_count=len(stored_tail),
@@ -4211,17 +4214,19 @@ class ReconcileMixin:
             **({"content_cut": content_cut, "cut_budget": _UID_ON_CURSOR_CUT_BUDGET, "uid_cursor": uid_cursor}
                if budgeted else {}),
         )
-        if not cursor and not uid_cursor and self._quotes_marks_behind_an_older_proof(messages):
-            token = _QUOTED_MARKS_AS_FILES.set(True)  # a store from before: found as the version that wrote it found it
+        cursor = self._find_reconciled_cursor_for_store_tail(messages, stored_tail, **search)
+        # Nothing found but rows of ours in front, in a store from before: search as the version that wrote it did.
+        if self._quotes_marks_behind_an_older_proof(messages) and not self._effective_replay_identities(
+                messages[:max(cursor or 0, uid_cursor)]):
+            token = _QUOTED_MARKS_AS_FILES.set(True)
             try:
-                cursor = self._find_reconciled_cursor_for_store_tail(
-                    messages, [self._message_replay_identity(row, stored_row=True, allow_pruned_tool_alias=False)
-                               for row in stored_tail_rows],
-                    stored_tail_rows=stored_tail_rows, allow_empty_prefix=True, session_count=len(stored_tail),
-                    raw_session_count=session_count, allow_session_end_replay_proof=allow_session_end_replay_proof,
-                )
+                found = self._find_reconciled_cursor_for_store_tail(messages, [
+                    self._message_replay_identity(row, stored_row=True, allow_pruned_tool_alias=False)
+                    for row in stored_tail_rows
+                ], **search)
             finally:
                 _QUOTED_MARKS_AS_FILES.reset(token)
+            cursor = found if (found or 0) > (cursor or 0) else cursor
         head_cursor = self._cursor_from_host_rewrite_head(messages, session_count)
         if head_cursor is not None and head_cursor > (cursor or 0):
             cursor = head_cursor  # the greatest independently proven cursor wins
