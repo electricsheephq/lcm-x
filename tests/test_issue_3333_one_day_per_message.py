@@ -454,6 +454,17 @@ def test_of_very_many_messages_the_late_ones_are_read_first(world, monkeypatch):
                                   f"#{loose[4]} 10:04 user: Note 4.", f"#{late} 23:50 user: Withdrawn."]
     assert monday["messages_left_out"] == monday["omitted"] == 3 and monday["uncovered"]["count"] == 6
     assert follow(world.engine, monday["uncovered"])[0] >= {late, *loose}
+    # Also in one section of several days, where others are newer.
+    newer = [world.say(TUESDAY + timedelta(hours=10, minutes=n), f"Plan {n}.") for n in range(5)]
+
+    class Clock(recent.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return (TUESDAY + timedelta(hours=20)).astimezone(tz)
+
+    monkeypatch.setattr(recent, "datetime", Clock)
+    hours, = read(world.engine, "last 36h")[1]["sections"]
+    assert [line.split()[0] for line in hours["messages"] if line[0] == "#"] == [f"#{row}" for row in (late, *newer[3:])]
 
 
 def test_a_wrong_text_never_returns_when_the_room_runs_out(world, monkeypatch):
