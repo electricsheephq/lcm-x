@@ -3,6 +3,7 @@
 LCM-X worked such a list out already, but used it only when one of its summaries stood alone at the front. In every other
 chat whole turns left, with outputs of thousands of tokens still in the list."""
 import json
+import subprocess
 import sys
 import time
 from copy import deepcopy
@@ -13,6 +14,7 @@ import pytest
 from hermes_lcm import survival_fit, tokens
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
+from tests.test_real_host_bypass_cooldown_wire import HERMES
 
 WINDOW, OVERHEAD = 128_000, 17_000  # the model's window; Hermes' own prompt and tools
 THRESHOLD = 96_000
@@ -101,6 +103,11 @@ def whole(rows):
     return [row["tool_call_id"] for row in rows if row["role"] == "tool" and not str(row["content"]).startswith(REFERENCE)]
 
 
+def long_turn(*sizes):
+    """One question and all its tool steps: no whole turn can leave."""
+    return [row for number, row in enumerate(turns(*sizes)) if number == 0 or row["role"] == "tool" or row.get("tool_calls")]
+
+
 MIXED = [8_000] * 5 + [1_900] * 32  # over the limit of the window; an output under 2,000 tokens stays whole
 
 
@@ -115,9 +122,56 @@ def test_no_message_leaves_when_references_are_enough(chat, today):
     assert len(questions(before)) < len(questions(rows)) and not references(before)
 
 
-def test_a_reference_opens_the_whole_output(chat):
+def compression_made_progress(orig_len, new_len, orig_tokens, new_tokens):
+    """Hermes' own check after a compaction (agent/turn_context.py, the same in 1.0.2 to 1.1.0). A no stops the passes of
+    the turn, and over the window it ends the turn with "start a new session"."""
+    return new_len < orig_len or (orig_tokens > 0 and new_tokens < orig_tokens * 0.95)
+
+
+@pytest.mark.skipif(HERMES is None, reason="no real Hermes runtime available")
+def test_hermes_still_has_that_check():
+    python, src = HERMES
+    asked = [(9, 9, 100_000, 95_000), (9, 9, 100_000, 94_999), (9, 8, 100_000, 100_000), (9, 9, 0, 0)]
+    code = f"from agent.turn_context import compression_made_progress as made; print([made(*a) for a in {asked}])"
+    done = subprocess.run([python, "-c", code], cwd=src or None, capture_output=True, text=True, timeout=120, check=True)
+    assert done.stdout.strip().splitlines()[-1] == str([compression_made_progress(*one) for one in asked])
+
+
+@pytest.mark.parametrize("form", ["references are enough", "no turn can leave"])
+def test_hermes_takes_it_as_progress_and_does_not_compact_again(chat, form, monkeypatch):
+    from hermes_lcm import compaction
+    monkeypatch.setattr(compaction, "_host_has_post_tool_reanchor", lambda: True)
+    rows = turns(*MIXED) if form == "references are enough" else long_turn(*[8_000] * 3, *[1_900] * 39)
+    out = chat.compact(rows)
+    assert references(out) and compression_made_progress(len(rows), len(out), chat.size, chat.after)
+    assert chat.engine._last_compression_made_progress  # what LCM-X tells Hermes itself
+    assert not chat.engine.should_compress(chat.after)
+
+
+def test_references_that_save_too_little_are_no_progress(chat):
+    """One output of 2,100 tokens could go. The list stays as it was, instead of a change that Hermes calls no progress."""
+    rows = long_turn(2_100, *[1_900] * 41)
+    out = chat.compact(rows)
+    assert THRESHOLD <= chat.size < WINDOW * 0.85
+    assert out == rows
+
+
+def test_the_log_and_the_status_say_it(chat, caplog):
+    caplog.set_level("INFO")
+    chat.compact(turns(*MIXED))
+    line, = [record.getMessage() for record in caplog.records if "became references" in record.getMessage()]
+    assert "no message left" in line and "survival fit applied" not in caplog.text
+    status = json.loads(chat.engine.handle_tool_call("lcm_status", {}))["last_survival_fit"]
+    assert status["dropped_rows"] == 0 and f": {status['references']} old tool outputs" in line
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_a_reference_opens_the_whole_output(chat, restart):
     rows = turns(*MIXED)
     out = chat.compact(rows)
+    if restart:
+        chat.start()
+        chat.engine.ingest([*deepcopy(out), *turns(10, start=len(MIXED))])
     row = next(row for row in out if row.get("tool_call_id") == "call-0")
     assert row["content"].startswith(REFERENCE)
     ref = row["content"].rsplit("ref=", 1)[1].split("]")[0].split(";")[0].strip()
@@ -151,11 +205,6 @@ def test_a_cut_starts_from_the_lighter_list(chat, today):
     before, _ = today(rows)
     assert references(out) and chat.after < THRESHOLD
     assert len(questions(before)) < len(questions(out)) < len(questions(rows))
-
-
-def long_turn(*sizes):
-    """One question and all its tool steps: no whole turn can leave."""
-    return [row for number, row in enumerate(turns(*sizes)) if number == 0 or row["role"] == "tool" or row.get("tool_calls")]
 
 
 def test_the_lighter_list_stays_when_no_turn_can_leave_it(chat, today):

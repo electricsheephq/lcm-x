@@ -457,15 +457,22 @@ class SurvivalFitMixin:
         lighter = result if retry or refit_without_omission or after_exception else (
             self._stub_large_tool_results_for_active_replay(result))
         if (size := self._survival_measure(lighter)) < before:
-            # Before messages leave: the old large tool outputs as references (#671); a cut starts from that list. Never a
-            # changed list that is still over the threshold: during a hold no pass would come back to it.
+            # Before messages leave: the old large tool outputs as references (#671); a cut starts from that list. Never
+            # alone at or over the threshold (during a hold no pass would come back to it), nor when they save 5 % or
+            # less: Hermes then says it cannot compress further (agent/turn_context.py, compression_made_progress).
             if size > budget and (at_risk or not exit_fit):
                 plan, persisted = self._plan_survival_fit(
                     messages, lighter, observed_tokens, size, budget, reason.removeprefix("exit_fit:"), exit_fit=exit_fit,
                     window_cap=window_cap, request_cap=request_cap, log_skip=False)
             if plan is not None:
                 result, before, reason, exit_fit = lighter, size, reason.removeprefix("exit_fit:"), False
-            elif size < (self._survival_fit_budget(messages, observed_tokens, window_cap, self.threshold_tokens) or 0):
+            elif (size < (self._survival_fit_budget(messages, observed_tokens, window_cap, self.threshold_tokens) or 0)
+                  and size < before - 0.05 * (before + self._survival_host_overhead(messages, observed_tokens))):
+                count = sum(row is not old for row, old in zip(lighter, result))
+                logger.info("LCM survival fit: %d old tool outputs became references, no message left (reason=%s, "
+                            "tokens=%d->%d, budget=%d)", count, reason, before, size, budget)
+                self._last_survival_fit = {"reason": reason, "dropped_rows": 0, "references": count, "notice": "",
+                                           "at": time.time(), "uncovered_rows": 0, "reached_budget": size <= budget}
                 return lighter
         if plan is not None:
             pass
