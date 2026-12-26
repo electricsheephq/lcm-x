@@ -32,7 +32,8 @@ from .ingest_persisted import _is_hermes_persisted_output_marker, recover_hermes
 from .message_analysis import _tool_call_id
 from .message_content import normalize_content_value
 from .reconcile import (
-    _HERMES_PRUNED_TOOL_PLACEHOLDER, _OOB_MESSAGE_BLOCK_RE, _PRESERVED_TODO_CONTEXT_PREFIX, _todo_annotation_span,
+    _HERMES_PRUNED_TOOL_PLACEHOLDER, _OOB_MESSAGE_BLOCK_RE, _PRESERVED_OBJECTIVE_CONTEXT_PREFIX,
+    _PRESERVED_TODO_CONTEXT_PREFIX, _todo_annotation_span,
 )
 from .reconcile import _EXTERNALIZED_PLACEHOLDER_PREFIX
 from .reconcile import _has_lossy_redacted_identity as _lossy_identity
@@ -519,21 +520,43 @@ class HostUidShadowMixin:
         return any(content == text or text and content.startswith(text + "\n\n")
                    and _WHOLE_TASK_LIST_RE.fullmatch(content, len(text) + 2) for text in texts)
 
-    def _host_uid_own_block(self, message) -> bool:
-        """LCM's own summary block and nothing else: no row of the host in it, no summary twice (then one is quoted).
-        Only as a user row: a compaction cannot pass over an assistant one that has no stored row (#3425)."""
-        text = message.get("content")
-        if message.get("role") != "user" or message.get("_absorbed_message_uids") or not isinstance(text, str):
+    def _host_uid_own_block(self, message, bound=None) -> bool:
+        """LCM's own summary block, with nothing behind it but messages that are stored: what each joined id names says
+        literally the next part of the text (#1286). No summary twice (then one is quoted). Only as a user row: a
+        compaction cannot pass over an assistant one that has no stored row (#3425)."""
+        text, joined = message.get("content"), message.get("_absorbed_message_uids") or ()
+        if message.get("role") != "user" or not isinstance(text, str):
             return False
+        if text.startswith(front := _PRESERVED_OBJECTIVE_CONTEXT_PREFIX + "\n"):  # the preserved task, then our summary
+            for header in self._LCM_SUMMARY_PART_HEADER_RE.finditer(text, len(front) + 7):
+                task = {"role": "user", "content": text[len(front):header.start() - 7]}
+                if (text.startswith("\n\n---\n\n", header.start() - 7)
+                        and self._matches_stored_objective_source(task, self._store_complete_frontier())):
+                    text = text[header.start():]
+                    break
         end, nodes = self._verified_lcm_summary_prefix(text)
-        return end == len(text) and len(set(nodes)) == len(nodes)
+        if end is None or len(set(nodes)) != len(nodes):
+            return False
+        carry = self._load_compression_carry_ranges() if joined else ()
+        for uid in joined:
+            rows = self._store.get_batch([sid for sid, _kind in (bound or {}).get(uid, ())]).values()
+            row = next((row for row in rows if row["role"] == "user" and self._identity_anchor_owned(row, carry)), None)
+            if row is None or len({(one["content"] or "").rstrip() for one in rows}) > 1:  # edited: which text is meant?
+                return False
+            said = [said for said in (row["content"] or "", (row["content"] or "").rstrip())  # Hermes cuts blanks off the end
+                    if text.startswith(f"\n\n{said}", end) and text[end + 2 + len(said):][:2] in ("", "\n\n")]
+            if not said:
+                return False
+            end += 2 + len(said[0])
+        return end == len(text)
 
     def _host_uid_known_rows(self, messages, identities, rows, remainders=()) -> set:
         """#1674, last look before the write, in the default ``shadow`` mode too: which of ``rows``, the (index, row) pairs
         about to be stored, a stored row with the same host id already says literally. The host keeps a message's id
         when it writes the row anew with another time. Any doubt and any fault stores the row, as before; so does one of
         ``remainders``, the rows that hold only the new part of a message. ``on`` has decided every other row before, with
-        what other rows claimed left out: there only the rows Hermes joined and their results are looked at (#2116)."""
+        what other rows claimed left out: there only joined rows are looked at, those of Hermes with their results (#2116)
+        and our summary (#1286)."""
         try:
             if (mode := host_message_uid_mode()) == "off":
                 return set()
@@ -543,9 +566,10 @@ class HostUidShadowMixin:
             joined = {idx: [m.get("message_uid"), *absorbed] for idx, _row in rows if (m := messages[idx]).get("role") == "assistant"
                       and isinstance(absorbed := m.get("_absorbed_message_uids"), (list, tuple)) and absorbed
                       and all(_valid_uid(uid) for uid in (m.get("message_uid"), *absorbed))}
-            if mode == "on" and not joined:
+            if mode == "on" and not (joined or any(messages[idx].get("_absorbed_message_uids") for idx, _row in rows)):
                 return set()
             wanted.update(uid for uids in joined.values() for uid in uids)
+            wanted.update(uid for idx, _row in rows for uid in messages[idx].get("_absorbed_message_uids") or () if _valid_uid(uid))
             if not wanted or (lineage := self._host_uid_lineage_key()[0]) is None:
                 return set()
             pending = self.__dict__.get("_engine_uids_pending", {})
@@ -554,9 +578,9 @@ class HostUidShadowMixin:
             bound = self._store.host_uid_bindings_for(lineage, wanted)
             if not (ours or bound) or not self._uid_recognition_allowed():
                 return set()
-            known = {idx for idx, _row in rows if mode == "shadow"
-                     and messages[idx].get("message_uid") in ours and self._host_uid_own_block(messages[idx])}
-            if not bound:
+            known = {idx for idx, _row in rows
+                     if messages[idx].get("message_uid") in ours and self._host_uid_own_block(messages[idx], bound)}
+            if not bound or mode == "on" and not joined:
                 return known
             token = _UID_RECOGNITION.set((self._uid_recognition_binding(), True))
             try:
