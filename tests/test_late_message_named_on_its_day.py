@@ -77,12 +77,12 @@ def test_a_late_message_is_named_beside_the_text_of_its_day(reader, index, zone)
     assert read(engine, "date:2026-07-07")[1]["sections"] == []  # It is no news of the day it was stored (#3333).
 
 
-def test_a_summary_with_messages_of_two_days_is_not_shown(reader):  # noqa: F811
+def test_the_summary_that_holds_it_covers_it(reader):  # noqa: F811
     engine, _ = reader
-    (late,), _ = monday(engine)
+    monday(engine)
     _, result = read(engine, MONDAY_LABEL)
     day, = result["sections"]
-    assert day["content"] == "" and day["uncovered"]["store_ids"] == [late, 1] and result["coverage"] == "complete"
+    assert day["content"].endswith("A summary over midnight.") and "uncovered" not in day
 
 
 @pytest.mark.parametrize("period, digest", [

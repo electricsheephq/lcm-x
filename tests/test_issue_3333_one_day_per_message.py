@@ -383,9 +383,9 @@ def test_an_old_day_shows_its_late_words_also_when_a_newer_one_has_more(world, b
 def test_what_does_not_fit_is_named_with_its_day_and_the_call(world):
     world.leaf(world.say(MONDAY + NINE, "Approved."), text="Approved.")
     world.build(MONDAY)
-    late = [world.say(TUESDAY + timedelta(hours=9, seconds=n), f"{n} " + "word " * 3000, SENT) for n in range(3)]
+    late = [world.say(TUESDAY + timedelta(hours=9, seconds=n), f"{n} " + "word " * 3000, SENT) for n in range(4)]
     monday, = world.parts(MONDAY)
-    assert monday["uncovered"]["store_ids"] == late[::-1] and monday["messages_shortened"] == 3
+    assert monday["uncovered"]["store_ids"] == late[:0:-1] and monday["messages_shortened"] == 4
     assert follow(world.engine, monday["uncovered"])[0] >= set(late)
 
 

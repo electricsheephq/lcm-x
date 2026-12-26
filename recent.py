@@ -575,6 +575,7 @@ class _DayRead:
     held: frozenset[int] = frozenset()  # The messages in the stored text, or in the summaries, that stand for the day.
     # The day's messages that these lack: stored later, or in a summary with other days. They keep no week from its text.
     beside: tuple[tuple[int, float], ...] = ()
+    later: tuple[tuple[int, float], ...] = ()  # Stored later, and shown by a summary; the text of a week lacks them.
 
     @property
     def has_content(self) -> bool:
@@ -782,7 +783,7 @@ def _guard_recent_day(conn, day, family, sessions, chain_complete, conversation_
     lo, hi = day.start.timestamp(), day.end.timestamp()
     rows = observed.get(lo, {}) if observed is not None else late_rows(
         conn, sessions, lo, hi, conversation_id, own, conn.check_deadline)
-    late = {pair[0] for pairs in rows.values() for pair in pairs} - day.held
+    late = {pair[0] for pairs in rows.values() for pair in pairs} - (day.held if day.rollup else frozenset())
     if late and observed is None:
         late -= _find_late_copies(conn, day, late, family, conversation_id, own, stop)
     rows = {session: [pair for pair in pairs if pair[0] in late] for session, pairs in rows.items()}
@@ -791,7 +792,8 @@ def _guard_recent_day(conn, day, family, sessions, chain_complete, conversation_
         for session, pairs in stored_rows(conn, [name for name in sessions if name not in family], lo, hi, own).items():
             rows.setdefault(session, []).extend(pairs)
     replay = bounded_rows(rows, sample=_DAY_SAMPLE, check_deadline=conn.check_deadline)
-    day.beside += tuple(pair for pair in replay.uncovered if pair[0] in late)
+    day.beside += tuple(pair for pair in replay.uncovered if pair[0] in late - day.held)
+    day.later = tuple(pair for pair in replay.uncovered if pair[0] in late & day.held)
     day.replay_uncertain = not (empty or chain_complete)
     day.raw = replace(
         day.raw, uncovered=(*day.raw.uncovered, *(pair for pair in replay.uncovered if pair[0] not in late)),
@@ -820,6 +822,7 @@ def _guard_recent_days(conn, days, family, sessions, chain_complete, conversatio
                 conn, sessions, [(day.start.timestamp(), day.end.timestamp()) for day in days], own, conn.check_deadline)
         stop = (monotonic() + conn.deadline) / 2
         for next_day, day in enumerate(days):
+            conn.check_deadline()
             _guard_recent_day(conn, day, family, sessions, chain_complete, conversation_id, own, observed, stop)
     except _RecentQueryDeadline:
         _mark_guard_uncertain(days[next_day:])
@@ -870,10 +873,10 @@ def _find_late_copies(conn, day, late, family, conversation_id, own, stop):
     return {store_id for store_id, message in messages.items() if first[message] < store_id}
 
 
-def _uncovered(days):
-    """What the text of these days lacks, newest first; a row that two days list counts once."""
+def _uncovered(days, *, stored=False):
+    """What the summaries of these days lack, or a text ``stored`` for all of them, newest first; each row once."""
     proof = next((level for level in ("uncertain", "sampled") if any(day.raw.proof == level for day in days)), "exact")
-    pairs = {pair for day in days for pair in (*day.raw.uncovered, *day.beside)}
+    pairs = {pair for day in days for pair in (*day.raw.uncovered, *day.beside, *(day.later if stored else ()))}
     return DayCoverage(frozenset(), tuple(sorted(pairs, key=lambda pair: (pair[1], pair[0]), reverse=True)), proof)
 
 
@@ -885,9 +888,9 @@ def _name_beside(conn, legacy, legacy_bytes, days, event_time_dates, own, calend
             continue
         start, end = _rollup_interval(section, calendar)
         included = [day for day in days if start <= day.start < end]
-        if not any(day.beside for day in included):
+        if not any(day.beside or day.later for day in included):
             continue
-        raw = _uncovered(included)
+        raw = _uncovered(included, stored=True)
         section.update(uncovered=_format_uncovered(raw), omitted=max(0, len(raw.uncovered) - _RAW_HANDLES))
         if raw.proof != "exact":
             section["coverage_proof"] = raw.proof
@@ -1330,7 +1333,7 @@ def _rest_hints(section, rows):
 
 
 def _recent_load_rest(conn, sections, event_time_dates):
-    targets = [section for section in sections if len(section.uncovered) > _RAW_HANDLES or section.beside]
+    targets = [section for section in sections if len(section.uncovered) > _RAW_HANDLES]
     if not targets:
         return
     try:
@@ -1730,7 +1733,7 @@ def _coarsen_recent(conn, window, now, days, legacy_sections, scope, enabled,
                 continue
             label = _period_label(kind, calendar.day(start))
             aggregate = _DayRead(start, end, DaySources((), frozenset()), DayCoverage(frozenset(), (), "exact"),
-                                 rollup, miss, lead, beside=_uncovered(included).uncovered)
+                                 rollup, miss, lead, beside=_uncovered(included, stored=True).uncovered)
             replacement = _rollup_section(aggregate, scope, label)
             replacement.nodes.extend(key for section in daily if start <= section.start < end
                                      for key in section.nodes)

@@ -173,8 +173,8 @@ def test_recent_bytes(engine, monkeypatch, live, event_time_dates):
     if event_time_dates and not live:
         for period, raw in zip(PERIODS, responses):
             payload = json.loads(raw)
-            assert payload["unknown_ranges"] == []
-            for entry in payload["empty_ranges"]:
+            assert payload.get("unknown_ranges", []) == []  # An empty day alone is answered without the lists.
+            for entry in payload.get("empty_ranges", []):
                 assert all(not entry["start"] <= day.date().isoformat() <= entry["end"] for day in (D1, D2, D3))
             sections = {section["period"]: section for section in payload["sections"]}
             for day in (D1, D2, D3):

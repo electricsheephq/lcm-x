@@ -158,22 +158,20 @@ def test_m7_reports_replays_when_the_write_day_is_already_sampled(reader, monkey
     assert section["omitted"] == section["uncovered"]["count_at_least"] - 3
 
 
-def test_messages_of_a_shared_summary_are_listed_once_and_its_copy_is_not(reader):
-    """The summary also holds a message stored on another day, so the day shows its messages in its place (#3333)."""
+def test_replay_under_a_selected_node_is_not_listed_twice(reader):
     engine, append = reader
-    summarized = append(D2, D2, content="synthetic summarized message")
-    live = append(D2 + timedelta(seconds=1), D2 + timedelta(seconds=1))
-    copy = append(D5, D2, content="synthetic summarized message")
-    replay = append(D5 + timedelta(seconds=1), D2)
+    summarized = append(D2, D2)
+    live = append(D2, D2)
+    covered_replay = append(D5, D2)
+    uncovered_replay = append(D5 + timedelta(seconds=1), D2, content="synthetic replay body")
     engine._dag.add_node(SummaryNode(
         session_id=CURRENT, depth=0, summary="synthetic summary", token_count=4,
-        source_token_count=8, source_ids=[summarized, copy], source_type="messages",
+        source_token_count=8, source_ids=[summarized, covered_replay], source_type="messages",
         created_at=D5.timestamp(), earliest_at=D2.timestamp(), latest_at=D5.timestamp(),
     ))
     result = json.loads(_payload(engine, DATE))
-    section = _section(result)
-    assert result["coverage"] == "complete" and "synthetic summary" not in section["content"]
-    assert section["uncovered"]["store_ids"] == [replay, live, summarized] and section["uncovered"]["count"] == 3
+    _assert_exact_mixed(result, live, uncovered_replay)
+    assert "synthetic summary" in _section(result)["content"]
 
 
 def test_m6_incomplete_chain_leaves_mixed_day_uncertain(reader):

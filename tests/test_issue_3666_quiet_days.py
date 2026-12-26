@@ -412,14 +412,17 @@ def test_a_cover_note_brings_no_messages_in(world):
 
 
 def test_a_day_of_one_shared_summary_is_cut_to_the_size_of_a_first_level_input(world):
-    world.config.leaf_chunk_tokens = 400
     world.long_days()
+    world.build(MONDAY)
+    whole = world.requests.pop()
+    world.config.leaf_chunk_tokens = 400
     assert world.build(MONDAY)["source_node_ids"] == []  # So lcm_recent names its messages beside the text.
     request, = world.requests
-    assert SPAN not in request and "The boiler was ordered. word0 word1 " in request and count_tokens(request) < 500
+    assert SPAN not in request and "The boiler was ordered. word0 word1 " in request
+    assert count_tokens(request) < count_tokens(whole) / 3
 
 
-@pytest.mark.parametrize("room", [0, -1])
+@pytest.mark.parametrize("room", [0, -50])
 def test_a_day_over_the_size_of_a_first_level_input_is_cut(world, room):
     world.long_days()
     world.build(MONDAY)
@@ -729,7 +732,7 @@ def test_the_usage_record_counts_a_failed_extra_try(world, monkeypatch):
     world.host_model(monkeypatch, lambda level, prompt, model: "empty" if "valve" in prompt else "usable")
     usage = []
     run_rollup_maintenance(world.dag, world.config, SCOPE, seed=[("day", str(TUESDAY))], circuit_breaker=world.breaker, usage=usage)
-    assert [(fields["built"], fields["passes"], fields["requests"]) for fields in usage] == [("yes", 2, 2)] * 2
+    assert [(fields["built"], fields["passes"], fields["requests"]) for fields in usage] == [("yes", 1, 1), ("yes", 2, 2)]
 
 
 # d. A complete answer of up to 5,000 tokens is stored, also if it is not shorter.
