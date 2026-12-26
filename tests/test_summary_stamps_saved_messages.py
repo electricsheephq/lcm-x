@@ -195,6 +195,7 @@ def test_f_merge_pair_next_to_saved_picture_is_not_split(worker, monkeypatch):
 
 
 @pytest.mark.parametrize("issue", [3548, 1555])
+@pytest.mark.usefixtures("no_look_past_late_messages")
 def test_g_published_stamps_use_rematched_sources(tmp_path, monkeypatch, lines, issue):  # noqa: F811
     prompts = {}
     rematches = []

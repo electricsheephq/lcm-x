@@ -201,6 +201,7 @@ def node_sources(engine):
     return result
 
 
+@pytest.mark.usefixtures("no_look_past_late_messages")
 def test_n5_restart_control(tmp_path, monkeypatch, offline):
     paths = [tmp_path / 'fixed', tmp_path / 'control']
     for p in paths:
