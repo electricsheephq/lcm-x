@@ -299,8 +299,7 @@ def _covered_late(chat, at=5, words=None):
     return late, row
 
 
-@pytest.mark.parametrize("ids", [True, False], ids=["ids", "no-ids"])
-@pytest.mark.parametrize("mode", ["shadow", "on", "off"])
+@pytest.mark.parametrize("mode, ids", [("shadow", True), ("shadow", False), ("off", True), ("on", True)])
 @pytest.mark.parametrize("at", [0, 5])
 def test_a_late_message_that_the_summaries_cover(chat, at, mode, ids, monkeypatch):
     """#1162: the next compaction goes on, and nothing is summarised twice."""
@@ -334,6 +333,22 @@ def test_another_order_needs_a_covered_row_for_each_message(chat, what):
     db.commit()
     drops = chat.engine._committed_replay_drops(chat.rows, 0)[0]
     assert drops == (list(range(end)) if what == "nothing" else [])
+
+
+@pytest.mark.parametrize("covered", [True, False], ids=["covered", "not covered"])
+def test_with_host_ids_on_a_late_message_is_handled_as_before(chat, covered, monkeypatch):
+    """#1162: the next leaf could hold the late message alone, and F would jump over rows that no summary holds."""
+    chat = chat(2, ids=False)
+    if covered:
+        _covered_late(chat)
+    else:
+        while not chat.engine.should_compress(chat.size + 9_000):
+            chat.turn()
+        chat.stored_late(5)
+        chat.dropped_compaction("stop")
+    assert chat.engine._committed_replay_drops(chat.rows, 0)[0]
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "on")
+    assert chat.engine._committed_replay_drops(chat.rows, 0)[0] == []
 
 
 def test_a_run_in_the_same_order_is_not_looked_at_again(chat, monkeypatch):

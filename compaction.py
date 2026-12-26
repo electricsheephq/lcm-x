@@ -3623,9 +3623,10 @@ class CompactionMixin:
                 if found[0]:
                     ids.update(own)
                 found = (found[0], ids, *found[2:])
-        if not found[0] and tries:
+        if not found[0] and tries and not uid_recognition_enabled(self):
             # #1162: a message that was stored late stands before the end of the run, and its row lies behind F. It stays in
             # the list, and the others are looked at without it. A tool group stays whole: a call or a result alone is lost.
+            # Not with LCM_HOST_MESSAGE_UID=on: there the next leaf can hold the late message alone, and F jumps over the rest.
             last = next((i for i in range(len(working) - 1, head[1], -1) if mapped[i] <= frontier), 0)
             late = {i for i in range(head[1], last) if mapped[i] > frontier}
             for i in sorted(late):
@@ -3728,7 +3729,7 @@ class CompactionMixin:
                 rows, merged_ids = self._match_replay_with_gaps(replay, stored, lineage, parts, carrier=carrier)
                 if by_id := by_id and not rows:
                     rows, merged_ids = self._match_replay_by_host_id(replay, stored, lineage, parts, carrier=carrier)
-                if not rows and not parts and not carrier and keep == end:
+                if not rows and not parts and not carrier and keep == end and not uid_recognition_enabled(self):
                     rows = self._match_replay_in_any_order(replay, stored, lineage)
             else:
                 rows = []
