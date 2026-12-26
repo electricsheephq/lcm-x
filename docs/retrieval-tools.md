@@ -749,7 +749,10 @@ wrong field types. `behind` is the same backlog estimate string as in
 `/lcm status`. It reads `"unknown"` when the estimate is unavailable, the
 estimate exceeds the status tool's per-profile time bound, or the in-flight
 count cannot be read. An unreadable profile can appear as
-`{"behind": "unknown"}` alone.
+`{"behind": "unknown"}` alone. `held_chunks` is present only while this process's
+automatic passes hold chunks after a rejected request. It gives their number, when the
+first is tried again, and the manual command that skips the wait, as
+`embedding_held_chunks` does in `/lcm status`.
 
 ### Privacy-policy errors are not a degrade
 

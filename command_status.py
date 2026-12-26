@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import json
 import logging
 from pathlib import Path
 import sqlite3
@@ -342,6 +343,34 @@ def local_index_note(engine: Any, conn: sqlite3.Connection, chunk_profile: Any) 
     return f"{what}; meanwhile lcm_recall finds messages by their words only"
 
 
+def held_chunks_note(engine: Any, conn: sqlite3.Connection, chunk_profile: Any) -> str:
+    """How many rejected chunks this process's automatic passes hold, until when, and the command that skips the wait."""
+    from . import command
+    from .embedding_maintenance import held_rejection_times
+
+    if chunk_profile is None:
+        return ""
+    identity = str(chunk_profile["identity_hash"])
+    held = held_rejection_times(engine._store.db_path, identity)
+    if not held:
+        return ""
+    # A manual run leaves the holds alone: count only chunks that still wait for a vector, as the backlog does.
+    waiting = {str(row[0]) for row in conn.execute(
+        "SELECT value FROM json_each(?) AS held WHERE EXISTS "
+        "(SELECT 1 FROM messages WHERE store_id = CAST(held.value AS INTEGER)) AND NOT EXISTS "
+        "(SELECT 1 FROM lcm_chunk_meta WHERE chunk_id = held.value AND identity_hash = ?)",
+        (json.dumps(list(held)), identity),
+    )} - command._chunk_inflight_ids(conn, identity)
+    if not waiting:
+        return ""
+    next_try = datetime.fromtimestamp(min(held[row] for row in waiting), tz=timezone.utc).isoformat(timespec="seconds")
+    manual = "`/lcm embed backfill --corpus chunks --apply`"
+    if not command._is_local_embedding_provider(str(chunk_profile["provider"])):
+        manual = "`/lcm embed backfill --corpus chunks --apply --confirm-raw-text` (sends raw message text to the provider)"
+    return (f"{len(waiting)} held after a rejected request; automatic passes wait until {next_try} to try the first again; "
+            f"to skip the wait, run {manual}")
+
+
 def _embedding_maintenance_status_lines(engine: Any) -> list[str]:
     """Unembedded backlog per corpus and the last incremental pass (#1014)."""
     from . import command
@@ -371,6 +400,11 @@ def _embedding_maintenance_status_lines(engine: Any) -> list[str]:
                     setup_lines.append(f"embedding_local_index: {note}")
             except Exception:
                 logger.debug("Local embedding index check failed", exc_info=True)
+            try:
+                if note := held_chunks_note(engine, conn, chunk_profile):
+                    setup_lines.append(f"embedding_held_chunks: {note}")
+            except Exception:
+                logger.debug("Held embedding chunk check failed", exc_info=True)
             try:
                 from .embedding_maintenance import cloud_embedding_status
 

@@ -7168,7 +7168,7 @@ _LCM_STATUS_EMBEDDING_ESTIMATE_TIMEOUT_S = 0.5
 
 def _lcm_status_embeddings(engine) -> dict[str, Any]:
     from . import command
-    from .command_status import _embedding_backlog_label, local_index_note
+    from .command_status import _embedding_backlog_label, held_chunks_note, local_index_note
 
     enabled = bool(getattr(engine._config, "embeddings_enabled", False))
     result: dict[str, Any] = {"enabled": enabled}
@@ -7245,6 +7245,11 @@ def _lcm_status_embeddings(engine) -> dict[str, Any]:
                 result["local_index"] = note
         except Exception:  # noqa: BLE001 - the note is advisory
             logger.debug("Local embedding index note failed", exc_info=True)
+        try:
+            if note := held_chunks_note(engine, conn, command._chunk_current_profile(conn)):
+                result["held_chunks"] = note
+        except Exception:  # noqa: BLE001 - the note is advisory
+            logger.debug("Held embedding chunk note failed", exc_info=True)
     return result
 
 
