@@ -414,7 +414,7 @@ class Month:
                 self.note(name, hit and fact.text in self.tool("lcm_expand", **{place: hit[place]})[0])
                 if place == "store_id":  # the chat around that message, mostly another one than the open chat
                     self.note("a chat is opened", hit and fact.text in self.tool("lcm_load_session", session_id=hit.get("session_id"), anchor_store_id=hit[place])[0])
-            self.note("lcm_describe", hit and "error" not in self.tool("lcm_describe", node_id=hit["node_id"])[1])  # the last hit is the summary
+            self.note("lcm_describe", hit and self.tool("lcm_describe", node_id=hit["node_id"])[1].get("node_id") == hit["node_id"])  # the last hit is the summary
         for content in some([content for role, content, when in self.said if role == "assistant" and when < before], 5):
             hits = self.tool("lcm_grep", query=content[:5])[1].get("results", [])
             self.note("lcm_grep: an answer", any(hit.get("role") == "assistant" and content[:5] in json.dumps(hit) for hit in hits))
@@ -454,13 +454,14 @@ class Month:
             self.clock.sleep_until(at)
             act(*args)
         self.clock.sleep_until(self.end - 60)
+        if not self.idle():  # a stop or restart ends each chat whose agent is still there (gateway/run_shutdown.py: _stop_finalize_agents_and_adapters)
+            self.engine.on_session_end(self.session, self.view)
         result = {"at once": self.at_once, "of another day": self.of_another_day, "on time": self.on_time,
                   "calls": dict(self.model.calls), "compactions": self.compactions, "busy": round(self.model.busy), "used": self.used}
         with closing(sqlite3.connect(self.database)) as db:
             result |= {"stored": self.stored(db), "periods": self.periods(db), "facts": self.periods(db, facts=True)}
             for kind, built in db.execute("SELECT period_kind, built_at FROM lcm_rollups WHERE status = 'ready'"):
                 self.note(f"text of a {kind}", day=datetime.fromisoformat(built).astimezone(self.zone).date())
-        self.engine.shutdown()
         (self.folder / "said.json").write_text(json.dumps(self.said))
         (self.folder / "chat.json").write_text(json.dumps([self.session, self.chat, self.prompt]))
         return result | {"errors": dict(self.log.errors), "broken": self.model.broken}

@@ -194,7 +194,7 @@ def test_every_old_fact_and_answer_counts_whether_the_search_finds_it_or_not():
         if name == "lcm_expand":
             return json.dumps({"content": facts[args["store_id"] - 1].text if "store_id" in args else "the first page"})
         if name in ("lcm_describe", "lcm_expand_query"):
-            return json.dumps({"context": facts[0].text} if name == "lcm_expand_query" else {"error": "gone"} if args["node_id"] == 5 else {})
+            return json.dumps({"context": facts[0].text} if name == "lcm_expand_query" else {} if args["node_id"] == 5 else {"node_id": args["node_id"]})
         key, place, known = gives[name]
         found = [fact for fact in known if fact.name in args["query"]]
         said = [{"role": "assistant", "snippet": "00007 The plumber"}, {"role": "user", "snippet": "00009 The plumber"}]
@@ -363,6 +363,8 @@ def test_more_requests_are_a_loss_only_without_more_texts():
     some = NUMBERS | {"days": [10, 30], "weeks": [0, 4], "months": [0, 1], "requests": 20}
     assert run.changes(none, some) == ([], ["days"]) and run.changes(some, some | {"days": [20, 30], "requests": 40}) == ([], ["days"])
     assert run.changes(some, some | {"requests": 30}) == (["requests"], [])
+    assert run.changes(none, none | {"requests": 340}) == (["requests"], []) and run.changes(some, none | {"requests": 340})[0] == ["days", "requests"]
+    assert run.changes(none | {"of another day": 0}, some | {"of another day": 45}) == ([], ["days"])
 
 
 def test_a_number_without_a_record_is_red():
@@ -398,12 +400,12 @@ def test_the_exit_code_and_the_line_that_says_what_to_do(number, value, code, wo
     assert ("text of a day" in said.out and "--cells bangkok-slow --write" in said.out) == (code == 1)
 
 
-# ---- the whole program, one test for each of the small cells: they run side by side
-@pytest.mark.parametrize("cell", people.SMALL)
+# ---- the whole program, one test for each cell: they run side by side
+@pytest.mark.parametrize("cell", people.CELLS)
 def test_a_month_is_as_recorded(cell, tmp_path):
     release = ["git", "-C", str(run.REPO), "rev-parse", "--verify", "-q", f"{people.OLDER_RELEASE}^{{commit}}"]
     if people.CELLS[cell].older and subprocess.run(release, capture_output=True).returncode:
-        pytest.skip(f"this clone has no {people.OLDER_RELEASE}")
+        (pytest.fail if os.environ.get("CI") else pytest.skip)(f"this clone has no {people.OLDER_RELEASE}")
     done = subprocess.run([sys.executable, "-B", "-m", "bench.instruments.month_run.run", "--work", str(tmp_path), "--cells", cell],
                           cwd=tmp_path, env=os.environ | {"PYTHONPATH": str(run.REPO)}, capture_output=True, text=True)
     assert done.returncode == 0, done.stdout + done.stderr

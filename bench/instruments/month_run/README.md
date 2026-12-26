@@ -3,8 +3,8 @@
 One command plays a month of chat through the real engine at default settings, for a few made-up people, and says in
 numbers what each of them would get: messages stored, texts for days, weeks and months, facts under the right day,
 facts found by search, the section in the system prompt, and errors in the log. It also prints which feature was used on
-which day. No network, no model, no key. The ordinary test plays the first four people, one test for each (up to 2 processor
-minutes). `new-york-busy` takes about 8 and is played by hand, or by a nightly job.
+which day. No network, no model, no key. The ordinary test plays all five people, one test for each (up to 2 processor
+minutes, `new-york-busy` about 8).
 
 ```sh
 python -B -m bench.instruments.month_run.run --work "$OUT"                       # all cells, against recorded.json
@@ -13,9 +13,9 @@ python -B -m bench.instruments.month_run.run --work "$OUT" --write              
 python -B -m bench.instruments.month_run.run --work "$OUT" --tree GOOD BAD ...    # commits or folders side by side; the first is the measure
 ```
 
-Exit code 0: as recorded. 1: a number got worse, or better, or has no record. 2: no valid run (a tag is missing, the disk is
+Exit code 0: as recorded. 1: a number got worse, or has no record; with one tree also if it got better. 2: no valid run (a tag is missing, the disk is
 full, the program broke). **A gain is red too**, until `--write` records it: otherwise its later loss goes unseen. Each red line names the
-number, the feature and the command that plays the cell again.
+number and the feature; the command that plays the red cells again stands at the end.
 
 `81/135` means reached of possible. Such a number got worse if its share fell and more is missing than before (31 of 32
 after 32 of 33 is the same, one is missing), or if far less was possible than in the record. How far a number may move without
@@ -30,10 +30,10 @@ restart that release answers, also the first questions.
 | Cell | Who | The fault it is there for |
 | --- | --- | --- |
 | `bangkok-slow` | about 40,000 tokens a day, a model that reads 1,000 tokens a second and writes 25, a new store | days that come late or not at all with a slow model; compactions that never get done, because each new engine has to learn again how slow the model is (#3953); the day that ends at 07:00 (#3280) |
-| `new-york-quiet` | one short message a day, a model that answers in 20 seconds | a quiet chat gets no day texts (#3846); the evening that counts as the next day (#3280) |
+| `new-york-quiet` | one short message a day, a model that answers in 20 seconds | a chat that never needs a compaction gets no texts (a known gap); the evening that counts as the next day (#3280) |
 | `utc-slow-older` | as the first, but the store was made by v0.34.2, whose own code plays the first ten days | facts of a month that `lcm_recent` doesn't give in an older store (#3863); an update in the middle of a chat |
-| `bangkok-several` | as the first with a quick model, but three new chats a day, each too short for a compaction | facts of earlier chats that `lcm_recall` doesn't find (#3864); chats without day texts (#3846) |
-| `new-york-busy` | eight tool steps in each turn, the slow model, and one night without any | a compaction in the middle of a turn, long tool results, and texts that don't come back after the night. None of the faults above turned it red |
+| `bangkok-several` | as the first with a quick model, but three new chats a day, each too short for a compaction | facts of earlier chats that `lcm_recall` doesn't find (#3864); chats too short for a compaction, which get no texts |
+| `new-york-busy` | eight tool steps in each turn, the slow model, and one night without any | a compaction in the middle of a turn, long tool results, and texts that don't come back after the night. Without the repair of #3953 it has the fewest days of all |
 
 Everybody writes for 33 days, restarts twice, and tells facts at 00:20, 06:30, 12:40, 19:35 and 23:40 of their own day.
 
@@ -64,16 +64,17 @@ Everybody writes for 33 days, restarts twice, and tells facts at 00:20, 06:30, 1
 `.` not used. A text stands on the day it was last written, not on the day it is about.
 
 `recorded.json` holds the numbers of `main` as they are. **A number there isn't a goal.** What is known to be wrong stands
-under `known gaps` with its issue.
+under `known gaps`, with its issue if it has one.
 
 ## How it works
 
 - `play.py` plays one stretch from a start to the next restart in a process of its own. The product's engine, hooks, tools
-  and background schedulers run unchanged. Hermes is a stand-in that does what Hermes 1.0.7 does around them. Its list of messages
+  and background schedulers run unchanged. Hermes is a stand-in for the parts of Hermes 1.0.7 named below. Its list of messages
   after a load was compared with the one Hermes' own code gives, key by key; what is still missing are the ids of tool calls.
   - After an hour of silence the chat's agent is gone, and its engine with it (`_sweep_idle_cached_agents`). Most messages here meet a new engine.
   - The list of messages is read from Hermes' database again for every message. Ids come back, times only on the person's messages.
   - Any list that a compaction gives, with a summary or only cut to fit, is stored as the chat. The summary becomes a row with an id and a time of its own.
+  - A stop or restart ends the chat (`on_session_end`) if its agent is still there. Rows are counted after that.
   - Two messages of the person in a row are joined, when the chat is read and before each request. The summary counts as one of them.
   - The plugin finds a `state.db` with its chat and the module that tells it of the ids. Without them it takes the host for an old one.
 - `clock.py` is one made-up clock for the chat and the workers. Only one thread runs at a time: the one whose time comes
@@ -86,6 +87,7 @@ under `known gaps` with its issue.
 ## What it doesn't show
 
 - What a real model writes, or whether an agent asks at all. Lengths are measured, words are filler.
+- The time limit of `lcm_recall`. It counts real seconds, so it is set to ten minutes here.
 - Real time: how long the product itself computes, waits for a lock, or blocks a turn. Its own work takes no time here.
 - Hermes itself (`bench/instruments/reliability` runs its real loop), several people on one store, search by meaning, Windows.
 - Our own summary, stored as a message of the person after a cut without a summary and a new engine (#1286). It takes a model that is away

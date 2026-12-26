@@ -1,7 +1,7 @@
 """One made-up month for each kind of user, through the real engine at default settings; see README.md.
 
 python -B -m bench.instruments.month_run.run --work FOLDER [--tree FOLDER|COMMIT ...] [--cells NAME ...] [--jobs N] [--write]
-Prints a table and compares it with recorded.json. Exit code: 0 as recorded, 1 something got worse or better, 2 no valid run.
+Prints a table and compares it with recorded.json. Exit code: 0 as recorded, 1 something got worse, or better than recorded, 2 no valid run.
 With several trees the first one is the measure for the others (that is the proof table), and only what got worse counts.
 """
 
@@ -68,7 +68,8 @@ def play(name, tree, older, folder):
     cell, results = people.CELLS[name], []
     (folder / "home").mkdir(parents=True)
     env = {"PATH": os.environ["PATH"], "HOME": str(folder / "home"), "HERMES_HOME": str(folder / "home"), "TMPDIR": str(folder),
-           "TZ": cell.zone, "PYTHONPATH": str(REPO), "PYTHONDONTWRITEBYTECODE": "1", "PYTHONHASHSEED": "0"}
+           "TZ": cell.zone, "LCM_RECALL_QUERY_TIMEOUT_S": "600",  # it counts real seconds, and a busy machine isn't what is played here
+           "PYTHONPATH": str(REPO), "PYTHONDONTWRITEBYTECODE": "1", "PYTHONHASHSEED": "0"}
     for stretch in range(len(people.RESTARTS) + 1):
         used = older if cell.older and stretch == 0 else tree
         with open(folder / f"log-{stretch}.txt", "w") as log:
@@ -120,7 +121,8 @@ def changes(before, after):
     'Reached of possible' counts only when the share and what is missing both say so: with 31 of 32 after 32 of 33 a day
     less was possible, and one is missing as before. If far less was possible, the month used less of the feature: worse.
     A share that was nothing at all has to stay that.
-    The worker's requests and minutes count only if they also changed for each text: more of them for more texts is no loss.
+    The worker's requests and minutes count only if they also changed for each text: more of them for more texts is no loss,
+    more of them for no text at all is one. Facts of another day come with the texts: before the first text they say nothing.
     """
     worse, better = [], []
     texts = [sum(numbers[name][0] for name in ("days", "weeks", "months") if name in numbers) for numbers in (before, after)]
@@ -139,9 +141,16 @@ def changes(before, after):
                 continue
             slack = 0
         elif name in ("requests", "worker minutes"):
-            each = [value / (count or 1) for value, count in zip((old, new), texts)]
-            if not all(texts) or (each[1] - each[0]) * (new - old) <= 0 or abs(each[1] - each[0]) <= slack * each[0]:
-                continue
+            if not all(texts):
+                if texts[1] or new <= old:
+                    continue
+                slack = 0
+            else:
+                each = [value / count for value, count in zip((old, new), texts)]
+                if (each[1] - each[0]) * (new - old) <= 0 or abs(each[1] - each[0]) <= slack * each[0]:
+                    continue
+        elif name == "of another day" and texts[1] and not texts[0]:
+            continue
         if abs(new - old) > slack * abs(old) + 1e-9:
             (better if (new > old) == more else worse).append(name)
     return worse, better
@@ -194,10 +203,11 @@ def main():
         with ThreadPoolExecutor(asked.jobs) as pool:
             results = dict(zip(plan, pool.map(lambda job: play(job[1], trees[job[0]], older, folder / f"{list(trees).index(job[0])}-{job[1]}"), plan)))
         (folder / "numbers.json").write_text(json.dumps([{"tree": tree, "cell": name, **numbers} for (tree, name), numbers in results.items()], indent=1))
-    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+        recorded = json.loads(RECORDED.read_text())["cells"] if RECORDED.exists() else {}
+    except (RuntimeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         print(f"no valid run: {error}", file=sys.stderr)
         return 2
-    first, recorded = asked.tree[0], json.loads(RECORDED.read_text())["cells"] if RECORDED.exists() else {}
+    first = asked.tree[0]
 
     def measure(tree, name):
         return results[first, name] if len(trees) > 1 else recorded.get(name)

@@ -45,13 +45,12 @@ class Cell:
 
 
 CELLS = {
-    "bangkok-slow": Cell("Asia/Bangkok", "normal", "slow", why="#3835: a slow model; #3280: the day in Bangkok"),
-    "new-york-quiet": Cell("America/New_York", "quiet", asks=True, why="#3846: a quiet chat gets its days; #3280: New York's evening"),
-    "utc-slow-older": Cell("UTC", "normal", "slow", older=True, why="#3863: weeks in a store of the last release; an update in the middle of a chat"),
-    "bangkok-several": Cell("Asia/Bangkok", "several", why="#3864: facts of earlier chats are found; #3846: chats too short for a compaction"),
+    "bangkok-slow": Cell("Asia/Bangkok", "normal", "slow", why="#3953: a slow model; #3280: the day in Bangkok"),
+    "new-york-quiet": Cell("America/New_York", "quiet", asks=True, why="a chat that never needs a compaction gets no texts; #3280: New York's evening"),
+    "utc-slow-older": Cell("UTC", "normal", "slow", older=True, why="#3863: months in a store of the last release; an update in the middle of a chat"),
+    "bangkok-several": Cell("Asia/Bangkok", "several", why="#3864: facts of earlier chats are found; chats too short for a compaction get no texts"),
     "new-york-busy": Cell("America/New_York", "busy", "slow and away", why="tool steps, a compaction in the middle of a turn, and a night without the model"),
 }
-SMALL = tuple(CELLS)[:4]  # what the ordinary test plays, 1 to 3 processor minutes each; the last one takes 20
 
 
 # ---- the models: how long an answer is and how long it takes
