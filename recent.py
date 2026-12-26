@@ -1193,6 +1193,7 @@ class _RecentSection:
     load_rest: dict[str, Any] | None = None
     said: list[_Said] | None = None
     unread: int = 0  # Messages beyond the most whose words are read.
+    rows: dict[int, tuple[str, float]] | None = None  # The session and time of each uncovered message, once read.
     beside: bool = False  # Its text lacks messages that a summary holds or that were stored later.
 
 
@@ -1349,6 +1350,8 @@ def _recent_load_rest(conn, sections, event_time_dates):
         conn.check_deadline()
         if len(rows) != len(ids):
             return
+        for section in targets:
+            section.rows = {store_id: rows[store_id] for store_id, _ in section.uncovered}
         hints = [_rest_hints(section, rows) for section in targets]
         conn.check_deadline()
     except (_RecentQueryDeadline, sqlite3.Error):
@@ -1398,7 +1401,7 @@ def _read_section_messages(conn, section, event_time_dates, own):
     """Without the words the handles stay."""
     try:
         conn.check_deadline()
-        stamps = _load_rest_rows(conn, [store_id for store_id, _ in section.uncovered], event_time_dates)
+        stamps = section.rows or _load_rest_rows(conn, [store_id for store_id, _ in section.uncovered], event_time_dates)
         if len(stamps) > _MOST_WORDS:
             chosen = sorted(section.uncovered, key=lambda pair: pair[1] - stamps[pair[0]][1] > 300, reverse=True)
             section.unread = len(stamps) - _MOST_WORDS
