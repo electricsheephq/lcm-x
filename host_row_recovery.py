@@ -228,7 +228,10 @@ def _recover_candidate(engine_cls, config, home, db_path, state_path, conv, boun
         conn = store.connection
         raw = _raw_proof(conn, sid)
         payload = json.loads(raw) if raw else {}
-        provenance = (payload.get("conversation_id") == conv and payload.get("hermes_home") == home)
+        provenance = (
+            payload.get("conversation_id") == conv
+            and det._durable_proof_home_matches(payload, home)
+        )
         if not provenance and not conn.execute(
             "SELECT 1 FROM messages WHERE session_id=? AND conversation_id=? LIMIT 1", (sid, conv),
         ).fetchone():

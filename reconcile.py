@@ -3464,6 +3464,33 @@ class ReconcileMixin:
             return False
         return stored_head[: len(incoming_identities)] == incoming_identities
 
+    def _is_own_home_store(self, home: str) -> bool:
+        """Whether the bound store is ``<home>/lcm.db`` itself and not configured for sharing."""
+        if not home or getattr(self._config, "allow_shared_database", False):
+            return False
+        identity = getattr(self._store, "db_identity", "") or str(getattr(self._store, "db_path", "") or "")
+        if not identity:
+            return False
+        try:
+            return str(Path(identity).resolve()) == str(Path(home).resolve() / "lcm.db")
+        except (OSError, RuntimeError, ValueError):
+            return False
+
+    def _durable_proof_home_matches(self, payload: Mapping[str, Any], current_home: str) -> bool:
+        """#3925: accept a proof written for ``current_home``, for a link/alias to the same directory,
+        or for an unshared own-home ``<home>/lcm.db`` store after the home folder moved or was copied."""
+        proof_home = payload.get("hermes_home")
+        if proof_home == current_home:
+            return True
+        if not isinstance(proof_home, str) or not proof_home or not current_home:
+            return False
+        try:
+            if Path(proof_home).samefile(Path(current_home)):
+                return True
+        except OSError:
+            pass
+        return payload.get("own_store") is True and self._is_own_home_store(current_home)
+
     def _durable_commit_proof_payload(
         self, session_id: str | None = None, *, binding: dict | None = None, reowned: bool = False,
     ) -> Optional[Dict[str, Any]]:
@@ -3475,7 +3502,11 @@ class ReconcileMixin:
         payload = self._store.read_metadata_json(self._replay_snapshot_metadata_key(prefix, effective_session_id))
         if not isinstance(payload, dict) or payload.get("version") not in (2, 3, _COMPACTION_COMMIT_PROOF_VERSION):
             return None
-        if payload.get("hermes_home") != str(getattr(self, "_hermes_home", "") or ""):
+        current_home = (
+            binding["hermes_home"] if binding is not None and "hermes_home" in binding
+            else str(getattr(self, "_hermes_home", "") or "")
+        )
+        if not self._durable_proof_home_matches(payload, current_home):
             return None
         conversation_id = (
             binding["conversation_id"] if binding is not None else getattr(self, "_conversation_id", "") or ""
@@ -3490,6 +3521,9 @@ class ReconcileMixin:
         if reset_epoch is not None and float(payload.get("created_at") or 0) <= reset_epoch:
             return None
         payload = dict(payload)
+        proof_home = payload.get("hermes_home")
+        moved_home = proof_home != current_home
+        original_binding = {**binding, "hermes_home": proof_home} if moved_home else binding
         # A version-3 wire record with descriptor_version 4 is relabelled 4 for
         # every consumer; a bound top-level version 4 (pre-#517 main) still counts.
         # A version-2 record keeps its exact-identity hashes: never relabelled.
@@ -3497,7 +3531,7 @@ class ReconcileMixin:
         has_descriptors = (
             (wire[0] == _COMPACTION_COMMIT_PROOF_VERSION
              or wire == (_COMPACTION_COMMIT_PROOF_WIRE_VERSION, _COMPACTION_COMMIT_PROOF_VERSION))
-            and self._emission_proof_matches_binding(payload, binding)
+            and self._emission_proof_matches_binding(payload, original_binding)
             and isinstance(payload.get("emissions"), list)
         )
         if has_descriptors:
@@ -3505,6 +3539,12 @@ class ReconcileMixin:
             emissions = [item for item in payload["emissions"] if _descriptor_shape_is_well_formed(item)]
             if len(emissions) != len(payload["emissions"]):
                 logger.debug("LCM durable proof dropped %d malformed emission descriptors", len(payload["emissions"]) - len(emissions))
+            if moved_home:
+                emissions = [
+                    {**item, "scope": {**item["scope"], "hermes_home": current_home}}
+                    for item in emissions
+                    if item["scope"] == original_binding
+                ]
             payload["emissions"] = emissions
             for key in ("effective_sha256", "scaffold_sha256"):  # this reader's projection digests
                 if f"{key}_v4" in payload:
@@ -3513,6 +3553,8 @@ class ReconcileMixin:
             return None  # a pre-#517 version-4 record not bound here proves nothing
         else:
             payload["emissions"] = []
+        if moved_home:
+            payload["hermes_home"] = current_home
         return payload
 
     def _load_compression_carry_ranges(
