@@ -291,8 +291,7 @@ The manifest continues to declare all 16 tools.
 
 - `LCM_EVENT_TIME_DATES` (default `true`) controls raw-message date filters in
   `lcm_grep`, `lcm_recall`, and `lcm_load_session`, and the by-day event-time
-  checks of `lcm_recent` (the empty-day check, and the replay check on days that
-  already have content). It uses host time when it is on or after January 1, 2000 UTC and
+  checks of `lcm_recent` (which day a message counts for, and the empty-day check). It uses host time when it is on or after January 1, 2000 UTC and
   at most five minutes after storage. Otherwise it uses stored time. Before
   verifying an empty day, `lcm_recent` checks raw messages in the family and
   along up to 256 recorded predecessor hops per family session; rows with a

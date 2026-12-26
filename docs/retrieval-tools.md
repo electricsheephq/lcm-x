@@ -44,7 +44,7 @@ tool, even when its flag is enabled. The manifest retains all 16 declarations.
 | `lcm_compile_evidence` | Turn one bounded semantic proposal into an exact-source-grounded evidence brief. The proposal may name facets and operands, but product code validates refs, quotes, spans, entities, dates, values, units, distinct keys, roles, and sources; finite coverage is never accepted from the proposal alone. |
 | `lcm_evidence_pack` | Build a bounded, same-`lcm.db` packet from baseline exact refs. It resolves only unique quote spans inside declared windows, validates facets and occurrence time, deduplicates refs, and may emit an immutable canonical computation trace. It returns no prose and never accepts caller-asserted open-cardinality completeness as proof. |
 | `lcm_retrieve` | With `LCM_ADAPTIVE_RETRIEVAL_ENABLED=true`, coordinate one bounded retrieval episode inside the existing answerer turn. Named evidence requirements close only against exact observed refs; at most three calls to `lcm_recall`, `lcm_recent`, `lcm_query_state`, `lcm_load_session`, or `lcm_expand` are allowed. Warm reuse validates exact positive dependencies and the corpus coverage watermark. Final prose is never cached. |
-| `lcm_recent` | Read recent days, in the store's time zone, from ready rollups, summaries, and uncovered-message handles. |
+| `lcm_recent` | Read recent days, in the store's time zone, from ready rollups, summaries, and the words of messages that these lack. |
 | `lcm_load_session` | Load one ordered raw-message transcript page for an explicit `session_id`. This is not search: it returns raw rows in `store_id` order, bounded by `limit`, with per-message content bounded by `max_content_chars`, and continues with `after_store_id` from `next_cursor`. Set `include_exact_ref=true` when rows will feed exact citation or computation; the default response stays byte-compatible. |
 | `lcm_describe` | Inspect the current-session DAG by default, or pass `session_id` to inspect a known node/DAG in another LCM session; a node must belong to the requested session. Previews an `externalized_ref` without loading full content; `externalized_ref` reads a payload of the current session or of a session it replaced at a compression-boundary rotation, and cannot be combined with `session_id`. |
 | `lcm_expand` | Recover source messages, child summaries, or externalized payloads with pagination. `node_id` lookup defaults to the current session; cross-session DAG expansion requires a matching explicit `session_id` (also accepted with `externalized_ref`, rejected with `store_id`). Use `store_id` to fetch a single raw message regardless of session, suitable for drilling into a cross-session `lcm_grep` result; in `store_id` mode, `include_exact_ref=true` adds the exact returned slice without changing default bytes. `externalized_ref` reads a payload of the current or explicitly requested session, or of a session it replaced at a compression-boundary rotation. Cross-session `store_id` rows referencing a payload carry `externalized_expand_hint` with the exact call. |
@@ -819,11 +819,11 @@ even when the sources still belong to the previous session.
 `last Nh`. Days, weeks and months are those of the [store's time zone](operator-guide.md#local-days): in a store
 that Hermes opened empty the zone in which it tells the agent the date, in every other one UTC. The response names the zone in
 `time_zone`; without that key they are UTC days. `window` gives UTC instants with an exclusive end. `last Nh` keeps the exact
-rolling interval, with summaries and uncovered-message handles in one section.
+rolling interval, with summaries and uncovered messages in one section.
 Omit `scope` or pass `"conversation"` to read the active conversation.
 
 Composed responses combine ready closed-day rollups with summary sections.
-The open day always uses summary evidence and any uncovered-message handles.
+The open day always uses summary evidence and any uncovered messages.
 When a closed day has summaries in the active session and its rollup is missing
 or stale, the reader can request a background build. The current response uses
 the evidence already available.
@@ -832,21 +832,27 @@ Each newly composed section names its `source` and can report a `rollup_miss`.
 The reader checks the conversation family by stored time first, then checks the
 family and up to 256 recorded predecessor hops per family session by event
 time. It uses trusted host times for rows owned by the conversation or with a
-blank conversation ID. Other rows use stored time. For days with content, a
-row counts as a replay of a day when its trusted host time falls in that day
-and it was stored at least five minutes (300 seconds) after the day ended.
-The reader lists these rows as uncovered handles with their stored timestamps
-unless a summary for that day already represents them.
-A stored text can be made of the day's own messages instead of whole summaries.
-Beside such a text of a day, week or month, the reader also lists a replay that
-was stored after its end, even if a summary holds it. A mere copy is left out there:
-an earlier row that the day it was sent on holds in a summary or lists has the same
-chat, sending time, role, text and tool fields.
-A replay stored less than five minutes into the next day is listed only on its
-stored day when the event day already has content. A live row seen before
-midnight and stored at least five minutes after midnight (a long turn) is
-listed on both days. Without the observed-time index, the reader uses the
-stored-time index once per session for the window.
+blank conversation ID. Other rows use stored time.
+Each message counts for one day: the day it was sent, if its host time can be trusted and it was stored at least five
+minutes (300 seconds) after that day had ended, else the day it was stored. A time that Hermes carried over from an
+earlier message is not trusted, nor is one of a row that belongs to another conversation or to a session the reader
+does not reach. A copy, stored again later with the same chat, sending time, role, text and tool fields, has the day of
+the first row, unless it was stored again in the first five minutes after that day: then it counts for the new day.
+Two senders that are both known make two messages, not a message and its copy; a first row without a sender counts as
+the first row of one of them only.
+A message sent at 23:59 and stored at 00:02 counts for the new day and is shown there with its own time, 23:59.
+A stored text and the summaries of a day hold only messages of that day. A summary that also holds others is not shown
+there: the day's own messages in it stand beside the text, and so does a message that was stored later. A copy is no
+news of the day it was stored again, and on its own day it is left out if the first row stands in that answer.
+`lcm_retrieve` still gets such a summary as a lead.
+Messages beside a text do not keep a week or month from its own text; they are named beside that, too.
+A text that turns out to hold another day's message (an older release wrote it, or a sending time was filled in later)
+is not served, and neither are its week and month: `rollup_miss` says `other_day`, the answer comes from the summaries,
+and the reader asks for a background build of that day, its week and its month. Until those are built, a long answer is
+made of days. A store that builds its texts the older way keeps serving them, made of whole summaries.
+Without the observed-time index, the reader uses the
+stored-time index once per session for the window, and finds no copies: one is listed beside its first row, and a copy
+of a 23:59 message that was first stored at 00:02 stands on both days.
 A `/new` carry-over without a predecessor link, raw rows absent from the store,
 and a failed write of a predecessor link can leave earlier content out of reach.
 `unknown_ranges` lists unvisited dates and dates whose event-time check could
@@ -857,7 +863,10 @@ A deadline during the stored-time pass reports `deadline` in `incomplete_reasons
 and dates already read but not yet event-checked read `uncertain`. A deadline
 during the event-time checks reports `uncertain` only.
 Set `LCM_EVENT_TIME_DATES=false` to check raw rows in the current conversation
-family by stored time without following predecessors.
+family by stored time without following predecessors. Then each message counts for the day it was stored, and texts and
+answers are made as before this rule: a summary is shown whole on each day it touches, and a day's text is made of all
+its summaries whole unless its own messages in the shared ones fit. So a text can hold another day's news. A text made
+with the setting on is written anew once if it takes a summary apart or leaves one out.
 Range endpoints are inclusive dates in the same days.
 When a range list has more than eight runs, it gives their count and the first
 and last dates.
@@ -873,6 +882,25 @@ summary leads across the sections and the top-level `leads` list, with extra nod
 IDs grouped by session when space permits. Expand a lead with `lcm_expand(node_id=..., session_id=...)`
 or an uncovered message with `lcm_expand(store_id=...)`. Open omitted summary
 parts through their leads.
+`uncovered` names the messages that a section's text lacks: no summary covers them yet, they were stored late, or their
+summary also holds another day's. The newest section with such messages gives their words in `messages`, and so does
+each older one that lacks late messages or some from a shared summary. An older one with nothing but messages that no
+summary covers yet names up to three of them, with their count and the call that loads the others. They stand in the order they were sent: a line with the
+date and its time zone, then `#<store_id> HH:MM <role>: <text>`. Tool calls stand by
+name, tool outputs only as a count; open one with `lcm_expand(store_id=...)`.
+Up to a quarter of the room is kept for the person's own words in them, so a long text can be shortened for them; else
+summaries and rollups keep their text, and the messages get the room that is left of the 20,000 characters. If they don't all fit, a few words of each
+stretch of the day (ended by a pause of 30 minutes or after 12 messages) come first as far as
+there is room, then the person's words, the answers, and more of each. A gap says
+how much it leaves out, a shortened message how many characters.
+`messages_left_out` and `messages_shortened` count both, and `omitted` counts the
+messages left out. If everything stands there, no `load_rest` is given. If the
+section has a `coverage_proof`, perhaps not all messages were read: the first line
+says so, there is no `messages_left_out`, and `omitted` doesn't count what is missing.
+Of more than 2,000 such messages in one section only 2,000 are read, the late ones first, then the newest; the first
+line counts the others.
+If a stored message begins with one of LCM-X's own summaries, `messages` shows only
+the words behind it.
 When `uncovered.load_rest` is present, follow its named `lcm_load_session` calls
 with the supplied `session_id`, `time_from` and `time_to`. Page with `next_cursor`
 as `after_store_id` until done. Each call reads a range in one session and may
@@ -880,7 +908,7 @@ return messages from other days.
 If uncovered messages were left out and `uncovered.load_rest` is missing, ask
 `lcm_recent` for that single day. The call may be missing because there was no
 room, or because the lookup failed or ran out of time.
-Replayed rows are also listed on the day of their trusted host time. These bounds
+These bounds
 use the same trusted host time or stored-time fallback as `lcm_load_session`.
 A stored row can carry LCM-X's own summary in front of the person's words. If
 LCM-X marked the row as a possible copy when it stored it, the summary matches one
@@ -901,8 +929,8 @@ Sessions that the sample did not show may also be missing.
 Complete legacy answers
 keep their original bytes. A composed answer also carries, unchanged, every rollup
 section the legacy answer returned (fields `kind`, `period_kind`, `period_start`)
-unless it serves the same rollup itself. The one exception to both is a replay
-listed beside a stored text: it adds `uncovered` to that section, and a full
+unless it serves the same rollup itself. The one exception to both is a message
+beside a stored text: it adds `uncovered` to that section, and a full
 answer then shortens the text.
 
 ```json

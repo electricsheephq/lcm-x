@@ -8,6 +8,7 @@ import logging
 from calendar import monthrange
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
 from threading import Lock
 from time import monotonic
@@ -16,7 +17,7 @@ from typing import Callable, Sequence
 from . import escalation
 from .config import LCMConfig, hermes_auxiliary_compression_max_concurrency
 from .dag import SummaryDAG
-from .day_sources import day_coverage, day_sources, first_level_day_sources
+from .day_sources import day_coverage, day_sources, first_level_day_sources, scope_own_times
 from .escalation import (
     SummarySpendGuard, _deterministic_truncate, summarize_with_escalation, summary_route_available,
 )
@@ -45,6 +46,8 @@ _NO_ANSWER = {escalation.SummaryOutcomeKind.FAILURE.name, escalation.SummaryOutc
 _AGGREGATE_SECOND_FORM_TOKENS = 4_000
 # A period's own text up to this size is stored without a call, as a small first-level source is (#605).
 _OWN_TEXT_MAX_TOKENS = 512
+# The second request of a day that has nothing but messages from shared summaries gives them cut to this size.
+_CUT_DAY_TOKENS = 4_000
 # A complete answer up to this size is stored even if it is not shorter than what the model was given.
 _ACCEPTED_ANSWER_TOKENS = 5_000
 _FRONTIER_WORK_LIMIT = 4_096
@@ -654,15 +657,20 @@ def _read_first(dag, read):
         return read(dag.connection)
 
 
-def _first_day_sources(connection, scope, day, cap, *, calendar, work=None):
+def _own_times(connection, config, scope, calendar):
+    return scope_own_times(connection, scope, calendar) if config.event_time_dates else None
+
+
+def _first_day_sources(connection, config, scope, day, cap, *, calendar, work=None):
     start, end = _day_window(calendar, _as_date(day))
     if start == end:
         return []  # A date the zone skipped has no sources.
-    return first_level_day_sources(connection, scope, start, end, cap=cap, work=work, calendar=calendar)
+    return first_level_day_sources(connection, scope, start, end, cap=cap, work=work, calendar=calendar,
+                                   own=_own_times(connection, config, scope, calendar))
 
 
-def _first_day_input(connection, scope, day, cap, calendar):
-    sources = _first_day_sources(connection, scope, day, cap, calendar=calendar)
+def _first_day_input(connection, config, scope, day, cap, calendar):
+    sources = _first_day_sources(connection, config, scope, day, cap, calendar=calendar)
     if sources is None:
         return None
     if not sources:
@@ -680,12 +688,59 @@ def _first_day_input(connection, scope, day, cap, calendar):
     return sorted(source[0] for source in sources), fingerprint, text, sources
 
 
-def _own_day_text(dag, config, scope, sources, hermes_home):
-    """The day's input with its own messages in place of each summary that crosses midnight.
+def _mark(fingerprint, sources, nodes, late=False):
+    """The fingerprint of a day's text; it also names the messages taken from summaries that hold other days' as well.
+
+    A text that names no summary at all was made of cut messages of all of those. ``late``: a summary with nothing but
+    other days' messages was stored on the day, too, which a text made with ``event_time_dates`` off would hold.
+    """
+    shared = [[node, list(own)] for node, *_, own in sources if own]
+    own = sorted(part for part in shared if part[0] in nodes or not nodes)
+    return f"{fingerprint}:{_stable_hash(own)[:16]}" if shared or late else fingerprint
+
+
+def day_text_messages(connection, config, scope, day, rollup_id, mark, calendar, leaves=()):
+    """The day's messages that its stored text took from summaries with other days; None if it holds another day's words.
+
+    Older versions put such summaries in whole or left no mark, and a time of sending can be filled in later. ``leaves``
+    are the reader's (``DaySources``). Only if the text doesn't fit them, it is read as a build would read it.
+    With ``event_time_dates`` off, a text made with it on counts as wrong: nobody would name what it lacks.
+    """
+    nodes = {node for node, in connection.execute(
+        "SELECT node_id FROM lcm_rollup_sources WHERE rollup_id = ?", (rollup_id,))}
+    mark = (mark or "").removeprefix(CATCHUP_FINGERPRINT_PREFIX)
+    plain = ":".join(mark.split(":")[:2])
+    if not config.event_time_dates:
+        return frozenset() if mark == plain else None
+
+    def held(sources):
+        messages = frozenset(message for node, *_, own in sources if node in nodes for message in own)
+        if nodes <= {source[0] for source in sources} and (
+                mark in (_mark(plain, sources, nodes), _mark(plain, sources, nodes, True))
+                or mark == plain and nodes and not messages):
+            return messages
+
+    if leaves and (messages := held(leaves)) is not None:
+        return messages
+    try:
+        sources = _first_day_sources(connection, config, scope, day, _FRONTIER_TOTAL_LIMIT, calendar=calendar)
+    except OverflowError:
+        sources = None
+    if sources is None:
+        return frozenset()  # Nothing can be proved, and no build would bring another text.
+    return held(sources)
+
+
+def _own_day_text(dag, config, scope, sources, hermes_home, limit):
+    """The day's input with its own messages in place of each summary that also holds others.
 
     They read as in the input of a first-level summary. A tool call whose result came on another day is kept.
-    Also returns the day's own text, oldest first: None if the input holds more than this day or a saved file is gone.
-    Returns no input for a day that is longer than one first-level summary may read, or whose messages had to be cut.
+    Such a summary is left out if its messages can't be read or don't fit beside the rest into ``limit`` tokens. If the
+    day has nothing else, they are cut to it. Also returns the summaries that stand in the input uncut
+    (``lcm_recent`` names the messages of the others), and the day's own text, oldest first: None if it isn't complete.
+
+    With ``event_time_dates`` off nothing would name them. Then there is no input if anything doesn't fit, and the
+    messages behind the whole summaries count, too.
     """
     from .engine import LeafPrepUnavailable, _serialize_leaf_input, restore_saved_media
     from .leaf_prep import _ROW_COLUMNS, _decode_row, _summary_input
@@ -717,14 +772,13 @@ def _own_day_text(dag, config, scope, sources, hermes_home):
                 break
         return not end or bool(content[end:].strip())
 
-    # The messages behind the day's whole summaries count too, although the input holds only their summary.
-    sizes = [size for size, in _read_first(dag, lambda connection: connection.execute(
-        "SELECT source_token_count FROM summary_nodes WHERE node_id IN (SELECT value FROM json_each(?))",
-        (json.dumps([node for node, *_, own in sources if not own]),)).fetchall())]
-    room = config.leaf_chunk_tokens - sum(sizes) if all(sizes) else -1  # An unknown size counts as too long.
-    if room < 0:
-        return None, None
-    parts, whole = [], True
+    parts = {node: f"[Summary node {node}]\n{header}\n{body}" for node, header, body, own in sources if not own}
+    held, whole, room = set(parts), True, limit - count_tokens("\n\n".join(parts.values()))
+    if not config.event_time_dates:
+        sizes = [size for size, in _read_first(dag, lambda connection: connection.execute(
+            "SELECT source_token_count FROM summary_nodes WHERE node_id IN (SELECT value FROM json_each(?))",
+            (json.dumps(list(parts)),)).fetchall())]
+        room = limit - sum(sizes) if all(sizes) else -1  # An unknown size counts as too long.
     for node, header, body, own in sources:
         if own:
             rows, answered = _read_first(dag, lambda connection: read(connection, node, own))
@@ -746,19 +800,33 @@ def _own_day_text(dag, config, scope, sources, hermes_home):
                     saved[id(message)] = None  # The saved file is gone: its placeholder stays.
             whole = whole and None not in saved.values() and not any(
                 str(message.get("content")).startswith("[Externalized payload: kind=") for message in messages)
+            serialize = partial(_serialize_leaf_input, config=config, hermes_home=hermes_home, session_id=owner,
+                                externalize_write=False, saved_tool_payloads=saved, budget_tokens=limit)
             try:
-                body, clipped = _serialize_leaf_input(
-                    messages, config=config, hermes_home=hermes_home, session_id=owner,
-                    externalize_write=False, saved_tool_payloads=saved,
-                )
-                room -= count_tokens(body)
-                if clipped or room < 0:
-                    return None, None
-                header = header.partition("; whole ")[0]
-            except LeafPrepUnavailable:
-                whole = False  # A long tool result without its saved file: this summary keeps its text.
-        parts.append(f"[Summary node {node}]\n{header}\n{body}")
-    return "\n\n".join(parts), "\n\n".join(reversed(parts)) if whole else None
+                body, clipped = serialize(messages)
+            except LeafPrepUnavailable:  # A long tool result without its saved file.
+                whole = False
+                if not config.event_time_dates:
+                    parts[node] = f"[Summary node {node}]\n{header}\n{body}"
+                continue
+            top = f"[Summary node {node}]\n{header.partition('; whole ')[0]}\n"
+            heading = count_tokens(top + "\n\n") if limit < config.leaf_chunk_tokens else 0  # Counts in a second request.
+            size = count_tokens(body) + heading
+            if not config.event_time_dates and (clipped or size > room):
+                return "", set(), None
+            while not parts and size > limit and len(messages) > 1:  # The cut leaves 3,000 characters of each message.
+                # Every second pair goes, so that both sides stay.
+                messages, clipped = [m for n, m in enumerate(messages) if n % 4 < 2] if len(messages) > 2 else messages[:1], True
+                size = count_tokens(body := serialize(messages)[0]) + heading
+            if parts and (clipped or size > room):
+                whole = False
+                continue
+            room = -1 if clipped else room - size  # Beside cut messages stands nothing else.
+            whole = whole and not clipped
+            held |= set() if clipped else {node}
+            parts[node] = top + body
+    texts = [parts[node] for node, *_ in sources if node in parts]
+    return "\n\n".join(texts), held, "\n\n".join(reversed(texts)) if whole else None
 
 
 def _rollup_retry_policy(config):
@@ -806,7 +874,7 @@ def build_day(
         if config.rollup_from_first_level:
             cap = read_options.get("total_limit", _FRONTIER_WORK_LIMIT)
             def read(connection):
-                return _first_day_input(connection, scope, day, cap, store.calendar)
+                return _first_day_input(connection, config, scope, day, cap, store.calendar)
             inputs = _read_first(dag, read)
             if inputs is None:
                 store.defer_incomplete(token, f"incomplete: unresolved day {day}")
@@ -845,8 +913,16 @@ def build_day(
         if attempt_cutoff is not None and token.source_fingerprint == park_key:
             store.park_refused(token, _PARK_REASON, park_key)
             return None
+        stored, stored_ids = fingerprint, source_ids
+        late = config.event_time_dates and first_sources and len(source_ids) < len(_read_first(dag, lambda connection: (
+            _first_day_sources(connection, replace(config, event_time_dates=False), scope, day, cap, calendar=store.calendar))) or ())
+        if config.event_time_dates and (late or any(own for *_, own in first_sources)):
+            # A text stays with the summaries that it was made of, unless one changed or it holds other messages now.
+            stored_ids = [node for node, in store.connection.execute(
+                "SELECT node_id FROM lcm_rollup_sources WHERE rollup_id = ?", (token.rollup_id,))]
+            stored = _mark(fingerprint, first_sources, stored_ids, late)
         if attempt_cutoff is not None and (restored := _restore_unchanged_rollup(
-            store, token, source_ids, fingerprint, max_tokens=max_tokens, **publication,
+            store, token, stored_ids, stored, max_tokens=max_tokens, **publication,
         )) is not False:
             return store.get_rollup("day", day.isoformat(), scope, **page) if restored else None
         if token.retry:
@@ -866,18 +942,36 @@ def build_day(
                 **options,
             )
 
-        summary = day_input = None
+        summary = None
         if any(own for *_, own in first_sources):
+            def own_input(sources, limit=config.leaf_chunk_tokens):
+                return _own_day_text(dag, config, scope, sources, hermes_home or str(Path(dag.db_path).parent), limit)
+
+            whole = [source for source in first_sources if not source[3]]
+            alone, held, _ = own_input(whole) if config.event_time_dates else (text, source_ids, None)
             try:
-                day_input, own_text = _own_day_text(
-                    dag, config, scope, first_sources, hermes_home or str(Path(dag.db_path).parent))
+                text, held, own_text = own_input(first_sources)
             except Exception:
                 logger.warning("LCM rollup day %s: own messages not readable, using its summaries", day, exc_info=True)
-        if day_input not in (None, text) and count_tokens(day_input) <= config.leaf_chunk_tokens:
-            try:
-                summary, token_count = summarize_day(day_input, own_text=own_text, one_try=True)
-            except escalation.LargeSummaryInputRejected as exc:  # Whatever else is raised ends the build.
-                logger.info("LCM rollup day %s: no text from its own messages (%s), using its summaries", day, exc)
+                text = alone
+            if not config.event_time_dates and not 0 < count_tokens(text) <= config.leaf_chunk_tokens:
+                text = alone
+            if text != alone:
+                try:
+                    summary, token_count = summarize_day(text, own_text=own_text, one_try=True)
+                except escalation.LargeSummaryInputRejected as exc:  # Whatever else is raised ends the build.
+                    logger.info("LCM rollup day %s: no text from its own messages (%s), using less of them", day, exc)
+                    text = alone
+                    if config.event_time_dates:
+                        text, held, _ = own_input(
+                            whole or first_sources, min(_CUT_DAY_TOKENS, config.leaf_chunk_tokens) - count_tokens(heading))
+            if not text:
+                store.defer_incomplete(token, f"incomplete: own messages of {day} not readable")
+                return None
+            if config.event_time_dates:
+                source_ids, fingerprint = sorted(held), _mark(fingerprint, first_sources, held)
+        elif late:
+            fingerprint = _mark(fingerprint, first_sources, source_ids, late)
         if summary is None:
             summary, token_count = summarize_day(text)
         published = store.mark_ready(token, summary, token_count, source_ids, fingerprint, **publication)
@@ -1138,7 +1232,7 @@ def _defer_for_pending_days(
     return True
 
 
-def _first_aggregate_input(connection, kind, start, end, scope, cap, calendar):
+def _first_aggregate_input(connection, config, kind, start, end, scope, cap, calendar):
     rows = {
         (row[0], row[1]): row[2:] for row in connection.execute(
             "SELECT period_kind, period_start, status, source_fingerprint, summary, rollup_id "
@@ -1165,7 +1259,7 @@ def _first_aggregate_input(connection, kind, start, end, scope, cap, calendar):
 
     for offset in range((end - start).days + 1):
         day = start + timedelta(days=offset)
-        selected = _first_day_sources(connection, scope, day, cap, work=work, calendar=calendar)
+        selected = _first_day_sources(connection, config, scope, day, cap, work=work, calendar=calendar)
         if selected is None:
             blocked.append(f"unresolved day {day}")
         if selected == []:
@@ -1197,7 +1291,7 @@ def _first_aggregate_input(connection, kind, start, end, scope, cap, calendar):
 def _build_first_aggregate(store, dag, config, token, kind, start, end, scope,
                            summarizer, circuit_breaker, spend_guard, attempt_cutoff, page, cap):
     def read(connection):
-        return _first_aggregate_input(connection, kind, start, end, scope, cap, store.calendar)
+        return _first_aggregate_input(connection, config, kind, start, end, scope, cap, store.calendar)
 
     snapshot = _read_first(dag, read)
     (source_ids, fingerprint, text), blocked, missing, building = snapshot
@@ -1471,7 +1565,7 @@ def _rollup_route_available(config: LCMConfig, circuit_breaker: object | None) -
     )
 
 
-def _seed_closed_periods(connection, store, scope, seed, now, within_budget, *, day_candidate=None) -> None:
+def _seed_closed_periods(connection, store, scope, seed, now, within_budget, *, day_candidate=None, wrong=None) -> None:
     targets = []
     for kind, period_start in sorted(seed, key=lambda period: period[1], reverse=True):
         if not within_budget():
@@ -1482,7 +1576,11 @@ def _seed_closed_periods(connection, store, scope, seed, now, within_budget, *, 
         except (ValueError, OverflowError):
             continue
         start_key = start.isoformat()
-        if end > now or store.get_rollup(kind, start_key, scope) is not None:
+        if end > now:
+            continue
+        if (row := store.get_rollup(kind, start_key, scope)) is not None:
+            if wrong is not None and kind == "day" and row["status"] == "ready" and wrong(row):
+                store.mark_stale_for_day(start, scope)
             continue
         start_ts = datetime.combine(start, datetime.min.time(), tzinfo=store.calendar.zone).timestamp()
         if day_candidate is not None:
@@ -1494,12 +1592,13 @@ def _seed_closed_periods(connection, store, scope, seed, now, within_budget, *, 
     store.seed_missing(targets)
 
 
-def _day_due(connection, scope, day, end, now, calendar) -> bool:
+def _day_due(connection, config, scope, day, end, now, calendar) -> bool:
     if now - end >= _DAY_COVERAGE_GRACE:
         return True
     lo, hi = _day_window(calendar, _as_date(day))
-    sources = day_sources(connection, (scope,), lo, hi, cap=_FRONTIER_WORK_LIMIT)
-    coverage = day_coverage(connection, (scope,), lo, hi, sources, sample=_FRONTIER_WORK_LIMIT)
+    own = _own_times(connection, config, scope, calendar)
+    sources = day_sources(connection, (scope,), lo, hi, cap=_FRONTIER_WORK_LIMIT, own=own)
+    coverage = day_coverage(connection, (scope,), lo, hi, sources, sample=_FRONTIER_WORK_LIMIT, own=own)
     return coverage.proof == "exact" and not coverage.uncovered
 
 
@@ -1533,7 +1632,7 @@ def _first_candidates(dag, config, scope, now, cap, window, per_turn, coverage, 
                     if not within_budget():
                         return
                     if retry and (built_at > cutoff or error.partition("\n")[0].endswith(f"|{policy}")) and _first_retry_waits(
-                        dag, kind, start, scope, cap, error, now, calendar,
+                        dag, config, kind, start, scope, cap, error, now, calendar,
                     ):
                         continue
                     yield kind, start, False, built_at
@@ -1543,17 +1642,17 @@ def _first_candidates(dag, config, scope, now, cap, window, per_turn, coverage, 
                 upper = rows[-1][0]
 
 
-def _first_retry_waits(dag, kind, start, scope, cap, error, now, calendar):
+def _first_retry_waits(dag, config, kind, start, scope, cap, error, now, calendar):
     _, due, fingerprint = read_rollup_retry(error)
     if now.isoformat() >= due:
         return False
     try:
         with dag._db_lock, _sqlite_savepoint(dag.connection):
             if kind == "day":
-                inputs = _first_day_input(dag.connection, scope, start, cap, calendar)
+                inputs = _first_day_input(dag.connection, config, scope, start, cap, calendar)
             else:
                 day, end = _period_window(kind, start)
-                inputs, *_ = _first_aggregate_input(dag.connection, kind, day, end, scope, cap, calendar)
+                inputs, *_ = _first_aggregate_input(dag.connection, config, kind, day, end, scope, cap, calendar)
     except Exception:
         return True
     return (inputs[1] if inputs else "") == fingerprint.partition("|")[0]
@@ -1675,11 +1774,14 @@ def run_rollup_maintenance(
             cap = _FRONTIER_TOTAL_LIMIT if config.rollup_paged_read_enabled else _FRONTIER_WORK_LIMIT
             def day_candidate(day):
                 try:
-                    return _read_first(dag, lambda conn: _first_day_sources(conn, scope, day, cap, calendar=calendar)) != []
+                    return _read_first(dag, lambda conn: _first_day_sources(conn, config, scope, day, cap, calendar=calendar)) != []
                 except (OverflowError, ValueError):  # Give the bounded builder a row to record the failure.
                     return True
             options["day_candidate"] = day_candidate
-        _seed_closed_periods(connection, store, scope, seed, now, within_budget, **options)
+        # A day that ``lcm_recent`` was asked for is written anew if its text holds another day's words.
+        _seed_closed_periods(connection, store, scope, seed, now, within_budget, **options, wrong=(
+            lambda row: day_text_messages(connection, config, scope, row["period_start"], row["rollup_id"],
+                                          row["source_fingerprint"], calendar) is None) if first else None)
         coverage = None
         if turn_key is not None and within_budget():
             lookback = getattr(config, "rollup_lookback_days", 90)
@@ -1730,7 +1832,7 @@ def run_rollup_maintenance(
                     if time_budget_reached():
                         return 0
                     end = _period_end(kind, start, calendar)
-                    if end > now or (kind == "day" and not _day_due(connection, scope, start, end, now, calendar)):
+                    if end > now or (kind == "day" and not _day_due(connection, config, scope, start, end, now, calendar)):
                         continue
                     catchup_remaining.add((kind, start))
                     if index < candidates_per_query:
@@ -1835,7 +1937,7 @@ def run_rollup_maintenance(
                 return builds_started
             if not catchup:
                 end = _period_end(kind, start, calendar)
-                if end > now or (kind == "day" and not _day_due(connection, scope, start, end, now, calendar)):
+                if end > now or (kind == "day" and not _day_due(connection, config, scope, start, end, now, calendar)):
                     continue
             if time_budget_reached():
                 return builds_started

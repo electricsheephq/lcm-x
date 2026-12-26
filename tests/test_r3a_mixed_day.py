@@ -32,6 +32,7 @@ def reader(tmp_path, monkeypatch):
 
     monkeypatch.setattr(recent, "datetime", FrozenDateTime)
     monkeypatch.setattr(recent, "monotonic", lambda: 0.0)
+    monkeypatch.setattr(recent, "_recent_read_messages", lambda *_: None)  # As before the words of #3280.
     path = tmp_path / "recent.db"
     with ExitStack() as stack:
         engine = SimpleNamespace(
@@ -122,7 +123,7 @@ def test_m6_lists_replay_from_predecessor(reader):
             [f"rotation_predecessor_session:{session}"], json.dumps(predecessor),
         )
     live = append(D2, D2)
-    replay = append(D5, D2, session=OLDEST)
+    replay = append(D5, D2, session=OLDEST, content="synthetic replay body")
     _assert_exact_mixed(json.loads(_payload(engine, WEEK, limit=10)), live, replay)
 
 
@@ -149,7 +150,7 @@ def test_m7_reports_replays_when_the_write_day_is_already_sampled(reader, monkey
     monkeypatch.setattr(day_sources, "_EXACT_MESSAGES_PER_SESSION", 2)
     for _ in range(3):
         append(D2, D2)
-    replay = append(D5, D2)
+    replay = append(D5, D2, content="synthetic replay body")
     section = _section(json.loads(_payload(engine, DATE)))
     assert section["coverage_proof"] == "sampled"
     assert replay in section["uncovered"]["store_ids"]
@@ -162,7 +163,7 @@ def test_replay_under_a_selected_node_is_not_listed_twice(reader):
     summarized = append(D2, D2)
     live = append(D2, D2)
     covered_replay = append(D5, D2)
-    uncovered_replay = append(D5 + timedelta(seconds=1), D2)
+    uncovered_replay = append(D5 + timedelta(seconds=1), D2, content="synthetic replay body")
     engine._dag.add_node(SummaryNode(
         session_id=CURRENT, depth=0, summary="synthetic summary", token_count=4,
         source_token_count=8, source_ids=[summarized, covered_replay], source_type="messages",
@@ -234,7 +235,7 @@ def test_mixed_day_replay_cutoff_includes_the_tolerance_boundary(reader):
     tolerance = timedelta(seconds=store._EVENT_TIME_LATE_TOLERANCE_S)
     observed = midnight - timedelta(seconds=2)
     append(midnight + tolerance - timedelta(seconds=1), observed)
-    replay = append(midnight + tolerance, observed)
+    replay = append(midnight + tolerance, observed, content="synthetic replay body")
     _assert_exact_mixed(json.loads(_payload(engine, DATE)), live, replay)
 
 

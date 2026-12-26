@@ -13,6 +13,7 @@ from hermes_lcm.rollup_builder import build_day, build_week
 from hermes_lcm.rollup_periods import RollupCalendar
 from tests.test_issue_3688_recent_rest import CONVERSATION, CURRENT, DAY, FINALIZED, append, follow, read, reader, section  # noqa: F401
 
+READ_MESSAGES = recent._recent_read_messages  # The shared ``reader`` answers without the words.
 MONDAY = DAY - timedelta(days=9)  # 6 July 2026; the reader's own day is Thursday of the week after.
 TUESDAY, NEXT_MONDAY = MONDAY + timedelta(days=1), MONDAY + timedelta(days=7)
 SENT = MONDAY + timedelta(hours=23, minutes=50)
@@ -66,7 +67,7 @@ def test_a_late_message_is_named_beside_the_text_of_its_day(reader, index, zone)
     first = append(engine, MONDAY + shift + timedelta(hours=9), content="The boiler was ordered.")
     late = append(engine, TUESDAY + shift + timedelta(hours=9), SENT + shift, content=LATE)
     leaf(engine, first, late)
-    build(reader, MONDAY, TUESDAY)
+    build(reader, MONDAY)
     _, result = read(engine, MONDAY_LABEL)
     day, = result["sections"]
     assert "The boiler was ordered." in day["content"] and LATE not in day["content"]
@@ -74,9 +75,7 @@ def test_a_late_message_is_named_beside_the_text_of_its_day(reader, index, zone)
     assert day["uncovered"] == {
         "store_ids": [late], "newest_timestamp": stored, "count": 1, "oldest_timestamp": stored}
     assert not day["content_truncated"] and not result["truncated"]
-    _, result = read(engine, "date:2026-07-07")
-    day, = result["sections"]
-    assert LATE in day["content"] and "uncovered" not in day
+    assert read(engine, "date:2026-07-07")[1]["sections"] == []  # It is no news of the day it was stored (#3333).
 
 
 def test_the_summary_that_holds_it_covers_it(reader):  # noqa: F811
@@ -84,7 +83,7 @@ def test_the_summary_that_holds_it_covers_it(reader):  # noqa: F811
     monday(engine)
     _, result = read(engine, MONDAY_LABEL)
     day, = result["sections"]
-    assert day["content"] == "A summary over midnight." and "uncovered" not in day
+    assert day["content"].endswith("A summary over midnight.") and "uncovered" not in day
 
 
 @pytest.mark.parametrize("period, digest", [
@@ -102,20 +101,19 @@ def test_without_a_late_message_the_answer_keeps_its_bytes(reader, period, diges
     assert hashlib.sha256(read(engine, period)[0].encode()).hexdigest() == digest
 
 
-@pytest.mark.parametrize("stored, named", [(TUESDAY, False), (NEXT_MONDAY, True)], ids=["same-week", "next-week"])
-def test_a_week_names_only_what_was_stored_after_it(reader, stored, named):  # noqa: F811
+@pytest.mark.parametrize("stored", [TUESDAY, NEXT_MONDAY], ids=["same-week", "next-week"])
+def test_a_week_names_what_its_days_name(reader, stored):  # noqa: F811
     engine, _ = reader
     (late,), _ = monday(engine, stored + timedelta(hours=9))
-    build(reader, MONDAY, stored, week=True)
+    build(reader, MONDAY, week=True)
     _, result = read(engine, WEEK)
     week, = result["sections"]
     assert "The boiler was ordered." in week["content"] and week["period_kind"] == "week"
-    assert (LATE in week["content"]) != named
-    assert week.get("uncovered", {}).get("store_ids", []) == [late] * named
+    assert LATE not in week["content"] and week["uncovered"]["store_ids"] == [late]
 
 
-@pytest.mark.parametrize("stored, named", [(TUESDAY, False), (NEXT_MONDAY, True)], ids=["same-week", "next-week"])
-def test_a_long_window_still_takes_the_week(reader, monkeypatch, stored, named):  # noqa: F811
+@pytest.mark.parametrize("stored", [TUESDAY, NEXT_MONDAY], ids=["same-week", "next-week"])
+def test_a_long_window_still_takes_the_week(reader, monkeypatch, stored):  # noqa: F811
     """A late message must not cost a window that is too long for its days the text of the week."""
     engine, _ = reader
     (late,), _ = monday(engine, stored + timedelta(hours=9))
@@ -123,11 +121,11 @@ def test_a_long_window_still_takes_the_week(reader, monkeypatch, stored, named):
     for day in days:
         leaf(engine, append(engine, day + timedelta(hours=12), content="Quiet."), append(engine, day + timedelta(hours=13)))
     model = lambda text, **kwargs: ("Dated account.", 1)  # noqa: E731
-    build(reader, MONDAY, *days, *[stored] * named, week=True, model=model)
+    build(reader, MONDAY, *days, week=True, model=model)
     monkeypatch.setattr(tools, "_LCM_RECENT_MAX_RESPONSE_CHARS", 1500)
     _, result = read(engine, "14d")
     week = section(result, WEEK)
-    assert week["content"] and week.get("uncovered", {}).get("store_ids", []) == [late] * named
+    assert week["content"] and week["uncovered"]["store_ids"] == [late]
 
 
 def test_more_late_messages_than_handles_can_all_be_loaded(reader):  # noqa: F811
@@ -189,7 +187,7 @@ def test_a_nearly_full_week_stays_within_the_limit(reader, monkeypatch, sampled)
     engine, _ = reader
     leaf(engine, append(engine, MONDAY + timedelta(hours=8), content="Early."))
     (late,), _ = monday(engine, NEXT_MONDAY + timedelta(hours=9))
-    build(reader, MONDAY, NEXT_MONDAY, week=True)
+    build(reader, MONDAY, week=True)
     plain = len(read(engine, WEEK)[0])
     if sampled:
         monkeypatch.setattr(day_sources, "_EXACT_MESSAGES_PER_SESSION", 1)
@@ -210,7 +208,7 @@ def test_a_check_cut_short_says_so(reader, monkeypatch):  # noqa: F811
     def cut(*args, **kwargs):
         raise recent._RecentQueryDeadline
 
-    monkeypatch.setattr(recent, "mixed_day_replays", cut)
+    monkeypatch.setattr(recent, "late_rows", cut)
     _, result = read(engine, MONDAY_LABEL)
     assert result["coverage"] == "incomplete" and result["incomplete"]
 
@@ -237,20 +235,17 @@ def test_a_copy_of_a_message_of_the_day_is_not_named(reader, copies):  # noqa: F
     engine, _ = reader
     leaf(engine, append(engine, MONDAY + timedelta(hours=9), content="The boiler was ordered."),
          again(engine, SENT), *(again(engine, stored) for stored in LATER[-copies:]))
-    build(reader, MONDAY, TUESDAY, NEXT_MONDAY) if copies == 3 else build(reader, MONDAY, NEXT_MONDAY)
-    build(reader, week=True)
+    build(reader, MONDAY, week=True)
     assert LATE in read(engine, MONDAY_LABEL)[1]["sections"][0]["content"]
     assert named(engine, MONDAY_LABEL) == named(engine, WEEK) == []
 
 
 def test_of_several_late_copies_the_first_is_named(reader):  # noqa: F811
-    """The day names the first; the week holds it, because that one was stored on Tuesday."""
     engine, _ = reader
     ids = [again(engine, stored) for stored in LATER]
     leaf(engine, append(engine, MONDAY + timedelta(hours=9), content="The boiler was ordered."), *ids)
-    build(reader, MONDAY, TUESDAY, NEXT_MONDAY, week=True)
-    assert named(engine, MONDAY_LABEL) == ids[:1]
-    assert named(engine, WEEK) == []
+    build(reader, MONDAY, week=True)
+    assert named(engine, MONDAY_LABEL) == named(engine, WEEK) == ids[:1]
 
 
 def test_the_same_words_sent_twice_are_two_messages(reader):  # noqa: F811
@@ -293,35 +288,35 @@ def test_a_copy_outside_the_summary_is_no_second_message(reader, held):  # noqa:
     assert read(engine, MONDAY_LABEL)[1]["sections"][0]["uncovered"]["count"] == 1
 
 
-def test_a_copy_stays_listed_on_the_day_it_was_stored(reader):  # noqa: F811
+def test_a_copy_is_not_listed_on_the_day_it_was_stored_again(reader):  # noqa: F811
     engine, _ = reader
     boiler = append(engine, MONDAY + timedelta(hours=9), content="The boiler was ordered.")
     leaf(engine, boiler, again(engine, SENT), append(engine, TUESDAY + timedelta(hours=8)))
-    copy = again(engine, LATER[0])
+    again(engine, LATER[0])
     build(reader, MONDAY, TUESDAY)
-    for period in ("date:2026-07-07", "14d"):
-        assert section(read(engine, period)[1], "date:2026-07-07")["uncovered"]["store_ids"] == [copy]
-    assert "uncovered" not in section(read(engine, "14d")[1], MONDAY_LABEL)
+    assert "uncovered" not in read(engine, "date:2026-07-07")[1]["sections"][0]
+    assert LATE in read(engine, MONDAY_LABEL)[1]["sections"][0]["content"] and named(engine, MONDAY_LABEL) == []
 
 
 @pytest.mark.parametrize("sent, stored", [
     (MONDAY + timedelta(minutes=1), MONDAY - timedelta(minutes=1)), (TUESDAY - timedelta(minutes=1), TUESDAY + timedelta(minutes=1)),
 ], ids=["stored-before-the-day", "stored-after-it"])
-def test_a_first_row_of_the_neighbouring_day_hides_no_copy(reader, sent, stored):  # noqa: F811
-    """The answer can leave that day out, so also a long one names the copy on the day the message was sent."""
+def test_a_copy_has_the_day_of_its_first_row(reader, sent, stored):  # noqa: F811
+    """That is the neighbouring day, where the first row counts; it is no late message of the day it was sent (#3333)."""
     engine, _ = reader
-    leaf(engine, append(engine, MONDAY - timedelta(hours=9)), again(engine, stored, sent),
+    first = again(engine, stored, sent)
+    leaf(engine, append(engine, MONDAY - timedelta(hours=9)), first,
          append(engine, MONDAY + timedelta(hours=9), content="The boiler was ordered."), append(engine, TUESDAY + timedelta(hours=8)))
-    copy = again(engine, LATER[0], sent)
+    again(engine, LATER[0], sent)
     build(reader, MONDAY)
-    assert named(engine, MONDAY_LABEL) == [copy]
-    day = section(read(engine, "14d")[1], MONDAY_LABEL)
-    assert day["source"] == "rollup" and day["uncovered"]["store_ids"] == [copy]
+    assert named(engine, MONDAY_LABEL) == []
+    beside, = read(engine, f"date:{stored.date()}")[1]["sections"]
+    assert first in beside["uncovered"]["store_ids"] and beside["uncovered"]["count"] == 2
 
 
 @pytest.mark.parametrize("known", [False, True], ids=["message", "copy"])
 def test_a_week_counts_a_row_of_two_days_once(reader, known):  # noqa: F811
-    """Sent on Monday, stored on Tuesday and in no summary, a row is in the lists of both days."""
+    """A late row in no summary counts for the day it was sent; a copy of it is not counted."""
     engine, _ = reader
     wednesday = MONDAY + timedelta(days=2, hours=9)
     ids = [append(engine, MONDAY + timedelta(hours=9), content="The boiler was ordered.")]
@@ -329,7 +324,7 @@ def test_a_week_counts_a_row_of_two_days_once(reader, known):  # noqa: F811
     early = again(engine, LATER[0], content="The plumber comes at ten.")
     late = again(engine, LATER[2], wednesday)
     leaf(engine, *ids, append(engine, wednesday), late)
-    build(reader, MONDAY, wednesday, NEXT_MONDAY, week=True)
+    build(reader, MONDAY, wednesday, week=True)
     week = next(part for part in read(engine, WEEK)[1]["sections"] if part.get("period_kind") == "week")
     assert week["uncovered"]["store_ids"] == [late, early][:2 - known] and week["uncovered"]["count"] == 2 - known
 
@@ -364,10 +359,10 @@ def test_the_unsummarized_end_of_a_chat_stays_reachable_after_two_moves(reader):
     assert uncovered["count"] == 20 and set(copies) <= follow(engine, uncovered)[0]
 
 
-def test_a_day_with_too_many_late_rows_hides_none(reader):  # noqa: F811
-    """Only 16 of them are read; if these are all copies, the one real late message must stay reachable."""
+def test_two_thousand_copies_do_not_hide_the_one_late_message(reader):  # noqa: F811
+    """No more than 2,000 late messages of a session are read; the copies are taken out before."""
     engine, _ = reader
-    boiler = append(engine, MONDAY + timedelta(hours=9), content="The boiler was ordered.")
+    append(engine, MONDAY + timedelta(hours=9), content="The boiler was ordered.")
     late = again(engine, LATER[0])
     with engine._store.connection as conn:
         conn.executemany(
@@ -379,9 +374,9 @@ def test_a_day_with_too_many_late_rows_hides_none(reader):  # noqa: F811
         ids = [row[0] for row in conn.execute("SELECT store_id FROM messages ORDER BY store_id")]
     leaf(engine, *ids)
     build(reader, MONDAY, model=lambda text, **kwargs: ("The boiler was ordered.", 5))
-    assert named(engine, MONDAY_LABEL) == ids[:-4:-1]
+    assert named(engine, MONDAY_LABEL) == [late]
     day, = read(engine, MONDAY_LABEL)[1]["sections"]
-    assert boiler != late and day["coverage_proof"] == "sampled" and late in follow(engine, day["uncovered"])[0]
+    assert day["uncovered"]["count"] == 1 and "coverage_proof" not in day
 
 
 def test_a_message_that_is_listed_itself_stands_for_its_copy(reader):  # noqa: F811
@@ -436,6 +431,38 @@ def test_two_hundred_copies_do_not_hide_the_one_late_message(reader):  # noqa: F
     leaf(engine, first, *originals, *copies, late)
     build(reader, MONDAY, model=lambda text, **kwargs: ("The boiler was ordered.", 5))
     assert named(engine, MONDAY_LABEL) == [late]
+
+
+@pytest.fixture
+def words(reader, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(recent, "_recent_read_messages", READ_MESSAGES)
+    return reader
+
+
+def test_messages_stored_again_after_a_move_stand_once(words):
+    """The chat moved to a new session after midnight, and its last four messages were stored again."""
+    engine, _ = words
+    sent = [MONDAY + timedelta(hours=21, minutes=n) for n in range(6)]
+    ids = [again(engine, when, when, content=f"Note {n}.", session=FINALIZED) for n, when in enumerate(sent)]
+    for n in range(2, 6):
+        again(engine, TUESDAY + timedelta(minutes=30, seconds=n), sent[n], content=f"Note {n}.")
+    day, = read(engine, MONDAY_LABEL)[1]["sections"]
+    assert day["messages"] == ["2026-07-06 (UTC)", *(f"#{row} 21:0{n} user: Note {n}." for n, row in enumerate(ids))]
+    assert day["uncovered"]["count"] == 6
+    assert read(engine, "date:2026-07-07")[1]["sections"] == []
+
+
+def test_the_words_of_a_late_and_a_loose_message_stand_beside_a_stored_text(words):
+    """A summary holds the late one, and the text can't; a copy stands nowhere again."""
+    engine, _ = words
+    boiler = append(engine, MONDAY + timedelta(hours=9), content="The boiler was ordered.")
+    late = again(engine, LATER[0])
+    leaf(engine, boiler, late, again(engine, LATER[0], MONDAY + timedelta(hours=9), content="The boiler was ordered."))
+    build(words, MONDAY)
+    loose = append(engine, MONDAY + timedelta(hours=12), content="In no summary.")
+    day, = read(engine, MONDAY_LABEL)[1]["sections"]
+    assert "The boiler was ordered." in day["content"]
+    assert day["messages"] == ["2026-07-06 (UTC)", f"#{loose} 12:00 user: In no summary.", f"#{late} 23:50 user: {LATE}"]
 
 
 def test_a_very_long_chat_costs_no_more_steps(reader):  # noqa: F811

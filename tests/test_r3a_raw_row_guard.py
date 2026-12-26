@@ -15,6 +15,7 @@ from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryDAG, SummaryNode
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.lifecycle_state import LifecycleStateStore
+from hermes_lcm.rollup_periods import UTC_CALENDAR
 
 
 D1 = datetime(2026, 1, 12, 12, tzinfo=timezone.utc)
@@ -33,6 +34,7 @@ def reader(tmp_path, monkeypatch):
 
     monkeypatch.setattr(recent, "datetime", FrozenDateTime)
     monkeypatch.setattr(recent, "monotonic", lambda: 0.0)
+    monkeypatch.setattr(recent, "_recent_read_messages", lambda *_: None)  # As before the words of #3280.
     path = tmp_path / "recent.db"
     with ExitStack() as stack:
         engine = SimpleNamespace(
@@ -133,7 +135,7 @@ def test_g2_rotated_raw_row_is_returned(reader):
     store_id = _rotation(reader)
     result = json.loads(_payload(reader[0], WINDOWS[0]))
     _handles(result, D2, store_id)
-    assert "synthetic summary" in _section(result, D5)["content"]
+    assert "synthetic summary" not in json.dumps(result)  # Its one message is of another day (#3333).
 
 
 def test_g3_new_carry_over_does_not_record_a_predecessor(reader):
@@ -284,7 +286,7 @@ def test_g4_busy_live_month_uses_one_observed_index_read_per_day(reader):
                for new, old in zip(pair, base_pair))
     assert bounds != base_bounds
     # One lookup for the whole answer, on either side.
-    rest, base_rest = ([sql for sql in queries if "json_each" in sql and "session_id" in sql.split("FROM")[0]]
+    rest, base_rest = ([sql for sql in queries if "messages.session_id," in sql]
                        for queries in (message_queries, base_message_queries))
     assert len(rest) == len(base_rest) == 1
     message_queries = [sql for sql in message_queries if sql not in rest]
@@ -294,7 +296,7 @@ def test_g4_busy_live_month_uses_one_observed_index_read_per_day(reader):
     for day in range(31):
         start = first - 12 * 3600 + day * 86400
         assert sum(f"observed_at >= {start}" in sql for sql in observed) == 1
-    assert [sql for sql in message_queries if sql not in observed] == base_message_queries
+    assert len(message_queries) - len(observed) == len(base_message_queries)
 
 
 @pytest.mark.parametrize("shape", _BASE_DIGESTS)
@@ -324,9 +326,9 @@ def test_g5_live_midnight_edge(reader):
     midnight = D2.replace(hour=0)
     row = append(midnight + timedelta(seconds=2), midnight - timedelta(seconds=2))
     result = json.loads(_payload(engine, WINDOWS[0]))
-    _handles(result, D1, row)
-    # The guard adds the host day and preserves the existing write-day answer.
+    # Stored within five minutes after midnight, it counts for the day it was stored, and for that one alone (#3333).
     _handles(result, D2, row)
+    assert _contains(result["empty_ranges"], D1)
 
 
 def test_g9_main_content_day_also_lists_the_predecessor_replay(reader):
@@ -335,14 +337,14 @@ def test_g9_main_content_day_also_lists_the_predecessor_replay(reader):
     _link(engine, CURRENT, FINALIZED)
     _link(engine, FINALIZED, OLDEST)
     main_row = append(D2, D2)
-    replay = append(D5, D2, session=OLDEST)
+    replay = append(D5, D2 + timedelta(seconds=1), session=OLDEST)
     engine._config.event_time_dates = False
     _handles(json.loads(_payload(engine, WINDOWS[0])), D2, main_row)
     engine._config.event_time_dates = True
     _handles(json.loads(_payload(engine, WINDOWS[0])), D2, replay, main_row)
 
 
-def test_g10_guard_checks_empty_days_before_fetching_handles(reader):
+def test_g10_guard_asks_once_for_each_day(reader):
     engine, _ = reader
     row = _rotation(reader)
     engine._config.event_time_dates = False
@@ -361,10 +363,9 @@ def test_g10_guard_checks_empty_days_before_fetching_handles(reader):
     assert _contains(result["empty_ranges"], D3)
     event_queries = [sql for sql in statements if "idx_msg_conversation_observed" in sql
                      and "FROM messages" in sql]
-    assert any("EXISTS" in sql for sql in event_queries)
-    assert sum("EXISTS" not in sql for sql in event_queries) == 1
-    assert all(str(D5.replace(hour=0).timestamp()) not in sql for sql in event_queries
-               if "EXISTS" not in sql)
+    # One seek for each day, and one for the copies of the only late message.
+    late = [sql for sql in event_queries if "observed_at >= 17" in sql]
+    assert len(late) == len(set(late)) == 7 and len(event_queries) == 8
 
 
 @pytest.mark.parametrize("hops", [256, 257])
@@ -466,8 +467,8 @@ def test_g13_missing_observed_index_checks_guard_days_exactly(reader):
         result = json.loads(_payload(engine, WINDOWS[0]))
     finally:
         conn.set_trace_callback(None)
-    _handles(result, D5, row)
-    assert _section(result, D5) == _section(base, D5)
+    _handles(base, D5, row)
+    assert _contains(result["empty_ranges"], D5)
     _handles(result, D2, row)
     assert _contains(result["empty_ranges"], D3)
     assert result["unknown_ranges"] == []
@@ -527,20 +528,22 @@ def test_g16_missing_index_scans_each_session_once_for_the_window(reader):
     assert _contains(result["empty_ranges"], D3)
 
 
-def test_fallback_keeps_the_first_days_exact_300_second_boundary(reader):
+def test_fallback_keeps_the_exact_300_second_boundary(reader):
     engine, append = reader
-    midnight = D1.replace(hour=0)
-    row = append(midnight - timedelta(seconds=300), midnight)
-    append(midnight - timedelta(seconds=301), midnight)
+    midnight = D2.replace(hour=0)
+    late = append(midnight + timedelta(seconds=300), midnight - timedelta(seconds=1))
+    early = append(midnight + timedelta(seconds=299), midnight - timedelta(seconds=2))
+    before = append(midnight - timedelta(seconds=300), midnight)  # A clock ahead moves nothing.
     append(D5, D5)
     _drop_observed_index(engine)
     result = json.loads(_payload(engine, WINDOWS[0]))
-    _handles(result, D1, row)
+    _handles(result, D1, late, before)
+    _handles(result, D2, early)
 
 
 def test_fallback_day_is_uncertain_if_the_scan_spends_the_deadline(reader, monkeypatch):
     engine, append = reader
-    row = append(D5, D2)
+    append(D5, D2)
     _drop_observed_index(engine)
     execute = recent._RecentDayQueries.execute
     clock = 0.0
@@ -556,7 +559,7 @@ def test_fallback_day_is_uncertain_if_the_scan_spends_the_deadline(reader, monke
     monkeypatch.setattr(recent._RecentDayQueries, "execute", expire_after_scan)
     result = json.loads(_payload(engine, WINDOWS[0]))
     assert clock == 1.0
-    _handles(result, D5, row)
+    assert result["coverage"] == "incomplete"
     assert not _contains(result["empty_ranges"], D2)
     assert any(_contains([entry], D2) and entry["reason"] == "uncertain"
                for entry in result["unknown_ranges"])
@@ -572,25 +575,28 @@ def test_r2_event_time_expression_keeps_base_sql(prefix):
     assert store._message_event_time_sql(prefix, enabled=True, has_observed_at=False) == f"{prefix}timestamp"
 
 
-def test_g7_g8_indexed_arms_partition_rows_in_write_order(reader, monkeypatch):
+def test_g7_g8_each_row_has_one_day_and_the_indexes_serve_it(reader, monkeypatch):
     engine, append = reader
     engine._store._ensure_identity_anchor_schema()
     own = append(D5, D2)
     blank = append(D5, D2, conversation="")
     foreign = append(D5, D2, conversation="foreign")
-    late = append(D5, D5 + timedelta(seconds=301))
+    ahead = append(D5, D5 + timedelta(seconds=301))
     untimed = append(D5, None)
     unbound = append(D5, D2)
+    append(D5, D2, session=OLDEST)  # No answer reaches that session.
     conn = engine._dag.connection
     with conn:
         conn.execute("UPDATE messages SET conversation_id = NULL WHERE store_id = ?", (unbound,))
+    times = day_sources.own_times(conn, UTC_CALENDAR, CONVERSATION, [CURRENT, FINALIZED])
 
     def probe(day):
         lo = day.replace(hour=0).timestamp()
-        hi = (day.replace(hour=0) + timedelta(days=1)).timestamp()
-        return day_sources.event_day_coverage(
-            conn, [CURRENT], lo, hi, frozenset(), sample=16, conversation_id=CONVERSATION,
-        )
+        stored = day_sources.day_coverage(
+            conn, [CURRENT], lo, lo + 86_400, day_sources.DaySources((), frozenset()), sample=16, own=times)
+        late = day_sources.late_rows(conn, [CURRENT, FINALIZED], lo, lo + 86_400, CONVERSATION, times, lambda: None)
+        return stored.proof, [store_id for store_id, _ in stored.uncovered], [
+            store_id for pairs in late.values() for store_id, _ in sorted(pairs, reverse=True)]
 
     statements = []
     conn.set_trace_callback(statements.append)
@@ -598,73 +604,32 @@ def test_g7_g8_indexed_arms_partition_rows_in_write_order(reader, monkeypatch):
         by_day = [probe(day) for day in (D1, D2, D3, D5 - timedelta(days=1), D5)]
     finally:
         conn.set_trace_callback(None)
-    assert [day.uncovered for day in by_day] == [
-        (), ((blank, D5.timestamp()), (own, D5.timestamp())), (), (),
-        ((unbound, D5.timestamp()), (untimed, D5.timestamp()),
-         (late, D5.timestamp()), (foreign, D5.timestamp())),
-    ]
-    assert all(day.proof == "exact" for day in by_day)
+    assert by_day == [("exact", [], []), ("exact", [], [blank, own]), ("exact", [], []), ("exact", [], []),
+                      ("exact", [unbound, untimed, ahead, foreign], [])]
     plans = {
         row[3]
-        for sql in set(statements) if "observed_at" in sql and "FROM messages" in sql
+        for sql in set(statements) if "FROM messages" in sql
         for row in conn.execute("EXPLAIN QUERY PLAN " + sql)
     }
     for index in ("idx_msg_conversation_observed", "idx_msg_session_ts"):
         assert any("SEARCH" in step and index in step for step in plans), plans
     assert not any("SCAN" in step and "messages" in step for step in plans), plans
 
+    # The two rows of another day must not hide that these four are all of this one.
+    monkeypatch.setattr(day_sources, "_EXACT_MESSAGES_PER_SESSION", 4)
+    assert probe(D5) == by_day[-1]
     monkeypatch.setattr(day_sources, "_EXACT_MESSAGES_PER_SESSION", 1)
-    sampled = probe(D5)
-    assert sampled.proof == "sampled"
-    assert sampled.uncovered == by_day[-1].uncovered
+    assert probe(D5) == ("sampled", *by_day[-1][1:])
 
-@pytest.mark.parametrize("exact_budget", [50_000, 3])
-def test_g7_g8_batch_matches_per_session_coverage(reader, monkeypatch, exact_budget):
-    engine, append = reader
-    engine._store._ensure_identity_anchor_schema()
-    for session in (CURRENT, FINALIZED):
-        append(D5, D2, session=session)
-        append(D5, D2, session=session, conversation="")
-        append(D5, D2, session=session, conversation="foreign")
-        append(D5, None, session=session)
-        append(D5 + timedelta(seconds=1), D5, session=session)
-    append(D5, D2, session=OLDEST)
-    conn = engine._dag.connection
-    sessions = (CURRENT, FINALIZED)
+
+@pytest.mark.parametrize("budget, proof", [(50_000, "exact"), (3, "sampled")])
+def test_g7_g8_sessions_share_the_budget_of_an_answer(monkeypatch, budget, proof):
     monkeypatch.setattr(day_sources, "_EXACT_MESSAGES_PER_SESSION", 2)
-    monkeypatch.setattr(day_sources, "_EXACT_MESSAGES_PER_CALL", exact_budget)
-
-    def cover(sessions, day):
-        lo = day.replace(hour=0).timestamp()
-        return day_sources.event_day_coverage(
-            conn, sessions, lo, lo + 86_400, frozenset({1, 5}),
-            sample=1, conversation_id=CONVERSATION,
-        )
-
+    monkeypatch.setattr(day_sources, "_EXACT_MESSAGES_PER_CALL", budget)
+    rows = {CURRENT: [(1, 10.0), (2, 11.0)], FINALIZED: [(3, 12.0), (4, 9.0)], OLDEST: []}
     with day_sources.day_coverage_budget():
-        per_session = [[cover([session], day) for session in sessions] for day in (D2, D5)]
-        remaining = day_sources._remaining_event_messages.get()
-        assert day_sources._remaining_exact_messages.get() == exact_budget
-    statements = []
-    conn.set_trace_callback(statements.append)
-    try:
-        with day_sources.day_coverage_budget():
-            batched = [cover(sessions, day) for day in (D2, D5)]
-            assert day_sources._remaining_event_messages.get() == remaining
-    finally:
-        conn.set_trace_callback(None)
-    for combined, individual in zip(batched, per_session):
-        assert combined.sessions_with_messages == set().union(*(row.sessions_with_messages for row in individual))
-        assert combined.uncovered == tuple(sorted(
-            (pair for row in individual for pair in row.uncovered),
-            key=lambda pair: (pair[1], pair[0]), reverse=True,
-        ))
-        assert combined.proof == ("sampled" if any(row.proof == "sampled" for row in individual) else "exact")
-
-    selects = [sql for sql in statements if "observed_at" in sql and "FROM messages" in sql]
-    assert len(selects) == 4  # One existence check and one fetch per hit day.
-    for sql in selects:
-        plan = [step[3] for step in conn.execute("EXPLAIN QUERY PLAN " + sql)]
-        assert any("SEARCH" in step and "idx_msg_conversation_observed" in step for step in plan), plan
-        assert any("SEARCH" in step and "idx_msg_session_ts" in step for step in plan), plan
-        assert not any("SCAN" in step and "messages" in step for step in plan), plan
+        day = day_sources.bounded_rows(rows, sample=1, check_deadline=lambda: None)
+        assert day_sources._remaining_exact_messages.get() == budget
+        assert day_sources._remaining_event_messages.get() == max(0, budget - 4)
+    assert day.proof == proof and day.sessions_with_messages == {CURRENT, FINALIZED}
+    assert [store_id for store_id, _ in day.uncovered] == [3, 2, 1, 4][:4 if proof == "exact" else 3]

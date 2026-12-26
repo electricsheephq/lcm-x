@@ -297,7 +297,6 @@ def test_undated_relative_words_do_not_defer_rollups(parts):
 def test_02_midnight_headers_and_date_policy(parts, monkeypatch):
     _, dag, config, _ = parts
     config.summary_model = "stub"
-    config.leaf_chunk_tokens = 1  # Both days are too long to be read from their own messages.
     stamps = [_ts(FRIDAY, 23), _ts(SATURDAY, 0), _ts(SATURDAY, 1)]
     leaf = _node(dag, "2026-11-06: Earlier decision. Today we shipped.", stamps)
     prompts = []
@@ -314,7 +313,7 @@ def test_02_midnight_headers_and_date_policy(parts, monkeypatch):
         assert _build(parts, build_day, day, None)["status"] == "ready"
         for prompt in prompts[-2:]:
             assert f"[Summary node {leaf}]\nUTC messages on this day: {day}T" in prompt
-            assert f"({count}); whole UTC range: {FRIDAY}T23:00:00+00:00 to {SATURDAY}T01:00:00+00:00" in prompt
+            assert f":00:00+00:00 ({count})\n" in prompt and "whole UTC range" not in prompt
             assert "unless dated evidence places it on the target day" in prompt
             assert "Preserve dates already stated in the source exactly as stated" in prompt
             assert "Write the date (YYYY-MM-DD) instead of 'today', 'now', or 'currently'." in prompt

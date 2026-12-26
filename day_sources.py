@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
-from heapq import heappush, heappushpop
+from functools import lru_cache
 from typing import Sequence
 
 from .rollup_periods import UTC_CALENDAR
@@ -38,6 +38,11 @@ class DaySources:
     covered_ids: frozenset[int]
     uncertain: bool = False
     other_source_ids: frozenset[int] = frozenset()
+    # The day's messages, and when they were stored, in summaries that also hold the other ones.
+    mixed: tuple[tuple[int, float], ...] = ()
+    # The first-level summaries with messages of the day; with their ids where the summary holds others, too.
+    leaves: tuple[tuple[int, tuple[int, ...]], ...] = ()
+    strays: frozenset[int] = frozenset()  # Those with a message from outside ``span``, or of another day than it was stored.
 
 
 @dataclass(frozen=True)
@@ -60,8 +65,74 @@ _EXACT_MESSAGES_PER_SESSION = 2000
 _EXACT_MESSAGES_PER_CALL = 50_000
 _remaining_exact_messages: ContextVar[int | None] = ContextVar("remaining_exact_messages", default=None)
 _remaining_event_messages: ContextVar[int | None] = ContextVar("remaining_event_messages", default=None)
-_TRUSTED = _message_event_time_trusted_sql()
-_TRUSTED_OWNED = f"({_TRUSTED} AND conversation_id IN (?, ''))"
+
+
+@dataclass(frozen=True)
+class OwnTimes:
+    """Where the times at which messages were sent count: ``sent`` reads one, or NULL where it isn't trusted."""
+
+    calendar: object
+    sent: str
+    carried: str
+
+
+def own_times(conn, calendar, conversation_id, sessions) -> OwnTimes | None:
+    """The trusted times of a conversation's messages in the sessions that an answer reaches; None in an old store.
+
+    A message that no answer would find on the day it was sent keeps the day it was stored on, and so does one whose
+    time Hermes carried over from an earlier message. ``sent`` is NULL, too, where the time can't change the day.
+    """
+    if not {"observed_at", "conversation_id"} <= {row[1] for row in conn.execute("PRAGMA table_info(messages)")}:
+        return None
+    carried = "0"
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'message_relations'").fetchone():
+        carried = ("EXISTS (SELECT 1 FROM message_relations carried WHERE carried.store_id = messages.store_id "
+                   "AND carried.kind = 'carried_stamp')")
+
+    def one_of(names):
+        return "IN (SELECT value FROM json_each('{}'))".format(json.dumps(names).replace("'", "''"))
+
+    owned = f"conversation_id {one_of([conversation_id, ''])} AND " if conversation_id is not None else ""
+    return OwnTimes(calendar, (
+        f"CASE WHEN {_message_event_time_trusted_sql()} AND timestamp - observed_at > {_EVENT_TIME_LATE_TOLERANCE_S} "
+        f"AND {owned}session_id {one_of(list(sessions))} AND NOT {carried} THEN observed_at END"), carried)
+
+
+def scope_own_times(conn, scope, calendar) -> OwnTimes | None:
+    """``own_times`` for the stored texts of one session, from the store alone."""
+    conversation, sessions = None, [scope]
+    try:
+        for conversation, *others in conn.execute(
+            "SELECT conversation_id, current_session_id, last_finalized_session_id FROM lcm_lifecycle_state "
+            "WHERE current_session_id = ? OR last_finalized_session_id = ? ORDER BY current_session_id = ? DESC LIMIT 1",
+            (scope, scope, scope),
+        ).fetchall():
+            sessions += filter(None, others)
+        sessions = [row[0] for row in conn.execute(
+            "WITH RECURSIVE reach(session) AS (SELECT value FROM json_each(?) UNION SELECT json_extract(value, '$') "
+            "FROM reach CROSS JOIN metadata ON key = 'rotation_predecessor_session:' || session WHERE json_valid(value)) "
+            "SELECT session FROM reach LIMIT 513", (json.dumps(sessions),))]
+    except sqlite3.OperationalError as exc:
+        if not missing_schema(exc):
+            raise
+    return own_times(conn, calendar, conversation, sessions)
+
+
+@lru_cache(maxsize=8192)
+def _end_of_day(calendar, quarter) -> float:
+    # A day begins on a full quarter of an hour in every zone at the times that are trusted (since 2000).
+    return calendar.bounds("day", calendar.day(quarter * 900.0))[1].timestamp()
+
+
+def message_moment(stored, sent, calendar):
+    """The instant that places a message on its one day. Whoever asks for a message's day asks here.
+
+    It is the time at which the message was sent, if it was stored at least five minutes after that day had ended,
+    else the time at which it was stored. ``sent`` comes from ``OwnTimes.sent``.
+    """
+    if sent is None or stored < _end_of_day(calendar, sent // 900) + _EVENT_TIME_LATE_TOLERANCE_S:
+        return stored
+    return sent
 
 
 @contextmanager
@@ -130,25 +201,23 @@ def _load_descendants(conn, nodes, budget, *, columns=_COLUMNS, parse=_node):
     return bool(pending)
 
 
-def _leaf_messages(conn, nodes, start, end, *, timestamps=None):
+def _leaf_messages(conn, nodes, start, end, own=None):
+    """Return when each source message was stored and its moment, and the day's messages that were stored on it.
+
+    A day's text can't hold the ones stored later, so they always stand beside it.
+    """
     ids = {source for node in nodes if node.source_type == "messages"
            for source in node.source_ids or ()}
-    found, in_day = set(), set()
-    for row in conn.execute(
-        "SELECT messages.store_id, messages.timestamp FROM json_each(?) source "
+    times = {store_id: (stored, stored if sent is None else message_moment(stored, sent, own.calendar))
+             for store_id, stored, sent in conn.execute(
+        f"SELECT messages.store_id, messages.timestamp, {own.sent if own else 'NULL'} FROM json_each(?) source "
         "CROSS JOIN messages ON messages.store_id = source.value", (json.dumps(list(ids)),),
-    ):
-        found.add(row[0])
-        if timestamps is not None:
-            timestamps[row[0]] = row[1]
-            if row[1] is None:
-                continue
-        if start <= row[1] < end:
-            in_day.add(row[0])
-    return found, in_day
+    )}
+    return times, {store_id for store_id, (stored, moment) in times.items()
+                   if stored is not None and start <= moment and stored < end}
 
 
-def first_level_day_sources(conn, scope, start, end, *, cap, work=None, calendar=UTC_CALENDAR):
+def first_level_day_sources(conn, scope, start, end, *, cap, work=None, calendar=UTC_CALENDAR, own=None):
     """Return (node id, header, summary, own ids) of a calendar day's leaves, or None for unresolved lineage.
 
     The own ids are the day's messages of a leaf that also holds messages of another day, else empty.
@@ -173,8 +242,7 @@ def first_level_day_sources(conn, scope, start, end, *, cap, work=None, calendar
         counts = work
     if max(len(counts), sum(counts.values())) > cap:
         raise OverflowError(f"daily sources exceed bounded work limit ({cap})")
-    timestamps = {}
-    _, in_day = _leaf_messages(conn, nodes.values(), start, end, timestamps=timestamps)
+    timestamps, in_day = _leaf_messages(conn, nodes.values(), start, end, own)
     sources = []
 
     def utc_range(times):
@@ -190,15 +258,15 @@ def first_level_day_sources(conn, scope, start, end, *, cap, work=None, calendar
             ):
                 continue
             if node.source_type == "messages" and depth == 0:
-                times = [timestamps.get(mid) for mid in ids]
+                times = [timestamps.get(mid, (None,))[0] for mid in ids]
                 if None not in times:
-                    own = sorted(in_day.intersection(ids))
-                    part = [timestamps[mid] for mid in own]
+                    of_day = sorted(in_day.intersection(ids))
+                    part = [timestamps[mid][0] for mid in of_day]
                     if part:
                         zone = calendar.name
                         header = f"{zone} messages on this day: {utc_range(part)} ({len(part)}); whole {zone} range: {utc_range(times)}"
                         crosses = not in_day.issuperset(ids)
-                        sources.append((node.node_id, header, node.content, own if crosses else []))
+                        sources.append((node.node_id, header, node.content, of_day if crosses else []))
                     continue
         # A readable parent contributes no gap of its own. Check each broken node's span.
         if node.overlaps(start, end):
@@ -206,7 +274,7 @@ def first_level_day_sources(conn, scope, start, end, *, cap, work=None, calendar
     return sources
 
 
-def _finest_sources(nodes, roots, sessions, found, in_day, start, end, include_other_sources):
+def _finest_sources(nodes, roots, sessions, found, in_day, start, end):
     # For each subtree keep its finest nodes, all its day messages, and every
     # descendant so that a retained parent can suppress its children as a group.
     result = {}
@@ -224,7 +292,7 @@ def _finest_sources(nodes, roots, sessions, found, in_day, start, end, include_o
         unresolved = not sources
         if node.source_type == "messages":
             covered = in_day.intersection(sources)
-            unresolved |= not found.issuperset(sources)
+            unresolved |= not found.keys() >= set(sources)
             selected = {node_id} if covered or (unresolved and node.overlaps(start, end)) else set()
         elif node.source_type == "nodes":
             selected, covered = set(), set()
@@ -264,15 +332,42 @@ def _finest_sources(nodes, roots, sessions, found, in_day, start, end, include_o
             suppressed.update(result[node_id][2])
     selected.difference_update(suppressed)
     covered = {message for node_id in selected for message in result[node_id][1]}
-    other_sources = set()
-    if include_other_sources:
-        represented = selected.union(*(result[node_id][2] for node_id in selected))
-        other_sources = {
-            source for node_id in represented if node_id in nodes
-            and nodes[node_id].source_type == "messages"
-            for source in nodes[node_id].source_ids or () if source in found and source not in in_day
-        }
-    return selected, covered, uncertain, other_sources
+    return selected, covered, uncertain, result
+
+
+def _split_sources(nodes, roots, selected, result, times, in_day, start, end, span, wide):
+    """Keep the summaries whose messages all belong to the day, or to the ``wide`` span; name the day's in the others."""
+    @lru_cache(maxsize=None)
+    def held(node_id):
+        parts = {node_id, *(result[node_id][2] if node_id in result else ())}
+        return {source for part in parts if part in nodes and nodes[part].source_type == "messages"
+                for source in nodes[part].source_ids or () if source in times}
+
+    def outside(low, high):
+        return {source for source, (_, moment) in times.items() if moment is None or not low <= moment < high}
+
+    strays = outside(*span) | {source for source, (at, moment) in times.items() if at != moment}
+    beyond = outside(*(span if wide else (start, end))) - in_day
+    whole, covered, others, mixed = set(), set(), set(), set()
+    for node_id in selected:
+        messages = held(node_id)
+        lost = node_id in result and result[node_id][3] and nodes[node_id].source_type != "messages"
+        if lost:  # All that is left of a lost summary; it is shown with its range of time, as before.
+            whole.add(node_id)
+            covered |= messages & in_day
+            continue
+        if not messages <= in_day:
+            others |= messages - in_day
+            mixed |= messages & in_day
+        if messages.isdisjoint(beyond):
+            whole.add(node_id)
+            covered |= messages
+    leaves = ((node.node_id, node.source_ids) for node in nodes.values() if node.source_type == "messages")
+    return whole, covered, dict(
+        other_source_ids=frozenset(others), mixed=tuple((source, times[source][0]) for source in mixed),
+        leaves=tuple((leaf, () if in_day.issuperset(ids) else tuple(sorted(in_day.intersection(ids))))
+                     for leaf, ids in leaves if ids and not in_day.isdisjoint(ids)),
+        strays=frozenset(root for root in roots if strays and not strays.isdisjoint(held(root))))
 
 
 def _legacy_span_sources(conn, sessions, start, end, cap):
@@ -294,11 +389,22 @@ def _legacy_span_sources(conn, sessions, start, end, cap):
     return DaySources(tuple(nodes), frozenset(), uncertain=True)
 
 
-def day_sources(conn, session_ids, day_start, day_end, *, cap, include_other_sources=False) -> DaySources:
+def summary_spans(conn, sessions, start, end):
+    """When the summaries of a longer time begin and end. The look for a single day reads every later summary again."""
+    columns = "node_id, COALESCE(earliest_at, created_at), COALESCE(latest_at, created_at)"
+    try:
+        return {session: _candidate_rows(conn, session, start, end, 1 << 62, columns=columns) for session in sessions}
+    except sqlite3.OperationalError:  # The look for each day says what is wrong.
+        return None
+
+
+def day_sources(conn, session_ids, day_start, day_end, *, cap, own=None, span=None, wide=False, spans=None) -> DaySources:
     """Return finest surviving sources and proved message IDs in a UTC interval.
 
+    With ``own`` times only summaries stay whose messages all belong to the day, or to ``span`` if that is ``wide``.
+
     Bounds are Unix timestamps, start inclusive and end exclusive. The cap
-    bounds candidate rows per session. The caller owns the connection and transaction.
+    bounds candidate rows per session. ``spans`` are the ``summary_spans`` of a time around the day. The caller owns the connection and transaction.
     Neither shared probe writes to it.
     """
     session_ids = tuple(session_ids)
@@ -306,7 +412,12 @@ def day_sources(conn, session_ids, day_start, day_end, *, cap, include_other_sou
     uncertain = False
     try:
         for session in session_ids:
-            rows = _candidate_rows(conn, session, day_start, day_end, cap + 1)
+            if spans is None:
+                rows = _candidate_rows(conn, session, day_start, day_end, cap + 1)
+            else:
+                ids = [node for node, low, high in spans[session] if low < day_end and high >= day_start][:cap + 1]
+                rows = conn.execute(f"SELECT {_COLUMNS} FROM json_each(?) CROSS JOIN summary_nodes ON node_id = value ORDER BY key",
+                                    (json.dumps(ids),)).fetchall()
             uncertain |= len(rows) > cap
             candidates.extend([row for row in rows if not is_cover_note(row[2])][:cap])
     except sqlite3.OperationalError as exc:
@@ -319,54 +430,68 @@ def day_sources(conn, session_ids, day_start, day_end, *, cap, include_other_sou
     nodes = dict(roots)
     _load_descendants(conn, nodes, cap + len(roots))
     try:
-        found, in_day = _leaf_messages(conn, nodes.values(), day_start, day_end)
+        times, in_day = _leaf_messages(conn, nodes.values(), day_start, day_end, own)
     except sqlite3.OperationalError as exc:
         if not missing_schema(exc):
             raise
-        found, in_day, uncertain = set(), set(), True
+        times, in_day, uncertain = {}, set(), True
     try:
-        selected, covered, unresolved, other_sources = _finest_sources(
-            nodes, roots, set(session_ids), found, in_day, day_start, day_end, include_other_sources,
+        selected, covered, unresolved, result = _finest_sources(
+            nodes, roots, set(session_ids), times, in_day, day_start, day_end,
         )
     except RecursionError:
-        selected, covered, unresolved, other_sources = set(roots), set(), True, set()
+        selected, covered, unresolved, result = set(roots), set(), True, {}
     if uncertain:  # Keep the bounded frontier and disclose the incomplete proof.
         selected = set(roots)
         selected.difference_update(
             child for node in roots.values() if node.source_type == "nodes"
             for child in node.source_ids or ()
         )
+    split = {}
+    if own is not None:
+        selected, covered, split = _split_sources(
+            nodes, roots, selected, result, times, in_day, day_start, day_end, span or (day_start, day_end), wide)
     ordered = sorted((nodes[node_id] for node_id in selected),
                      key=lambda node: (node.latest_at or 0, node.node_id), reverse=True)
-    return DaySources(tuple(ordered), frozenset(covered), uncertain or unresolved,
-                      frozenset(other_sources) if not uncertain else frozenset())
+    return DaySources(tuple(ordered), frozenset(covered), uncertain or unresolved, **split)
 
 
-def _session_coverage(conn, session, start, end, covered, sample):
+def _session_coverage(conn, session, start, end, covered, sample, own=None):
     params = (session, start, end)
     window = (
         "FROM messages WHERE session_id = ? AND timestamp >= ? AND timestamp < ? "
         "ORDER BY timestamp DESC, store_id DESC LIMIT ?"
     )
+    columns = f"messages.store_id, messages.timestamp, {own.sent if own else 'NULL'}"
+
+    def belongs(row):
+        return row[2] is None or start <= message_moment(row[1], row[2], own.calendar)
+
     remaining = _remaining_exact_messages.get()
     bound = _EXACT_MESSAGES_PER_SESSION if remaining is None else min(remaining, _EXACT_MESSAGES_PER_SESSION)
     ids = conn.execute(f"SELECT store_id {window}", (*params, bound + 1)).fetchall()
     if remaining is not None:
         _remaining_exact_messages.set(remaining - min(len(ids), bound))
     if len(ids) > bound:
-        rows = conn.execute(f"SELECT store_id, timestamp {window}", (*params, sample)).fetchall()
-        return True, [(row[0], row[1]) for row in rows if row[0] not in covered], False
+        # Messages of other days, as a copied chat leaves them by the thousand, must not hide the day's own.
+        rows, read, most = [], 0, max(10 * bound, sample)
+        for read, row in enumerate(conn.execute(f"SELECT {columns} {window}", (*params, most)), 1):
+            rows += [row] if belongs(row) else []
+            if len(rows) >= (sample if len(rows) == read else bound + 1):
+                break
+        exact = len(rows) <= bound and len(rows) < read < most
+        return bool(rows), [(row[0], row[1]) for row in rows[:None if exact else sample] if row[0] not in covered], exact
     missing = [row[0] for row in ids if row[0] not in covered]
     uncovered = []
     if missing:
-        uncovered = conn.execute(
-            "SELECT messages.store_id, messages.timestamp FROM json_each(?) source "
+        uncovered = list(filter(belongs, conn.execute(
+            f"SELECT {columns} FROM json_each(?) source "
             "CROSS JOIN messages ON messages.store_id = source.value", (json.dumps(missing),),
-        ).fetchall()
-    return bool(ids), [(row[0], row[1]) for row in uncovered], True
+        )))
+    return len(ids) > len(missing) or bool(uncovered), [(row[0], row[1]) for row in uncovered], True
 
 
-def day_coverage(conn, session_ids, day_start, day_end, nodes, *, sample) -> DayCoverage:
+def day_coverage(conn, session_ids, day_start, day_end, nodes, *, sample, own=None) -> DayCoverage:
     """Check all bounded messages per session, or sample the newest on overflow.
 
     Bounds use the same Unix timestamps as day_sources. Uncovered pairs are
@@ -374,10 +499,11 @@ def day_coverage(conn, session_ids, day_start, day_end, nodes, *, sample) -> Day
     """
     sessions, uncovered = set(), []
     proof = "uncertain" if nodes.uncertain else "exact"
+    covered = nodes.covered_ids.union(pair[0] for pair in nodes.mixed)
     for session in session_ids:
         try:
             present, missing, exact = _session_coverage(
-                conn, session, day_start, day_end, nodes.covered_ids, sample,
+                conn, session, day_start, day_end, covered, sample, own,
             )
         except sqlite3.OperationalError as exc:
             if not missing_schema(exc):
@@ -399,185 +525,85 @@ def has_event_time_index(conn):
     ).fetchone() is not None
 
 
-def observed_rows_by_day(conn, sessions, intervals, *, sample, conversation_id, check_deadline,
-                         mixed_starts=(), calendar=UTC_CALENDAR):
-    """Read trusted observations for all candidate calendar days in one seek per session."""
-    def day_key(stamp):
-        return calendar.day(stamp) if calendar.enabled else int(stamp // 86_400)
-
+def late_rows_by_day(conn, sessions, intervals, own, check_deadline):
+    """Find what was sent on these days and stored after them, in one seek per session, without the index of sending times."""
     # A date the zone skipped has an empty interval and would share its key with the next date.
-    starts = {day_key(start): (start, end) for start, end in intervals if start < end}
+    starts = {own.calendar.day(start): (start, end) for start, end in intervals if start < end}
     lo, hi = intervals[-1][0], intervals[0][1]
-    bound = max(_EXACT_MESSAGES_PER_SESSION + 1, sample)
-    replay_filter, replay_params = "", ()
-    if mixed_starts and not calendar.enabled:
-        mixed_days = sorted(int(start // 86_400) for start in mixed_starts)
-        placeholders = ",".join("?" for _ in mixed_days)
-        observed_day = "CAST(observed_at / 86400 AS INTEGER)"
-        # Empty days still need all trusted observations for the two-arm guard.
-        replay_filter = (
-            f"AND ({observed_day} NOT IN ({placeholders}) "
-            f"OR timestamp >= ({observed_day} + 1) * 86400 + ?) "
-        )
-        replay_params = (*mixed_days, _EVENT_TIME_LATE_TOLERANCE_S)
-
     grouped = {}
     for session in sessions:
-        # A trusted observation can lead the write by at most the tolerance.
         # Later writes can replay any earlier day, so there is no upper write bound.
         cursor = conn.execute(
-            "SELECT store_id, timestamp, observed_at FROM messages INDEXED BY idx_msg_session_ts "
-            "WHERE session_id = ? AND timestamp >= ? AND observed_at >= ? AND observed_at < ? "
-            f"{replay_filter}AND {_TRUSTED_OWNED} ORDER BY timestamp DESC, store_id DESC",
-            (session, lo - _EVENT_TIME_LATE_TOLERANCE_S, lo, hi, *replay_params, conversation_id),
+            f"SELECT store_id, timestamp, {own.sent} FROM messages INDEXED BY idx_msg_session_ts "
+            f"WHERE session_id = ? AND timestamp >= ? AND observed_at >= ? AND observed_at < ? AND {own.sent} IS NOT NULL",
+            (session, lo, lo, hi),
         )
         try:
             while rows := cursor.fetchmany(256):
                 check_deadline()
-                for store_id, timestamp, observed_at in rows:
-                    interval = starts.get(day_key(observed_at))
-                    if interval is None or not interval[0] <= observed_at < interval[1]:
-                        continue
-                    if calendar.enabled and interval[0] in mixed_starts:
-                        # The UTC path filters replays in SQL above; local days end at local midnight.
-                        _, end = calendar.bounds("day", calendar.day(observed_at))
-                        if timestamp < end.timestamp() + _EVENT_TIME_LATE_TOLERANCE_S:
-                            continue
-                    bucket = grouped.setdefault(interval[0], {}).setdefault(session, [])
-                    if len(bucket) < bound:
-                        bucket.append((store_id, timestamp))
+                for store_id, stored, sent in rows:
+                    moment = message_moment(stored, sent, own.calendar)
+                    start, end = starts.get(own.calendar.day(moment), (0, 0))
+                    if moment != stored and start <= moment < end:
+                        grouped.setdefault(start, {}).setdefault(session, []).append((store_id, stored))
             check_deadline()
         finally:
             cursor.close()
     return grouped
 
 
-def mixed_day_replays(conn, sessions, start, end, covered, *, sample, conversation_id,
-                      check_deadline, observed_rows=None, calendar=UTC_CALENDAR) -> DayCoverage:
-    """Add trusted replays to an already-answered day."""
-    remaining = _remaining_event_messages.get()
-    bound = _EXACT_MESSAGES_PER_SESSION if remaining is None else min(remaining, _EXACT_MESSAGES_PER_SESSION)
-    if observed_rows is None:
-        try:
-            observed_rows = _indexed_replays(
-                conn, sessions, start, end, max(bound + 1, sample), conversation_id, check_deadline, calendar,
-            )
-        except sqlite3.OperationalError as exc:
-            if not missing_schema(exc) and str(exc) != "no such index: idx_msg_conversation_observed":
-                raise
-            return DayCoverage(frozenset(), (), "uncertain")
-    return _finish_event_coverage(sessions, covered, sample, observed_rows, remaining, check_deadline)
-
-
-def _indexed_replays(conn, sessions, start, end, limit, conversation_id, check_deadline, calendar=UTC_CALENDAR):
-    placeholders = ",".join("?" for _ in sessions)
-    # Leave ordinary midnight crossings on the write day. Use the calendar day
-    # boundary even when the requested observation interval is shorter.
-    cutoff = (start // 86_400 + 1) * 86_400 + _EVENT_TIME_LATE_TOLERANCE_S
-    if calendar.enabled:
-        cutoff = calendar.bounds("day", calendar.day(start))[1].timestamp() + _EVENT_TIME_LATE_TOLERANCE_S
+def late_rows(conn, sessions, start, end, conversation_id, own, check_deadline):
+    """Find what was sent on a day and stored after it, by the index of sending times."""
+    grouped = {}
     cursor = conn.execute(
         f"""
-        SELECT session_id, store_id, timestamp
+        SELECT session_id, store_id, timestamp, {own.sent}
         FROM messages INDEXED BY idx_msg_conversation_observed
-        WHERE conversation_id IN (?, '') AND observed_at >= ? AND observed_at < ?
-        AND timestamp >= ?
-        AND EXISTS (SELECT 1 WHERE {_TRUSTED} AND session_id IN ({placeholders}))
+        WHERE conversation_id IN (?, '') AND observed_at >= ? AND observed_at < ? AND timestamp >= ?
+        AND session_id IN (SELECT value FROM json_each(?))
         """,
-        (conversation_id, start, end, cutoff, *sessions),
+        (conversation_id, start, end, end, json.dumps(list(sessions))),
     )
-    grouped = {}
     try:
-        for session, store_id, timestamp in cursor:
+        for session, store_id, stored, sent in cursor:
             check_deadline()
-            bucket = grouped.setdefault(session, [])
-            if len(bucket) < limit:
-                heappush(bucket, (timestamp, store_id))
-            else:
-                heappushpop(bucket, (timestamp, store_id))
+            if start <= message_moment(stored, sent, own.calendar) < end:
+                grouped.setdefault(session, []).append((store_id, stored))
         check_deadline()
     finally:
         cursor.close()
-    return {session: [(store_id, stamp) for stamp, store_id in rows]
-            for session, rows in grouped.items()}
+    return grouped
 
 
-def event_day_coverage(conn, sessions, start, end, covered, *, sample, conversation_id,
-                       observed_rows=None, known_no_writes=()) -> DayCoverage:
-    """Look for rows on a would-be-empty day, then fetch handles only on a hit."""
-    arms, params = [], []
-    if observed_rows is None:
-        placeholders = ",".join("?" for _ in sessions)
-        arms.append(
-            "FROM messages INDEXED BY idx_msg_conversation_observed "
-            "WHERE conversation_id IN (?, '') AND observed_at >= ? AND observed_at < ? "
-            f"AND {_TRUSTED} AND session_id IN ({placeholders})"
-        )
-        params.extend((conversation_id, start, end, *sessions))
-    written_sessions = tuple(session for session in sessions if session not in known_no_writes)
-    if written_sessions:
-        placeholders = ",".join("?" for _ in written_sessions)
-        arms.append(
-            "FROM messages INDEXED BY idx_msg_session_ts "
-            f"WHERE session_id IN ({placeholders}) AND timestamp >= ? AND timestamp < ? "
-            f"AND {_TRUSTED_OWNED} IS NOT TRUE"
-        )
-        params.extend((*written_sessions, start, end, conversation_id))
-
-    grouped = {session: list(rows) for session, rows in (observed_rows or {}).items()}
-    remaining = _remaining_event_messages.get()
-    bound = _EXACT_MESSAGES_PER_SESSION if remaining is None else min(remaining, _EXACT_MESSAGES_PER_SESSION)
-    if arms:
-        try:
-            _read_event_arms(conn, arms, params, grouped, max(bound + 1, sample),
-                             has_observations=bool(observed_rows))
-        except sqlite3.OperationalError as exc:
-            if not missing_schema(exc) and str(exc) != "no such index: idx_msg_conversation_observed":
-                raise
-            return DayCoverage(frozenset(), (), "uncertain")
-    return _finish_event_coverage(sessions, covered, sample, grouped, remaining)
+def stored_rows(conn, sessions, start, end, own):
+    """The day's messages that earlier sessions stored on it."""
+    grouped = {}
+    for session, store_id, stored, sent in conn.execute(
+        f"SELECT session_id, store_id, timestamp, {own.sent} FROM messages INDEXED BY idx_msg_session_ts "
+        "WHERE session_id IN (SELECT value FROM json_each(?)) AND timestamp >= ? AND timestamp < ?",
+        (json.dumps(list(sessions)), start, end),
+    ):
+        if start <= message_moment(stored, sent, own.calendar) < end:
+            grouped.setdefault(session, []).append((store_id, stored))
+    return grouped
 
 
-def _finish_event_coverage(sessions, covered, sample, grouped, remaining, check_deadline=None):
-    if not grouped:
-        return DayCoverage(frozenset(), (), "exact")
-
+def bounded_rows(grouped, *, sample, check_deadline) -> DayCoverage:
+    """The rows newest first; of a session with too many only its newest."""
     present, uncovered, proof = set(), [], "exact"
-    for session in sessions:
-        rows = grouped.get(session)
+    for session, rows in grouped.items():
         if not rows:
             continue
-        if check_deadline is not None:
-            check_deadline()
+        check_deadline()
         present.add(session)
+        remaining = _remaining_event_messages.get()
         bound = _EXACT_MESSAGES_PER_SESSION if remaining is None else min(remaining, _EXACT_MESSAGES_PER_SESSION)
         if remaining is not None:
-            remaining -= min(len(rows), bound)
-        rows.sort(key=lambda pair: (pair[1], pair[0]), reverse=True)
+            _remaining_event_messages.set(remaining - min(len(rows), bound))
+        rows = sorted(rows, key=lambda pair: (pair[1], pair[0]), reverse=True)
         if len(rows) > bound:
             proof = "sampled"
             rows = rows[:sample]
-        uncovered.extend(row for row in rows if row[0] not in covered)
-    _remaining_event_messages.set(remaining)
+        uncovered.extend(rows)
     uncovered.sort(key=lambda pair: (pair[1], pair[0]), reverse=True)
     return DayCoverage(frozenset(present), tuple(uncovered), proof)
-
-
-def _read_event_arms(conn, arms, params, grouped, limit, *, has_observations):
-    exists = " UNION ALL ".join(f"SELECT 1 {arm}" for arm in arms)
-    if not has_observations and not conn.execute(f"SELECT EXISTS({exists})", params).fetchone()[0]:
-        return
-    selects = " UNION ALL ".join(f"SELECT session_id, store_id, timestamp {arm}" for arm in arms)
-    # Keep one overflow sentinel and enough rows for sampling. This budget is
-    # independent of the write-time coverage of later days.
-    for session, store_id, timestamp in conn.execute(
-        f"""
-        SELECT session_id, store_id, timestamp FROM (
-            SELECT session_id, store_id, timestamp, ROW_NUMBER() OVER (
-                PARTITION BY session_id ORDER BY timestamp DESC, store_id DESC
-            ) AS position FROM ({selects})
-        ) WHERE position <= ?
-        """,
-        (*params, limit),
-    ):
-        grouped.setdefault(session, []).append((store_id, timestamp))
