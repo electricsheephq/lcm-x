@@ -232,15 +232,46 @@ def test_cold_start_same_profile_matches_when_git_probes_time_out(
     assert stable_status(actual) == stable_status(expected)
 
 
-def test_different_profile_read_refuses(plugin, engines, monkeypatch):
-    prototype, _session = engines
-    before = _snapshot(prototype)
+def test_different_profile_cold_read_uses_session_store(plugin, engines, monkeypatch, tmp_path):
+    prototype, session = engines
+    before_prototype = _snapshot(prototype)
+    before_session = _snapshot(session)
+    # The fallback resolves the session profile's home through the host helper;
+    # point it at the fixture's tmp profiles. The fixture's fake
+    # hermes_constants shadows the real module, so install a minimal fake
+    # hermes_cli.profiles instead of importing the real one.
+    fake_profiles = types.ModuleType("hermes_cli.profiles")
+    fake_profiles.get_profile_dir = lambda name: tmp_path / name
+    monkeypatch.setitem(sys.modules, "hermes_cli.profiles", fake_profiles)
     handler, _ = _handler(plugin, monkeypatch, prototype, {
         "HERMES_SESSION_ID": "fresh-session", "HERMES_SESSION_PROFILE": "session",
     })
 
-    assert handler("status") == REFUSAL
-    assert _snapshot(prototype) == before
+    # A cold secondary session has no resident engine; a read-listed command
+    # renders from the session profile's own store (#2125).
+    expected = command.handle_lcm_command("status", session)
+    assert stable_status(handler("status")) == stable_status(expected)
+    assert _snapshot(prototype) == before_prototype
+    assert _snapshot(session) == before_session
+
+
+@pytest.mark.parametrize("raw_args", ["backup", "doctor", "map", "future-command"])
+def test_different_profile_cold_write_refuses_without_fallback(
+    plugin, engines, monkeypatch, raw_args
+):
+    prototype, session = engines
+    before_prototype = _snapshot(prototype)
+    before_session = _snapshot(session)
+    handler, _ = _handler(plugin, monkeypatch, prototype, {
+        "HERMES_SESSION_ID": "fresh-session", "HERMES_SESSION_PROFILE": "session",
+    })
+
+    # Writes (and unknown paths, which default to write) stay refused on a
+    # cold cross-profile session; classification precedes any fallback, so
+    # neither store is touched (#2125).
+    assert handler(raw_args) == REFUSAL
+    assert _snapshot(prototype) == before_prototype
+    assert _snapshot(session) == before_session
 
 
 @pytest.mark.parametrize("raw_args", ["status", "embed warmup"])

@@ -1,0 +1,1 @@
+- Fix: cold secondary-profile sessions on a multiplexed gateway can now run read commands (such as `/lcm status`) against their own profile's store; writes still require the chat's own live engine (#2125).

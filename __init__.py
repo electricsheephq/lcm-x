@@ -242,14 +242,104 @@ def _make_command_handler(handle_lcm_command, engine, resolve_active_lcm_engine,
         active_engine, resolved, context_present = _command_engine_for_current_session(
             engine, resolve_active_lcm_engine, with_resolution=True,
         )
+        session_profile = _session_context_value("HERMES_SESSION_PROFILE")
+        engine_profile = _command_engine_profile(active_engine)
+        context_session_id = _session_context_value("HERMES_SESSION_ID")
+        context_conversation_id = _session_context_value("HERMES_SESSION_KEY")
+        transient_engine = None
         try:
+            # Classification precedes fallback construction. A cold cross-profile
+            # write therefore returns the existing refusal without opening or
+            # rebinding a second engine.
+            if (
+                not resolved
+                and session_profile
+                and engine_profile
+                and session_profile != engine_profile
+            ):
+                # Package-relative imports fail when the plugin is loaded
+                # standalone (no package context); resolve the sibling module
+                # through this file's own directory, as elsewhere below.
+                # Registered in sys.modules first: dataclass processing looks
+                # the module up there during exec.
+                _auth_mod = sys.modules.get("lcm_command_auth_sibling")
+                if _auth_mod is None:
+                    import importlib.util as _ilu
+
+                    _auth_spec = _ilu.spec_from_file_location(
+                        "lcm_command_auth_sibling",
+                        os.path.join(os.path.dirname(os.path.abspath(__file__)), "command_auth.py"),
+                    )
+                    _auth_mod = _ilu.module_from_spec(_auth_spec)
+                    sys.modules["lcm_command_auth_sibling"] = _auth_mod
+                    _auth_spec.loader.exec_module(_auth_mod)
+                READ_LCM_SUBCOMMANDS = _auth_mod.READ_LCM_SUBCOMMANDS
+                _normalized_command_path = _auth_mod._normalized_command_path
+
+                tokens = tuple(
+                    part.strip().lower()
+                    for part in (raw_args or "").strip().split()
+                    if part.strip()
+                )
+                if _normalized_command_path(tokens) not in READ_LCM_SUBCOMMANDS:
+                    return handle_lcm_command(
+                        raw_args, active_engine,
+                        session_engine_resolved=resolved,
+                        session_context_present=context_present,
+                        session_profile=session_profile,
+                        engine_profile=engine_profile,
+                        context_session_id=context_session_id,
+                        context_conversation_id=context_conversation_id,
+                    )
+                try:
+                    from hermes_cli.profiles import get_profile_dir
+                    from pathlib import Path as _Path
+
+                    target_home = str(get_profile_dir(session_profile))
+                    transient_engine = engine.clone_for_agent()
+                    # A per-profile explicit database_path (the common case)
+                    # lives inside the prototype's home; carry the same
+                    # relative path into the target home. A path outside
+                    # both homes is left untouched and the store guard
+                    # decides (shared-database territory).
+                    _cfg_path = str(getattr(transient_engine._config, "database_path", "") or "")
+                    _proto_home = str(getattr(engine, "_hermes_home", "") or "")
+                    if _cfg_path and _proto_home:
+                        try:
+                            _rel = _Path(_cfg_path).resolve().relative_to(
+                                _Path(_proto_home).resolve()
+                            )
+                            transient_engine._config.database_path = str(
+                                (_Path(target_home) / _rel).resolve()
+                            )
+                            transient_engine._db_path = _Path(
+                                transient_engine._config.database_path
+                            )
+                        except ValueError:
+                            pass
+                    transient_engine._rebind_storage_for_home(target_home)
+                    if _command_engine_profile(transient_engine) != session_profile:
+                        transient_engine.shutdown()
+                        transient_engine = None
+                    else:
+                        active_engine = transient_engine
+                        engine_profile = session_profile
+                except Exception:
+                    logger.debug(
+                        "LCM cold-profile read fallback could not be prepared",
+                        exc_info=True,
+                    )
+                    if transient_engine is not None:
+                        with suppress(Exception):
+                            transient_engine.shutdown()
+                        transient_engine = None
             return handle_lcm_command(
                 raw_args, active_engine,
                 session_engine_resolved=resolved, session_context_present=context_present,
-                session_profile=_session_context_value("HERMES_SESSION_PROFILE"),
-                engine_profile=_command_engine_profile(active_engine),
-                context_session_id=_session_context_value("HERMES_SESSION_ID"),
-                context_conversation_id=_session_context_value("HERMES_SESSION_KEY"),
+                session_profile=session_profile,
+                engine_profile=engine_profile,
+                context_session_id=context_session_id,
+                context_conversation_id=context_conversation_id,
             )
         except sqlite3.DatabaseError as exc:
             from .diagnostics import damaged_store_answer
@@ -258,6 +348,10 @@ def _make_command_handler(handle_lcm_command, engine, resolve_active_lcm_engine,
             if answer is None:
                 raise
             return answer
+        finally:
+            if transient_engine is not None:
+                with suppress(Exception):
+                    transient_engine.shutdown()
 
     if unlocked:
         return _full
