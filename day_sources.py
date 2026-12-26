@@ -389,13 +389,22 @@ def _legacy_span_sources(conn, sessions, start, end, cap):
     return DaySources(tuple(nodes), frozenset(), uncertain=True)
 
 
-def day_sources(conn, session_ids, day_start, day_end, *, cap, own=None, span=None, wide=False) -> DaySources:
+def summary_spans(conn, sessions, start, end):
+    """When the summaries of a longer time begin and end. The look for a single day reads every later summary again."""
+    columns = "node_id, COALESCE(earliest_at, created_at), COALESCE(latest_at, created_at)"
+    try:
+        return {session: _candidate_rows(conn, session, start, end, 1 << 62, columns=columns) for session in sessions}
+    except sqlite3.OperationalError:  # The look for each day says what is wrong.
+        return None
+
+
+def day_sources(conn, session_ids, day_start, day_end, *, cap, own=None, span=None, wide=False, spans=None) -> DaySources:
     """Return finest surviving sources and proved message IDs in a UTC interval.
 
     With ``own`` times only summaries stay whose messages all belong to the day, or to ``span`` if that is ``wide``.
 
     Bounds are Unix timestamps, start inclusive and end exclusive. The cap
-    bounds candidate rows per session. The caller owns the connection and transaction.
+    bounds candidate rows per session. ``spans`` are the ``summary_spans`` of a time around the day. The caller owns the connection and transaction.
     Neither shared probe writes to it.
     """
     session_ids = tuple(session_ids)
@@ -403,7 +412,12 @@ def day_sources(conn, session_ids, day_start, day_end, *, cap, own=None, span=No
     uncertain = False
     try:
         for session in session_ids:
-            rows = _candidate_rows(conn, session, day_start, day_end, cap + 1)
+            if spans is None:
+                rows = _candidate_rows(conn, session, day_start, day_end, cap + 1)
+            else:
+                ids = [node for node, low, high in spans[session] if low < day_end and high >= day_start][:cap + 1]
+                rows = conn.execute(f"SELECT {_COLUMNS} FROM json_each(?) CROSS JOIN summary_nodes ON node_id = value ORDER BY key",
+                                    (json.dumps(ids),)).fetchall()
             uncertain |= len(rows) > cap
             candidates.extend([row for row in rows if not is_cover_note(row[2])][:cap])
     except sqlite3.OperationalError as exc:

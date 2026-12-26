@@ -32,6 +32,7 @@ from .day_sources import (
     missing_schema,
     own_times,
     stored_rows,
+    summary_spans,
 )
 from .head_copy import text_behind_head
 from .lifecycle_state import LifecycleStateStore
@@ -753,10 +754,10 @@ def _text_messages(conn, config, scope, day, rollup_id, mark, calendar):
 
 
 def _probe_recent_day(conn, family, start, end, closed, enabled, family_known, own,
-                      calendar=UTC_CALENDAR, config=None, span=None, wide=False, leads=False):
+                      calendar=UTC_CALENDAR, config=None, span=None, wide=False, leads=False, spans=None):
     lo, hi = start.timestamp(), end.timestamp()
     sources = day_sources(conn, family, lo, hi, cap=_tools._LCM_RECENT_FRONTIER_WORK_LIMIT,
-                          own=None if leads else own, span=span, wide=wide)  # A shared summary is a lead, too.
+                          own=None if leads else own, span=span, wide=wide, spans=spans)  # A shared summary is a lead, too.
     if not family_known:
         sources = replace(sources, uncertain=True)
     raw = day_coverage(conn, family, lo, hi, sources, sample=_DAY_SAMPLE, own=own)
@@ -1112,6 +1113,7 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                         [conn], int(max(0, deadline - monotonic()) * 1000),
                     ) if owns_transaction else nullcontext()
                     with timeout, day_coverage_budget():
+                        spans = summary_spans(queries, family, window.start.timestamp(), window.end.timestamp())
                         for offset in range(visits):
                             queries.check_deadline()
                             start, end = calendar.bounds("day", newest - offset * _DAY)
@@ -1123,7 +1125,7 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                                 day = _probe_recent_day(
                                     queries, family, max(window.start, start), min(now, end),
                                     end <= now, enabled, family_known, own, calendar, engine._config, span, window.subday,
-                                    require_summary_leads,
+                                    require_summary_leads, spans,
                                 )
                             if mismatch:
                                 day.miss = "time_zone"
