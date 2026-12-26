@@ -962,9 +962,10 @@ LCM_RECENT = {
     "name": "lcm_recent",
     "description": (
         "Read recent conversation history composed by UTC day. Closed days may use ready rollups. "
-        "The open day uses summaries. Where messages are in no summary yet, the newest such section gives "
-        "their own words in `messages` (store id, time, role; tool calls by name, tool outputs as a count) "
-        "as far as they fit; messages_left_out and messages_shortened count what did not. "
+        "The open day uses summaries. Messages that a section's text lacks (in no summary yet, stored late, or in a "
+        "summary with another day) stand beside it with their own words in `messages` (store id, time, role; tool "
+        "calls by name, tool outputs as a count) as far as they fit; messages_left_out and messages_shortened count "
+        "what did not. `uncovered` without `messages` also names messages the text lacks: open them. "
         "Open one message or tool output with lcm_expand(store_id=...). "
         "Newly composed sections name their "
         "input in source. Carried legacy rollup sections have kind, period_kind and period_start instead. "

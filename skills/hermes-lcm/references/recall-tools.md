@@ -228,13 +228,14 @@ lead's session when present. Leads may also appear in the top-level `leads` list
 `more_node_ids` groups additional handles by
 session. Open uncovered messages with `lcm_expand(store_id=...)`. Open omitted summary
 parts through their leads.
-The newest section with uncovered messages (messages that no summary covers yet), and each section whose text
-lacks messages of its time, also give their words in `messages`, in the order they were sent: a line with the
+`uncovered` names the messages that a section's text lacks: no summary covers them yet, they were stored late, or their
+summary also holds another day's. The newest section with such messages gives their words in `messages`, and so does
+each older one that lacks late messages or some from a shared summary. They stand in the order they were sent: a line with the
 date and its time zone, then `#<store_id> HH:MM <role>: <text>`. Tool calls stand by
 name, tool outputs only as a count; open one with `lcm_expand(store_id=...)`.
 Up to a quarter of the free room is kept for the person's own words in them; else summaries and rollups keep their
-text, and the messages get the room that is left of the 20,000 characters. If they don't all fit, a few words of each stretch of the
-day (ended by a pause of 30 minutes or after 12 messages) come first as far as
+text, and the messages get the room that is left of the 20,000 characters. If they don't all fit, a few words of each
+stretch of the day (ended by a pause of 30 minutes or after 12 messages) come first as far as
 there is room, then the person's words, the answers, and more of each. A gap says
 how much it leaves out, a shortened message how many characters.
 `messages_left_out` and `messages_shortened` count both, and `omitted` counts the

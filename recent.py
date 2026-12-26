@@ -847,7 +847,7 @@ def _find_late_copies(conn, day, late, family, conversation_id, own, stop):
     """Find the messages that Hermes only stored again later, with their old time.
 
     A copy has the same chat, trusted sending time, role, text and tool fields as an earlier row that stands in the
-    answer for this day, or on another day of this chat: then it belongs to that day, as the earlier row does.
+    answer for this day, or that another day of this chat has: then it belongs to that day, as the earlier row does.
     Without the index of sending times, or when half of the time left is not enough, nothing counts as a copy.
     """
     shown = late.union(day.sources.covered_ids, (pair[0] for pair in (*day.sources.mixed, *day.raw.uncovered)))
@@ -863,7 +863,8 @@ def _find_late_copies(conn, day, late, family, conversation_id, own, stop):
         ):
             if monotonic() >= stop:
                 return set()
-            if store_id in shown or session in family and not lo <= message_moment(stored, sent, own.calendar) < hi:
+            if store_id in shown or not lo <= message_moment(stored, sent, own.calendar) < hi and (
+                    session in family or store_id in day_sources(conn, family, stored, stored + 1, cap=_DAY_SAMPLE).covered_ids):
                 message = fields[0], content_hash(*fields[1:])
                 first[message] = min(store_id, first.get(message, store_id))
                 if store_id in late:

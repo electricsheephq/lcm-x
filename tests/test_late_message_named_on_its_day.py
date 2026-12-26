@@ -13,6 +13,7 @@ from hermes_lcm.rollup_builder import build_day, build_week
 from hermes_lcm.rollup_periods import RollupCalendar
 from tests.test_issue_3688_recent_rest import CONVERSATION, CURRENT, DAY, FINALIZED, append, follow, read, reader, section  # noqa: F401
 
+READ_MESSAGES = recent._recent_read_messages  # The shared ``reader`` answers without the words.
 MONDAY = DAY - timedelta(days=9)  # 6 July 2026; the reader's own day is Thursday of the week after.
 TUESDAY, NEXT_MONDAY = MONDAY + timedelta(days=1), MONDAY + timedelta(days=7)
 SENT = MONDAY + timedelta(hours=23, minutes=50)
@@ -430,6 +431,38 @@ def test_two_hundred_copies_do_not_hide_the_one_late_message(reader):  # noqa: F
     leaf(engine, first, *originals, *copies, late)
     build(reader, MONDAY, model=lambda text, **kwargs: ("The boiler was ordered.", 5))
     assert named(engine, MONDAY_LABEL) == [late]
+
+
+@pytest.fixture
+def words(reader, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(recent, "_recent_read_messages", READ_MESSAGES)
+    return reader
+
+
+def test_messages_stored_again_after_a_move_stand_once(words):
+    """The chat moved to a new session after midnight, and its last four messages were stored again."""
+    engine, _ = words
+    sent = [MONDAY + timedelta(hours=21, minutes=n) for n in range(6)]
+    ids = [again(engine, when, when, content=f"Note {n}.", session=FINALIZED) for n, when in enumerate(sent)]
+    for n in range(2, 6):
+        again(engine, TUESDAY + timedelta(minutes=30, seconds=n), sent[n], content=f"Note {n}.")
+    day, = read(engine, MONDAY_LABEL)[1]["sections"]
+    assert day["messages"] == ["2026-07-06 (UTC)", *(f"#{row} 21:0{n} user: Note {n}." for n, row in enumerate(ids))]
+    assert day["uncovered"]["count"] == 6
+    assert read(engine, "date:2026-07-07")[1]["sections"] == []
+
+
+def test_the_words_of_a_late_and_a_loose_message_stand_beside_a_stored_text(words):
+    """A summary holds the late one, and the text can't; a copy stands nowhere again."""
+    engine, _ = words
+    boiler = append(engine, MONDAY + timedelta(hours=9), content="The boiler was ordered.")
+    late = again(engine, LATER[0])
+    leaf(engine, boiler, late, again(engine, LATER[0], MONDAY + timedelta(hours=9), content="The boiler was ordered."))
+    build(words, MONDAY)
+    loose = append(engine, MONDAY + timedelta(hours=12), content="In no summary.")
+    day, = read(engine, MONDAY_LABEL)[1]["sections"]
+    assert "The boiler was ordered." in day["content"]
+    assert day["messages"] == ["2026-07-06 (UTC)", f"#{loose} 12:00 user: In no summary.", f"#{late} 23:50 user: {LATE}"]
 
 
 def test_a_very_long_chat_costs_no_more_steps(reader):  # noqa: F811

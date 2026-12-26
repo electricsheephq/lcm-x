@@ -243,6 +243,21 @@ def test_a_copy_has_the_day_of_its_original(world, known):
     assert "Good night." not in world.day(THURSDAY)
 
 
+@pytest.mark.parametrize("held", [True, False], ids=["in-a-summary", "in-none"])
+def test_a_copy_of_a_row_two_sessions_ago_has_its_day_only_if_that_day_has_it(world, held):
+    """As above, but no answer lists that session's messages: without a summary the copy is the only way to the words."""
+    world.engine._store.write_metadata_json([f"rotation_predecessor_session:{FINALIZED}"], json.dumps("oldest"))
+    world.engine._store.write_metadata_json([f"rotation_predecessor_session:{CURRENT}"], json.dumps(FINALIZED))
+    sent = TUESDAY - timedelta(minutes=1)
+    first = world.say(TUESDAY + timedelta(minutes=2), "Good night.", sent, session="oldest")
+    world.leaf(world.say(MONDAY + NINE, "It is warm."), *[first] * held)
+    world.say(TUESDAY + NINE, "The taxi is booked.")
+    world.say(THURSDAY + NINE, "Good night.", sent)
+    assert ("Good night." in world.day(MONDAY)) != held
+    assert ("Good night." in world.day(TUESDAY)) == held
+    assert "Good night." not in world.day(THURSDAY)
+
+
 def test_thousands_of_copies_hide_nothing(world):
     """On the day they were sent they are left out, and on the day of the copying they are no news."""
     engine = world.engine
