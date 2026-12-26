@@ -1190,6 +1190,7 @@ class _RecentSection:
     uncovered: tuple[tuple[int, float], ...] = ()
     load_rest: dict[str, Any] | None = None
     said: list[_Said] | None = None
+    unread: int = 0  # Messages beyond the most whose words are read.
     beside: bool = False  # Its text lacks messages that a summary holds or that were stored later.
 
 
@@ -1356,6 +1357,7 @@ def _recent_load_rest(conn, sections, event_time_dates):
 
 _PAUSE_SECONDS = 1800  # A longer silence starts a new stretch of the day.
 _STRETCH_MESSAGES = 12  # So does this many messages without one; more on a day with very many.
+_MOST_WORDS = 1000  # A busy month can have many thousands beside its text; the late ones come first.
 _MESSAGE_CUTS = (60, 200, 600, 2000, 5000, 10_000, 15_000, 20_000)
 
 
@@ -1395,6 +1397,10 @@ def _read_section_messages(conn, section, event_time_dates, own):
     try:
         conn.check_deadline()
         stamps = _load_rest_rows(conn, [store_id for store_id, _ in section.uncovered], event_time_dates)
+        if len(stamps) > _MOST_WORDS:
+            chosen = sorted(section.uncovered, key=lambda pair: pair[1] - stamps[pair[0]][1] > 300, reverse=True)
+            section.unread = len(stamps) - _MOST_WORDS
+            stamps = {store_id: stamps[store_id] for store_id, _ in chosen[:_MOST_WORDS]}
         rows = conn.execute(
             # Cut in Python: SQLite's length and substr stop at a NUL character.
             "SELECT store_id, role, CASE WHEN role = 'tool' THEN '' ELSE content END, "
@@ -1496,6 +1502,7 @@ def _fit_messages(result, field, section, calendar, limit):
     before, said, proof = dict(field), section.said, field.get("coverage_proof")
     unread = {"sampled": ["[earlier messages of this period were not read]"],
               "uncertain": ["[there may be more messages of this period]"]}.get(proof, [])
+    unread += [f"[{section.unread} messages left out]"] if section.unread else []
     omitted = field["omitted"] - max(0, len(section.uncovered) - _RAW_HANDLES)
     spoken = [(index, item) for index, item in enumerate(said) if item.role != "tool"]
     steps = _message_steps(said)
@@ -1504,19 +1511,19 @@ def _fit_messages(result, field, section, calendar, limit):
         cuts = dict(steps[:count])
         if sum(min(item.chars, cuts.get(index, 0)) for index, item in spoken) > limit:
             return False
-        left_out = sum(index not in cuts for index, _ in spoken)
+        left_out = section.unread + sum(index not in cuts for index, _ in spoken)
         shortened = sum(item.chars > cuts.get(index, item.chars) for index, item in spoken)
         field.update(before, messages=unread + _message_lines(said, cuts, calendar))
         if not proof:
             field.update(messages_left_out=left_out, omitted=omitted + left_out)
         field["messages_shortened"] = shortened
-        if count == len(steps) and not shortened and not proof:
+        if count == len(steps) and not shortened and not proof and not section.unread:
             field["uncovered"] = {key: value for key, value in before["uncovered"].items()
                                   if key not in {"reason", "load_rest", "load_rest_more_sessions"}}
         return len(_encode_recent(result)) <= limit
 
     if write(len(steps)):
-        return not field["messages_shortened"]
+        return not field["messages_shortened"] and not section.unread
     low, high = 0, len(steps) - 1
     while low < high:
         middle = (low + high + 1) // 2

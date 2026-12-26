@@ -443,6 +443,19 @@ def test_what_does_not_fit_is_named_with_its_day_and_the_call(world):
     assert follow(world.engine, monday["uncovered"])[0] >= set(late)
 
 
+def test_of_very_many_messages_the_late_ones_are_read_first(world, monkeypatch):
+    monkeypatch.setattr(recent, "_MOST_WORDS", 3)
+    world.leaf(world.say(MONDAY + NINE, "Approved."), text="Approved.")
+    world.build(MONDAY)
+    late = world.say(MONDAY + timedelta(days=1, hours=1), "Withdrawn.", SENT)
+    loose = [world.say(MONDAY + timedelta(hours=10, minutes=n), f"Note {n}.") for n in range(5)]
+    monday, = world.parts(MONDAY)
+    assert monday["messages"] == ["[3 messages left out]", "2026-07-06 (UTC)", f"#{loose[3]} 10:03 user: Note 3.",
+                                  f"#{loose[4]} 10:04 user: Note 4.", f"#{late} 23:50 user: Withdrawn."]
+    assert monday["messages_left_out"] == monday["omitted"] == 3 and monday["uncovered"]["count"] == 6
+    assert follow(world.engine, monday["uncovered"])[0] >= {late, *loose}
+
+
 def test_a_wrong_text_never_returns_when_the_room_runs_out(world, monkeypatch):
     crossing(world)
     world.leaf(world.say(WEDNESDAY + NINE, "Make it six.", SENT), world.say(WEDNESDAY + NINE, "It is warm."), text="Six and warm.")

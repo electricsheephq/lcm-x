@@ -1741,7 +1741,7 @@ def run_rollup_maintenance(
         # A day that ``lcm_recent`` was asked for is written anew if its text holds another day's words.
         _seed_closed_periods(connection, store, scope, seed, now, within_budget, **options, wrong=(
             lambda row: day_text_messages(connection, config, scope, row["period_start"], row["rollup_id"],
-                                          row["source_fingerprint"], calendar, cap) is None) if first else None)
+                                          row["source_fingerprint"], calendar) is None) if first else None)
         coverage = None
         if turn_key is not None and within_budget():
             lookback = getattr(config, "rollup_lookback_days", 90)
