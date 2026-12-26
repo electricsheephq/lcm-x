@@ -139,9 +139,11 @@ If the leaves got that far, it ends without a call. Otherwise, or if none fits,
 it goes on as without the rule and asks the model for a leaf. In both cases it
 stores the merges that are ready. Below the trigger it asks for one of its own
 only if no ready leaf fitted and the summaries take more than twice their
-target; above it, it merges as the ordinary sweep does. When it goes on behind
-ready leaves, the next leaf may be smaller than one chunk, so that both together
-take what the one call would have taken (`_typed_compress_leaves`).
+target; above it, it merges as the ordinary sweep does. What its calls would take
+is chosen by the pass itself before the first ready leaf is used (`typed_calls`).
+Below the ordinary low water, the ready leaves are enough once none of those
+messages is left. If some are, the next call takes at least them, also if they
+are fewer than one chunk.
 
 A compaction can run while the worker waits for the model. What is finished
 then is kept if it still fits (`_still_fits`): a leaf that starts exactly where
