@@ -1,6 +1,6 @@
 # Memory features: how they are made to work together
 
-LCM-X keeps every message of the chats it manages in a database on your machine, the *store*. When a chat gets too long for the agent's view, summaries take the place of its older messages; that is a *compaction*. LCM-X also writes texts for days and weeks, searches by words and by meaning, and tells the agent when to look. Each part has its own tests. This page is about the whole: **does a person who installs LCM-X and changes no setting get a right answer?**
+LCM-X stores the messages of the chats it manages in a database on your machine, the *store*. When a chat gets too long for the agent's view, summaries take the place of its older messages; that is a *compaction*. LCM-X also writes texts for days and weeks, searches by words and by meaning, and tells the agent when to look. Each part has its own tests. This page is about the whole: **does a person who installs LCM-X and changes no setting get a right answer?**
 
 The [roadmap](../ROADMAP.md) says what each release holds and, where one is fixed, its date. This page says in which order the memory features get ready, and which number decides. It was written on 26 December 2026.
 
@@ -33,7 +33,7 @@ What is ready goes first; each line is moved onto the one before it. "Draft" mea
 | 1 | The person's own day in new stores ([#3914](https://github.com/electricsheephq/lcm-x/pull/3914)) | on `main` | done, 26 December |
 | 2 | Small repairs in the answer for a day ([#3952](https://github.com/electricsheephq/lcm-x/pull/3952)): a message that was stored after midnight is named on its own day, a copy of it isn't; a message that Hermes joined to the next one stands there once | on `main` | done, 26 December |
 | 3 | The sentence "ask for that day first" ([#3954](https://github.com/electricsheephq/lcm-x/pull/3954)) | on `main`. It shows only where a store counts in the person's own days | done, 26 December |
-| 4 | When the agent opens a very long old chat, the first page comes in 0.7 instead of 11.6 seconds ([#3959](https://github.com/electricsheephq/lcm-x/pull/3959); a made-up chat of 650,041 messages, the store not yet in memory) | on `main`. Where 2,000 to 4,000 messages of other chats begin with one of LCM-X's own summaries, the first page of a short chat now takes 0.2 to 0.6 seconds longer while the store isn't in memory; the repair is in review ([#3970](https://github.com/electricsheephq/lcm-x/pull/3970)) | done, 26 December; the repair 28 December |
+| 4 | When the agent opens a very long old chat, the first page comes in 0.7 instead of 11.6 seconds ([#3959](https://github.com/electricsheephq/lcm-x/pull/3959); a made-up chat of 650,041 messages, the store not yet in memory) | on `main`, with a repair for short chats in very large stores ([#3970](https://github.com/electricsheephq/lcm-x/pull/3970)) | done, 26 December |
 | 5 | Tool calls are shown where they are read ([#3915](https://github.com/electricsheephq/lcm-x/pull/3915)) | draft, reviewed | 30 December |
 | 6 | 26 features that ship switched off go out | most of them built. None of the changes on this page needs them; that was checked by reading. They go in groups, one after the other | 6 January; the first group 31 December |
 | 7 | A day in one step ([#3932](https://github.com/electricsheephq/lcm-x/pull/3932)) | draft, reviewed | 31 December |
