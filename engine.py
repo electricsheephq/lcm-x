@@ -7367,7 +7367,10 @@ class LCMEngine(
             return 0
         return self.carry_over_new_session_context(old_session_id, new_session_id)
 
+    _tools_asked_for = False  # Hermes asks an agent's engine for its tools only when that agent gets them
+
     def get_tool_schemas(self) -> List[Dict[str, Any]]:
+        self._tools_asked_for = True
         disabled = self._omitted_tool_names()
         schemas = [spec.schema for spec in TOOL_REGISTRY]
         if getattr(getattr(self, "_config", None), "recall_delivery_unit", "hits") == "session":

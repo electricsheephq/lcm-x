@@ -60,3 +60,10 @@ python -m pytest bench/instruments/compaction_probe/ tests/tests_compaction_prob
 python -m pytest bench/instruments/compaction_probe/tests_compaction_probe_b.py \
   -q -p no:xdist -p no:cacheprovider
 ```
+
+## The agent's instructions
+
+The three `drive_hermes*.py` drivers start Hermes with `LCM_RECALL_GUIDANCE=v1`, so that a run can be compared with the
+pilot's earlier ones: since `look` is the product's default, the agent would otherwise be told when to search the store.
+To measure the product as it ships, set `LCM_RECALL_GUIDANCE=look` in the driver's environment. The environment wins over
+`lcm.recall_guidance` in the home's `config.yaml`.

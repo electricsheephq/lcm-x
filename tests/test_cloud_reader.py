@@ -613,7 +613,7 @@ def test_11_unknown_keys_and_inventory(tmp_path, corpus, clients):
         paths.update(key_paths(body))
     # Profile modes run on the source fixture, never by adding a .env to a generation.
     for unit in ('hits', 'session'):
-        for guidance in ('v1', 'v2'):
+        for guidance in ('v1', 'v2', 'look'):
             for strict in ('true', 'false'):
                 (sources[0] / '.env').write_text(
                     'LCM_EMBEDDINGS_ENABLED=false\n'

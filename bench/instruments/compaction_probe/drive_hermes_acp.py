@@ -335,6 +335,7 @@ class StdioJsonRpc:
         child_env = os.environ.copy()
         child_env["HERMES_HOME"] = str(home)
         child_env["LCM_ENABLE_SLASH_COMMAND"] = "true"
+        child_env.setdefault("LCM_RECALL_GUIDANCE", "v1")  # as in the pilot's earlier runs (README, "The agent's instructions")
         child_env["HERMES_ACP_SKIP_CONFIGURED_MCP"] = "1"
         child_env["PYTHONUNBUFFERED"] = "1"
         self.process = subprocess.Popen(
@@ -606,11 +607,13 @@ def build_manifest(
             "HERMES_HOME",
             "LCM_ENABLE_SLASH_COMMAND",
             "HERMES_ACP_SKIP_CONFIGURED_MCP",
+            "LCM_RECALL_GUIDANCE",
         ],
         "env": [
             "HERMES_HOME",
             "LCM_ENABLE_SLASH_COMMAND",
             "HERMES_ACP_SKIP_CONFIGURED_MCP",
+            "LCM_RECALL_GUIDANCE",
         ],
         "input_files": input_files,
         "material_path": input_files["material"]["path"],

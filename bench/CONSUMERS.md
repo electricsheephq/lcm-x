@@ -49,3 +49,15 @@ background preparation on a new tree; it must not masquerade as an OFF run.
 Release-gauntlet instruments, product doctor/readiness behavior and historical
 result artifacts are unchanged by this producer correction. A configuration
 record alone does not certify LOCAL index coverage.
+
+## The paragraph that says when to search (`recall_guidance`)
+
+The product's default is `look` (#1188). It changes one thing: LCM-X's section of the system prompt, which only a running
+Hermes asks for. `look` serves the same tool descriptions and recall answers as `v1`.
+
+| Consumer | Decision |
+| --- | --- |
+| `bench/instruments/compaction_probe/drive_hermes.py`, `drive_hermes_acp.py`, `drive_hermes_oneshot.py` | Pin `v1` unless the environment sets another value: a real model answers in a real Hermes, and the runs are compared with the earlier pilot's. |
+| Reliability `run_matrix.py`, `process_cell.py` and `dependency_probe.py`; gate kit `drive.py`; D5 clone `gateway.py` | Follow the measured tree's default: they judge the product as it ships against fixed bars, in a real Hermes. The paragraph adds about 350 tokens to each prompt there. |
+| Memory experiment `prompt.py` | Builds its own prompt from the product's note, without the paragraph: it stands for `v1`. |
+| FMP, LongMemEval, the QA harness bridge, Track S, history, quick, busy-bar, rollup and local catch-up cards | No Hermes prompt: the default changes only the recorded configuration. |

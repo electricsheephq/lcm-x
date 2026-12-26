@@ -349,8 +349,8 @@ def build_manifest(
         "results": str(results),
         "argv": ["hermes", "-z", "<TEXT>"],
         "continue_argv": ["hermes", "-z", "<TEXT>", "--continue"],
-        "env_names": ["HERMES_HOME", "LCM_ENABLE_SLASH_COMMAND"],
-        "env": ["HERMES_HOME", "LCM_ENABLE_SLASH_COMMAND"],
+        "env_names": ["HERMES_HOME", "LCM_ENABLE_SLASH_COMMAND", "LCM_RECALL_GUIDANCE"],
+        "env": ["HERMES_HOME", "LCM_ENABLE_SLASH_COMMAND", "LCM_RECALL_GUIDANCE"],
         "input_files": input_files,
         "material_path": input_files["material"]["path"] if input_files["material"] else None,
         "material_sha256": input_files["material"]["sha256"] if input_files["material"] else None,
@@ -490,6 +490,7 @@ def run(args: argparse.Namespace) -> int:
     child_env = os.environ.copy()
     child_env["HERMES_HOME"] = str(hermes_home.resolve())
     child_env["LCM_ENABLE_SLASH_COMMAND"] = "true"
+    child_env.setdefault("LCM_RECALL_GUIDANCE", "v1")  # as in the pilot's earlier runs (README, "The agent's instructions")
 
     probe_ordinal = 0
     for turn_index, (kind, row) in enumerate(plan_rows, 1):

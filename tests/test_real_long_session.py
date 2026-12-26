@@ -13,6 +13,9 @@ import pytest
 from tests.real_long_session_probe import assert_ordered_tail, assert_restored_history, canonical
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+# The restart belongs right behind a compaction; the large files of turn 200 bring one. Further on, the first turn after the
+# restart brings one of its own, because Hermes then goes by its own estimate, and the first request can't hold the whole chat.
+RESTART_AFTER = 200
 
 
 def _hermes_python() -> tuple[str, str] | None:
@@ -61,7 +64,7 @@ def test_real_long_session(tmp_path: Path) -> None:
            "LCM_LARGE_OUTPUT_EXTERNALIZATION_PATH": str(home / "lcm_externalized"),
            "FASTEMBED_CACHE_PATH": str(tmp_path / "empty-cache")}
     phases = []
-    for first, last in ((1, 150), (151, 300)):
+    for first, last in ((1, RESTART_AFTER), (RESTART_AFTER + 1, 300)):
         completed = subprocess.run([python, str(REPO_ROOT / "tests/real_long_session_probe.py"),
                                     str(first), str(last), str(evidence)],
                                    cwd=src or None, env=env, capture_output=True, text=True, timeout=175)

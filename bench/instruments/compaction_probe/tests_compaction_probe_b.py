@@ -536,10 +536,12 @@ def test_driver_pins_child_home_uses_probe_ordinal_and_aborts_failed_boot(tmp_pa
     _FakeSession.boot_ready = True
     _FakeSession.answer = ("", True)
     monkeypatch.setattr(drive_hermes, "PtySession", _FakeSession)
+    monkeypatch.delenv("LCM_RECALL_GUIDANCE", raising=False)
     args, home = _driver_args(tmp_path, material=material, probes=probes)
     assert drive_hermes.main(args) == 0
     session = _FakeSession.instances[-1]
     assert session.child_env["HERMES_HOME"] == str(home.resolve())
+    assert session.child_env["LCM_RECALL_GUIDANCE"] == "v1"
     assert session.sent[:4] == ["material", "/lcm status", "p1", "p2"]
     results = tmp_path / "results.jsonl"
     rows = [json.loads(line) for line in results.read_text(encoding="utf-8").splitlines()]
