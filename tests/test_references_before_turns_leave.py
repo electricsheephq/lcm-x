@@ -291,6 +291,48 @@ def test_a_forced_compaction_after_a_refused_request_fits_under_it(chat, rows):
     assert chat.after - OVERHEAD <= LIMIT and chat.after < chat.size
 
 
+def test_a_shortening_that_saves_nothing_is_references_alone(tmp_path, monkeypatch):
+    """A small window and one long turn of short steps. The ordinary fit takes the lighter list, finds no row to shorten,
+    and would hand it back: over the threshold, and without a commit proof."""
+    monkeypatch.setitem(globals(), "THRESHOLD", 12_288)
+    monkeypatch.setitem(globals(), "WINDOW", 16_384)
+    monkeypatch.setitem(globals(), "OVERHEAD", 8_000)
+    chat = Chat(tmp_path)
+    rows = long_turn(2_100, *[90] * 58)
+    lighter = chat.engine._survival_measure(chat.engine._stub_large_tool_results_for_active_replay(rows)) + OVERHEAD
+    out = chat.compact(rows)
+    assert THRESHOLD < WINDOW * 0.85 < lighter < chat.size, (chat.size, lighter)
+    assert not references(out) or chat.after < THRESHOLD
+
+
+def test_a_covered_turn_leaves_before_references_stand_alone(chat):
+    """Over the threshold, but not over the window: only turns that a summary covers may leave. One can, and then there is
+    room again; references alone would leave 500 tokens."""
+    from hermes_lcm.dag import SummaryNode
+    engine = chat.engine
+    covered = [{"role": "user", "content": "question of the start", "timestamp": 1_789_000_000.0},
+               {"role": "assistant", "content": words("answer", 6_000), "timestamp": 1_789_000_001.0}]
+    rows = [*covered, *turns(6_600, *[1_900] * 37)]
+    engine.ingest(rows)
+    ids = engine._get_store_id_map_for_messages(rows)
+    engine._dag.add_node(SummaryNode(session_id="S", depth=0, summary="The start.\nExpand for details about: the start",
+                                     token_count=20, source_token_count=6_000, source_type="messages", created_at=1.0,
+                                     source_ids=[ids[id(row)] for row in covered]))
+    size = engine._survival_measure(rows) + OVERHEAD
+    lighter = engine._survival_measure(engine._stub_large_tool_results_for_active_replay(rows))
+    assert THRESHOLD < size < WINDOW * 0.85 and LIMIT < lighter < THRESHOLD - OVERHEAD, (size, lighter)
+    out = engine._survival_fit(rows, rows, size, **engine._survival_fit_args(rows, size, "noop", False, automatic=True))
+    assert references(out) == ["call-0"] and contents(out)[0] == ("user", "question 0")
+    assert engine._survival_measure(out) <= LIMIT and engine._last_survival_fit["uncovered_rows"] == 0
+
+
+def test_no_uncovered_turn_leaves_while_the_chat_is_under_the_window(chat):
+    rows = turns(8_000, *[1_900] * 39)
+    out = chat.compact(rows)
+    assert THRESHOLD < chat.size < WINDOW * 0.85 and LIMIT < chat.after - OVERHEAD
+    assert references(out) == ["call-0"] and questions(out) == questions(rows)
+
+
 @pytest.mark.parametrize("case", ["recovery", "exception", "error", "skipped-row"])
 def test_where_the_list_itself_is_in_doubt_it_is_cut_as_before(chat, today, monkeypatch, case):
     """After the provider's own "too long" error, after an exception in the compaction or a summary that could not be

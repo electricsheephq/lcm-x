@@ -2226,11 +2226,13 @@ below the threshold never take this exit; when the cuts miss the target the
 compaction runs as before.
 
 When the summary then fails and the list is over the limit of the survival fit, the fit takes the aged-tier stubs before
-it drops any message. If they are enough, or if no whole turn can leave and the list is under the threshold, nothing is
-dropped; otherwise the drop starts from the list with the stubs. Stubs alone are never returned while the list is still at
-or over the threshold, nor when they save 5 % or less, which Hermes would call no progress. `last_survival_fit` in
-`lcm_status` then shows `dropped_rows: 0` and the number of `references`. A recovery attempt after the provider's own
-"too long" error, and a compaction that failed with an exception, fit the list as before.
+it drops any message. If they bring the list under that limit, nothing is dropped. Otherwise the drop starts from the
+list with the stubs; when the list is under the model window, only turns that a summary covers may leave, as before. If
+nothing can leave, the stubs alone are returned when the list is then under the threshold and more than 5 % smaller
+(Hermes calls less no progress); if not, the fit works on the list without the stubs. `last_survival_fit` in `lcm_status`
+shows `dropped_rows: 0` and the number of `references` when stubs alone were returned. A recovery attempt after the
+provider's own "too long" error, a compaction that failed with an exception and a summary that could not be saved fit the
+list as before.
 
 A published retained-occurrence escape logs one WARNING per pass naming the stored rows and the host/store order mismatch (#1162). The stop line adds `escaped=store_id:<id>,role:<role>,kind:<shown|mapped>,n:<count>` for published escapes only. The host copies stay live and the source rows stay stored; a failed summary emits neither this WARNING nor the token.
 
