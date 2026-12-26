@@ -32,7 +32,8 @@ from .ingest_persisted import _is_hermes_persisted_output_marker, recover_hermes
 from .message_analysis import _tool_call_id
 from .message_content import normalize_content_value
 from .reconcile import (
-    _HERMES_PRUNED_TOOL_PLACEHOLDER, _OOB_MESSAGE_BLOCK_RE, _PRESERVED_TODO_CONTEXT_PREFIX, _todo_annotation_span,
+    _HERMES_PRUNED_TOOL_PLACEHOLDER, _OOB_MESSAGE_BLOCK_RE, _PRESERVED_OBJECTIVE_CONTEXT_PREFIX,
+    _PRESERVED_TODO_CONTEXT_PREFIX, _todo_annotation_span,
 )
 from .reconcile import _EXTERNALIZED_PLACEHOLDER_PREFIX
 from .reconcile import _has_lossy_redacted_identity as _lossy_identity
@@ -526,6 +527,13 @@ class HostUidShadowMixin:
         text, joined = message.get("content"), message.get("_absorbed_message_uids") or ()
         if message.get("role") != "user" or not isinstance(text, str):
             return False
+        if text.startswith(front := _PRESERVED_OBJECTIVE_CONTEXT_PREFIX + "\n"):  # the preserved task, then our summary
+            for header in self._LCM_SUMMARY_PART_HEADER_RE.finditer(text, len(front) + 7):
+                task = {"role": "user", "content": text[len(front):header.start() - 7]}
+                if (text.startswith("\n\n---\n\n", header.start() - 7)
+                        and self._matches_stored_objective_source(task, self._store_complete_frontier())):
+                    text = text[header.start():]
+                    break
         end, nodes = self._verified_lcm_summary_prefix(text)
         if end is None or len(set(nodes)) != len(nodes):
             return False

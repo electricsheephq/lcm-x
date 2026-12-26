@@ -15,6 +15,7 @@ import pytest
 
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
+from hermes_lcm.reconcile import _PRESERVED_OBJECTIVE_CONTEXT_PREFIX as TASK
 from hermes_lcm.tokens import count_messages_tokens
 from tests.test_host_uid_shadow import _state_db
 from tests.test_issue_1674_known_ids import (  # noqa: F401 (fixtures)
@@ -271,12 +272,67 @@ def test_the_other_modes(cut, monkeypatch, mode):
     assert head["content"] in [row[1] for row in start(cut, head)]
 
 
+# ---- the preserved task in front of our summary
+
+def with_task(task, block, *messages):
+    """What LCM-X writes when the part it keeps holds no message of the person: a request, then the summary."""
+    head = joined(block, *messages)
+    return {**head, "content": f"{TASK}\n{task}\n\n---\n\n{head['content']}"}
+
+
+def covered_question(chat):
+    with opened(chat.path) as engine:
+        return next(content for role, content, _, sid in stored(engine)
+                    if role == "user" and sid <= engine._store_complete_frontier())
+
+
+@pytest.mark.parametrize("behind", ["alone", "message"])
+def test_a_task_that_a_summary_covers_in_front_of_our_summary(cut, behind):
+    """LCM-X joins no message to such a block, Hermes does: a cut can leave it right before a message of the person."""
+    head = with_task(covered_question(cut), cut.block, *([cut.question] if behind == "message" else []))
+    assert start(cut, head) == []
+
+
+@pytest.mark.parametrize("task", [
+    lambda text: text[:-1], lambda text: text.replace("amber", "Amber", 1), lambda text: text + " ", lambda text: "\n" + text,
+    lambda text: text[:40] + "...", lambda text: text + "\n\n---\n\nand a word more", lambda text: "", lambda text: f"{TASK}\n{text}"],
+    ids=range(8))
+def test_a_task_that_is_not_stored_like_this_is_stored(cut, task):
+    head = with_task(task(covered_question(cut)), cut.block)
+    assert start(cut, head) == keys([head])
+
+
+def test_a_task_that_no_summary_covers_yet_is_stored(cut):
+    head = with_task(cut.question["content"], cut.block)
+    assert start(cut, head) == keys([head])
+
+
+def test_a_task_that_was_said_twice_is_stored(cut):
+    task = covered_question(cut)
+    with opened(cut.path) as engine, engine._store.connection as db:
+        other = next(sid for role, content, _, sid in stored(engine) if role == "user" and content != task)
+        assert other <= engine._store_complete_frontier()
+        db.execute("UPDATE messages SET content = ? WHERE store_id = ?", (task, other))
+    head = with_task(task, cut.block)
+    assert start(cut, head) == keys([head])
+
+
+@pytest.mark.parametrize("paste", ["heading", "whole-block", "behind-ours"])
+def test_a_person_who_pastes_our_heading_is_stored(cut, paste):
+    task = covered_question(cut)
+    said = cut.row("paste", "user", f"{TASK}\n{task}" if paste == "heading" else with_task(task, cut.block)["content"])
+    head = joined(cut.block, said) if paste == "behind-ours" else said
+    assert start(cut, head) == keys([head])
+
+
 # ---- the chat goes on
 
+@pytest.mark.parametrize("front", [False, True], ids=["summary", "task-and-summary"])
 @pytest.mark.parametrize("starts", ["each-turn", "once"])
-def test_later_compactions_pass_it_and_cover_the_message_once(cut, starts):
+def test_later_compactions_pass_it_and_cover_the_message_once(cut, starts, front):
     chat, config = cut, dict(fresh_tail_count=4, leaf_chunk_tokens=200)
-    rows, said = [joined(chat.block, chat.question), *loaded(chat.rest)], [chat.question, *chat.rest]
+    head = with_task(covered_question(chat), chat.block, chat.question) if front else joined(chat.block, chat.question)
+    rows, said = [head, *loaded(chat.rest)], [chat.question, *chat.rest]
     engine_of, held = None, None
     for number in range(6):
         turn = chat.turn(f"later-{number}")
@@ -428,3 +484,22 @@ def test_the_joined_message_of_a_parent_session_is_stored_in_the_child(tmp_path,
     text = next(content for _, content in host.said if head["content"].endswith(content))
     assert uid not in {row["message_uid"] for row in host.chat[1:]}
     assert [content for _, content, *_ in stored(host.engine) if text in content] == [head["content"]]
+
+
+def test_a_restart_in_a_long_run_of_tools(tmp_path, monkeypatch, default_mode):  # noqa: F811
+    """The part that LCM-X keeps holds no message of the person, so it puts the request in front of its summary."""
+    host = Hermes(tmp_path, monkeypatch, 60)
+
+    def cut():
+        if any(row["content"].startswith(TASK) and "Summary (d" in row["content"] for row in host.chat):
+            host.away = "gone"
+        assert len(host.said) < 1_000
+        return host.cuts
+
+    host.turn(tools=cut)
+    assert host.chat[0]["content"].startswith(TASK)
+    host.restart()
+    host.turn()
+    texts = [(role, content) for role, content, *_ in stored(host.engine)]
+    assert [text[:40] for _, text in set(texts) - set(host.said)] == []
+    assert sorted(texts) == sorted(host.said)
