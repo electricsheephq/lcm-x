@@ -748,9 +748,7 @@ def _text_messages(conn, config, scope, day, rollup_id, mark, calendar):
     first = mark.removeprefix(CATCHUP_FINGERPRINT_PREFIX).startswith("first:")
     if not (first or config.rollup_from_first_level):  # Made of whole summaries, and this store builds no other.
         return sources.covered_ids.union(sources.other_source_ids, (pair[0] for pair in sources.mixed))
-    if first and not sources.crossing and mark.count(":") == 1 + mark.startswith(CATCHUP_FINGERPRINT_PREFIX):
-        return sources.covered_ids
-    held = day_text_messages(conn, config, scope, calendar.day(day.start), rollup_id, mark, calendar)
+    held = day_text_messages(conn, config, scope, calendar.day(day.start), rollup_id, mark, calendar, sources.leaves)
     return held if held is not None or config.rollup_from_first_level else frozenset()
 
 

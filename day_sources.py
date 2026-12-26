@@ -40,7 +40,8 @@ class DaySources:
     other_source_ids: frozenset[int] = frozenset()
     # The day's messages, and when they were stored, in summaries that also hold the other ones.
     mixed: tuple[tuple[int, float], ...] = ()
-    crossing: bool = False  # Some summary of this time holds others, also if none of its messages is the day's.
+    # The first-level summaries with messages of the day; with their ids where the summary holds others, too.
+    leaves: tuple[tuple[int, tuple[int, ...]], ...] = ()
     strays: frozenset[int] = frozenset()  # Those with a message from outside ``span``, or of another day than it was stored.
 
 
@@ -357,12 +358,12 @@ def _split_sources(nodes, roots, selected, result, times, in_day, start, end, sp
         if not outside(messages - in_day, *(span if wide else (start, end))):
             whole.add(node_id)
             covered |= messages
-    leaves = [set(node.source_ids or ()) for node in nodes.values() if node.source_type == "messages"]
-    stored = {source for source, (at, _) in times.items() if start <= at < end}
+    leaves = ((node.node_id, node.source_ids) for node in nodes.values() if node.source_type == "messages")
     moved = {source for source, (at, moment) in times.items() if at != moment}
     return whole, covered, dict(
         other_source_ids=frozenset(others), mixed=tuple((source, times[source][0]) for source in mixed),
-        crossing=any(ids & stored and not ids <= in_day for ids in leaves),
+        leaves=tuple((leaf, () if in_day.issuperset(ids) else tuple(sorted(in_day.intersection(ids))))
+                     for leaf, ids in leaves if ids and not in_day.isdisjoint(ids)),
         strays=frozenset(root for root in roots if (ids := held(root)) & moved or outside(ids, *span)))
 
 

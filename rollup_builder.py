@@ -689,27 +689,33 @@ def _first_day_input(connection, config, scope, day, cap, calendar):
 
 def _mark(fingerprint, sources, nodes):
     """The fingerprint of a day's text; it also names the messages taken from summaries that hold other days' as well."""
-    own = [[node, own] for node, *_, own in sources if own and node in nodes]
+    own = sorted([node, list(own)] for node, *_, own in sources if own and node in nodes)
     return f"{fingerprint}:{_stable_hash(own)[:16]}" if own else fingerprint
 
 
-def day_text_messages(connection, config, scope, day, rollup_id, mark, calendar, cap=_FRONTIER_TOTAL_LIMIT):
+def day_text_messages(connection, config, scope, day, rollup_id, mark, calendar, leaves=()):
     """The day's messages that its stored text took from summaries with other days; None if it holds another day's words.
 
-    Older versions put such summaries in whole or left no mark, and a time of sending can be filled in later.
+    Older versions put such summaries in whole or left no mark, and a time of sending can be filled in later. ``leaves``
+    are the reader's (``DaySources``). Only if the text doesn't fit them, it is read as a build would read it.
     """
+    nodes = {node for node, in connection.execute(
+        "SELECT node_id FROM lcm_rollup_sources WHERE rollup_id = ?", (rollup_id,))}
+    mark = (mark or "").removeprefix(CATCHUP_FINGERPRINT_PREFIX)
+
+    def held(sources):
+        if nodes <= {source[0] for source in sources} and _mark(":".join(mark.split(":")[:2]), sources, nodes) == mark:
+            return frozenset(message for node, *_, own in sources if node in nodes for message in own)
+
+    if leaves and (messages := held(leaves)) is not None:
+        return messages
     try:
-        sources = _first_day_sources(connection, config, scope, day, cap, calendar=calendar)
+        sources = _first_day_sources(connection, config, scope, day, _FRONTIER_TOTAL_LIMIT, calendar=calendar)
     except OverflowError:
         sources = None
     if sources is None:
         return frozenset()  # Nothing can be proved, and no build would bring another text.
-    nodes = {node for node, in connection.execute(
-        "SELECT node_id FROM lcm_rollup_sources WHERE rollup_id = ?", (rollup_id,))}
-    mark = (mark or "").removeprefix(CATCHUP_FINGERPRINT_PREFIX)
-    if not nodes <= {source[0] for source in sources} or _mark(":".join(mark.split(":")[:2]), sources, nodes) != mark:
-        return None
-    return frozenset(message for node, *_, own in sources if node in nodes for message in own)
+    return held(sources)
 
 
 def _own_day_text(dag, config, scope, sources, hermes_home, limit):
