@@ -17,6 +17,7 @@ import re
 import secrets
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Callable, Optional
@@ -126,6 +127,7 @@ class ForegroundEstimates:
 
     merge_wall = 0.0  # #3450: of the last merge before a leaf on a slow route
     merges_waiting: dict[str, int] | None = None  # #3450: per conversation, the passes a merge has left to leaves
+    route: tuple | None = None  # the store and the summary model that these times belong to (``kept_estimates``)
 
     def __init__(self):
         self.calls: dict[str, list[float]] = {}
@@ -146,6 +148,38 @@ class ForegroundEstimates:
         """max(5 s, p90 of the last finalize walls), at most 20 s."""
         return min(20.0, max(5.0, _p90(self.finalize, 0.0)))
 
+    def copy(self) -> ForegroundEstimates:
+        """The same numbers, which go their own way from here on."""
+        new = ForegroundEstimates()
+        vars(new).update(vars(self), calls=dict(self.calls), finalize=list(self.finalize), leaf_seconds_per_token={
+            route: list(rates) for route, rates in dict(self.leaf_seconds_per_token).items()})
+        if self.merges_waiting is not None:
+            new.merges_waiting = dict(self.merges_waiting)
+        return new
+
+
+# Hermes lets the agent of an idle chat go after an hour, and its next message gets a new engine. An engine that starts
+# without the pace of a slow model spends its first pass on a merge that can't finish; with an hour between the messages
+# that was every pass. So the process keeps the estimates of each chat, and its next engine goes on with them.
+_ESTIMATES_KEPT = 256
+_kept_estimates: OrderedDict[tuple, ForegroundEstimates] = OrderedDict()
+_kept_estimates_lock = threading.Lock()
+
+
+def kept_estimates(chat: str, route: tuple, own: ForegroundEstimates) -> ForegroundEstimates:
+    """The estimates of ``chat`` on ``route``: those that an engine left here, else the engine's ``own``. When those
+    belong to another chat already, this one starts with a copy; when they belong to another route, with nothing."""
+    with _kept_estimates_lock:
+        found = _kept_estimates.get((chat, route))
+        if found is None:
+            found = own if own.route is None else own.copy() if own.route == route else ForegroundEstimates()
+            found.route = route
+        _kept_estimates[chat, route] = found
+        _kept_estimates.move_to_end((chat, route))
+        while len(_kept_estimates) > _ESTIMATES_KEPT:
+            _kept_estimates.popitem(last=False)
+        return found
+
 
 class ForegroundBudget:
     """#605: one clock per foreground compress(), started at its entry.
@@ -156,6 +190,7 @@ class ForegroundBudget:
 
     catchup_open = catchup_ended = False
     summary_reply_rejected = False
+    first_leaf_owed = False  # #2955: merges ran first; the pass still has to store a leaf
 
     def __init__(self, *, soft: float, hard: float, configured_timeout: float, estimates: ForegroundEstimates,
                  host_hard: float = float("inf")):
@@ -224,6 +259,8 @@ class ForegroundBudget:
             if estimate <= catchup_timeout:
                 return catchup_timeout, refusal
         if refusal == "soft_target_reached":
+            if self.first_leaf_owed:
+                return usable_left, ""
             raise self.stop("foreground soft target reached", reason="soft_target_reached")
         raise self.stop()
 
@@ -898,6 +935,11 @@ def _log_summary_error(error: Exception, *, text: str | None = None) -> None:
     log("LLM summarization failed: %s", error if text is None else text)
 
 
+def _named_route(name: str, route: dict | None) -> str:
+    """#3390: ``name`` as configured, plus the provider and model the host reported for the call, if it did."""
+    return f"{name}, route={route.get('provider')}/{route.get('model')}" if route else name
+
+
 def _call_llm_for_summary(prompt: str, max_tokens: int,
                            model: str = "", timeout: float | None = None,
                            reasoning_effort: str = "") -> Optional[str]:
@@ -936,13 +978,14 @@ def _call_llm_for_summary(prompt: str, max_tokens: int,
             content = str(content) if content else ""
         if not content.strip():
             _summary_call.fault = "empty_reply"
-            logger.warning("LCM summary discarded empty output (model=%s); escalating", model or "<default>")
+            logger.warning("LCM summary discarded empty output (model=%s); escalating",
+                           _named_route(model or "<default>", route_info))
         sanitized = _sanitize_reasoning_summary(content)
         if content.strip() and not sanitized:
             _summary_call.fault = "reasoning_only"
             logger.warning(
                 "LCM summary discarded reasoning-only output (model=%s); escalating",
-                model or "<default>",
+                _named_route(model or "<default>", route_info),
             )
         removed_codes = 0
         if stamp_code:
@@ -952,12 +995,14 @@ def _call_llm_for_summary(prompt: str, max_tokens: int,
         validated, failed_check, tolerated = _check_summary_contract(sanitized, contract_nonce, max_tokens, source, faults)
         if sanitized and contract_nonce and not validated:
             _summary_call.contract = failed_check
-            _summary_call.fault = faults[0]
+            cut = finish_reason == "length"  # #3752: the cut explains the missing end; the parser's fault stays beside it
+            _summary_call.fault = "cut_at_limit" if cut else faults[0]
             logger.warning(
                 "LCM summary discarded output that violated the integrity contract "
-                "(model=%s, check=%s, fault=%s, reply_tokens=%d%s); escalating",
-                model or "<default>", failed_check, _summary_call.fault, count_tokens(sanitized),
-                ", finish=length" if finish_reason == "length" else "",
+                "(model=%s, check=%s, fault=%s%s, reply_tokens=%d%s); escalating",
+                _named_route(model or "<default>", route_info), failed_check, _summary_call.fault,
+                f", parser={faults[0]}" if cut else "",
+                count_tokens(sanitized), ", finish=length" if cut else "",
             )
             logger.info("LCM summary contract shape: check=%s last_line=%s", failed_check, _summary_contract_shape(sanitized))
         elif validated and removed_codes:
@@ -1487,7 +1532,7 @@ def _invoke_summary_llm_routes(
                     f" fault={attempt.fault}" if attempt.fault else ""),
                 "unknown" if source_tokens is None else source_tokens,
                 count_tokens(result) if result else 0,
-                candidate_model or _DEFAULT_ROUTE_KEY,
+                _named_route(candidate_model or _DEFAULT_ROUTE_KEY, route),
             )
         if outcome.kind is SummaryOutcomeKind.CONFIG_ERROR:
             log_error = error if attempt.error_log_text is None else RuntimeError(attempt.error_log_text)
@@ -1766,6 +1811,23 @@ def verbatim_source(text: str, l3_truncate_tokens: int) -> bool:
     return count_tokens(text) <= l3_truncate_tokens
 
 
+_ROLLUP_ROUTE_KEY_PREFIX = "<rollup>:"  # the breaker keys of the day, week and month builds (rollup_builder)
+_LEAST_ASKED_TOKENS = 32
+_LEAST_ASKED_TOKENS_L2 = 16  # _check_summary_contract refuses a shorter body
+
+
+def _asked_summary_tokens(token_budget: int, source_tokens: int, route_key_prefix: str, accept_tokens: int) -> int:
+    """The length a prompt names: ``token_budget``; for a rollup built the older way at most half of its source (#3778).
+
+    There a reply that is not shorter than its source is refused, and no small-source rule helps: it stays unbuilt.
+    Leaves, merges and first-level rollups (``accept_tokens``: a longer reply counts too) keep their target:
+    measured, half of the source costs them facts and hardly saves a reply.
+    """
+    if route_key_prefix != _ROLLUP_ROUTE_KEY_PREFIX or accept_tokens:
+        return token_budget
+    return min(token_budget, max(_LEAST_ASKED_TOKENS, source_tokens // 2))
+
+
 class LargeSummaryInputRejected(RuntimeError):
     """#3081: the larger first input brought no accepted summary. The caller goes on with the normal size."""
 
@@ -1797,6 +1859,7 @@ def summarize_with_escalation(
     prompt_scope: str = "",
     one_try: bool = False,
     attempt_outcomes: list | None = None,
+    accept_tokens: int = 0,
 ) -> tuple[str, int]:
     """Run 3-level escalation. Returns (summary, level_used).
 
@@ -1819,6 +1882,10 @@ def summarize_with_escalation(
     is no circuit failure, and ``provenance["context_length_error"]`` is set so the caller can retry a smaller
     chunk.
     ``attempt_outcomes``, when supplied, collects failed attempts as (level, route key, outcome name).
+    ``accept_tokens`` (first-level rollups) also accepts a result that is not shorter than its source, up to this
+    size, unless it is the source word for word. An echo with the closing line a summary needs is accepted.
+    Without it the prompts of a rollup name at most half of ``source_tokens`` (#3778). The output limits follow
+    ``token_budget`` alone, so asking for less never cuts a reply sooner.
     """
     verbatim_small_source = verbatim_small_source and not one_try
     prompt_text = text
@@ -1834,8 +1901,14 @@ def summarize_with_escalation(
         prompt_version = 1
     context_kwargs = {"policy_context": policy_context} if policy_context else {}
     rollup_kwargs = {"prompt_scope": "rollup"} if prompt_version in (4, 5) and prompt_scope == "rollup" else {}
+    asked = _asked_summary_tokens(token_budget, source_tokens, route_key_prefix, accept_tokens)
+
+    def accepts(result):
+        size = count_tokens(result)
+        return size < source_tokens or size <= accept_tokens and result.split() != text.split()
+
     # Level 1: detailed summary
-    l1_prompt = _build_l1_prompt(prompt_text, token_budget, depth,
+    l1_prompt = _build_l1_prompt(prompt_text, asked, depth,
                                  focus_topic=focus_topic,
                                  custom_instructions=custom_instructions,
                                  prompt_version=prompt_version, **context_kwargs, **rollup_kwargs)
@@ -1848,7 +1921,7 @@ def summarize_with_escalation(
         reasoning_effort=reasoning_effort,
         circuit_breaker=circuit_breaker,
         spend_guard=spend_guard,
-        accepts_result=lambda result: count_tokens(result) < source_tokens,
+        accepts_result=accepts,
         source_tokens=source_tokens,
         provenance=provenance,
         deadline=deadline,
@@ -1871,7 +1944,9 @@ def summarize_with_escalation(
 
     # Level 2: aggressive bullets at reduced budget
     l2_budget = int(token_budget * l2_budget_ratio)
-    l2_prompt = _build_l2_prompt(prompt_text, l2_budget,
+    # Only a rollup's shortened length can fall under the least one; everywhere else this is l2_budget itself.
+    l2_asked = min(l2_budget, max(_LEAST_ASKED_TOKENS_L2, int(asked * l2_budget_ratio)))
+    l2_prompt = _build_l2_prompt(prompt_text, l2_asked,
                                  focus_topic=focus_topic,
                                  custom_instructions=custom_instructions,
                                  prompt_version=prompt_version, depth=depth, **context_kwargs)
@@ -1884,7 +1959,7 @@ def summarize_with_escalation(
         reasoning_effort=reasoning_effort,
         circuit_breaker=circuit_breaker,
         spend_guard=spend_guard,
-        accepts_result=lambda result: count_tokens(result) < source_tokens,
+        accepts_result=accepts,
         source_tokens=source_tokens,
         provenance=provenance,
         deadline=deadline,

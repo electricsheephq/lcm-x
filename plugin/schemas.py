@@ -5,6 +5,22 @@ _MESSAGE_TIME_BOUNDS_DESCRIPTION = (
     "(not before 2000 and not more than 5 minutes after LCM stored it), else its stored time."
 )
 
+_INCOMPLETE_DESCRIPTION = (
+    " If the answer has `incomplete`, part of the search was cut off: ask once more. "
+    "If it is cut off again, tell the person what was not searched."
+)
+
+SAVED_OUTPUTS_DESCRIPTION = (
+    "Large tool outputs are saved as separate files (externalized payloads): "
+    "a full-text search with session_scope='all' or 'session' looks into them by itself when no message of another chat "
+    "holds all the words; content_scope='externalized' or 'both' asks for them in any scope. `partial` says how many "
+    "of them were searched when time ran out. "
+)
+
+RECALL_SAVED_OUTPUTS_DESCRIPTION = (
+    "It does not search large tool outputs saved as files; lcm_grep(session_scope='all') does. "
+)
+
 LCM_GREP = {
     "name": "lcm_grep",
     "description": (
@@ -14,9 +30,13 @@ LCM_GREP = {
         "over rows already present in lcm.db, including externally backfilled rows that may carry source strings "
         "such as openclaw-lcm:* . In broader scopes only raw-message hits are returned; cross-session summary "
         "node expansion is intentionally deferred. Use lcm_expand(store_id=...) on a cross-session message hit "
-        "to drill into its full content. Set content_scope='externalized' or 'both' to opt into bounded, active-session "
-        "search over recoverable payload sidecars. For Hermes-tracked session history outside the LCM database, use session_search. "
+        "to drill into its full content. "
+        + SAVED_OUTPUTS_DESCRIPTION +
+        "A full-text search of plain words that finds nothing, or only messages you still read and earlier answers of these "
+        "tools, goes on with any of the words and, when no sort is given, with other forms of them (invoices, invoice). "
+        "For Hermes-tracked session history outside the LCM database, use session_search. "
         "For open-ended cross-conversation recall ('have we ever discussed…'), prefer lcm_recall."
+        + _INCOMPLETE_DESCRIPTION
     ),
     "parameters": {
         "type": "object",
@@ -61,11 +81,13 @@ LCM_GREP = {
                 "type": "string",
                 "enum": ["history", "externalized", "both"],
                 "description": (
-                    "Content stores to search. 'history' (default) preserves current raw-message and summary behavior. "
-                    "'externalized' searches only bounded externalized-payload prefixes owned by the active session. "
-                    "'both' searches history and those payloads. Externalized search supports session_scope='current' only."
+                    "Content stores to search. 'history' searches only messages and summaries. "
+                    "'externalized' searches only saved tool outputs (externalized payloads) of the chats in session_scope; "
+                    "with 'current' only those of the active chat, not of its sub-agents (use 'session' with their session_id). "
+                    "'both' searches history and those payloads. Left out, a full_text search with session_scope='all' or 'session' "
+                    "searches the payloads too when no message of another chat holds all the words; "
+                    "any other search without it searches only the history."
                 ),
-                "default": "history",
             },
             "externalized_refs": {
                 "type": "array",
@@ -73,7 +95,7 @@ LCM_GREP = {
                 "maxItems": 256,
                 "description": (
                     "Optional externalized ref filenames to search. Valid only with content_scope='externalized' or 'both'. "
-                    "Every ref must be a regular payload owned by the active session."
+                    "Every ref must be a regular payload of a chat in session_scope (with 'current': of the active chat)."
                 ),
             },
             "session_scope": {
@@ -161,14 +183,19 @@ LCM_RECALL = {
         "recency, and relatedness to the current conversation, each with an expand_hint handle to the "
         "original content: verbatim excerpts get lcm_expand(store_id=...), current-session summary hits get "
         "lcm_expand(node_id=...), and cross-session summary hits get lcm_expand(node_id=..., session_id=...). "
+        "A hit without event_time has stored: the day this message was stored; for imported chats the day it was written. "
+        "For a summary, stored is the day of its last message. "
         "Not for retrieving exact/verbatim text within a known time range — "
-        "use lcm_grep(mode='full_text') for that. Not for full transcripts — after locating the right "
+        "use lcm_grep(mode='full_text') for that. "
+        + RECALL_SAVED_OUTPUTS_DESCRIPTION +
+        "Not for full transcripts — after locating the right "
         "conversation, use lcm_load_session(session_id). Recency and current-conversation preference are soft "
         "ranking boosts, not filters; explicit session exclusions are hard filters. "
         "Optional time_from/time_to are inclusive bounds in Unix seconds (number or numeric string) or "
         "timezone-aware ISO 8601 (Z or offset). Summaries match when their covered span overlaps the window. "
         "Set detail='answer_ready' to apply bounded per-session diversity and hydrate exact "
         "refs into answer-ready evidence windows without running another search."
+        + _INCOMPLETE_DESCRIPTION
     ),
     "parameters": {
         "type": "object",
@@ -938,7 +965,10 @@ LCM_RECENT = {
         "The open day uses summaries and uncovered message handles. Newly composed sections name their "
         "input in source. Carried legacy rollup sections have kind, period_kind and period_start instead. "
         "Coverage reports probe completeness, and ranges identify verified empty days or days without a "
-        "coverage result."
+        "coverage result. When uncovered.load_rest is present, call the named tool with those values, "
+        "and follow next_cursor, to read the rest. "
+        "If the answer has `incomplete`, some days were not read: ask once more, or for fewer days. "
+        "If it is cut off again, tell the person which days are missing."
     ),
     "parameters": {
         "type": "object",
@@ -1381,6 +1411,8 @@ def local_day_schemas(schemas, calendar):
                     "description": bound["description"]
                     + f" A plain YYYY-MM-DD uses the {edge} of that day in {calendar.name}.",
                 }
-            schema = {**schema, "parameters": {**params, "properties": properties}}
+            stored = "the day this message was stored"  # In lcm_recall, also when it delivers whole sessions.
+            schema = {**schema, "description": schema["description"].replace(stored, f"{stored}, in {calendar.name} days"),
+                      "parameters": {**params, "properties": properties}}
         selected.append(schema)
     return selected

@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, TYPE_CHECKING
 
 from .head_copy import _could_be_head_copy, known_head_copy_ids
+from .message_content import normalize_content_value
 
 if TYPE_CHECKING:
     from .engine import LCMEngine
@@ -172,6 +173,40 @@ def _lcm_grep_deadline_error(mode: str, stage: str) -> dict[str, Any]:
         "timeout": True,
         "timeout_stage": stage,
     }
+
+
+# How the ``incomplete`` sentence names each search.
+_SEARCH_NAMES = {
+    "fts": "the search by words",
+    "summary": "the search by meaning over summaries",
+    "chunk": "the search by meaning over messages",
+}
+
+
+def incomplete_sentence(finished: list[str], cut: list[str]) -> str | None:
+    """Say in words which searches finished and which were cut off.
+
+    Every tool whose search can be cut puts this under ``incomplete``, the
+    first key of its answer. ``None`` when nothing was cut. Both lists take the
+    keys of ``_SEARCH_NAMES``; any other text is used as it is.
+    """
+    if not cut:
+        return None
+    if not finished:
+        return "nothing was searched to the end; no result here does not mean there is none. Ask once more."
+    done, missed = (" and ".join(_SEARCH_NAMES.get(name, name) for name in names) for names in (finished, cut))
+    return (f"only {done} finished; {missed} {'were' if len(cut) > 1 else 'was'} cut off. "
+            "A missing result does not mean there is none.")
+
+
+def lead_with_incomplete(payload: dict[str, Any], sentence: str | None) -> dict[str, Any]:
+    """Put ``incomplete`` first; an answer without a cut search stays as it is."""
+    return {"incomplete": sentence, **payload} if sentence else payload
+
+
+def indexed_sentence(reached: int, total: int) -> str:
+    """Say how far the search by meaning reaches while the local index is still being built."""
+    return f"search by meaning covers {reached:,} of {total:,} messages so far"
 
 
 def _shape_message_hit(
@@ -915,6 +950,11 @@ def rrf_fuse(
 _LCM_RECALL_RECENCY_HALF_LIFE_S = 30 * 24 * 3600.0
 _LCM_RECALL_RECENCY_FLOOR = 0.5
 _LCM_RECALL_RRF_K = 60
+# For the model's own lcm_recall when only the word search has hits. Age can halve a score. For the
+# best match that is worth 61 places with 60, more than the 50 hits ranked at the default limit, so any recent
+# hit stood above it. With 16 it is worth 17 places. Smaller values also lift old values of changed facts
+# above their newer ones on long pages.
+_LCM_RECALL_WORDS_ONLY_RRF_K = 16
 # FTS anchor slot (#950): the FTS arm's best message, when fusion pushed it out
 # of the delivered window, takes the slot of the 10th distinct session at most.
 _LCM_RECALL_FTS_ANCHOR_SLOTS = 10
@@ -943,11 +983,14 @@ def _lcm_recall_excerpt_expand_hint(hit: dict[str, Any]) -> str:
 def fuse_candidates(
     arm_hits: dict[str, list[dict[str, Any]]],
     weights: dict[str, float] | None,
+    *,
+    words_only_k: int | None = None,
 ) -> tuple[list[dict[str, Any]], list[str], list[float]]:
     """Fuse recall arms and retain paired spans and alternative representations.
 
     Returns candidates plus the active arm order and aligned weights used by
-    provenance and anchor placement. Input hits are not modified.
+    provenance and anchor placement. Input hits are not modified. ``words_only_k``
+    replaces the RRF constant when the word search is the only arm with hits.
     """
     # -- RRF fusion over the arms that produced hits (order fixes base-hit win) --
     # Per-arm weights down-weight the weak FTS arm so the 3-arm hybrid is never
@@ -958,7 +1001,7 @@ def fuse_candidates(
     arm_weights = [float(configured_arm_weights.get(name, 1.0)) for name in arm_order]
     ordered = rrf_fuse(
         [arm_hits[name] for name in arm_order],
-        k=_LCM_RECALL_RRF_K,
+        k=words_only_k if words_only_k is not None and arm_order == ["fts"] else _LCM_RECALL_RRF_K,
         weights=arm_weights,
     )
 
@@ -1054,6 +1097,76 @@ def apply_prior(
         )
     )
 
+    return ordered
+
+
+def rows_in_window(
+    rows: dict[int, dict[str, Any]], scope_ids: set[str], live_messages: list[dict[str, Any]] | None,
+) -> set[int]:
+    """This chat's stored messages that the model still reads, by ``store_id``.
+
+    A message counts as read only when its stored text stands word for word, from the same speaker, in the list
+    the host sent with the tool call. A row the host dropped or shortened does not count.
+    """
+    live = {(message.get("role"), normalize_content_value(message.get("content")))
+            for message in live_messages or () if isinstance(message, dict)}
+    return {store_id for store_id, row in rows.items()
+            if row.get("content") and row.get("session_id") in scope_ids and (row.get("role"), row["content"]) in live}
+
+
+def window_rows_last(ordered: list[dict[str, Any]], window: set[int]) -> list[dict[str, Any]]:
+    """Put the messages of ``window`` behind every other hit; both groups keep their order, every hit its score."""
+    return sorted(ordered, key=lambda entry: entry["hit"].get("node_id") is None and entry["hit"].get("store_id") in window)
+
+
+def words_then_meaning(
+    words: list[dict[str, Any]], nearest: list[dict[str, Any]], usual: list[dict[str, Any]], limit: int,
+) -> list[dict[str, Any]]:
+    """The order while most of the history has no vector yet: the page of the word search, its last places by meaning.
+
+    A message without a vector can be found by its words only. In the ``usual`` order the messages that both
+    searches found push it off the page, so that half an index finds less than none. ``nearest`` holds the
+    messages in the order of the search by meaning.
+    """
+    kept = limit - limit // 4
+    page = {_hit_identity(entry["hit"]) for entry in words[:kept]}
+    extra = [entry for entry in nearest if _hit_identity(entry["hit"]) not in page][:limit - kept]
+    ordered: dict[Any, dict[str, Any]] = {}
+    for entry in words[:kept] + extra + words[kept:] + nearest + usual:
+        ordered.setdefault(_hit_identity(entry["hit"]), entry)
+    return list(ordered.values())
+
+
+def keep_word_hits(
+    ordered: list[dict[str, Any]], words: list[dict[str, Any]], limit: int, *, anchor: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Put those of ``words`` that the page leaves out on its lowest other places; ``anchor`` stays."""
+    kept = {_hit_identity(entry["hit"]) for entry in words}
+    late = [entry for entry in ordered[limit:] if _hit_identity(entry["hit"]) in kept]
+    if not late:
+        return ordered
+    out = [e for e in ordered[:limit] if e is not anchor and _hit_identity(e["hit"]) not in kept][-len(late):]
+    moved = {id(entry) for entry in late + out}
+    rest = [[e for e in part if id(e) not in moved] for part in (ordered[:limit], ordered[limit:])]
+    return rest[0] + late + out + rest[1]
+
+
+def swap_in_best_summary(ordered, arm_hits, limit):
+    """Let the summary arm's best summary take the place of the lowest other summary in the window.
+
+    Age and the current chat can rank a weaker summary above the one that fits best. Rank-only: scores are
+    untouched. The two summaries change places, so every message keeps its own, also behind the window;
+    without another summary in the window nothing moves.
+    """
+    best = _hit_identity(arm_hits["summary"][0]) if arm_hits.get("summary") else ("message", None)
+    at = next((i for i, entry in enumerate(ordered) if _hit_identity(entry["hit"]) == best), -1)
+    if best[0] != "node" or at < limit:
+        return ordered
+    slot = next((i for i in reversed(range(limit)) if ordered[i]["hit"].get("node_id") is not None), None)
+    if slot is None:
+        return ordered
+    ordered = list(ordered)
+    ordered[slot], ordered[at] = ordered[at], ordered[slot]
     return ordered
 
 

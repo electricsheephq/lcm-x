@@ -195,7 +195,8 @@ def _warn_dropped_env_items(
 
 def _warn_invalid_env(warnings: list[str] | None, key: str, raw: str, value: Any) -> None:
     if warnings is not None and raw.strip():
-        warnings.append(f"invalid env {key}={repr(raw)[:40]} ignored; using {value!r}")
+        using = "the store then decides" if key == "LCM_ROLLUP_FROM_FIRST_LEVEL" else f"using {value!r}"
+        warnings.append(f"invalid env {key}={repr(raw)[:40]} ignored; {using}")
 
 
 def _parse_int_env(key: str, default: int, *, warnings: list[str] | None = None) -> int:
@@ -894,6 +895,17 @@ def hermes_auxiliary_compression_max_concurrency(hermes_home: str = "") -> int |
         return None
 
 
+def hermes_auxiliary_compression_route(hermes_home: str = "") -> tuple[str, ...]:
+    """What the profile's auxiliary.compression says about the model for summaries, "" for what it leaves out."""
+    path = Path(hermes_home) / "config.yaml" if hermes_home else None
+    names = ("provider", "model", "base_url", "reasoning_effort", "extra_body")
+    try:
+        compression = (_load_hermes_config_yaml(path).get("auxiliary") or {}).get("compression") or {}
+        return tuple(str(compression.get(name) or "") for name in names)
+    except Exception:
+        return ("",) * len(names)
+
+
 def _lcm_config_string_with_source(
     env_name: str, yaml_key: str, default: str, *, env: Mapping[str, str] | None = None
 ) -> tuple[str, str]:
@@ -1042,8 +1054,14 @@ def effective_embedding_model(provider: str, configured_model: str) -> str:
     )
 
 
-def companion_enable_command() -> str:
-    """Match install.sh's explicit root/profile target, including profile-shaped homes."""
+LOCAL_EMBEDDINGS_COMPANION = "hermes-lcm-x-local-embeddings"
+# Every printed command installs the companion from this commit. It need not be LCM-X's own commit: the host fetches
+# exactly the one named, and only the companion's folder. tests/test_companion_command.py says when to move it.
+LOCAL_EMBEDDINGS_COMPANION_COMMIT = "5f3848c49456db48bdbf11ed42cace5d9d9823cf"
+
+
+def _companion_target() -> tuple[Path, str]:
+    """The install root and profile a companion command must name, including profile-shaped homes."""
     # A routed chat names its own profile: one gateway can serve several (Hermes too strips and expands the value).
     # Without routing, Hermes' own resolver knows the home in use, a bound profile before the launch variable.
     env = lcm_env()  # a routed chat's view is read-only; the process environment is not
@@ -1052,11 +1070,42 @@ def companion_enable_command() -> str:
     profile = lcm_env_get("HERMES_PROFILE") or "default"
     if home.parent.name == "profiles":
         profile, home = home.name, home.parent.parent
+    return home, profile
+
+
+def companion_enable_command() -> str:
+    """Match install.sh's explicit root/profile target."""
+    home, profile = _companion_target()
     if os.name == "nt":
         ps_home = str(home).replace("'", "''")
         ps_profile = str(profile).replace("'", "''")
-        return f"$env:HERMES_HOME='{ps_home}'; hermes -p '{ps_profile}' plugins enable hermes-lcm-x-local-embeddings"
-    return f"HERMES_HOME={shlex.quote(str(home))} hermes -p {shlex.quote(profile)} plugins enable hermes-lcm-x-local-embeddings"
+        return f"$env:HERMES_HOME='{ps_home}'; hermes -p '{ps_profile}' plugins enable {LOCAL_EMBEDDINGS_COMPANION}"
+    return f"HERMES_HOME={shlex.quote(str(home))} hermes -p {shlex.quote(profile)} plugins enable {LOCAL_EMBEDDINGS_COMPANION}"
+
+
+def companion_command() -> str:
+    """The one command that brings the local-embeddings package to this home, ready to paste.
+
+    Install the companion, or enable the copy that is already there. A home that plain ``hermes`` reaches is not named.
+    """
+    home, profile = _companion_target()
+    profile_home = home if profile == "default" else home / "profiles" / profile
+    enable = companion_enable_command()
+    if os.path.lexists(profile_home / "plugins" / LOCAL_EMBEDDINGS_COMPANION):
+        return enable
+    prefix = enable.removesuffix(f" plugins enable {LOCAL_EMBEDDINGS_COMPANION}")
+    if os.name == "nt":
+        usual = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "hermes"
+    else:
+        usual = Path.home() / ".hermes"
+    if home == usual:
+        try:  # `hermes profile use` leaves a profile that plain `hermes` follows
+            followed = (home / "active_profile").read_text(encoding="utf-8-sig").strip() or "default"
+        except (OSError, UnicodeDecodeError):
+            followed = "default"
+        prefix = "hermes" if profile == followed == "default" else f"hermes -p {profile}"
+    return (f"{prefix} plugins install electricsheephq/lcm-x/companions/{LOCAL_EMBEDDINGS_COMPANION} "
+            f"--ref {LOCAL_EMBEDDINGS_COMPANION_COMMIT} --enable")
 
 
 _ENV_CHOICES = {
@@ -1071,11 +1120,12 @@ _ENV_CHOICES = {
         PREANSWER_EVIDENCE_MODES, str.casefold, "ignored; using 'off'",
     ),
     "embedding_storage_dtype": (EMBEDDING_STORAGE_DTYPES, str.lower, "ignored; using 'float32'"),
+    "survival_fit_notice": (("chat", "log"), str.lower, "ignored; using 'chat'"),
 }
 
 # Deprecation/removal versions shared by the loader and generated reference.
 ENV_FIELD_DEPRECATIONS: dict[str, tuple[str, str]] = {
-    "deferred_maintenance_enabled": ("v0.30.0", "v0.33.0"),
+    "deferred_maintenance_enabled": ("v0.30.0", "v0.36.0"),
 }
 
 
@@ -1184,6 +1234,7 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("summary_model", "LCM_SUMMARY_MODEL", str),
     _EnvFieldSpec("native_recovery", "LCM_NATIVE_RECOVERY", bool),
     _EnvFieldSpec("survival_fit", "LCM_SURVIVAL_FIT", bool),
+    _EnvFieldSpec("survival_fit_notice", "LCM_SURVIVAL_FIT_NOTICE", str),
     _EnvFieldSpec("survival_reserve", "LCM_SURVIVAL_RESERVE", float),
     _EnvFieldSpec("turn_start_defer_ceiling", "LCM_TURN_START_DEFER_CEILING", float),
     _EnvFieldSpec("summary_circuit_breaker_failure_threshold", "LCM_SUMMARY_CIRCUIT_BREAKER_FAILURE_THRESHOLD", int),
@@ -1387,7 +1438,8 @@ class LCMConfig:
     critical_budget_pressure_ratio: float = 0.0
     # Run one bounded synchronous sweep after threshold pressure is reached.
     threshold_full_sweep_enabled: bool = True
-    # Target frontier-summary size after a sweep (0 = one leaf budget, capped at a quarter of the compaction threshold).
+    # Target frontier-summary size after a sweep (0 = one leaf budget, capped at a quarter of the compaction threshold;
+    # less when a large fixed load leaves too little room for it and the fresh tail, #2854).
     summary_prefix_target_tokens: int = 0
     # #605: from compress() entry, after the first stored leaf or condensed node no summariser call starts unless it is expected
     # to end by this many seconds (0 = no soft target; at most the hard bound).
@@ -1815,9 +1867,10 @@ class LCMConfig:
     rollup_builds_per_turn: int = 0
     rollup_lookback_days: int = 90
     summary_coverage_line_legacy: bool = False  # Appended for positional compatibility.
-    rollup_from_first_level: bool = False
-    local_days: bool = False
+    rollup_from_first_level: bool | None = None  # None: on only for a store whose rollup tables this release made
+    local_days: bool | None = None  # None: the days of the store's own zone, where it keeps one
     cover_notes_enabled: bool = False
+    survival_fit_notice: str = "chat"  # #3432: "log" keeps the survival fit's one-time warning out of the chat
 
     @staticmethod
     def _checked_summary_sender_platforms(raw: object, warnings: list[str]) -> str:
@@ -1928,7 +1981,7 @@ class LCMConfig:
             else:
                 config_source_warnings.append("invalid config.yaml lcm.recall_adjacent_reply ignored; expected bool")
 
-        for name, expected in (("recall_guidance", "v1 or v2"), ("recall_session_hints", "bool"),
+        for name, expected in (("recall_guidance", "v1, v2 or look"), ("recall_session_hints", "bool"),
                                ("recall_grep_stemmed", "bool")):
             key = "LCM_" + name.upper()
             raw = env.get(key, "").strip()
@@ -1939,7 +1992,7 @@ class LCMConfig:
                 value = _PARSER_BY_TYPE[bool](key, None)
             if name == "recall_guidance" and isinstance(value, str):
                 value = value.strip().lower()
-            valid = isinstance(value, bool) if expected == "bool" else value in ("v1", "v2")
+            valid = isinstance(value, bool) if expected == "bool" else value in ("v1", "v2", "look")
             setattr(c, name, value if valid else getattr(cls, name))
             if raw or source != "default":
                 _record(name, source if valid else "default", None if valid else
@@ -2251,6 +2304,9 @@ class LCMConfig:
         c.recall_hide_copies = c.recall_hide_copies.strip().lower()
         if c.recall_hide_copies not in ("off", "all"):
             c.recall_hide_copies = "off"
+        c.survival_fit_notice = c.survival_fit_notice.strip().lower()
+        if c.survival_fit_notice not in ("chat", "log"):
+            c.survival_fit_notice = "chat"
         # The environment (applied above) wins; otherwise lcm.recall_summary_event_time.
         raw, source = _lcm_config_string_with_source(
             "LCM_RECALL_SUMMARY_EVENT_TIME", "recall_summary_event_time", "", env=env)

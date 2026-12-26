@@ -35,6 +35,7 @@ ADAPTIVE_RETRIEVAL_VERSION = "adaptive-retrieval-v1"
 MAX_RETRIEVAL_ROUNDS = 3
 MAX_CANDIDATE_REFS = 40
 MAX_SEARCH_LEADS = 24
+MAX_RANGE_LEADS = 8  # Of one answer: later ranges of a session share its plain lead (#3688).
 MAX_CONTEXT_TOKENS = 7_500
 MAX_CONTEXT_CHARS = 40_000
 MAX_REQUIREMENTS = 12
@@ -554,6 +555,7 @@ def _extract_search_leads(
 ) -> list[SearchLead]:
     """Return bounded drill-down handles; leads can never close evidence slots."""
     found: dict[str, SearchLead] = {}
+    ranges = 0
     locator_keys = (
         "node_id",
         "store_id",
@@ -585,6 +587,7 @@ def _extract_search_leads(
         return None
 
     def visit(value: Any) -> None:
+        nonlocal ranges
         if isinstance(value, Mapping):
             lead: dict[str, Any] = {}
             for key in locator_keys + metadata_keys:
@@ -592,6 +595,15 @@ def _extract_search_leads(
                     bounded = bounded_value(value[key])
                     if bounded not in (None, ""):
                         lead[key] = bounded
+            if value.get("tool") == "lcm_load_session" and "session_id" in lead and ranges < MAX_RANGE_LEADS:
+                ranges += 1
+                lead["tool"] = "lcm_load_session"
+                for key in ("time_from", "time_to"):
+                    bound = value.get(key)
+                    if type(bound) in (int, float) and bounded_value(bound) is not None:
+                        lead[key] = bound
+                if isinstance(value.get("partial"), bool):
+                    lead["partial"] = value["partial"]
             expand_args = value.get("expand_args")
             if isinstance(expand_args, Mapping):
                 bounded_args = {

@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import wraps
 from pathlib import Path
-from typing import Any, Callable, Collection, Dict, Iterable, List, Optional
+from typing import Any, Callable, Collection, Dict, Iterable, List, Mapping, Optional
 
 from .db_bootstrap import (
     owned_conversation_clause,
@@ -44,6 +44,7 @@ from .db_bootstrap import (
     run_versioned_migrations,
 )
 from .config import LCMConfig
+from .externalize import extract_externalized_refs
 from .ingest_protection import protect_message_for_ingest, protect_messages_for_ingest
 from .search_query import (
     build_snippet_with_span,
@@ -64,6 +65,7 @@ from .search_query import (
     sanitize_like_query,
     AGE_DECAY_RATE,
     should_apply_directness_rank_adjustment,
+    widen_cyrillic_terms,
 )
 from .message_content import canonical_value, count_surrogates
 from .message_content import normalize_content_value as _normalize_content_value
@@ -81,10 +83,12 @@ from .head_copy import (
     _head_copy_candidate,
     _head_copy_shape_sql,
     exclude_head_copies,
+    head_copies_in_list,
     is_known_head_copy,
     known_head_copy_ids,
 )
 from .tokens import count_message_tokens
+from .tool_registry import TOOL_REGISTRY
 
 logger = logging.getLogger(__name__)
 
@@ -127,6 +131,8 @@ def ledger_digest(salt: bytes, *parts) -> bytes:
 
 
 _MESSAGE_ROLE_BIAS_SQL = "CASE m.role WHEN 'user' THEN 0 WHEN 'assistant' THEN 1 WHEN 'tool' THEN 2 ELSE 1 END"
+_OWN_TOOL_NAMES = frozenset(spec.name for spec in TOOL_REGISTRY)
+_OPENED_OUTPUT = "externalized_ref"  # stands in the first 40 characters of an answer that opens a saved output
 _MESSAGE_TIME_COLUMNS = ("ingested_at", "observed_at", "observed_at_source")
 _MESSAGE_SELECT_COLUMNS = (
     "store_id, session_id, source, role, content, tool_call_id, "
@@ -138,6 +144,29 @@ _UNKNOWN_SOURCE = "unknown"
 _EVENT_TIME_FLOOR = 946684800
 _EVENT_TIME_LATE_TOLERANCE_S = 300
 _EVENT_REFRESH_KEY_PREFIX = "r3a_event_refresh:"
+
+
+def is_own_answer(row: Mapping[str, Any]) -> bool:
+    """Whether ``row`` holds what one of LCM-X's own tools answered: a copy of what it found.
+
+    Hermes stores the tool's name, ``mcp_<server>_<name>`` or ``mcp__<server>__<name>`` when MCP served it.
+    A saved output opened with ``lcm_expand`` is no copy: the store holds its text in no other row."""
+    name = row.get("tool_name") or ""
+    return row.get("role", "tool") == "tool" and (
+        name in _OWN_TOOL_NAMES or name.startswith("mcp_") and any(name[4:].endswith(f"_{own}") for own in _OWN_TOOL_NAMES)
+    ) and _OPENED_OUTPUT not in (row.get("content") or "")[:40]
+
+
+def _own_answer_sql(prefix: str = "") -> str:
+    """``is_own_answer`` in SQL. The role stands before the text in a row, the name behind it: read it for tools only,
+    and the text for own answers only."""
+    name, names = f"{prefix}tool_name", sorted(_OWN_TOOL_NAMES)
+    # Few constants on purpose: with one per tool name, three times in a statement, a search of 350,000 matches took 25 ms more.
+    # The first line decides nearly every row: a search by date evaluates this for each match.
+    return (f"CASE WHEN {prefix}role IS NOT 'tool' OR ifnull(instr({name}, 'lcm_'), 0) = 0 THEN 0 "
+            f"WHEN instr('|{'|'.join(names)}|', '|' || {name} || '|') = 0 AND NOT ({name} GLOB 'mcp_*_lcm_*' AND EXISTS ("
+            f"SELECT 1 FROM json_each('{json.dumps(names)}') own WHERE {name} GLOB 'mcp_*_' || own.value)) THEN 0 "
+            f"ELSE ifnull(instr(substr({prefix}content, 1, 40), '{_OPENED_OUTPUT}'), 0) = 0 END")
 
 
 def _message_event_time_trusted_sql(prefix: str = "") -> str:
@@ -240,26 +269,197 @@ def _matching_names_filter(names: Collection[str] | None, prefix: str) -> tuple[
     return "(" + " OR ".join(clauses) + ")" if clauses else "0", args
 
 
+# JSON1 rounds REALs; tagged round-trip decimals preserve the original bits.
+_PACKED_SEARCH_ROW_SQL = ", ".join(["ordinal"] + [
+    f"CASE WHEN typeof({name})='real' THEN json_object('_real',printf('%!.17g',{name})) ELSE {name} END"
+    for name in [name.strip() for name in _MESSAGE_SELECT_COLUMNS.split(",")] + ["search_rank", "snippet"]
+])
+
+
+def _unpack_search_rows(packed: str) -> list[list[Any]]:
+    decoded = json.loads(packed)
+    decoded.sort(key=lambda row: row[0])
+    return [[float(value['_real']) if isinstance(value, dict) else value for value in row[1:]]
+            for row in decoded]
+
+
 def _fetch_ranked_search_rows(conn: sqlite3.Connection, sql: str, args: list[Any]) -> list[list[Any]]:
     # A single SQLite result avoids reacquiring Python's GIL for every candidate.
-    # JSON1 rounds REALs; tagged round-trip decimals preserve the original bits.
-    names = [name.strip() for name in _MESSAGE_SELECT_COLUMNS.split(",")] + ["search_rank", "snippet"]
-    packed = ", ".join(["ordinal"] + [
-        f"CASE WHEN typeof({name})='real' THEN json_object('_real',printf('%!.17g',{name})) ELSE {name} END"
-        for name in names
-    ])
     aggregate = f"""WITH ranked AS NOT MATERIALIZED ({sql})
-        SELECT json_group_array(json_array({packed})) FROM ranked"""
+        SELECT json_group_array(json_array({_PACKED_SEARCH_ROW_SQL})) FROM ranked"""
     try:
-        decoded = json.loads(conn.execute(aggregate, args).fetchone()[0])
+        return _unpack_search_rows(conn.execute(aggregate, args).fetchone()[0])
     except sqlite3.Error as exc:
         if getattr(exc, "sqlite_errorcode", None) not in (sqlite3.SQLITE_TOOBIG, sqlite3.SQLITE_NOMEM):
             raise
         # Only the packed value failed: retain the same ranked full-text window.
         return [list(row)[1:] for row in conn.execute(sql, args).fetchall()]
-    decoded.sort(key=lambda row: row[0])
-    return [[float(value['_real']) if isinstance(value, dict) else value for value in row[1:]]
-            for row in decoded]
+
+
+_RANK_FIRST_KEYS = 20_000  # Best-ranked ids kept before any message row is read.
+_RANK_FIRST_RANGE_IDS = 100_000  # A larger range passes enough of the best ids without its own set.
+_RANK_FIRST_FEW_MATCHES = 1_000  # Up to here, finding the messages of a range can cost more than it saves.
+_RANK_FIRST_RANGE_SESSIONS = 10_000  # With more sessions, finding them all costs more than the range saves.
+
+
+def _written_range_sql(
+    conn: sqlite3.Connection, session_id: str | None, time_from: float | None,
+) -> tuple[str, list[Any]] | None:
+    """Select every id that ``session_id`` and ``time_from`` can pass, from idx_msg_session_ts alone.
+
+    A trusted event time is at most the tolerance later than the write, so no row written before that passes.
+    None when neither is given, the range or the number of sessions is large, or an older store lacks the index."""
+    if (session_id is None and time_from is None) or conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_msg_session_ts'"
+    ).fetchone() is None:
+        return None
+    # Without a session: one index seek per session finds them all.
+    sessions = "VALUES (?)" if session_id is not None else """SELECT min(session_id) FROM messages
+        UNION ALL SELECT (SELECT min(session_id) FROM messages WHERE session_id > sessions.id)
+        FROM sessions WHERE sessions.id IS NOT NULL"""
+    if session_id is None and conn.execute(
+        f"WITH RECURSIVE sessions(id) AS ({sessions} LIMIT ?) SELECT count(id) FROM sessions",
+        (_RANK_FIRST_RANGE_SESSIONS + 1,),
+    ).fetchone()[0] > _RANK_FIRST_RANGE_SESSIONS:
+        return None
+    sql = f"""WITH RECURSIVE sessions(id) AS ({sessions})
+        SELECT m.store_id FROM sessions CROSS JOIN messages m INDEXED BY idx_msg_session_ts
+        WHERE m.session_id = sessions.id"""
+    args: list[Any] = [] if session_id is None else [session_id]
+    if time_from is not None:
+        sql += " AND m.timestamp >= ?"
+        args.append(time_from - _EVENT_TIME_LATE_TOLERANCE_S - 1)  # A second more: the filter's sum can round up.
+    size = conn.execute(f"SELECT count(*) FROM (SELECT 1 FROM ({sql}) LIMIT ?)",
+                        [*args, _RANK_FIRST_RANGE_IDS + 1]).fetchone()[0]
+    return (sql, args) if size <= _RANK_FIRST_RANGE_IDS else None
+
+
+def _range_ids_sql(
+    conn: sqlite3.Connection, session_id: str | None, time_from: float | None, time_to: float | None, *,
+    event_time: bool, fts_table: str, match: str,
+) -> tuple[str, list[Any]] | None:
+    """Select every id that ``session_id`` and the dates can pass, from the time indexes alone.
+
+    ``_written_range_sql`` answers for one session, for few matches, and when ``_dated_ids_sql`` has no list."""
+    if session_id is not None or (time_from is None and time_to is None):
+        return _written_range_sql(conn, session_id, time_from)
+    try:  # It names both indexes, so without one of them it fails before it reads anything.
+        matches = conn.execute(
+            f"""SELECT count(*) FROM (SELECT 1 FROM {fts_table} WHERE {fts_table} MATCH ? LIMIT ?)
+                WHERE EXISTS (SELECT 1 FROM messages INDEXED BY idx_msg_conversation_observed)
+                  AND EXISTS (SELECT 1 FROM messages INDEXED BY idx_msg_session_ts)""",
+            (match, _RANK_FIRST_FEW_MATCHES + 1)).fetchone()[0]
+    except sqlite3.OperationalError as exc:
+        if not str(exc).startswith("no such index: "):
+            raise
+        return _written_range_sql(conn, session_id, time_from)
+    if matches <= _RANK_FIRST_FEW_MATCHES:
+        return _written_range_sql(conn, session_id, time_from)
+    return _dated_ids_sql(conn, time_from, time_to, event_time=event_time) or _written_range_sql(conn, session_id, time_from)
+
+
+def _dated_ids_sql(
+    conn: sqlite3.Connection, time_from: float | None, time_to: float | None, *, event_time: bool,
+    one_in: int | None = None,
+) -> tuple[str, list[Any]] | None:
+    """Select the id of every message between the dates, some twice and a few too many, from the time indexes alone.
+
+    A message's date is its ``observed_at``, or its ``timestamp`` when that is missing or not trusted. So one of the
+    two lies in the range. And when the ``timestamp`` counts, ``observed_at`` is not between 2000 and ``time_from``:
+    it is missing, older, or later than the write. That second list stays short on the day of an import.
+    The shorter one is taken. None when both are too long (with ``one_in``: for one in so many messages), there are many sessions or conversations, or an index is
+    missing: the first host-stamped turn makes idx_msg_conversation_observed."""
+    dates = [date for date in (time_from, time_to) if date is not None]
+
+    def walk(name: str, column: str, index: str) -> str:
+        """Every value of ``column``, one index seek each; it ends with NULL."""
+        return f"""{name}(id) AS (SELECT min({column}) FROM messages INDEXED BY {index}
+            UNION ALL SELECT (SELECT min({column}) FROM messages INDEXED BY {index} WHERE {column} > {name}.id)
+            FROM {name} WHERE {name}.id IS NOT NULL)"""
+
+    def between(column: str) -> str:
+        return "".join(f" AND m.{column} {sign} ?" for sign, date in ((">=", time_from), ("<=", time_to)) if date is not None)
+
+    talks = walk("talks", "conversation_id", "idx_msg_conversation_observed")
+    sessions = walk("sessions", "session_id", "idx_msg_session_ts")
+    # IS: the NULL at the end of the walk stands for the messages without a conversation.
+    sent = """SELECT m.store_id FROM talks CROSS JOIN messages m INDEXED BY idx_msg_conversation_observed
+        WHERE m.conversation_id IS talks.id"""
+    lists: list[tuple[str, list[Any]]] = [(
+        f"""WITH RECURSIVE {talks}, {sessions} {sent}{between("observed_at")}
+            UNION ALL SELECT m.store_id FROM sessions CROSS JOIN messages m INDEXED BY idx_msg_session_ts
+            WHERE m.session_id = sessions.id{between("timestamp")}""", [*dates, *dates])]
+    if event_time and time_from is not None:
+        lists.append((
+            f"""WITH RECURSIVE {talks} {sent} AND m.observed_at IS NULL
+                UNION ALL {sent} AND m.observed_at < {_EVENT_TIME_FLOOR} UNION ALL {sent} AND m.observed_at >= ?""", [time_from]))
+    try:
+        walked = max(conn.execute(
+            f"""WITH RECURSIVE {talks}, {sessions} SELECT (SELECT count(id) FROM (SELECT id FROM talks LIMIT ?)),
+            (SELECT count(id) FROM (SELECT id FROM sessions LIMIT ?))""", [_RANK_FIRST_RANGE_SESSIONS + 1] * 2).fetchone())
+    except sqlite3.OperationalError as exc:
+        if not str(exc).startswith("no such index: "):
+            raise
+        return None
+    best, longest = None, _RANK_FIRST_RANGE_IDS
+    if one_in is not None:  # Most messages stand in the first list twice.
+        longest = min(longest, 2 * (conn.execute("SELECT max(store_id) FROM messages").fetchone()[0] or 0) // one_in)
+    for sql, args in lists if walked <= _RANK_FIRST_RANGE_SESSIONS else ():
+        size = conn.execute(f"SELECT count(*) FROM (SELECT 1 FROM ({sql}) LIMIT ?)", [*args, longest + 1]).fetchone()[0]
+        if size <= longest:
+            best, longest = (sql, args), size - 1
+    return best
+
+
+def _fetch_rank_first_rows(
+    conn: sqlite3.Connection, *, fts_table: str, match: str, session_id: str | None, time_from: float | None,
+    time_to: float | None, event_time: bool, filters: list[str], filter_args: list[Any], page_sql: str,
+    limit: int, fetch_limit: int, max_rank_bonus: float, own_sql: str,
+) -> list[list[Any]] | None:
+    """Rank a relevance search inside the words index, and read message rows only for the best ids.
+
+    ``cut`` is the rank of the ``limit``-th best id that passes the filters, plus the largest directness bonus:
+    no row ranked behind it can reach the answer. Returns every row up to ``cut``, or None when they are not
+    proven complete: they fill ``fetch_limit``, or the kept ids end before ``cut`` (ties included).
+    Rows that ``own_sql`` matches do not count for ``cut`` and come along only when it takes every other row.
+    One statement, so ranks, filters and texts come from one snapshot."""
+    where = " AND ".join(filters) or "1"
+    try:
+        written = _range_ids_sql(conn, session_id, time_from, time_to, event_time=event_time, fts_table=fts_table, match=match)
+        written_sql, written_args = written or ("SELECT NULL AS store_id", [])
+        # The bounds let FTS5 seek; ``+`` keeps the exact set and the order out of its own query plan.
+        in_range = "" if written is None else """
+                  AND fts.rowid >= (SELECT min(store_id) FROM written) AND fts.rowid <= (SELECT max(store_id) FROM written)
+                  AND +fts.rowid IN (SELECT store_id FROM written)"""
+        packed = conn.execute(
+            f"""WITH written AS MATERIALIZED ({written_sql}), best AS MATERIALIZED (
+                SELECT fts.rowid AS id, fts.rank AS score FROM {fts_table} fts
+                WHERE {fts_table} MATCH ?{in_range}
+                ORDER BY +fts.rank LIMIT {_RANK_FIRST_KEYS}
+            ), kept AS MATERIALIZED (
+                SELECT count(*) < {_RANK_FIRST_KEYS} AS all_matches, max(score) AS last_score FROM best
+            ), cut AS MATERIALIZED (
+                SELECT CASE WHEN count(*) = ? THEN max(score) + ? WHEN (SELECT all_matches FROM kept) THEN 9e999 END AS score
+                FROM (SELECT best.score AS score FROM best CROSS JOIN messages m WHERE m.store_id = best.id AND {where} AND NOT {own_sql} LIMIT ?)
+            ), ranked_keys AS MATERIALIZED (
+                SELECT best.id AS key_id, best.score AS search_rank,
+                       m.timestamp AS key_timestamp, {_MESSAGE_ROLE_BIAS_SQL} AS key_role, {own_sql} AS key_own
+                FROM best CROSS JOIN messages m
+                WHERE best.score <= (SELECT score FROM cut) AND m.store_id = best.id AND {where}
+                  AND ((SELECT score FROM cut) = 9e999 OR NOT {own_sql}) LIMIT ?
+            ), ranked AS NOT MATERIALIZED (WITH {page_sql})
+            SELECT CASE WHEN (SELECT count(*) FROM ranked_keys) < ?
+                         AND (SELECT all_matches OR last_score > (SELECT score FROM cut) FROM kept)
+                   THEN (SELECT json_group_array(json_array({_PACKED_SEARCH_ROW_SQL})) FROM ranked) END""",
+            [*written_args, match, limit, max_rank_bonus, *filter_args, limit, *filter_args, fetch_limit, match, fetch_limit],
+        ).fetchone()[0]
+    except sqlite3.Error as exc:
+        if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
+            raise
+        # The full statement answers, or meets the same error itself.
+        logger.warning("Rank-first word search failed, running the full statement: %s", exc)
+        return None
+    return None if packed is None else _unpack_search_rows(packed)
 
 
 def _legacy_blank_source_clause(column: str) -> str:
@@ -649,6 +849,13 @@ _SESSION_PURGES: dict[str, Callable[[sqlite3.Connection, str, tuple], None]] = {
 
 def register_session_purge(name: str, purge: Callable[[sqlite3.Connection, str, tuple], None]) -> None:
     _SESSION_PURGES[name] = purge  # keyed by name: a reloaded module replaces its purge
+
+
+def session_purges_committed(conn: sqlite3.Connection) -> None:
+    """Both delete paths call this once the deletion is stored: only now does no other process see the rows any more.
+    A purge with something left to do then has it as its ``after_commit``."""
+    for purge in tuple(_SESSION_PURGES.values()):
+        getattr(purge, "after_commit", lambda _conn: None)(conn)
 
 
 def run_session_purges(
@@ -1512,7 +1719,8 @@ class MessageStore:
                 (session_id,),
             )
             deleted = cur.rowcount if cur.rowcount is not None else 0
-            return deleted
+        session_purges_committed(self._conn)
+        return deleted
 
     def gc_externalized_tool_result(
         self,
@@ -1752,16 +1960,7 @@ class MessageStore:
             time_to=time_to,
         )
         with self._read_snapshot():
-            exclude_head_copies(where, args, self._session_load_copy_ids(session_id, roles, where, args))
-            return self._count_session_rows(where, args)
-
-    def _session_load_copy_ids(self, session_id, roles, where, args):
-        if roles and "user" not in roles:
-            return set()
-        has_candidate = self._conn.execute(
-            f"SELECT 1 FROM messages WHERE {' AND '.join(where)} AND {_head_copy_shape_sql()} LIMIT 1", args
-        ).fetchone()
-        return known_head_copy_ids(self._conn, session_id) if has_candidate else set()
+            return self._count_session_rows(where, args) - len(head_copies_in_list(self._conn, where, args)[0])
 
     def _count_session_rows(self, where, args):
         return int(
@@ -1772,12 +1971,15 @@ class MessageStore:
         )
 
     def load_recall_session_page(self, session_id, *, after_store_id, limit, roles, time_from, time_to):
-        """Return the recallable row count and page from one read snapshot."""
+        """Return the recallable row count, the page and where the words begin behind a stored summary head,
+        by row id, from one read snapshot."""
         where, args = self._session_load_where(session_id, roles=roles, time_from=time_from, time_to=time_to)
         with self._read_snapshot():
-            exclude_head_copies(where, args, self._session_load_copy_ids(session_id, roles, where, args))
-            total = self._count_session_rows(where, args)
-            return total, self._load_session_page(where, args, after_store_id, limit)
+            copies, starts = head_copies_in_list(self._conn, where, args)
+            total = self._count_session_rows(where, args) - len(copies)
+            exclude_head_copies(where, args, copies)
+            rows = self._load_session_page(where, args, after_store_id, limit)
+            return total, rows, starts
 
     def load_session_page(
         self,
@@ -2531,6 +2733,13 @@ class MessageStore:
             "SELECT EXISTS(SELECT 1 FROM messages WHERE session_id = ?)",
             (session_id,),
         ).fetchone()[0])
+
+    def externalized_refs_of_session(self, session_id: str) -> set[str]:
+        """The saved-output file names that the session's rows hold (#3661)."""
+        return {ref for row in self._conn.execute(
+            "SELECT content, tool_calls FROM messages WHERE session_id = ? "
+            "AND (content LIKE '%; ref=%' OR tool_calls LIKE '%; ref=%')", (session_id,),
+        ) for text in row for ref in extract_externalized_refs(text)}
 
     def get_session_count(self, session_id: str) -> int:
         """Count messages in a session."""
@@ -3352,6 +3561,8 @@ class MessageStore:
         """FTS5 search across raw messages.
 
         Retrieval contract:
+        - without ``role``, answers of LCM-X's own tools (``is_own_answer``) stand behind every other row
+          and never use up ``limit``
         - ``session_id`` limits which sessions are eligible
         - ``session_id=None`` means all sessions; an empty string is treated as
           a literal session id
@@ -3393,6 +3604,10 @@ class MessageStore:
                 **({"hide_copies_same_observed_at": True} if hide_copies_same_observed_at else {}),
                 _include_excerpt=_include_like_excerpt, _memory=_memory,
             )
+        widened = widen_cyrillic_terms(safe_query) if allow_operators and not agent_operators else safe_query
+        # FTS5 gathers all matches of a prefix again for every row it looks up, so a widened query walks its
+        # matches once and picks the page's rows out of them.
+        walk_matches, safe_query = widened != safe_query, widened
 
         missing_time_columns = (
             self._search_missing_time_columns() if time_from is not None or time_to is not None else set()
@@ -3413,6 +3628,8 @@ class MessageStore:
         )
         key_order = order_by.replace(_MESSAGE_ROLE_BIAS_SQL, "key_role").replace(
             "m.timestamp", "key_timestamp").replace("rank", "search_rank")
+        own_sql = _own_answer_sql("m.") if role is None else "0 = 1"
+        order_by, key_order = f"{own_sql}, {order_by}", f"key_own, {key_order}"
         fetch_limit = compute_search_fetch_limit(limit, terms, phrases)
         candidate_cap = compute_search_candidate_cap(limit)
         apply_directness_adjustment = should_apply_directness_rank_adjustment(terms, phrases)
@@ -3469,17 +3686,10 @@ class MessageStore:
                     if copy_clause:
                         where.append(copy_clause)
                         args.extend(copy_args)
-                args.extend([fetch_limit, offset])
-                rows = _fetch_ranked_search_rows(
-                    self._conn,
-                    f"""WITH ranked_keys AS MATERIALIZED (
-                           SELECT fts.rowid AS key_id, rank AS search_rank,
-                                  m.timestamp AS key_timestamp, {_MESSAGE_ROLE_BIAS_SQL} AS key_role
-                           FROM {fts_table} fts
-                           JOIN messages m ON m.store_id = fts.rowid
-                           WHERE {' AND '.join(where)}
-                           ORDER BY {order_by} LIMIT ? OFFSET ?
-                       ), numbered_keys AS (
+                sources = ["numbered_keys keys", f"{fts_table} fts"]
+                if walk_matches:
+                    sources.reverse()
+                page_sql = f"""numbered_keys AS (
                            SELECT row_number() OVER (ORDER BY {key_order}, key_id) AS ordinal,
                                   * FROM ranked_keys
                        )
@@ -3488,14 +3698,36 @@ class MessageStore:
                               {ingested_at}, {observed_at}, {observed_at_source},
                               keys.search_rank,
                               snippet({fts_table}, 0, '>>>', '<<<', '...', 40) as snippet
-                       FROM numbered_keys keys
-                       CROSS JOIN {fts_table} fts
+                       FROM {sources[0]}
+                       CROSS JOIN {sources[1]}
                        CROSS JOIN messages m
                        WHERE fts.rowid = keys.key_id AND m.store_id = keys.key_id
                          AND {fts_table} MATCH ?
-                       ORDER BY keys.ordinal""",
-                    [*args, safe_query],
-                )
+                       ORDER BY keys.ordinal"""
+                rows = None
+                # ``_memory`` reads every matching row anyway.
+                if offset == 0 and _memory is None and normalize_search_sort(sort) == "relevance":
+                    rows = _fetch_rank_first_rows(
+                        self._conn, fts_table=fts_table, match=safe_query, session_id=session_id, time_from=time_from,
+                        time_to=time_to, event_time=self._event_time_dates and has_observed_at,
+                        filters=where[1:], filter_args=args[1:], page_sql=page_sql, limit=limit, fetch_limit=fetch_limit,
+                        # A little more than the bonus: the adjusted ranks below are rounded.
+                        max_rank_bonus=max_rank_bonus + 1e-9 if apply_directness_adjustment else 0.0, own_sql=own_sql,
+                    )
+                args.extend([fetch_limit, offset])
+                if rows is None:
+                    rows = _fetch_ranked_search_rows(
+                        self._conn,
+                        f"""WITH ranked_keys AS MATERIALIZED (
+                           SELECT fts.rowid AS key_id, rank AS search_rank,
+                                  m.timestamp AS key_timestamp, {_MESSAGE_ROLE_BIAS_SQL} AS key_role, {own_sql} AS key_own
+                           FROM {fts_table} fts
+                           JOIN messages m ON m.store_id = fts.rowid
+                           WHERE {' AND '.join(where)}
+                           ORDER BY {order_by} LIMIT ? OFFSET ?
+                       ), {page_sql}""",
+                        [*args, safe_query],
+                    )
                 memory_rows = []
                 if _memory is not None and offset == 0:
                     memory_rows = self._conn.execute(
@@ -3545,7 +3777,10 @@ class MessageStore:
                     _include_excerpt=_include_like_excerpt, _memory=_memory,
                 )
 
-            raw_primary_values: list[float] = []
+            def is_last(row: Dict[str, Any]) -> bool:
+                return role is None and is_own_answer(row)
+
+            raw_primary_values: list[tuple[bool, float]] = []
             for r in rows:
                 d = self._row_to_dict(r)
                 base_columns = _MESSAGE_SELECT_COLUMN_COUNT
@@ -3555,16 +3790,17 @@ class MessageStore:
                 if apply_directness_adjustment and d["search_rank"] is not None:
                     rank_adjustment = max(float(d["_directness_score"]), 0.0)
                     d["search_rank"] = float(d["search_rank"]) - (rank_adjustment * 3e-7)
-                raw_primary_values.append(_fts_primary_value(d, sort))
+                raw_primary_values.append((is_last(d), _fts_primary_value(d, sort)))
                 results.append(d)
-            results.sort(key=lambda result: _fts_result_sort_key(result, sort))
+            results.sort(key=lambda result: (is_last(result), _fts_result_sort_key(result, sort)))
 
             if not apply_directness_adjustment or len(rows) < fetch_limit or len(results) <= limit:
                 return results[:limit]
 
-            worst_visible_primary = _fts_primary_value(results[min(limit, len(results)) - 1], sort)
-            last_fetched_primary = raw_primary_values[-1]
-            best_unseen_primary = last_fetched_primary - max_rank_bonus
+            worst_visible = results[min(limit, len(results)) - 1]
+            worst_visible_primary = (is_last(worst_visible), _fts_primary_value(worst_visible, sort))
+            last_fetched_own, last_fetched_primary = raw_primary_values[-1]
+            best_unseen_primary = (last_fetched_own, last_fetched_primary - max_rank_bonus)
             if best_unseen_primary > worst_visible_primary:
                 return results[:limit]
 
@@ -3731,6 +3967,21 @@ class MessageStore:
                 f"({directness_expr}) DESC, store_id DESC"
             )
 
+        def fetch(fetch_args: list[Any], gap: str = " ") -> list[sqlite3.Row]:
+            def page() -> list[sqlite3.Row]:
+                return self._conn.execute(
+                    f"SELECT {select_columns}{gap}FROM messages{gap}WHERE {' AND '.join(where)}{gap}{order_by}{gap}LIMIT ? OFFSET ?",
+                    [*fetch_args, candidate_cap, 0]).fetchall()
+
+            rows = page()
+            own = [row for row in rows if role is None and is_own_answer({"role": row[3], "content": row[4], "tool_name": row[7]})]
+            if own and len(rows) == candidate_cap and len(rows) - len(own) < limit:
+                # Own answers fill the window: read it once more without them, and keep them for what stays free.
+                add_rows(own)
+                where.append(f"NOT {_own_answer_sql()}")
+                rows = page()
+            return rows
+
         def add_rows(rows: Iterable[sqlite3.Row]) -> None:
             for row in rows:
                 if _copy_ids is None and _could_be_head_copy(row[3], row[4]):
@@ -3756,14 +4007,7 @@ class MessageStore:
 
         if normalized_sort == "recency":
             candidate_cap = compute_search_candidate_cap(limit)
-            rows = self._conn.execute(
-                f"""SELECT {select_columns}
-                    FROM messages
-                    WHERE {' AND '.join(where)}
-                    {order_by}
-                    LIMIT ? OFFSET ?""",
-                [*base_args, *order_args, candidate_cap, 0],
-            ).fetchall()
+            rows = fetch([*base_args, *order_args], gap="\n                    ")
             add_rows(rows)
             if len(rows) == candidate_cap:
                 boundary_timestamp = rows[-1][8]
@@ -3813,13 +4057,11 @@ class MessageStore:
                 f"{role_bias} ASC, timestamp DESC, store_id DESC"
             )
             candidate_cap = compute_search_candidate_cap(limit)
-            sql = f"SELECT {select_columns} FROM messages WHERE {' AND '.join(where)}"
-            rows = self._conn.execute(
-                f"{sql} {order_by} LIMIT ? OFFSET ?",
-                [*base_args, *order_args, *exact_args, candidate_cap, 0]).fetchall()
+            matching = " AND ".join(where)  # ``fetch`` may narrow it; ``_memory`` counts every match
+            rows = fetch([*base_args, *order_args, *exact_args])
             if _memory is not None:
                 for r in self._conn.execute(
-                        f"SELECT store_id,session_id,timestamp,{observed_at},content,role FROM messages WHERE {' AND '.join(where)}", base_args):
+                        f"SELECT store_id,session_id,timestamp,{observed_at},content,role FROM messages WHERE {matching}", base_args):
                     score = sum(min(count_term_matches(r[4], t), 1) if collapse_risky_repeats else count_term_matches(r[4], t) for t in terms)
                     if score > 0:
                         if _copy_ids is None and _could_be_head_copy(r[5], r[4]):
@@ -3827,7 +4069,8 @@ class MessageStore:
                         _memory['rows'].append(dict(zip(('store_id', 'session_id', 'timestamp', 'observed_at'), r)))
             add_rows(rows)
 
-        results.sort(key=lambda result: _fallback_result_sort_key(result, sort))
+        results.sort(key=lambda result: (
+            role is None and is_own_answer(result), _fallback_result_sort_key(result, sort)))
         for result in results:
             result.pop("_fallback_score", None)
         return results[:limit]
