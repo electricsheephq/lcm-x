@@ -181,7 +181,7 @@ def test_extracted_summary_arguments(make_engine, monkeypatch, worker):
         text="one\n\n---\n\ntwo", source_tokens=3000, token_budget=1200, depth=2,
         model="primary", fallback_models=["fallback"], reasoning_effort="low",
         l2_budget_ratio=0.25, l3_truncate_tokens=42, focus_topic="topic",
-        custom_instructions="Keep facts.", prompt_version=2, verbatim_small_source=True,
+        custom_instructions="Keep facts.", prompt_version=2, verbatim_small_source=True, parts=2,
     )
     assert lcm_engine._condensation_summary_args(nodes, engine._config, "topic") == expected
     worker(engine)
@@ -540,7 +540,7 @@ def test_cached_group_is_kept_when_later_siblings_fill_cache(make_engine, worker
     assert list(prep._merges[job.key]) == list(map(_ids, job.merge_plan))
 
 
-@pytest.mark.parametrize("movement", ["frontier", "generation"])
+@pytest.mark.parametrize("movement", ["session", "generation"])
 def test_moved_during_call_is_not_cached(make_engine, worker, prep, model, monkeypatch, movement):
     engine = make_engine()
     _add_nodes(engine)
@@ -552,7 +552,7 @@ def test_moved_during_call_is_not_cached(make_engine, worker, prep, model, monke
             prep.discard(path)
         else:
             with sqlite3.connect(path) as conn:
-                conn.execute("UPDATE lcm_lifecycle_state SET current_frontier_store_id = 42 WHERE conversation_id = 'conv'")
+                conn.execute("UPDATE lcm_lifecycle_state SET current_session_id = 'T' WHERE conversation_id = 'conv'")
         return invoke(*args, **kwargs)
 
     monkeypatch.setattr(escalation, "_invoke_summary_llm", move)
