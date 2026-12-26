@@ -589,6 +589,8 @@ def test_a_text_of_cut_messages_can_turn_out_wrong_too(world, monkeypatch):
 @pytest.mark.parametrize("limit, first", [(20_000, None), (9_000, 9_000)], ids=["refused", "too-long"])
 def test_a_request_with_cut_messages_is_really_small(world, limit, first):
     """No single message is cut below 3,000 characters, so of many short ones some are left out, and named."""
+    early = [world.say(MONDAY + NINE, "Early."), world.say(TUESDAY, "It is warm.")]
+    world.leaf(*early, text="Early, warm.")  # Beside cut messages stands nothing else: the mark names all of them or none.
     ids = [world.say(TUESDAY + NINE + timedelta(minutes=n), f"n{n} " + "word " * 400) for n in range(40)]
     world.leaf(*ids, world.say(WEDNESDAY, "Next day."), text="Notes.")
     world.engine._config.leaf_chunk_tokens = limit
@@ -604,7 +606,7 @@ def test_a_request_with_cut_messages_is_really_small(world, limit, first):
     world.build(TUESDAY)
     assert len(sizes) == 2 and 1000 < sizes[1] <= 4000 and sizes[0] <= (first or 20_000) + 200
     tuesday, = world.parts(TUESDAY)
-    assert tuesday["content"].endswith("Some notes.") and tuesday["uncovered"]["count"] == 40
+    assert tuesday["content"].endswith("Some notes.") and tuesday["uncovered"]["count"] == 41
 
 
 @pytest.mark.parametrize("built", [False, True], ids=["summaries", "texts"])
