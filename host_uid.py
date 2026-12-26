@@ -538,14 +538,15 @@ class HostUidShadowMixin:
         if end is None or len(set(nodes)) != len(nodes):
             return False
         carry = self._load_compression_carry_ranges() if joined else ()
-        for uid in joined:
-            rows = self._store.get_batch([sid for sid, _kind in (bound or {}).get(uid, ())]).values()
-            said = [said for row in rows if row["role"] == "user" and self._identity_anchor_owned(row, carry)
-                    for said in (row["content"], row["content"].rstrip())  # Hermes cuts blanks off the end at every load
+        for uid in joined:  # an edited message has several rows: the newest one counts
+            row = self._store.get(max((sid for sid, _kind in (bound or {}).get(uid, ())), default=0))
+            if row is None or row["role"] != "user" or not self._identity_anchor_owned(row, carry):
+                return False
+            said = [said for said in (row["content"] or "", (row["content"] or "").rstrip())  # Hermes cuts blanks off the end
                     if text.startswith(f"\n\n{said}", end) and text[end + 2 + len(said):][:2] in ("", "\n\n")]
             if not said:
                 return False
-            end += 2 + max(map(len, said))  # an edited message has several rows: the one that says the most here
+            end += 2 + len(said[0])
         return end == len(text)
 
     def _host_uid_known_rows(self, messages, identities, rows, remainders=()) -> set:
@@ -553,7 +554,8 @@ class HostUidShadowMixin:
         about to be stored, a stored row with the same host id already says literally. The host keeps a message's id
         when it writes the row anew with another time. Any doubt and any fault stores the row, as before; so does one of
         ``remainders``, the rows that hold only the new part of a message. ``on`` has decided every other row before, with
-        what other rows claimed left out: there only the rows Hermes joined and their results are looked at (#2116)."""
+        what other rows claimed left out: there only joined rows are looked at, those of Hermes with their results (#2116)
+        and our summary (#1286)."""
         try:
             if (mode := host_message_uid_mode()) == "off":
                 return set()
@@ -563,7 +565,7 @@ class HostUidShadowMixin:
             joined = {idx: [m.get("message_uid"), *absorbed] for idx, _row in rows if (m := messages[idx]).get("role") == "assistant"
                       and isinstance(absorbed := m.get("_absorbed_message_uids"), (list, tuple)) and absorbed
                       and all(_valid_uid(uid) for uid in (m.get("message_uid"), *absorbed))}
-            if mode == "on" and not joined:
+            if mode == "on" and not (joined or any(messages[idx].get("_absorbed_message_uids") for idx, _row in rows)):
                 return set()
             wanted.update(uid for uids in joined.values() for uid in uids)
             wanted.update(uid for idx, _row in rows for uid in messages[idx].get("_absorbed_message_uids") or () if _valid_uid(uid))
@@ -575,9 +577,9 @@ class HostUidShadowMixin:
             bound = self._store.host_uid_bindings_for(lineage, wanted)
             if not (ours or bound) or not self._uid_recognition_allowed():
                 return set()
-            known = {idx for idx, _row in rows if mode == "shadow"
-                     and messages[idx].get("message_uid") in ours and self._host_uid_own_block(messages[idx], bound)}
-            if not bound:
+            known = {idx for idx, _row in rows
+                     if messages[idx].get("message_uid") in ours and self._host_uid_own_block(messages[idx], bound)}
+            if not bound or mode == "on" and not joined:
                 return known
             token = _UID_RECOGNITION.set((self._uid_recognition_binding(), True))
             try:

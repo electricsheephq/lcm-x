@@ -25,6 +25,14 @@ from tests.test_issue_581_582_store_complete_survival import _covered
 pytestmark = pytest.mark.issue(1286)
 
 
+@pytest.fixture(autouse=True, params=["shadow", "on"])
+def mode(request, default_mode, monkeypatch):  # noqa: F811
+    """Without the setting, and with ids that decide."""
+    if request.param == "on":
+        monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "on")
+    return request.param
+
+
 def joined(block, *messages, **more):
     """``messages`` behind our summary in one row, as ``_emit_summary_carrier`` and Hermes write it."""
     return {**deepcopy(block), "content": "\n\n".join([block["content"], *(row["content"] for row in messages)]),
@@ -123,18 +131,15 @@ def test_only_our_own_untouched_summary_counts(cut, change):
 
 def test_a_fault_stores_it(cut, monkeypatch):
     from hermes_lcm.store import MessageStore
-    real = MessageStore.get_batch
 
-    def broken(self, ids):
-        if len(ids) == 1:
-            raise RuntimeError("a fault")
-        return real(self, ids)
+    def broken(self, store_id):
+        raise RuntimeError("a fault")
 
     head = joined(cut.block, cut.question)
     with opened(cut.path) as engine:
         before = len(stored(engine))
         with monkeypatch.context() as patch:
-            patch.setattr(MessageStore, "get_batch", broken)
+            patch.setattr(MessageStore, "get", broken)
             engine.ingest([deepcopy(head), *loaded(cut.rest)])
         assert head["content"] in [row[1] for row in stored(engine)[before:]]
 
@@ -194,23 +199,31 @@ def test_blanks_elsewhere_are_a_difference(cut, shown):
     assert start(cut, head) == keys([head])
 
 
-@pytest.mark.parametrize("texts", [("ok", "ok\n\nand a word more"), ("ok\n\nand a word more", "ok")], ids=["longer", "shorter"])
-def test_an_edited_message(cut, texts):
-    """The host keeps the id of a message that was edited, and the store holds both texts under it. Each of them is known,
-    also when one begins with the other; a third one is not."""
+def edited(cut, *texts, uid="edited"):
+    """The host keeps the id of a message that was edited, and the store holds each text under it."""
     for text in texts:
         with opened(cut.path) as engine:
-            engine.ingest([*deepcopy(cut.rows), cut.row("edited", "user", text)])
+            engine.ingest([*deepcopy(cut.rows), cut.row(uid, "user", text)])
     with opened(cut.path) as engine:
         assert {text for _, text, *_ in stored(engine)} >= set(texts)
     cut.rest = []
-    for number, text in enumerate(texts):
-        head = joined(cut.block, cut.row("edited", "user", text))
-        with opened(cut.path) as engine:
-            before = len(stored(engine))
-            engine.ingest([head, cut.row(f"next-{number}", "user", f"next {number}")])
-            assert [row[1] for row in stored(engine)[before:]] == [f"next {number}"]
-    head = joined(cut.block, cut.row("edited", "user", "ok\n\nand a word"))
+    return cut.row(uid, "user", texts[-1])
+
+
+@pytest.mark.parametrize("texts", [("ok", "ok\n\nand a word more"), ("ok\n\nand a word more", "ok"), ("ok", "fine")])
+def test_only_the_newest_text_of_an_edited_message_counts(cut, texts):
+    new = edited(cut, *texts)
+    with opened(cut.path) as engine:
+        before, old = len(stored(engine)), joined(cut.block, {**new, "content": texts[0]})
+        engine.ingest([joined(cut.block, new)])
+        assert stored(engine)[before:] == []
+    assert start(cut, old) == keys([old])
+
+
+def test_an_outdated_text_never_stands_for_a_new_one(cut):
+    """The old texts of two messages together say what the list says, but the second message was edited since: that text is new."""
+    first, second = edited(cut, "Yes\n\nPlease", "Yes"), edited(cut, "wait", uid="second")
+    head = joined(cut.block, first, {**second, "content": "Please\n\nwait"})
     assert start(cut, head) == keys([head])
 
 
@@ -264,10 +277,9 @@ def test_a_message_of_spaces_never_vanishes(cut, text):
     assert start(cut, head) == ([] if held else keys([head]))
 
 
-@pytest.mark.parametrize("mode", ["off", "on"])
-def test_the_other_modes(cut, monkeypatch, mode):
-    """``off`` reads no id. ``on`` decides before this look, and a joined row is new text there."""
-    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+def test_without_ids_it_is_stored(cut, monkeypatch):
+    """``off`` reads no id."""
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "off")
     head = joined(cut.block, cut.question)
     assert head["content"] in [row[1] for row in start(cut, head)]
 
@@ -302,19 +314,20 @@ def test_a_task_that_is_not_stored_like_this_is_stored(cut, task):
     assert start(cut, head) == keys([head])
 
 
-def test_a_task_that_no_summary_covers_yet_is_stored(cut):
+def test_a_task_that_no_summary_covers_yet_is_stored(cut, mode):
+    """With ids that decide, our own id was enough for such a block before."""
     head = with_task(cut.question["content"], cut.block)
-    assert start(cut, head) == keys([head])
+    assert start(cut, head) == ([] if mode == "on" else keys([head]))
 
 
-def test_a_task_that_was_said_twice_is_stored(cut):
+def test_a_task_that_was_said_twice_is_stored(cut, mode):
     task = covered_question(cut)
     with opened(cut.path) as engine, engine._store.connection as db:
         other = next(sid for role, content, _, sid in stored(engine) if role == "user" and content != task)
         assert other <= engine._store_complete_frontier()
         db.execute("UPDATE messages SET content = ? WHERE store_id = ?", (task, other))
     head = with_task(task, cut.block)
-    assert start(cut, head) == keys([head])
+    assert start(cut, head) == ([] if mode == "on" else keys([head]))
 
 
 @pytest.mark.parametrize("paste", ["heading", "whole-block", "behind-ours"])
@@ -466,24 +479,43 @@ def test_a_restart_after_an_emergency_cut(tmp_path, monkeypatch, default_mode, l
     assert len(seen) >= 2  # each cut joined another message
 
 
+def in_a_child(host):
+    """The chat goes on in a new session at the next compaction."""
+    while len(host.sessions) < 2:
+        view = loaded(host.chat)
+        host.say(view, "user")
+        view = host.compact(view, child=True)
+        if len(host.sessions) < 2:
+            host.say(view, "assistant")
+            host.engine.ingest(view)
+    return view
+
+
 def test_the_joined_message_of_a_parent_session_is_stored_in_the_child(tmp_path, monkeypatch, default_mode):  # noqa: F811
     """The child's compactions cover the child's rows only: a message that stays in the parent alone would never be covered."""
     host = Hermes(tmp_path, monkeypatch, 116)
     host.until(host.joined)
     host.away = "gone"
-    while not host.cuts:
-        view = loaded(host.chat)
-        host.say(view, "user")
-        view = host.compact(view, child=True)
-        if not host.cuts:
-            host.say(view, "assistant")
-            host.engine.ingest(view)
+    in_a_child(host)
     (uid,), head = host.joined(), host.chat[0]
     host.restart()  # before the child holds a row
     host.turn()
     text = next(content for _, content in host.said if head["content"].endswith(content))
     assert uid not in {row["message_uid"] for row in host.chat[1:]}
     assert [content for _, content, *_ in stored(host.engine) if text in content] == [head["content"]]
+
+
+@pytest.mark.parametrize("taken_over", [True, False])
+def test_a_message_of_the_parent_counts_when_the_child_took_it_over(cut, monkeypatch, taken_over):
+    """The ranges are those that the child's compactions cover."""
+    _state_db(cut.path, [("S", None, "compression"), ("child", "S", None)])
+    with opened(cut.path) as engine:
+        sid = next(sid for _, content, _, sid in stored(engine) if content == cut.question["content"])
+    with opened(cut.path, "child") as engine:
+        monkeypatch.setattr(engine, "_load_compression_carry_ranges", lambda: [("S", sid - taken_over, sid + 1)])
+        bound = engine._store.host_uid_bindings_for(engine._host_uid_lineage_key()[0], ["t6-question"])
+        monkeypatch.setattr(engine, "_verified_lcm_summary_prefix", lambda text: (len(cut.block["content"]), [1]))
+        assert engine._host_uid_own_block(joined(cut.block, cut.question), bound) == taken_over
 
 
 def test_a_restart_in_a_long_run_of_tools(tmp_path, monkeypatch, default_mode):  # noqa: F811
