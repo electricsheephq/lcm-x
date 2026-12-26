@@ -2,6 +2,7 @@
 
 import json
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -69,21 +70,24 @@ def _keep_ready(engine, count):
 ], ids=["one call", "a larger call", "dynamic", "deferred", "several calls", "a high target"])
 @pytest.mark.parametrize("ready", [0, 1, 3, 4, 8, 99])
 @pytest.mark.parametrize("share", [0.6, 0.67, 0.72, 0.9], ids=["under the low water", "over it", "under the trigger", "over the trigger"])
-def test_without_due_merges_never_longer_and_never_higher(quiet_chat, monkeypatch, clock, share, ready, settings):
-    """The ready leaves go first. A call is only made if they reach less than the same /compress reaches without the rule."""
+def test_without_due_merges_never_longer_than_without_preparation(quiet_chat, monkeypatch, clock, share, ready, settings):
+    """The ready leaves go first. Under the low water of 39,000 a call is made if they cover less than its calls would; over
+    it the chat is content once it is down to the low water, also if the calls would have gone deeper."""
     seen = {}
-    for rule in (False, True):
+    for on in (False, True):
         clock.offset = 0
-        engine, view, events = quiet_chat(share=share, **settings)
-        _keep_ready(engine, ready)
+        engine, view, events = quiet_chat(share=share, prepared=on, **settings, **(
+            {} if on else {"background_leaf_prep_enabled": False, "background_merge_prep_enabled": False}))
+        if on:
+            _keep_ready(engine, ready)
         with monkeypatch.context() as patch:
             if "deferred_maintenance_enabled" in settings:
                 patch.setattr(engine, "_should_run_deferred_maintenance", lambda *_a, **_k: True)
-            if not rule:
-                patch.setattr(engine, "_typed_compress_uses_prepared", lambda *_: False)
             result = _compress(engine, view, force=True)
-        seen[rule] = len(events) - events.count("promote"), tokens.count_messages_tokens(result), list(events), result
-    assert seen[True][0] <= seen[False][0] and seen[True][1] <= seen[False][1]
+        seen[on] = len(events) - events.count("promote"), tokens.count_messages_tokens(result), list(events), result
+    assert seen[True][0] <= seen[False][0]
+    more_summaries = 100  # the same messages under more of them
+    assert seen[True][1] <= max(seen[False][1] + more_summaries, 0 if share == 0.6 else 39_000)
     target = settings.get("depth_target_ratio", 0.3) * WINDOW + 2 * CHUNK
     if ready == 0:
         assert seen[True] == seen[False]
@@ -184,7 +188,7 @@ def _with_and_without_preparation(sweep, provider, sizes, ready, *, earlier=(), 
     {}, {"summary_input_stamps": True}, {"dynamic_leaf_chunk_enabled": True}, {"earlier": ([1500] * 4,)},
     {"dynamic_leaf_chunk_enabled": True, "deferred_maintenance_enabled": True, "several": True},
 ], ids=["", "with time stamps", "dynamic", "a summary in the list", "several calls"])
-def test_never_less_than_without_preparation(sweep, provider, sizes, largest, ready, settings):
+def test_under_the_low_water_never_less_than_without_preparation(sweep, provider, sizes, largest, ready, settings):
     """Under the low water. The rest behind the ready leaves can be smaller than a leaf usually has to be, and a ready leaf
     can end just where the call would have ended."""
     (calls, ordinary, before), (now, covered, after), held = _with_and_without_preparation(
@@ -192,6 +196,67 @@ def test_never_less_than_without_preparation(sweep, provider, sizes, largest, re
     assert ordinary and covered >= ordinary and now <= calls and after <= before + tokens.count_tokens(SUMMARY) + 100
     if ordinary <= held:
         assert now == 0
+
+
+def _tool_turns(view, until, first):
+    """Turns with tool calls until the list has this many tokens, and a reply behind them."""
+    number, filler = first, " alpha beta gamma delta epsilon" * 100
+    while tokens.count_messages_tokens(view) < until:
+        call = {"id": f"c{number}", "type": "function", "function": {"name": "read", "arguments": "{}"}}
+        view = [*view, *([{"role": "user", "content": f"[T{number}] user turn."}] if number % 12 == 0 else []),
+                {"role": "assistant", "content": f"step {number}", "tool_calls": [call]},
+                {"role": "tool", "content": f"result {number}{filler}", "tool_call_id": f"c{number}"}]
+        number += 1
+    return [*view, {"role": "assistant", "content": f"done {number}"}], number
+
+
+def test_a_large_block_of_summaries_is_not_counted_as_messages(tmp_path, provider):
+    """Eight typed commands left about 22,000 tokens of summaries in the list, with a reply behind them. One leaf is ready."""
+    seen = []
+    for on in (False, True):
+        front = []
+
+        def answer(_prompt, front=front):
+            if threading.current_thread().name != "lcm-leaf-prep":
+                front.append(1)
+            return "Earlier turns. " + "detail word here " * 640 + "\nExpand for details about: turns"
+
+        provider.result = answer
+        engine = LCMEngine(config=LCMConfig(
+            database_path=str(tmp_path / f"{on}.db"), proactive_recall_enabled=False, embeddings_enabled=False, incremental_max_depth=0))
+        try:
+            engine.on_session_start("S", platform="telegram", context_length=200_000, conversation_id="conv")
+            view, number = [{"role": "system", "content": "system prompt"}], 0
+            for _ in range(8):
+                view, number = _tool_turns(view, 95_000, number)
+                view = _compress(engine, view, force=True)
+            assert engine._summary_frontier_tokens() > 18_000
+            view, number = _tool_turns(view, 95_000, number)
+            engine._config.background_leaf_prep_enabled = engine._config.background_merge_prep_enabled = on
+            engine._config.depth_target_ratio = 0.33
+            _turn_end(engine, view)
+            if on:
+                _keep_ready(engine, 1)
+            before = _covered_contents(engine)
+            front.clear()
+            _compress(engine, view, force=True)
+            seen.append((len(front), _covered_contents(engine) - before))
+        finally:
+            engine.shutdown()
+    (calls, ordinary), (now, covered) = seen
+    assert calls == 1 and now <= calls and covered >= ordinary
+
+
+@pytest.mark.parametrize("why", ["force_overflow", "recovery_attempt"])
+def test_not_when_a_too_large_prompt_has_to_be_rescued(quiet_chat, why):
+    """Such a pass has to get far below the depth target, with calls."""
+    engine, _view, _events = quiet_chat()
+
+    def uses(**options):
+        state = SimpleNamespace(forced=True, explicit_focus_topic=None, force_overflow=options.get("force_overflow", False))
+        return engine._typed_compress_uses_prepared(state, options.get("recovery_attempt", False))
+
+    assert uses() and not uses(**{why: True})
 
 
 def test_the_rest_goes_although_the_chunk_got_smaller(sweep, provider):
@@ -329,12 +394,15 @@ def test_the_next_one_asks_for_no_merge_that_this_one_left(leaves_a_merge, monke
 def test_at_most_one_merge_and_only_over_twice_the_target(quiet_chat, provider, times, fanin, depth, calls):
     """Nobody else merges in a chat that is only compacted by hand and never comes near its preparation line."""
     engine, view, _ = quiet_chat(prepared=False, incremental_max_depth=depth)
+    first = engine._summary_frontier_nodes()[0]  # and a deeper one, which could go into a second merge
+    engine._dag.add_node(SummaryNode(session_id="S", depth=1, summary="Earlier turns, part 0", token_count=20, source_token_count=2000,
+                                     source_ids=[], source_type="nodes", created_at=first.created_at))
     block = engine._summary_frontier_tokens() + tokens.count_tokens(SUMMARY)  # with the leaf that it makes
     engine._config.condensation_fanin, engine._config.summary_prefix_target_tokens = fanin, int(block / times)
     events = []
 
     def named(prompt):
-        events.append("merge" if "group 0" in prompt else "leaf")
+        events.append("merge" if "group 0" in prompt or "Earlier" in prompt else "leaf")
         return SUMMARY
 
     provider.result = named

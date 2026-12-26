@@ -1787,6 +1787,7 @@ class LCMEngine(
         except Exception:
             self._close_storage()
             raise
+        leaf_prep.engine_opened(self, self._store.db_path)
         self._publish_ingest_context_window()
 
     def _publish_ingest_context_window(self) -> int:
@@ -3181,10 +3182,10 @@ class LCMEngine(
             logger.info("LCM deferred compaction refusal restored")
 
     def _discard_prepared_leaves(self) -> None:
-        """#787: shutdown and storage rebind drop this store's queued preparations and prepared leaves."""
+        """#787: shutdown and storage rebind end the preparation of this chat, and of the store with its last engine."""
         store = self.__dict__.get("_store")
         if store is not None:
-            leaf_prep.discard(store.db_path)
+            leaf_prep.engine_left(self, store.db_path)
 
     def _prepare_leaves_after_turn(self, history) -> None:
         """Enqueue background preparation after ingest (#787, default off).

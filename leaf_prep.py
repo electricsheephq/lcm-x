@@ -28,6 +28,7 @@ import re
 import sqlite3
 import threading
 import time
+import weakref
 from collections import Counter, OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -171,7 +172,7 @@ class _Job:
     merge_plan: tuple[tuple[_MergeSource, ...], ...] = ()
     merges_first: bool = False
     early: bool = False  # more than 15 % of the window below the trigger
-    gave_way: bool = False  # an early job that a chat near its trigger interrupted
+    interrupted: bool = False  # by a turn, or an early job by a chat near its trigger; it goes on afterwards
 
     @property
     def key(self) -> tuple:
@@ -464,6 +465,7 @@ class _LeafPrep:
         self._level_three_merges: dict[tuple, dict[tuple[int, ...], tuple[str, str]]] = {}
         self._merge_recency: OrderedDict[tuple, None] = OrderedDict()
         self._generations: Dict[str, int] = {}
+        self._open: "weakref.WeakKeyDictionary[Any, str]" = weakref.WeakKeyDictionary()  # engines and their database
         self._worker: Optional[threading.Thread] = None
         self._running = False
         self._call_slot = threading.BoundedSemaphore(1)
@@ -507,6 +509,7 @@ class _LeafPrep:
                     del self._turns[key]
             else:
                 self._turns.pop((session_id, turn_id), None)
+            self._condition.notify_all()
 
     def _prune_turns(self, now):
         for key in [key for key, deadline in self._turns.items() if deadline <= now]:
@@ -516,6 +519,14 @@ class _LeafPrep:
         with self._condition:
             self._prune_turns(time.monotonic())
             return bool(self._turns or self._compressing)
+
+    def _wait_for_turns(self) -> bool:
+        """The worker sleeps while a turn or a compaction runs; its end, or the end of a mark that nobody took back, wakes it."""
+        if not self._foreground_active():
+            return False
+        ends = [deadline - time.monotonic() for deadline in self._turns.values()]
+        self._condition.wait(max(1.0, min(ends)) if ends and not self._compressing else None)
+        return True
 
     def generation(self, db_path: str) -> int:
         with self._condition:
@@ -561,8 +572,30 @@ class _LeafPrep:
             self._condition.notify_all()
             return True
 
+    def engine_opened(self, engine, db_path: str) -> None:
+        with self._condition:
+            self._open[engine] = str(db_path)
+
+    def engine_left(self, engine, db_path: str) -> None:
+        """Shutdown or storage rebind. The last engine of a database takes everything along; an earlier one only its own chat,
+        unless another engine has the same chat: nothing of the other chats ends."""
+        with self._condition:
+            self._open.pop(engine, None)
+            others = [other for other, path in self._open.items() if path == str(db_path)]
+            if not others:
+                self.discard(db_path)
+                return
+            chat = getattr(engine, "_conversation_id", "")
+            if not chat or any(getattr(other, "_conversation_id", "") == chat for other in others):
+                return
+            key = (str(db_path), chat)
+            self._jobs.pop(key, None)
+            if self._job is not None and self._job.key == key:
+                self._job.generation = -1  # what it is making is not kept
+            self._condition.notify_all()
+
     def discard(self, db_path: str) -> None:
-        """Shutdown or storage rebind: drop the queued jobs and prepared leaves; a running job is discarded."""
+        """Drop the queued jobs and prepared leaves of a database; a running job is discarded."""
         db_path = str(db_path)
         with self._condition:
             self._generations[db_path] = self._generations.get(db_path, 0) + 1
@@ -863,10 +896,10 @@ class _LeafPrep:
     # -- worker --------------------------------------------------------------------------------------------
 
     def wait_idle(self, timeout: float) -> bool:
-        """True once no job is queued or running (tests and diagnostics)."""
+        """True once no job runs or could run now: those that wait for the end of a turn don't count (tests, diagnostics)."""
         with self._condition:
             return self._condition.wait_for(
-                lambda: not self._jobs and not self._running, timeout
+                lambda: not self._running and (not self._jobs or self._foreground_active()), timeout
             )
 
     def _run(self) -> None:
@@ -874,8 +907,9 @@ class _LeafPrep:
             with self._condition:
                 self._running, self._job = False, None
                 self._condition.notify_all()
-                while not self._jobs:
-                    self._condition.wait()
+                while not self._jobs or self._wait_for_turns():
+                    if not self._jobs:
+                        self._condition.wait()
                 job = self._jobs.pop(next((key for key, job in self._jobs.items() if not job.early), next(iter(self._jobs))))
                 self._running, self._job = True, job
             try:
@@ -890,9 +924,9 @@ class _LeafPrep:
                     exc_info=True,
                 )
             self.save_changed()
-            if job.gave_way:
-                job.gave_way = False
-                with self._condition:  # it goes on after the other chat, unless its own next turn has asked meanwhile
+            if job.interrupted:
+                job.interrupted = False
+                with self._condition:  # it goes on after the turn or the other chat, unless its own next turn has asked meanwhile
                     if self._generations.get(job.db_path, 0) == job.generation:
                         self._jobs.setdefault(job.key, job)
 
@@ -994,9 +1028,10 @@ class _LeafPrep:
         return guard.max_calls // 2 if others else 0
 
     def _gives_way(self, job: _Job) -> bool:
+        """To a turn in any chat, and an early job to a chat near its trigger."""
         with self._condition:
-            job.gave_way = job.early and any(not other.early for other in self._jobs.values())
-        return job.gave_way
+            job.interrupted = self._foreground_active() or job.early and any(not other.early for other in self._jobs.values())
+        return job.interrupted
 
     def _held_by_spend_guard(self, profile: tuple[str, str], conversation_id: str, guard) -> None:
         """#3443: the job returns because its own guard has no room; the next enqueue tries again."""
@@ -1068,9 +1103,10 @@ class _LeafPrep:
                     continue
                 if self._level_three_merges.get(job.key, {}).get(ids) == signature:
                     continue
+            if self._gives_way(job):
+                return
             if (
                 not self._current(job, conn)  # includes the generation check
-                or self._foreground_active()
                 or time.monotonic() < self._quota_until.get(profile, 0)
                 or hermes_auxiliary_compression_max_concurrency(job.hermes_home) == 1
                 or not summary_route_available(config.summary_model, config.summary_fallback_models, job.breaker, prune=False)
@@ -1082,8 +1118,6 @@ class _LeafPrep:
                 return
             if not guard.allows():
                 self._held_by_spend_guard((job.hermes_home, job.db_path), job.conversation_id, guard)
-                return
-            if self._gives_way(job):
                 return
             first = job.merges_first and not (job.early and self._calls_kept_for_others(guard, job.key))
             if not _merge_call_available(guard, first) or not self._call_slot.acquire(blocking=False):
@@ -1343,7 +1377,7 @@ class _LeafPrep:
 
         starts_early = bounds[0] < job.threshold_tokens - 0.15 * job.context_length
         while freed < need and len(chain) < self._leaf_limit(job.key, starts_early) and position < len(rows):
-            if self._foreground_active():
+            if self._gives_way(job):
                 return
             if _is_stored_preserved_context(rows[position]):
                 return  # the foreground decides whether to exclude or cover a preserved row at the head
@@ -1358,8 +1392,8 @@ class _LeafPrep:
             if job.foreground_guard.remaining() < _MIN_FOREGROUND_SLOTS:
                 return
             kept = self._calls_kept_for_others(guard, job.key) if job.early else 0
-            if (kept and guard.remaining() <= kept) or self._gives_way(job):
-                return  # these calls, and the worker, are for the chats that come close to their trigger
+            if kept and guard.remaining() <= kept:
+                return  # these calls are for the chats that come close to their trigger
             if not guard.allows():
                 if chunk_end(lambda index: measure(index, cached=True)) > position:  # opens no file
                     self._held_by_spend_guard((job.hermes_home, job.db_path), job.conversation_id, guard)
@@ -1600,6 +1634,7 @@ class _PrepCall:
 
         with self.state._condition:
             if self.state._foreground_active():
+                self.state._job.interrupted = True
                 raise LeafPrepUnavailable("foreground turn in flight")
             if self.sources and not _merge_call_available(self.guard, self.first):
                 raise LeafPrepUnavailable("background merge call reserve reached")
@@ -1681,6 +1716,7 @@ class compress_in_flight:
         if self._on:
             with _LEAF_PREP._condition:
                 _LEAF_PREP._compressing -= 1
+                _LEAF_PREP._condition.notify_all()
             used, _LEAF_PREP._pass.used = _LEAF_PREP._pass.used, self._outer
             _LEAF_PREP.settle_pass(used)
             _LEAF_PREP.save_changed()
@@ -1874,6 +1910,14 @@ def restore(engine) -> bool:
 
 def discard(db_path) -> None:
     _LEAF_PREP.discard(str(db_path))
+
+
+def engine_opened(engine, db_path) -> None:
+    _LEAF_PREP.engine_opened(engine, str(db_path))
+
+
+def engine_left(engine, db_path) -> None:
+    _LEAF_PREP.engine_left(engine, str(db_path))
 
 
 def ready_chain(db_path, conversation_id: str, frontier: int) -> List[PreparedLeaf]:

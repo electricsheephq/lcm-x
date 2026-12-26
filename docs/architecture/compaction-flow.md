@@ -153,6 +153,12 @@ generation must be the same as at the start of the job. Text, order, model and
 settings are checked before use, as for every prepared leaf and merge. The job
 then ends, and the next turn's job starts from the new frontier.
 
+Nothing that happens in another chat ends a job for good. A turn in any chat
+stops the calls; the job waits for its end and goes on where it stopped
+(`_wait_for_turns`). An engine that closes takes only the job of its own chat
+along (`engine_left`), unless another engine has the same chat; the last engine
+of a database drops everything that is in memory.
+
 ### Between turns
 
 ```mermaid
@@ -273,7 +279,7 @@ The detail line is followed by up to eight unmapped host-row diagnostics with me
 | `route_fingerprint_mismatch` | The summary route or its settings changed after the leaf was prepared |
 | `coverage_digest_mismatch` | The stored rows the leaf covers changed after it was prepared |
 | `fence_conflict` | Another publication took that position first, found while the leaf was being published |
-| `stale_evicted` | The process-wide cache of prepared leaves passed 64 and this conversation's chain was dropped to make room. It shows in the status counters only; no log line is written |
+| `stale_evicted` | The process-wide cache of prepared leaves passed 256 and this conversation's chain was dropped to make room. It shows in the status counters only; no log line is written |
 
 The tool-group check treats a call and its result as one unit. It follows the
 rows the leaf reads, including stored rows the host list no longer shows, and
