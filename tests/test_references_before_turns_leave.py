@@ -83,16 +83,22 @@ def chat(tmp_path):
 @pytest.fixture
 def today(tmp_path_factory, monkeypatch):
     """The same list without the references."""
-    def compact(rows):
+    def compact(rows, **more):
         other = Chat(tmp_path_factory.mktemp("today"))
         with monkeypatch.context() as patch:
             patch.setattr(LCMEngine, "_stub_large_tool_results_for_active_replay", lambda self, messages, write=True: messages)
-            return other.compact(rows), other
+            return other.compact(rows, **more), other
     return compact
 
 
 def questions(rows):
     return [row["content"] for row in rows if row["role"] == "user" and row["content"].startswith("question")]
+
+
+def contents(rows):
+    """The name of its file aside, a reference says which output it stands for."""
+    return [(row["role"], f"reference to {row['tool_call_id']}" if str(row["content"]).startswith(REFERENCE) else row["content"])
+            for row in rows]
 
 
 def references(rows):
@@ -195,7 +201,22 @@ def test_a_restart_stores_nothing_twice(chat):
     chat.start()
     new = turns(10, start=len(MIXED))
     chat.engine.ingest([*deepcopy(out), *new])
-    assert chat.stored() == [*held, *((row["role"], row["content"]) for row in new)]
+    assert chat.stored() == [*held, *contents(new)]
+
+
+def test_a_child_session_stores_nothing_twice(chat):
+    """With ``compression.in_place: false`` Hermes goes on in a new session. The store holds outputs of 12,000 characters
+    and more as references itself, so the list before and after says the same to it: only the commit proof tells."""
+    rows = turns(*MIXED)
+    out = chat.compact(rows)
+    assert references(out) and len(out) == len(rows)
+    chat.engine.on_session_end("S", rows)  # Hermes hands over the list from before
+    chat.engine.on_session_start("child", boundary_reason="compression", old_session_id="S", platform="telegram",
+                                 conversation_id="conv", context_length=WINDOW)
+    new = turns(10, start=len(MIXED))
+    chat.engine.ingest([*deepcopy(out), *new])
+    held = [(row["role"], row["content"]) for row in chat.engine._store.get_session_messages("child", limit=10_000)]
+    assert held == contents(new)
 
 
 def test_a_cut_starts_from_the_lighter_list(chat, today):
@@ -222,6 +243,29 @@ def test_a_list_that_stays_over_the_threshold_is_not_changed(chat):
     assert THRESHOLD < chat.size < WINDOW * 0.85
 
 
+def test_references_alone_never_stand_at_or_over_the_threshold(chat, today):
+    """They save 14 %, and no turn can leave: the list is made shorter as before."""
+    rows = long_turn(*[8_000] * 2, *[1_900] * 42)
+    out = chat.compact(rows)
+    before, _ = today(rows)
+    assert chat.size > WINDOW * 0.85
+    assert contents(out) == contents(before) != contents(rows)
+
+
+@pytest.mark.parametrize("case", ["recovery", "exception"])
+def test_where_the_list_itself_is_in_doubt_it_is_cut_as_before(chat, today, monkeypatch, case):
+    """After the provider's own "too long" error, and after an exception in the compaction."""
+    if case == "exception":  # the fit that follows one, without the way there
+        def compress(self, messages, current_tokens):
+            self.ingest(messages)
+            return self._survival_fit(messages, messages, current_tokens, "exception", after_exception=True)
+        monkeypatch.setattr(LCMEngine, "compress", compress)
+    rows, more = turns(*MIXED), {"bypass_cooldown": True} if case == "recovery" else {}
+    out = chat.compact(rows, **more)
+    before, _ = today(rows, **more)
+    assert contents(out) == contents(before) != contents(rows)
+
+
 @pytest.mark.parametrize("config", [{"large_output_active_replay_stubbing_enabled": False}, {"large_output_externalization_enabled": False}],
                          ids=["no-references", "no-files"])
 def test_with_the_setting_off_turns_leave_as_before(tmp_path, today, config):
@@ -234,7 +278,7 @@ def test_without_large_outputs_nothing_changes(chat, today):
     rows = turns(*[1_900] * 50)
     before, _ = today(rows)
     out = chat.compact(rows)
-    assert [(row["role"], row["content"]) for row in out] == [(row["role"], row["content"]) for row in before]
+    assert contents(out) == contents(before)
 
 
 def test_an_output_whose_file_cannot_be_written_stays_whole(chat, today, monkeypatch):

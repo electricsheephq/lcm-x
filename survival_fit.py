@@ -473,6 +473,8 @@ class SurvivalFitMixin:
                             "tokens=%d->%d, budget=%d)", count, reason, before, size, budget)
                 self._last_survival_fit = {"reason": reason, "dropped_rows": 0, "references": count, "notice": "",
                                            "at": time.time(), "uncovered_rows": 0, "reached_budget": size <= budget}
+                if self._last_compression_status == "noop":  # a rewrite that Hermes commits: it gets a commit proof (#1286)
+                    self._last_compression_status = "sanitized"
                 return lighter
         if plan is not None:
             pass
