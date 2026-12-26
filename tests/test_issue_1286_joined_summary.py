@@ -169,6 +169,30 @@ def test_odd_texts_that_are_stored_under_their_id(cut, text):
     assert start(cut, joined(cut.block, odd)) == []
 
 
+@pytest.mark.parametrize("end", [" ", "\n", " \n\n\t"], ids=repr)
+@pytest.mark.parametrize("next_one", [False, True], ids=["last", "one-more-behind-it"])
+def test_blanks_that_hermes_cuts_off_the_end(cut, end, next_one):
+    """The store holds the message as it was sent; Hermes loads the chat without the blanks at the end of each message."""
+    with opened(cut.path) as engine:
+        sent = [cut.row("sent", "user", f"  one more thing{end}"), cut.row("next", "user", "and another")][:1 + next_one]
+        for number in range(len(sent)):
+            engine.ingest([*deepcopy(cut.rows), *sent[:number + 1]])
+        assert stored(engine)[-len(sent)][1] == sent[0]["content"]
+    cut.rest = []
+    shown = [{**row, "content": row["content"].rstrip()} for row in sent]
+    assert start(cut, joined(cut.block, *shown)) == []
+
+
+@pytest.mark.parametrize("shown", ["one more thing", " one more thing", "  one  more thing", "  one more thing\n\n", "  one more\nthing"])
+def test_blanks_elsewhere_are_a_difference(cut, shown):
+    """At the beginning, inside, or at the end of the list's text where the store has none."""
+    with opened(cut.path) as engine:
+        engine.ingest([*deepcopy(cut.rows), cut.row("sent", "user", "  one more thing ")])
+    cut.rest = []
+    head = joined(cut.block, cut.row("sent", "user", shown))
+    assert start(cut, head) == keys([head])
+
+
 @pytest.mark.parametrize("texts", [("ok", "ok\n\nand a word more"), ("ok\n\nand a word more", "ok")], ids=["longer", "shorter"])
 def test_an_edited_message(cut, texts):
     """The host keeps the id of a message that was edited, and the store holds both texts under it. Each of them is known,
