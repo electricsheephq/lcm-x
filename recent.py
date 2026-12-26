@@ -910,24 +910,28 @@ def _stored_text_coverage(days, end, rollup):
 
 
 def _name_late_messages(conn, legacy, legacy_bytes, rollups, days, event_time_dates, calendar):
-    """Name the late messages beside the stored texts of a stored-section answer; without any, keep its bytes."""
-    named, rows = False, {row["rollup_id"]: row for row in rollups}
+    """Name beside each stored text of a stored-section answer what it can lack; if nothing is missing, keep its bytes.
+
+    An answer made of the days carries these sections too: there only the late messages stand beside them, because
+    the days name the others.
+    """
+    named, shown, rows = False, [], {row["rollup_id"]: row for row in rollups}
     for section in legacy["sections"]:
-        if section["kind"] != "rollup":
-            continue
-        start, end = _rollup_interval(section, calendar)
-        raw, late = _stored_text_coverage(
-            [day for day in days if start <= day.start < end], end, rows[section["rollup_id"]])
-        if not late:
-            continue
-        named = True
-        section["uncovered"] = _format_uncovered(raw)
-        if raw.proof != "exact":
-            section["coverage_proof"] = raw.proof
-        rest = _RecentSection(start, end, section, [], [], raw.uncovered)
-        _recent_load_rest(conn, [rest], event_time_dates)
-        section["uncovered"].update(rest.load_rest or {})
-    return _shorten_legacy(legacy) if named else legacy_bytes
+        if section["kind"] == "rollup":
+            start, end = _rollup_interval(section, calendar)
+            raw, late = _stored_text_coverage(
+                [day for day in days if start <= day.start < end], end, rows[section["rollup_id"]])
+            section = section if late else dict(section)
+            if raw.uncovered:
+                named = True
+                section["uncovered"] = _format_uncovered(raw)
+                if raw.proof != "exact":
+                    section["coverage_proof"] = raw.proof
+                rest = _RecentSection(start, end, section, [], [], raw.uncovered)
+                _recent_load_rest(conn, [rest], event_time_dates)
+                section["uncovered"].update(rest.load_rest or {})
+        shown.append(section)
+    return _shorten_legacy({**legacy, "sections": shown}) if named else legacy_bytes
 
 
 def _day_count(calendar, start, end):
