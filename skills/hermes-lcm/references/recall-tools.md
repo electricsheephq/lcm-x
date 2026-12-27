@@ -271,7 +271,8 @@ Use after bounded baseline refs exist. It validates/hydrates exact refs, keeps o
 
 If a message begins with LCM-X's own summary, this tool, `lcm_compile_evidence` and `lcm_compute` take evidence only from
 the person's words behind it. A quote from the summary is refused with `quote_is_from_lcm_x_summary_not_from_the_person`:
-quote the person's words, or look for the original message.
+quote the person's words, or look for the original message. A message that is only a summary, or a proven copy, is missing for
+these tools (`missing_source_row`). One stored as a file with a summary in front gives no evidence from its stub.
 
 ### `lcm_compute`
 

@@ -18,7 +18,7 @@ import time
 from typing import Any, Callable, Mapping, Sequence
 
 from .retrieval_core import lead_with_incomplete
-from .head_copy import QUOTE_FROM_SUMMARY, words_start
+from .head_copy import QUOTE_FROM_SUMMARY, evidence_start
 from .store import get_recall_message
 from .occurrence_time import resolve_occurrence_time
 from .reasoning import (
@@ -349,7 +349,7 @@ def _resolve_candidate(
 
     proposed_quote = str(raw.get("quote") or "")
     # A row can begin with LCM-X's own summary. It is no evidence of what the row's role said, whoever gave the reference.
-    own_start = max(declared_start, words_start(getattr(engine._store, "connection", None), row) or 0)
+    own_start = max(declared_start, evidence_start(getattr(engine._store, "connection", None), row))
     if own_start >= declared_end or (proposed_quote not in content[own_start:declared_end]
                                      and proposed_quote in content[declared_start:declared_end]):
         return None, QUOTE_FROM_SUMMARY

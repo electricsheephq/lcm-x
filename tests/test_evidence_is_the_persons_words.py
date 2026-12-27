@@ -7,7 +7,8 @@ import pytest
 from hermes_lcm import tools
 from hermes_lcm.adaptive_retrieval import MAX_EVIDENCE_CHARS, _candidate_from_item
 from hermes_lcm.evidence_compiler import SELECTOR_SCHEMA_VERSION
-from tests.test_old_chat_opens_fast import MARK, SUMMARY_REFUSED, other_chat  # noqa: F401
+from tests.test_old_chat_opens_fast import MARK, SUMMARY_REFUSED, head, marked, other_chat, pack  # noqa: F401
+from tests.test_old_chat_opens_fast import say as say_at
 
 CHALLENGE, LAUNCH = "The PlankChallenge happened on 2023-10-05.", "The Launch happened on 2023-10-01."
 DAYS, ORDER = "How many days between the PlankChallenge and launch?", "What is the order of events?"
@@ -100,3 +101,87 @@ def test_a_long_message_is_still_cut_to_one_quote(other_chat):  # noqa: F811
     row, = say(ask, "The boiler was ordered. " * 200)
     found = _candidate_from_item(ask("lcm_expand", store_id=row), engine=ask.engine)
     assert (found.span_start, found.span_end, len(found.quote)) == (0, MAX_EVIDENCE_CHARS, MAX_EVIDENCE_CHARS)
+
+
+VACATIONS = "How many vacations did I take this year?"
+
+
+def test_a_vacation_with_a_proven_copy_counts_once(other_chat):  # noqa: F811
+    _, _, ask = other_chat
+    engine, bali = ask.engine, "I took a vacation to Bali on 2023-10-19."
+    first = say_at(engine, 20, bali)
+    copy = marked(engine, 21, head(engine, [2]) + "\n\n" + bali, sent=20)
+    assert ask("lcm_expand", store_id=copy)["store_id"] == copy  # stored twice, and the searches show it once
+    assert [hit["store_id"] for hit in ask("lcm_grep", query="Bali", session_scope="all")["results"]] == [first]
+
+    result = compile_auto(ask, [], VACATIONS)
+
+    certificate = result["coverage_certificate"]
+    assert (certificate["distinct_keys"], certificate["ungrounded_key_clauses"]) == (1, 0)
+    assert result["computation"] is not None
+
+
+@pytest.mark.parametrize("other_chat", ["The hallway was measured twice. " * 60], indirect=True, ids=["long-summary"])
+def test_the_answer_behind_a_long_summary_is_found_beside_its_question(other_chat):  # noqa: F811
+    _, _, ask = other_chat
+    lead = say_at(ask.engine, 20, "How long is your commute?", "assistant")
+    row = marked(ask.engine, 21, head(ask.engine, [1], "The hallway was measured twice. " * 60) + "\n\nMy commute is 35 minutes.")
+
+    result = compile_auto(ask, [f"lcm:{lead}:0-25"], "How long is my commute?")
+
+    assert result["state"] == "answer_sufficient" and "35 minutes" in result["context"]
+    assert result["novel_exact_refs"][0].startswith(f"lcm:{row}:")
+
+
+@pytest.mark.parametrize("exact", [True, False], ids=["exact-ref", "place-only"])
+def test_a_message_copied_from_the_transcript_is_found_with_its_mark(other_chat, exact):  # noqa: F811
+    row, begin, ask = other_chat
+    item = ask("lcm_load_session", session_id="chat", include_exact_ref=exact)["messages"][-1]
+    assert item["store_id"] == row and item["content"] == MARK + WORDS and ("exact_ref" in item) is exact
+
+    baseline = compile_auto(ask, [item])["baseline"]
+
+    assert baseline["hydrated_exact_ref_count"] == 1
+    behind = compile_auto(ask, [f"lcm:{row}:{begin}-{begin + len(WORDS)}"])["baseline"]
+    assert baseline["hydrated_exact_refs_sha256"] == behind["hydrated_exact_refs_sha256"]
+
+
+def test_an_ordinary_message_that_begins_with_the_mark_keeps_it(other_chat):  # noqa: F811
+    _, _, ask = other_chat
+    text = MARK + "Paris"
+    row, = say(ask, text)
+    item = ask("lcm_expand", store_id=row, content_offset=0)
+    found = _candidate_from_item(item, engine=ask.engine)
+    assert (found.quote, found.span_start, found.span_end) == (text, 0, len(text))
+    whole = compile_auto(ask, [f"lcm:{row}:0-{len(text)}"])["baseline"]["hydrated_exact_refs_sha256"]
+    assert compile_auto(ask, [item])["baseline"]["hydrated_exact_refs_sha256"] == whole
+
+
+@pytest.mark.parametrize("ours", [True, False], ids=["behind-a-summary", "the-person-alone"])
+def test_the_stub_of_a_large_message_shows_no_evidence_from_the_summary(other_chat, ours):  # noqa: F811
+    """The row is stored as a file, by the real way of storing; its stub shows the beginning of the text."""
+    _, _, ask = other_chat
+    engine, oslo = ask.engine, "I took a vacation to Oslo on 2023-09-03."
+    first = engine._store.append("another", {"role": "user", "content": "the first question"}, conversation_id="another")
+    front = head(engine, [first], oslo, session="another") if ours else oslo
+    engine.ingest([{"role": "user", "content": front + "\n\n" + "The tomatoes grow. " * 7_000}])
+    row, stub = engine._store.connection.execute("SELECT store_id, content FROM messages ORDER BY store_id DESC").fetchone()
+    assert stub.startswith("[Externalized payload: kind=raw_payload") and oslo in stub
+
+    evidence, refused = pack(ask, 0, len(stub), oslo, row)
+    counted = compile_auto(ask, [], VACATIONS)["coverage_certificate"]["material_clauses"]
+    at = stub.index(oslo)
+    result = json.loads(tools.lcm_compute({"question": DAYS, "question_date": "2027-06-01", "evidence_complete": True, "operands": [
+        {"store_id": row, "span_start": at, "span_end": at + len(oslo), "quote": oslo, "label": "Oslo"}] * 2}, engine=engine))
+
+    assert (evidence == [], refused, counted) == ((True, [SUMMARY_REFUSED], 0) if ours else (False, [], 1))
+    assert (SUMMARY_REFUSED in str(result.get("reason"))) is ours
+    assert "lcm_expand(externalized_ref=" in ask("lcm_expand", store_id=row)["content"]  # the way to the file stays
+
+
+def test_a_row_that_no_tool_shows_is_missing_for_all_of_them(other_chat):  # noqa: F811
+    _, _, ask = other_chat
+    ours = head(ask.engine, [1], f"{CHALLENGE} {LAUNCH}")
+    row = marked(ask.engine, 20, ours)  # only a summary
+    assert pack(ask, 0, len(ours), CHALLENGE, row) == ([], ["missing_source_row"])
+    assert compute(ask, [row, row])["reason"] == f"operands[0]: message store_id {row} does not exist"

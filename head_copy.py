@@ -171,14 +171,16 @@ def _recorded_carrier_emission(conn, row):
         return False
 
 
-def known_head_copy_parts(conn, row, *, load_coverage=None, find_original=True) -> tuple[int, int | None, list[int]] | None:
-    """Prove a stored copy and return its prefix end, optional original row id and node ids."""
-    if conn is None or not _head_copy_candidate(row):
-        return None
+def _is_marked(conn, row) -> bool:
     relation = _read_head_copy_candidates(
         conn, "SELECT 1 FROM message_relations WHERE store_id=? AND kind='generated_unproven'", (row["store_id"],)
     )
-    if relation is None or relation.fetchone() is None:
+    return relation is not None and relation.fetchone() is not None
+
+
+def known_head_copy_parts(conn, row, *, load_coverage=None, find_original=True) -> tuple[int, int | None, list[int]] | None:
+    """Prove a stored copy and return its prefix end, optional original row id and node ids."""
+    if conn is None or not _head_copy_candidate(row) or not _is_marked(conn, row):
         return None
     return _verify_marked_head_copy(conn, row, load_coverage=load_coverage, find_original=find_original)
 
@@ -251,6 +253,18 @@ def words_start(conn, row) -> int | None:
         start = len(row["content"]) - len(rest)
         rest = text_behind_head(conn, {**row, "content": rest}) if rest else None
     return start
+
+
+def evidence_start(conn, row) -> int:
+    """Like ``words_start``, or 0; a marked row kept as a file has no words: its stub's preview can show the summary."""
+    if conn is not None and (row.get("content") or "").startswith("[Externalized payload: kind=") and _is_marked(conn, row):
+        return len(row["content"])
+    return words_start(conn, row) or 0
+
+
+def without_mark(quote, content, begins) -> str:
+    """Take SUMMARY_TAKEN_OFF off a shown text, but only if the row's own words stand there without it."""
+    return bare if begins and content.startswith(bare := quote.removeprefix(SUMMARY_TAKEN_OFF), begins) else quote
 
 
 def head_copies_in_list(conn, where, args) -> tuple[set[int], dict[int, int]]:
