@@ -3315,7 +3315,8 @@ class CompactionMixin:
             )
             candidate_tokens = self._survival_measure(candidate) + overhead + recall
         if (
-            candidate_tokens > target
+            not candidate
+            or candidate_tokens > target
             or (cap is not None and count_messages_tokens(candidate) + recall > cap)
             or self._committed_replay_drops(working_messages, start, **(
                 {"uid_first": False} if uid_recognition_enabled(self) else {}))[0]  # #457
@@ -3349,7 +3350,7 @@ class CompactionMixin:
             choose_stub_replay=partial(self._choose_stub_replay, messages, cap, overhead, target, 0),
         )
         after = self._survival_measure(candidate) + overhead
-        if after > target or (cap is not None and count_messages_tokens(candidate) > cap):
+        if not candidate or after > target or (cap is not None and count_messages_tokens(candidate) > cap):
             for key, value in zip(keys, saved):
                 self._write_compaction_metadata(key, json.dumps(value, sort_keys=True), skip_unchanged=True)
             self._pending_emission_candidates = pending
