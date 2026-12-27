@@ -302,8 +302,8 @@ def test_externalized_saved_form_is_read_once_per_ingest(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("mode", ["on", "shadow", "off"])
-def test_the_saved_form_rule_runs_only_with_host_ids_on(tmp_path, monkeypatch, summaries, mode):
-    """With ids `shadow` or `off`, restarts and compactions never reach the saved-form match; `on` does."""
+def test_the_saved_form_is_compared_once_without_host_ids(tmp_path, monkeypatch, summaries, mode):
+    """With ids `shadow` or `off`, a whole step is compared with its stored rows once; then its recorded form finds it."""
     from hermes_lcm import host_uid
 
     monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
@@ -328,4 +328,5 @@ def test_the_saved_form_rule_runs_only_with_host_ids_on(tmp_path, monkeypatch, s
             engine.ingest(deepcopy(view))
             engine.note_turn_complete()
             engine.compress(deepcopy(view), current_tokens=count_messages_tokens(view), force=True)
-    assert bool(calls) == (mode == "on"), calls
+            assert [row["role"] for row in _rows(engine)].count("tool") == 1
+    assert calls and (mode == "on" or len(calls) == 1), calls

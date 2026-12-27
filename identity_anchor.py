@@ -1824,7 +1824,10 @@ class IdentityAnchorMixin:
                     or str(message.get("tool_call_id") or "") != str(row.get("tool_call_id") or "")):
                 return None
             proven = proven or timed or bool(uids)
-            if self._message_replay_identity(message, strip_carrier=False) in self._stored_row_forms(row):
+            shown = self._message_replay_identity(message, strip_carrier=False)
+            # The recorded form first: it is text, the row's own form can be a large file.
+            if (shown == self._message_replay_identity(row, stored_row=True, with_host_rewrite=True)
+                    or shown in self._stored_row_forms(row)):
                 continue
             if not self._uid_saved_form_matches(message, row):
                 return None
