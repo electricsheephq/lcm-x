@@ -356,6 +356,10 @@ def _make_command_handler(handle_lcm_command, engine, resolve_active_lcm_engine,
                     if _selected is None:
                         raise ValueError("cold-read store selection is not provable")
                     transient_engine = engine.clone_for_agent()
+                    # Detached-probe precedent (unended_catchup, host_row_recovery):
+                    # a transient must never discard sibling preparation, not
+                    # even on the bind-failure path inside _bind_storage.
+                    transient_engine._discard_prepared_leaves = lambda: None
                     # Never inherit the launch profile's sharing opt-in: the
                     # transient reader is strictly own-path/stamp-matched.
                     transient_engine._config.allow_shared_database = False

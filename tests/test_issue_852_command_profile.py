@@ -1,6 +1,7 @@
 """Slash commands must respect profile and bound-session ownership (#852)."""
 
 import importlib.util
+from contextlib import suppress
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -366,6 +367,47 @@ def test_dispose_transient_engine_marks_clone_closed(plugin, engines):
     assert transient._stable_use_closed is True
     assert transient._storage_ready is False
     assert transient.__dict__.get("_store") is None
+
+
+def test_cold_bind_failure_preserves_sibling_preparation(
+    plugin, engines, monkeypatch, tmp_path
+):
+    # A transient whose storage bind fails partway (after MessageStore opens)
+    # must not discard background preparation queued for live sibling engines
+    # on the same database (#2125 follow-up).
+    prototype, session = engines
+    _install_profile_helper(monkeypatch, tmp_path)
+    from hermes_lcm import leaf_prep
+
+    db_path = str(session._store.db_path)
+    discards = []
+    original_discard = leaf_prep._LEAF_PREP.discard
+
+    def counting_discard(path):
+        discards.append(path)
+        return original_discard(path)
+
+    monkeypatch.setattr(leaf_prep._LEAF_PREP, "discard", counting_discard)
+    generation_before = leaf_prep._LEAF_PREP.generation(db_path)
+
+    # Force a late helper failure inside _bind_storage.
+    def failing_ctor(*_args, **_kwargs):
+        raise RuntimeError("simulated helper failure")
+
+    monkeypatch.setattr(
+        engine_module, "LifecycleStateStore", failing_ctor, raising=False
+    )
+    handler, _ = _handler(plugin, monkeypatch, prototype, {
+        "HERMES_SESSION_ID": "fresh-session", "HERMES_SESSION_PROFILE": "session",
+    })
+
+    # The bind failure may surface as an exception from lazy helper access;
+    # either way the sibling preparation generation must be untouched and
+    # no discard may have run.
+    with suppress(Exception):
+        handler("status")
+    assert leaf_prep._LEAF_PREP.generation(db_path) == generation_before
+    assert discards == []
 
 
 @pytest.mark.parametrize("raw_args", ["status", "embed warmup"])
