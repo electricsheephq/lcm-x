@@ -13,13 +13,13 @@ from tests.test_recall_partial_index import (
 from tests.test_recall_partial_index import engine as partial_engine  # noqa: F401 - pytest fixture
 
 
-@pytest.mark.parametrize("end_noted", [True, False], ids=["end-noted", "no-end"])
-def test_new_chat_only_boosts_the_running_session(chat, end_noted):  # noqa: F811
+@pytest.mark.parametrize("ended", [True, False], ids=["end-and-reset", "reset-only"])
+def test_new_chat_only_boosts_the_running_session(chat, ended):  # noqa: F811
     chat._config.recall_arm_weights = {"fts": 0.61}  # rank one scores exactly 0.01 before the bonus
     chat._config.recall_recency_floor = 1
     chat.on_session_start("before", conversation_id="messenger", context_length=200_000)
     old_message = {"role": "user", "content": "The kiln fires at 1240 degrees."}
-    if end_noted:
+    if ended:
         chat.on_session_end("before", [old_message])
     else:
         chat._store.append("before", old_message, conversation_id="messenger")
@@ -65,6 +65,21 @@ def test_compression_predecessor_keeps_the_bonus(chat, read_error):  # noqa: F81
         assert boosted[old] == scores[old]
     else:
         assert boosted[old] == pytest.approx(1.5 * scores[old], abs=1.25e-6)
+
+
+def test_every_earlier_part_keeps_the_bonus_after_several_compactions(chat):  # noqa: F811
+    parts = ["part-1", "part-2", "part-3", "now"]
+    chat.on_session_start(parts[0], conversation_id="messenger", context_length=200_000)
+    rows = []
+    for number, part in enumerate(parts):
+        if number:
+            chat.rollover_session(parts[number - 1], part, previous_messages=[], boundary_reason="compression",
+                                  conversation_id="messenger", context_length=200_000)
+        rows.append(chat._store.append(part, {"role": "user", "content": f"The kiln, note {number}."}, conversation_id="messenger"))
+    args = {"query": "kiln"}
+    neutral = {hit["store_id"]: hit["score"] for hit in json.loads(tools.lcm_recall({**args, "scope_bias": 0}, engine=chat))["hits"]}
+    boosted = {hit["store_id"]: hit["score"] for hit in json.loads(tools.lcm_recall(args, engine=chat))["hits"]}
+    assert {row: boosted[row] for row in rows} == pytest.approx({row: 1.5 * neutral[row] for row in rows}, abs=1.25e-6)
 
 
 def test_delegated_subagent_keeps_the_bonus(chat):  # noqa: F811
