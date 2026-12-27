@@ -183,7 +183,7 @@ from .message_analysis import (
 from .fresh_tail import FreshTailBoundary, resolve_fresh_tail_boundary, tool_group_safe_end
 from .message_patterns import compile_message_patterns, matches_message_pattern
 from . import aux_session as _aux_session
-from .aux_session import _DELEGATE_SOURCE, AuxiliarySessionMixin, DelegateChildMixin, drain_live_child_stores
+from .aux_session import _CLEANUP_HELPER_PLATFORM, _DELEGATE_SOURCE, AuxiliarySessionMixin, DelegateChildMixin, drain_live_child_stores
 from .placeholder_ledger import PlaceholderLedgerMixin
 from .reconcile import _COMPACTION_COMMIT_PROOF_METADATA_PREFIX, ReconcileMixin, _PRESERVED_OBJECTIVE_CONTEXT_PREFIX
 from .reconcile import _HERMES_PRUNED_TOOL_PLACEHOLDER, _QUOTED_MARKS_AS_FILES, _emission_identity, _strip_volatile_host_scaffolding
@@ -7279,11 +7279,11 @@ class LCMEngine(
             logger.debug("LCM could not read which routes Hermes gave session %s", session_id, exc_info=True)
 
     def _record_where_it_began(self, session_id: str, conversation_id: str, *, named: bool) -> None:
-        """Record where a session began (#3280). Compaction and ``/branch`` inherit the parent's beginning.
-        "" marks a move or history that LCM-X cannot place. No note means the session predates the notes or its start is unknown.
-        Record ignored chats too, in case they resume elsewhere. Failed writes wait for the next call."""
-        from .recent import _LOCAL_MESSAGE_LOOKUP, _LOCAL_PLATFORMS
-
+        """#3280: Hermes calls before a session's first turn, so this is when it can be seen that nothing was said in it yet: it
+        begins in this conversation. A session that goes on from another one or copies it (a compaction, ``/branch``) takes that
+        one's note. "" is a session with words from elsewhere: it was held in another conversation, too, or came with messages
+        that LCM-X doesn't have. No note: it is older than these notes, or nobody can tell. Only ids are written, for an ignored
+        chat too: it can go on where it isn't ignored. What can't be written in half a second waits for the next call."""
         try:
             key, store = session_began_key(session_id), str(self._db_path)
             unwritten = _UNWRITTEN_BEGINNINGS.setdefault(store, {})
@@ -7291,14 +7291,13 @@ class LCMEngine(
             def note(key):
                 return unwritten[key] if key in unwritten else self._store.read_metadata_json(key)
             began = note(key)
-            origin = began or conversation_id
-            messenger = origin.startswith("agent:") and (_LOCAL_PLATFORMS | {"detached"}).isdisjoint(origin.split(":")[2:3])
-            local = _LOCAL_PLATFORMS - {"cli"}  # The messenger's compactor can use "cli".
-            if began != "" and (began and named and began != conversation_id or
-                    not named and messenger and self._session_platform in local and (self._session_ignored or self._session_stateless)):
+            # Two kinds of agents come without a conversation id: one that only compacts, as "cli", and the chats that the
+            # dashboard or `hermes serve` runs in its own process. What is said there is not said in the messenger.
+            away = not named and self._session_platform not in ("cli", _CLEANUP_HELPER_PLATFORM, *(began or conversation_id).split(":")[2:3])
+            if began != "" and (away and (began or conversation_id).startswith("agent:") or began and named and began != conversation_id):
                 unwritten[key] = ""
-            elif began is None and ((gateway_key := conversation_id.startswith("agent:")) or not named):
-                if gateway_key and note(SESSION_BEGAN_SINCE_KEY) is None:
+            elif began is None and (away or conversation_id.startswith("agent:")):
+                if note(SESSION_BEGAN_SINCE_KEY) is None:
                     unwritten[SESSION_BEGAN_SINCE_KEY] = time.time()
                 with closing(sqlite3.connect(self._state_db_path().resolve().as_uri() + "?mode=ro", uri=True, timeout=0.4)) as host:
                     parent, config, said = host.execute(
@@ -7306,15 +7305,10 @@ class LCMEngine(
                         "FROM sessions WHERE id = ?", (session_id,)).fetchone()
                 if parent and json.loads(config or "{}").get("_reset_from") != parent:  # /new names a parent and takes nothing over.
                     began = note(session_began_key(parent))
-                    if messenger and began == conversation_id:
-                        family = [parent, *self._rotation_predecessor_session_ids(parent, max_hops=256), *self._identity_anchor_chain(parent)]
-                        if self._store.connection.execute(_LOCAL_MESSAGE_LOOKUP + " LIMIT 1",
-                                (json.dumps(list(dict.fromkeys(family))), json.dumps(sorted(local)), conversation_id)).fetchone():
-                            began = ""
                 else:
                     parent, began = session_id, None if said else conversation_id
-                if (gateway_key or parent != session_id) and (began is not None or not self._store.connection.execute(
-                        "SELECT 1 FROM messages WHERE session_id = ? AND conversation_id = ?", (parent, conversation_id)).fetchone()):
+                if began is not None or not self._store.connection.execute(
+                        "SELECT 1 FROM messages WHERE session_id = ? AND conversation_id = ?", (parent, conversation_id)).fetchone():
                     unwritten[key] = began if began == conversation_id else ""
             if notes := dict(unwritten):
                 with closing(writer_connection(store, timeout=0.5)) as conn, conn:

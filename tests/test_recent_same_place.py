@@ -298,35 +298,44 @@ def test_a_session_from_before_the_notes_that_goes_on_in_the_dashboard_is_not_sh
     _after_new(chats, HERE, "PRIVATE", "back in here")
 
 
-@pytest.mark.parametrize("helper", [None, "telegram", "cli", "gateway_hygiene"], ids=["open-only", "review", "compact", "cleanup"])
+@pytest.mark.parametrize("platform", ["desktop", "telegram", "cli", "gateway_hygiene"], ids=["open-only", "review", "compact", "cleanup"])
 @pytest.mark.parametrize("noted", [True, False], ids=["noted", "before-notes"])
-def test_opening_the_dashboard_keeps_yesterday(tmp_path, helper, noted):
+def test_a_read_only_dashboard_open_excludes_just_its_session_but_helpers_alone_do_not(tmp_path, platform, noted):
     chats = Chats(tmp_path, temporal_rollups_enabled=False)
+    _begin(chats, HERE, "before")
+    chats.say("before", "an earlier session", **HERE)
+    chats.engine.on_session_end("before", [])
     if noted:
         _begin(chats, HERE, "own")
     else:
         _hermes(chats, "own")
     chats.say("own", "messenger yesterday", **HERE)
-    if not noted:
-        _begin(chats, HERE, "first-note")
-        _bind(chats, "own", **HERE)
-    _bind(Chats(tmp_path, temporal_rollups_enabled=False), "own", platform="desktop")
-    if helper:  # Review inherits the messenger platform; the compactor may ingest the stop tail.
-        worker = Chats(tmp_path, temporal_rollups_enabled=False)
-        _bind(worker, "own", platform=helper)
-        if helper != "telegram":
-            worker.engine.ingest([_user("messenger stop tail", (datetime.now(timezone.utc) - NOON).total_seconds())])
-            assert worker.engine._store.connection.execute(
-                "SELECT source FROM messages WHERE content = 'messenger stop tail'").fetchone() == (helper,)
+    _bind(chats, "own", **HERE)
+    worker = Chats(tmp_path, temporal_rollups_enabled=False)
+    _bind(worker, "own", platform=platform)
+    # Review inherits the messenger platform. The compactor and cleanup can ingest the stop tail.
+    if platform in ("cli", "gateway_hygiene"):
+        worker.engine.ingest([_user("messenger stop tail", (datetime.now(timezone.utc) - NOON).total_seconds())])
+        assert worker.engine._store.connection.execute(
+            "SELECT source FROM messages WHERE content = 'messenger stop tail'").fetchone() == (platform,)
+    opened = platform == "desktop"
+    assert _began(chats).get("own") == ("" if opened else GROUP if noted else None)
     chats.engine.on_session_end("own", [])
-    _begin(chats, HERE, "new", parent="own", model_config=json.dumps({"_reset_from": "own"}))
-    answer = json.dumps(chats.ask())
-    assert "messenger yesterday" in answer
+    _begin(chats, HERE, "after", parent="own", model_config=json.dumps({"_reset_from": "own"}))
+    chats.say("after", "a later session", at=NOON + timedelta(hours=1), **HERE)
+    first = json.dumps(chats.ask())
+    assert "an earlier session" in first
+    assert ("messenger yesterday" in first) is (not opened)
+    chats.engine.on_session_end("after", [])
+    _begin(chats, HERE, "new", parent="after", model_config=json.dumps({"_reset_from": "after"}))
+    second = json.dumps(chats.ask())
+    assert "an earlier session" in second and "a later session" in second
+    assert ("messenger yesterday" in second) is (not opened and noted)
 
 
 @pytest.mark.parametrize("platform", ["desktop", "tui", "acp", "local", "gui", "api_server", "future_transport", ""])
 @pytest.mark.parametrize("noted", [True, False], ids=["noted", "before-notes"])
-def test_yesterday_uses_the_stored_platform_after_each_reset(tmp_path, platform, noted):
+def test_opening_in_another_platform_excludes_the_whole_session_after_each_reset(tmp_path, platform, noted):
     chats = Chats(tmp_path, temporal_rollups_enabled=False)
     if noted:
         _begin(chats, HERE, "own")
@@ -345,13 +354,11 @@ def test_yesterday_uses_the_stored_platform_after_each_reset(tmp_path, platform,
         with chats.engine._store.connection as conn:
             conn.execute("UPDATE messages SET source = '' WHERE content = 'another turn'")
     chats.engine.on_session_end("own", [])
-    local = platform in ("desktop", "tui", "acp", "local", "gui")
     for parent, session in (("own", "new1"), ("new1", "new2")):
         _begin(chats, HERE, session, parent=parent, model_config=json.dumps({"_reset_from": parent}))
         answer = json.dumps(chats.ask())
-        assert ("another turn" in answer) is (not local and (noted or session == "new1"))
-        assert ("messenger yesterday" in answer) is ("another turn" in answer)
-        assert _began(chats).get("own") == (GROUP if noted else None)
+        assert "another turn" not in answer and "messenger yesterday" not in answer
+        assert _began(chats)["own"] == "" and _began(chats)[session] == GROUP
         chats.engine.on_session_end(session, [])
 
 
@@ -401,6 +408,34 @@ def test_dashboard_without_lcm_is_first_ingested_as_messenger_history(tmp_path):
     _after_new(chats, HERE, "turn without the plugin", shown=True)
 
 
+def test_a_dashboard_turn_committed_only_in_hermes_stays_out_after_messenger_reload(tmp_path):
+    chats = Chats(tmp_path, temporal_rollups_enabled=False)
+    _begin(chats, HERE, "own")
+    begun = [_user("messenger history", 1800), _agent("messenger answer", 1790)]
+    chats.engine.ingest(begun)
+    desktop = Chats(tmp_path, temporal_rollups_enabled=False)
+    _bind(desktop, "own", platform="desktop")
+    # Hermes commits the turn, then the desktop process dies before LCM-X ingests it.
+    tail = [_user("dashboard question before the crash", 600), _agent("dashboard answer before the crash", 590)]
+    with sqlite3.connect(chats.path / "state.db") as host:
+        host.execute("ALTER TABLE messages ADD COLUMN content TEXT")
+        host.execute("ALTER TABLE messages ADD COLUMN timestamp REAL")
+        host.executemany("INSERT INTO messages (session_id, role, content, timestamp) VALUES ('own', ?, ?, ?)",
+                         [(turn["role"], turn["content"], turn["timestamp"]) for turn in tail])
+    assert chats.engine._store.get_session_count("own") == len(begun)
+
+    messenger = Chats(tmp_path, temporal_rollups_enabled=False)
+    _bind(messenger, "own", **HERE)
+    with sqlite3.connect(chats.path / "state.db") as host:
+        restored = [dict(role=role, content=content, timestamp=timestamp) for role, content, timestamp in host.execute(
+            "SELECT role, content, timestamp FROM messages WHERE session_id = 'own' AND content IS NOT NULL ORDER BY id")]
+    messenger.engine.ingest([*begun, *restored])
+    assert messenger.engine._store.connection.execute(
+        "SELECT content, source, conversation_id FROM messages WHERE content LIKE 'dashboard % before the crash' ORDER BY store_id"
+    ).fetchall() == [(turn["content"], "telegram", GROUP) for turn in tail]
+    _after_new(messenger, HERE, *(turn["content"] for turn in tail), news=(2,))
+
+
 @pytest.mark.parametrize("way", ["compacted there", "branched there"])
 def test_a_child_of_an_agent_without_a_conversation_id_is_not_shown(tmp_path, way):
     chats = Chats(tmp_path, temporal_rollups_enabled=False, ignore_session_patterns=["desktop:*"] if "branched" in way else [])
@@ -420,7 +455,7 @@ def test_a_child_of_an_agent_without_a_conversation_id_is_not_shown(tmp_path, wa
     _after_new(chats, HERE, "PRIVATE", "back in here")
 
 
-def test_a_compaction_in_the_messenger_checks_its_predecessors_rows(tmp_path):
+def test_a_compaction_inherits_its_predecessors_dashboard_note(tmp_path):
     chats = Chats(tmp_path, temporal_rollups_enabled=False)
     _begin(chats, HERE, "own")
     chats.say("own", "messenger yesterday", **HERE)
@@ -547,10 +582,7 @@ def test_a_branch_here_leaves_out_a_summary_of_dashboard_copies(tmp_path, compac
         with sqlite3.connect(chats.path / "state.db") as host:
             host.execute("ALTER TABLE sessions ADD COLUMN end_reason TEXT")
             host.execute("UPDATE sessions SET end_reason = 'compression' WHERE id = 'own'")
-        # The compacted parent already had a positive note before the dashboard's row was considered.
-        chats.engine._store.write_metadata_json(["session_began:compacted"], json.dumps(GROUP))
-        if compaction == "recorded":
-            chats.engine._record_rotation_predecessor(parent, "own")
+        _bind(chats, parent, **HERE, **(dict(boundary_reason="compression", old_session_id="own") if compaction == "recorded" else {}))
     _hermes(chats, "branch", parent=parent, said=len(history))
     _bind(chats, "branch", **HERE)
     chats.engine.ingest([*history, _user("continue here", 3550), _agent("continuing", 3540)])
@@ -561,6 +593,39 @@ def test_a_branch_here_leaves_out_a_summary_of_dashboard_copies(tmp_path, compac
     _node(chats, "branch", "summary of dashboard copies", [store_id for store_id, _, _ in copies],
           at=datetime.fromtimestamp(history[2]["timestamp"], timezone.utc))
     _after_new(chats, HERE, "summary of dashboard copies", "dashboard words", "dashboard answer", news=(2,))
+
+
+def test_resuming_and_branching_an_older_group_session_keeps_dashboard_copies_out(tmp_path):
+    chats = Chats(tmp_path, temporal_rollups_enabled=False)
+    _begin(chats, HERE, "own")
+    begun = [_user("earlier group question", 9000), _agent("earlier group answer", 8990)]
+    chats.engine.ingest(begun)
+    for parent, session in (("own", "later"), ("later", "latest")):
+        chats.engine.on_session_end(parent, [])
+        _begin(chats, HERE, session, parent=parent, model_config=json.dumps({"_reset_from": parent}))
+        chats.engine.ingest([_user(f"group turn in {session}", 8000)])
+
+    desktop = Chats(tmp_path, temporal_rollups_enabled=False)
+    _bind(desktop, "own", platform="desktop")
+    tail = [_user("words spoken in the dashboard", 3600), _agent("answer spoken in the dashboard", 3590)]
+    history = [*begun, *tail]
+    desktop.engine.ingest(history)
+    assert desktop.engine._store.connection.execute(
+        "SELECT DISTINCT source, conversation_id FROM messages WHERE content LIKE '% spoken in the dashboard'"
+    ).fetchall() == [("desktop", "own")]
+
+    _bind(chats, "own", **HERE)  # /resume in the group.
+    _hermes(chats, "branch", parent="own", said=len(history))  # /branch --here copies the host transcript.
+    _bind(chats, "branch", **HERE)
+    chats.engine.ingest([*history, _user("continue the branch in the group", 3550)])
+    copies = chats.engine._store.connection.execute(
+        "SELECT store_id, source, conversation_id FROM messages WHERE session_id = 'branch' AND content LIKE '% spoken in the dashboard'"
+    ).fetchall()
+    assert len(copies) == len(tail) and all((source, key) == ("telegram", GROUP) for _, source, key in copies)
+    summary = "a summary of what the dashboard said"
+    _node(chats, "branch", summary, [store_id for store_id, _, _ in copies],
+          at=datetime.fromtimestamp(tail[0]["timestamp"], timezone.utc))
+    _after_new(chats, HERE, summary, *(turn["content"] for turn in tail), news=(2,))
 
 
 def test_a_chat_with_very_many_compactions_is_shown(chats):
@@ -663,16 +728,15 @@ def test_one_note_per_session_and_none_on_a_turn(chats, monkeypatch):
     assert len(writes) == 1 and _began(chats) == {"own": GROUP}
 
 
-def test_a_session_opened_in_the_dashboard_gets_no_note(chats, monkeypatch):
-    _begin(chats, HERE, "own")
-    chats.engine.ingest([_user("one", 9), _agent("two", 8)])
-    chats.engine._store.connection.execute("DELETE FROM metadata WHERE key = 'session_began:own'")  # From before the notes.
-    chats.engine._store.connection.commit()
+def test_a_session_opened_in_the_dashboard_is_marked_once_without_a_turn(chats, monkeypatch):
+    _hermes(chats, "own")  # The session was already stored before there were notes.
+    chats.say("own", "one", "two", **HERE)
+    _bind(chats, "own", **HERE)
     writes, connect = [], engine.writer_connection
     monkeypatch.setattr(engine, "writer_connection", lambda *args, **more: (writes.append(args), connect(*args, **more))[1])
     for _ in range(3):
         _bind(chats, "own", platform="desktop")
-    assert writes == [] and _began(chats) == {}
+    assert len(writes) == 1 and _began(chats) == {"own": ""}
 
 
 def test_only_a_note_of_this_very_conversation_counts(chats):

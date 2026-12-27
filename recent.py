@@ -1930,8 +1930,6 @@ def _fit_recent(result, sections, now, limit, legacy_sections, scope, legacy_byt
 
 # A chat at the computer also gets the other chats held there (#3280): find them, add them to the answer.
 _LOCAL_PLATFORMS = frozenset({"cli", "desktop", "tui", "acp", "local", "gui"})
-_LOCAL_MESSAGE_LOOKUP = ("SELECT 1 FROM json_each(?) family CROSS JOIN json_each(?) platform CROSS JOIN messages "
-                         "INDEXED BY idx_msg_source_session ON session_id = family.value AND source = platform.value WHERE conversation_id = ?")
 _HELPER_PLATFORMS = frozenset({"cron", "subagent", "curator", "batch", "webhook", "msgraph_webhook"})
 _HELPER_IDS = ("cron_", "bg_", "preview_", "lcm-sidecar:")
 _NAMED_CHATS, _TEXT_CHATS, _TEXT_MESSAGES, _MESSAGE_CHARS, _SHORTEST_TEXT = 10, 24, 400, 1200, 80
@@ -1986,7 +1984,10 @@ def _person_asks(session):
 
 
 def _said_here(conn, engine):
-    """Check a session's beginning and stored messages. With `old`, a session that predates the notes may count."""
+    """Check the session's note and the stored message sources in case the note couldn't be written.
+
+    With `old`, a session that predates the notes may count.
+    """
     key, app = str(getattr(engine, "current_conversation_id", None) or ""), getattr(engine, "current_session_platform", "")
     if (not getattr(engine._config, "recent_other_chats", True) or not key.startswith("agent:") or _is_local(key, app)
             or app in _HELPER_PLATFORMS or str(engine.current_session_id or "").startswith(_HELPER_IDS)):
@@ -2005,7 +2006,8 @@ def _said_here(conn, engine):
             began, moved, elsewhere = conn.execute(
                 "SELECT (SELECT json_extract(value, '$') FROM metadata WHERE key = ?), EXISTS (SELECT 1 FROM metadata WHERE key IN (?, ?)), "
                 "(SELECT count(*) FROM messages WHERE session_id = ?) > (SELECT count(*) FROM messages WHERE conversation_id = ? AND session_id = ?) "
-                f"OR EXISTS ({_LOCAL_MESSAGE_LOOKUP})",
+                "OR EXISTS (SELECT 1 FROM json_each(?) family CROSS JOIN json_each(?) platform CROSS JOIN messages "
+                "INDEXED BY idx_msg_source_session ON session_id = family.value AND source = platform.value WHERE conversation_id = ?)",
                 (session_began_key(session), reowned_session_rows_key(session), session_route_names_key(session), session, key, session, family, local_sources, key)).fetchone()
             # Older than the notes: it, or one that it goes on from by a compaction, was stored before the first of them. A client of
             # the API server often gets no note at all, and nobody else reads its answers.
