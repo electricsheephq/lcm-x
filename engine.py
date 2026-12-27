@@ -7282,6 +7282,8 @@ class LCMEngine(
         """Record where a session began (#3280). Compaction and ``/branch`` inherit the parent's beginning.
         "" marks a move or history that LCM-X cannot place. No note means the session predates the notes or its start is unknown.
         Record ignored chats too, in case they resume elsewhere. Failed writes wait for the next call."""
+        from .recent import _LOCAL_MESSAGE_LOOKUP, _LOCAL_PLATFORMS
+
         try:
             key, store = session_began_key(session_id), str(self._db_path)
             unwritten = _UNWRITTEN_BEGINNINGS.setdefault(store, {})
@@ -7289,7 +7291,11 @@ class LCMEngine(
             def note(key):
                 return unwritten[key] if key in unwritten else self._store.read_metadata_json(key)
             began = note(key)
-            if began and named and began != conversation_id:
+            origin = began or conversation_id
+            messenger = origin.startswith("agent:") and (_LOCAL_PLATFORMS | {"detached"}).isdisjoint(origin.split(":")[2:3])
+            local = _LOCAL_PLATFORMS - {"cli"}  # The messenger's compactor can use "cli".
+            if began != "" and (began and named and began != conversation_id or
+                    not named and messenger and self._session_platform in local and (self._session_ignored or self._session_stateless)):
                 unwritten[key] = ""
             elif began is None and ((gateway_key := conversation_id.startswith("agent:")) or not named):
                 if gateway_key and note(SESSION_BEGAN_SINCE_KEY) is None:
@@ -7300,6 +7306,11 @@ class LCMEngine(
                         "FROM sessions WHERE id = ?", (session_id,)).fetchone()
                 if parent and json.loads(config or "{}").get("_reset_from") != parent:  # /new names a parent and takes nothing over.
                     began = note(session_began_key(parent))
+                    if messenger and began == conversation_id:
+                        family = [parent, *self._rotation_predecessor_session_ids(parent, max_hops=256), *self._identity_anchor_chain(parent)]
+                        if self._store.connection.execute(_LOCAL_MESSAGE_LOOKUP + " LIMIT 1",
+                                (json.dumps(list(dict.fromkeys(family))), json.dumps(sorted(local)), conversation_id)).fetchone():
+                            began = ""
                 else:
                     parent, began = session_id, None if said else conversation_id
                 if (gateway_key or parent != session_id) and (began is not None or not self._store.connection.execute(

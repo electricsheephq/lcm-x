@@ -31,7 +31,8 @@ def _hermes(chats, *sessions, app="telegram", parent=None, said=1, **more):
         for session in sessions:
             row = {"id": session, "parent_session_id": parent, "source": app, "created_source": app,
                    "model_config": json.dumps({"_branched_from": parent} if parent else {}), "started_at": None, "handoff_state": None, **more}
-            host.execute("INSERT OR REPLACE INTO sessions VALUES (:id, :parent_session_id, :source, :created_source, :model_config, "
+            host.execute("INSERT OR REPLACE INTO sessions (id, parent_session_id, source, created_source, model_config, started_at, "
+                         "handoff_state) VALUES (:id, :parent_session_id, :source, :created_source, :model_config, "
                          ":started_at, :handoff_state)", row)
             host.executemany("INSERT INTO messages (session_id, role) VALUES (?, 'user')", [(session,)] * said)
 
@@ -254,12 +255,13 @@ def test_a_handover_with_command_line_chats_ignored_is_not_shown(tmp_path):
     _after_new(chats, HERE, "PRIVATE", "now in the group")
 
 
-@pytest.mark.parametrize("ignored", [True, False])
+@pytest.mark.parametrize("storage", ["ignored", "stateless", "stored"])
 @pytest.mark.parametrize("when", ["the running session", "the last one", "an older one"])
 @pytest.mark.parametrize("app", ["desktop", "tui", "acp"])
-def test_words_said_in_an_agent_without_a_conversation_id_need_a_local_row_to_be_left_out(tmp_path, app, when, ignored):
+def test_words_said_in_a_local_agent_without_a_conversation_id_are_left_out(tmp_path, app, when, storage):
     """`hermes serve` and the dashboard can go on with a messenger's session in their own process (tui_gateway/agent_factory.py)."""
-    config = dict(temporal_rollups_enabled=False, ignore_session_patterns=[f"{app}:*"] if ignored else [])
+    config = dict(temporal_rollups_enabled=False, ignore_session_patterns=[f"{app}:*"] if storage == "ignored" else [],
+                  stateless_session_patterns=[f"{app}:*"] if storage == "stateless" else [])
     chats = Chats(tmp_path, **config)
     _begin(chats, HERE, "own")
     begun, private = [_user("begun in here", 9000), _agent("good", 8990)], [_user("PRIVATE one", 3600), _agent("PRIVATE answer", 3590)]
@@ -271,10 +273,12 @@ def test_words_said_in_an_agent_without_a_conversation_id_need_a_local_row_to_be
     other = Chats(tmp_path, **config)
     _bind(other, "own", platform=app)
     other.engine.ingest([*begun, *private])
+    assert bool(other.engine._store.connection.execute(
+        "SELECT 1 FROM messages WHERE session_id = 'own' AND source = ? LIMIT 1", (app,)).fetchone()) is (storage == "stored")
     chats = Chats(tmp_path, **config)
     _bind(chats, "own", **HERE)
     chats.engine.ingest([*begun, *private, _user("back in here", 1), _agent("good", 0)])
-    _after_new(chats, HERE, "PRIVATE", "back in here", shown=ignored)
+    _after_new(chats, HERE, "PRIVATE", "back in here")
 
 
 def test_a_session_from_before_the_notes_that_goes_on_in_the_dashboard_is_not_shown(tmp_path):
@@ -427,7 +431,7 @@ def test_a_compaction_in_the_messenger_checks_its_predecessors_rows(tmp_path):
     _bind(chats, "child", **HERE, boundary_reason="compression", old_session_id="own")
     chats.say("child", "compacted account of the desktop turn", **HERE)
     _after_new(chats, HERE, "compacted account", "turn from desktop")
-    assert _began(chats)["child"] == GROUP
+    assert _began(chats)["child"] == ""
 
 
 @pytest.mark.parametrize("first", ["seen in another chat", "seen at the computer", "never seen", "seen, and moved here since", "stored there before the notes"])
@@ -524,6 +528,39 @@ def test_a_branch_in_the_same_chat_is_shown_without_its_copies(tmp_path):
     chats.engine.ingest([*said, _user("branchword", 60), _agent("yes", 50)])
     _after_new(chats, HERE, "ownword", "branchword", shown=True)
     assert json.dumps(chats.ask("7d")).count("ownword") == 1
+
+
+@pytest.mark.parametrize("compaction", ["none", "recorded", "host only"])
+def test_a_branch_here_leaves_out_a_summary_of_dashboard_copies(tmp_path, compaction):
+    chats = Chats(tmp_path, temporal_rollups_enabled=False)
+    _begin(chats, HERE, "own")
+    begun = [_user("begun in the group", 9000), _agent("good", 8990)]
+    history = [*begun, _user("dashboard words", 3600), _agent("dashboard answer", 3590)]
+    chats.engine.ingest(begun)
+    desktop = Chats(tmp_path, temporal_rollups_enabled=False)
+    _bind(desktop, "own", platform="desktop")
+    desktop.engine.ingest(history)
+    parent = "own"
+    if compaction != "none":
+        parent = "compacted"
+        _hermes(chats, parent, parent="own", model_config=None)
+        with sqlite3.connect(chats.path / "state.db") as host:
+            host.execute("ALTER TABLE sessions ADD COLUMN end_reason TEXT")
+            host.execute("UPDATE sessions SET end_reason = 'compression' WHERE id = 'own'")
+        # The compacted parent already had a positive note before the dashboard's row was considered.
+        chats.engine._store.write_metadata_json(["session_began:compacted"], json.dumps(GROUP))
+        if compaction == "recorded":
+            chats.engine._record_rotation_predecessor(parent, "own")
+    _hermes(chats, "branch", parent=parent, said=len(history))
+    _bind(chats, "branch", **HERE)
+    chats.engine.ingest([*history, _user("continue here", 3550), _agent("continuing", 3540)])
+    copies = chats.engine._store.connection.execute(
+        "SELECT store_id, source, conversation_id FROM messages WHERE session_id = 'branch' AND content LIKE 'dashboard%'"
+    ).fetchall()
+    assert len(copies) == 2 and all((source, key) == ("telegram", GROUP) for _, source, key in copies)
+    _node(chats, "branch", "summary of dashboard copies", [store_id for store_id, _, _ in copies],
+          at=datetime.fromtimestamp(history[2]["timestamp"], timezone.utc))
+    _after_new(chats, HERE, "summary of dashboard copies", "dashboard words", "dashboard answer", news=(2,))
 
 
 def test_a_chat_with_very_many_compactions_is_shown(chats):

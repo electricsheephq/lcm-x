@@ -383,8 +383,8 @@ Known limits:
 - If LCM-X is switched off while a chat that began here goes on in another conversation, and the chat then comes back, LCM-X
   can't know it: those words count as said here. The same goes for a message that another agent sends into such a chat while
   it is resumed elsewhere (`/resume --all`), if it comes back before anybody wrote there.
-- If the dashboard runs without LCM-X, or LCM-X is told to ignore its chats, its messages reach LCM-X when the messenger reloads the session and are stored with the
-  messenger's platform.
+- If the dashboard runs without LCM-X, its messages reach LCM-X when the messenger reloads the session and are stored with the messenger's platform.
+- A session is also left out if closing the dashboard stores a message LCM-X didn't have yet, such as a scheduled job's message mirrored by `cron.mirror_delivery`.
 - A failed first note in a store can also show words from elsewhere if the gateway ends before retrying.
 - One very long conversation can use up the half second before any of its text is read. The note says so.
 

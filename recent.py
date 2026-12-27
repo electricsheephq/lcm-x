@@ -1930,6 +1930,8 @@ def _fit_recent(result, sections, now, limit, legacy_sections, scope, legacy_byt
 
 # A chat at the computer also gets the other chats held there (#3280): find them, add them to the answer.
 _LOCAL_PLATFORMS = frozenset({"cli", "desktop", "tui", "acp", "local", "gui"})
+_LOCAL_MESSAGE_LOOKUP = ("SELECT 1 FROM json_each(?) family CROSS JOIN json_each(?) platform CROSS JOIN messages "
+                         "INDEXED BY idx_msg_source_session ON session_id = family.value AND source = platform.value WHERE conversation_id = ?")
 _HELPER_PLATFORMS = frozenset({"cron", "subagent", "curator", "batch", "webhook", "msgraph_webhook"})
 _HELPER_IDS = ("cron_", "bg_", "preview_", "lcm-sidecar:")
 _NAMED_CHATS, _TEXT_CHATS, _TEXT_MESSAGES, _MESSAGE_CHARS, _SHORTEST_TEXT = 10, 24, 400, 1200, 80
@@ -2002,10 +2004,9 @@ def _said_here(conn, engine):
             family = json.dumps(_snapshot_raw_sessions(conn, [session], engine)[0])
             began, moved, elsewhere = conn.execute(
                 "SELECT (SELECT json_extract(value, '$') FROM metadata WHERE key = ?), EXISTS (SELECT 1 FROM metadata WHERE key IN (?, ?)), "
-                "EXISTS (SELECT 1 FROM messages WHERE session_id = ? AND conversation_id IS NOT ?) OR EXISTS ("
-                "SELECT 1 FROM json_each(?) CROSS JOIN messages ON session_id = json_each.value WHERE conversation_id = ? "
-                "AND source IN (SELECT value FROM json_each(?)))",
-                (session_began_key(session), reowned_session_rows_key(session), session_route_names_key(session), session, key, family, key, local_sources)).fetchone()
+                "(SELECT count(*) FROM messages WHERE session_id = ?) > (SELECT count(*) FROM messages WHERE conversation_id = ? AND session_id = ?) "
+                f"OR EXISTS ({_LOCAL_MESSAGE_LOOKUP})",
+                (session_began_key(session), reowned_session_rows_key(session), session_route_names_key(session), session, key, session, family, local_sources, key)).fetchone()
             # Older than the notes: it, or one that it goes on from by a compaction, was stored before the first of them. A client of
             # the API server often gets no note at all, and nobody else reads its answers.
             old = old and began is None and (app == "api_server" or conn.execute(
