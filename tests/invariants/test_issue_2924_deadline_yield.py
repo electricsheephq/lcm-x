@@ -512,13 +512,13 @@ def test_a_yield_keeps_the_uncovered_first_answer(engine, tmp_path, monkeypatch,
         eng.threshold_tokens = THRESHOLD
         monkeypatch.setattr(eng, "_stub_first_exit", Mock(wraps=eng._stub_first_exit))
 
-    def rejected_trial(eng):
+    def took_free_exit(eng):
         eng._stub_first_exit.assert_called_once()
-        assert eng.get_status()["last_stub_first_exit"] is None
+        assert eng.get_status()["last_stub_first_exit"]
 
     got = _same_as_ordinary(engine, tmp_path, rows, monkeypatch, summary_calls, setup=setup,
-                            tokens=count_messages_tokens(rows), check=rejected_trial, **stubbing)
-    rejected_trial(engine)
+                            tokens=count_messages_tokens(rows), check=took_free_exit, **stubbing)
+    took_free_exit(engine)
     assert not summary_calls
     # Ingest can replace a large tool result with a reference. Check its actual payload.
     for row, original in zip(got, rows, strict=True):

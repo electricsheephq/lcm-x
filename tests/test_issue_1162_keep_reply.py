@@ -412,7 +412,7 @@ def _zero_room_pass(tmp_path):
 
 
 def test_p8_zero_summary_room_rejects_step_1_and_takes_step_2(tmp_path, monkeypatch):
-    """P8: the kept rounds fill the cap exactly, so the base view has no summary room (it starts at F2). Step 1 is
+    """P8: the kept rounds fill the cap exactly, so the base view has no summary room (it starts at tc1). Step 1 is
     rejected for room; step 2 frees tc1/tr1 for the summary, which keeps the leading user row."""
     applied = _steps(monkeypatch)
     view, out = _zero_room_pass(tmp_path / "e")
@@ -420,8 +420,8 @@ def test_p8_zero_summary_room_rejects_step_1_and_takes_step_2(tmp_path, monkeypa
     assert applied == [2], applied
     assert _host_keep_last_reply(view, list(out)) is None
     _disable_e(monkeypatch)
-    _view, base = _zero_room_pass(tmp_path / "base")
-    assert [_host_text(m)[:11] for m in base[:1]] == ["continue al"]
+    base_view, base = _zero_room_pass(tmp_path / "base")
+    assert base == base_view[-5:]  # #4009: no ignored question, so keep both tool rounds.
 
 
 def _retained_user_assembly(tmp_path, carrier: bool, cap: int):

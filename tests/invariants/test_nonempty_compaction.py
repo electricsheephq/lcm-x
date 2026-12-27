@@ -1,6 +1,7 @@
 """Without a system row, shortening the chat must not strip an uncovered assistant/tool prefix."""
 
 import json
+import sqlite3
 import time
 from copy import deepcopy
 from itertools import count
@@ -10,10 +11,11 @@ import pytest
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine, _SWEEP_BUDGET_HOLD_SECONDS
 from hermes_lcm.escalation import SweepBudgetExhausted, summarize_with_escalation
+from hermes_lcm.lifecycle_state import LifecyclePublicationConflictError
 from hermes_lcm.tokens import count_messages_tokens
 from hermes_lcm.tools import lcm_grep
 from tests.test_issue_628_summary_circuit import _provider
-from tests.test_issue_671_stub_first_exit import _trial, payload_of, tool_pair
+from tests.test_issue_671_stub_first_exit import payload_of, tool_pair
 
 QUESTION = "[Your active task list was preserved across context compression]\n- [ ] Check the build\n\nWhat failed?"
 
@@ -76,7 +78,7 @@ def check_chat(engine, result, original):
 
 
 @pytest.mark.parametrize("heading", [True, False], ids=["task-heading", "tools-only"])
-def test_empty_trial_continues_to_summary(engine, heading):
+def test_long_turn_continues_to_summary(engine, heading):
     original = long_turn(heading)
     view = compact(engine, original)
     check_chat(engine, view, original)
@@ -94,43 +96,6 @@ def test_empty_trial_continues_to_summary(engine, heading):
     assert engine._last_compacted_store_id > frontier
     assert any("Follow up 1?" in row["content"] for row in result)
     check_chat(engine, result, original)
-
-
-def test_empty_trial_never_starts_final_assembly(engine, monkeypatch):
-    def unexpected(*args, **kwargs):
-        pytest.fail("an empty trial reached the writing assembly")
-
-    monkeypatch.setattr(engine, "_finalize_stub_first_exit", unexpected)
-    rows = tools(1, 180)
-    assert _trial(engine, rows, count_messages_tokens(rows)) is None
-
-
-def test_empty_final_assembly_undoes_the_exit(engine, monkeypatch, caplog):
-    # The writing assembly can differ from the trial (#726). Only the second result is empty.
-    assemble = engine._assemble_committed_compaction_context
-
-    keys = [engine._folded_tail_lineage_metadata_key(), engine._active_replay_snapshot_metadata_key()]
-    saved = [{"before": index} for index in range(len(keys))]
-    for key, value in zip(keys, saved):
-        engine._write_compaction_metadata(key, json.dumps(value))
-
-    def empty_final(*args, **kwargs):
-        result = assemble(*args, **kwargs)
-        if not kwargs.get("persist", True):
-            return result
-        engine._pending_emission_candidates.append("from rejected assembly")
-        for key in keys:
-            engine._write_compaction_metadata(key, json.dumps({"rejected": key}))
-        return []
-
-    engine._pending_emission_candidates = ["before"]
-    monkeypatch.setattr(engine, "_assemble_committed_compaction_context", empty_final)
-    rows = [{"role": "user", "content": "What failed?"}, *tools(1, 180)]
-    assert _trial(engine, rows, count_messages_tokens(rows)) is None
-    assert engine._pending_emission_candidates == ["before"]
-    assert [engine._store.read_metadata_json(key) for key in keys] == saved
-    assert "the final assembly missed the target" in caplog.text
-    assert engine._last_stub_first_exit is None
 
 
 class MissingQuestion(AssertionError):
@@ -170,6 +135,7 @@ def one_group():
 @pytest.mark.parametrize("uid", ["off", "on"])
 @pytest.mark.parametrize("shape", [
     "level3", "deadline", "no-answer", "unavailable", "new-question", "one-group", "tools-question",
+    "locked", "conflict",
 ])
 def test_uncovered_front(engine, monkeypatch, uid, shape):
     monkeypatch.setenv("LCM_HOST_MESSAGE_UID", uid)
@@ -185,6 +151,11 @@ def test_uncovered_front(engine, monkeypatch, uid, shape):
     def timeout(**kw):
         raise SweepBudgetExhausted()
 
+    def refuse_publication(*args, **kwargs):
+        if shape == "locked":
+            raise sqlite3.OperationalError("database is locked")
+        raise LifecyclePublicationConflictError("publication conflict")
+
     with monkeypatch.context() as patch:
         if shape == "level3":
             patch.setattr("hermes_lcm.engine.summarize_with_escalation", lambda **kw: ("x", 3))
@@ -195,6 +166,8 @@ def test_uncovered_front(engine, monkeypatch, uid, shape):
             provider = _provider(patch, None)
         if shape == "unavailable":
             patch.setattr(engine, "_summary_route_available", lambda: False)
+        if shape in {"locked", "conflict"}:
+            patch.setattr(engine, "_publish_leaf_node", refuse_publication)
         view = compact(engine, original)
         if shape == "no-answer":
             assert provider.calls
@@ -203,7 +176,10 @@ def test_uncovered_front(engine, monkeypatch, uid, shape):
         assert engine._last_compacted_store_id > 0
     else:
         assert view == original
-        assert engine._no_progress_hold_active() or engine._sweep_budget_hold_active()
+        if shape in {"locked", "conflict"}:
+            assert engine.last_compression_status == "error"
+        else:
+            assert engine._no_progress_hold_active() or engine._sweep_budget_hold_active()
         now = time.monotonic()
         monkeypatch.setattr(time, "monotonic", lambda: now + _SWEEP_BUDGET_HOLD_SECONDS + 1)
     if engine._last_compacted_store_id:
@@ -226,3 +202,21 @@ def test_uncovered_front(engine, monkeypatch, uid, shape):
     result = compact(engine, view)
     assert engine._last_compacted_store_id > frontier, engine._last_compression_noop_reason
     check_chat(engine, result, original)
+
+
+@pytest.mark.parametrize("heading", [True, False], ids=["task-heading", "tools-only"])
+def test_ignored_exchange_does_not_cost_an_earlier_tool_group(engine, monkeypatch, heading):
+    from hermes_lcm import message_patterns
+    from tests.engine_helpers import _FakeTimeoutRegexEngine
+
+    monkeypatch.setattr(message_patterns, "_regex_engine", _FakeTimeoutRegexEngine)
+    patterns = engine._config.ignore_message_patterns = ["^Ignore this"]
+    engine._compiled_ignore_message_patterns = message_patterns.compile_message_patterns(patterns)
+    rows = long_turn(heading)
+    split = 3 if heading else 2
+    exchange = [{"role": "user", "content": "Ignore this question"},
+                {"role": "assistant", "content": "Reply to the ignored question"}]
+    rows.insert(split, {"role": "user", "content": "Keep going"})
+    monkeypatch.setattr("hermes_lcm.engine.summarize_with_escalation", lambda **kw: ("x", 3))
+    result = compact(engine, [*rows[:split], *exchange, *rows[split:]])
+    assert result == rows

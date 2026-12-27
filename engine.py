@@ -14087,6 +14087,35 @@ class LCMEngine(
 
             if not result and tail_selected and tail_selected[0].get("role") in {"assistant", "tool"}:
                 return render_escape_leaves()
+
+        # #283: only strip replies to an ignored question. Match before adjacent
+        # answers merge, following each original tool result to its possible stub.
+        if not result and len(anchor_source) > len(tail_messages):
+            front = {}
+            for row, rendered in zip(tail_messages, assembly_tail_messages):
+                if row.get("role") not in {"assistant", "tool"}:
+                    break
+                front[id(row)] = id(rendered)
+            ignored, drop = False, set()
+            for row in anchor_source:
+                if not front:
+                    break
+                if row.get("role") in {"user", "system"}:
+                    ignored = (self._matches_ignore_message_patterns(row)
+                               or self._mapped_stored_row_matches_ignore_message_patterns(row)
+                               or self._is_ignored_active_replay_placeholder(
+                                   row, text_content_for_pattern_matching(row.get("content")) or ""))
+                elif (rendered_id := front.pop(id(row), None)) is not None and ignored:
+                    drop.add(rendered_id)
+            if drop:
+                tail_selected = [row for row in tail_selected if id(row) not in drop]
+
+        # #4009: a removed task heading has no replacement until a summary is actually emitted.
+        if (summary_message is None and generated_context_row is None and anchor_source
+                and (not tail_messages or anchor_source[0] is not tail_messages[0])
+                and anchor_source[0].get("role") == "user" and self._is_preserved_todo_context_message(anchor_source[0])
+                and not self._matches_ignore_message_patterns(anchor_source[0])):
+            result.append(anchor_source[0])
         result.extend(tail_selected)
 
         generated_rows = [row for row in result if any(row is source for source in
@@ -14118,13 +14147,6 @@ class LCMEngine(
             result = self._sanitize_active_context_messages(
                 result, generated_rows=generated_rows, preserve_head_carriers=True,
             )
-        if leading_msg is None:
-            # #4009: a stub-only exit cannot count an uncovered prefix as savings.
-            # Reject the whole candidate before #283 can leave just a later user turn.
-            if _choose_stub_replay is not None and result and result[0].get("role") in {"assistant", "tool"}:
-                return []
-            while result and result[0].get("role") in {"assistant", "tool"}:
-                result = result[1:]
         if (
             assembly_cap is not None
             and anchor_part is not None
