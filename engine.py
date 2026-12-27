@@ -11868,6 +11868,21 @@ class LCMEngine(
             **({"stamps": stamps} if stamps is not None else {}),
         )
 
+    def _own_file_holds(self, stored: Dict[str, Any], words: Any) -> bool:
+        """This stored tool result is only the mark of its own file, and that file holds exactly these words. Background
+        preparation reads a preview of it, as a compaction does. Its call proves the file its own; the mark that is a
+        person's whole message can be a pasted one."""
+        mark, call = stored.get("content"), str(stored.get("tool_call_id") or "")
+        if not call or not isinstance(mark, str) or not _is_standalone_externalized_placeholder(mark):
+            return False
+        try:
+            payload = load_externalized_payload(
+                extract_externalized_ref(mark) or "", config=self._config, hermes_home=self._hermes_home) or {}
+        except (OSError, ValueError, TypeError, AttributeError, RecursionError):  # a damaged file proves nothing
+            return False
+        return (payload.get("content") == words and payload.get("session_id") == self._session_id
+                and payload.get("kind") == "tool_result" and payload.get("tool_call_id") == call)
+
     def _text_prepared_from(self, stored: Dict[str, Any]) -> Optional[str]:
         """The text background preparation reads for this stored row; None when it can't read it."""
         try:

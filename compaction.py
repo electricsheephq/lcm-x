@@ -2573,8 +2573,8 @@ class CompactionMixin:
         words = self._generated_context_carrier_remainder(row)
         if words is None:
             words = normalize_content_value(row.get("content"))
-        if stored.get("content") == words:
-            return True
+        if stored.get("content") == words or self._own_file_holds(stored, words):
+            return True  # a mark in it is only quoted
         read = self._text_prepared_from(stored)
         if read is None or extract_externalized_ref(words) or extract_externalized_ref(read):
             return False
