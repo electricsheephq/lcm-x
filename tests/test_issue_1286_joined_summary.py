@@ -17,6 +17,7 @@ from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.reconcile import _PRESERVED_OBJECTIVE_CONTEXT_PREFIX as TASK
 from hermes_lcm.tokens import count_messages_tokens
+from tests.test_host_time_prefix_summary import hermes as hermes, stamped  # noqa: F401 (fixture)
 from tests.test_host_uid_shadow import _state_db
 from tests.test_issue_1674_known_ids import (  # noqa: F401 (fixtures)
     Chat, default_mode, keys, lived, loaded, opened, started, stored, summaries)
@@ -156,6 +157,17 @@ def test_our_summary_with_a_stored_message_is_not_stored(cut, time):
     if time != "none":
         head["timestamp"] = cut.question["timestamp"] if time == "its-own" else 1_795_000_000.0
     assert start(cut, head) == []
+
+
+@pytest.mark.parametrize("front", ["summary", "task-and-summary"])
+def test_a_send_time_in_front_of_our_summary(cut, hermes, front):  # noqa: F811
+    """With Hermes' setting ``gateway.message_timestamps`` every row of the person starts with its time, ours too (#3774)."""
+    head = joined(cut.block, cut.question) if front == "summary" else with_task(covered_question(cut), cut.block, cut.question)
+    head["timestamp"] = cut.question["timestamp"]
+    turn = cut.turn("new")
+    shown = stamped([head, *loaded(cut.rest), *turn])
+    assert shown[0]["content"].endswith(head["content"]) and shown[0]["content"] != head["content"]
+    assert [row[0] for row in started(cut.path, shown)] == [row["role"] for row in turn]
 
 
 def test_two_stored_messages_behind_it(cut):
