@@ -253,6 +253,8 @@ class _CompressionState:
     observed_prompt_tokens: Optional[int] = None
     force_overflow: bool = False
     forced: bool = False
+    typed_on_prepared: bool = False
+    typed_with_prep: bool = False  # a typed /compress without a topic, with both preparations and a depth target
     recovery_assembly_cap: Optional[int] = None
     working_messages: List[Dict[str, Any]] = field(default_factory=list)
     replayed_head_parts: List[Dict[str, Any]] = field(default_factory=list)
@@ -286,6 +288,7 @@ class _CompressionState:
     dropped_replayed_scaffold_messages: bool = False
     skipped_unprojected_summary_head: bool = False
     head_in_order: bool = False  # #3548: the leaf loop chose again, without a late row for the first message's text
+    covered_replies: frozenset = frozenset()  # #1162: a reply that Hermes put back behind the block that covers it, by id()
     late_messages: frozenset = frozenset()  # #1162: that choice left these out too, by id() (not with host ids "on")
     resumed_prefix: bool = False
     resumed_ahead: int = 0
@@ -314,6 +317,13 @@ class _CompressionState:
     leaf_compacted_this_turn: bool = False
     prep_freed: int = 0
     prep_low_water: float = 0.0
+    promoted_message_tokens: int = 0
+    typed_passes: int = 0  # calls of a deferred maintenance pass, which can be more than one
+    # The messages that each call would take without this rule, chosen before the first prepared leaf is used.
+    typed_calls: Optional[List[List[Dict[str, Any]]]] = None
+    typed_opened_sweep: bool = False
+    typed_low_water: float = 0.0
+    sweep_status_before: Any = None
     prep_stop_line: float = 0.0  # #3439: set once the pass ends on prepared work alone
 
     sweep_step_seconds: Dict[str, float] = field(default_factory=dict)
@@ -1905,7 +1915,19 @@ class CompactionMixin:
                     budget.hidden_visible_ids = None  # unknown, unless the mapping by id succeeds
                     with suppress(Exception):
                         budget.hidden_visible_ids = self._get_store_id_map_for_messages(result, occurrences)
-            carried_rows = self._store.get_batch(sorted({store_ids[id(m)] for m in result if id(m) in store_ids}))
+            visible = {store_ids[id(m)] for m in result if id(m) in store_ids}
+            behind = result[next((i for i, m in enumerate(result) if id(m) in store_ids), len(result)):]
+            for _ in range(0 if recognize else 3):
+                # #1162: a message that was stored late takes the rows of all messages behind it out of the map. A new session
+                # would not know them, and its first summary would move F past them: match them again on their own. Not with
+                # LCM_HOST_MESSAGE_UID=on, where late messages are handled as before.
+                behind = [m for m in behind if id(m) not in store_ids]
+                again = self._get_store_id_map_for_messages(behind, exclude_store_ids=frozenset(visible)) if behind else {}
+                if not again:
+                    break
+                visible.update(again.values())
+                behind = [m for m in behind if id(m) not in again]
+            carried_rows = self._store.get_batch(sorted(visible))
             proof = {
                 "version": _COMPACTION_COMMIT_PROOF_VERSION,
                 **emission_binding,
@@ -3518,6 +3540,32 @@ class CompactionMixin:
             return [], set()
         return (matched[::-1], passed) if offset < 0 else ([], set())
 
+    def _match_replay_in_any_order(self, working, stored, covered):
+        """#1162: the run's rows when a summary covers a message that was stored late: list and store hold the same messages in
+        another order. Each needs a covered row of its own that says the same, and no row between them may be uncovered. Words
+        behind a payload marker say more than the payload's row, which is all that the comparison sees (#3191)."""
+        if any(_has_embedded_payload_marker(message.get("content")) for message in working):
+            return []
+        self._load_host_rewrite_overrides(stored)
+        said, used, rows = {}, set(), []
+        try:
+            for row in stored:
+                if int(row["store_id"]) in covered:
+                    for form in self._stored_row_forms(row):
+                        said.setdefault(form, []).append(row)
+            for message in working:
+                same = said.get(self._message_replay_identity(message, strip_carrier=False), [])
+                while same and int(same[-1]["store_id"]) in used:
+                    same.pop()
+                if not same:
+                    return []
+                rows.append(same.pop())
+                used.add(int(rows[-1]["store_id"]))
+        except RecursionError:
+            return []
+        first = min(used, default=0)
+        return rows if all(int(row["store_id"]) in covered for row in stored if int(row["store_id"]) > first) else []
+
     def _match_replay_by_host_id(self, working, stored, spare, parts, *, carrier):
         """#3802: the run's rows when the chat holds the same messages as the store in another order or form: a message sent
         into a running turn, a picture question, a stopped tool call whose result Hermes shows as a notice. Hermes' id names
@@ -3592,6 +3640,7 @@ class CompactionMixin:
         *,
         uid_first: bool = True,
         exclude_store_ids=(),
+        tries: int = 3,
     ) -> tuple[list[int], Optional[dict[int, int]], int, int]:
         """(#457) Positions of the replayed run at ``start`` that committed lineage accounts
         for, the store-id map of ``working[start:]`` when computed, the token cost of the
@@ -3603,7 +3652,8 @@ class CompactionMixin:
         assistant/tool reply the publication folded in after the first lineage row (a run
         trailing the lineage must hold only such replies). Every other row stays in place:
         a user row outside lineage is never consumed. Rows that /undo or /retry took out of the
-        list may stand between them if a leaf holds them (#3802). Any failed check consumes nothing:
+        list may stand between them if a leaf holds them (#3802). A message that was stored late, behind F, may stand between
+        them too and stays (#1162). Any failed check consumes nothing:
         today's behaviour. Leaf nodes are deleted only by a session reset or purge, which
         can only shrink the lineage and so keep more rows."""
         state = self._lifecycle.get_by_conversation(self._conversation_id)
@@ -3635,6 +3685,28 @@ class CompactionMixin:
                 if found[0]:
                     ids.update(own)
                 found = (found[0], ids, *found[2:])
+        if not found[0] and tries and not uid_recognition_enabled(self):
+            # #1162: a message that was stored late stands before the end of the run, and its row lies behind F. It stays in
+            # the list, and the others are looked at without it. A tool group stays whole: a call or a result alone is lost.
+            # Not with LCM_HOST_MESSAGE_UID=on: there the next leaf can hold the late message alone, and F jumps over the rest.
+            # A message without a row counts as covered: the map names no row for most of those that a summary holds.
+            last = next((i for i in range(len(working) - 1, head[1], -1) if mapped[i] <= frontier), 0)
+            late = {i for i in range(head[1], last) if mapped[i] > frontier}
+            for i in sorted(late):
+                call = next((at for at in range(i, head[1] - 1, -1) if working[at].get("role") != "tool"), i)
+                while working[call].get("tool_calls") and i + 1 < len(working) and working[i + 1].get("role") == "tool":
+                    i += 1
+                late.update(range(call, i + 1))
+            rest = [i for i in range(len(working)) if i not in late]
+            # Nearly all late: an ordinary chat with a message near its end that no row holds, and nothing to find.
+            # Our own block, joined to a late question, is not set aside if it shows all summaries: it would stand there twice.
+            if (0 < len(late) <= 4 * (last + 1 - head[1] - len(late))
+                    and all(self._shown_coverage_end([working[i]]) < frontier for i in late)):
+                again = self._committed_replay_drops([working[i] for i in rest], start, uid_first=uid_first,
+                                                     exclude_store_ids=exclude_store_ids, tries=tries - 1)
+                # Words behind a payload marker: the message counts as the payload's row, and they would go unread (#3191).
+                if again[0] and not any(_has_embedded_payload_marker(working[rest[i]].get("content")) for i in again[0]):
+                    found = ([rest[i] for i in again[0]], *again[1:])
         return found
 
     def _shown_coverage_end(self, scaffold):
@@ -3657,6 +3729,10 @@ class CompactionMixin:
 
     def _committed_run_drops(self, working, scaffold, start, carrier, end, frontier, ids, *, by_id=False):
         """``_committed_replay_drops`` for the run ``working[start:end]``."""
+        keep = end
+        if end < len(working) and working[end].get("role") == "tool":
+            # #3802: the result behind the run belongs to a call in it. That tool group stays in the list, whole.
+            keep = next((i for i in range(end - 1, start - 1, -1) if working[i].get("role") != "tool"), start)
         # #2116: a row Hermes joined can be stored in parts; the first part stands in its place, the others anywhere up to F.
         parts = self._host_uid_joined_parts(working[start:end])
         others = {store_id for held in parts.values() for store_id in held - {min(held)}}
@@ -3698,6 +3774,8 @@ class CompactionMixin:
             refused_replay = has_joined_reply and self._latest_compaction_was_refused()
         # #3802: the row right behind F can be one that left the list. That every later message has its own row proves as much.
         if end == len(working) or any(ids.get(id(message), 0) <= frontier for message in working[end:]):
+            if keep < end:  # rows that a summary covers stand behind the result, too: they are found without the tool group
+                return [], ids, 0, 0
             after = self._store.get_session_messages_after(self._session_id, frontier, limit=1)
             if [int(row["store_id"]) for row in after] != ([ids[id(working[end])]] if end < len(working) else []):
                 return [], ids, 0, 0
@@ -3718,6 +3796,8 @@ class CompactionMixin:
                 rows, merged_ids = self._match_replay_with_gaps(replay, stored, lineage, parts, carrier=carrier)
                 if by_id := by_id and not rows:
                     rows, merged_ids = self._match_replay_by_host_id(replay, stored, lineage, parts, carrier=carrier)
+                if not rows and not parts and not carrier and keep == end and not uid_recognition_enabled(self):
+                    rows = self._match_replay_in_any_order(replay, stored, lineage)
             else:
                 rows = []
             if not rows:
@@ -3733,9 +3813,10 @@ class CompactionMixin:
         dropped = {
             start + offset: int(row["store_id"])
             for offset, row in enumerate(rows)
-            if int(row["store_id"]) in lineage
-            # After a refusal, with gaps or joined questions, consume only rows leaf lineage covers (#3006), never an uncovered reply.
-            or (not (refused_replay or gaps or asked) and int(row["store_id"]) > low and str(row.get("role") or "") in replies)
+            if start + offset < keep and (
+                int(row["store_id"]) in lineage
+                # After a refusal, with gaps or joined questions, consume only rows leaf lineage covers (#3006), never an uncovered reply.
+                or (not (refused_replay or gaps or asked) and int(row["store_id"]) > low and str(row.get("role") or "") in replies))
         }
         if gaps and by_id:  # with LCM_HOST_MESSAGE_UID=on every dropped message is checked by its row once more
             ids.update((id(message), int(row["store_id"])) for message, row in zip(replay, rows))
@@ -3749,7 +3830,7 @@ class CompactionMixin:
                            focus_topic: Optional[str] = None,
                            force: bool = False) -> tuple[Literal["next", "return"], Optional[List[Dict[str, Any]]]]:
         """Consume the invocation request and handle empty or bypassed inputs."""
-        state.host_messages, state.forced = messages, force
+        state.host_messages, state.forced, state.explicit_focus_topic = messages, force, focus_topic is not None
         if self._compaction_is_closing():
             return "return", messages
         self._objective_only_noop = False
@@ -4051,8 +4132,8 @@ class CompactionMixin:
     def _resolve_depth_target(self, state: _CompressionState, *, force: bool, recovery_attempt: bool) -> int:
         ratio = self._config.depth_target_ratio
         if (not 0 < ratio < 1 or self.context_length <= 0 or self.threshold_tokens <= 0
-                or not state.threshold_full_sweep_active or force or state.force_overflow or recovery_attempt
-                or state.observed_prompt_tokens < self.threshold_tokens):
+                or not state.threshold_full_sweep_active or state.force_overflow or recovery_attempt
+                or ((force or state.observed_prompt_tokens < self.threshold_tokens) and not state.typed_on_prepared)):
             return 0
         target = int(round(ratio * self.context_length, 6))
         if target >= self.threshold_tokens:
@@ -4069,7 +4150,7 @@ class CompactionMixin:
         return target
 
     def _depth_target_reached(self, state: _CompressionState, estimate: int | None = None) -> bool:
-        if not state.depth_target_tokens:
+        if not state.depth_target_tokens or self._covers_less_than_its_calls(state):
             return False
         if estimate is None:
             estimate = state.estimated_active_tokens
@@ -4077,15 +4158,75 @@ class CompactionMixin:
         return estimate + state.depth_load_addend + recall_reserve <= state.depth_target_tokens
 
     def _runs_on_prepared_work(self, state: _CompressionState) -> bool:
-        """#3439: an automatic pass that used prepared leaves, with leaves and merges prepared between turns and a depth target."""
+        """#3439: an automatic pass, or a typed /compress without a topic, that used prepared leaves, with leaves and
+        merges prepared between turns and a depth target."""
         return bool(state.promoted_leaves and state.depth_target_tokens and state.prep_enabled
-                    and self._config.background_merge_prep_enabled and not state.forced and not state.explicit_focus_topic)
+                    and self._config.background_merge_prep_enabled and (not state.forced or state.typed_on_prepared)
+                    and not state.explicit_focus_topic)
+
+    def _typed_compress_uses_prepared(self, state: _CompressionState, recovery_attempt: bool) -> bool:
+        """A typed /compress without a topic takes the prepared leaves down to the depth target, as an automatic pass does."""
+        config = self._config
+        state.typed_with_prep = bool(
+            state.forced and not state.explicit_focus_topic and not state.force_overflow and not recovery_attempt
+            and not config.extraction_enabled and 0 < config.depth_target_ratio < 1
+            and config.threshold_full_sweep_enabled and config.background_leaf_prep_enabled
+            and config.background_merge_prep_enabled and self._session_id and self._conversation_id)
+        if not state.typed_with_prep:
+            return False
+        self._last_condensation_suppressed_reason = ""  # that of an earlier pass; this one may ask for no merge at all
+        key = str(self._store.db_path), self._conversation_id
+        if not leaf_prep.has_cached_leaf(*key):
+            return False
+        try:
+            binding = self._lifecycle.get_by_conversation(self._conversation_id)
+        except sqlite3.Error as exc:
+            if not _is_sqlite_locked_error(exc):
+                raise
+            return False
+        return leaf_prep.has_cached_leaf(*key, int(getattr(binding, "current_frontier_store_id", 0) or 0))
+
+    @staticmethod
+    def _left_of_the_typed_call(state: _CompressionState, rows: List[Dict[str, Any]]) -> int:
+        """How far into ``rows`` the next of those calls reaches; 0 once nothing of them is left."""
+        for call in state.typed_calls or ():
+            chosen = {id(row) for row in call}
+            if end := max((position for position, row in enumerate(rows, 1) if id(row) in chosen), default=0):
+                return end
+        return 0
+
+    def _covers_less_than_its_calls(self, state: _CompressionState) -> bool:
+        """A typed /compress goes on with ready leaves, also under the depth target, as long as something is left of what its
+        calls would take."""
+        return state.typed_on_prepared and state.typed_opened_sweep and (
+            state.typed_calls is None or self._left_of_the_typed_call(state, state.working_messages) > 0)
+
+    def _ordinary_low_water(self, raw_tokens_outside_tail: int) -> float:
+        levels = leaf_prep.levels(
+            self.threshold_tokens, self.context_length, self._working_leaf_chunk_tokens(raw_tokens_outside_tail))
+        return levels[1] if levels else 0.0
+
+    def _typed_compress_goes_on(self, state: _CompressionState) -> None:
+        """No prepared leaf fitted, or they reached less than a typed /compress reaches with calls: it goes on as it does
+        without preparation and asks the model."""
+        state.typed_on_prepared, state.depth_target_tokens = False, 0
+        if state.typed_opened_sweep:
+            state.threshold_full_sweep_active = state.budget.sweep_active = False
+            state.sweep_summary_prefix_before = 0
+            self._last_threshold_full_sweep = state.sweep_status_before
+            self._set_leaf_pass_limit(state)
+            state.max_leaf_passes += state.leaf_passes
 
     def _prepared_work_is_enough(self, state: _CompressionState, *, saved: int = 0) -> bool:
         """#3439: such a pass asks the model for nothing more once the prompt is at or under the ordinary low water (or
         the target, if higher). ``saved``: summary tokens that prepared merges saved and the estimate does not have yet."""
         if not self._runs_on_prepared_work(state):
             return False
+        if state.typed_on_prepared:  # enough once it got as far as it gets without this rule
+            state.prep_stop_line = state.depth_target_tokens
+            if state.typed_low_water:
+                return state.estimated_active_tokens <= state.typed_low_water
+            return state.promoted_message_tokens > 0 and not self._covers_less_than_its_calls(state)
         levels = leaf_prep.levels(self.threshold_tokens, self.context_length, self._working_leaf_chunk_tokens(0))
         line = max(state.depth_target_tokens, levels[1] if levels else 0)
         recall = int(self._config.proactive_recall_budget_tokens) if self._config.proactive_recall_enabled else 0
@@ -4096,7 +4237,8 @@ class CompactionMixin:
         return True
 
     def _due_merge_waits(self, state: _CompressionState) -> bool:
-        return self._summary_frontier_tokens() <= _DUE_MERGE_WAITS_BELOW * state.sweep_target_tokens
+        return (state.typed_on_prepared
+                or self._summary_frontier_tokens() <= _DUE_MERGE_WAITS_BELOW * state.sweep_target_tokens)
 
     def _update_depth_catchup(self, state: _CompressionState) -> None:
         budget = state.budget
@@ -4143,11 +4285,14 @@ class CompactionMixin:
             if state.observed_prompt_tokens is not None and state.observed_prompt_tokens > 0
             else count_messages_tokens(messages)
         )
+        state.typed_on_prepared = self._typed_compress_uses_prepared(state, recovery_attempt)
+        state.typed_opened_sweep = state.typed_on_prepared and state.estimated_active_tokens < self.threshold_tokens
+        state.sweep_status_before = self._last_threshold_full_sweep
         state.threshold_full_sweep_active = bool(
             self._config.threshold_full_sweep_enabled
             and not state.force_overflow
             and self.threshold_tokens > 0
-            and state.estimated_active_tokens >= self.threshold_tokens
+            and (state.estimated_active_tokens >= self.threshold_tokens or state.typed_on_prepared)
         )
         state.depth_target_tokens = self._resolve_depth_target(state, force=force, recovery_attempt=recovery_attempt)
         depth_status = {}
@@ -4161,6 +4306,16 @@ class CompactionMixin:
                     rows_host = max(0, state.observed_prompt_tokens - fixed_load)
                     scale = rows_host / counted
                     state.depth_token_scale = max(_DEPTH_TOKEN_SCALE_MIN, min(_DEPTH_TOKEN_SCALE_MAX, scale))
+            if state.typed_on_prepared:
+                # Never above what the same /compress reaches without this rule. Above the ordinary low water it uses ready
+                # leaves down to that; below it they cover at least what its calls would (``typed_calls``).
+                if self._config.dynamic_leaf_chunk_enabled and self._should_run_deferred_maintenance(
+                        state.working_messages, observed_tokens=state.observed_prompt_tokens):
+                    state.typed_passes = max(1, int(self._config.deferred_maintenance_max_passes))
+                low_water = int(self._ordinary_low_water(self._raw_backlog_tokens(state.working_messages)))
+                if 0 < low_water < state.estimated_active_tokens:
+                    state.typed_low_water = low_water
+                    state.depth_target_tokens = max(1, min(state.depth_target_tokens, low_water))
             depth_status = {
                 "depth_target_tokens": state.depth_target_tokens,
                 "fixed_load_tokens": fixed_load,
@@ -4218,6 +4373,12 @@ class CompactionMixin:
             observed_tokens=state.observed_prompt_tokens,
             messages=state.working_messages,
         )
+        if self._set_leaf_pass_limit(state) == "return":
+            return "return", messages
+        return "next", None
+
+    def _set_leaf_pass_limit(self, state: _CompressionState) -> Literal["next", "return"]:
+        """How many leaves this pass may make, and whether it is a deferred maintenance pass."""
         state.deferred_maintenance_active = (
             not state.force_overflow
             and not state.threshold_full_sweep_active
@@ -4228,7 +4389,7 @@ class CompactionMixin:
         )
         if state.deferred_maintenance_active:
             if self._compaction_is_closing():
-                return "return", messages
+                return "return"
             self._lifecycle.record_maintenance_attempt(self._conversation_id)
         base_max_leaf_passes = 4 if self._config.dynamic_leaf_chunk_enabled else 1
         state.max_leaf_passes = base_max_leaf_passes
@@ -4236,7 +4397,7 @@ class CompactionMixin:
             state.max_leaf_passes = _THRESHOLD_FULL_SWEEP_MAX_PASSES
         if state.deferred_maintenance_active:
             state.max_leaf_passes = max(1, self._config.deferred_maintenance_max_passes)
-        return "next", None
+        return "next"
 
     def _time_kept_for_leaf(self, state: _CompressionState) -> float:
         """#909: what a merge before the leaves must leave: the usual time of one call. #3450: on a slow route the rest
@@ -4335,9 +4496,10 @@ class CompactionMixin:
                     if self._compress_binding_changed() or self._compaction_is_closing():
                         return "return", state.host_messages
                     frontier_after = self._summary_frontier_tokens()
-                merge_waits = prepared_first and self._prepared_work_is_enough(
+                # A typed /compress that is still on prepared leaves here had no call to make: it asks for no merge either.
+                merge_waits = prepared_first and (self._prepared_work_is_enough(
                     state, saved=frontier_before - frontier_after,
-                ) and self._due_merge_waits(state)
+                ) and self._due_merge_waits(state) or state.typed_on_prepared)
                 if not merge_waits and _should_condense_before_foreground(
                     leaf_prep_enabled=leaf_prep_enabled, merge_prep_enabled=merge_prep_enabled,
                     sweep_active=state.threshold_full_sweep_active,
@@ -4537,6 +4699,8 @@ class CompactionMixin:
         # those with the scaffold, keeping any row committed lineage does not hold.
         # Reuse the map when the pass maps this same list.
         drops, leaf.premapped_store_ids, kept = set(range(leaf.leading_anchor_count, leaf.candidate_start)), None, 0
+        if state.covered_replies:
+            drops.update(i for i, row in enumerate(state.working_messages) if id(row) in state.covered_replies)
         resumed = []
         if leaf_passes == 0 and not state.resumed_prefix and not leaf.hidden_backlog:
             step_started = time.monotonic() if state.threshold_full_sweep_active else 0.0
@@ -5145,8 +5309,9 @@ class CompactionMixin:
             if state.threshold_full_sweep_active:
                 post_leaf_condensation = state.sweep_raw_drained or state.sweep_stop_reason == "depth_target_reached" or (
                     state.sweep_stop_reason == "prepared_leaves_promoted" and state.prep_stop_line > 0)
-                cached_only = (post_leaf_condensation and self._prepared_work_is_enough(state)
-                               and self._due_merge_waits(state))
+                cached_only = post_leaf_condensation and (
+                    self._prepared_work_is_enough(state) and self._due_merge_waits(state)
+                    or state.typed_on_prepared)
                 if post_leaf_condensation and state.pre_leaf_condensation_reason == "summary_result_rejected":
                     state.post_drain_condensation_skipped = "pre_leaf_rejected"
                     state.sweep_stop_reason = "summary_result_rejected"
@@ -5196,6 +5361,15 @@ class CompactionMixin:
                         state.sweep_stop_reason = "depth_target_reached" if target_reached else "prepared_leaves_promoted"
                     elif not preserve_depth_stop:
                         state.sweep_stop_reason = condensation_reason
+            elif state.typed_with_prep:
+                # It stores the merges that are ready. It asks for one that is due only if it found no ready leaf and the
+                # summaries take more than twice their target: nobody else merges in a chat that is only compacted by hand.
+                state.condensation_passes, _ = self._run_threshold_sweep_condensation(
+                    target_tokens=state.sweep_target_tokens, pass_budget=0, deadline=state.sweep_deadline,
+                    focus_topic=focus_topic, cached_only=True, any_depth=True,
+                )
+                if state.leaf_passes and not state.promoted_leaves and not self._due_merge_waits(state):
+                    state.condensation_passes += self._maybe_condense(focus_topic=focus_topic, at_most=1)
             else:
                 state.condensation_passes = self._maybe_condense(
                     focus_topic=focus_topic,
@@ -5817,6 +5991,7 @@ class CompactionMixin:
             leaf_prep.promoted(str(self._store.db_path), self._conversation_id, leaf.prepared)
             state.promoted_leaves, state.max_leaf_passes = state.promoted_leaves + 1, state.max_leaf_passes + 1
             state.prep_freed += freed
+            state.promoted_message_tokens += freed + leaf.summary_tokens
         state.level3_leaves += leaf.level == 3
         if state.depth_target_tokens:
             if freed > 0:
@@ -5866,6 +6041,12 @@ class CompactionMixin:
             # #1250: a chat that moved can hold messages twice. A leaf of copies alone frees nothing in the list and holds
             # the next pass, so this pass goes on, as a full sweep does.
             state.max_leaf_passes = max(state.max_leaf_passes, state.leaf_passes + 1)
+            return "continue", None
+
+        # A typed /compress that went on behind ready leaves: something is left of what its calls would take. Never more calls
+        # than those, also when the model refuses a long text and a call takes less.
+        if (state.promoted_leaves and state.leaf_passes - state.promoted_leaves < len(state.typed_calls or ())
+                and self._left_of_the_typed_call(state, state.working_messages)):
             return "continue", None
 
         if not self._config.dynamic_leaf_chunk_enabled:
@@ -6086,14 +6267,19 @@ class CompactionMixin:
         stamped = self._stamp_budget_enabled()
         if stamped and (cache := self._active_leaf_budget_cache()) is not None:
             cache.focus_topic = state.focus_topic
-        leaf_tokens = raw_tokens_outside_tail
         select = self._select_oldest_leaf_chunk
         cost = self._stamped_selection_cost(candidate_raw) if stamped and not leaf.hidden_backlog else None
         stamped = stamped and (leaf.hidden_backlog or cost is not None)
-        if cost is not None:
-            if self._config.dynamic_leaf_chunk_enabled or leaf_tokens < self._working_leaf_chunk_tokens(leaf_tokens):
-                leaf_tokens = sum(cost(row) for row in candidate_raw)
 
+        def waiting_tokens(start):
+            tokens = count_messages_tokens(pressure_candidate_raw[start:]) if start else raw_tokens_outside_tail
+            if cost is not None and (
+                    self._config.dynamic_leaf_chunk_enabled or tokens < self._working_leaf_chunk_tokens(tokens)):
+                tokens = sum(cost(row) for row in candidate_raw[start:])
+            return tokens
+
+        leaf_tokens = waiting_tokens(0)
+        if cost is not None:
             def select(rows, budget):
                 leaf.stamped_budget = budget
                 scope = _stamped_leaf_selection.set((self, cost))
@@ -6116,74 +6302,55 @@ class CompactionMixin:
                 leaf.stamped_budget = max(budget, sum(cost(row) for row in rows[:end]))
                 return list(rows[:end])
 
+        def enough_for_a_leaf(waiting):
+            return (waiting >= self._working_leaf_chunk_tokens(waiting) or self._pressure_yield_tail_token_limit > 0
+                    or state.fit_would_strand or state.critical_budget_pressure and (
+                        state.deferred_maintenance_active or state.typed_on_prepared and state.typed_passes > 0))
+
+        def call_budget(waiting):
+            """The size of one leaf outside a full sweep."""
+            if self._config.dynamic_leaf_chunk_enabled or stamped and self._pressure_yield_tail_token_limit > 0:
+                return self._working_leaf_chunk_tokens(waiting)
+            if stamped:
+                return leaf_prep.stamped_static_leaf_ceiling(
+                    self._config, self._context_aware_leaf_cap(), focus_topic=state.focus_topic)
+            if self._pressure_yield_tail_token_limit > 0:
+                return max(1, int(self._config.leaf_chunk_tokens))
+            # #605 D2: one leaf is bounded, so its call fits the time budget (40% of a known window at most)
+            ceiling = max(int(self._config.leaf_chunk_tokens), int(self._config.dynamic_leaf_chunk_max))
+            window_cap = self._context_aware_leaf_cap()
+            return max(1, min(ceiling, window_cap) if window_cap else ceiling)
+
+        if state.typed_opened_sweep and state.typed_calls is None and candidate_raw and not leaf.hidden_backlog:
+            state.typed_calls, rest, waiting = [], candidate_raw, leaf_tokens
+            while rest and len(state.typed_calls) < max(1, state.typed_passes) and enough_for_a_leaf(waiting):
+                state.typed_calls.append(self._identity_anchor_extend_chunk(select(rest, call_budget(waiting)), rest))
+                rest = rest[len(state.typed_calls[-1]):]
+                waiting = waiting_tokens(len(candidate_raw) - len(rest))
+
         if leaf.hidden_backlog:
             leaf.to_compact = []
         elif state.threshold_full_sweep_active:
             leaf.to_compact = select(candidate_raw, self._working_leaf_chunk_tokens(leaf_tokens))
-        elif self._config.dynamic_leaf_chunk_enabled:
-            working_leaf_chunk_tokens = self._working_leaf_chunk_tokens(leaf_tokens)
-            # An armed pressure yield waives the leaf-chunk minimum: the
-            # whole point of the yield is progress, and the freed backlog
-            # can legitimately be smaller than one configured chunk.
-            if (
-                leaf_tokens < working_leaf_chunk_tokens
-                and not state.force_overflow
-                and self._pressure_yield_tail_token_limit <= 0
-                and not state.fit_would_strand
-            ):
-                if not (state.deferred_maintenance_active and state.critical_budget_pressure):
-                    if self._maybe_engage_fresh_tail_pressure_yield(
-                        state.pressure_messages,
-                        state.observed_prompt_tokens,
-                        eligible_tokens=raw_tokens_outside_tail,
-                    ):
-                        return "continue", None
-                    state.noop_reason = (
-                        "raw backlog outside fresh tail is below leaf chunk threshold"
-                    )
-                    return "break", None
-            if state.force_overflow:
-                leaf.to_compact = candidate_raw
-            else:
-                leaf.to_compact = select(candidate_raw, working_leaf_chunk_tokens)
         else:
-            if (
-                leaf_tokens < self._working_leaf_chunk_tokens(leaf_tokens)
-                and not state.force_overflow
-                and self._pressure_yield_tail_token_limit <= 0
-                and not state.fit_would_strand
-            ):
-                if not (state.deferred_maintenance_active and state.critical_budget_pressure):
-                    if self._maybe_engage_fresh_tail_pressure_yield(
-                        state.pressure_messages,
-                        state.observed_prompt_tokens,
-                        eligible_tokens=raw_tokens_outside_tail,
-                    ):
-                        return "continue", None
-                    state.noop_reason = (
-                        "raw backlog outside fresh tail is below leaf chunk threshold"
-                    )
-                    return "break", None
-            if state.force_overflow:
-                leaf.to_compact = candidate_raw
-            elif stamped:
-                budget = (
-                    self._working_leaf_chunk_tokens(leaf_tokens) if self._pressure_yield_tail_token_limit > 0
-                    else leaf_prep.stamped_static_leaf_ceiling(
-                        self._config, self._context_aware_leaf_cap(), focus_topic=state.focus_topic,
-                    )
+            rest = self._left_of_the_typed_call(state, candidate_raw) if state.promoted_leaves else 0
+            # An armed pressure yield waives the leaf-chunk minimum: the whole point of the yield is progress, and the
+            # freed backlog can legitimately be smaller than one configured chunk.
+            if not enough_for_a_leaf(leaf_tokens) and not state.force_overflow and not rest:
+                if self._maybe_engage_fresh_tail_pressure_yield(
+                    state.pressure_messages,
+                    state.observed_prompt_tokens,
+                    eligible_tokens=raw_tokens_outside_tail,
+                ):
+                    return "continue", None
+                state.noop_reason = (
+                    "raw backlog outside fresh tail is below leaf chunk threshold"
                 )
-                leaf.to_compact = select(candidate_raw, budget)
-            elif self._pressure_yield_tail_token_limit > 0:
-                leaf.to_compact = select(
-                    candidate_raw,
-                    max(1, int(self._config.leaf_chunk_tokens)),
-                )
-            else:  # #605 D2: one leaf is bounded, so its call fits the time budget (40% of a known window at most)
-                ceiling = max(int(self._config.leaf_chunk_tokens), int(self._config.dynamic_leaf_chunk_max))
-                window_cap = self._context_aware_leaf_cap()
-                leaf.to_compact = select(
-                    candidate_raw, max(1, min(ceiling, window_cap) if window_cap else ceiling))
+                return "break", None
+            leaf.to_compact = candidate_raw if state.force_overflow else select(candidate_raw, call_budget(leaf_tokens))
+            if rest > len(leaf.to_compact):  # with the ready leaves it covers what the call would have covered alone
+                leaf.to_compact = candidate_raw[:rest]
+                leaf.stamped_budget = sum(cost(row) for row in leaf.to_compact) if cost is not None else None
 
         if state.force_overflow and leaf.to_compact is candidate_raw and cost is not None:
             leaf.stamped_budget = sum(cost(row) for row in candidate_raw)
@@ -6203,13 +6370,41 @@ class CompactionMixin:
             )
             match = self._match_prepared_leaf(candidate_raw, state.working_messages, leaf.publication_excluded_store_ids,
                                               dependent_reply_message_ids, state.estimated_active_tokens,
-                                              leaf_tokens, depth_target_tokens=state.depth_target_tokens,
+                                              leaf_tokens, depth_target_tokens=(
+                                                  1 if self._covers_less_than_its_calls(state) else state.depth_target_tokens),
                                               depth_load_addend=state.depth_load_addend, depth_recall_reserve=recall_reserve,
                                               fresh_tail_start=leaf.fresh_tail_start)
             if match is not None:
                 leaf.prepared, leaf.to_compact, state.prep_low_water = match
+                if state.typed_low_water:
+                    state.typed_low_water = self._ordinary_low_water(leaf_tokens)  # it follows the chunk size
         return "next", None
 
+
+    def _takes_out_a_covered_reply(self, state: _CompressionState, leaf: _LeafState) -> bool:
+        """After a compaction Hermes puts the reply it has just delivered back, behind our block, though a summary in the block
+        covers it. Alone in a leaf (a large picture stands behind it) it has no row left to take, and the pass would stop.
+        It leaves the list, if the block covers all rows up to the frontier and each of its messages is one of them."""
+        chunk, frontier = leaf.selected_raw_chunk, self._store_complete_frontier()
+        if leaf.prepared is not None or not chunk or any(
+                row.get("role") not in {"assistant", "tool"} or _has_embedded_payload_marker(row.get("content")) for row in chunk):
+            return False
+        at = next((i for i, row in enumerate(state.anchor_source_messages) if row is chunk[0]), 0)
+        if self._shown_coverage_end(state.anchor_source_messages[:at]) != frontier:
+            return False
+        lineage = {store_id for _node, _tokens, store_id in self._dag.get_leaf_sources_through(self._session_id, frontier)}
+        stored = self._store.get_session_rows_through(self._session_id, frontier, len(chunk) + _MAX_TAKEN_BACK_ROWS)
+        rows, passed = self._match_replay_with_gaps(chunk, stored, lineage, self._host_uid_joined_parts(chunk), carrier=False)
+        if not rows or not {int(row["store_id"]) for row in rows} | passed <= lineage:
+            return False
+        placed = set((self._compress_run.store_ids_by_message_id or {}).values())
+        later = [row for row in self._store.get_session_messages_after(
+            self._session_id, frontier, limit=len(state.working_messages) + _MAX_TAKEN_BACK_ROWS) if int(row["store_id"]) not in placed]
+        if any(self._replay_row_admits(message, row) for message in chunk for row in later):
+            return False  # the same words again, in a row that no summary covers and no other message of the list has
+        state.covered_replies |= {id(row) for row in chunk}
+        logger.info("LCM took %d messages of a reply out of the list that the summaries in front of it cover", len(chunk))
+        return True
 
     def _skip_unprojected_summary_head(self, head: dict) -> bool:
         """Recognize a durable engine summary for this pass's candidate selection. The emission mark may be missing or older
@@ -6432,6 +6627,8 @@ class CompactionMixin:
                     and self._skip_unprojected_summary_head(head)):
                 state.skipped_unprojected_summary_head = True
                 return "continue", None
+            if self._takes_out_a_covered_reply(state, leaf):
+                return "continue", None
             self._warn_unattributed_leaf(leaf.selected_raw_chunk)  # #1147 r1: refuse before the first call.
             state.noop_reason, state.unattributed_leaf_refused = "selected leaf chunk lacks raw store lineage", True
             self._remember_stuck_window_refusal(state)
@@ -6473,6 +6670,10 @@ class CompactionMixin:
                         detail,
                     )
             return "continue", None
+        if (leaf.prepared is None and not any(id(message) in leaf_map for message in leaf.selected_raw_chunk)
+                and not self._leaf_can_be_stored(leaf, leaf.summary_input_chunk, dependent_reply_message_ids)
+                and self._takes_out_a_covered_reply(state, leaf)):
+            return "continue", None  # its text comes again later in the chat, so the chunk alone found that row
         if state.head_in_order:
             # #3548: the second choice never pays for a summary that the publication would refuse, in no try.
             leaf.can_be_stored = lambda chunk: self._leaf_can_be_stored(leaf, chunk, dependent_reply_message_ids)
@@ -6576,8 +6777,6 @@ class CompactionMixin:
         resumed_prefix, resumed_ahead = False, 0
         leaf_passes = 0
 
-        state.explicit_focus_topic = focus_topic is not None
-
         noop_reason = "no eligible raw backlog outside fresh tail"
         sweep_stop_reason = ""
         sweep_raw_drained = False
@@ -6633,6 +6832,10 @@ class CompactionMixin:
                     if leaf_prep.has_cached_leaf(*prepared_key, frontier):
                         promotion_frontier = frontier
         condensation_pending = promotion_frontier is not None and (prepared_first or state.started_oversized)
+        if promotion_frontier is None and state.typed_on_prepared:
+            self._typed_compress_goes_on(state)
+            threshold_full_sweep_active, deferred_maintenance_active, sweep_summary_prefix_before = (
+                state.threshold_full_sweep_active, state.deferred_maintenance_active, state.sweep_summary_prefix_before)
         if not condensation_pending:
             action, result = self._condense_before_leaves(state, focus_topic)
             if action == "return":
@@ -6725,6 +6928,11 @@ class CompactionMixin:
         while leaf_passes < max_leaf_passes:
             if promotion_frontier is not None and not leaf_prep.has_cached_leaf(*prepared_key, promotion_frontier):
                 promotion_frontier = None
+            if promotion_frontier is None and state.typed_on_prepared and not self._prepared_work_is_enough(state):
+                self._typed_compress_goes_on(state)
+                threshold_full_sweep_active, max_leaf_passes = state.threshold_full_sweep_active, state.max_leaf_passes
+                deferred_maintenance_active = state.deferred_maintenance_active
+                sweep_summary_prefix_before = state.sweep_summary_prefix_before
             if promotion_frontier is None and condensation_pending:
                 if not leaf_passes:
                     state.estimated_active_tokens = promotion_estimate

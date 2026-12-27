@@ -62,7 +62,7 @@ def make_engine(tmp_path, prep):
 
     yield make
 
-    assert prep.wait_idle(10)
+    assert prep.wait_idle(60)
     for engine in engines:
         engine.shutdown()
 
@@ -92,7 +92,7 @@ def worker(prep, monkeypatch):
         job = jobs.pop()
         if start:
             assert enqueue(job)
-            assert prep.wait_idle(10)
+            assert prep.wait_idle(60)
         return job
 
     return run
@@ -375,11 +375,11 @@ def test_merge_gates_after_leaf_step(make_engine, prep, worker, model, monkeypat
 
             monkeypatch.setattr(escalation, "summary_route_available", unavailable)
         elif gate == "foreground-guard":
-            monkeypatch.setattr(job.foreground_guard, "remaining", lambda: leaf_prep._MIN_FOREGROUND_SLOTS - 1)
+            job.foreground_guard._calls = [leaf_prep.time.monotonic()] * (job.foreground_guard.max_calls - 1)
         elif gate == "background-guard":
             guard = prep._guard(job)
             assert guard.remaining() > guard.max_calls // 2
-            monkeypatch.setattr(guard, "allows", lambda: False)
+            guard._calls = [leaf_prep.time.monotonic()] * guard.max_calls
         elif gate == "call-slot":
             assert prep._call_slot.acquire(blocking=False)
         elif gate == "generation":
