@@ -880,11 +880,11 @@ def _sent_row(row) -> Optional[tuple[float, str]]:
 
 
 def _may_have_host_form(row) -> bool:
-    """A stored row for which another form of Hermes can be recorded: a user's, or a tool result that may hold a picture."""
-    if row.get("role") != "tool":
-        return row.get("role") == "user"
+    """A stored row for which another form of Hermes can be recorded: a user's, or a tool result that may hold a picture:
+    in parts, in Hermes' envelope for them, or kept as a file."""
     content = row.get("content")
-    return not isinstance(content, str) or content.startswith(("[", "{"))
+    return row.get("role") == "user" or row.get("role") == "tool" and (
+        not isinstance(content, str) or content.startswith(("[{", '{"_multimodal"', "[Externalized ")))
 
 
 class ReconcileMixin:
