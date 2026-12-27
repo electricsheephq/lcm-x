@@ -628,7 +628,7 @@ def test_resuming_and_branching_an_older_group_session_keeps_dashboard_copies_ou
     _after_new(chats, HERE, summary, *(turn["content"] for turn in tail), news=(2,))
 
 
-def test_a_chat_with_very_many_compactions_is_shown(chats):
+def test_a_chat_with_very_many_compactions_is_shown(chats, monkeypatch):
     names = [f"part{n}" for n in range(300)]
     _begin(chats, DIRECT, names[0])
     for name in names:
@@ -638,8 +638,12 @@ def test_a_chat_with_very_many_compactions_is_shown(chats):
         before = name  # noqa: F841
         chats.say(name, "ownword", **DIRECT)
     chats.start(**DIRECT)
+    asked, execute = [], recent._RecentDayQueries.execute
+    monkeypatch.setattr(recent._RecentDayQueries, "execute", lambda self, sql, values=(): (
+        asked.extend(value for value in values if str(value).startswith("rotation_predecessor_session:")), execute(self, sql, values))[1])
     answer = chats.ask()
     assert "ownword" in json.dumps(answer["other_chats"]) and LEFT_OUT not in answer["other_chats_note"]
+    assert 0 < len(asked) <= 5 * len(names), len(asked)  # Each part is looked at once, not once for each part after it.
 
 
 def test_a_chat_begun_after_a_handover_is_shown(tmp_path):

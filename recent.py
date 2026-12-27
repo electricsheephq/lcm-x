@@ -31,7 +31,7 @@ from .day_sources import (
     mixed_day_replays,
     observed_rows_by_day,
 )
-from .db_bootstrap import SESSION_BEGAN_SINCE_KEY, session_began_key, session_route_names_key
+from .db_bootstrap import SESSION_BEGAN_SINCE_KEY, rotation_predecessor_metadata_key, session_began_key, session_route_names_key
 from .head_copy import text_behind_head
 from .lifecycle_state import LifecycleStateStore, reowned_session_rows_key
 from .message_copy import content_hash
@@ -1997,27 +1997,39 @@ def _said_here(conn, engine):
     # "cli" can be the messenger's compactor. Detached and local chats keep their existing admission rules.
     local_sources = json.dumps(sorted(_LOCAL_PLATFORMS - {"cli"}) if (_LOCAL_PLATFORMS | {"detached"}).isdisjoint(key.split(":")[2:3]) else [])
 
+    held = {}
+
+    def held_locally(session):
+        """A local program stored a message in it, or in one that it goes on from by a compaction. Each part is looked at once."""
+        parts, part = [], session
+        while part and part not in held:
+            held[part], before = conn.execute(
+                "SELECT EXISTS (SELECT 1 FROM json_each(?) platform CROSS JOIN messages INDEXED BY idx_msg_source_session "
+                "ON session_id = ? AND source = platform.value WHERE conversation_id = ?), (SELECT json_extract(value, '$') FROM metadata WHERE key = ?)",
+                (local_sources, part, key, rotation_predecessor_metadata_key(part))).fetchone()
+            parts.append(part)
+            part = None if held[part] else before
+        held.update(dict.fromkeys(parts, held.get(part) or bool(parts) and held[parts[-1]]))
+        return held[session]
+
     @lru_cache(None)
     def said_here(session, old=False):
         if session in running:
             return True
         try:
-            family = json.dumps(_snapshot_raw_sessions(conn, [session], engine)[0])
             began, moved, elsewhere = conn.execute(
                 "SELECT (SELECT json_extract(value, '$') FROM metadata WHERE key = ?), EXISTS (SELECT 1 FROM metadata WHERE key IN (?, ?)), "
-                "(SELECT count(*) FROM messages WHERE session_id = ?) > (SELECT count(*) FROM messages WHERE conversation_id = ? AND session_id = ?) "
-                "OR EXISTS (SELECT 1 FROM json_each(?) family CROSS JOIN json_each(?) platform CROSS JOIN messages "
-                "INDEXED BY idx_msg_source_session ON session_id = family.value AND source = platform.value WHERE conversation_id = ?)",
-                (session_began_key(session), reowned_session_rows_key(session), session_route_names_key(session), session, key, session, family, local_sources, key)).fetchone()
+                "(SELECT count(*) FROM messages WHERE session_id = ?) > (SELECT count(*) FROM messages WHERE conversation_id = ? AND session_id = ?)",
+                (session_began_key(session), reowned_session_rows_key(session), session_route_names_key(session), session, key, session)).fetchone()
             # Older than the notes: it, or one that it goes on from by a compaction, was stored before the first of them. A client of
             # the API server often gets no note at all, and nobody else reads its answers.
             old = old and began is None and (app == "api_server" or conn.execute(
                 "SELECT 1 FROM json_each(?) CROSS JOIN messages ON session_id = json_each.value WHERE ifnull(ingested_at, timestamp) < "
                 "(SELECT json_extract(value, '$') FROM metadata WHERE key = ?) LIMIT 1",
-                (family, SESSION_BEGAN_SINCE_KEY)).fetchone())
+                (json.dumps(_snapshot_raw_sessions(conn, [session], engine)[0]), SESSION_BEGAN_SINCE_KEY)).fetchone())
         except Exception:  # The time is over, or the store can't be read.
             return False
-        return bool(began == key or old) and not moved and not elsewhere
+        return bool(began == key or old) and not moved and not elsewhere and not held_locally(session)
 
     return said_here
 
