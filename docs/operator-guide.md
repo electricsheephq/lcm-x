@@ -1701,7 +1701,11 @@ What the main knobs do:
   plugin cannot interrupt a step that is already running (a store step, the
   host's stream read between two chunks, assembly, the fit), so a compaction can
   still end past the hard bound; the INFO line `LCM compaction stop:` gives the
-  reason, the leaves and the seconds before, during and after the calls. With
+  reason, the leaves and the seconds before, during and after the calls. When merges or
+  prepared leaves were involved, a line `LCM compaction work:` follows: `merges_made` in
+  this compaction, `merges_ready` from the background, `pieces_used` and
+  `pieces_refused` of the prepared leaves, `calls` of the model while waiting, and
+  `summary_tokens` in the prompt afterwards. With
   `reason=error`, a trailing `failure=` field names the cause when known, such as
   `publication_invariant_conflict` or `exception:RuntimeError` (one token). A call
   cut by the budget is not a summary-route failure, and a compaction uses one

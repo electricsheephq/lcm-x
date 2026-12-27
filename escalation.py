@@ -17,9 +17,11 @@ import re
 import secrets
 import threading
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Callable, Optional
+from weakref import WeakKeyDictionary
 
 from . import tokens as _token_module
 from .model_routing import apply_lcm_model_route, apply_lcm_reasoning_effort
@@ -147,6 +149,14 @@ class ForegroundEstimates:
         return min(20.0, max(5.0, _p90(self.finalize, 0.0)))
 
 
+_WORK: "WeakKeyDictionary[ForegroundBudget, Counter]" = WeakKeyDictionary()
+
+
+def work_of(budget: ForegroundBudget) -> Counter:
+    """What this compaction made and took from the background, for its log line. Not an attribute: those are its clock."""
+    return _WORK.setdefault(budget, Counter())
+
+
 class ForegroundBudget:
     """#605: one clock per foreground compress(), started at its entry.
 
@@ -239,6 +249,7 @@ class ForegroundBudget:
         if self.first_call_started is None:
             self.first_call_started = started
         self.last_call_ended = ended
+        work_of(self)["calls"] += 1
 
 
 @dataclass
