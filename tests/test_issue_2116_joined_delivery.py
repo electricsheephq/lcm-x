@@ -722,3 +722,24 @@ def test_joined_row_read_failure_does_not_suppress_stamped_audit_fallback(tmp_pa
         turn_c = chat.turn("c")
         engine.ingest([*loaded(chat.rows, timed=True), *deepcopy(turn_c)])
         assert any(SENT in text for text in texts(engine))
+
+
+def test_a_stamped_delivery_repeating_an_unbound_old_reply_is_not_lost(tmp_path, mode):
+    """#3927 review: an old reply stored without a UID must not suppress stamped audit when a later stamped
+    delivery repeats the exact same text beside a plain reply."""
+    _state_db(tmp_path, [("S", None, None)])
+    chat = Chat()
+    phrase = "Backup done."
+    with opened(tmp_path) as engine:
+        old_q = chat.row("old-q", "user")
+        old_a = chat.row("old-a", "assistant", phrase)
+        old_a.pop("message_uid")
+        engine.ingest([deepcopy(old_q), deepcopy(old_a)])
+        old_a["message_uid"] = "old-a"
+        chat.rows = [old_q, old_a]
+        seen, saved = delivered(chat, "before-plain", phrase)
+        engine.ingest([*loaded(chat.rows, timed=True), *deepcopy(seen)])
+        chat.rows += saved
+        turn_c = chat.turn("c")
+        engine.ingest([*loaded(chat.rows, timed=True), *deepcopy(turn_c)])
+        assert sum(phrase in text for text in texts(engine)) >= 2

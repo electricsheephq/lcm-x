@@ -758,18 +758,27 @@ class IdentityAnchorMixin:
                 stored_calls = {_tool_call_id(call) for part in parts for row in part for call in row.get("tool_calls") or ()}
                 if not {_tool_call_id(call) for call in calls} <= stored_calls:
                     continue
-                if explained is not None:
-                    local_explained.add(idx)
                 if not self._host_uid_calls_stored(calls, {row["store_id"]: row for part in parts for row in part}.values()):
+                    if explained is not None:
+                        local_explained.add(idx)
                     out[idx] = (None, new)
                     continue
                 texts = self._host_uid_part_texts(parts)
                 content = content.strip()
                 if any(content in part for part in texts if part):
+                    if explained is not None:
+                        local_explained.add(idx)
                     continue
                 text = _joined_new_text(content, texts)
-                if (text and text not in unnamed
-                        and not self._matches_ignore_message_patterns({"role": "assistant", "content": text})):
+                if not text:
+                    if explained is not None:
+                        local_explained.add(idx)
+                    continue
+                if text in unnamed:
+                    continue
+                if explained is not None:
+                    local_explained.add(idx)
+                if not self._matches_ignore_message_patterns({"role": "assistant", "content": text}):
                     out[idx] = (text, new)
         except Exception as exc:
             self._raise_ingest_busy(exc)
