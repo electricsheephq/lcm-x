@@ -838,14 +838,17 @@ def _serialize_leaf_input(
         return min(left, max(0, budget - base)) if larger_try else left
 
     shown = bool(pending) and previews  # #3516: a try after a failed one goes without them, as main sends none
-    clipped_texts = clip_to_budget(
-        texts, budget, kinds,
-        preview_room=preview_room if shown else (lambda *_: saved_preview_tokens) if saved_preview_tokens else None,
-        read_preview=read_preview if shown else None,
-    )
-    if shown and larger_try and count_rendered(clipped_texts) > budget:
+    for share in (True, False):
+        clipped_texts = clip_to_budget(
+            texts, budget, kinds, share=share,
+            preview_room=preview_room if shown else (lambda *_: saved_preview_tokens) if saved_preview_tokens else None,
+            read_preview=read_preview if shown else None,
+        )
         # #3516: previews are counted one by one, but a larger try must fit its budget as one text (the offline counter
-        # does not add up across scripts), so a larger try that the previews take over its budget goes without them.
+        # does not add up across scripts). If the shared ones take it over, it gets the newest whole, then none (#4000).
+        if not (over := shown and larger_try and count_rendered(clipped_texts) > budget):
+            break
+    if over:
         clipped_texts = clip_to_budget(texts, budget, kinds)
     if unavailable:
         logger.debug("Saved tool previews unavailable for %d rows", unavailable)

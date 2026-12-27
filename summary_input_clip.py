@@ -35,7 +35,7 @@ def share_previews(previews: Dict[int, Optional[str]], keys: Iterable[int], room
     return out
 
 
-def clip_to_budget(texts: List[str], budget_tokens: int, kinds: Optional[List[str]] = None, *, preview_room=None, read_preview=None) -> List[str]:
+def clip_to_budget(texts: List[str], budget_tokens: int, kinds: Optional[List[str]] = None, *, preview_room=None, read_preview=None, share=True) -> List[str]:
     """Keep legacy floors and cap whole saved previews separately.
 
     ``kinds`` distinguishes message contents, arguments and externalized previews.
@@ -50,16 +50,14 @@ def clip_to_budget(texts: List[str], budget_tokens: int, kinds: Optional[List[st
         left = budget_tokens // 8
         if preview_room is not None and not (left := preview_room(out, left)):
             return out  # the turn's slots are still empty
-        for index in reversed(range(len(kinds))):
-            if kinds[index] == "saved_preview":
-                preview = out[index] if read_preview is None else read_preview(index)
-                if (size := count_tokens(preview)) <= left:
-                    left -= size
-                    out[index] = preview
-                else:
-                    out[index] = ""
-                    if read_preview is not None:
-                        break  # unread turn slots are already empty
+        slots = [index for index in reversed(range(len(kinds))) if kinds[index] == "saved_preview"]
+        previews = {index: out[index] if read_preview is None else read_preview(index) for index in slots}
+        if share and read_preview is not None:  # in the turn; the worker has shared its room before
+            previews = share_previews(previews, slots, left)
+        for index, preview in previews.items():
+            fits = (size := count_tokens(preview)) <= left
+            left -= size * fits
+            out[index] = preview if fits else ""
         return out
     # Messages and arguments keep at least as many characters as v0.26.0;
     # previews have no legacy floor. Text tokens are bounded by the legacy
