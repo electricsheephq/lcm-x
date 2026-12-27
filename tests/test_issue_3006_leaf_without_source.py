@@ -178,8 +178,30 @@ def _summary_fails(engine, opened, monkeypatch, calls, failure):
             breaker.record_failure(engine._config.summary_model)
 
 
+@pytest.mark.parametrize("failure", ["model-hangs", "locked", "other-window", "model-down", "call-refused"])
+def test_the_saved_summary_is_shown_when_the_next_one_fails(tmp_path, monkeypatch, failure):
+    """#1162: the messages that the saved summary covers leave the list, though the changed one between them was stored late.
+    That one stays with its call, and so does every message without a summary."""
+    with _untaken_summary(tmp_path, monkeypatch) as (engine, view, calls, opened):
+        engine._config.survival_fit = True  # the default; without it the shortened text is saved when the model is down
+        view = [*view, *(row for i in range(8, 11) for row in _turn(i, True))]
+        nodes = engine._dag.get_session_nodes("S")
+        engine.ingest(deepcopy(view))
+        _summary_fails(engine, opened, monkeypatch, calls, failure)
+        result = _next_pass(engine, view)
+        assert [node.node_id for node in engine._dag.get_session_nodes("S")] == [node.node_id for node in nodes]
+        assert "Earlier turns 1." in result[0]["content"] and len(result) < len(view) - 20
+        shown = [row["content"] for row in result]
+        assert any(content.startswith("[cleared]") for content in shown)
+        covered = {row["content"] for row in _rows(engine) if row["store_id"] in nodes[0].source_ids}
+        assert {row["content"] for row in view} - set(shown) <= covered
+        answered = {row["tool_call_id"] for row in result if row["role"] == "tool"}
+        assert answered == {call["id"] for row in result for call in row.get("tool_calls") or ()}
+
+
 @pytest.mark.parametrize("fit", [True, False], ids=["default", "no-survival-fit"])
 @pytest.mark.parametrize("failure", ["model-hangs", "locked", "other-window", "model-down", "call-refused"])
+@pytest.mark.usefixtures("no_look_past_late_messages")
 def test_the_list_changes_only_with_a_saved_summary(tmp_path, monkeypatch, failure, fit):
     """The leaf takes in the messages that are still shown, and then its summary fails: the list comes back as sent.
     Without the survival fit, a pass whose model is down or whose call is refused saves the shortened text instead."""

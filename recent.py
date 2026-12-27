@@ -898,22 +898,27 @@ def _uncovered(days, *, stored=False):
 
 
 def _name_beside(conn, legacy, legacy_bytes, days, event_time_dates, own, calendar):
-    """Give a stored-section answer what belongs to the time of its texts and isn't in them; without any, keep its bytes."""
-    rests = []
+    """Give a stored-section answer what belongs to the time of its texts and isn't in them; without any, keep its bytes.
+
+    An answer made of the days carries these sections, too: there only what was stored later or stands in a summary with
+    other days is named beside them, because the days name the others.
+    """
+    rests, shown = [], []
     for section in legacy["sections"]:
-        if section["kind"] != "rollup":
-            continue
-        start, end = _rollup_interval(section, calendar)
-        included = [day for day in days if start <= day.start < end]
-        if not any(day.beside or day.later for day in included):
-            continue
-        raw = _uncovered(included, stored=True)
-        section.update(uncovered=_format_uncovered(raw), omitted=max(0, len(raw.uncovered) - _RAW_HANDLES))
-        if raw.proof != "exact":
-            section["coverage_proof"] = raw.proof
-        rests.append(_RecentSection(start, end, section, [], [], raw.uncovered, beside=True))
+        if section["kind"] == "rollup":
+            start, end = _rollup_interval(section, calendar)
+            included = [day for day in days if start <= day.start < end]
+            raw, beside = _uncovered(included, stored=True), any(day.beside or day.later for day in included)
+            section = section if beside else dict(section)
+            if raw.uncovered:
+                section.update(uncovered=_format_uncovered(raw), omitted=max(0, len(raw.uncovered) - _RAW_HANDLES))
+                if raw.proof != "exact":
+                    section["coverage_proof"] = raw.proof
+                rests.append(_RecentSection(start, end, section, [], [], raw.uncovered, beside=beside))
+        shown.append(section)
     if not rests:
         return legacy_bytes
+    legacy = {**legacy, "sections": shown}
     _recent_load_rest(conn, rests, event_time_dates)
     _recent_read_messages(conn, rests, event_time_dates, own)
     for rest in rests:
@@ -1142,7 +1147,7 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                         rollups, legacy, legacy_bytes, frontier_count = without_wrong_texts(rollups, legacy_bytes, frontier_count)
                         legacy_sections = legacy["sections"]
                         cut = legacy["truncated"]  # A text that only gives room to what stands beside it still counts.
-                        if own:
+                        if event_time_dates:
                             legacy_bytes = _name_beside(
                                 queries, legacy, legacy_bytes, days, event_time_dates, own, calendar)
                         queries.check_deadline()

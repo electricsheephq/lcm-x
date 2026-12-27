@@ -131,7 +131,7 @@ from .search_query import (
 )
 from .sidecar_ingest import sidecar_session_id
 from .head_copy import (
-    _head_copy_candidate, exclude_head_copies, head_copies_in_list, known_head_copies_in_rows, known_head_copy_ids,
+    _could_be_head_copy, _head_copy_candidate, exclude_head_copies, head_copies_in_list, known_head_copies_in_rows, known_head_copy_ids,
 )
 from .store import _normalize_observed_at, build_message_fts_spec, is_own_answer
 from .vector_store import VectorStore, _interrupt_read_on_deadline
@@ -1714,6 +1714,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                             results[-1]["_like_excerpt"] = hit["_like_excerpt"]
                         results[-1]["_filled_snippet"] = _lcm_recall_filled_snippet(
                             results[-1]["snippet"], hit.get("content"))
+                        results[-1]["_summary_in_front"] = _could_be_head_copy(hit.get("role"), hit.get("content"))
         except Exception as exc:
             # Grep degrades to whatever the other stages produce, but the
             # failure must reach the PAYLOAD, not just the log: lcm_recall's
@@ -4497,7 +4498,9 @@ def _lcm_recall_fts_arm(
             hit["_like_excerpt"] = row["_like_excerpt"]
         if row.get("_filled_snippet"):
             hit["_filled_snippet"] = row["_filled_snippet"]
-        hit["expand_hint"] = _lcm_recall_excerpt_expand_hint(hit)
+        # The 0 above only means that no place is known. In a row with a summary in front it would open the summary.
+        hit["expand_hint"] = (f"lcm_expand(store_id={store_id})" if row.get("_summary_in_front")
+                              else _lcm_recall_excerpt_expand_hint(hit))
         hits.append(hit)
     return hits, None
 
@@ -4787,19 +4790,16 @@ def _recall_index_reach(engine, deadline: float) -> tuple[int, int, int, int] | 
     """Oldest and newest message of the finished part of the local message index, how many lie between them, and all.
 
     Counts on an index of ``messages``, so it stays fast in a big store. Tool results count like every other
-    message. ``None`` when the last pass left no bounds, the read fails or the time is over: then recall keeps to
-    words only.
+    message. ``None`` when the last pass left no bounds, their proof is gone (a vector was deleted since), the read
+    fails or the time is over: then recall keeps to words only.
     """
     from . import command
 
     try:
         with closing(command._embedding_read_connection(engine._store.db_path)) as conn:
+            conn.execute(f"PRAGMA busy_timeout = {max(0, int((deadline - time.monotonic()) * 1000))}")
             conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
-            profile = command._chunk_current_profile(conn)
-            record = json.loads(conn.execute(
-                "SELECT value FROM metadata WHERE key = ?", (f"embedding_catchup:chunk:{profile['identity_hash']}",)
-            ).fetchone()[0])
-            low, high = int(record["indexed_from"]), int(record["indexed_through"])
+            low, high = command._proven_chunk_range(conn, command._chunk_current_profile(conn)["identity_hash"])
             reached, total = conn.execute(
                 "SELECT COUNT(CASE WHEN store_id BETWEEN ? AND ? THEN 1 END), COUNT(*) FROM messages", (low, high),
             ).fetchone()
@@ -6385,7 +6385,8 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                               for entry in fused if fts_arm_index in entry["ranks"]])
         if history_missing:
             chunk = arm_order.index("chunk") if "chunk" in arm_order else -1
-            nearest = sorted((entry for entry in ordered if chunk in entry["ranks"]), key=lambda entry: entry["ranks"][chunk])
+            nearest = sorted((entry for entry in ordered if chunk in entry["ranks"] and arm_weights[chunk] > 0),
+                             key=lambda entry: entry["ranks"][chunk])
             joined = {_hit_identity(entry["hit"]): entry for entry in ordered}
             ordered = words_then_meaning(word_order, window_rows_last(window_rows_last(nearest, window), own), ordered, limit)
             ordered = window_rows_last(window_rows_last(ordered, window), own)
