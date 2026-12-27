@@ -6354,8 +6354,12 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     scope_session_ids = set(_recent._recent_conversation_scope_session_ids(engine))
     current_session = str(engine.current_session_id or "")
     # The bonus is for the running chat, also under the ids it had before a compaction, not for the chat before it.
-    bonus_session_ids = set(_recent._snapshot_raw_sessions(engine._store.connection, [current_session], engine)[0]
-                            if current_session else ())
+    bonus_session_ids = {current_session} if current_session else set()
+    try:
+        if current_session:
+            bonus_session_ids.update(_recent._snapshot_raw_sessions(engine._store.connection, [current_session], engine)[0])
+    except Exception as exc:
+        logger.debug("LCM read of the running chat's earlier parts failed: %s", exc)
     try:  # #1931: the current session's delegated subagents share its scope boost (only child hits need it)
         if any(entry.get("hit", {}).get("source") == _SUBAGENT_SOURCE for entry in ordered):
             descendants = engine._store.session_lineage_descendants(current_session)
