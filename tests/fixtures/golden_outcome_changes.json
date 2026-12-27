@@ -843,8 +843,8 @@
       "reason": "#2895: head no longer nests the summary prefix: the re-assembled head carries the summary prefix once, not twice; no other outcome changed. R3a: event-span columns written at publication (#3333)"
     },
     "stop-reason-retained-escape": {
-      "outcome_sha": "53bd0eb5710e362e7515468860823ef6c5e66e4fbcf9faed60c0c1183cbd607d",
-      "reason": "#2895: head no longer nests the summary prefix: the re-assembled head carries the summary prefix once, not twice; no other outcome changed. R3a: event-span columns written at publication (#3333); #3006: the second pass read 2,727 characters of messages without a stored row, could not save the summary and only cleaned the list (17 rows to 16). Such a leaf now counts as empty, so the pass takes the shown messages in (#1162) and compacts.; #3586: generated rows carry display_metadata.model_only, as on Hermes >=1.0.3"
+      "outcome_sha": "80bed61a9824183074ce6fb9546e4d975e513614c5369b5fbe0b5c35b984a357",
+      "reason": "#2895: head no longer nests the summary prefix: the re-assembled head carries the summary prefix once, not twice; no other outcome changed. R3a: event-span columns written at publication (#3333); #3006: the second pass read 2,727 characters of messages without a stored row, could not save the summary and only cleaned the list (17 rows to 16). Such a leaf now counts as empty, so the pass takes the shown messages in (#1162) and compacts.; #3586: generated rows carry display_metadata.model_only, as on Hermes >=1.0.3; #1162/#3802: the second pass recognizes one more stored message as covered by the first summary, although list and store order differ, so it no longer summarizes that message a second time (model input 20,637 to 19,360 characters)."
     },
     "stub-first-exit": {
       "outcome_sha": "53a294c5cd980bb9f375840fbd0f627ca0ebc1608c347334088bbb5a864e6bec",
