@@ -903,7 +903,11 @@ keep their original bytes. A composed answer also carries, unchanged, every roll
 section the legacy answer returned (fields `kind`, `period_kind`, `period_start`)
 unless it serves the same rollup itself. The one exception to both is a replay
 listed beside a stored text: it adds `uncovered` to that section, and a full
-answer then shortens the text.
+answer then shortens the text. If the days don't fit beside a stored text (a month
+with ten or more active days at the default `limit`) and it is returned alone, it
+gets `uncovered` for the messages no summary holds too: the three newest by number,
+the count of all of them, and `load_rest` calls for up to four sessions. As above,
+the count can be a lower bound and `load_rest` can be missing.
 
 ```json
 {"period": "today"}
@@ -1010,6 +1014,8 @@ be recovered in deterministic pages.
 - `lcm_expand(node_id=..., session_id=...)` pages immediate sources with `source_offset` and `source_limit`; omit `session_id` for the active-session default
 - `lcm_load_session(session_id=...)` pages ordered raw session rows with `after_store_id` and `next_cursor`; each row includes bounded content plus truncation metadata, and large individual rows can be recovered with `lcm_expand(store_id=...)` using `content_offset`
 - oversized raw messages continue with `content_offset`
+- A stored message can begin with LCM-X's own summary. If LCM-X marked it when it stored it, and the summary matches a stored one letter by letter, `lcm_expand(store_id=...)` opens it at the person's words. With a `content_offset` inside the summary it shows the stored text from there; `lcm_recall` names such a place only if it knows one. In both answers `summary_in_front` says where the person's words begin. From that place on the key is missing. An `exact_ref` covers the person's words only, and is missing if the page shows only the summary.
+- `lcm_evidence_pack`, `lcm_compile_evidence` and `lcm_compute` take no evidence from such a summary, wherever the ref comes from. A quote from it is refused with `quote_is_from_lcm_x_summary_not_from_the_person`. A ref that covers both counts from the person's words on; `lcm_compute` needs a quote that lies wholly in them. The reason is given only where the row can still be read: for a message that is only a summary, or a proven copy, the pack says `missing_source_row`, `lcm_compute` says that the message doesn't exist, and `mode="auto"` says nothing. If a message with a summary in front is so large that it is stored as a file, none of its stub counts as evidence.
 - `lcm_expand(externalized_ref=..., session_id=...)` pages payload content bounded by `max_tokens` with `content_offset`; omit `session_id` for the current-session default
 - `lcm_expand_query` uses `context_max_tokens` for answer or evidence context and reports truncation/pagination hints when needed
 

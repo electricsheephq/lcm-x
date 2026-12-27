@@ -131,7 +131,7 @@ from .search_query import (
 )
 from .sidecar_ingest import sidecar_session_id
 from .head_copy import (
-    _head_copy_candidate, exclude_head_copies, head_copies_in_list, known_head_copies_in_rows, known_head_copy_ids,
+    SUMMARY_TAKEN_OFF as _SUMMARY_TAKEN_OFF, _could_be_head_copy, _head_copy_candidate, exclude_head_copies, head_copies_in_list, known_head_copies_in_rows, known_head_copy_ids,
 )
 from .store import _normalize_observed_at, build_message_fts_spec, is_own_answer
 from .vector_store import VectorStore, _interrupt_read_on_deadline
@@ -1096,10 +1096,6 @@ def _parse_load_session_roles(value: Any) -> tuple[list[str], str | None]:
     return roles, None
 
 
-# In front of a stored row's words once LCM-X's own summary head is taken off. Offsets count the stored text without it.
-_SUMMARY_TAKEN_OFF = "[summary taken off] "
-
-
 def _slice_loaded_content(content: Any, max_content_chars: int, words_start: int | None = None) -> dict[str, Any]:
     text = content or ""
     start = words_start or 0
@@ -1714,6 +1710,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                             results[-1]["_like_excerpt"] = hit["_like_excerpt"]
                         results[-1]["_filled_snippet"] = _lcm_recall_filled_snippet(
                             results[-1]["snippet"], hit.get("content"))
+                        results[-1]["_summary_in_front"] = _could_be_head_copy(hit.get("role"), hit.get("content"))
         except Exception as exc:
             # Grep degrades to whatever the other stages produce, but the
             # failure must reach the PAYLOAD, not just the log: lcm_recall's
@@ -4497,7 +4494,9 @@ def _lcm_recall_fts_arm(
             hit["_like_excerpt"] = row["_like_excerpt"]
         if row.get("_filled_snippet"):
             hit["_filled_snippet"] = row["_filled_snippet"]
-        hit["expand_hint"] = _lcm_recall_excerpt_expand_hint(hit)
+        # The 0 above only means that no place is known. In a row with a summary in front it would open the summary.
+        hit["expand_hint"] = (f"lcm_expand(store_id={store_id})" if row.get("_summary_in_front")
+                              else _lcm_recall_excerpt_expand_hint(hit))
         hits.append(hit)
     return hits, None
 

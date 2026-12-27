@@ -1169,8 +1169,7 @@ LCM_EXPAND = {
             },
             "content_offset": {
                 "type": "integer",
-                "description": "Character offset used to continue an oversized raw message, externalized payload, or store_id-mode message. Use next_content_offset from the previous response.",
-                "default": 0,
+                "description": "Character offset used to continue an oversized message or externalized payload: next_content_offset from the previous response. Left out, a store_id message opens at the person's words, anything else at its start.",
             },
             "include_exact_ref": {
                 "type": "boolean",
