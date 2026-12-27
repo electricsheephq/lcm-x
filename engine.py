@@ -14119,6 +14119,10 @@ class LCMEngine(
                 result, generated_rows=generated_rows, preserve_head_carriers=True,
             )
         if leading_msg is None:
+            # #4009: a stub-only exit cannot count an uncovered prefix as savings.
+            # Reject the whole candidate before #283 can leave just a later user turn.
+            if _choose_stub_replay is not None and result and result[0].get("role") in {"assistant", "tool"}:
+                return []
             while result and result[0].get("role") in {"assistant", "tool"}:
                 result = result[1:]
         if (

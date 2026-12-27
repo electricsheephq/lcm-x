@@ -5098,6 +5098,14 @@ class CompactionMixin:
             return "return", messages
         if not state.leaf_compacted_this_turn:
             keep_host_view = state.skipped_unprojected_summary_head
+            # #4009: without a summary to replace the gateway heading, assembly would
+            # strip the uncovered assistant/tool prefix. Keep the post-ingest view
+            # through the usual no-progress path, before cursor and proof are set.
+            if (state.dropped_replayed_scaffold_messages and not state.resumed_prefix
+                    and not self._compress_dropped_ignored_rows and not state.force_overflow
+                    and state.working_messages and state.working_messages[0].get("role") in {"assistant", "tool"}
+                    and not self._dag.get_session_depths(self._session_id)):
+                keep_host_view = True
             if state.window_reset is not None and state.window_reset.masked:
                 state.working_messages = state.window_reset.view
                 state.pressure_messages = messages
