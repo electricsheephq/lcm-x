@@ -1,0 +1,49 @@
+"""#3907: a picture that a tool returned (a screenshot) comes back from Hermes' database as text. The stored row stays the one
+row for it, together with its whole step: a call and its results are recognised together, or stored again together."""
+import json
+from collections import Counter
+
+import pytest
+
+from tests.test_issue_2989_picture_message_once import OPENING, id_mode, opened, picture, row, stored, turn  # noqa: F401
+
+pytestmark = pytest.mark.issue(3907)
+SAVED = "Screenshot\n[screenshot]"
+
+
+def shot(at, call_id, content):
+    return {**row(at, content, "tool"), "tool_call_id": call_id, "tool_name": "look_at_screen"}
+
+
+def shot_call(at, *ids):
+    return {**row(at, "", "assistant"), "tool_calls": [
+        {"id": i, "type": "function", "function": {"name": "look_at_screen", "arguments": "{}"}} for i in ids]}
+
+
+def parts(number, size=40):
+    return [{"type": "text", "text": "Screenshot"}, picture(number, size)]
+
+
+def without_times(messages, *roles):
+    return [{k: v for k, v in m.items() if k != "timestamp"} if m["role"] in roles else m for m in messages]
+
+
+@pytest.mark.parametrize("timeless", [(), ("assistant", "tool")], ids=["times on every row", "times on user rows"])
+@pytest.mark.parametrize("restart", [False, True], ids=["next turn", "after a restart"])
+@pytest.mark.parametrize("size", [40, 30_000])
+def test_a_picture_from_a_tool_is_one_row(tmp_path, size, restart, timeless):
+    """Two pictures with the same words in one step: the id of the call tells them apart."""
+    first = [*OPENING, row(3, "look at the screen"), shot_call(4, "c1", "c2"), shot(5, "c1", parts(1, size)),
+             shot(6, "c2", parts(2, size)), row(7, "two cats", "assistant")]
+    later = without_times([{**m, "content": SAVED} if m["role"] == "tool" else m for m in first], *timeless)
+    with opened(tmp_path) as engine:
+        turn(engine, first)
+        before = stored(engine)
+        if not restart:
+            turn(engine, later, row(8, "and now?"))
+            turn(engine, later, row(8, "and now?"), row(9, "a dog", "assistant"))
+    with opened(tmp_path) as engine:
+        messages = turn(engine, later, row(8, "and now?"), row(9, "a dog", "assistant"))
+        assert stored(engine) == [*before, "and now?", "a dog"]
+        ids = engine._get_store_id_map_for_messages(messages)
+        assert [ids.get(id(m)) for m in messages] == list(range(1, 10))

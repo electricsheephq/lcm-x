@@ -1059,6 +1059,7 @@ def host_uid_doctor_lines(engine: Any) -> list[str]:
 
 
 _HERMES_SCREENSHOT_MARKER = "[screenshot]"
+_HERMES_SCREENSHOT_LINE_RE = re.compile(r"^\[screenshot(?: detail=\w+)?\]$", re.MULTILINE)
 _HERMES_IMAGE_PART_TYPES = ("image", "image_url", "input_image")
 
 

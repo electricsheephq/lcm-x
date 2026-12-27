@@ -1748,6 +1748,67 @@ class IdentityAnchorMixin:
             self._raise_ingest_busy(exc)
             logger.warning("LCM picture messages could not be compared (%s); storing them as before", type(exc).__name__)
 
+    def _identity_anchor_note_tool_media(self, messages) -> None:
+        """A picture that a tool returned comes back from Hermes' database as text. Record that text for the stored row, as
+        for a person's picture, but for a whole step or not at all: the call and each of its results must stand for one stored
+        step, else a result could be stored without its call. With host ids on, ``host_uid`` finds the rows."""
+        if not identity_anchor_enabled() or not self._session_id or uid_recognition_enabled(self):
+            return
+        from .host_uid import _HERMES_SCREENSHOT_LINE_RE
+
+        at = 0
+        while at < len(messages):
+            end = at + 1
+            while end < len(messages) and messages[end].get("role") == "tool":
+                end += 1
+            step, at = messages[at:end], end
+            shown = next((k for k, m in enumerate(step) if m.get("role") == "tool" and isinstance(m.get("content"), str)
+                          and _HERMES_SCREENSHOT_LINE_RE.search(m["content"])), None)
+            if not shown or step[0].get("role") != "assistant" or not step[0].get("tool_calls"):
+                continue
+            try:
+                found = [pairs for held in self._identity_anchor_stored_steps(step, shown)
+                         if (pairs := self._identity_anchor_step_media(step, held)) is not None]
+                if len(found) == 1:
+                    for row, message in found[0]:
+                        with self._ingest_evidence():
+                            self._record_ws_host_rewrite(row, message)
+            except Exception as exc:
+                self._raise_ingest_busy(exc)
+                logger.warning("LCM tool picture could not be compared (%s); storing its step as before", type(exc).__name__)
+
+    def _identity_anchor_stored_steps(self, step, shown: int):
+        """The stored steps of this session with as many rows as ``step`` whose result ``shown`` has the same call id."""
+        session, message = str(self._session_id), step[shown]
+        for row in self._store.find_session_tool_rows(
+                session, str(message.get("tool_call_id") or ""), conversation_id=str(self._conversation_id or "").strip(),
+                tool_name=str(message.get("tool_name") or message.get("name") or "")):
+            store_id = int(row["store_id"])
+            held = [*self._store.get_session_rows_through(session, store_id, limit=shown + 1),
+                    *self._store.get_session_messages_after(session, store_id, limit=len(step) - shown)]
+            if len(held) >= len(step) and not any(r.get("role") == "tool" for r in held[len(step):]):
+                yield held[:len(step)]
+
+    def _identity_anchor_step_media(self, step, held) -> Optional[list]:
+        """The (row, message) pairs of ``step`` whose picture is stored in ``held`` and shown as text, None if any other row
+        of the two steps differs."""
+        from .reconcile import _clock
+
+        self._load_host_rewrite_overrides(held)
+        pairs = []
+        for message, row in zip(step, held):
+            stamp, kept = _clock(message), row.get("observed_at")
+            if (message.get("role") != row.get("role") or stamp is not None and kept is not None and stamp != kept
+                    or str(message.get("tool_call_id") or "") != str(row.get("tool_call_id") or "")
+                    or not self._identity_anchor_same_uid(message, row)):
+                return None
+            if self._message_replay_identity(message, strip_carrier=False) in self._stored_row_forms(row):
+                continue
+            if not self._uid_saved_form_matches(message, row):
+                return None
+            pairs.append((row, message))
+        return pairs
+
     def _identity_anchor_same_uid(self, message, row) -> bool:
         """False only when both sides have host ids and they differ."""
         from .config import host_message_uid_mode

@@ -879,6 +879,14 @@ def _sent_row(row) -> Optional[tuple[float, str]]:
     return (clock, text) if type(text) is str and (clock := _clock(row)) is not None else None
 
 
+def _may_have_host_form(row) -> bool:
+    """A stored row for which another form of Hermes can be recorded: a user's, or a tool result that may hold a picture."""
+    if row.get("role") != "tool":
+        return row.get("role") == "user"
+    content = row.get("content")
+    return not isinstance(content, str) or content.startswith(("[", "{"))
+
+
 class ReconcileMixin:
     @staticmethod
     def _canonicalize_tool_call_identity_value(value: Any) -> Any:
@@ -1253,9 +1261,9 @@ class ReconcileMixin:
         return self._host_rewrite_watch, self._host_rewrite_overrides
 
     def _load_host_rewrite_overrides(self, rows, *, store=None) -> None:
-        """Batch-load the overrides of the stored user rows a matcher is about to read."""
+        """Batch-load the overrides of the stored rows a matcher is about to read: a user's, and a tool's picture."""
         overrides = self._host_rewrite_state(store=store)[1]
-        wanted = {store_id for store_id in (int(row.get("store_id") or 0) for row in rows if row.get("role") == "user")
+        wanted = {store_id for store_id in (int(row.get("store_id") or 0) for row in rows if _may_have_host_form(row))
                   if store_id and store_id not in overrides}  # never copy the whole cache per row (#581 cost)
         if wanted:
             keys = {f"{_HOST_REWRITE_IDENTITY_METADATA_PREFIX}:{store_id}": store_id for store_id in wanted}
@@ -1701,7 +1709,7 @@ class ReconcileMixin:
             return pruned
         strip_payload = False
         # Opt-in: only occurrence/position-bound consumers read the override (#498).
-        if stored_row and with_host_rewrite and role == "user":
+        if stored_row and with_host_rewrite and _may_have_host_form(msg):
             override_content = self._host_rewrite_override_content(msg, **(dict(store=store) if store is not None else {}))
             content = content if override_content is None else override_content
             override = self._host_rewrite_state(store=store)[1].get(int(msg.get("store_id") or 0))
@@ -4405,6 +4413,23 @@ class ReconcileMixin:
             logger.debug("LCM re-owned emission proof load failed", exc_info=True)
             return 0
 
+    def _stored_tail_identities(self, rows, messages) -> list:
+        """The identities of the stored tail. A tool's picture counts in the form in which the list shows it (#3907)."""
+        # #1385: a durable literal placeholder is itself replay evidence.
+        # Keep it literal so a newest-two host result can match its own row
+        # without borrowing the identity of an older full output.
+        tail = [self._message_replay_identity(row, stored_row=True, allow_pruned_tool_alias=False) for row in rows]
+        pictures = [k for k, row in enumerate(rows) if row.get("role") == "tool" and _may_have_host_form(row)]
+        self._load_host_rewrite_overrides([rows[k] for k in pictures])
+        noted = [k for k in pictures if self._host_rewrite_override_content(rows[k]) is not None]
+        if noted:
+            shown = {self._message_replay_identity(m) for m in messages if m.get("role") == "tool"}
+            for k in noted:
+                form = self._message_replay_identity(rows[k], stored_row=True, with_host_rewrite=True, allow_pruned_tool_alias=False)
+                if form in shown and tail[k] not in shown:
+                    tail[k] = form
+        return tail
+
     def _reconcile_ingest_cursor_from_store(
         self,
         messages: List[Dict[str, Any]],
@@ -4466,13 +4491,7 @@ class ReconcileMixin:
             for row in stored_rows
             if not self._matches_ignore_message_patterns(row, stored_row=True)
         ]
-        stored_tail = [
-            # #1385: a durable literal placeholder is itself replay evidence.
-            # Keep it literal so a newest-two host result can match its own row
-            # without borrowing the identity of an older full output.
-            self._message_replay_identity(row, stored_row=True, allow_pruned_tool_alias=False)
-            for row in stored_tail_rows
-        ]
+        stored_tail = self._stored_tail_identities(stored_tail_rows, messages)
         run.stored_tail = stored_tail
         budgeted = bool(uid_cursor)
         if budgeted and (unbound := self._host_uid_unbound_rows(
@@ -4498,10 +4517,8 @@ class ReconcileMixin:
                 messages[:max(cursor or 0, uid_cursor)]):
             token = _QUOTED_MARKS_AS_FILES.set(True)
             try:
-                found = self._find_reconciled_cursor_for_store_tail(messages, [
-                    self._message_replay_identity(row, stored_row=True, allow_pruned_tool_alias=False)
-                    for row in stored_tail_rows
-                ], **search)
+                found = self._find_reconciled_cursor_for_store_tail(
+                    messages, self._stored_tail_identities(stored_tail_rows, messages), **search)
             finally:
                 _QUOTED_MARKS_AS_FILES.reset(token)
             cursor = found if (found or 0) > (cursor or 0) else cursor

@@ -18,7 +18,7 @@ from typing import NamedTuple, Protocol
 from . import ingest_ledger as ledger
 from .host_uid import _valid_uid
 from .message_content import canonical_value, normalize_content_value
-from .reconcile import ReconcileMixin, _strip_volatile_host_scaffolding
+from .reconcile import ReconcileMixin, _may_have_host_form, _strip_volatile_host_scaffolding
 from .store import _normalize_observed_at, ledger_digest
 
 
@@ -365,9 +365,9 @@ class EngineOracle:
         return (self._identity(row, snapshot),)
 
     def stored_aliases(self, row, snapshot):
-        # Host-rewrite overrides apply only to user rows. The other roles have
+        # Host-rewrite overrides apply only to user rows and to a tool's picture. The other roles have
         # the same stored identity with either flag, including tool payloads.
-        rewrites = (False, True) if row.get("role") == "user" else (False,)
+        rewrites = (False, True) if _may_have_host_form(row) else (False,)
         forms = {self._identity(row, snapshot, stored_row=True, with_host_rewrite=h) for h in rewrites}
         tool = row.get("role") == "tool"
         raw = self.identity_tuple(row) if tool else None
