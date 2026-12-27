@@ -10708,10 +10708,11 @@ class LCMEngine(
             if reconciled_existing_session and today > 0 and cursor > 0
             else set()
         )
-        if today > 0 and cursor > 0:  # as above; its rows are compared without the form Hermes keeps of a tool's picture
-            taken = set(consumed_pairs.values())
-            replayed_tool_segment_indexes |= {
-                idx for idx, store_id in picture_steps.items() if idx >= cursor and store_id not in taken}
+        # The search above doesn't know the form Hermes keeps of a tool's picture. These steps are proven by an id or a time,
+        # not by their content, so they need no proven prefix in front of them.
+        taken = set(consumed_pairs.values())
+        replayed_tool_segment_indexes |= {
+            idx for idx, store_id in picture_steps.items() if idx >= cursor and store_id not in taken}
         replayed_tool_segment_indexes -= new_prefix_occurrences
         if replayed_tool_segment_indexes:
             self._last_ingest_reconciliation["replayed_tool_segment_rows"] = len(

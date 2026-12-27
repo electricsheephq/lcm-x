@@ -104,3 +104,24 @@ def test_a_running_chat_finds_the_row_of_a_picture(tmp_path, monkeypatch):
         monkeypatch.setattr(type(engine._store), "find_session_tool_rows", lambda *a, **k: asked.append(a) or [])
         turn(engine, messages, row(9, "a dog", "assistant"), row(10, "thanks"))
         assert not asked and len(stored(engine)) == 10  # each picture is looked up once
+
+
+def test_a_store_that_holds_the_step_twice_gets_no_third_copy(tmp_path, monkeypatch):
+    """An older version stored the step again as text, and with ids off once more at each start. The copies stay."""
+    first = [*OPENING, row(3, "look at the screen"), shot_call(4, "c1", "c2"), shot(5, "c1", parts(1)), shot(6, "c2", "a page"),
+             row(7, "a cat", "assistant")]
+    later = without_times([{**m, "content": SAVED} if m.get("tool_call_id") == "c1" else m for m in first], "assistant", "tool")
+    with opened(tmp_path) as engine:
+        turn(engine, first)
+    with monkeypatch.context() as older:
+        older.setattr("hermes_lcm.engine.LCMEngine._identity_anchor_note_tool_media", lambda *a, **k: {})
+        with opened(tmp_path) as engine:
+            turn(engine, later, row(8, "and now?"))
+            kept = engine._store.get_session_messages("S")
+    for n in range(2):
+        with opened(tmp_path) as engine:
+            turn(engine, later, row(8, "and now?"), *[row(9 + k, f"more {k}") for k in range(n + 1)])
+            rows = engine._store.get_session_messages("S")
+            assert [r["content"] for r in rows[:len(kept)]] == [r["content"] for r in kept]
+            calls, results = links(engine)
+            assert calls == results and calls["c1"] == len([r for r in kept if r["tool_call_id"] == "c1"])
