@@ -360,8 +360,8 @@ class SurvivalFitMixin:
             ceiling = min(ceiling, request_cap)
         return max(1, ceiling - overhead)
 
-    def _survival_host_overhead(self, messages, observed_tokens) -> int:
-        """Largest observed overhead for this binding, capped at half the window (#1012 F4, #671)."""
+    def _survival_host_overhead(self, messages, observed_tokens, *, capped: bool = True) -> int:
+        """Largest observed overhead for this binding, capped at half the window (#1012 F4, #671) unless ``capped`` is off."""
         messages = self._as_the_host_shows(messages)
         counted = _host_estimate(messages)
         counted = count_messages_tokens(messages) if counted is None else counted
@@ -372,7 +372,7 @@ class SurvivalFitMixin:
             overhead = max(overhead, previous[1] if previous and previous[0] == key else 0)
             self._survival_overhead_observation = (key, overhead)
         window = int(getattr(self, "context_length", 0) or 0)
-        return min(window // 2, overhead) if window > 0 else overhead
+        return min(window // 2, overhead) if capped and window > 0 else overhead
 
     def _survival_assembly_overhead(self, messages, observed_tokens) -> int:
         """The binding's peak when this pass recorded the host's figure for its own list; otherwise measure

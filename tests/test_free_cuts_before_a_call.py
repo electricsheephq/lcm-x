@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hermes_lcm import leaf_prep, survival_fit, tokens
+from hermes_lcm import externalize, leaf_prep, survival_fit, tokens
 from hermes_lcm.engine import LCMEngine
 from tests.test_787_slice1_background_leaf_prep import _engine, _turn_end
 from tests.test_787_slice1_background_leaf_prep import _isolated as _isolated
@@ -140,6 +140,47 @@ def test_more_beside_the_list_than_half_the_window_counts_in_full(start, provide
     assert seen == [False, False, True]
 
 
+def test_the_largest_that_was_ever_beside_the_list_counts(start):
+    """190,000 tokens were seen beside the list. The host's count is an old one: the list has grown since, and the difference is smaller."""
+    engine, count = start(OUTSIDE), tokens.count_messages_tokens
+    rows = rows_of(5, ())
+    host, working = rows, [rows[0], *rows[-10:]]
+    engine._survival_overhead_observation = ("conv", 190_000)
+    state = SimpleNamespace(recovery_assembly_cap=None, working_messages=working, anchor_source_messages=working,
+                            host_messages=host, observed_prompt_tokens=225_000,
+                            estimated_active_tokens=210_000)
+    assert count(host) > 80_000 and count(working) < 45_000
+    assert engine._fits_as_handed_back(state, LINE, 0) is False
+    assert engine._fits_as_handed_back(state, count(working) + 190_000 + 1_000, 0) is True
+
+
+def test_when_the_files_cannot_be_written_the_model_is_asked(start, provider, monkeypatch):
+    """The disk is full: the results stay in the list whole. Without a summary nothing may leave the list instead."""
+    rows = rows_of(1, ())
+    for turn in range(1, 12):
+        calls = [{"id": f"more-{turn}-{n}", "type": "function", "function": {"name": "read", "arguments": "{}"}}
+                 for n in range(0 if turn == 11 else 3 + (turn < 3))]
+        rows += [{"role": "user", "content": f"question {turn} " + "alpha beta " * 3_000},
+                 *([{"role": "assistant", "content": "", "tool_calls": calls}] if calls else []),
+                 *({"role": "tool", "content": (f"result {call['id']} " + "leaf branch root " * 700)[:10_000], "tool_call_id": call["id"],
+                    "tool_name": "read"} for call in calls),
+                 {"role": "assistant", "content": f"answer {turn} " + "gamma delta " * 3_000}]
+    view = [{**row, "timestamp": 1_790_000_000.0 + at} for at, row in enumerate(rows)]
+    assert sum(len(str(row["content"])) == 10_000 for row in view) == 32 and tokens.count_messages_tokens(view) > 270_000
+    engine = start(view)
+
+    def refuse(*args, **kwargs):
+        raise OSError("synthetic ENOSPC")
+    monkeypatch.setattr(externalize, "_write_externalized_payload", refuse)
+    calls, out = calls_of(provider, engine, view)
+    assert calls > 0
+    shown = "\n".join(str(row["content"]) for row in out)
+    covered = {store_id for node in engine._dag.get_session_nodes("S", limit=1_000) if node.depth == 0 for store_id in node.source_ids}
+    stored = engine._store.get_session_messages("S", limit=1_000)
+    gone = [row["store_id"] for row in stored if row["role"] in ("user", "assistant") and row["content"] and row["content"] not in shown]
+    assert gone and set(gone) <= covered
+
+
 def test_the_room_for_a_recall_counts(start, provider, monkeypatch):
     look, seen = LCMEngine._fits_as_handed_back, []
 
@@ -151,8 +192,11 @@ def test_the_room_for_a_recall_counts(start, provider, monkeypatch):
     assert seen and seen[0] == (1_234, True, False)
 
 
-def test_a_recovery_with_a_limit_of_its_own_never_looks(start):
-    assert start(OUTSIDE)._fits_as_handed_back(SimpleNamespace(recovery_assembly_cap=50_000), 10**9, 0) is False
+@pytest.mark.parametrize("cap, rows", [(50_000, OUTSIDE), (None, [])], ids=["recovery-with-its-own-limit", "no-list"])
+def test_without_a_plain_list_it_never_looks(start, cap, rows):
+    state = SimpleNamespace(recovery_assembly_cap=cap, working_messages=rows, anchor_source_messages=rows, host_messages=rows,
+                            observed_prompt_tokens=0, estimated_active_tokens=0)
+    assert start(OUTSIDE)._fits_as_handed_back(state, 10**9, 0) is False
 
 
 def test_a_cap_on_the_list_is_no_reason_to_stop(start, provider, monkeypatch):
@@ -168,7 +212,7 @@ def test_a_cap_on_the_list_is_no_reason_to_stop(start, provider, monkeypatch):
 
 
 @pytest.mark.parametrize("view", [OUTSIDE, rows_of(17, (5,))], ids=["enough", "not-enough"])
-def test_the_look_writes_nothing(start, provider, monkeypatch, tmp_path, view):
+def test_the_look_writes_only_the_files_that_it_counts_on(start, provider, monkeypatch, tmp_path, view):
     look, seen = LCMEngine._fits_as_handed_back, []
 
     def state_of(engine):
@@ -179,9 +223,12 @@ def test_the_look_writes_nothing(start, provider, monkeypatch, tmp_path, view):
         return rows, sorted((str(path), path.stat().st_mtime_ns) for path in (tmp_path / "files").rglob("*") if path.is_file()), memory
 
     def watched(self, *args):
+        self._host_uid_lineage_key()  # read once per chat and kept, by whatever assembles a list first: also by the look
         before = state_of(self)
         seen.append(look(self, *args))
-        assert before[1] and state_of(self) == before
+        after = state_of(self)
+        assert before[1] and (after[0], after[2]) == (before[0], before[2])
+        assert set(before[1]) == set(after[1]) or seen[-1] and set(before[1]) < set(after[1])
         return seen[-1]
     monkeypatch.setattr(LCMEngine, "_fits_as_handed_back", watched)
     calls_of(provider, start(view), view)
