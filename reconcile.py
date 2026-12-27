@@ -3676,8 +3676,14 @@ class ReconcileMixin:
             str(self._conversation_id or ""), [str(self._session_id), *self._identity_anchor_chain()], [at])
         token = _QUOTED_MARKS_AS_FILES.set(False)
         try:
+            # A failed turn can end with the file mark itself. Hermes appends to that short text, not the
+            # restored paste, so even the joined message can be much shorter than the stored original.
+            identity = self._message_replay_identity(message)
+            if any(row.get("role") == "user" and isinstance(mark := row.get("content"), str) and _mark_stands_alone(mark)
+                   and identity[1].startswith(mark + "\n\n") for row in rows):
+                return True
             held = [len(self._message_replay_identity(row, stored_row=True)[1]) for row in rows if row.get("role") == "user"]
-            return bool(held) and len(self._message_replay_identity(message)[1]) > max(held)
+            return bool(held) and len(identity[1]) > max(held)
         finally:
             _QUOTED_MARKS_AS_FILES.reset(token)
 
