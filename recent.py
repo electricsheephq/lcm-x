@@ -897,7 +897,7 @@ def _uncovered(days, *, stored=False):
     return DayCoverage(frozenset(), tuple(sorted(pairs, key=lambda pair: (pair[1], pair[0]), reverse=True)), proof)
 
 
-def _name_beside(conn, legacy, legacy_bytes, days, event_time_dates, own, calendar):
+def _name_beside(conn, legacy, legacy_bytes, days, event_time_dates, own, calendar, conversation_id, followed):
     """Give a stored-section answer what belongs to the time of its texts and isn't in them; without any, keep its bytes.
 
     An answer made of the days carries these sections, too: there only what was stored later or stands in a summary with
@@ -920,12 +920,12 @@ def _name_beside(conn, legacy, legacy_bytes, days, event_time_dates, own, calend
         return legacy_bytes
     legacy = {**legacy, "sections": shown}
     _recent_load_rest(conn, rests, event_time_dates)
-    _recent_read_messages(conn, rests, event_time_dates, own)
+    _recent_read_messages(conn, rests, event_time_dates, own, conversation_id)
     for rest in rests:
         rest.fields["uncovered"].update(rest.load_rest or {})
     said = [(rest.fields, rest) for rest in rests if rest.said]
     _shorten_legacy(legacy, _words_room(said, legacy["char_limit"]))
-    legacy["truncated"] |= not _fit_said(legacy, said, calendar, legacy["char_limit"])
+    legacy["truncated"] |= not _fit_said(legacy, said, calendar, legacy["char_limit"], followed)
     return _encode_recent(legacy)
 
 
@@ -1052,6 +1052,7 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
     floor = False
     failure = None
     legacy_bytes = None
+    followed = legacy_followed = {}
     lock = engine._dag._db_lock
     if not lock.acquire(timeout=max(0, deadline - monotonic())):
         return _unread_recent(window, now, newest, count, requested_limit, limit, "contention")
@@ -1149,7 +1150,8 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                         cut = legacy["truncated"]  # A text that only gives room to what stands beside it still counts.
                         if event_time_dates:
                             legacy_bytes = _name_beside(
-                                queries, legacy, legacy_bytes, days, event_time_dates, own, calendar)
+                                queries, legacy, legacy_bytes, days, event_time_dates, own, calendar,
+                                conversation_id, legacy_followed)
                         queries.check_deadline()
                         floor = len(legacy_bytes) <= _tools._LCM_RECENT_MAX_RESPONSE_CHARS and _use_legacy_floor(
                             queries, legacy, cut, frontier_count, rollups, days, now, scope, enabled, count > visits, calendar,
@@ -1161,7 +1163,7 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                             )
                             _recent_load_rest(queries, sections[:limit], event_time_dates)
                             if not require_summary_leads:
-                                _recent_read_messages(queries, sections[:limit], event_time_dates, own)
+                                _recent_read_messages(queries, sections[:limit], event_time_dates, own, conversation_id)
                 except _RecentQueryDeadline:
                     if not days and rollups:
                         return _lead_legacy(legacy_bytes, _recent_incomplete(
@@ -1190,8 +1192,9 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
             # Carried rollups may leave less room than the daily labels suggest.
             # Try smaller hint shares before falling back to the fit without hints.
             for hint_divisor in (1, 4, 16, 0):
+                followed = legacy_followed.copy()
                 payload = _fit_recent(result.copy(), sections, now, limit, legacy_sections, scope,
-                                      legacy_bytes, calendar, hint_divisor=hint_divisor)
+                                      legacy_bytes, calendar, followed, hint_divisor=hint_divisor)
                 if payload != legacy_bytes or not any(section.load_rest for section in sections):
                     break
             if payload == legacy_bytes and "incomplete" in result:
@@ -1204,6 +1207,17 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
         failure = "contention" if code in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED} else "read_error"
         return _unread_recent(window, now, newest, count, requested_limit, limit, failure)
 
+    if followed:
+        result, room = json.loads(payload), _tools._LCM_RECENT_MAX_RESPONSE_CHARS - len(payload)
+        additions = []
+        for field in result["sections"]:
+            lines = field.get("messages", [])
+            additions.extend((when, lines, index, more) for index, (when, more) in followed.get(tuple(lines), ()))
+        for _, lines, index, more in sorted(additions, key=lambda item: item[0], reverse=True):
+            if (cost := _json_text_cost(more)) <= room:
+                lines[index] += more
+                room -= cost
+        payload = _encode_recent(result)
     _request_recent_seeds(engine, scope, days, calendar)
     return payload
 
@@ -1218,7 +1232,7 @@ class _RecentSection:
     uncovered: tuple[tuple[int, float], ...] = ()
     load_rest: dict[str, Any] | None = None
     said: list[_Said] | None = None
-    followed: dict[str, str] | None = None  # What a short answer followed, by the "#11" its line begins with.
+    followed: dict[str, tuple[tuple[float, int], str]] | None = None  # Quote and ordering key by answer handle.
     unread: int = 0  # Messages beyond the most whose words are read.
     rows: dict[int, tuple[str, float]] | None = None  # The session and time of each uncovered message, once read.
     beside: bool = False  # Its text lacks messages that a summary holds or that were stored later.
@@ -1421,14 +1435,14 @@ class _Said:
         return f"{ids} {when} tools: {'; '.join(filter(None, (used, outputs)))}"
 
 
-def _recent_read_messages(conn, sections, event_time_dates, own=None):
+def _recent_read_messages(conn, sections, event_time_dates, own, conversation_id):
     """Read the words of the newest section that has uncovered messages, and of those whose text lacks some of its time."""
     sections = [section for section in sections if section.uncovered]
     for section in sections[:1] + [section for section in sections[1:] if section.beside]:
-        _read_section_messages(conn, section, event_time_dates, own)
+        _read_section_messages(conn, section, event_time_dates, own, conversation_id)
 
 
-def _read_section_messages(conn, section, event_time_dates, own):
+def _read_section_messages(conn, section, event_time_dates, own, conversation_id):
     """Without the words the handles stay."""
     try:
         conn.check_deadline()
@@ -1477,13 +1491,13 @@ def _read_section_messages(conn, section, event_time_dates, own):
             for name in (str(name or "a tool") for name in names):
                 run.tools[name] = run.tools.get(name, 0) + 1
     section.said = said
-    _read_what_they_followed(conn, section, behind, own)
+    _read_what_they_followed(conn, section, behind, own, conversation_id or "")
 
 
-def _read_what_they_followed(conn, section, behind, own):
+def _read_what_they_followed(conn, section, behind, own, conversation_id):
     """Find the message that each short answer of the person followed: alone, "5:55" says nothing."""
     section.followed, said = {}, section.said
-    short = {item.first: item.text.strip() for item in said if item.role == "user" and len(item.text.strip()) <= _SHORT_ANSWER}
+    short = {item.first: item for item in said if item.role == "user" and len(item.text.strip()) <= _SHORT_ANSWER}
     # It is shown only if all messages stand whole.
     if not short or section.unread or sum(item.chars for item in said) > _tools._LCM_RECENT_MAX_RESPONSE_CHARS:
         return
@@ -1492,32 +1506,36 @@ def _read_what_they_followed(conn, section, behind, own):
         rows = conn.execute(
             "WITH pair AS (SELECT store_id AS answer, (SELECT MAX(earlier.store_id) FROM messages earlier INDEXED BY idx_msg_session "
             "WHERE earlier.session_id = messages.session_id AND earlier.store_id < messages.store_id) AS before "
-            "FROM json_each(?) source CROSS JOIN messages ON messages.store_id = source.value) "
-            f"SELECT answer, store_id, role, COALESCE(conversation_id, ''), timestamp, {own.sent if own else 'NULL'}, "
+            "FROM json_each(?) source CROSS JOIN messages ON messages.store_id = source.value WHERE COALESCE(conversation_id, '') = ?) "
+            f"SELECT answer, store_id, role, timestamp, {own.sent if own else 'NULL'}, "
             f"{f'NOT ({_message_event_time_trusted_sql()}) OR {own.carried}' if own else 0}, "
-            "CASE WHEN store_id = before AND role IN ('user', 'assistant') THEN content END "
-            "FROM pair CROSS JOIN messages ON store_id IN (answer, before) ORDER BY answer, store_id DESC", (json.dumps(list(short)),),
+            "CASE WHEN store_id = before AND role IN ('user', 'assistant') AND COALESCE(conversation_id, '') = ? "
+            # SQLite counts only up to the first NUL in text. Use a byte bound for those rows.
+            "AND length(content) <= 20000 AND (instr(content, char(0)) = 0 OR length(CAST(content AS BLOB)) <= 20000) THEN content END "
+            "FROM pair CROSS JOIN messages ON store_id IN (answer, before) ORDER BY answer, store_id DESC",
+            (json.dumps(list(short)), conversation_id, conversation_id),
         ).fetchall()
+        conn.check_deadline()
     except (_RecentQueryDeadline, sqlite3.Error):
         return
     right_before = {later.first: item.first for item, later in zip(said, said[1:])}
-    for answer, store_id, role, conversation, stored, sent, timeless, text in rows:
+    for answer, store_id, role, stored, sent, timeless, text in rows:
         moment = stored if sent is None else message_moment(stored, sent, own.calendar)
         if store_id == answer:
-            chat, answered, written = conversation, moment, stored
+            answered, written = moment, stored
             continue
         # Hermes keeps no time of the agent's messages when it loads a chat. Stored in the same go, they belong together.
-        same_go = timeless and 0 <= written - stored <= _SAME_GO_SECONDS
-        text = str(behind.get(store_id, text) or "")
+        same_go = role == "assistant" and timeless and 0 <= written - stored <= _SAME_GO_SECONDS
+        text = str(behind.get(store_id, text) or "") if text is not None else ""
         # A summary can tell of another chat, and the file note of a long message can quote one. The same words are its own copy.
-        if (conversation != chat or not (same_go or 0 <= answered - moment <= _FOLLOWED_SECONDS)
-                or right_before.get(answer) == store_id or text.strip() == short[answer]
+        if (not (same_go or 0 <= answered - moment <= _FOLLOWED_SECONDS)
+                or right_before.get(answer) == store_id or text.strip() == short[answer].text.strip()
                 or "[Expand for details:" in text or text.startswith("[Externalized payload:")
                 or LCMEngine._is_context_summary_content(text)):
             continue
         if words := " ".join(text.split()):
             words = words if len(words) <= _FOLLOWED_CHARS else "..." + words[3 - _FOLLOWED_CHARS:]
-            section.followed[f"#{answer}"] = f" (after #{store_id} {role}: {words})"
+            section.followed[f"#{answer}"] = (short[answer].at, answer), f" (after #{store_id} {role}: {words})"
 
 
 def _message_steps(said):
@@ -1615,23 +1633,20 @@ def _words_room(said, budget):
     """The room that the person's own words get before the texts take theirs."""
     words = [_json_text_cost(item.text[:_MESSAGE_CUTS[1]]) + 40 for _, section in said
              for item in section.said if item.role == "user"]
-    words += [_json_text_cost(more) for _, section in said for more in section.followed.values()]
     return min(sum(words) + 200 * len(said), budget // 4) if words else 0  # 200 for the names and counts around them.
 
 
-def _fit_said(result, said, calendar, limit):
+def _fit_said(result, said, calendar, limit, followed):
     """Fit the messages oldest section first, each into its share of the room; the newest takes what is left."""
     whole = True
     for index, (field, section) in reversed(list(enumerate(said))):
         size = len(_encode_recent(result))
         whole &= _fit_messages(result, field, section, calendar, size + max(0, limit - size) // (index + 1))
-    room = limit - len(_encode_recent(result))
     for field, section in said if whole else ():
-        for index, line in enumerate(field["messages"]):
-            more = section.followed.get(line.split(" ", 1)[0], "")
-            if (cost := _json_text_cost(more)) <= room:
-                field["messages"][index] += more
-                room -= cost
+        if section.followed:
+            followed[tuple(field["messages"])] = [
+                (index, section.followed[key]) for index, line in enumerate(field["messages"])
+                if (key := line.split(" ", 1)[0]) in section.followed]
     return whole
 
 
@@ -1893,7 +1908,7 @@ def _fit_content(fields, parts, budget):
     fields["content_truncated"] |= len(shown) < len(parts)
 
 
-def _fit_recent(result, sections, now, limit, legacy_sections, scope, legacy_bytes, calendar=UTC_CALENDAR,
+def _fit_recent(result, sections, now, limit, legacy_sections, scope, legacy_bytes, calendar, followed,
                 *, hint_divisor=1):
     cap = result["char_limit"]
     labels = [section.fields["period"] for section in sections]
@@ -1990,7 +2005,7 @@ def _fit_recent(result, sections, now, limit, legacy_sections, scope, legacy_byt
 
     total = len(labels) + len(carried)
     _section_metadata(result, fields, total, False)
-    whole = _fit_said(result, said, calendar, cap)
+    whole = _fit_said(result, said, calendar, cap, followed)
     truncated = (
         len(fields) != total or omitted_handles or coalesced or result["coverage"] == "incomplete"
         or any(field["content_truncated"] or field.get("omitted") for field in fields) or not whole

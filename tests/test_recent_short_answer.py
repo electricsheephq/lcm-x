@@ -90,6 +90,21 @@ def test_not_from_another_conversation_in_the_same_session(engine, own, other):
     assert SECRET not in payload
 
 
+@pytest.mark.parametrize("foreign", ["other", ""])
+def test_both_rows_belong_to_the_askers_conversation(engine, foreign):
+    say(engine, EVENING - 1, "The cup is on Saturday.", "assistant")
+    asked = say(engine, EVENING, QUESTION, "assistant", conversation=foreign)
+
+    line, payload = answered(engine, asked, conversation=foreign)
+
+    assert line == "5:55"
+    assert QUESTION not in payload
+
+    if not foreign:
+        engine.current_conversation_id = ""
+        assert section(read(engine)[1])["messages"][-1].endswith(f" (after #{asked} assistant: {QUESTION})")
+
+
 @pytest.mark.parametrize("role", ["user", "assistant"])
 @pytest.mark.parametrize("marked", [True, False])
 @pytest.mark.parametrize("content", [
@@ -162,6 +177,11 @@ def test_a_question_without_a_time_that_was_stored_in_the_same_go(engine, second
             conn.execute("INSERT INTO message_relations(store_id,kind) VALUES (?,'carried_stamp')", (asked,))
     assert answered(engine, asked, stored=NEXT_MORNING)[0] == (
         f"5:55 (after #{asked} assistant: {QUESTION})" if brings else "5:55")
+
+
+def test_a_persons_message_without_a_time_is_not_matched_by_write_time(engine):
+    asked = say(engine, NEXT_MORNING - 1 / 60, QUESTION, timestamp=None)
+    assert answered(engine, asked, stored=NEXT_MORNING)[0] == "5:55"
 
 
 @pytest.mark.parametrize("seconds, brings", [(1, True), (120, True), (3601, False)])
@@ -253,18 +273,43 @@ def test_it_goes_before_a_message_is_shortened(engine, monkeypatch):
     assert answer(fits + len(addition) + 1)[1:] == (False, 1, True)
 
 
-def test_a_long_text_makes_room_for_it(engine):
-    asked = say(engine, EVENING, QUESTION + " Say it again." * 40, "assistant")
-    leaf(engine, asked, text="what the summary says " * 1500)
-    rows = [say(engine, EVENING + 1, "5:55", stored=NEXT_MORNING)]
-    for n in range(6):
-        leaf(engine, say(engine, EVENING + 2 + n, f"{n} " + "Say it again. " * 40, "assistant"), text="more")
-        rows.append(say(engine, EVENING + 2.5 + n, "5:55", stored=NEXT_MORNING))
+def test_a_summary_and_messages_that_just_fit_keep_every_byte(engine):
+    asked = say(engine, EVENING, QUESTION, "assistant")
+    node = leaf(engine, asked, text="what the summary says " * 1500)
+    long_answer, short_answer = "x" * 41, "5:55".ljust(41)
+    answer = say(engine, EVENING + 1, long_answer)
+    last = say(engine, EVENING + 2, "w", "assistant")
+    summary = section(read(engine)[1])["content"]
+    with engine._dag.connection as conn:
+        conn.execute("UPDATE summary_nodes SET summary = ? WHERE node_id = ?", (summary, node))
+    payload, _ = read(engine)
+    with engine._store.connection as conn:
+        conn.execute("UPDATE messages SET content = ? WHERE store_id = ?", ("w" * (20_001 - len(payload)), last))
+    base, result = read(engine)
+    assert len(base) == 20_000 and not result["truncated"]
 
-    day = section(read(engine)[1])
+    with engine._store.connection as conn:
+        conn.execute("UPDATE messages SET content = ? WHERE store_id = ?", (short_answer, answer))
 
-    assert day["content_truncated"]
-    assert ["(after #" in line for line in day["messages"][1:]] == [True] * len(rows)
+    assert read(engine)[0] == base.replace(long_answer, short_answer)
+
+
+def test_the_newest_addition_gets_the_room_first(engine):
+    pairs = []
+    for offset in (0, 3):
+        asked = say(engine, EVENING + offset, QUESTION, "assistant")
+        leaf(engine, asked)
+        pairs.append((asked, say(engine, EVENING + offset + 1, "5:55")))
+    last = say(engine, EVENING + 5, "w", "assistant")
+    payload, _ = read(engine)
+    oldest_suffix = f" (after #{pairs[0][0]} assistant: {QUESTION})"
+    with engine._store.connection as conn:
+        conn.execute("UPDATE messages SET content = ? WHERE store_id = ?", ("w" * (20_001 - len(payload) + len(oldest_suffix)), last))
+
+    _, day = read(engine)
+    older, newer = [line for line in section(day)["messages"] if "user: 5:55" in line]
+    assert older == f"#{pairs[0][1]} 23:40 user: 5:55"
+    assert newer == f"#{pairs[1][1]} 23:43 user: 5:55 (after #{pairs[1][0]} assistant: {QUESTION})"
 
 
 # ---- the reading, and everybody else's answers
@@ -310,6 +355,53 @@ def test_without_the_index_the_line_stays(engine):
     asked = say(engine, EVENING, QUESTION, "assistant")
     engine._store._conn.execute("DROP INDEX idx_msg_session")
     assert answered(engine, asked)[0] == "5:55"
+
+
+@pytest.mark.parametrize("words", ["é" * 20_001, "a\0" + "b" * 19_999], ids=["unicode", "embedded-nul"])
+def test_sql_does_not_return_the_text_of_an_oversize_predecessor(engine, monkeypatch, words):
+    asked = say(engine, EVENING, words, "assistant")
+    execute = recent._RecentDayQueries.execute
+    returned = []
+
+    def observe(self, sql, params=()):
+        cursor = execute(self, sql, params)
+        if "WITH pair" in sql:
+            def record(_, row):
+                returned.append(row[-1])
+                return row
+            cursor.row_factory = record
+        return cursor
+
+    monkeypatch.setattr(recent._RecentDayQueries, "execute", observe)
+    assert answered(engine, asked)[0] == "5:55"
+    assert returned == [None, None]
+
+    within_limit = words[:-1]
+    with engine._store.connection as conn:
+        conn.execute("UPDATE messages SET content = ? WHERE store_id = ?", (within_limit, asked))
+    assert f" (after #{asked} assistant: ...{within_limit[-157:]})" in read(engine)[0]
+    assert returned[-2:] == [None, within_limit]
+
+
+def test_a_query_that_finishes_at_the_deadline_brings_nothing(engine, monkeypatch):
+    asked = say(engine, EVENING, QUESTION, "assistant")
+    execute = recent._RecentDayQueries.execute
+    now = 0.0
+    monkeypatch.setattr(recent, "monotonic", lambda: now)
+
+    def late(self, sql, params=()):
+        cursor = execute(self, sql, params)
+        if "WITH pair" in sql:
+            def finish(_, row):
+                nonlocal now
+                now = self.deadline
+                return row
+            cursor.row_factory = finish
+        return cursor
+
+    monkeypatch.setattr(recent._RecentDayQueries, "execute", late)
+    assert answered(engine, asked)[0] == "5:55"
+    assert now > 0
 
 
 def test_beside_a_stored_text_and_without_time_for_it(engine, handles_only_reader, monkeypatch):  # noqa: F811
