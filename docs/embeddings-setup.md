@@ -104,7 +104,8 @@ check, have the agent call `lcm_doctor`, or type `/lcm doctor` in Hermes' termin
 desktop app.
 
 If your agent or a script runs the command, Hermes can't ask. It then installs the plugin but leaves it switched off,
-and says so. Run this as well, then restart Hermes:
+and says so. Run this as well, for the same profile (`hermes -p` and its name, if it is a named one), then restart
+Hermes:
 
 ```bash
 hermes plugins enable hermes-lcm-x-local-embeddings
