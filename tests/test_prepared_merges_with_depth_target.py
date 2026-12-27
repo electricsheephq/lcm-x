@@ -83,6 +83,16 @@ def test_merges_go_before_further_leaves_once_these_are_enough(sweep, provider, 
     assert asked[0] == ("merge" if first else "leaf") and len(asked) == chunks
 
 
+def test_leaves_made_in_this_job_free_the_remaining_calls_for_merges(sweep, provider):
+    engine = sweep(leaves=16, background_merge_prep_enabled=True, depth_target_ratio=0.6)
+    _turn_end(engine, _crossing_view(engine), tokens_now=45_000)
+    status = leaf_prep.status()
+    # More than half the calls went to leaves. No second turn should be needed to prepare a due merge.
+    assert 8 < status["prepared"] < 16
+    assert status["prepared_merges"] > 0
+    assert len(provider.calls) <= 16
+
+
 def test_leaves_of_another_route_are_not_enough(sweep, provider, clock):
     engine = sweep(leaves=8, background_merge_prep_enabled=True, depth_target_ratio=0.3)
     view, asked = _crossing_view(engine), []

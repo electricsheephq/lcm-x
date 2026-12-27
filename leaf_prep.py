@@ -29,7 +29,7 @@ import sqlite3
 import threading
 import time
 import weakref
-from collections import Counter, OrderedDict
+from collections import Counter, OrderedDict, deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -171,6 +171,9 @@ class _Job:
     breaker: Any
     foreground_guard: Any
     context: contextvars.Context = field(repr=False)
+    tool_sizes: dict[str, int] = field(default_factory=dict, repr=False)
+    prompt_sizes: dict[int, int] = field(default_factory=dict, repr=False)
+    tool_rows: set[int] = field(default_factory=set, repr=False)
     dependent_records: tuple = ()  # the session's marked ignored-dependent replies, read at enqueue
     merge_plan: tuple[tuple[_MergeSource, ...], ...] = ()
     merges_first: bool = False
@@ -182,6 +185,29 @@ class _Job:
     @property
     def key(self) -> tuple:
         return (self.db_path, self.conversation_id)
+
+    def count_prompt_rows(self, rows) -> None:
+        # A stored result and the one in the prompt can differ in either direction. A repeated
+        # call id on either side cannot tell us which result will leave, so give it no credit.
+        tools = {sid: str(call or "").strip() for sid, role, call, _ in rows if role == "tool"}
+        self.tool_rows = set(tools)
+        if tools:
+            counts = Counter(tools.values())
+            self.prompt_sizes = {sid: int(size or 0) for sid, _, _, size in rows}
+            for sid, call in tools.items():
+                self.prompt_sizes[sid] = self.tool_sizes.get(call, 0) if counts[call] == 1 else 0
+
+    def freed(self, leaf: PreparedLeaf) -> int:
+        # Recount even a leaf restored from disk. A free cut can have shortened the list since it was made.
+        source = leaf.source_tokens
+        if not self.tool_rows.isdisjoint(leaf.covered_store_ids):
+            source = sum(self.prompt_sizes.get(sid, 0) for sid in leaf.covered_store_ids)
+            if not self.config.large_output_active_replay_stubbing_enabled:
+                # With replay cuts off, keep the smaller allowance for saved text. Its mark can still
+                # turn up at the pass without a turn that would let us recount it.
+                source = min(source, leaf.source_tokens)
+        return source - leaf.summary_tokens
+
 
 def route_fingerprint(config) -> str:
     """Everything that shapes a leaf's summary except the focus topic, which every pass re-derives (D-4)."""
@@ -1090,11 +1116,18 @@ class _LeafPrep:
         uri = Path(job.db_path).resolve().as_uri() + "?mode=ro"
         conn = sqlite3.connect(uri, uri=True, timeout=5.0, check_same_thread=False)
         try:
+            if job.merge_plan and job.config.depth_target_ratio > 0 and self.peek_leaf_chain(job):
+                job.count_prompt_rows(select_conversation_range(
+                    conn, "store_id, role, tool_call_id, token_estimate", job.session_id, job.conversation_id,
+                    job.frontier, None, _SCAN_LIMIT,
+                ))
             job.merges_first = self._merges_go_first(job)
             if job.merges_first:
                 self._prepare_merges(job, conn)
             self._prepare_on(job, conn)
             if job.merge_plan and not job.merges_first:
+                # The leaves just made may already cover the next pass. Let due merges use the calls left.
+                job.merges_first = self._merges_go_first(job)
                 self._prepare_merges(job, conn)
         finally:
             conn.close()
@@ -1105,7 +1138,7 @@ class _LeafPrep:
         if not job.merge_plan or job.config.depth_target_ratio <= 0:
             return False
         bounds = levels(job.threshold_tokens, job.context_length, job.config.leaf_chunk_tokens)
-        freed = sum(leaf.source_tokens - leaf.summary_tokens for leaf in self.peek_leaf_chain(job)
+        freed = sum(job.freed(leaf) for leaf in self.peek_leaf_chain(job)
                     if leaf.route_fingerprint == job.fingerprint)
         return bounds is not None and freed >= job.threshold_tokens - bounds[1]
 
@@ -1265,6 +1298,8 @@ class _LeafPrep:
                 joined_behind.add(row["store_id"])
         merge_append_bases = _stored_merge_append_bases(rows) if config.summary_input_stamps else {}
         stamp_rows = {row["store_id"]: row for row in rows} if config.summary_input_stamps else {}
+        job.count_prompt_rows([(row["store_id"], row["role"], row.get("tool_call_id"), row.get("token_estimate"))
+                               for row in rows])
         messages = _summary_input(rows, config, job.hermes_home, job.session_id)
         tail = resolve_fresh_tail_boundary(
             messages,
@@ -1338,7 +1373,7 @@ class _LeafPrep:
                 chain = chain[:index]
                 break
             position += len(covered)
-            freed += leaf.source_tokens - leaf.summary_tokens
+            freed += job.freed(leaf)
         guard = self._guard(job)
         if guard is None:
             return
@@ -1630,7 +1665,7 @@ class _LeafPrep:
                 saved_tools.pop(id(message), None)
             chain.append(leaf)
             position += len(covered_rows)
-            freed += leaf.source_tokens - leaf.summary_tokens
+            freed += job.freed(leaf)
 
     def _eligible_prefix(self, conn, job: _Job, rows, messages):
         """Return leading system IDs and candidate rows up to the first unsupported row.
@@ -1917,7 +1952,13 @@ def _enqueue(engine, history, tokens: int, threshold: int, window: int) -> bool:
         return False
     db_path = str(engine._store.db_path)
     config = copy.copy(engine._config)
-    recent = engine._redact_active_replay_messages(canonical_value(list(history or [])[-64:]))
+    # Keep only counts for results, never the host's mutable rows or their contents.
+    tail, tool_sizes = deque(maxlen=64), {}
+    for row in history or ():
+        tail.append(row)
+        if row.get("role") == "tool" and (call := str(row.get("tool_call_id") or "").strip()):
+            tool_sizes[call] = 0 if call in tool_sizes else count_message_tokens(row)
+    recent = engine._redact_active_replay_messages(canonical_value(list(tail)))
     job = _Job(
         db_path=db_path,
         hermes_home=str(engine._hermes_home or ""),
@@ -1928,6 +1969,7 @@ def _enqueue(engine, history, tokens: int, threshold: int, window: int) -> bool:
         config=config,
         fingerprint=route_fingerprint(config),
         tokens=tokens,
+        tool_sizes=tool_sizes,
         threshold_tokens=threshold,
         context_length=window,
         fresh_tail_max_tokens=int(engine._effective_fresh_tail_max_tokens()),

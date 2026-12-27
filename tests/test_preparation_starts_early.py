@@ -331,8 +331,9 @@ def test_a_turn_that_stops_the_same_summary_ten_times_only_delays_it(sweep, prov
 def test_a_summary_without_a_call_for_its_next_try_begins_again(sweep, provider, later, kind):
     """Its first try brings nothing and was the last call of this window. In the next one the model answers."""
     _, all_ready = _all_its_calls(sweep, provider)
-    leaves, merges = all_ready
-    engine, asked = sweep(leaves=1 if kind == "leaf" else leaves + leaves // 2 + 1, **ON), []
+    leaves, _ = all_ready
+    # Once these leaves are ready, the first merge can use the very last call of this window.
+    engine, asked = sweep(leaves=1 if kind == "leaf" else leaves + 1, **ON), []
 
     def answer(prompt):
         asked.append("merge" if "group " in prompt or "Earlier" in prompt else "leaf")
@@ -341,6 +342,7 @@ def test_a_summary_without_a_call_for_its_next_try_begins_again(sweep, provider,
     provider.result = answer
     _turn_end(engine, _chat(engine, 0.6), tokens_now=35_000)
     before = leaf_prep.status()
+    assert asked.count(kind) == 1 and asked[-1] == kind
     for _ in range(3):
         state = later()
     ready = "cached_leaves" if kind == "leaf" else "cached_merges"
