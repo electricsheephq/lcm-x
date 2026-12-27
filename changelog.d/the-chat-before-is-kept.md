@@ -1,1 +1,1 @@
-- Fix: after a crash, or when the store was busy just as a chat ended, the next new chat took an older one for the chat before. `lcm_recall` then preferred the wrong chat's messages, and `lcm_recent` showed its days. Now the chat that was open last is the one before.
+- Fix: after a crash, or when the store was busy just as a chat ended, the next new chat took an older one for the chat before, and `lcm_recall` put that chat's messages first. Now the chat that was open last comes first.
