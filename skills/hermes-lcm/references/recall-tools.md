@@ -376,10 +376,14 @@ Known limits:
     somebody addressed the agent;
   - one whose beginning LCM-X couldn't note: Hermes' database couldn't be read, or the gateway ended before a busy store could be
     written. This also hides it as the last finished one;
-  - one of an API client that Hermes first hears of with the message itself (`/v1/chat/completions`); its last finished session is still shown, as before.
+  - one of an API client that Hermes first hears of with the message itself (`/v1/chat/completions`). Its last
+    finished session is still shown, as before, if LCM-X had stored its first turn before the second request came.
 - If LCM-X is switched off while a chat that began here goes on in another conversation, and the chat then comes back, LCM-X
   can't know it: those words count as said here. The same goes for a message that another agent sends into such a chat while
   it is resumed elsewhere (`/resume --all`), if it comes back before anybody wrote there.
+- Two faults at once can also show words from elsewhere: the store is busy for half a second just when the dashboard's own
+  process goes on with a messenger's session, and that process makes no other agent afterwards; or the very first note of a
+  store fails and the gateway ends right then.
 - One very long conversation can use up the half second before any of its text is read. The note says so.
 
 ## Exact evidence and computation

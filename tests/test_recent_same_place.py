@@ -275,6 +275,23 @@ def test_words_said_in_an_agent_without_a_conversation_id_are_not_shown(tmp_path
     _after_new(chats, HERE, "PRIVATE", "back in here")
 
 
+def test_a_session_from_before_the_notes_that_goes_on_in_the_dashboard_is_not_shown(tmp_path):
+    """It has rows in here and no note, and without one the last finished session is shown."""
+    chats = Chats(tmp_path, temporal_rollups_enabled=False)
+    _begin(chats, HERE, "own")
+    begun, private = [_user("begun in here", 9000), _agent("good", 8990)], [_user("PRIVATE one", 3600), _agent("PRIVATE answer", 3590)]
+    chats.engine.ingest(begun)
+    chats.engine._store.connection.execute("DELETE FROM metadata WHERE key LIKE 'session_began%'")
+    chats.engine._store.connection.commit()
+    other = Chats(tmp_path, temporal_rollups_enabled=False)
+    _bind(other, "own", platform="desktop")
+    other.engine.ingest([*begun, *private])
+    chats = Chats(tmp_path, temporal_rollups_enabled=False)
+    _bind(chats, "own", **HERE)
+    chats.engine.ingest([*begun, *private, _user("back in here", 1), _agent("good", 0)])
+    _after_new(chats, HERE, "PRIVATE", "back in here")
+
+
 @pytest.mark.parametrize("way", ["compacted there", "branched there"])
 def test_a_child_of_an_agent_without_a_conversation_id_is_not_shown(tmp_path, way):
     chats = Chats(tmp_path, temporal_rollups_enabled=False, ignore_session_patterns=["desktop:*"] if "branched" in way else [])

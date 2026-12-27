@@ -7284,9 +7284,9 @@ class LCMEngine(
             # Two kinds of agents come without a conversation id: one that only compacts, as "cli", and the chats that the
             # dashboard or `hermes serve` runs in its own process. What is said there is not said in the messenger.
             away = not named and self._session_platform not in ("cli", _CLEANUP_HELPER_PLATFORM, *(began or conversation_id).split(":")[2:3])
-            if began and (away or named and began != conversation_id):
+            if away or began and named and began != conversation_id:
                 unwritten[key] = ""
-            elif began is None and (away or conversation_id.startswith("agent:")):
+            elif began is None and conversation_id.startswith("agent:"):
                 if note(SESSION_BEGAN_SINCE_KEY) is None:
                     unwritten[SESSION_BEGAN_SINCE_KEY] = time.time()
                 with closing(sqlite3.connect(self._state_db_path().resolve().as_uri() + "?mode=ro", uri=True, timeout=0.4)) as host:
@@ -7304,8 +7304,9 @@ class LCMEngine(
                 with closing(writer_connection(store, timeout=0.5)) as conn, conn:
                     conn.executemany("INSERT INTO metadata(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value "
                                      "WHERE value <> '\"\"'", [(name, json.dumps(value)) for name, value in notes.items()])
-                for name in notes:
-                    unwritten.pop(name, None)
+                for name, value in notes.items():
+                    if unwritten.get(name) == value:  # Another agent of this process may have said no meanwhile.
+                        unwritten.pop(name, None)
         except Exception:
             logger.debug("LCM could not note where session %s began", session_id, exc_info=True)
 
