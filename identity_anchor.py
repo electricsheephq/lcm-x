@@ -1748,14 +1748,15 @@ class IdentityAnchorMixin:
             self._raise_ingest_busy(exc)
             logger.warning("LCM picture messages could not be compared (%s); storing them as before", type(exc).__name__)
 
-    def _identity_anchor_note_tool_media(self, messages) -> None:
+    def _identity_anchor_note_tool_media(self, messages) -> dict:
         """A picture that a tool returned comes back from Hermes' database as text. Record that text for the stored row, as
         for a person's picture, but for a whole step or not at all: the call and each of its results must stand for one stored
         step, else a result could be stored without its call. A model can use a call id again, so something must prove that
         it is that step: an id of Hermes, a time, or the user's message before it. With host ids on, ``host_uid`` finds the
-        rows."""
+        rows. Returns {index in ``messages``: store id} for the steps that an id or a time proves."""
+        known: dict = {}
         if not identity_anchor_enabled() or not self._session_id or uid_recognition_enabled(self):
-            return
+            return known
         from .host_uid import _HERMES_SCREENSHOT_LINE_RE
 
         at, asked = 0, None
@@ -1765,21 +1766,26 @@ class IdentityAnchorMixin:
                 end += 1
             if messages[at].get("role") == "user":
                 asked = messages[at]
-            step, at = messages[at:end], end
+            step, start, at = messages[at:end], at, end
             shown = next((k for k, m in enumerate(step) if m.get("role") == "tool" and isinstance(m.get("content"), str)
                           and _HERMES_SCREENSHOT_LINE_RE.search(m["content"])), None)
             if not shown or step[0].get("role") != "assistant" or not step[0].get("tool_calls"):
                 continue
             try:
-                found = [pairs for held in self._identity_anchor_stored_steps(step, shown)
-                         if (pairs := self._identity_anchor_step_media(step, held, asked)) is not None]
+                found = [(held, *match) for held in self._identity_anchor_stored_steps(step, shown)
+                         if (match := self._identity_anchor_step_media(step, held, asked)) is not None]
                 if len(found) == 1:
-                    for row, message in found[0]:
+                    held, pairs, proven = found[0]
+                    for row, message in pairs:
                         with self._ingest_evidence():
                             self._record_ws_host_rewrite(row, message)
+                    if proven:
+                        known.update((start + k, int(row["store_id"])) for k, row in enumerate(held))
             except Exception as exc:
                 self._raise_ingest_busy(exc)
                 logger.warning("LCM tool picture could not be compared (%s); storing its step as before", type(exc).__name__)
+        shown_as = Counter(known.values())
+        return {idx: store_id for idx, store_id in known.items() if shown_as[store_id] == 1}
 
     def _identity_anchor_stored_steps(self, step, shown: int):
         """The stored steps of this session with as many rows as ``step`` whose result ``shown`` has the same call id."""
@@ -1793,9 +1799,10 @@ class IdentityAnchorMixin:
             if len(held) >= len(step) and not any(r.get("role") == "tool" for r in held[len(step):]):
                 yield held[:len(step)]
 
-    def _identity_anchor_step_media(self, step, held, asked) -> Optional[list]:
-        """The (row, message) pairs of ``step`` whose picture is stored in ``held`` and shown as text, None if any other row
-        of the two steps differs or nothing proves that they are one step. ``asked``: the user's message before ``step``."""
+    def _identity_anchor_step_media(self, step, held, asked) -> Optional[tuple]:
+        """The (row, message) pairs of ``step`` whose picture is stored in ``held`` and shown as text, and whether an id or a
+        time proves that they are one step. None if any other row of the two steps differs or nothing proves it.
+        ``asked``: the user's message before ``step``."""
         from .config import host_message_uid_mode
         from .host_uid import _valid_uid
         from .reconcile import _clock
@@ -1821,20 +1828,17 @@ class IdentityAnchorMixin:
             if not self._uid_saved_form_matches(message, row):
                 return None
             pairs.append((row, message))
-        return pairs if not pairs or proven or self._identity_anchor_asked_before(asked, held[0]) else None
-
-    def _identity_anchor_asked_before(self, asked, call) -> bool:
-        """The stored row ``call`` follows the user's message ``asked``: the same words, and the same time if both have one."""
-        from .reconcile import _clock
-
-        if asked is None:
-            return False
-        row = self._store.last_user_row_before(str(self._session_id), int(call["store_id"]))
-        if row is None:
-            return False
-        stamp, kept = _clock(asked), row.get("observed_at")
-        return (stamp is None or kept is None or stamp == kept) and (
-            self._message_replay_identity(asked, strip_carrier=False) in self._stored_row_forms(row))
+        if proven:
+            return pairs, True
+        # The step itself has neither: the user's message before it, by its time or else by its words.
+        row = self._store.last_user_row_before(str(self._session_id), int(held[0]["store_id"])) if asked is not None else None
+        stamp, kept = (_clock(asked), row.get("observed_at")) if row is not None else (None, None)
+        if row is None or stamp is not None and kept is not None and stamp != kept:
+            return None
+        self._load_host_rewrite_overrides([row])
+        timed = stamp is not None and kept is not None
+        same = timed or self._message_replay_identity(asked, strip_carrier=False) in self._stored_row_forms(row)
+        return (pairs, timed) if same else None
 
     def _identity_anchor_same_uid(self, message, row) -> bool:
         """False only when both sides have host ids and they differ."""

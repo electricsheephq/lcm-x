@@ -10630,10 +10630,11 @@ class LCMEngine(
         self._reowned_receipt_ids = None
         self._reowned_receipt_pairs = {}
         provisional_tool_rewind: set[int] = set()
+        picture_steps: dict[int, int] = {}
         if self._ingest_cursor_needs_reconcile:
             reconcile_messages = self._cold_reader_replay_messages(messages, replay_messages, ignored_original_messages)
             self._identity_anchor_note_media(messages)
-            self._identity_anchor_note_tool_media(messages)
+            picture_steps = self._identity_anchor_note_tool_media(messages)
 
             @lru_cache(maxsize=1)
             def ingest_drop_decisions() -> list[bool]:
@@ -10707,6 +10708,10 @@ class LCMEngine(
             if reconciled_existing_session and today > 0 and cursor > 0
             else set()
         )
+        if today > 0 and cursor > 0:  # as above; its rows are compared without the form Hermes keeps of a tool's picture
+            taken = set(consumed_pairs.values())
+            replayed_tool_segment_indexes |= {
+                idx for idx, store_id in picture_steps.items() if idx >= cursor and store_id not in taken}
         replayed_tool_segment_indexes -= new_prefix_occurrences
         if replayed_tool_segment_indexes:
             self._last_ingest_reconciliation["replayed_tool_segment_rows"] = len(
