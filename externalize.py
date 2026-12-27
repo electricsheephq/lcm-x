@@ -942,6 +942,25 @@ def _is_standalone_externalized_placeholder(text: str) -> bool:
             and _EXTERNALIZED_OPENER_RE.search(stripped, 1) is None)
 
 
+def _mark_stands_alone(content: str) -> bool:
+    """Whether a text is one file mark and nothing else, or a message in parts (as stored: JSON) holds one text part with no
+    other text than the mark, in any shape in which LCM-X's own note for a large tool result keeps its host's part."""
+    if _is_standalone_externalized_placeholder(content):
+        return True
+    if len(content) > 4 * _PLACEHOLDER_MAX_CHARS or not content.startswith(('[{"', '["')):
+        return False
+    try:
+        parts = json.loads(content)
+    except (ValueError, RecursionError):
+        return False
+    part = parts[0] if len(parts) == 1 else None
+    if isinstance(part, dict) and str(part.get("type")).lower() in ("text", "input_text", "output_text"):
+        part = {key: value for key, value in part.items() if key not in ("type", "cache_control")}
+        while isinstance(part, dict) and len(part) == 1:
+            part = next(iter(part.values()))
+    return isinstance(part, str) and _is_standalone_externalized_placeholder(part)
+
+
 def load_externalized_payload(ref: str, *, config, hermes_home: str = "") -> Dict[str, Any] | None:
     if not ref or Path(ref).name != ref:
         return None
