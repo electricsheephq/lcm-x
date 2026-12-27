@@ -468,7 +468,7 @@ def test_a_call_is_never_summarised_without_its_late_result(chat, what, mode, le
     torn, real, summary, left = [], LCMEngine._build_leaf_publication, chat.summary, [leaves]
 
     def publish(engine, state, leaf, *args):
-        torn.extend(_torn(state, leaf))
+        torn.append(_torn(state, leaf))
         return real(engine, state, leaf, *args)
 
     def answers(*args, **kwargs):  # after so many summaries the model is down
@@ -480,5 +480,5 @@ def test_a_call_is_never_summarised_without_its_late_result(chat, what, mode, le
     monkeypatch.setattr(LCMEngine, "_build_leaf_publication", publish)
     monkeypatch.setattr(escalation, "_call_llm_for_summary", answers)
     chat.go_on()
-    assert torn == []
+    assert torn and not any(torn)  # a publication was reached, and none takes the call alone
     assert any(908 in call for call in chat.paid) or LATE in [str(row["content"]) for row in chat.rows]
