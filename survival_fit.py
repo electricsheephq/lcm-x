@@ -38,7 +38,7 @@ from .config import survival_reserve_fraction
 from .fresh_tail import _assistant_group_start
 from .host_uid import _valid_uid
 from .host_uid_emit import ADDRESS_KEYS, IDENTITY_KEYS, identity_emit_enabled, record_absorbed_message
-from .message_analysis import _is_codex_interim, _tool_call_id
+from .message_analysis import _is_codex_interim, _tool_call_id, _tool_result_names
 from .message_content import normalize_content_value
 from .reconcile import _HERMES_PRUNED_TOOL_PLACEHOLDER, ReconcileMixin, _emission_identity
 from .store import _normalize_observed_at
@@ -581,8 +581,11 @@ class SurvivalFitMixin:
         keep_from = self._fresh_tail_start(result) if exit_fit and not retry else None  # a step cut reaches into the tail
         cut = None
         if exit_fit or prefix > system:
+            if prefix > system and persisted and not retry and any(row.get("role") == "tool" for row in result):
+                retry_args = {"reference_input": messages}
             cut = self._survival_cut(result, prefix, budget, persisted, reason, store_ids, True,
                                      **({"keep_from": keep_from} if exit_fit else {}), **retry_args)
+            retry_args.pop("reference_input", None)
         if cut is None and prefix > system:
             last = result[prefix - 1]
             if (self._generated_context_carrier_remainder(last) is not None
@@ -671,9 +674,45 @@ class SurvivalFitMixin:
             row["message_uid"] = next(iter(hosts))
         return next((u for u in candidates if u in engine), None)
 
+    def _fit_tool_references(self, rows, store_ids, covered, original, budget):
+        """#4011: preview in priority order. Write only a winning prefix, then check the actual host view."""
+        tools = [i for i, row in enumerate(rows) if row.get("role") == "tool"]
+        if not tools:
+            return None
+        last_user = max((i for i, row in enumerate(rows) if row.get("role") == "user"), default=-1)
+        names, protected = _tool_result_names(rows), self._active_replay_recovery_tool_result_indices(rows)
+        order = sorted((i for i in tools if i not in protected and store_ids.get(id(rows[i])) not in covered),
+                       key=lambda i: (i == tools[-1], i > last_user, -count_message_tokens(rows[i])))
+        trial, chosen = list(rows), []
+        size, limit = count_messages_tokens(rows), budget
+        if len(rows) >= len(original):  # Hermes must still see progress without a shorter list.
+            overhead = (self._survival_overhead_observation or ("", 0))[1]
+            limit = min(limit, (19 * (self._survival_measure(original) + overhead) - 1) // 20 - overhead)
+        threshold = self._active_replay_stub_aged_threshold_tokens()
+
+        def stub(i, write):
+            return self._maybe_stub_active_tool_result(rows[i], is_recovery_tool_result=False,
+                tool_name=names.get(i, ""), threshold_tokens=threshold, write=write)
+
+        for i in order:
+            view = stub(i, False)
+            if view is None or (gain := count_message_tokens(rows[i]) - count_message_tokens(view)) <= 0:
+                continue
+            trial[i] = view
+            chosen.append(i)
+            size -= gain
+            if size > limit or self._survival_measure(trial) > limit:
+                continue
+            for index in chosen:
+                trial[index] = stub(index, True)
+                if trial[index] is None:
+                    return None
+            return trial if self._survival_measure(trial) <= limit else None
+        return None
+
     def _survival_cut(self, result, lead: int, budget: int, persisted: bool, reason: str, store_ids,
                       whole_turns: bool, keep_from: Optional[int] = None, hard_cap: Optional[int] = None, *,
-                      split_literal: bool = False, retry=None):
+                      split_literal: bool = False, retry=None, reference_input=None):
         """``(fitted, count, ids, projected, notice)`` with ``result[:lead]`` kept, else None. The cut is the
         oldest whole-turn one whose FINAL list (notice included) fits; with ``whole_turns`` there is no
         projection. A carrier ending the kept prefix is split: its user row leaves with its turn, and the
@@ -803,13 +842,24 @@ class SurvivalFitMixin:
 
         users = [i for i, message in enumerate(body) if isinstance(message, dict) and message.get("role") == "user"]
         covered = None
-        if reason.startswith("exit_fit:"):  # #738: an exit fit drops only rows a summary node covers
-            droppable = body if keep_from is None else body[:max(0, keep_from - len(head))]
+        protect = reference_input is not None and bool(always) and not reason.startswith("exit_fit:")
+        if reason.startswith("exit_fit:") or protect:  # #738: a safe cut drops only rows a summary node covers
+            droppable = body if keep_from is None or protect else body[:max(0, keep_from - len(head))]
             try:
                 covered = self._store_complete_node_covered([store_ids[id(m)] for m in droppable if id(m) in store_ids])
             except Exception:  # unknown coverage drops nothing
                 logger.debug("LCM exit fit: the coverage read failed; no cut", exc_info=True)
                 covered = set()
+        safe, crossed = (result, 0, [], "", None), False
+
+        def rescue():
+            nonlocal formed
+            rows, count, ids, notice, carrier = safe
+            trial = self._fit_tool_references(rows, store_ids, covered, reference_input, budget)
+            if trial is not None:
+                formed = carrier
+                return accepted(trial, count, ids, (), notice)
+
         shorter_fit = None
         shorter_parts = shorter_carrier = None  # bound with shorter_fit, read only once it is set
         cumulative_fits = False
@@ -827,11 +877,13 @@ class SurvivalFitMixin:
             dropped = [m for m in body[:index] if m is not reply]
             if index and not all(durable(message) for message in dropped):
                 break  # never omit a row that is not durably stored
-            if index and covered is not None:  # #738: every dropped row is a covered stored row or verified scaffold
+            if index and covered is not None and not crossed:
                 if not all(store_ids.get(id(m)) in covered or self._survival_scaffold(m, store_ids)
                            for m in dropped):
-                    break  # an unmapped, merged, stubbed or uncovered row stays, and so does every longer region
-                if not any(id(m) in store_ids for m in dropped):
+                    if not protect:
+                        break
+                    crossed = True  # retain main's exact cut as fallback
+                if not protect and not any(id(m) in store_ids for m in dropped):
                     continue  # scaffold alone is not cut; a longer region may add covered stored rows
             if not index:
                 continue
@@ -840,8 +892,12 @@ class SurvivalFitMixin:
             if attempt >= 3:
                 continue
             fitted, count, ids, notice = build(index, kept, reply)
+            if protect and not crossed:
+                safe = fitted, count, ids, notice, formed
             if fits(fitted):
                 if shorter_fit is None or shorter_parts <= always.union(*(optional.get(id(m), ()) for m in kept)):
+                    if crossed and (alternative := rescue()):
+                        return alternative
                     return accepted(fitted, count, ids, kept, notice)
                 cumulative_fits = True
                 break
@@ -854,10 +910,13 @@ class SurvivalFitMixin:
                     short_notice = header + _NOTICE_END
                     short = [noticed_system(short_notice), *fitted[1:]]
                     if fits(short):
+                        shorter_crossed = crossed
                         shorter_fit = (short, count, ids, kept, short_notice)
                         shorter_parts, shorter_carrier = shown_parts, formed
         # A headroom-only exit keeps the input if no cumulative cut fits.
-        if shorter_fit is not None and (covered is None or cumulative_fits):
+        if shorter_fit is not None and (covered is None or protect or cumulative_fits):
+            if shorter_crossed and (alternative := rescue()):
+                return alternative
             formed = shorter_carrier
             return accepted(*shorter_fit)
         retained = reply = None
@@ -881,6 +940,8 @@ class SurvivalFitMixin:
             if fits(fitted):
                 return accepted(fitted, count, ids, kept, notice)
         if whole_turns:
+            if protect and keep_from is None:
+                return rescue()
             return None
         if not retry:
             # The newest turn alone is over budget.
@@ -1173,7 +1234,8 @@ class SurvivalFitMixin:
             self._frontier_holder().adopt(len(fitted))
         if after > budget:  # still the best list available: returned, but never reported as within budget
             logger.warning("LCM survival fit could not reach budget (after=%d, budget=%d, reason=%s)", after, budget, reason)
-        self._survival_record(reason, count, ids, before, after, budget, projected, notice, warn_user=not exit_fit, **evidence)
+        self._survival_record(reason, count, ids, before, after, budget, projected, notice,
+                              warn_user=not exit_fit and bool(notice), **evidence)
         formed = getattr(self, "_survival_cut_carrier", None)
         if formed is not None:  # #1000: the re-formed carrier is LCM's emission, as assembly registers its own;
             merged, span, store_id = formed  # the proof finalizes it apart from the pending candidates (output order)
