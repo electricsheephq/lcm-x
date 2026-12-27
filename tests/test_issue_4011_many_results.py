@@ -8,6 +8,7 @@ import pytest
 from hermes_lcm import host_uid_emit, tokens
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.externalize import extract_externalized_ref
+from hermes_lcm.message_content import normalize_content_value
 from tests.harness import ScriptedSummarizer, make_engine, pin_char_counter
 
 OVERHEAD = 18_000  # the host's prompt and tools
@@ -117,21 +118,116 @@ def expand(engine, ref):
         offset = reply["next_content_offset"]
 
 
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+@pytest.mark.parametrize("in_place", [False, True])
+@pytest.mark.parametrize("parts", [False, True], ids=["plain", "list-and-reused-id"])
+def test_a_child_session_stores_nothing_twice(tmp_path, monkeypatch, offline, caplog, mode, in_place, parts):
+    """A second batch during a hold only swaps payloads for references, with identical replay keys."""
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+    window = 128_000
+    boundary = dict(boundary_reason="compression", old_session_id="S", platform="telegram",
+                    conversation_id="conv", context_length=window)
+    engine = start(tmp_path, window)
+    rows = batch(engine, False, [7_200] * 32)  # too small for #671's aged tier
+    first = compact(engine, rows)
+    check_chat(engine, rows, first)
+    engine.on_session_start("S", **boundary)
+    calls = deepcopy(rows[-33]["tool_calls"][:15])
+    for i, call in enumerate(calls):
+        call["id"] = f"second-{i}"
+    if parts:
+        calls[0]["id"] = rows[-32]["tool_call_id"]
+    second = [dict(role="assistant", content="I read the first files.", tool_calls=calls)]
+    second.extend(dict(role="tool", tool_call_id=call["id"], tool_name="read_file",
+                       content=call["id"] + " more" * 2370) for call in calls)
+    if parts:
+        second[1]["content"] = [{"type": "text", "text": second[1]["content"]}]
+    for i, row in enumerate(second):
+        row.update(timestamp=1_790_010_000 + i, message_uid=f"second-m{i}")
+    grown = first + second
+    engine.ingest(deepcopy(grown))
+    held = [(row["store_id"], row["content"]) for row in stored(engine)]
+    assert len(held) == len(rows) + len(second)
+    monkeypatch.setattr(engine, "_hold_fit_only_applies", lambda tokens: True)
+    caplog.set_level("INFO")
+    out = compact(engine, grown)
+    assert engine.last_compression_noop_reason == "held" and len(offline.calls) == 1
+    assert len(out) == len(grown) and out[-1] == grown[-1]
+    changed = [(old, row) for old, row in zip(grown, out) if old["content"] != row["content"]]
+    assert changed and changed[0][0] == second[1]
+    for old, row in changed:
+        assert old["role"] == "tool" and dict(row, content=old["content"]) == old
+        assert type(row["content"]) is type(old["content"])
+        ref = extract_externalized_ref(normalize_content_value(row["content"]))
+        assert ref and expand(engine, ref) == normalize_content_value(old["content"])
+    reason, proof = engine._compress_commit_reason, engine._compress_commit_proof
+    same_keys = proof is not None and proof["input"] == proof["output"]
+    status = json.loads(engine.handle_tool_call("lcm_status", {}))["last_survival_fit"]
+    if in_place:
+        engine.on_session_start("S", **boundary)
+        engine.shutdown()
+        engine = start(tmp_path, window)
+    else:
+        engine.on_session_end("S", grown)
+        engine.on_session_start("child", **boundary)
+    new = dict(role="assistant", content="All read.", timestamp=1_790_011_000, message_uid="answer")
+    engine.ingest([*deepcopy(out), new])
+    parent = [(row["store_id"], row["content"]) for row in stored(engine)]
+    assert parent[:len(held)] == held and len(parent) == len(held) + in_place, reason
+    target = engine._store.get_session_messages("S" if in_place else "child", limit=10_000)
+    assert [row["content"] for row in target[len(held) if in_place else 0:]] == [new["content"]], reason
+    assert same_keys, reason
+    assert status["dropped_rows"] == 0 and status["references"] == len(changed)
+    assert any("dropped_rows=0" in line and f"references={len(changed)}" in line for line in caplog.messages)
+    engine.shutdown()
+
+
 @pytest.mark.parametrize("system", [False, True])
-@pytest.mark.parametrize("recovery", [False, True])
-def test_references_open_and_replay_once(tmp_path, offline, system, recovery):
+def test_after_refusal_the_original_cut_applies(tmp_path, offline, system, monkeypatch):
     engine = start(tmp_path, 128_000)
     rows = batch(engine, system, [10_900] * 34 + [11_500, 11_900])
-    if recovery:
-        size = engine._survival_measure(rows) + OVERHEAD
-        out = engine.compress(deepcopy(rows), current_tokens=size, bypass_cooldown=True)
-        assert engine._survival_measure(out) <= engine._survival_fit_budget(rows, size, size, int(.95 * engine.threshold_tokens))
-    else:
-        out = compact(engine, rows)
+    monkeypatch.setattr(engine, "_fit_tool_references", lambda *a: pytest.fail("rescue after refusal"))
+    size = engine._survival_measure(rows) + OVERHEAD
+    out = engine.compress(deepcopy(rows), current_tokens=size, bypass_cooldown=True)
+    assert out and not references(out) and len(offline.calls) == 1
+    budget = engine._survival_fit_budget(rows, size, size, int(.95 * engine.threshold_tokens))
+    assert engine._survival_measure(out) <= budget
+    assert [row["tool_call_id"] for row in out if row["role"] == "tool"] == [r["tool_call_id"] for r in rows[-36:]]
+    engine.shutdown()
+
+
+@pytest.mark.parametrize("reason", ["error", "exception", "omission", "retry", "ordinary"])
+def test_only_a_trusted_list_can_make_references(tmp_path, monkeypatch, reason):
+    engine = start(tmp_path, 200_000)
+    rows = batch(engine, False, [11_000] * 48)
+    with monkeypatch.context() as patch:
+        patch.setattr(engine, "_survival_fit", lambda messages, result, *a, **k: result)
+        view = compact(engine, rows)
+    if reason == "error":
+        engine._last_compression_status = "error"
+    if reason != "ordinary":
+        monkeypatch.setattr(engine, "_fit_tool_references", lambda *a: pytest.fail("untrusted rescue"))
+    size = tokens.count_messages_tokens(rows) + OVERHEAD
+    args = engine._survival_fit_args(rows, size, reason, reason == "retry", attempt=2 if reason == "retry" else None,
+                                     automatic=reason in ("ordinary", "omission"))
+    out = engine._survival_fit(rows, view, size, **args, after_exception=reason == "exception",
+                               refit_without_omission=(lambda _: None) if reason == "omission" else None)
+    assert out and bool(references(out)) == (reason == "ordinary")
+    engine.shutdown()
+
+
+@pytest.mark.parametrize("system", [False, True])
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+def test_references_open_and_replay_once(tmp_path, offline, system, mode, monkeypatch):
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+    engine = start(tmp_path, 128_000)
+    rows = batch(engine, system, [10_900] * 34 + [11_500, 11_900])
+    out = compact(engine, rows)
     check_chat(engine, rows, out)
     assert len(offline.calls) == 1
     refs = references(out)
     assert refs and next(iter(reversed(refs))) == "call_0_34"
+    assert engine._last_survival_fit["references"] == len(refs)
     expected = {row["tool_call_id"]: row["content"] for row in rows if row["role"] == "tool"}
     for row in out:
         if row["role"] == "tool" and row["tool_call_id"] not in refs:
@@ -151,6 +247,20 @@ def test_references_open_and_replay_once(tmp_path, offline, system, recovery):
     assert after[:len(held)] == held and len(after) == len(held) + 4
     for call_id, ref in refs.items():
         assert expand(engine, ref) == expected[call_id]
+    engine.shutdown()
+
+
+def test_read_results_before_larger_unread_results(tmp_path):
+    engine = start(tmp_path, 128_000)
+    rows = batch(engine, False, [8_500, 9_000, 10_000, 11_000, 11_900])
+    question, opener = rows[-7:-5]
+    calls = opener["tool_calls"]
+    view = [question, dict(opener, tool_calls=calls[:2]), *rows[-5:-3],
+            dict(opener, content="I read those.", tool_calls=calls[2:]), *rows[-3:]]
+    size = engine._survival_measure(view)
+    for need, indices in [(1000, [1]), (3000, [0, 1]), (5000, [0, 1, 3]), (8000, [0, 1, 2, 3])]:
+        fitted = engine._fit_tool_references(view, {}, set(), rows, size - need)
+        assert list(references(fitted)) == [calls[i]["id"] for i in indices]
     engine.shutdown()
 
 

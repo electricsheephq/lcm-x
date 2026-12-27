@@ -35,6 +35,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
 from .config import survival_reserve_fraction
+from .externalize import _mark_stands_alone
 from .fresh_tail import _assistant_group_start
 from .host_uid import _valid_uid
 from .host_uid_emit import ADDRESS_KEYS, IDENTITY_KEYS, identity_emit_enabled, record_absorbed_message
@@ -461,6 +462,7 @@ class SurvivalFitMixin:
             return result
         at_risk, plan = exit_fit and window_budget is not None and before > window_budget, None
         doubt = retry or refit_without_omission or after_exception or self._last_compression_status == "error"
+        original = result
         lighter = result if doubt or not any(isinstance(row, dict) and row.get("role") == "tool" for row in result) else (
             self._stub_large_tool_results_for_active_replay(result))
         if any(row is not old for row, old in zip(lighter, result)) and (size := self._survival_measure(lighter)) < before:
@@ -473,6 +475,7 @@ class SurvivalFitMixin:
             if size > budget:
                 plan, persisted = self._plan_survival_fit(
                     messages, lighter, observed_tokens, size, budget, plain, exit_fit=exit_fit,
+                    allow_references=True,
                     window_cap=window_cap, request_cap=request_cap, log_skip=False)
                 if plan is not None and self._survival_measure(plan.fitted) >= size:
                     plan = None  # nothing left the list: these are references alone
@@ -500,6 +503,7 @@ class SurvivalFitMixin:
             # No whole-turn cut: the plain fit below applies and logs its own fit, so no "skipped" line here.
             plan, persisted = self._plan_survival_fit(
                 messages, result, observed_tokens, before, budget, reason, exit_fit=True,
+                allow_references=not doubt,
                 after_exception=after_exception, window_cap=window_cap, request_cap=request_cap, log_skip=False)
             if plan is None and drop_steps:
                 plan, persisted = self._plan_step_cut(messages, result, observed_tokens, before, budget, reason, request_cap)
@@ -512,6 +516,7 @@ class SurvivalFitMixin:
             first = retry == (1, None)
             plan, persisted = self._plan_survival_fit(
                 messages, result, observed_tokens, before, budget, reason, exit_fit=exit_fit,
+                allow_references=not doubt,
                 after_exception=after_exception, window_cap=window_cap, request_cap=request_cap,
                 **({"retry": retry} if retry and not first else {}))
             if first:
@@ -534,7 +539,11 @@ class SurvivalFitMixin:
             return result
         if refit_without_omission is not None and (restored := refit_without_omission(plan.fitted)) is not None:
             return restored
+        tools = {id(row) for row in original if row.get("role") == "tool"}
+        references = sum(1 for row in plan.fitted if row.get("role") == "tool" and id(row) not in tools
+                         and _mark_stands_alone(normalize_content_value(row.get("content")) or ""))
         fitted = self._apply_survival_fit(result, plan, before, budget, reason,
+                                          **({"references": references} if references else {}),
                                           after_exception=after_exception, persisted=persisted, exit_fit=exit_fit,
                                           summary_failure=summary_failure, fit_cause=fit_cause,
                                           **({"attempt": retry[0]} if retry else {}))
@@ -554,6 +563,7 @@ class SurvivalFitMixin:
                                        request_cap=request_cap, log_skip=False, retry=(1, None))
 
     def _plan_survival_fit(self, messages, result, observed_tokens, before: int, budget: int, reason: str, *,
+                           allow_references: bool = False,
                            exit_fit: bool, after_exception: bool = False, window_cap: Optional[int] = None,
                            request_cap: Optional[int] = None, log_skip: bool = True, retry=None) -> tuple[Optional[FitPlan], bool]:
         """Select a fit and preserve the pre-cut durability proof for the caller's apply step."""
@@ -581,11 +591,10 @@ class SurvivalFitMixin:
         keep_from = self._fresh_tail_start(result) if exit_fit and not retry else None  # a step cut reaches into the tail
         cut = None
         if exit_fit or prefix > system:
-            if prefix > system and persisted and not retry and any(row.get("role") == "tool" for row in result):
-                retry_args = {"reference_input": messages}
+            rescue = allow_references and prefix > system and persisted and any(m.get("role") == "tool" for m in result)
             cut = self._survival_cut(result, prefix, budget, persisted, reason, store_ids, True,
+                                     **({"reference_input": messages} if rescue else {}),
                                      **({"keep_from": keep_from} if exit_fit else {}), **retry_args)
-            retry_args.pop("reference_input", None)
         if cut is None and prefix > system:
             last = result[prefix - 1]
             if (self._generated_context_carrier_remainder(last) is not None
@@ -677,12 +686,11 @@ class SurvivalFitMixin:
     def _fit_tool_references(self, rows, store_ids, covered, original, budget):
         """#4011: preview in priority order. Write only a winning prefix, then check the actual host view."""
         tools = [i for i, row in enumerate(rows) if row.get("role") == "tool"]
-        if not tools:
-            return None
         last_user = max((i for i, row in enumerate(rows) if row.get("role") == "user"), default=-1)
+        read = max((i for i, row in enumerate(rows) if row.get("role") in ("user", "assistant")), default=-1)
         names, protected = _tool_result_names(rows), self._active_replay_recovery_tool_result_indices(rows)
         order = sorted((i for i in tools if i not in protected and store_ids.get(id(rows[i])) not in covered),
-                       key=lambda i: (i == tools[-1], i > last_user, -count_message_tokens(rows[i])))
+                       key=lambda i: (i == tools[-1], i > last_user, i > read, -count_message_tokens(rows[i])))
         trial, chosen = list(rows), []
         size, limit = count_messages_tokens(rows), budget
         if len(rows) >= len(original):  # Hermes must still see progress without a shorter list.
@@ -855,8 +863,7 @@ class SurvivalFitMixin:
         def rescue():
             nonlocal formed
             rows, count, ids, notice, carrier = safe
-            trial = self._fit_tool_references(rows, store_ids, covered, reference_input, budget)
-            if trial is not None:
+            if trial := self._fit_tool_references(rows, store_ids, covered, reference_input, budget):
                 formed = carrier
                 return accepted(trial, count, ids, (), notice)
 
@@ -1123,6 +1130,7 @@ class SurvivalFitMixin:
         return any(_normalize_observed_at(rel.get("observed_at")) == stamp for rel in aliases)
 
     def _survival_record(self, reason, count, ids, before, after, budget, projected, notice, *, shortened=True,
+                         references: int = 0,
                          warn_user=True, summary_failure: str = "", fit_cause: str = "", attempt: Optional[int] = None) -> None:
         """Log the fit, update the doctor counter and warn the user once per conversation."""
         # Evidence travels with this pass, independent of its final status or the engine-wide budget.
@@ -1138,6 +1146,7 @@ class SurvivalFitMixin:
         if shortened:
             line = ("LCM survival fit applied (reason=%s, conversation=%s, dropped_rows=%d, store_ids=%s..%s, "
                     "uncovered_rows=%s, projected=%s, tokens=%d->%d, budget=%d)")
+            line += f" references={references}" if references else ""
             if attempt is not None:
                 line += f" attempt={attempt}"
             logger.log(
@@ -1147,6 +1156,7 @@ class SurvivalFitMixin:
                 "unknown" if uncovered is None else uncovered, projected, before, after, budget,
             )
         self._last_survival_fit = {"reason": reason, "dropped_rows": count, "notice": notice, "at": time.time(),
+                                   **({"references": references} if references else {}),
                                    **({"cause": cause} if cause else {}),
                                    "uncovered_rows": uncovered, "reached_budget": after <= budget}
         # Per store: absent means no lost shortened write; False: lost drop-only fit; True: lost projection.
@@ -1209,6 +1219,7 @@ class SurvivalFitMixin:
         return pending[1]
 
     def _apply_survival_fit(self, result, plan: FitPlan, before: int, budget: int, reason: str, *,
+                            references: int = 0,
                             after_exception: bool, persisted: bool, exit_fit: bool,
                             summary_failure: str = "", fit_cause: str = "", attempt: Optional[int] = None):
         """Apply the selected fit's diagnostics, cursor updates and carrier registration."""
@@ -1234,6 +1245,10 @@ class SurvivalFitMixin:
             self._frontier_holder().adopt(len(fitted))
         if after > budget:  # still the best list available: returned, but never reported as within budget
             logger.warning("LCM survival fit could not reach budget (after=%d, budget=%d, reason=%s)", after, budget, reason)
+        if references:
+            evidence["references"] = references
+            if not count and len(fitted) == len(result) and self._last_compression_status == "noop":  # #671, #1286
+                self._last_compression_status = "sanitized"
         self._survival_record(reason, count, ids, before, after, budget, projected, notice,
                               warn_user=not exit_fit and bool(notice), **evidence)
         formed = getattr(self, "_survival_cut_carrier", None)
