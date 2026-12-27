@@ -1,5 +1,5 @@
 {
-"about": "Every on_session_start of one real gateway (Hermes 1.0.7, 364f658202) with a made-up messenger, in order: session, conversation id, platform, old_session_id, and what stood in Hermes' database then: messages, parent, the mark in model_config. Then where LCM-X noted each session began.",
+"about": "Every on_session_start of one real gateway (Hermes 1.0.7, 364f658202) with a made-up messenger, in order: session, conversation id, platform, old_session_id, and what stood in Hermes' database then: messages (null: no row of the session, a background review), parent, the mark in model_config. Then where LCM-X noted each session began.",
 "calls": [
 ["s1", "agent:main:chaosfake:dm:stop", "chaosfake", null, 0, null, null],
 ["s2", "agent:main:chaosfake:dm:older", "chaosfake", null, 3, null, null],
@@ -18,8 +18,8 @@
 ["s13", "agent:main:chaosfake:dm:else", "chaosfake", null, 0, "s12", "_reset_from"],
 ["s14", "agent:main:chaosfake:dm:dir", "chaosfake", null, 0, "s10", "_reset_from"],
 ["s15", "agent:main:chaosfake:dm:comp", "chaosfake", null, 0, null, null],
-["s16", null, "chaosfake", null, 0, null, null],
-["s17", null, "chaosfake", null, 0, null, null],
+["s16", null, "chaosfake", null, null, null, null],
+["s17", null, "chaosfake", null, null, null, null],
 ["s15", "agent:main:chaosfake:dm:comp", "chaosfake", null, 51, null, null],
 ["s18", "agent:main:chaosfake:dm:comp", "gateway_hygiene", "s15", 50, "s15", null],
 ["s18", "agent:main:chaosfake:dm:comp", "chaosfake", null, 50, "s15", null],

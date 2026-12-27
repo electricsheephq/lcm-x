@@ -31,7 +31,7 @@ from .day_sources import (
     mixed_day_replays,
     observed_rows_by_day,
 )
-from .db_bootstrap import session_began_key, session_route_names_key
+from .db_bootstrap import SESSION_BEGAN_SINCE_KEY, session_began_key, session_route_names_key
 from .head_copy import text_behind_head
 from .lifecycle_state import LifecycleStateStore, reowned_session_rows_key
 from .message_copy import content_hash
@@ -1981,8 +1981,8 @@ def _person_asks(session):
 
 def _said_here(conn, engine):
     """For a chat that has a key of Hermes and is not at the computer: a function that tells for a session whether it began in this
-    conversation, by the note that the engine made then, and whether all of its messages were said here. With `old` a session
-    without a note will do: it is older than these notes. What nobody can tell is a no.
+    conversation, by the note that the engine made then, and whether all of its messages were said here. With `old` one that
+    is older than these notes will do. What nobody can tell is a no.
     Where a compaction took over messages from before a move they have this conversation's id now, but its record is left."""
     key, app = str(getattr(engine, "current_conversation_id", None) or ""), getattr(engine, "current_session_platform", "")
     if (not getattr(engine._config, "recent_other_chats", True) or not key.startswith("agent:") or _is_local(key, app)
@@ -2000,9 +2000,14 @@ def _said_here(conn, engine):
                 "SELECT (SELECT json_extract(value, '$') FROM metadata WHERE key = ?), EXISTS (SELECT 1 FROM metadata WHERE key IN (?, ?)), "
                 "(SELECT count(*) FROM messages WHERE session_id = ?) > (SELECT count(*) FROM messages WHERE conversation_id = ? AND session_id = ?)",
                 (session_began_key(session), reowned_session_rows_key(session), session_route_names_key(session), session, key, session)).fetchone()
+            # Older than the notes: it, or one that it goes on from by a compaction, was stored before the first of them.
+            old = old and began is None and conn.execute(
+                "SELECT 1 FROM json_each(?) CROSS JOIN messages ON session_id = json_each.value WHERE ifnull(ingested_at, timestamp) < "
+                "(SELECT json_extract(value, '$') FROM metadata WHERE key = ?) LIMIT 1",
+                (json.dumps(_snapshot_raw_sessions(conn, [session], engine)[0]), SESSION_BEGAN_SINCE_KEY)).fetchone()
         except Exception:  # The time is over, or the store can't be read.
             return False
-        return (began == key or old and began is None) and not moved and not elsewhere
+        return bool(began == key or old) and not moved and not elsewhere
 
     return said_here
 
@@ -2087,9 +2092,12 @@ def _texts_from_here(conn, said_here, session, window, now):
     """Whether the summaries that the last finished session has for the window are made of what was said here, and no stored copy of
     a summary hides where it is from. If not, the session is read like the earlier ones, without them."""
     lo, hi = window.start.timestamp(), min(window.end, now).timestamp()
-    try:
+    try:  # A summary that reaches over an empty day is shown there, too: look at all of its days up to its last one.
+        last = conn.execute(
+            "SELECT max(coalesce(latest_at, created_at)) FROM summary_nodes WHERE session_id = ? AND coalesce(earliest_at, created_at) < ?",
+            (session, hi)).fetchone()[0]
         return _made_from_here(conn, lambda one: said_here(one, True), day_sources(
-            conn, [session], lo, hi, cap=_tools._LCM_RECENT_FRONTIER_WORK_LIMIT, include_other_sources=True)) and all(
+            conn, [session], lo, max(hi, (last or 0) + 1), cap=_tools._LCM_RECENT_FRONTIER_WORK_LIMIT, include_other_sources=True)) and all(
             text_behind_head(conn, dict(zip(("store_id", "session_id", "role", "content"), row))) is not None for row in conn.rows(
                 "SELECT store_id, session_id, role, content FROM messages INDEXED BY idx_msg_session_ts WHERE session_id = ? "
                 "AND timestamp >= ? AND timestamp < ? AND instr(content, '[Expand for details:')", (session, lo, hi)))
@@ -2212,6 +2220,8 @@ def _read_chat_text(conn, others, said_here, parts, window, now, family, enabled
     """Day by day: day texts or summaries, then the messages they do not cover. Outside the computer a text stands here only if
     all that is behind it is proven to be said in this chat; day texts are left to the summaries they are made of."""
     chat, calendar, summaries, known, shown, partly = others.chats[-1], window.calendar, {}, set(), set(), False
+    # The calls that open the chat stand here again when all of it was looked at.
+    calls = {key: chat.entry.pop(key) for key in [*chat.entry] if said_here and key.startswith("load_rest")}
     for rows in parts:
         covering, reads = list(dict.fromkeys(row[0] for row in rows)), []
         for day in sorted({row[7] for row in rows}, reverse=True):
@@ -2267,8 +2277,8 @@ def _read_chat_text(conn, others, said_here, parts, window, now, family, enabled
         chat.cut |= len(words) > _MESSAGE_CHARS
         chat.items.append((row[7], 1 if row[4] == "user" else 2, f"#{row[1]} {row[4]}: {' '.join(words[:_MESSAGE_CHARS].split())}"))
     chat.items.sort(key=lambda item: (item[0], item[1] > 0))
-    if partly:  # No call either that opens what is left out.
-        chat.entry = {key: value for key, value in chat.entry.items() if not key.startswith("load_rest")}
+    if not partly and not chat.left_out:
+        chat.entry.update(calls)
 
 
 def _text_cost(items):

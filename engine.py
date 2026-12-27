@@ -182,7 +182,7 @@ from .message_analysis import (
 from .fresh_tail import FreshTailBoundary, resolve_fresh_tail_boundary, tool_group_safe_end
 from .message_patterns import compile_message_patterns, matches_message_pattern
 from . import aux_session as _aux_session
-from .aux_session import _DELEGATE_SOURCE, AuxiliarySessionMixin, DelegateChildMixin, drain_live_child_stores
+from .aux_session import _CLEANUP_HELPER_PLATFORM, _DELEGATE_SOURCE, AuxiliarySessionMixin, DelegateChildMixin, drain_live_child_stores
 from .placeholder_ledger import PlaceholderLedgerMixin
 from .reconcile import _COMPACTION_COMMIT_PROOF_METADATA_PREFIX, ReconcileMixin, _PRESERVED_OBJECTIVE_CONTEXT_PREFIX
 from .reconcile import _HERMES_PRUNED_TOOL_PLACEHOLDER, _emission_identity, _strip_volatile_host_scaffolding
@@ -212,9 +212,11 @@ from .survival_fit import SurvivalFitMixin, _carries_survival_notice, _host_esti
 from .db_bootstrap import (
     refresh_legacy_conversation_ids,
     rotation_predecessor_metadata_key,
+    SESSION_BEGAN_SINCE_KEY,
     session_began_key,
     session_route_names_key,
     walk_rotation_predecessors,
+    writer_connection,
 )
 from .reset_state import ResetStateMixin
 from .bypass import BypassMixin
@@ -355,6 +357,8 @@ def _stamp_generated_model_only(messages, generated_rows, *, copy_rows: bool = F
 
 _ASSERTION_EXTRACTION_PROCESS_SLOT = threading.BoundedSemaphore(1)
 _EMBEDDING_SCHEMA_READY: set[tuple[Path, bool]] = set()
+# Where sessions began, by store and metadata key, until it can be written: the next agent of this process does it.
+_UNWRITTEN_BEGINNINGS: dict[str, dict[str, Any]] = {}
 _EMBEDDING_SCHEMA_LOCK = threading.Lock()
 
 _EMBEDDING_RETIRE_TIMEOUT_S = 2.0
@@ -7268,28 +7272,40 @@ class LCMEngine(
         """#3280: Hermes calls before a session's first turn, so this is when it can be seen that nothing was said in it yet: it
         begins in this conversation. A session that goes on from another one or copies it (a compaction, ``/branch``) takes that
         one's note. "" is a session with words from elsewhere: it was held in another conversation, too, or came with messages
-        that LCM-X doesn't have. No note: nobody can tell, or the session is older than these notes. Only ids are written, for an
-        ignored chat too: it can go on where it isn't ignored."""
+        that LCM-X doesn't have. No note: it is older than these notes, or nobody can tell. Only ids are written, for an ignored
+        chat too: it can go on where it isn't ignored. What can't be written in half a second waits for the next call."""
         try:
-            key = session_began_key(session_id)
-            began = self._store.read_metadata_json(key)
-            if began is None:
-                if not conversation_id.startswith("agent:"):
-                    return
-                with closing(sqlite3.connect(self._state_db_path().resolve().as_uri() + "?mode=ro", uri=True, timeout=1.0)) as host:
+            key, store = session_began_key(session_id), str(self._db_path)
+            unwritten = _UNWRITTEN_BEGINNINGS.setdefault(store, {})
+
+            def note(key):
+                return unwritten[key] if key in unwritten else self._store.read_metadata_json(key)
+            began = note(key)
+            # Two kinds of agents come without a conversation id: one that only compacts, as "cli", and the chats that the
+            # dashboard or `hermes serve` runs in its own process. What is said there is not said in the messenger.
+            away = not named and self._session_platform not in ("cli", _CLEANUP_HELPER_PLATFORM, *(began or conversation_id).split(":")[2:3])
+            if began and (away or named and began != conversation_id):
+                unwritten[key] = ""
+            elif began is None and (away or conversation_id.startswith("agent:")):
+                if note(SESSION_BEGAN_SINCE_KEY) is None:
+                    unwritten[SESSION_BEGAN_SINCE_KEY] = time.time()
+                with closing(sqlite3.connect(self._state_db_path().resolve().as_uri() + "?mode=ro", uri=True, timeout=0.4)) as host:
                     parent, config, said = host.execute(
                         "SELECT parent_session_id, model_config, EXISTS (SELECT 1 FROM messages WHERE session_id = sessions.id) "
                         "FROM sessions WHERE id = ?", (session_id,)).fetchone()
                 if parent and json.loads(config or "{}").get("_reset_from") != parent:  # /new names a parent and takes nothing over.
-                    began = self._store.read_metadata_json(session_began_key(parent))
+                    began = note(session_began_key(parent))
                 else:
                     parent, began = session_id, None if said else conversation_id
-                if began is None and self._store.connection.execute(
+                if began is not None or not self._store.connection.execute(
                         "SELECT 1 FROM messages WHERE session_id = ? AND conversation_id = ?", (parent, conversation_id)).fetchone():
-                    return
-            elif not named or began in ("", conversation_id):  # An agent that only compacts has no conversation id.
-                return
-            self._store.write_metadata_json([key], json.dumps(began if began == conversation_id else ""))
+                    unwritten[key] = began if began == conversation_id else ""
+            if notes := dict(unwritten):
+                with closing(writer_connection(store, timeout=0.5)) as conn, conn:
+                    conn.executemany("INSERT INTO metadata(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value "
+                                     "WHERE value <> '\"\"'", [(name, json.dumps(value)) for name, value in notes.items()])
+                for name in notes:
+                    unwritten.pop(name, None)
         except Exception:
             logger.debug("LCM could not note where session %s began", session_id, exc_info=True)
 

@@ -974,7 +974,7 @@ LCM_RECENT = {
         "At the computer other_chats brings the other local chats of the period, elsewhere the earlier sessions of this "
         "conversation, so this also answers in a new chat; "
         "other_chats_note says what is not in it. An empty day means none in the chats looked at. "
-        "Read a chat without content, or with cut content, with its load_rest. "
+        "Read a chat without content, or with cut content, with its load_rest if it has one. "
         "If the answer has `incomplete`, some days were not read: ask once more, or for fewer days. "
         "If it is cut off again, tell the person which days are missing."
     ),

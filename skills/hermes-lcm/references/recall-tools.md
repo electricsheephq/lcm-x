@@ -318,15 +318,17 @@ Outside the computer a session counts only if all of this is certain:
 - **It began in this conversation.** LCM-X writes that down when Hermes makes the session's first agent, before the first
   turn: at that moment Hermes' database has no message of the session yet. When something was said or stored plays no part,
   so a turn that was stopped, failed or ran for an hour costs nothing. A session that a compaction or `/branch` made from
-  another one takes over what is noted for that one. If LCM-X sees that a session is also held in another conversation, or
-  if it came with messages that LCM-X doesn't have (an old, an imported or a moved chat), it is noted as not from here.
+  another one takes over what is noted for that one. If LCM-X sees that a session is also held in another conversation or
+  in the dashboard's own process (`hermes serve`), or if it came with messages that LCM-X doesn't have (an old, an imported
+  or a moved chat), it is noted as not from here. If the store is busy, the next agent writes the note.
 - Every message LCM-X stored of it was said in this conversation.
 - LCM-X has no record that messages in it were taken over from another conversation.
 
 Sessions from before this version have no such note. They are left out, except the last finished session of the running chat.
 
 The summaries of a day count only if that holds for all messages behind them; otherwise the day's own messages stand there,
-and there is no `load_rest`, which would open what is left out. What is not certain is left out, and the note says so. This
+and there is no `load_rest`, which would open what is left out. There is none either if not everything of the period was
+looked at: more than 400 messages without a summary, or the time was over. What is not certain is left out, and the note says so. This
 also goes for the last finished session of the running chat: after a chat was handed over from the computer into a group and
 `/new` was sent there, the group no longer sees the summaries of the time at the computer. In the moved chat itself nothing
 changes. Ready day texts of other sessions are used only at the computer. The note ends with one fixed sentence on what the
@@ -372,9 +374,12 @@ Known limits:
     a message that an agent sent into the chat right after `/new`, a scheduled job's message that Hermes puts into the chat
     (`cron.mirror_delivery`), and in Telegram groups with `observe_unmentioned_group_messages` whatever was written before
     somebody addressed the agent;
-  - one of an API client that Hermes first hears of with the message itself (`/v1/chat/completions`), except the last finished one.
+  - one whose beginning LCM-X couldn't note: Hermes' database couldn't be read, or the gateway ended before a busy store could be
+    written. This also hides it as the last finished one;
+  - one of an API client that Hermes first hears of with the message itself (`/v1/chat/completions`), also as the last finished one.
 - If LCM-X is switched off while a chat that began here goes on in another conversation, and the chat then comes back, LCM-X
-  can't know it: those words count as said here.
+  can't know it: those words count as said here. The same goes for a message that another agent sends into such a chat while
+  it is resumed elsewhere (`/resume --all`), if it comes back before anybody wrote there.
 - One very long conversation can use up the half second before any of its text is read. The note says so.
 
 ## Exact evidence and computation
