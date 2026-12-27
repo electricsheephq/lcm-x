@@ -3667,15 +3667,19 @@ class ReconcileMixin:
         return payload is not None and "quoted_marks" not in payload
 
     def _grown_behind_a_quoted_mark(self, message) -> bool:
-        """In the old reading a text that quotes a mark is the file, whatever stands behind the quotation. The text is not the
-        stored row of its time when it is longer than each of them: Hermes joined new words to it."""
-        text = normalize_content_value(message.get("content")) or ""
-        if not _QUOTED_MARKS_AS_FILES.get() or message.get("role") != "user" or not has_embedded_externalized_placeholder(text):
+        """In the old reading a text that quotes a mark is the file, whatever stands behind the quotation. Read as itself it is
+        longer than each stored row of its time (a long one as its file has it) when Hermes joined new words to it."""
+        if not _QUOTED_MARKS_AS_FILES.get() or message.get("role") != "user" or not has_embedded_externalized_placeholder(
+                normalize_content_value(message.get("content")) or "") or (at := _clock(message)) is None:
             return False
-        text, at = self._generated_context_carrier_remainder(message) or text, _clock(message)
         rows = self._store.find_rows_by_observed_at(
-            str(self._conversation_id or ""), [str(self._session_id), *self._identity_anchor_chain()], [at]) if at is not None else ()
-        return bool(rows) and all(len(str(row.get("content") or "")) < len(text) for row in rows if row.get("role") == "user")
+            str(self._conversation_id or ""), [str(self._session_id), *self._identity_anchor_chain()], [at])
+        token = _QUOTED_MARKS_AS_FILES.set(False)
+        try:
+            held = [len(self._message_replay_identity(row, stored_row=True)[1]) for row in rows if row.get("role") == "user"]
+            return bool(held) and len(self._message_replay_identity(message)[1]) > max(held)
+        finally:
+            _QUOTED_MARKS_AS_FILES.reset(token)
 
     def _walk_durable_commit_proof(
         self, messages, allow_replaced_tail: Optional[list] = None, *, payload, provisional_owners=(),

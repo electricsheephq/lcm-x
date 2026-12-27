@@ -17,7 +17,7 @@ from hermes_lcm import escalation, host_uid_emit, message_content, reconcile
 from hermes_lcm.compaction import CompactionMixin
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
-from hermes_lcm.identity_anchor import IdentityAnchorMixin, _host_media_cut, _host_media_forms, _host_media_grown
+from hermes_lcm.identity_anchor import IdentityAnchorMixin, _host_media_cut, _host_media_forms, _host_media_grown, _host_media_uncut
 from hermes_lcm.reconcile import _PRESERVED_TODO_CONTEXT_PREFIX, _TODO_CLOSING_LINE
 from tests.test_host_uid_shadow import _state_db
 
@@ -607,6 +607,31 @@ def test_words_joined_to_a_picture_whose_caption_holds_an_open_item_are_stored(t
         assert len(stored(engine)) == 5
 
 
+NOTICE = "[Skills pruned during compression — reload before acting on these tasks]\nThe task list above crossed the boundary."
+
+
+@pytest.mark.parametrize("words", ["look", f"explain {_PRESERVED_TODO_CONTEXT_PREFIX}\n- [ ] Check the booking"], ids=["look", "an open item"])
+@pytest.mark.parametrize("gap", ["\n", "\n\n"], ids=["as a part", "behind the text"])
+@pytest.mark.parametrize("lines, one_row", {
+    "one item": (["- [>] 1. look at the lamp (in_progress)"], True),
+    "an item that quotes the closing line": ([f"- [>] 1. look at\n  {_TODO_CLOSING_LINE}\nin the log (in_progress)"], True),
+    "an item with a blank line": (["- [>] 1. look at the lamp\n\nand the door (in_progress)"], True),
+    "with the notice about skills": (["- [>] 1. look at the lamp (in_progress)", "", NOTICE], True),
+    "words behind the end": (["- [>] 1. look at the lamp (in_progress)", _TODO_CLOSING_LINE, "", "Cancel the booking"], False),
+    "two lists": (["- [ ] 1. a (pending)", _TODO_CLOSING_LINE, "", _PRESERVED_TODO_CONTEXT_PREFIX, "- [ ] 1. b (pending)"], False),
+}.values(), ids=["item", "closing line quoted", "blank line", "notice", "words behind", "two lists"])
+def test_the_lists_that_hermes_writes_behind_a_picture_message_and_no_others(tmp_path, words, gap, lines, one_row):
+    """``TodoStore.format_for_injection`` and ``close_todo_snapshot``: the notice stands in front of the closing line."""
+    listed = saved(words, 1) + gap + "\n".join([_PRESERVED_TODO_CONTEXT_PREFIX, *lines, *([] if lines[-1] == "Cancel the booking" else [_TODO_CLOSING_LINE])])
+    if words != "look":
+        assert _host_media_uncut(saved(words, 1), listed, False) is one_row
+        return
+    with opened(tmp_path) as engine:
+        turn(engine, OPENING, row(3, asked(words, 1)), ANSWER)
+        turn(engine, OPENING, row(3, listed), ANSWER, row(5, "and now?"))
+        assert (len(stored(engine)) == 5) is one_row and (one_row or any("Cancel" in text or "b (pending)" in text for text in stored(engine)))
+
+
 def test_two_long_pastes_that_name_different_models_stay_two(tmp_path):
     """Each paste begins like Hermes' note about a changed model, and that is the only difference."""
     def paste(model):
@@ -620,25 +645,33 @@ def test_two_long_pastes_that_name_different_models_stay_two(tmp_path):
         assert sum(text.startswith("[Externalized payload: ") for text in stored(engine)) == 2, held
 
 
-def test_words_joined_to_a_question_behind_an_older_proof_are_stored(tmp_path, monkeypatch, summaries):
-    """The last message of the older version's compaction quotes a mark; the turn failed and Hermes joined the next words."""
-    settings = {**SMALL, "fresh_tail_count": 3}
+@pytest.mark.parametrize("long", [False, True], ids=["short", "kept as a file"])
+def test_words_joined_to_a_question_behind_an_older_proof_are_stored(tmp_path, monkeypatch, summaries, long):
+    """The last message of the older version's compaction quotes a mark; the turn failed and Hermes joined the next words.
+    A question without new words is the stored one, a long one too: its row is only the mark of its file."""
+    settings = {**SMALL, "fresh_tail_count": 3, "context_threshold": 0.005}
     with _older(monkeypatch), opened(tmp_path, **settings) as engine:
         turn(engine, OPENING, row(3, asked("look", 1)), ANSWER)
-        quote = f"what is {stored(engine)[2]} there?"
+        quote = f"what is {stored(engine)[2]} there?" + " and here?" * (12_000 if long else 0)
         messages = turn(engine, OPENING, row(3, asked("look", 1)), ANSWER, *TALK, row(15, quote))
         engine.note_turn_complete()
         history = engine.compress(messages, current_tokens=engine.threshold_tokens + 1)
         assert engine._durable_commit_proof_payload() and "quoted_marks" not in engine._durable_commit_proof_payload()
-        assert history[-1]["content"].endswith(quote)
         before = stored(engine)
+        history[-1] = {**history[-1], "content": quote}  # as Hermes has it in its own database
+    for _start in range(2):
+        with opened(tmp_path, **settings) as engine:
+            turn(engine, history)
+            assert stored(engine) == before
     with opened(tmp_path, **settings) as engine:
         turn(engine, [*history[:-1], {**history[-1], "content": history[-1]["content"] + "\n\nCancel the booking"}])
         now = stored(engine)
-        assert sum("Cancel the booking" in text for text in now) == 1 and now[:len(before)] == before and len(now) == len(before) + 1
+        assert now[:len(before)] == before and len(now) == len(before) + 1
+        joined = engine._message_replay_identity(engine._store.get_session_messages("S", limit=1000)[-1], stored_row=True)[1]
+        assert joined.endswith("Cancel the booking")
     with opened(tmp_path, **settings) as engine:  # the words are not stored again at the next start
         turn(engine, [*history[:-1], {**history[-1], "content": history[-1]["content"] + "\n\nCancel the booking"}], row(16, "done", "assistant"))
-        assert sum("Cancel the booking" in text for text in stored(engine)) == 1
+        assert len(stored(engine)) == len(before) + 2
 
 
 def test_a_stopped_turn_behind_a_picture_with_what_a_memory_added_is_stored(tmp_path, monkeypatch):

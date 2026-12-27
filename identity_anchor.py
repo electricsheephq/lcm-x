@@ -193,16 +193,22 @@ def _host_media_cut(form):
 
 def _host_media_uncut(form, raw: str, joined: bool) -> bool:
     """The texts compared are without what counts as Hermes' task list. Where the heading of one stands in either of them, or
-    Hermes says that it joined messages, they must be equal before that cut too, but for a whole list of Hermes behind the
-    form: behind a quoted heading everything can count as the list, words of the person too."""
+    Hermes says that it joined messages, they must be equal before that cut too, but for one whole list of Hermes behind the
+    form: behind a quoted heading everything can count as the list, words of the person too. Hermes ends a list, its notice
+    about skills included, with one closing line (``close_todo_snapshot``). It stands behind a text after a blank line, and
+    as a part of its own after one line break."""
     from .reconcile import _PRESERVED_TODO_CONTEXT_PREFIX, _TODO_CLOSING_LINE
 
     form = normalize_content_value(form) or ""
     if not joined and _PRESERVED_TODO_CONTEXT_PREFIX not in form and _PRESERVED_TODO_CONTEXT_PREFIX not in raw:
         return True
-    behind = raw.strip()[len(form.strip()):]
-    return raw.strip().startswith(form.strip()) and (not behind or not joined and behind.startswith(
-        "\n" + _PRESERVED_TODO_CONTEXT_PREFIX + "\n") and behind.endswith("\n" + _TODO_CLOSING_LINE) and "\n\n" not in behind)
+    raw, form = raw.strip(), form.strip()
+    if not raw.startswith(form) or joined or raw == form:
+        return raw == form
+    lines = raw[len(form):].split("\n")
+    lines = lines[2 if lines[:2] == ["", ""] else 1:] if not lines[0] else []
+    return lines[:1] == [_PRESERVED_TODO_CONTEXT_PREFIX] and lines[-1] == _TODO_CLOSING_LINE and (
+        lines.count(_PRESERVED_TODO_CONTEXT_PREFIX) == lines.count(_TODO_CLOSING_LINE) == 1)
 
 
 def _host_media_grown(stored: str, shown: str, timestamp=None) -> bool:
