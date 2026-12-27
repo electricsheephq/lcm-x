@@ -8,7 +8,7 @@ from dataclasses import replace
 import pytest
 
 from hermes_lcm import engine as engine_module
-from hermes_lcm import escalation, leaf_prep, message_content, summary_input_clip, tokens
+from hermes_lcm import escalation, leaf_prep, message_content, prep_file, summary_input_clip, tokens
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.engine import LCMEngine, LeafPrepUnavailable, _serialize_leaf_input, restore_saved_media
@@ -28,6 +28,7 @@ from tests.test_787_slice1_background_leaf_prep import (
     _isolated,  # noqa: F401 (pytest fixture)
     _leaf_sources,
     _turn_end,
+    _use_up_the_calls,
 )
 
 IMAGE_BYTES = "xY4z" * 4_000
@@ -723,7 +724,7 @@ def test_held_worker_counts_cached_media_without_opening_files(worker_engine, mo
     assert reads and not prompts
     reads.clear()
     engine._config.leaf_chunk_tokens = 4_000
-    monkeypatch.setattr(escalation.SummarySpendGuard, "allows", lambda _: False)
+    _use_up_the_calls(engine)
     _turn_end(engine, view, tokens_now=50_000)
     assert leaf_prep._LEAF_PREP.counters["held_by_spend_guard"] == 1
     assert not reads and not prompts
@@ -1088,7 +1089,7 @@ def test_held_worker_reads_no_payload(worker_engine, monkeypatch):
     view, prompts = _worker_case(monkeypatch, {0: _picture("large landscape", IMAGE_BYTES)})
     view[1]["content"] = MEDIA_SHAPES["text_first"]
     reads = _record_payload_reads(monkeypatch)
-    monkeypatch.setattr(escalation.SummarySpendGuard, "allows", lambda _: False)
+    _use_up_the_calls(worker_engine)
     _turn_end(worker_engine, view[:4], tokens_now=50_000)  # no full chunk yet, so nothing is held
     assert leaf_prep._LEAF_PREP.counters["held_by_spend_guard"] == 0
     _turn_end(worker_engine, view, tokens_now=50_000)
@@ -1136,6 +1137,7 @@ def test_worker_remembers_sizes_without_changing_chunks(worker_engine, monkeypat
         results = []
         for worker in (warm, leaf_prep._LeafPrep()):
             monkeypatch.setattr(leaf_prep, "_LEAF_PREP", worker)
+            prep_file.clear(engine._store.db_path)  # the other worker's leaves
             _turn_end(engine, view[:1 + 3 * turns], tokens_now=37_000)
             prepared = leaf_prep.ready_chain(engine._store.db_path, "conv", _frontier(engine))
             results.append(([leaf.covered_store_ids for leaf in prepared], prompts[:]))

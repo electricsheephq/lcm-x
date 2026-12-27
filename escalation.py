@@ -17,6 +17,7 @@ import re
 import secrets
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Callable, Optional
@@ -126,6 +127,7 @@ class ForegroundEstimates:
 
     merge_wall = 0.0  # #3450: of the last merge before a leaf on a slow route
     merges_waiting: dict[str, int] | None = None  # #3450: per conversation, the passes a merge has left to leaves
+    route: tuple | None = None  # the store and the summary model that these times belong to (``kept_estimates``)
 
     def __init__(self):
         self.calls: dict[str, list[float]] = {}
@@ -146,6 +148,38 @@ class ForegroundEstimates:
         """max(5 s, p90 of the last finalize walls), at most 20 s."""
         return min(20.0, max(5.0, _p90(self.finalize, 0.0)))
 
+    def copy(self) -> ForegroundEstimates:
+        """The same numbers, which go their own way from here on."""
+        new = ForegroundEstimates()
+        vars(new).update(vars(self), calls=dict(self.calls), finalize=list(self.finalize), leaf_seconds_per_token={
+            route: list(rates) for route, rates in dict(self.leaf_seconds_per_token).items()})
+        if self.merges_waiting is not None:
+            new.merges_waiting = dict(self.merges_waiting)
+        return new
+
+
+# Hermes lets the agent of an idle chat go after an hour, and its next message gets a new engine. An engine that starts
+# without the pace of a slow model spends its first pass on a merge that can't finish; with an hour between the messages
+# that was every pass. So the process keeps the estimates of each chat, and its next engine goes on with them.
+_ESTIMATES_KEPT = 256
+_kept_estimates: OrderedDict[tuple, ForegroundEstimates] = OrderedDict()
+_kept_estimates_lock = threading.Lock()
+
+
+def kept_estimates(chat: str, route: tuple, own: ForegroundEstimates) -> ForegroundEstimates:
+    """The estimates of ``chat`` on ``route``: those that an engine left here, else the engine's ``own``. When those
+    belong to another chat already, this one starts with a copy; when they belong to another route, with nothing."""
+    with _kept_estimates_lock:
+        found = _kept_estimates.get((chat, route))
+        if found is None:
+            found = own if own.route is None else own.copy() if own.route == route else ForegroundEstimates()
+            found.route = route
+        _kept_estimates[chat, route] = found
+        _kept_estimates.move_to_end((chat, route))
+        while len(_kept_estimates) > _ESTIMATES_KEPT:
+            _kept_estimates.popitem(last=False)
+        return found
+
 
 class ForegroundBudget:
     """#605: one clock per foreground compress(), started at its entry.
@@ -156,6 +190,7 @@ class ForegroundBudget:
 
     catchup_open = catchup_ended = False
     summary_reply_rejected = False
+    as_shown = None  # #3774: ReconcileMixin._way_back() of this pass, when a row was not read as the host shows it
     first_leaf_owed = False  # #2955: merges ran first; the pass still has to store a leaf
 
     def __init__(self, *, soft: float, hard: float, configured_timeout: float, estimates: ForegroundEstimates,
@@ -504,6 +539,12 @@ class SummarySpendGuard:
                 return 0
             cutoff = current_time - self.window_seconds
             return max(0, self.max_calls - sum(1 for t in self._calls if t >= cutoff))
+
+    def free_at(self, calls: int = 1) -> float:
+        """#3439: when that many calls are free again if none is made until then."""
+        with self._lock:
+            leaving = len(self._calls) - self.max_calls + calls
+            return max(self._backoff_until, self._calls[leaving - 1] + self.window_seconds if leaving > 0 else 0.0)
 
     def clear(self) -> None:
         with self._lock:
@@ -1586,9 +1627,15 @@ _V5_L2_CONTRACT = _V4_L2_CONTRACT + (
 )
 
 
+def _parts_line(parts: int) -> str:
+    """Tell the model how many summaries a merge holds; without it some merges told only the first (#3982)."""
+    return (f"\nThe segment holds {parts} earlier summaries, oldest first, separated by ---. Cover every one of them."
+            if parts >= 2 else "")
+
+
 def _build_l1_prompt(text: str, token_budget: int, depth: int,
                      focus_topic: str = "", custom_instructions: str = "",
-                     prompt_version: int = 1, *, policy_context: str = "", prompt_scope: str = "") -> str:
+                     prompt_version: int = 1, *, policy_context: str = "", prompt_scope: str = "", parts: int = 0) -> str:
     """Level 1: preserve details."""
     if prompt_version == 2:
         return _build_l1_prompt_v2(
@@ -1637,12 +1684,12 @@ def _build_l1_prompt(text: str, token_budget: int, depth: int,
 {context_block}{custom_block}
 
 Target ~{token_budget} tokens."""
-    return _surround_stamped_text(text, policy + _SUMMARY_CONTENT_SEPARATOR, untrusted_focus_data)
+    return _surround_stamped_text(text, policy + _parts_line(parts) + _SUMMARY_CONTENT_SEPARATOR, untrusted_focus_data)
 
 
 def _build_l2_prompt(text: str, token_budget: int,
                      focus_topic: str = "", custom_instructions: str = "",
-                     prompt_version: int = 1, *, depth: int = 0, policy_context: str = "") -> str:
+                     prompt_version: int = 1, *, depth: int = 0, policy_context: str = "", parts: int = 0) -> str:
     """Level 2: aggressive bullet points."""
     if prompt_version == 2:
         return _build_l2_prompt_v2(
@@ -1669,7 +1716,7 @@ Keep only: decisions made, files changed, errors hit, current state.
 {merge_rules}Drop all reasoning, alternatives considered, and process detail.
 {contract}End with: "Expand for details about: <what was compressed>"
 {context_block}{custom_block}"""
-    return _surround_stamped_text(text, policy + _SUMMARY_CONTENT_SEPARATOR, untrusted_focus_data)
+    return _surround_stamped_text(text, policy + _parts_line(parts) + _SUMMARY_CONTENT_SEPARATOR, untrusted_focus_data)
 
 
 @lru_cache(maxsize=256)
@@ -1826,6 +1873,7 @@ def summarize_with_escalation(
     one_try: bool = False,
     attempt_outcomes: list | None = None,
     accept_tokens: int = 0,
+    parts: int = 0,
 ) -> tuple[str, int]:
     """Run 3-level escalation. Returns (summary, level_used).
 
@@ -1852,6 +1900,7 @@ def summarize_with_escalation(
     size, unless it is the source word for word. An echo with the closing line a summary needs is accepted.
     Without it the prompts of a rollup name at most half of ``source_tokens`` (#3778). The output limits follow
     ``token_budget`` alone, so asking for less never cuts a reply sooner.
+    ``parts`` is the number of summaries a merge holds (0: no merge). Prompt version 2 doesn't name it.
     """
     verbatim_small_source = verbatim_small_source and not one_try
     prompt_text = text
@@ -1865,7 +1914,7 @@ def summarize_with_escalation(
     whole_if_not_shorter = verbatim_small_source and count_tokens(text) <= 2 * l3_truncate_tokens
     if prompt_version in (4, 5) and prompt_scope == "repair":
         prompt_version = 1
-    context_kwargs = {"policy_context": policy_context} if policy_context else {}
+    context_kwargs = {**({"policy_context": policy_context} if policy_context else {}), **({"parts": parts} if parts else {})}
     rollup_kwargs = {"prompt_scope": "rollup"} if prompt_version in (4, 5) and prompt_scope == "rollup" else {}
     asked = _asked_summary_tokens(token_budget, source_tokens, route_key_prefix, accept_tokens)
 
