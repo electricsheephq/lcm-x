@@ -507,6 +507,14 @@ def test_one_note_per_session_and_none_on_a_turn(chats, monkeypatch):
     assert len(writes) == 1 and _began(chats) == {"own": GROUP}
 
 
+def test_a_session_of_the_dashboard_is_noted_once(chats, monkeypatch):
+    writes, connect = [], engine.writer_connection
+    monkeypatch.setattr(engine, "writer_connection", lambda *args, **more: (writes.append(args), connect(*args, **more))[1])
+    for _ in range(3):
+        _bind(chats, "own", platform="desktop")
+    assert len(writes) == 1 and _began(chats) == {"own": ""}
+
+
 def test_only_a_note_of_this_very_conversation_counts(chats):
     _begin(chats, dict(platform="cli"), "no key")
     _begin(chats, HERE, "own")
