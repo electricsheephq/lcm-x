@@ -269,6 +269,11 @@ Use when a question needs multiple named facets, exact operands, conflict handli
 
 Use after bounded baseline refs exist. It validates/hydrates exact refs, keeps occurrence and observation time distinct, deduplicates, and may return a canonical computation trace. It returns evidence, not final prose. Open-cardinality stays partial unless coverage is product-verifiable.
 
+If a message begins with LCM-X's own summary, this tool, `lcm_compile_evidence` and `lcm_compute` take evidence only from
+the person's words behind it. A quote from the summary is refused with `quote_is_from_lcm_x_summary_not_from_the_person`:
+quote the person's words, or look for the original message. A message that is only a summary, or a proven copy, is missing for
+these tools (`missing_source_row`). One stored as a file with a summary in front gives no evidence from its stub.
+
 ### `lcm_compute`
 
 Use only over exact cited evidence validated by the compiler for supported date intervals/filters, distinct counts, compatible-unit sums, directed or absolute differences, ordering, and latest-state selection. Invalid spans, mixed units, ambiguity, or unsupported closure fail closed.
