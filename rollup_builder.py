@@ -732,14 +732,14 @@ def day_text_messages(connection, config, scope, day, rollup_id, mark, calendar,
     return held(sources)
 
 
-def _own_day_text(dag, config, scope, sources, hermes_home, limit, less=0):
+def _own_day_text(dag, config, scope, sources, hermes_home, limit, short=False):
     """The day's input with its own messages in place of each summary that also holds others.
 
     They read as in the input of a first-level summary. A tool call whose result came on another day is kept.
     Such a summary is left out if its messages can't be read or don't fit beside the rest into ``limit`` tokens. If the
-    day has nothing else, they are cut to it. ``less``: 1 gives only the beginning of what tools returned, 2 also cuts the
-    messages of all such summaries to equal shares of the room. Also returns the summaries that stand in the input uncut
-    (``lcm_recent`` names the messages of the others), and the day's own text, oldest first: None if it isn't complete.
+    day has nothing else, they are cut to it. ``short`` gives only the beginning of what tools returned. Also returns the
+    summaries that stand in the input uncut (``lcm_recent`` names the messages of the others), and the day's own text,
+    oldest first: None if it isn't complete.
 
     With ``event_time_dates`` off nothing would name them. Then there is no input if anything doesn't fit, and the
     messages behind the whole summaries count, too.
@@ -775,8 +775,7 @@ def _own_day_text(dag, config, scope, sources, hermes_home, limit, less=0):
         return not end or bool(content[end:].strip())
 
     parts = {node: f"[Summary node {node}]\n{header}\n{body}" for node, header, body, own in sources if not own}
-    held, whole, room = set(parts), not less, limit - count_tokens("\n\n".join(parts.values()))
-    left = sum(bool(own) for *_, own in sources)
+    held, whole, room = set(parts), not short, limit - count_tokens("\n\n".join(parts.values()))
     if not config.event_time_dates:
         sizes = [size for size, in _read_first(dag, lambda connection: connection.execute(
             "SELECT source_token_count FROM summary_nodes WHERE node_id IN (SELECT value FROM json_each(?))",
@@ -803,34 +802,33 @@ def _own_day_text(dag, config, scope, sources, hermes_home, limit, less=0):
                     saved[id(message)] = None  # The saved file is gone: its placeholder stays.
             whole = whole and None not in saved.values() and not any(
                 str(message.get("content")).startswith("[Externalized payload: kind=") for message in messages)
-            if less:
+            if short:
                 messages = [{**message, "content": f"{text[:_TOOL_CHARACTERS]} ...[truncated]"} if message.get("role") == "tool"
                             and isinstance(text := message.get("content"), str) and len(text) > _TOOL_CHARACTERS
                             and not text.lstrip().startswith("[Externalized") else message for message in messages]
             serialize = partial(_serialize_leaf_input, config=config, hermes_home=hermes_home, session_id=owner,
-                                externalize_write=False, saved_tool_payloads=saved)
-            budget = fit = max(1, room // left) if less == 2 else limit
-            left -= 1
+                                externalize_write=False, saved_tool_payloads=saved, budget_tokens=limit)
             try:
-                body, clipped = serialize(messages, budget_tokens=budget)
+                body, clipped = serialize(messages)
             except LeafPrepUnavailable:  # A long tool result without its saved file.
                 whole = False
                 if not config.event_time_dates:
                     parts[node] = f"[Summary node {node}]\n{header}\n{body}"
                 continue
             top = f"[Summary node {node}]\n{header.partition('; whole ')[0]}\n"
-            heading = count_tokens(top + "\n\n") if less == 2 else 0
+            heading = count_tokens(top + "\n\n") if limit < config.leaf_chunk_tokens else 0  # Counts in the smallest request.
             size = count_tokens(body) + heading
             if not config.event_time_dates and (clipped or size > room):
                 return "", set(), None
-            while (less == 2 or not parts) and size > fit and len(messages) > 1:
-                if budget > fit // 2:  # The cut leaves 3,000 characters of each message.
+            budget = limit
+            while not parts and size > limit and len(messages) > 1:
+                if budget > limit // 2:  # The cut leaves 3,000 characters of each message.
                     budget = budget * 3 // 4
                 else:  # Every second pair goes, so that both sides stay.
                     messages = [m for n, m in enumerate(messages) if n % 4 < 2] if len(messages) > 2 else messages[:1]
                 clipped = True
                 size = count_tokens(body := serialize(messages, budget_tokens=budget)[0]) + heading
-            if parts and (size > room or clipped and less < 2):
+            if parts and (clipped or size > room):
                 whole = False
                 continue
             room -= size
@@ -956,8 +954,8 @@ def build_day(
 
         summary = None
         if any(own for *_, own in first_sources):
-            def own_input(sources, limit=config.leaf_chunk_tokens, less=0):
-                return _own_day_text(dag, config, scope, sources, hermes_home or str(Path(dag.db_path).parent), limit, less)
+            def own_input(sources, limit=config.leaf_chunk_tokens, short=False):
+                return _own_day_text(dag, config, scope, sources, hermes_home or str(Path(dag.db_path).parent), limit, short)
 
             whole = [source for source in first_sources if not source[3]]
             alone, held, _ = own_input(whole) if config.event_time_dates else (text, source_ids, None)
@@ -965,25 +963,35 @@ def build_day(
                 wide = config.leaf_chunk_tokens * (2 if config.event_time_dates else 1)
                 text, held, own_text = own_input(first_sources, wide)
                 if config.event_time_dates and len(held) < len(first_sources):
-                    text, held, own_text = own_input(first_sources, wide, 1)
+                    text, held, own_text = own_input(first_sources, wide, True)
             except Exception:
                 logger.warning("LCM rollup day %s: own messages not readable, using its summaries", day, exc_info=True)
                 text = alone
             if not config.event_time_dates and not 0 < count_tokens(text) <= config.leaf_chunk_tokens:
                 text = alone
-            # A model with a small window refuses the wide request; then the same day in the size of a first-level one.
-            for last in (count_tokens(text) <= config.leaf_chunk_tokens, True) if text != alone else ():
-                try:
-                    summary, token_count = summarize_day(text, own_text=own_text, one_try=True)
-                    break
-                except escalation.LargeSummaryInputRejected as exc:  # Whatever else is raised ends the build.
-                    logger.info("LCM rollup day %s: no text from its own messages (%s), using less of them", day, exc)
+            if text != alone:
+                # A model with a small window refuses a wide request; then each shared summary's messages get a small one first.
+                for apart in (False, True) if count_tokens(text) > config.leaf_chunk_tokens else (False,):
+                    try:
+                        if apart:
+                            told, held = [], set()
+                            for node, header, body, own in first_sources:
+                                uncut = {node}
+                                if own:
+                                    body, uncut, _ = own_input([(node, header, body, own)], short=True)
+                                    body = body and summarize_day(body, one_try=True)[0]
+                                told += [(node, header.partition("; whole ")[0], body, [])] if body else []
+                                held |= uncut
+                            text, *_ = own_input(told)
+                        summary, token_count = summarize_day(text, own_text=own_text, one_try=True)
+                        break
+                    except escalation.LargeSummaryInputRejected as exc:  # Whatever else is raised ends the build.
+                        logger.info("LCM rollup day %s: no text from its own messages (%s), using less of them", day, exc)
+                else:
                     text = alone
                     if config.event_time_dates:
-                        limit = min(_CUT_DAY_TOKENS if last else config.leaf_chunk_tokens, config.leaf_chunk_tokens)
-                        text, held, own_text = own_input(whole or first_sources if last else first_sources, limit - count_tokens(heading), 2)
-                    if last:
-                        break
+                        text, held, _ = own_input(
+                            whole or first_sources, min(_CUT_DAY_TOKENS, config.leaf_chunk_tokens) - count_tokens(heading), True)
             if not text:
                 store.defer_incomplete(token, f"incomplete: own messages of {day} not readable")
                 return None

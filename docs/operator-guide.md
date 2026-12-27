@@ -1333,19 +1333,19 @@ still do not fit, or can't be read, is left out, the newest summary first. If th
 are cut to that length: long ones first, then every second pair is left out until they fit.
 
 If the first available model brings no usable answer, for example because its window is smaller, LCM-X asks again in the
-same build. A request that was longer than `LCM_LEAF_CHUNK_TOKENS` goes out once more in that size: with the short tool
-output, and the messages of each such summary cut to an equal share of the room. If that fails, too, LCM-X asks from the
-day's whole summaries, or, if it has none, from so many of its messages as have at most 4,000 tokens with their
-headings; only this last request goes to the fallback models as well. While the first model is paused after failures, the
-next one gets the requests with the messages.
+same build. After a request that was longer than `LCM_LEAF_CHUNK_TOKENS`, the day's messages in each such summary get a
+request of their own, no longer than that, and the day is then made of these answers and its whole summaries. If that
+fails, too, LCM-X asks from the day's whole summaries alone, or, if it has none, from so many of its messages as have at
+most 4,000 tokens with their headings; only this last request goes to the fallback models as well. While the first model
+is paused after failures, the next one gets the requests with the messages.
 
 `lcm_recent` names the messages that a text lacks beside it, also those that were cut. The texts of its week and month are
 made of the texts of days, so they lack them, too.
 
 A message that was stored after its day stands beside the text as well; it makes no text stale. A text that holds a
 message of another day, because an older release wrote it or a sending time was filled in later, is written anew with
-its week and month once `lcm_recent` is asked for that day. This takes one to four requests for the day and one or two
-each for the week and the month. An older release marks no text that shares a summary with another day, so such a text
+its week and month once `lcm_recent` is asked for that day. This takes one to three requests for the day, with a
+small window one more for each night, and one or two each for the week and the month. An older release marks no text that shares a summary with another day, so such a text
 is written anew once, too. A chat whose summaries cross every midnight loses the texts of its months for a while that way:
 30 such days took 15 passes of the background worker and 30 requests, and until then the answer for the month held 10 of
 the 30 days and named the others in `more_days`.

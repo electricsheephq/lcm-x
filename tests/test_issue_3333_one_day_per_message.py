@@ -1,6 +1,7 @@
 """Each message counts for one day, whoever asks (#3333): builder, reader, empty days and both ways to late messages."""
 
 import json
+import re
 from datetime import timedelta
 
 import pytest
@@ -706,24 +707,30 @@ def test_what_tools_returned_gives_way_first(world):
     assert all(words in request for words in ("The answer to one.", "The answer to two.")) and request.count("word " * 440) == 4
 
 
-def test_a_model_with_a_small_window_gets_the_day_in_the_size_of_a_first_level_summary(world, monkeypatch):
-    both_nights(world, words=4000)
-    world.engine._config.leaf_chunk_tokens = 6000
-
+def small_window(world, tokens, refuse=()):
+    """A model that refuses longer requests, and those with one of these words; else it tells the answers it was given."""
     def model(text, **kwargs):
         world.requests.append(text)
-        if rollup_builder.count_tokens(text) > 6500:
+        if rollup_builder.count_tokens(text) > tokens or any(word in text for word in refuse):
             raise LargeSummaryInputRejected("context length exceeded")
-        return "Some notes.", 2
+        return " ".join(["Notes.", *re.findall(r"The (?:answer to \w+|noon)\.", text)]), 5
 
     world.model = model
+
+
+def test_a_model_with_a_small_window_gets_each_night_in_a_request_of_its_own(world):
+    """Cut to one request, the middle of each long answer would be missing in the day, its week and its month."""
+    both_nights(world, words=4000)
+    world.engine._config.leaf_chunk_tokens = 6000
+    small_window(world, 6500)
     world.build(TUESDAY)
-    wide, second = world.requests
-    assert rollup_builder.count_tokens(wide) > 6500 and 4000 < rollup_builder.count_tokens(second) <= 6000
-    assert all(words in second for words in ("The noon.", "What about one?", "What about two?", "[truncated]"))
+    wide, *nights, day = world.requests
+    assert rollup_builder.count_tokens(wide) > 6500 and [text.count("The answer to") for text in nights] == [1, 1]
+    assert rollup_builder.count_tokens(day) < 1000 and "Other day." not in "".join(world.requests)
     tuesday, = world.parts(TUESDAY)
-    assert "Some notes." in tuesday["content"] and tuesday["uncovered"]["count"] == 4  # The cut ones stand beside it, too.
-    # A time that is filled in later for one of them makes the text wrong.
+    assert all(words in tuesday["content"] for words in ("The noon.", "The answer to one.", "The answer to two."))
+    assert "uncovered" not in tuesday
+    # A time that is filled in later for one of its messages makes the text wrong.
     question, = world.engine._dag.connection.execute("SELECT store_id FROM messages WHERE content = 'What about two?'").fetchone()
     asked = []
     world.engine._schedule_rollup_maintenance = lambda scope, seed=(): asked.append(seed)
@@ -731,7 +738,28 @@ def test_a_model_with_a_small_window_gets_the_day_in_the_size_of_a_first_level_s
     assert asked == []
     with world.engine._store.connection as conn:
         conn.execute("UPDATE messages SET observed_at = ? WHERE store_id = ?", (SENT.timestamp(), question))
-    assert "Some notes." not in world.day(TUESDAY) and asked == [(("day", "2026-07-07"),)]
+    assert "Notes." not in world.day(TUESDAY) and asked == [(("day", "2026-07-07"),)]
+
+
+def test_what_is_cut_in_the_request_of_a_night_stands_beside_the_text(world):
+    both_nights(world, words=7000)
+    world.engine._config.leaf_chunk_tokens = 6000
+    small_window(world, 6500)
+    world.build(TUESDAY)
+    assert len(world.requests) == 4 and all(rollup_builder.count_tokens(text) <= 6200 for text in world.requests[1:])
+    # The long answer is cut a little more, not left out because of a few tokens.
+    assert all("What about" in text and text.count("word") > 2000 for text in world.requests[1:3])
+    tuesday, = world.parts(TUESDAY)
+    assert "The noon." in tuesday["content"] and "The answer to" not in tuesday["content"] and tuesday["uncovered"]["count"] == 4
+
+
+def test_a_night_that_is_refused_too_stands_beside_the_text(world):
+    both_nights(world, words=4000)
+    world.engine._config.leaf_chunk_tokens = 6000
+    small_window(world, 6500, refuse=["What about one?"])
+    world.build(TUESDAY)
+    tuesday, = world.parts(TUESDAY)
+    assert "The noon." in tuesday["content"] and "The answer to" not in tuesday["content"] and tuesday["uncovered"]["count"] == 4
 
 
 def test_the_headings_count_for_the_size_of_the_second_request(world):
