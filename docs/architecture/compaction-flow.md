@@ -112,12 +112,14 @@ be cut too.
 The worker counts a saved result by its placeholder, so one of its chunks can hold
 many more of them than a chunk of the turn. Beyond the eighth, their previews take
 the room that messages leave free in the chunk, and the chunk ends where both are
-used up (`chunk_end` in `leaf_prep.py`). It doesn't end below twice the summary asked
-for, because a summary must be shorter than its source, and it never splits a tool
-group. Where the previews still don't fit, they share the room equally and each keeps
-its start and its end (`share_previews`). Below about 100 characters each, the oldest
-get none: 100 calls in one message at a chunk of 8,000 tokens. A try after a refused
-one keeps to the eighth.
+used up (`chunk_end` in `leaf_prep.py`). It ends early only at a boundary with at
+least twice the summary asked for in front of it, because a summary must be shorter
+than its source. Without such a boundary it ends where it would without previews.
+Previews that don't fit share the room equally, and each keeps its start and its end
+(`share_previews`), down to about 100 characters. If even that doesn't fit, the oldest
+get none, for example with 100 calls in one message at a chunk of 8,000 tokens. A try
+after a refused one keeps to the eighth, so it can lose some too. The room is planned
+from the sizes of the messages: labels and call wrappers come on top.
 
 When both `LCM_BACKGROUND_LEAF_PREP_ENABLED` and
 `LCM_BACKGROUND_MERGE_PREP_ENABLED` are on, turn ends that already enqueue a

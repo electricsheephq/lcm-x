@@ -1356,6 +1356,7 @@ class _LeafPrep:
             except LeafPrepUnavailable:
                 unavailable = index
                 self._saved_sizes.pop(saved_key(index), None)
+                self._preview_sizes.pop(saved_key(index), None)
 
         def cached_size(index: int) -> int:
             return count_message_tokens(messages[index]) + self._saved_sizes.get(saved_key(index), 0)
@@ -1399,6 +1400,9 @@ class _LeafPrep:
                 return base
             return cost(messages[index], stamp_key=index, base_tokens=base)
 
+        def boundary(end: int) -> bool:
+            return unit_end(end) and rows[end - 1]["store_id"] not in joined_behind
+
         def chunk_end(measure) -> int:
             minimum = limit = chunk_tokens
             if stored_charges is not None:
@@ -1409,33 +1413,29 @@ class _LeafPrep:
                     context_cap = int(job.context_length * 0.4) if job.context_length >= 50_000 else None
                     limit = stamped_static_leaf_ceiling(config, context_cap, focus_topic=job.focus_topic)
             # #1409: previews over an eighth of the input take the room of messages, so it grows no larger than for a chunk
-            # of text. The chunk ends sooner for that, but not below twice the summary we ask for: that must be shorter.
+            # of text. The chunk then ends at the last boundary before that, or the first one after it, with twice the
+            # summary we ask for in front, which must be shorter. Without such a boundary it ends as if there were none.
             least = 2 * max(config.l3_truncate_tokens, _leaf_target_tokens_for(config, minimum))
-            used, over, full, end, sums = 0, -(config.leaf_chunk_tokens // 8), False, position, [0]
+            used, over, good, end, sums = 0, -(config.leaf_chunk_tokens // 8), position, position, [0]
             while end < len(messages):
                 used += measure(end)
                 over += preview_size(end)
-                full = over > 0 and used + over > min(chunk_tokens, config.leaf_chunk_tokens) and sums[-1] >= least
+                full = over > 0 and used + over > min(chunk_tokens, config.leaf_chunk_tokens)
+                if least <= used <= limit and not (full and good > position) and boundary(end + 1):
+                    good = end + 1
+                if full and good > position:
+                    return good
                 sums.append(used)
-                if full or used > limit and end > position:
+                if used > limit and end > position:
                     break
                 end += 1
                 if used >= limit:
                     break
-            if used < minimum and not full:
+            if used < minimum:
                 return position  # never a partial chunk: the next turn brings more rows
-
-            def used_to(at):
-                return sums[min(at - position, len(sums) - 1)]
-
             safe_end = position + tool_group_safe_end(messages[position:], end - position)
-            if full and used_to(safe_end) < least:  # a group of many calls: with the few rows before it
-                group_end = safe_end + tool_group_safe_end(messages[safe_end:], 1)
-                if sum(map(measure, range(position, group_end))) <= limit:
-                    safe_end = group_end
-            whole = next((at for at in range(safe_end, position, -1)
-                          if unit_end(at) and rows[at - 1]["store_id"] not in joined_behind), position)
-            if used_to(whole) >= (least if full else minimum / 2):  # not a call for a few words
+            whole = next((at for at in range(safe_end, position, -1) if boundary(at)), position)
+            if 2 * sums[min(whole - position, len(sums) - 1)] >= minimum:  # not a call for a few words
                 return whole
             return leaf_host_unit_end(position, safe_end, len(rows), unit_end) or position
 
