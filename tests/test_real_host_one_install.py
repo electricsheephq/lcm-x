@@ -59,18 +59,10 @@ KNOWN = {  # step: what is known about it, how the fault looks, what the log say
                          hit.get("event_time") for hit in _plumber(week) if hit.get("session_id") == life.SIDE),
                      lambda week: f"days of the plumber: {_plumber_days(week)}, "
                                   f"sent at: {[hit.get('event_time') for hit in _plumber(week)]}"),
-    "decision_new_before_old": ("#3951: the search prefers the chat that was closed last here, so an old decision in it stands "
-                                "above the newer one from another chat; both are shown, each with its day",
-                                lambda week: decision_new_value(week) and not decision_new_before_old(week) and decision_dates(week),
-                                lambda week: "places of the decision: " + ", ".join(
-                                    f"{which} {_place(week['last']['answers']['decision'], said)}"
-                                    for which, said in (("new", life.NEW), ("old", life.OLD)))),
 }
-# May only go down. It rose from 1 to 3 when the two steps for a branched chat came in, and to 4 with the step for the order of
-# two decisions: these were new steps for faults that were there before, not new faults. It fell to 3 when the search by meaning
-# began to answer from the part of its index that is ready (#1956). The order of the decisions has no simple repair: with "the
-# newer one first", a later message that only mentions the old value stands above the correction.
-MOST_KNOWN = 3
+# May only go down. It fell to 3 when search by meaning began to use the ready part of its index (#1956),
+# and to 2 when the preceding chat stopped getting the running chat's search bonus (#3951).
+MOST_KNOWN = 2
 
 
 class Week(dict[str, Any]):
@@ -436,17 +428,17 @@ def test_talk_of_the_branch_in_another_chat_is_seen() -> None:
         assert not right(*wrong)
 
 
-def test_the_order_of_two_decisions_is_known_only_with_both_and_their_days() -> None:
-    """Without a Hermes: a lost newer decision, or one under a wrong day, is not the known fault."""
+def test_the_order_of_two_decisions() -> None:
+    """Without a Hermes: the two decisions have separate checks for rank and dates."""
     def week(*said: tuple[str, str]) -> dict[str, Any]:
         return {"last": {"answers": {"decision": {"hits": [{"snippet": text, "event_time": day} for text, day in said]}}}}
 
-    old, new, step = (life.OLD, "2026-11-10T09:00:00Z"), (life.NEW, "2026-11-13T09:00:00Z"), decision_new_before_old
-    fault = KNOWN[step.__name__][1]
-    assert step(week(new, old)) and not fault(week(new, old))
-    assert not step(week(old, new)) and fault(week(old, new))
-    for wrong in (week(old), week((life.OLD, new[1]), new), week(old, (life.NEW, old[1]))):
-        assert not step(wrong) and not fault(wrong)
+    old, new = (life.OLD, "2026-11-10T09:00:00Z"), (life.NEW, "2026-11-13T09:00:00Z")
+    assert decision_new_before_old(week(new, old)) and decision_dates(week(new, old))
+    assert not decision_new_before_old(week(old, new)) and decision_dates(week(old, new))
+    assert not decision_new_before_old(week(old))
+    for wrong in (week((life.OLD, new[1]), new), week(old, (life.NEW, old[1]))):
+        assert not decision_dates(wrong)
 
 
 def test_a_changed_store_a_lock_and_a_missing_day_are_told_apart() -> None:
@@ -478,7 +470,7 @@ def test_a_changed_store_a_lock_and_a_missing_day_are_told_apart() -> None:
 
     said = [{"snippet": text, "event_time": day} for text, day in ((life.OLD, "2026-11-10"), (life.NEW, "2026-11-13"))]
     days = Week(last={"answers": {"decision": {"hits": said}}, "compactions": []})
-    with pytest.raises(pytest.xfail.Exception, match="places of the decision: new 1, old 0"):
+    with pytest.raises(AssertionError, match="^decision_new_before_old:"):
         test_step(days, decision_new_before_old)
 
 

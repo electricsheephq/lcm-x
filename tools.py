@@ -5738,8 +5738,8 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
 
     Fuses three arms over the whole local database — FTS raw messages, embedded
     summary KNN, and verbatim chunk KNN — with RRF, then applies a soft
-    scope/recency prior and (optionally) a cross-encoder rerank. The current
-    conversation is a ranking boost by default; explicit session exclusions are
+    scope/recency prior and (optionally) a cross-encoder rerank. The running chat
+    and its compression predecessors get a ranking boost; session exclusions are
     hard filters applied before fusion, as are optional time bounds.
     """
     timing = _RecallTiming()
@@ -6352,9 +6352,20 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     fts_arm_index = arm_order.index("fts") if "fts" in arm_order else None
     now = time.time()
     scope_session_ids = set(_recent._recent_conversation_scope_session_ids(engine))
+    current_session = str(engine.current_session_id or "")
+    bonus_session_ids = {current_session}
+    if current_session:
+        try:
+            sessions, complete = _recent._snapshot_raw_sessions(engine._store.connection, [current_session], engine)
+            if complete:
+                bonus_session_ids.update(sessions)
+        except Exception:
+            logger.debug("LCM recall compression predecessor read failed", exc_info=True)
     try:  # #1931: the current session's delegated subagents share its scope boost (only child hits need it)
         if any(entry.get("hit", {}).get("source") == _SUBAGENT_SOURCE for entry in ordered):
-            scope_session_ids.update(engine._store.session_lineage_descendants(str(engine.current_session_id or "")))
+            descendants = engine._store.session_lineage_descendants(current_session)
+            scope_session_ids.update(descendants)
+            bonus_session_ids.update(descendants)
     except Exception as exc:
         logger.debug("LCM subagent scope read failed: %s", exc)
     fused = ordered
@@ -6365,7 +6376,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
 
     def _placed(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
         entries = apply_prior(
-            entries, scope_session_ids, now, scope_bias,
+            entries, bonus_session_ids, now, scope_bias,
             recency_floor=kwargs.get("recency_floor", getattr(engine._config, "recall_recency_floor", 0.5)),
         )
         return window_rows_last(window_rows_last(entries, window), own)

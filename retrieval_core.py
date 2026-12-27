@@ -1077,9 +1077,8 @@ def apply_prior(
     """
     # -- Scope-prior + recency rescoring. Applied BEFORE the rerank window is
     #    selected so an item the prior lifts into the true top-N is the one
-    #    actually reranked (RERANK-1). Boost eligibility spans the whole
-    #    conversation-scope session set, not a single session-id equality, so a
-    #    mid-conversation session rotation keeps the boost (SCOPE-1). --
+    #    actually reranked (RERANK-1). The caller includes the running chat's
+    #    compression predecessors so a session rotation keeps the boost (SCOPE-1). --
     ordered = [dict(entry) for entry in entries]
     for entry in ordered:
         hit = entry["hit"]
