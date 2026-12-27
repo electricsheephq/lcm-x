@@ -838,6 +838,23 @@ def test_the_last_finished_session_shows_no_such_text_on_an_empty_day_either(tmp
     _never(chats, "PRIVATE", periods=(f"date:{(NOON - timedelta(days=4)).date()}", f"date:{late.date()}", "7d"))
 
 
+@pytest.mark.parametrize("app,shown", [("api_server", True), ("telegram", False)])
+def test_a_client_of_the_api_keeps_its_last_finished_session_without_a_note(tmp_path, app, shown):
+    """/v1/chat/completions: Hermes hears of the session with its first message, so no note is made. As before this change."""
+    chats = Chats(tmp_path, temporal_rollups_enabled=False)
+    _begin(chats, DIRECT, "dm")
+    chats.engine._store.connection.execute("UPDATE metadata SET value = '1' WHERE key = 'session_began_since'")  # Notes for long.
+    chats.engine._store.connection.commit()
+    place = _place(app)
+    chats.start("first", **place)
+    chats.say("first", "ownword", "good", at=NOON, **place)
+    chats.engine._store.connection.execute("DELETE FROM metadata WHERE key = 'session_began:first'")
+    chats.engine._store.connection.commit()
+    chats.engine.on_session_end("first", [])
+    chats.start("second", **place)
+    assert ("ownword" in json.dumps(chats.ask())) is shown
+
+
 def test_the_running_chat_keeps_a_summary_of_words_from_elsewhere(tmp_path):
     """Hermes has loaded it there anyway."""
     chats = Chats(tmp_path, temporal_rollups_enabled=False)

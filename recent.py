@@ -2000,11 +2000,12 @@ def _said_here(conn, engine):
                 "SELECT (SELECT json_extract(value, '$') FROM metadata WHERE key = ?), EXISTS (SELECT 1 FROM metadata WHERE key IN (?, ?)), "
                 "(SELECT count(*) FROM messages WHERE session_id = ?) > (SELECT count(*) FROM messages WHERE conversation_id = ? AND session_id = ?)",
                 (session_began_key(session), reowned_session_rows_key(session), session_route_names_key(session), session, key, session)).fetchone()
-            # Older than the notes: it, or one that it goes on from by a compaction, was stored before the first of them.
-            old = old and began is None and conn.execute(
+            # Older than the notes: it, or one that it goes on from by a compaction, was stored before the first of them. A client of
+            # the API server often gets no note at all, and nobody else reads its answers.
+            old = old and began is None and (app == "api_server" or conn.execute(
                 "SELECT 1 FROM json_each(?) CROSS JOIN messages ON session_id = json_each.value WHERE ifnull(ingested_at, timestamp) < "
                 "(SELECT json_extract(value, '$') FROM metadata WHERE key = ?) LIMIT 1",
-                (json.dumps(_snapshot_raw_sessions(conn, [session], engine)[0]), SESSION_BEGAN_SINCE_KEY)).fetchone()
+                (json.dumps(_snapshot_raw_sessions(conn, [session], engine)[0]), SESSION_BEGAN_SINCE_KEY)).fetchone())
         except Exception:  # The time is over, or the store can't be read.
             return False
         return bool(began == key or old) and not moved and not elsewhere

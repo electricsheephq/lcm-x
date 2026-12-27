@@ -1024,7 +1024,7 @@ Known limits:
     somebody addressed the agent;
   - one whose beginning LCM-X couldn't note: Hermes' database couldn't be read, or the gateway ended before a busy store could be
     written. This also hides it as the last finished one;
-  - one of an API client that Hermes first hears of with the message itself (`/v1/chat/completions`), also as the last finished one.
+  - one of an API client that Hermes first hears of with the message itself (`/v1/chat/completions`); its last finished session is still shown, as before.
 - If LCM-X is switched off while a chat that began here goes on in another conversation, and the chat then comes back, LCM-X
   can't know it: those words count as said here. The same goes for a message that another agent sends into such a chat while
   it is resumed elsewhere (`/resume --all`), if it comes back before anybody wrote there.
