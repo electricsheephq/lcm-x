@@ -131,7 +131,7 @@ from .search_query import (
 )
 from .sidecar_ingest import sidecar_session_id
 from .head_copy import (
-    _could_be_head_copy, _head_copy_candidate, exclude_head_copies, head_copies_in_list, known_head_copies_in_rows, known_head_copy_ids,
+    SUMMARY_TAKEN_OFF as _SUMMARY_TAKEN_OFF, _could_be_head_copy, _head_copy_candidate, exclude_head_copies, head_copies_in_list, known_head_copies_in_rows, known_head_copy_ids,
 )
 from .store import _normalize_observed_at, build_message_fts_spec, is_own_answer
 from .vector_store import VectorStore, _interrupt_read_on_deadline
@@ -1094,10 +1094,6 @@ def _parse_load_session_roles(value: Any) -> tuple[list[str], str | None]:
             roles.append(role)
             seen.add(role)
     return roles, None
-
-
-# In front of a stored row's words once LCM-X's own summary head is taken off. Offsets count the stored text without it.
-_SUMMARY_TAKEN_OFF = "[summary taken off] "
 
 
 def _slice_loaded_content(content: Any, max_content_chars: int, words_start: int | None = None) -> dict[str, Any]:
