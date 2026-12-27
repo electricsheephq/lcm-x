@@ -237,3 +237,68 @@ def exclude_head_copies(where, args, copies, column="store_id"):
     if copies:
         where.append(f"{column} NOT IN (SELECT value FROM json_each(?))")
         args.append(json.dumps(sorted(copies)))
+
+
+def words_start(conn, row) -> int | None:
+    """Return where the words begin behind every summary head of a marked row (its length if none do), else None."""
+    start, rest = None, text_behind_head(conn, row)
+    while rest is not None:
+        start = len(row["content"]) - len(rest)
+        rest = text_behind_head(conn, {**row, "content": rest}) if rest else None
+    return start
+
+
+def head_copies_in_list(conn, where, args) -> tuple[set[int], dict[int, int]]:
+    """For one list of a session's rows, return the marked rows to leave out and where the others' words begin.
+
+    A row is left out if it is only a summary head, or if an earlier row of the same list has the same words and
+    the same host time. The cost follows the marked rows, not the length of the chat, and a row in doubt stays.
+    """
+    stamp = "observed_at" if _has_observed_at(conn) else "NULL AS observed_at"
+    # "+": session_id is the first condition, and its index would walk the chat.
+    in_list = f"+{' AND '.join(where)}"
+
+    def read_marked(ids, *ids_args):
+        return _read_head_copy_candidates(
+            conn, "SELECT store_id, session_id, conversation_id, role, content, tool_call_id, tool_calls, tool_name, "
+            f"{stamp} FROM messages WHERE store_id IN ({ids}) AND {in_list} AND {_head_copy_shape_sql()} ORDER BY store_id",
+            (*ids_args, *args),
+        )
+
+    try:  # The index says which marked rows are in this session, so no row of another one is read.
+        found = read_marked("SELECT m.store_id FROM message_relations r CROSS JOIN messages m INDEXED BY idx_msg_session "
+                            "ON m.session_id=? AND m.store_id=r.store_id WHERE r.kind='generated_unproven'", args[0])
+    except sqlite3.OperationalError as exc:
+        if str(exc) != "no such index: idx_msg_session":
+            raise
+        found = read_marked("SELECT store_id FROM message_relations WHERE kind='generated_unproven'")
+    copies: set[int] = set()
+    starts: dict[int, int] = {}
+    shown = set()
+    columns = [column[0] for column in found.description] if found is not None else []
+    for row in (dict(zip(columns, raw)) for raw in found or ()):
+        start = words_start(conn, row)
+        if start is None:
+            continue
+        words, observed_at = row["content"][start:], row["observed_at"]
+        conversation = (row["conversation_id"] or "").strip()
+        if words and (observed_at is None or (conversation, observed_at, words) not in shown and not _has_twin(
+                conn, in_list, args, row, words, conversation)):
+            starts[row["store_id"]] = start
+            shown.add((conversation, observed_at, words))
+        else:
+            copies.add(row["store_id"])
+    return copies, starts
+
+
+def _has_twin(conn, in_list, args, row, words, conversation) -> bool:
+    try:
+        return conn.execute(
+            "SELECT 1 FROM messages INDEXED BY idx_msg_conversation_observed WHERE conversation_id IN ('', ?, ?) "
+            f"AND observed_at=? AND store_id<? AND role='user' AND content=? AND {in_list} LIMIT 1",
+            (conversation, row["conversation_id"], row["observed_at"], row["store_id"], words, *args),
+        ).fetchone() is not None
+    except sqlite3.OperationalError as exc:
+        if str(exc) != "no such index: idx_msg_conversation_observed":
+            raise
+        return False  # Without the index it would be a search through the chat, so the row stays.

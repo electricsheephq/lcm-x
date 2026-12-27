@@ -11,7 +11,8 @@ Stored preserved context can appear inside a leaf. At a leaf head the worker sto
 Prepared leaves live in a bounded in-memory cache. At the crossing, compress() promotes the longest chain that
 starts at the durable frontier through the fenced publication, re-checking each leaf's coverage digest, route
 fingerprint and any stamp times and sender tags inside the publication transaction; a rejected leaf ends the chain and the foreground
-path runs as before. A restart, a shutdown or a storage rebind loses the cache; nothing durable is written off-turn.
+path runs as before. A shutdown or a storage rebind empties the cache. ``prep_file`` keeps a copy
+beside the database for the next start (``restore``); nothing is written into the database off-turn.
 """
 
 from __future__ import annotations
@@ -22,18 +23,21 @@ import hashlib
 import json
 import logging
 import math
+import os
 import re
 import sqlite3
 import threading
 import time
+import weakref
 from collections import Counter, OrderedDict
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from . import tokens
+from . import prep_file, tokens
 from .config import LCMConfig, hermes_auxiliary_compression_max_concurrency
-from .dag import SummaryNode
+from .dag import CondensationPublicationRejected, SummaryDAG, SummaryNode
 from .db_bootstrap import select_conversation_range
 from .externalize import _is_standalone_externalized_placeholder
 from .fresh_tail import resolve_fresh_tail_boundary, tool_group_safe_end
@@ -46,7 +50,7 @@ from .sidecar_ingest import SIDECAR_SESSION_PREFIX
 from .summary_attempt import is_summary_quota_error
 from .summary_prefix import is_cover_note
 from .summary_stamps import (
-    DateAudit, SenderOrigins, TimeStamp, UserOriginTags, merge_append_source_ids,
+    DateAudit, SenderOrigins, TimeStamp, UserOriginTags, merge_append_source_ids, origin_tags_enabled,
     stamped_leaf_cost, stamped_leaf_transcript_cap, user_origin_flags, user_origin_snapshot, warn_summary_annotation,
 )
 from .tokens import count_message_tokens, count_messages_tokens, count_tokens
@@ -66,6 +70,8 @@ REJECT_REASONS = (
 )
 ROUTE_KEY_PREFIX = "prep:"
 _PER_CONVERSATION = 16
+_PER_CONVERSATION_EARLY = 32  # if it starts early: enough for a pass from the trigger to a low depth target
+_LEAVES_PER_PROCESS = 256
 _PER_PROCESS = 64
 _MERGES_PER_CONVERSATION = 4
 _MERGES_WITH_DEPTH_TARGET = 8  # #3439
@@ -73,6 +79,7 @@ _MERGE_CONVERSATIONS_PER_PROCESS = 64
 _BRAKE_AFTER_PASSES = 2
 _SCAN_LIMIT = 2000
 _MIN_FOREGROUND_SLOTS = 2
+_TRIES_PER_JOB = 2  # a job that waits comes back: a summary that fails is not asked for again and again
 _TURN_MARK_MAX_SECONDS = 3600
 _ROW_COLUMNS = (
     "store_id, session_id, source, role, content, tool_call_id, "
@@ -165,6 +172,10 @@ class _Job:
     dependent_records: tuple = ()  # the session's marked ignored-dependent replies, read at enqueue
     merge_plan: tuple[tuple[_MergeSource, ...], ...] = ()
     merges_first: bool = False
+    early: bool = False  # more than 15 % of the window below the trigger
+    interrupted: bool = False  # by a turn, or an early job by a chat near its trigger; it goes on afterwards
+    again_at: float = 0.0  # it found no background call left; it goes on at this time
+    tries: Counter = field(default_factory=Counter)  # how often a leaf or merge was begun, unless a turn stopped it before its first call
 
     @property
     def key(self) -> tuple:
@@ -197,13 +208,27 @@ def route_fingerprint(config) -> str:
         values.extend((True, getattr(config, "summary_time_zone", "UTC")))
     if getattr(config, "summary_coverage_line", False):
         values.append("summary_coverage_line")
+    if origin_tags_enabled(config):
+        values.append(config.summary_sender_platforms)
     payload = json.dumps(values, ensure_ascii=False, separators=(",", ":"), default=str)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _decoded(calls):
+    """Tool calls down to the value itself, from the stored text or as ``_decode_row`` gives them: a host can hand them
+    over as text, which is stored as text in text."""
+    while isinstance(calls, str):
+        try:
+            calls = canonical_value(json.loads(calls))
+        except ValueError:
+            break
+    return calls
+
+
 def coverage_digest(rows) -> str:
-    """sha256 over the covered rows' (store_id, content) in store order (the reconcile.py:439 idiom)."""
-    pairs = sorted([int(store_id), content] for store_id, content in rows)
+    """sha256 over the covered rows' (store_id, content, tool calls if any) in store order (the reconcile.py:439 idiom)."""
+    pairs = sorted([int(store_id), content, *([value] if (value := _decoded(calls)) else [])]
+                   for store_id, content, calls in rows)
     return hashlib.sha256(
         json.dumps(pairs, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
@@ -213,7 +238,7 @@ def committed_coverage_digest(conn: sqlite3.Connection, store_ids) -> Optional[s
     """The digest of the rows as ``conn`` sees them; None when one is missing."""
     ids = sorted({int(store_id) for store_id in store_ids})
     rows = conn.execute(
-        "SELECT m.store_id, m.content FROM json_each(?) AS source CROSS JOIN messages AS m "
+        "SELECT m.store_id, m.content, m.tool_calls FROM json_each(?) AS source CROSS JOIN messages AS m "
         "WHERE m.store_id = source.value ORDER BY m.store_id",
         (json.dumps(ids),),
     ).fetchall()
@@ -357,7 +382,7 @@ def leaf_host_unit_end(position, end, limit, unit_end):
 
 def levels(
     threshold_tokens: int, context_length: int, chunk_tokens: int, *,
-    depth_target_ratio: float = 0.0,
+    depth_target_ratio: float = 0.0, start_early: bool = False,
 ) -> Optional[tuple[float, float]]:
     """(P, L) in host units, or None when preparation is off for this window (D-10)."""
     window, threshold = int(context_length or 0), int(threshold_tokens or 0)
@@ -371,6 +396,8 @@ def levels(
         target = round(depth_target_ratio * window)
         if 0 < target < low_water:
             low_water = target
+            if start_early:  # with both preparations: as soon as one whole leaf lies above the target
+                prepare = min(prepare, target + chunk_tokens)
     return prepare, low_water
 
 
@@ -441,11 +468,20 @@ class _LeafPrep:
         self._level_three_merges: dict[tuple, dict[tuple[int, ...], tuple[str, str]]] = {}
         self._merge_recency: OrderedDict[tuple, None] = OrderedDict()
         self._generations: Dict[str, int] = {}
+        self._open: "weakref.WeakKeyDictionary[Any, str]" = weakref.WeakKeyDictionary()  # engines and their database
         self._worker: Optional[threading.Thread] = None
         self._running = False
         self._call_slot = threading.BoundedSemaphore(1)
         self._turns: dict[tuple[str, str], float] = {}
         self._compressing = 0
+        self._changed: dict[tuple, bool] = {}  # chats whose file beside the database is behind the memory
+        self._unsaved: dict[tuple, Optional[int]] = {}  # those whose last save failed, and how old their file is
+        self._restored: set[tuple] = set()  # chats whose file this process has read
+        self._job: Optional[_Job] = None  # the running job
+        self._expected: list[tuple] = []  # chats that have looked for their file and are about to wait for a job
+        self._turn_ends: "OrderedDict[tuple, float]" = OrderedDict()  # when a chat last ended a turn
+        self._called: "OrderedDict[tuple, float]" = OrderedDict()  # when a chat's job last made a call
+        self._files = threading.Lock()  # one writer at a time, so an older state never replaces a newer one
         self._pass = threading.local()  # .used: per conversation, did this thread's compress() use a prepared leaf
         # times in a row that a chat's leaves were lost unused; kept by discard(), or any engine's shutdown would end a brake
         self._refused_passes: OrderedDict[tuple, int] = OrderedDict()
@@ -477,6 +513,7 @@ class _LeafPrep:
                     del self._turns[key]
             else:
                 self._turns.pop((session_id, turn_id), None)
+            self._condition.notify_all()
 
     def _prune_turns(self, now):
         for key in [key for key, deadline in self._turns.items() if deadline <= now]:
@@ -487,9 +524,50 @@ class _LeafPrep:
             self._prune_turns(time.monotonic())
             return bool(self._turns or self._compressing)
 
+    def _jobs_due(self) -> list[_Job]:
+        now = time.monotonic()
+        return [job for job in self._jobs.values() if job.again_at <= now]
+
+    def _next_job(self) -> _Job:
+        """The worker sleeps while no job can run: during a turn or a compaction, and while every job waits for a background
+        call. The end of the turn, of a mark that nobody took back, or of that wait wakes it. A chat near its trigger goes first,
+        then the one whose last call is longest ago, or one chat would take the calls of every window."""
+        while True:
+            jobs, busy = self._jobs_due(), self._foreground_active()
+            if jobs and not busy:
+                job = self._jobs.pop(min(jobs, key=lambda job: (job.early, self._called.get(job.key, 0.0))).key)
+                job.again_at = 0.0
+                return job
+            times = list(self._turns.values()) if busy else [job.again_at for job in self._jobs.values()]
+            self._condition.wait(min(threading.TIMEOUT_MAX, max(1.0, min(times) - time.monotonic()))
+                                 if times and not self._compressing else None)
+
+    def _goes_on_with_calls(self, job: _Job, guard, calls: int = 1) -> None:
+        """The job found no background call left: it goes on when that many are free, without a new turn of its chat."""
+        if calls <= guard.max_calls:
+            at = max(time.monotonic(), guard.free_at(calls)) + 1.0
+            job.again_at = min(job.again_at or at, at)
+
     def generation(self, db_path: str) -> int:
         with self._condition:
             return self._generations.get(db_path, 0)
+
+    def turn_ended(self, key: tuple) -> None:
+        with self._condition:
+            self._turn_ends[key] = time.monotonic()
+            self._turn_ends.move_to_end(key)
+            if len(self._turn_ends) > _PER_PROCESS:
+                self._turn_ends.popitem(last=False)
+
+    @contextmanager
+    def expects_a_job(self, key: tuple):
+        with self._condition:
+            self._expected.append(key)
+        try:
+            yield
+        finally:
+            with self._condition:
+                self._expected.remove(key)
 
     def enqueue(self, job: _Job) -> bool:
         with self._condition:
@@ -514,11 +592,36 @@ class _LeafPrep:
             self._condition.notify_all()
             return True
 
+    def engine_opened(self, engine, db_path: str) -> None:
+        with self._condition:
+            self._open[engine] = str(db_path)
+
+    def engine_left(self, engine, db_path: str) -> None:
+        """Shutdown or storage rebind. The last engine of a database takes everything along; an earlier one only its own chat,
+        unless another engine has the same chat: nothing of the other chats ends."""
+        with self._condition:
+            self._open.pop(engine, None)
+            others = [other for other, path in self._open.items() if path == str(db_path)]
+            if not others:
+                self.discard(db_path)
+                return
+            chat = getattr(engine, "_conversation_id", "")
+            if not chat or any(getattr(other, "_conversation_id", "") == chat for other in others):
+                return
+            key = (str(db_path), chat)
+            self._jobs.pop(key, None)
+            if self._job is not None and self._job.key == key:
+                self._job.generation = -1  # what it is making is not kept
+            self._condition.notify_all()
+
     def discard(self, db_path: str) -> None:
-        """Shutdown or storage rebind: drop the queued jobs and prepared leaves; a running job is discarded."""
+        """Drop the queued jobs and prepared leaves of a database; a running job is discarded."""
         db_path = str(db_path)
         with self._condition:
             self._generations[db_path] = self._generations.get(db_path, 0) + 1
+            self._restored = {key for key in self._restored if key[0] != db_path}
+            self._changed = {key: True for key in self._changed if key[0] != db_path}  # the files stay for the next start
+            self._unsaved = {key: age for key, age in self._unsaved.items() if key[0] != db_path}
             for key in [key for key in self._jobs if key[0] == db_path]:
                 del self._jobs[key]
             for key in [key for key in self._cache if key[0] == db_path]:
@@ -542,7 +645,10 @@ class _LeafPrep:
         self._merge_recency[key] = None
         self._merge_recency.move_to_end(key)
         if len(self._merge_recency) > _MERGE_CONVERSATIONS_PER_PROCESS:
-            self._drop_merge_state_locked(next(iter(self._merge_recency)))
+            oldest = next(iter(self._merge_recency))
+            self._drop_merge_state_locked(oldest)
+            if oldest not in self._changed:  # a file behind the memory still holds what was used or refused
+                self._restored.discard(oldest)  # it is read again when nothing of this chat is in the memory
 
     def _remove_empty_merges_locked(self, key: tuple) -> None:
         del self._merges[key]
@@ -563,6 +669,7 @@ class _LeafPrep:
                 del merges[next(iter(merges))]
                 self.counters["dropped_merges"] += 1
             self._touch_merge_state_locked(key)
+            self._changed[key] = True
             return True
 
     def has_cached_merge(self, db_path, conversation_id: str) -> bool:
@@ -588,6 +695,7 @@ class _LeafPrep:
                     or (selected == ids and merge.source_digest != merge_source_digest(nodes))
                 ):
                     del merges[ids]
+                    self._changed[key] = True
                     self.counters["dropped_merges"] += 1
             if not merges:
                 self._remove_empty_merges_locked(key)
@@ -611,6 +719,7 @@ class _LeafPrep:
             merges = self._merges.get(key)
             if merges is not None and merges.get(merge.source_ids) is merge:
                 del merges[merge.source_ids]
+                self._changed[key] = True
                 if not merges:
                     self._remove_empty_merges_locked(key)
             if key in self._merge_recency:
@@ -645,11 +754,11 @@ class _LeafPrep:
                     self._note_refused(key)
             return chain
 
-    def peek_leaf_chain(self, job: _Job) -> tuple[PreparedLeaf, ...]:
-        """Read the reachable chain without refreshing or pruning the cache."""
+    def peek_leaf_chain(self, job: _Job, frontier: Optional[int] = None) -> tuple[PreparedLeaf, ...]:
+        """Read the chain reachable from ``frontier``, or the job's, without refreshing or pruning the cache."""
         with self._condition:
             by_start = {leaf.start_frontier: leaf for leaf in self._cache.get(job.key, ())}
-            chain, cursor = [], job.frontier
+            chain, cursor = [], job.frontier if frontier is None else frontier
             while cursor in by_start:
                 leaf = by_start[cursor]
                 chain.append(leaf)
@@ -697,10 +806,11 @@ class _LeafPrep:
                 if len(self._refused_passes) > _PER_PROCESS:
                     self._refused_passes.popitem(last=False)
 
-    def _leaf_limit(self, key: tuple) -> int:
+    def _leaf_limit(self, key: tuple, starts_early: bool = False) -> int:
         """How many prepared leaves may wait for this conversation."""
         with self._condition:
-            return 1 if self._refused_passes.get(key, 0) >= _BRAKE_AFTER_PASSES else _PER_CONVERSATION
+            return 1 if self._refused_passes.get(key, 0) >= _BRAKE_AFTER_PASSES else (
+                _PER_CONVERSATION_EARLY if starts_early else _PER_CONVERSATION)
 
     def status(self) -> Dict[str, Any]:
         with self._condition:
@@ -724,6 +834,10 @@ class _LeafPrep:
                         "prepared_merges",
                         "published_merges",
                         "dropped_merges",
+                        "late_leaf_kept",
+                        "late_leaf_dropped",
+                        "late_merge_kept",
+                        "late_merge_dropped",
                     )
                 },
                 "rejected": {
@@ -742,6 +856,8 @@ class _LeafPrep:
         cached = self._cache.get(key)
         if not cached:
             return
+        self._changed[key] = True
+        self._restored.add(key)  # its file isn't read any more, or a refused leaf would come back before the file is written
         drop = [leaf for leaf in cached if leaf in leaves]
         if reason is not None:
             self.counters[f"rejected_{reason}"] += len(drop)
@@ -751,24 +867,70 @@ class _LeafPrep:
         else:
             del self._cache[key]
 
+    def save_changed(self) -> None:
+        """Bring the files beside the databases up to date. They only serve a restart; a pass never reads them."""
+        with self._files:
+            with self._condition:
+                changed = [(key, list(self._cache.get(key, ())), list(self._merges.get(key, {}).values()))
+                           for key in self._changed]
+                self._changed.clear()
+            for key, leaves, merges in changed:
+                newer = key in self._unsaved and prep_file.written_at(*key) != self._unsaved[key]  # by another process
+                saved = newer or prep_file.save(*key, leaves, merges, quiet=bool(self._unsaved))  # one warning for all in a row
+                with self._condition:  # it stays in the memory and is saved again, unless its engine has ended meanwhile
+                    self._unsaved.pop(key, None)
+                    if not saved and (key in self._cache or key in self._merges):
+                        self._unsaved[key] = prep_file.written_at(*key)
+                        self._changed[key] = True
+
+    def forget(self, real_path: str) -> None:
+        """Drop what is prepared for this database, in memory and on disk; no write that has begun brings it back."""
+        with self._files:
+            with self._condition:
+                paths = {key[0] for known in (self._cache, self._merge_recency, self._jobs, self._changed) for key in known}
+                if self._job is not None:  # a chat's first leaf is being made
+                    paths.add(self._job.db_path)
+            for db_path in paths:
+                if os.path.realpath(db_path) == real_path:
+                    self.discard(db_path)
+            prep_file.clear(real_path)
+
+    def restore_once(self, key: tuple) -> bool:
+        """True for the first look at this chat's file, unless this process prepared something itself already."""
+        with self._condition:
+            first = key not in self._restored
+            self._restored.add(key)
+            return first and not self._cache.get(key) and not self._merges.get(key)
+
+    def restore(self, key: tuple, leaves: List[PreparedLeaf], merges: List[PreparedMerge], complete: bool) -> None:
+        with self._condition:
+            if leaves:
+                self._cache[key] = leaves
+                self._make_room_locked(key)
+            if merges:
+                self._merges[key] = {merge.source_ids: merge for merge in merges}
+                self._touch_merge_state_locked(key)
+            if not complete:
+                self._changed[key] = True
+        self.save_changed()
+
     # -- worker --------------------------------------------------------------------------------------------
 
     def wait_idle(self, timeout: float) -> bool:
-        """True once no job is queued or running (tests and diagnostics)."""
+        """True once no job runs or could run now: those that wait for the end of a turn or for a background call don't count
+        (tests, diagnostics)."""
         with self._condition:
             return self._condition.wait_for(
-                lambda: not self._jobs and not self._running, timeout
+                lambda: not self._running and (not self._jobs_due() or self._foreground_active()), timeout
             )
 
     def _run(self) -> None:
         while True:
             with self._condition:
-                self._running = False
+                self._running, self._job = False, None
                 self._condition.notify_all()
-                while not self._jobs:
-                    self._condition.wait()
-                _key, job = self._jobs.popitem(last=False)
-                self._running = True
+                job = self._next_job()
+                self._running, self._job = True, job
             try:
                 job.context.run(
                     self._prepare, job
@@ -780,20 +942,53 @@ class _LeafPrep:
                     job.conversation_id,
                     exc_info=True,
                 )
+            self.save_changed()
+            if job.interrupted or job.again_at:
+                job.interrupted = False
+                with self._condition:  # it goes on after that, unless its own next turn has asked meanwhile
+                    if self._generations.get(job.db_path, 0) == job.generation:
+                        self._jobs.setdefault(job.key, job)
 
-    def _current(self, job: _Job, conn: sqlite3.Connection) -> bool:
-        """The job's binding and frontier still hold, and no shutdown/rebind intervened."""
+    def _frontier_now(self, job: _Job, conn: sqlite3.Connection) -> Optional[int]:
+        """The chat's frontier; None once the job's binding is gone or a shutdown/rebind intervened."""
         if self.generation(job.db_path) != job.generation:
-            return False
+            return None
         row = conn.execute(
             "SELECT current_session_id, current_frontier_store_id FROM lcm_lifecycle_state WHERE conversation_id = ?",
             (job.conversation_id,),
         ).fetchone()
-        return (
-            row is not None
-            and str(row[0] or "") == job.session_id
-            and int(row[1] or 0) == job.frontier
-        )
+        return int(row[1] or 0) if row is not None and str(row[0] or "") == job.session_id else None
+
+    def _current(self, job: _Job, conn: sqlite3.Connection) -> bool:
+        """The job's binding and frontier still hold, and no shutdown/rebind intervened."""
+        return self._frontier_now(job, conn) == job.frontier
+
+    def _still_fits(self, job: _Job, work: PreparedLeaf | PreparedMerge, conn: sqlite3.Connection) -> bool:
+        """#3439: a compaction moved the frontier while ``work`` was being made. It is paid for, so it is kept if it still
+        fits: a leaf that starts where the ready leaves end, a merge whose sources all stand and are in no other merge.
+        Text, order, model and settings are checked where every prepared leaf and merge is checked, before its use."""
+        frontier, kind, reason = self._frontier_now(job, conn), "leaf", ""
+        if isinstance(work, PreparedMerge):
+            kind = "merge"
+        if frontier is None:
+            reason = "chat_closed_or_changed"
+        elif kind == "merge":
+            if work.level == 3:
+                reason = "last_resort_text"
+            else:
+                try:
+                    SummaryDAG.validate_condensation_sources(conn, SummaryNode(
+                        session_id=job.session_id, depth=work.source_depth + 1, source_ids=list(work.source_ids)), 0)
+                except CondensationPublicationRejected as exc:
+                    reason = exc.reason
+        else:
+            chain = self.peek_leaf_chain(job, frontier)
+            if work.start_frontier != (chain[-1].covered_end if chain else frontier):
+                reason = "compaction_went_past"
+        self._count(f"late_{kind}_{'dropped' if reason else 'kept'}")
+        logger.info("LCM background %s preparation ended after a compaction: conversation=%s outcome=%s",
+                    kind, job.conversation_id, reason or "kept")
+        return not reason
 
     def _guard(self, job: _Job):
         config = job.config
@@ -843,8 +1038,23 @@ class _LeafPrep:
         self._spend_guards.move_to_end(identity)
         return kept[1]
 
+    def _calls_kept_for_others(self, guard, key: tuple) -> int:
+        """Half of the calls, while another chat of this database ended a turn during the last call window: it can come
+        near its trigger within that window, and calls that are spent by then don't come back in time."""
+        since = time.monotonic() - guard.window_seconds
+        with self._condition:
+            others = any(other != key and other[0] == key[0] and at >= since for other, at in self._turn_ends.items())
+        return guard.max_calls // 2 if others else 0
+
+    def _gives_way(self, job: _Job) -> bool:
+        """To a turn in any chat, and an early job to a chat near its trigger."""
+        with self._condition:
+            if self._foreground_active() or job.early and any(not other.early for other in self._jobs_due()):
+                job.interrupted = True  # only the dispatcher takes it back, so the merges don't begin after interrupted leaves
+            return job.interrupted
+
     def _held_by_spend_guard(self, profile: tuple[str, str], conversation_id: str, guard) -> None:
-        """#3443: the job returns because its own guard has no room; the next enqueue tries again."""
+        """#3443: the job returns because its own guard has no room; it goes on when there is some."""
         now = time.monotonic()
         with self._condition:
             if not self._job_held:
@@ -865,7 +1075,9 @@ class _LeafPrep:
         self._job_held = False
         if self.generation(job.db_path) != job.generation:
             return
-        if time.monotonic() < self._quota_until.get((job.hermes_home, job.db_path), 0):
+        quota = self._quota_until.get((job.hermes_home, job.db_path), 0)
+        if time.monotonic() < quota:
+            job.again_at = quota  # another chat ran into it: this one tries for itself afterwards
             return
         if (
             hermes_auxiliary_compression_max_concurrency(job.hermes_home) == 1
@@ -913,30 +1125,37 @@ class _LeafPrep:
                     continue
                 if self._level_three_merges.get(job.key, {}).get(ids) == signature:
                     continue
+            if self._gives_way(job):
+                return
+            if job.foreground_guard.remaining() < _MIN_FOREGROUND_SLOTS:
+                self._goes_on_with_calls(job, job.foreground_guard, _MIN_FOREGROUND_SLOTS)
+                return
             if (
                 not self._current(job, conn)  # includes the generation check
-                or self._foreground_active()
                 or time.monotonic() < self._quota_until.get(profile, 0)
                 or hermes_auxiliary_compression_max_concurrency(job.hermes_home) == 1
                 or not summary_route_available(config.summary_model, config.summary_fallback_models, job.breaker, prune=False)
-                or job.foreground_guard.remaining() < _MIN_FOREGROUND_SLOTS
             ):
                 return
             guard = self._guard(job)
             if guard is None:
                 return
-            if not guard.allows():
-                self._held_by_spend_guard((job.hermes_home, job.db_path), job.conversation_id, guard)
+            first = job.merges_first and not (job.early and self._calls_kept_for_others(guard, job.key))
+            if guard.remaining() <= _calls_kept_for_leaves(guard, first):
+                if not guard.allows():
+                    self._held_by_spend_guard((job.hermes_home, job.db_path), job.conversation_id, guard)
+                self._goes_on_with_calls(job, guard, _calls_kept_for_leaves(guard, first) + 1)
                 return
-            if not _merge_call_available(guard, job.merges_first) or not self._call_slot.acquire(blocking=False):
+            if job.tries[True, index] >= _TRIES_PER_JOB or not self._call_slot.acquire(blocking=False):
                 return
+            job.tries[True, index] += 1
             provenance: dict[str, str] = {}
             try:
                 summary, level = summarize_with_escalation(
                     **_condensation_summary_args(group, config, job.focus_topic),
                     circuit_breaker=job.breaker, timeout=config.summary_timeout_ms / 1000,
-                    spend_guard=_PrepCall(self, guard, job.conversation_id, index, profile, sources=len(ids),
-                                          first=job.merges_first),
+                    spend_guard=_PrepCall(self, guard, job.conversation_id, index, profile, job, sources=len(ids),
+                                          first=first),
                     route_key_prefix=ROUTE_KEY_PREFIX, provenance=provenance,
                 )
             except LeafPrepUnavailable:
@@ -947,7 +1166,8 @@ class _LeafPrep:
                 return
             finally:
                 self._call_slot.release()
-            if not self._current(job, conn):
+            merge = PreparedMerge(ids, group[0].depth, digest, job.fingerprint, summary, level, provenance.get("model", ""))
+            if not self._current(job, conn) and not self._still_fits(job, merge, conn):
                 return
             if level == 3:
                 with self._condition:
@@ -961,9 +1181,9 @@ class _LeafPrep:
                     if job.key not in self._merge_recency:
                         self._touch_merge_state_locked(job.key)
                 continue
-            merge = PreparedMerge(ids, group[0].depth, digest, job.fingerprint, summary, level, provenance.get("model", ""))
             if self.cache_merge(job.db_path, job.conversation_id, job.generation, merge, _merges_kept(config)):
                 self._count("prepared_merges")
+                self.save_changed()
 
     def _prepare_on(self, job: _Job, conn: sqlite3.Connection) -> None:
         from .compaction import select_oldest_leaf_chunk
@@ -983,7 +1203,6 @@ class _LeafPrep:
         from .summary_stamps import (
             best_row_time,
             leaf_policy_context,
-            origin_tags_enabled,
             stamps_from_row_times,
             summary_policy_context,
             tag_user_stamps,
@@ -1022,6 +1241,14 @@ class _LeafPrep:
             int(row["store_id"]): rows[index + 1] if index + 1 < len(rows) else None
             for index, row in enumerate(rows)
         }
+        # A piece that ends behind one of these rows can cut a row that Hermes joins: from two questions in a row, or from a
+        # message that was sent into a turn, which is stored behind the turn's answer, and the row it stood beside.
+        joined_behind, sent = set(), False
+        for row in reversed(rows):
+            after = (following[row["store_id"]] or {}).get("role", "user")
+            sent = after != "user" and (sent or row["role"] == after == "assistant")
+            if sent or following[row["store_id"]] and row["role"] == after == "user":
+                joined_behind.add(row["store_id"])
         merge_append_bases = _stored_merge_append_bases(rows) if config.summary_input_stamps else {}
         stamp_rows = {row["store_id"]: row for row in rows} if config.summary_input_stamps else {}
         messages = _summary_input(rows, config, job.hermes_home, job.session_id)
@@ -1067,6 +1294,7 @@ class _LeafPrep:
         bounds = levels(
             job.threshold_tokens, job.context_length, chunk_tokens,
             depth_target_ratio=config.depth_target_ratio if config.threshold_full_sweep_enabled else 0.0,
+            start_early=config.background_merge_prep_enabled,
         )
         if bounds is None or job.tokens < bounds[0]:
             return
@@ -1082,7 +1310,7 @@ class _LeafPrep:
                 for row in rows[position : position + len(leaf.covered_store_ids)]
             ]
             current = coverage_digest(
-                (row["store_id"], row.get("content"))
+                (row["store_id"], row.get("content"), row.get("tool_calls"))
                 for row in rows[position : position + len(covered)]
             )
             if (
@@ -1169,9 +1397,10 @@ class _LeafPrep:
                 if not (config.dynamic_leaf_chunk_enabled or config.threshold_full_sweep_enabled):
                     context_cap = int(job.context_length * 0.4) if job.context_length >= 50_000 else None
                     limit = stamped_static_leaf_ceiling(config, context_cap, focus_topic=job.focus_topic)
-            used, end = 0, position
+            used, end, sums = 0, position, [0]
             while end < len(messages):
                 used += measure(end)
+                sums.append(used)
                 if used > limit and end > position:
                     break
                 end += 1
@@ -1180,10 +1409,15 @@ class _LeafPrep:
             if used < minimum:
                 return position  # never a partial chunk: the next turn brings more rows
             safe_end = position + tool_group_safe_end(messages[position:], end - position)
+            whole = next((at for at in range(safe_end, position, -1)
+                          if unit_end(at) and rows[at - 1]["store_id"] not in joined_behind), position)
+            if 2 * sums[min(whole - position, len(sums) - 1)] >= minimum:  # not a call for a few words
+                return whole
             return leaf_host_unit_end(position, safe_end, len(rows), unit_end) or position
 
-        while freed < need and len(chain) < self._leaf_limit(job.key) and position < len(rows):
-            if self._foreground_active():
+        starts_early = bounds[0] < job.threshold_tokens - 0.15 * job.context_length
+        while freed < need and len(chain) < self._leaf_limit(job.key, starts_early) and position < len(rows):
+            if self._gives_way(job):
                 return
             if _is_stored_preserved_context(rows[position]):
                 return  # the foreground decides whether to exclude or cover a preserved row at the head
@@ -1196,15 +1430,20 @@ class _LeafPrep:
             ):
                 return
             if job.foreground_guard.remaining() < _MIN_FOREGROUND_SLOTS:
+                self._goes_on_with_calls(job, job.foreground_guard, _MIN_FOREGROUND_SLOTS)
                 return
-            if not guard.allows():
+            kept = self._calls_kept_for_others(guard, job.key) if job.early else 0
+            if guard.remaining() <= kept:  # what is kept is for the chats that come close to their trigger
                 if chunk_end(lambda index: measure(index, cached=True)) > position:  # opens no file
-                    self._held_by_spend_guard((job.hermes_home, job.db_path), job.conversation_id, guard)
+                    if not guard.allows():
+                        self._held_by_spend_guard((job.hermes_home, job.db_path), job.conversation_id, guard)
+                    self._goes_on_with_calls(job, guard, kept + 1)
                 return
-            if not self._call_slot.acquire(
+            if job.tries[False, len(chain) + 1] >= _TRIES_PER_JOB or not self._call_slot.acquire(
                 blocking=False
             ):  # D-7: one worker model call per process
                 return
+            job.tries[False, len(chain) + 1] += 1
             date_audits: list[DateAudit] = []
             try:
                 if self.generation(job.db_path) != job.generation:
@@ -1249,7 +1488,8 @@ class _LeafPrep:
                         config=config,
                         focus_topic=job.focus_topic,
                         circuit_breaker=job.breaker,
-                        spend_guard=_PrepCall(self, guard, job.conversation_id, len(chain) + 1, (job.hermes_home, job.db_path)),
+                        spend_guard=_PrepCall(self, guard, job.conversation_id, len(chain) + 1, (job.hermes_home, job.db_path),
+                                              job, kept=kept),
                         serialize=lambda batch, budget_tokens=None, previews=True: _serialize_leaf_input(
                             batch,
                             config=config,
@@ -1323,7 +1563,7 @@ class _LeafPrep:
                 covered_store_ids=tuple(int(row["store_id"]) for row in covered_rows),
                 excluded_store_ids=() if chain else anchors,
                 coverage_digest=coverage_digest(
-                    (row["store_id"], row.get("content")) for row in covered_rows
+                    (row["store_id"], row.get("content"), row.get("tool_calls")) for row in covered_rows
                 ),
                 route_fingerprint=job.fingerprint,
                 summary=result.summary,
@@ -1333,10 +1573,14 @@ class _LeafPrep:
                 summary_tokens=count_tokens(result.summary),
                 **annotations,
             )
-            if not self._current(job, conn):
-                return  # D-9: the binding or frontier moved while the call ran
+            late = not self._current(job, conn)  # D-9: the binding or frontier moved while the call ran
+            if late and not self._still_fits(job, leaf, conn):
+                return
             if not self._cache_leaf(job, leaf):
                 return
+            self.save_changed()
+            if late:
+                return  # this job's picture of the chat is old; the next turn's job goes on behind the leaf
             for message in result.chunk:
                 saved_tools.pop(id(message), None)
             chain.append(leaf)
@@ -1390,13 +1634,30 @@ class _LeafPrep:
             leaves = self._cache.setdefault(job.key, [])
             leaves.append(leaf)
             self._cache.move_to_end(job.key)
+            self._changed[job.key] = True
             self.counters["prepared"] += 1
-            while sum(len(cached) for cached in self._cache.values()) > _PER_PROCESS:
-                oldest = next(iter(self._cache))
-                if oldest == job.key:
-                    break
-                self._remove_locked(oldest, list(self._cache[oldest]), "stale_evicted")
+            self._make_room_locked(job.key)
             return True
+
+    def _make_room_locked(self, key: tuple) -> None:
+        """Too many leaves for the process: the oldest chats leave the memory, not their files, and read them again at their
+        next turn or compaction. Not a chat whose coming, waiting or running job counts on what is there, nor one whose file is
+        behind the memory; but if nobody else can go and its file can't be written, it is lost."""
+        busy = {key, *self._expected, *self._jobs, *([self._job.key] if self._job else [])}
+        while sum(len(cached) for cached in self._cache.values()) > _LEAVES_PER_PROCESS:
+            free = [chat for chat in self._cache if chat not in busy]
+            oldest = next((chat for chat in free if chat not in self._changed), None) or next(
+                (chat for chat in free if chat in self._unsaved), None)
+            if oldest is None:
+                break
+            self.counters["rejected_stale_evicted"] += len(self._cache.pop(oldest))
+            if oldest in self._merge_recency:
+                self._drop_merge_state_locked(oldest)
+            if oldest in self._unsaved:
+                del self._unsaved[oldest]
+                self._changed.pop(oldest, None)  # its old file is not read again: it holds what was used or refused
+            else:
+                self._restored.discard(oldest)
 
 
 @dataclass
@@ -1406,19 +1667,31 @@ class _PrepCall:
     conversation_id: str
     leaf: int
     profile: tuple[str, str]
+    job: _Job
     sources: int = 0  # positive for a merge group
     first: bool = False  # a merge that goes before further leaves
+    kept: int = 0  # calls that an early leaf leaves to other chats, also on its second and third try
+    asked: bool = False  # this try has made a call
 
     def try_record_call(self):
         from .engine import LeafPrepUnavailable
 
         with self.state._condition:
+            job = self.job
             if self.state._foreground_active():
+                job.interrupted = True
+                job.tries[self.sources > 0, self.leaf] -= not self.asked
                 raise LeafPrepUnavailable("foreground turn in flight")
-            if self.sources and not _merge_call_available(self.guard, self.first):
-                raise LeafPrepUnavailable("background merge call reserve reached")
-            if self.guard.try_record_call():
+            reserve = _calls_kept_for_leaves(self.guard, self.first) if self.sources else self.kept
+            if self.guard.remaining() > reserve and self.guard.try_record_call():
+                self.asked, self.state._called[job.key] = True, time.monotonic()
+                self.state._called.move_to_end(job.key)
+                if len(self.state._called) > _PER_PROCESS:
+                    self.state._called.popitem(last=False)
                 return True
+            self.state._goes_on_with_calls(job, self.guard, self.guard.max_calls)  # it begins again with all calls free
+        if self.guard.allows():
+            raise LeafPrepUnavailable("the remaining background calls are kept for others")
         # #3443: a later attempt of an admitted call found no room: a hold, not a level-3 truncation
         self.state._held_by_spend_guard(self.profile, self.conversation_id, self.guard)
         raise LeafPrepUnavailable("background preparation spend guard full")
@@ -1440,7 +1713,7 @@ class _PrepCall:
             )
             if quota_stop:
                 backoff = max(0.0, self.guard.backoff_seconds)
-                self.state._quota_until[self.profile] = time.monotonic() + backoff
+                self.state._quota_until[self.profile] = self.job.again_at = time.monotonic() + backoff  # as the other chats' jobs
                 logger.warning(
                     "LCM background %s preparation quota stop: conversation=%s %s=%d backoff_seconds=%g",
                     kind, self.conversation_id, ordinal, self.leaf, backoff,
@@ -1464,9 +1737,9 @@ def _merges_kept(config) -> int:
     return _MERGES_WITH_DEPTH_TARGET if config.depth_target_ratio > 0 else _MERGES_PER_CONVERSATION
 
 
-def _merge_call_available(guard, first: bool = False) -> bool:
+def _calls_kept_for_leaves(guard, first: bool = False) -> int:
     # Keep at least one slot even when a one-call window rounds half down to zero.
-    return guard.remaining() > (0 if first else max(1, guard.max_calls // 2))
+    return 0 if first else max(1, guard.max_calls // 2)
 
 
 class compress_in_flight:
@@ -1493,8 +1766,11 @@ class compress_in_flight:
         if self._on:
             with _LEAF_PREP._condition:
                 _LEAF_PREP._compressing -= 1
-            used, _LEAF_PREP._pass.used = _LEAF_PREP._pass.used, self._outer
-            _LEAF_PREP.settle_pass(used)
+                _LEAF_PREP._condition.notify_all()
+                # still under the lock, so before a waiting job goes on: its next leaf already follows the brake
+                used, _LEAF_PREP._pass.used = _LEAF_PREP._pass.used, self._outer
+                _LEAF_PREP.settle_pass(used)
+            _LEAF_PREP.save_changed()
         return False
 
 
@@ -1563,8 +1839,20 @@ def enqueue_after_turn(engine, history) -> bool:
         int(engine.context_length or 0),
     )
     tokens = int(engine.last_prompt_tokens or 0)
-    if threshold <= 0 or window <= 0 or tokens < threshold - 0.15 * window:
+    if threshold <= 0 or window <= 0:
+        return False
+    bounds = levels(
+        threshold, window, engine._config.leaf_chunk_tokens, start_early=engine._config.background_merge_prep_enabled,
+        depth_target_ratio=engine._config.depth_target_ratio if engine._config.threshold_full_sweep_enabled else 0.0)
+    _LEAF_PREP.turn_ended((str(engine._store.db_path), engine._conversation_id))
+    if tokens < (bounds[0] if bounds else threshold - 0.15 * window):
         return False  # below P: nothing to prepare yet
+    with _LEAF_PREP.expects_a_job((str(engine._store.db_path), engine._conversation_id)):
+        # the file is looked for here too, for a host that sent no session start
+        return restore(engine) and _enqueue(engine, history, tokens, threshold, window)
+
+
+def _enqueue(engine, history, tokens: int, threshold: int, window: int) -> bool:
     state = engine._lifecycle.get_by_conversation(engine._conversation_id)
     if (
         state is None
@@ -1596,6 +1884,7 @@ def enqueue_after_turn(engine, history) -> bool:
             engine._load_generated_ignored_dependent_reply_records()
         ),
     )
+    job.early = tokens < threshold - 0.15 * window
     if config.background_leaf_prep_enabled and config.background_merge_prep_enabled:
         try:
             job.merge_plan = _plan_merges(engine, job)
@@ -1604,8 +1893,82 @@ def enqueue_after_turn(engine, history) -> bool:
     return _LEAF_PREP.enqueue(job)
 
 
+def forget(real_path) -> None:
+    _LEAF_PREP.forget(os.path.realpath(real_path))
+
+
+def restore(engine) -> bool:
+    """Take back what an earlier process or engine prepared for this chat, as far as it still fits. The rest is dropped
+    here, so the next turn's job prepares it again and no compaction finds it out. False: the database was busy or the
+    file could not be read just now, so what lies in it is still unknown and must not be prepared again."""
+    if not engine._session_id or not engine._conversation_id or engine._bypasses_lcm_context_management():
+        return True
+    db_path, conversation_id = str(engine._store.db_path), engine._conversation_id
+    if not prep_file.folder(db_path).is_dir():
+        return True
+    if not engine._config.background_leaf_prep_enabled:
+        try:
+            prep_file.clear(db_path)  # switched off since: the files go
+        except OSError as exc:
+            logger.warning("LCM could not delete its prepared summaries: %s", type(exc).__name__)
+        return True
+    if not _LEAF_PREP.restore_once((db_path, conversation_id)):
+        return True
+    try:
+        with _LEAF_PREP._files:  # a write that has begun ends first, or what it takes out would come back
+            saved_leaves, saved_merges = prep_file.load(db_path, conversation_id)
+    except OSError as exc:
+        logger.warning("LCM could not read its prepared summaries: %s", type(exc).__name__)
+        with _LEAF_PREP._condition:  # the next turn looks again
+            _LEAF_PREP._restored.discard((db_path, conversation_id))
+        return False
+    if not saved_leaves and not saved_merges:
+        return True
+    leaves, merges, fingerprint = [], [], route_fingerprint(engine._config)
+    try:
+        state = engine._lifecycle.get_by_conversation(conversation_id)
+        cursor = int(getattr(state, "current_frontier_store_id", 0) or 0)
+        for fields in saved_leaves:
+            leaf = (_AnnotatedPreparedLeaf if "stamp_times" in fields else PreparedLeaf)(**fields)
+            if leaf.covered_end <= cursor and not leaves:
+                continue  # used just before the process ended
+            if (leaf.session_id != engine._session_id or leaf.start_frontier != cursor
+                    or leaf.route_fingerprint != fingerprint
+                    or committed_coverage_digest(engine._store.connection, leaf.covered_store_ids) != leaf.coverage_digest):
+                break
+            leaves.append(leaf)
+            cursor = leaf.covered_end
+        frontier = {node.node_id: node for node in engine._summary_frontier_nodes()}
+        for merge in (PreparedMerge(**fields) for fields in saved_merges):
+            sources = [frontier.get(node_id) for node_id in merge.source_ids]
+            if merge.route_fingerprint == fingerprint and None not in sources and (
+                    merge.source_digest == merge_source_digest(sources)):
+                merges.append(merge)
+    except sqlite3.Error as exc:
+        logger.warning("LCM could not check its prepared summaries: %s", type(exc).__name__)
+        with _LEAF_PREP._condition:  # the next turn looks again
+            _LEAF_PREP._restored.discard((db_path, conversation_id))
+        return False
+    except (TypeError, ValueError, AttributeError) as exc:
+        logger.warning("LCM could not read its prepared summaries: %s", type(exc).__name__)
+        leaves, merges = [], []
+    logger.info("LCM took back prepared summaries after a restart: conversation=%s leaves=%d/%d merges=%d/%d",
+                conversation_id, len(leaves), len(saved_leaves), len(merges), len(saved_merges))
+    _LEAF_PREP.restore((db_path, conversation_id), leaves, merges,
+                       complete=(len(leaves), len(merges)) == (len(saved_leaves), len(saved_merges)))
+    return True
+
+
 def discard(db_path) -> None:
     _LEAF_PREP.discard(str(db_path))
+
+
+def engine_opened(engine, db_path) -> None:
+    _LEAF_PREP.engine_opened(engine, str(db_path))
+
+
+def engine_left(engine, db_path) -> None:
+    _LEAF_PREP.engine_left(engine, str(db_path))
 
 
 def ready_chain(db_path, conversation_id: str, frontier: int) -> List[PreparedLeaf]:

@@ -4,6 +4,8 @@
 or `chunk semantic index catching up` reason while the last backfill pass recorded
 a backlog for that identity. The summary reason includes `(N rows not yet embedded)`
 when the count is known. Bounded chunk passes record whether work remains.
+With the local FastEmbed index recall still uses the vectors that exist, and
+while more than 200 messages are missing, `indexed` at the top of the answer says how many they cover.
 On cloud stores with an existing chunk record, recall reports
 `chunk semantic index catching up` from append until catch-up embeds the new rows.
 Non-FastEmbed uncertain rows report `<corpus> semantic index has N rows awaiting /lcm embed backfill --apply --retry-uncertain --corpus <summary|chunks>`.
