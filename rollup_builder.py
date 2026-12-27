@@ -958,7 +958,7 @@ def build_day(
                 return _own_day_text(dag, config, scope, sources, hermes_home or str(Path(dag.db_path).parent), limit, short)
 
             whole = [source for source in first_sources if not source[3]]
-            alone, held, _ = own_input(whole) if config.event_time_dates else (text, source_ids, None)
+            alone, held_alone, _ = own_input(whole) if config.event_time_dates else (text, source_ids, None)
             try:
                 wide = config.leaf_chunk_tokens * (2 if config.event_time_dates else 1)
                 text, held, own_text = own_input(first_sources, wide)
@@ -966,7 +966,7 @@ def build_day(
                     text, held, own_text = own_input(first_sources, wide, True)
             except Exception:
                 logger.warning("LCM rollup day %s: own messages not readable, using its summaries", day, exc_info=True)
-                text = alone
+                text, held, own_text = alone, held_alone, None
             if not config.event_time_dates and not 0 < count_tokens(text) <= config.leaf_chunk_tokens:
                 text = alone
             if text != alone:

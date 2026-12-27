@@ -1327,7 +1327,7 @@ of such a summary, a day built from first-level summaries reads its own messages
 ([which day a message counts for](retrieval-tools.md)). They are prepared as for a first-level summary: long tool results are
 shortened, and secrets are redacted if you switched that on.
 
-The request for such a day may be twice as long as `LCM_LEAF_CHUNK_TOKENS`, so up to 48,000 tokens by default. If the
+The request for such a day may be twice as long as `LCM_LEAF_CHUNK_TOKENS`, so about 48,000 tokens by default. If the
 day's own messages do not fit, what tools returned is shortened to its first 200 characters each. A summary whose messages
 still do not fit, or can't be read, is left out, the newest summary first. If the day has nothing else to tell, they
 are cut to that length: long ones first, then every second pair is left out until they fit.
@@ -1339,7 +1339,8 @@ fails, too, LCM-X asks from the day's whole summaries alone, or, if it has none,
 most 4,000 tokens with their headings; only this last request goes to the fallback models as well. While the first model
 is paused after failures, the next one gets the requests with the messages.
 
-`lcm_recent` names the messages that a text lacks beside it, also those that were cut. The texts of its week and month are
+`lcm_recent` names the messages that a text lacks beside it, also those that were cut, but not a tool result shortened to
+200 characters; search finds the whole one. The texts of its week and month are
 made of the texts of days, so they lack them, too.
 
 A message that was stored after its day stands beside the text as well; it makes no text stale. A text that holds a

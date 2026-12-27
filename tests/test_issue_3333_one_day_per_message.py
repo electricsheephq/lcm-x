@@ -762,6 +762,24 @@ def test_a_night_that_is_refused_too_stands_beside_the_text(world):
     assert "The noon." in tuesday["content"] and "The answer to" not in tuesday["content"] and tuesday["uncovered"]["count"] == 4
 
 
+def test_a_night_that_was_read_but_never_sent_stands_beside_the_text(world, monkeypatch):
+    """One night fits; the second try, with short tool output, can't read the messages. Then the day's whole summaries go out alone."""
+    both_nights(world, words=4000)
+    world.engine._config.leaf_chunk_tokens = 3000
+    read = rollup_builder._own_day_text
+
+    def unreadable(*args):
+        if args[-1]:
+            raise OSError("gone")
+        return read(*args)
+
+    monkeypatch.setattr(rollup_builder, "_own_day_text", unreadable)
+    world.build(TUESDAY)
+    assert "The answer to" not in "".join(world.requests)
+    tuesday, = world.parts(TUESDAY)
+    assert "The noon." in tuesday["content"] and tuesday["uncovered"]["count"] == 4
+
+
 def test_the_headings_count_for_the_size_of_the_second_request(world):
     """Many shared summaries with few words each."""
     for n in range(40):
