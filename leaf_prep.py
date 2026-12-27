@@ -41,6 +41,7 @@ from .dag import CondensationPublicationRejected, SummaryDAG, SummaryNode
 from .db_bootstrap import select_conversation_range
 from .externalize import _is_standalone_externalized_placeholder
 from .fresh_tail import resolve_fresh_tail_boundary, tool_group_safe_end
+from .message_analysis import _tool_call_id
 from .message_content import canonical_value, text_content_for_pattern_matching
 from .ingest_protection import (
     quarantine_suspicious_assistant_messages,
@@ -48,6 +49,7 @@ from .ingest_protection import (
 )
 from .sidecar_ingest import SIDECAR_SESSION_PREFIX
 from .summary_attempt import is_summary_quota_error
+from .summary_input_clip import share_previews
 from .summary_prefix import is_cover_note
 from .summary_stamps import (
     DateAudit, SenderOrigins, TimeStamp, UserOriginTags, merge_append_source_ids, origin_tags_enabled,
@@ -482,7 +484,8 @@ class _LeafPrep:
         self._turn_ends: "OrderedDict[tuple, float]" = OrderedDict()  # when a chat last ended a turn
         self._called: "OrderedDict[tuple, float]" = OrderedDict()  # when a chat's job last made a call
         self._files = threading.Lock()  # one writer at a time, so an older state never replaces a newer one
-        self._pass = threading.local()  # .used: per conversation, did this thread's compress() use a prepared leaf
+        # .used: per conversation, did this thread's compress() use a prepared leaf; .refused: see refused_piece_ahead()
+        self._pass = threading.local()
         # times in a row that a chat's leaves were lost unused; kept by discard(), or any engine's shutdown would end a brake
         self._refused_passes: OrderedDict[tuple, int] = OrderedDict()
         # one worker spend guard per profile (Hermes home, store), kept across other profiles' jobs
@@ -494,6 +497,7 @@ class _LeafPrep:
         # tokens that a message's saved file adds to its placeholder; only the worker thread uses this. It decides
         # where a chunk ends, never what a summary says: the chosen chunk's files are read again.
         self._saved_sizes: dict[tuple, int] = {}
+        self._preview_sizes: dict[tuple, int] = {}
         self.counters: Counter = Counter()
 
     # -- turn thread ---------------------------------------------------------------------------------------
@@ -1243,11 +1247,21 @@ class _LeafPrep:
         }
         # A piece that ends behind one of these rows can cut a row that Hermes joins: from two questions in a row, or from a
         # message that was sent into a turn, which is stored behind the turn's answer, and the row it stood beside.
-        joined_behind, sent = set(), False
+        # Or it cuts a call from a result that was stored behind the next question: the list has it at its call.
+        joined_behind, sent, results, answered = set(), False, {}, {}
         for row in reversed(rows):
+            if row["role"] == "tool" and row.get("tool_call_id"):
+                results[str(row["tool_call_id"]).strip()] = row["store_id"]
+            for call in row.get("tool_calls") or ():  # one that never gets its result holds nothing back
+                answered[row["store_id"]] = max(answered.get(row["store_id"], 0), results.pop(_tool_call_id(call), 0))
             after = (following[row["store_id"]] or {}).get("role", "user")
             sent = after != "user" and (sent or row["role"] == after == "assistant")
             if sent or following[row["store_id"]] and row["role"] == after == "user":
+                joined_behind.add(row["store_id"])
+        open_until = 0
+        for row in rows:
+            open_until = max(open_until, answered.get(row["store_id"], 0))
+            if row["store_id"] < open_until:
                 joined_behind.add(row["store_id"])
         merge_append_bases = _stored_merge_append_bases(rows) if config.summary_input_stamps else {}
         stamp_rows = {row["store_id"]: row for row in rows} if config.summary_input_stamps else {}
@@ -1353,6 +1367,7 @@ class _LeafPrep:
             except LeafPrepUnavailable:
                 unavailable = index
                 self._saved_sizes.pop(saved_key(index), None)
+                self._preview_sizes.pop(saved_key(index), None)
 
         def cached_size(index: int) -> int:
             return count_message_tokens(messages[index]) + self._saved_sizes.get(saved_key(index), 0)
@@ -1369,8 +1384,16 @@ class _LeafPrep:
             if key and index in restored:
                 if len(self._saved_sizes) >= 4096:
                     self._saved_sizes.clear()
+                    self._preview_sizes.clear()
                 self._saved_sizes[key] = count - stored
+                self._preview_sizes[key] = preview_size(index)
             return count
+
+        def preview_size(index: int) -> int:
+            """What the summary reads of a tool text in a file; opens no file."""
+            if key := saved_key(index):
+                return self._preview_sizes.get(key, 0)
+            return count_tokens(saved_tools.get(id(messages[index])) or "")
 
         def starts_next_merge(previous, next_row):
             return next_row is not None and merge_append_bases.get(next_row["store_id"]) == previous["store_id"]
@@ -1388,6 +1411,9 @@ class _LeafPrep:
                 return base
             return cost(messages[index], stamp_key=index, base_tokens=base)
 
+        def boundary(end: int) -> bool:
+            return unit_end(end) and rows[end - 1]["store_id"] not in joined_behind
+
         def chunk_end(measure) -> int:
             minimum = limit = chunk_tokens
             if stored_charges is not None:
@@ -1397,9 +1423,19 @@ class _LeafPrep:
                 if not (config.dynamic_leaf_chunk_enabled or config.threshold_full_sweep_enabled):
                     context_cap = int(job.context_length * 0.4) if job.context_length >= 50_000 else None
                     limit = stamped_static_leaf_ceiling(config, context_cap, focus_topic=job.focus_topic)
-            used, end, sums = 0, position, [0]
+            # #1409: previews over an eighth of the input take the room of messages, so it grows no larger than for a chunk
+            # of text. The chunk then ends at the last boundary before that, or the first one after it, with twice the
+            # summary we ask for in front, which must be shorter. Without such a boundary it ends as if there were none.
+            least = 2 * max(config.l3_truncate_tokens, _leaf_target_tokens_for(config, minimum))
+            used, over, good, end, sums = 0, -(config.leaf_chunk_tokens // 8), position, position, [0]
             while end < len(messages):
                 used += measure(end)
+                over += preview_size(end)
+                full = over > 0 and used + over > min(chunk_tokens, config.leaf_chunk_tokens)
+                if least <= used <= limit and not (full and good > position) and boundary(end + 1):
+                    good = end + 1
+                if full and good > position:
+                    return good
                 sums.append(used)
                 if used > limit and end > position:
                     break
@@ -1409,8 +1445,7 @@ class _LeafPrep:
             if used < minimum:
                 return position  # never a partial chunk: the next turn brings more rows
             safe_end = position + tool_group_safe_end(messages[position:], end - position)
-            whole = next((at for at in range(safe_end, position, -1)
-                          if unit_end(at) and rows[at - 1]["store_id"] not in joined_behind), position)
+            whole = next((at for at in range(safe_end, position, -1) if boundary(at)), position)
             if 2 * sums[min(whole - position, len(sums) - 1)] >= minimum:  # not a call for a few words
                 return whole
             return leaf_host_unit_end(position, safe_end, len(rows), unit_end) or position
@@ -1482,6 +1517,26 @@ class _LeafPrep:
                     if stored_charges is not None else None
                 )
                 rescue_cost = (lambda row: charges[id(row)]) if charges is not None else None
+
+                def serialize(batch, budget_tokens=None, previews=True):
+                    saved, budget = {}, budget_tokens or config.leaf_chunk_tokens
+                    if saved_tools:
+                        text = count_messages_tokens(batch) if rescue_cost is None else sum(map(rescue_cost, batch))
+                        room = budget // 8 + (max(0, min(budget, chunk_tokens) - text) if previews else 0)  # less after a refusal
+                        saved = {"saved_tool_payloads": share_previews(saved_tools, map(id, batch), room),
+                                 "saved_preview_tokens": room}
+                    return _serialize_leaf_input(
+                        batch,
+                        config=config,
+                        hermes_home=job.hermes_home,
+                        session_id=job.session_id,
+                        externalize_write=False,
+                        budget_tokens=budget_tokens,
+                        **({"previews": False} if not previews else {}),
+                        **saved,
+                        **({"stamps": [stamps.get(id(message)) for message in batch]} if stamps else {}),
+                    )
+
                 with stamped_rescue_budget(config, stamps, cost=rescue_cost):
                     result = summarize_leaf_chunk_with_rescue(
                         chunk,
@@ -1490,17 +1545,7 @@ class _LeafPrep:
                         circuit_breaker=job.breaker,
                         spend_guard=_PrepCall(self, guard, job.conversation_id, len(chain) + 1, (job.hermes_home, job.db_path),
                                               job, kept=kept),
-                        serialize=lambda batch, budget_tokens=None, previews=True: _serialize_leaf_input(
-                            batch,
-                            config=config,
-                            hermes_home=job.hermes_home,
-                            session_id=job.session_id,
-                            externalize_write=False,
-                            budget_tokens=budget_tokens,
-                            **({"previews": False} if not previews else {}),
-                            **({"saved_tool_payloads": saved_tools} if saved_tools else {}),
-                            **({"stamps": [stamps.get(id(message)) for message in batch]} if stamps else {}),
-                        ),
+                        serialize=serialize,
                         leaf_target_tokens=lambda tokens: _leaf_target_tokens_for(
                             config, tokens
                         ),
@@ -1742,6 +1787,17 @@ def _calls_kept_for_leaves(guard, first: bool = False) -> int:
     return 0 if first else max(1, guard.max_calls // 2)
 
 
+def note_refused_piece(leaf, new_leaf_helps: bool) -> None:
+    """#3439: this thread's pass refused a prepared leaf; does the list go on behind it once a new leaf covers its rows?"""
+    _LEAF_PREP._pass.refused = (leaf.start_frontier, leaf.covered_store_ids[-1]) if new_leaf_helps else None
+
+
+def refused_piece_ahead(frontier) -> Optional[int]:
+    """The last row of the prepared leaf that this thread's pass refused at ``frontier``."""
+    start, end = getattr(_LEAF_PREP._pass, "refused", None) or (None, None)
+    return end if start is not None and start == frontier else None
+
+
 class compress_in_flight:
     """Marks a foreground ``compress()`` pass in flight while preparation is on, so no prep call starts during it,
     and settles at its end whether it used or refused the prepared leaves (``settle_pass``).
@@ -1759,7 +1815,7 @@ class compress_in_flight:
             with _LEAF_PREP._condition:
                 _LEAF_PREP._compressing += 1
             self._outer = getattr(_LEAF_PREP._pass, "used", None)  # compress() may run inside a pass on this thread
-            _LEAF_PREP._pass.used = {}
+            _LEAF_PREP._pass.used, _LEAF_PREP._pass.refused = {}, None
         return self
 
     def __exit__(self, *_exc):

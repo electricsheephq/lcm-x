@@ -134,7 +134,7 @@ def test_with_one_prepared_leaf_the_pass_goes_on_to_the_stop_line_only(ready):
     assert status["whole_prompt_tokens_after"] <= status["prepared_stop_line_tokens"]
 
 
-def test_prepared_merges_are_used_and_bring_the_pass_under_the_line(ready):
+def test_prepared_merges_are_used_and_bring_the_pass_under_the_line(ready, caplog):
     """Three leaves alone leave the prompt above the line; the two merges behind them close the gap."""
     engine, view, chain, events = ready(leaves=3)
     nodes = engine._summary_frontier_nodes()
@@ -143,6 +143,7 @@ def test_prepared_merges_are_used_and_bring_the_pass_under_the_line(ready):
     _compress(engine, view)
     assert events[:3] == ["promote"] * 3 and "condense" not in events
     assert leaf_prep.status()["published_merges"] == 2
+    assert "LCM compaction work: merges_made=0 merges_ready=2 " in caplog.text
 
 
 @pytest.mark.parametrize(("failure", "reason"), [

@@ -1,7 +1,7 @@
 """Shared summariser input budget (#611 / #440), including externalised previews."""
 from __future__ import annotations
 
-from typing import List, Optional
+from typing import Dict, Iterable, List, Optional
 
 from .tokens import count_tokens
 
@@ -15,6 +15,24 @@ def externalized_preview(content: str) -> str:
     if len(content) <= 900:
         return f"\n[preview: {content}]"
     return f"\n[preview: {content[:600]} … {content[-300:]}]"
+
+
+def share_previews(previews: Dict[int, Optional[str]], keys: Iterable[int], room: int) -> Dict[int, Optional[str]]:
+    """If the previews under *keys* don't fit into the room together, shorten those over an equal share of it.
+    Each keeps its start and its end, down to about 100 characters."""
+    sizes = sorted((count_tokens(previews[key]), at, key) for at, key in enumerate(keys) if previews.get(key))
+    if sum(size for size, _, _ in sizes) <= room:
+        return previews
+    out = dict(previews)
+    for place, (size, _, key) in enumerate(sizes):
+        share, text = room // (len(sizes) - place), previews[key]
+        keep = len(text)
+        while size > share and keep > 110:
+            keep = keep * 9 // 10
+            out[key] = f"{text[:keep - keep // 3]} … {text[-(keep // 3):]}"
+            size = count_tokens(out[key])
+        room -= size
+    return out
 
 
 def clip_to_budget(texts: List[str], budget_tokens: int, kinds: Optional[List[str]] = None, *, preview_room=None, read_preview=None) -> List[str]:
