@@ -482,7 +482,8 @@ class _LeafPrep:
         self._turn_ends: "OrderedDict[tuple, float]" = OrderedDict()  # when a chat last ended a turn
         self._called: "OrderedDict[tuple, float]" = OrderedDict()  # when a chat's job last made a call
         self._files = threading.Lock()  # one writer at a time, so an older state never replaces a newer one
-        self._pass = threading.local()  # .used: per conversation, did this thread's compress() use a prepared leaf
+        # .used: per conversation, did this thread's compress() use a prepared leaf; .refused: see refused_piece_ahead()
+        self._pass = threading.local()
         # times in a row that a chat's leaves were lost unused; kept by discard(), or any engine's shutdown would end a brake
         self._refused_passes: OrderedDict[tuple, int] = OrderedDict()
         # one worker spend guard per profile (Hermes home, store), kept across other profiles' jobs
@@ -1742,6 +1743,17 @@ def _calls_kept_for_leaves(guard, first: bool = False) -> int:
     return 0 if first else max(1, guard.max_calls // 2)
 
 
+def note_refused_piece(leaf, new_leaf_helps: bool) -> None:
+    """#3439: this thread's pass refused a prepared leaf; does the list go on behind it once a new leaf covers its rows?"""
+    _LEAF_PREP._pass.refused = (leaf.start_frontier, leaf.covered_store_ids[-1]) if new_leaf_helps else None
+
+
+def refused_piece_ahead(frontier) -> Optional[int]:
+    """The last row of the prepared leaf that this thread's pass refused at ``frontier``."""
+    start, end = getattr(_LEAF_PREP._pass, "refused", None) or (None, None)
+    return end if start is not None and start == frontier else None
+
+
 class compress_in_flight:
     """Marks a foreground ``compress()`` pass in flight while preparation is on, so no prep call starts during it,
     and settles at its end whether it used or refused the prepared leaves (``settle_pass``).
@@ -1759,7 +1771,7 @@ class compress_in_flight:
             with _LEAF_PREP._condition:
                 _LEAF_PREP._compressing += 1
             self._outer = getattr(_LEAF_PREP._pass, "used", None)  # compress() may run inside a pass on this thread
-            _LEAF_PREP._pass.used = {}
+            _LEAF_PREP._pass.used, _LEAF_PREP._pass.refused = {}, None
         return self
 
     def __exit__(self, *_exc):
