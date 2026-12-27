@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import functools
 import json
+import logging
 import sqlite3
 import threading
 import time
@@ -23,6 +24,7 @@ from typing import Any, Optional
 from .aux_session import _DELEGATE_SOURCE
 from .config import identity_anchor_enabled
 from .db_bootstrap import (
+    chat_before_key,
     configure_connection,
     conversation_owns_stored_id,
     held_checkpoint,
@@ -33,7 +35,12 @@ from .db_bootstrap import (
     session_route_names,
 )
 from .sqlite_session import ConnectionPolicy, open_connection
+from .sqlite_util import _temporary_sqlite_busy_timeout
 from .head_copy import known_head_copy_ids
+
+logger = logging.getLogger(__name__)
+
+_NOTE_BUSY_TIMEOUT_MS = 250
 
 
 _OWNERSHIP_QUERY_MAX_RANGES = 200
@@ -306,10 +313,31 @@ class LifecycleStateStore:
             cursor = self._conn.execute(*self._bind_plan(existing, session_id, resolved, time.time()))
             self._conn.commit()
             if cursor.rowcount == 1:
+                self._note_chat_without_an_end(existing, session_id)
                 state = self.get_by_conversation(resolved)
                 assert state is not None
                 return state
         return self._bind_session_in_write_transaction(session_id, resolved)
+
+    def _note_chat_without_an_end(self, row: LifecycleState | None, session_id: str) -> None:
+        """A chat with messages that is still open in the conversation's ``row`` when a new one begins ended without a
+        note: Hermes was killed, or the store was busy then. It is the chat before, not the one the row names as last.
+        Without the note, too, the chat begins: it isn't worth a longer wait."""
+        if row is None or not row.current_session_id:
+            return
+        try:
+            with _temporary_sqlite_busy_timeout([self._conn], _NOTE_BUSY_TIMEOUT_MS):
+                self._conn.execute(
+                    """
+                    INSERT INTO metadata(key, value) SELECT ?, json_array(?, ?, ?)
+                    WHERE EXISTS (SELECT 1 FROM messages WHERE session_id = ?) AND NOT EXISTS (SELECT 1 FROM messages WHERE session_id = ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                    """,
+                    (chat_before_key(session_id), row.conversation_id, row.current_session_id, row.last_finalized_session_id,
+                     row.current_session_id, session_id),
+                )
+        except sqlite3.OperationalError:  # busy, or a file without these tables
+            logger.debug("LCM could not note which chat came before session %s", session_id, exc_info=True)
 
     @staticmethod
     def _bind_plan(
@@ -417,6 +445,7 @@ class LifecycleStateStore:
             existing = self.get_by_conversation(conversation_id)
             if existing is None or existing.current_session_id != session_id:
                 self._conn.execute(*self._bind_plan(existing, session_id, conversation_id, time.time()))
+                self._note_chat_without_an_end(existing, session_id)
             state = self.get_by_conversation(conversation_id)
             assert state is not None
             self._conn.commit()

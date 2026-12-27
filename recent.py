@@ -183,13 +183,14 @@ def _recent_window_rollups(store, window, scope):
 
 def _chat_before(conn, state) -> str | None:
     """The chat that the conversation's row names as finished last, or the one that ended without a note: it was still
-    open when this chat began, and the row names the same chat as then."""
+    open in this conversation when this chat began, and the row names the same chat as then."""
     try:
         row = conn.execute("SELECT value FROM metadata WHERE key = ?", (chat_before_key(state.current_session_id),)).fetchone()
-        left, named = json.loads(row[0]) if row else (None, None)
+        conversation, left, named = json.loads(row[0]) if row else (None, None, None)
     except (sqlite3.Error, ValueError, TypeError):
-        left = named = None
-    return left if left and named == state.last_finalized_session_id else state.last_finalized_session_id
+        conversation = left = named = None
+    same = (conversation, named) == (state.conversation_id, state.last_finalized_session_id)
+    return left if left and same else state.last_finalized_session_id
 
 
 def _recent_conversation_scope_session_ids(engine: "LCMEngine") -> list[str]:

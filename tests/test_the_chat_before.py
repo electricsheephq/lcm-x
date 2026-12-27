@@ -113,3 +113,59 @@ def test_nothing_is_noted_when_every_end_was_or_when_a_chat_comes_back(tmp_path)
     _open(tmp_path, "party", engine)
     _open(tmp_path, "garden", engine)
     assert not engine._store.connection.execute("SELECT 1 FROM metadata WHERE key LIKE 'chat_before:%'").fetchone()
+
+
+def test_a_chat_that_goes_on_in_another_room_brings_no_chat_of_the_first(tmp_path):
+    engine = _open(tmp_path, "private")
+    engine = _open(tmp_path, "moved")  # private ended without a note
+    assert recent._recent_conversation_scope_session_ids(engine) == ["moved", "private"]
+    engine.on_session_start("moved", platform="telegram", conversation_id="agent:main:telegram:group:7", context_length=200000, hermes_home=str(tmp_path))
+    assert recent._recent_conversation_scope_session_ids(engine) == ["moved"]
+
+
+def test_a_busy_store_holds_the_beginning_of_a_chat_up_for_a_moment_only(tmp_path, monkeypatch):
+    """Then the answer is the one of before; the chat begins all the same."""
+    engine = _open(tmp_path, "garden")
+    engine.on_session_end("garden", _talk("garden"))
+    _open(tmp_path, "party", engine)
+    writer = sqlite3.connect(tmp_path / "lcm.db", isolation_level=None)
+    note = type(engine._lifecycle)._note_chat_without_an_end
+    took = []
+
+    def busy(store, *args):
+        writer.execute("BEGIN IMMEDIATE")
+        began = time.monotonic()
+        note(store, *args)
+        took.append(time.monotonic() - began)
+        writer.execute("ROLLBACK")
+
+    monkeypatch.setattr(type(engine._lifecycle), "_note_chat_without_an_end", busy)
+    engine = _open(tmp_path, "later")
+    writer.close()
+    assert took and took[0] < 5 and engine.current_session_id == "later"
+    assert recent._recent_conversation_scope_session_ids(engine) == ["later", "garden"]
+
+
+@pytest.mark.parametrize("other", [
+    dict(platform="telegram", conversation_id="agent:main:telegram:dm:43"),  # another person
+    dict(platform="telegram", conversation_id="agent:main:telegram:group:7"),
+    dict(platform="desktop", conversation_id="agent:main:local:dm:window"),
+    dict(platform="cli"), dict(platform="cron"), dict(platform="subagent"),
+])
+def test_a_chat_that_is_open_elsewhere_is_not_the_one_before(tmp_path, other):
+    """Another person's, one at the computer, a scheduled job's and a helper's: each has a row of its own."""
+    engine = _open(tmp_path, "garden")
+    engine.on_session_end("garden", _talk("garden"))
+    second = LCMEngine(config=LCMConfig(database_path=str(tmp_path / "lcm.db"), embeddings_enabled=False), hermes_home=str(tmp_path))
+    second.on_session_start("elsewhere", context_length=200000, hermes_home=str(tmp_path), **other)
+    second.ingest(_talk("elsewhere"))
+    engine = _open(tmp_path, "later")
+    assert recent._recent_conversation_scope_session_ids(engine) == ["later", "garden"]
+
+
+def test_a_chat_left_open_long_ago_gives_way_to_the_next_closed_one(tmp_path):
+    _open(tmp_path, "old")  # Hermes is killed
+    for chat, before in (("first", "old"), ("second", "first"), ("third", "second")):
+        engine = _open(tmp_path, chat)
+        assert recent._recent_conversation_scope_session_ids(engine) == [chat, before]
+        engine.on_session_end(chat, _talk(chat))
