@@ -1777,8 +1777,8 @@ class IdentityAnchorMixin:
             try:
                 found = [(held, *match) for held in self._identity_anchor_stored_steps(step, shown)
                          if (match := self._identity_anchor_step_media(step, held, asked)) is not None]
-                if len(found) == 1 or found and all(proven for _held, _pairs, proven in found):
-                    held, pairs, proven = found[-1]  # more than one: copies of this step that an older version stored
+                if len(found) == 1:
+                    held, pairs, proven = found[0]
                     for row, message in pairs:
                         with self._ingest_evidence():
                             self._record_ws_host_rewrite(row, message)

@@ -106,8 +106,9 @@ def test_a_running_chat_finds_the_row_of_a_picture(tmp_path, monkeypatch):
         assert not asked and len(stored(engine)) == 10  # each picture is looked up once
 
 
-def test_a_store_that_holds_the_step_twice_gets_no_third_copy(tmp_path, monkeypatch):
-    """An older version stored the step again as text, and with ids off once more at each start. The copies stay."""
+def test_a_store_that_holds_the_step_twice_stays_as_it_was(tmp_path, monkeypatch, id_mode):
+    """An older version stored the step again as text. The copies stay. With ids off each start adds one, as before: the whole
+    list is stored again there, and a step left out of it would leave a gap that no summary crosses."""
     first = [*OPENING, row(3, "look at the screen"), shot_call(4, "c1", "c2"), shot(5, "c1", parts(1)), shot(6, "c2", "a page"),
              row(7, "a cat", "assistant")]
     later = without_times([{**m, "content": SAVED} if m.get("tool_call_id") == "c1" else m for m in first], "assistant", "tool")
@@ -124,7 +125,8 @@ def test_a_store_that_holds_the_step_twice_gets_no_third_copy(tmp_path, monkeypa
             rows = engine._store.get_session_messages("S")
             assert [r["content"] for r in rows[:len(kept)]] == [r["content"] for r in kept]
             calls, results = links(engine)
-            assert calls == results and calls["c1"] == len([r for r in kept if r["tool_call_id"] == "c1"])
+            copies = len([r for r in kept if r["tool_call_id"] == "c1"])
+            assert calls == results and calls["c1"] == copies + (n + 1 if id_mode == "off" else 0)
 
 
 def test_only_the_id_of_hermes_tells_a_new_step_from_an_equal_one(tmp_path, id_mode):
