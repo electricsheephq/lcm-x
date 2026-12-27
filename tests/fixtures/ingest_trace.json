@@ -18846,6 +18846,9 @@
 "store get_session_tail [[\"S\"],{\"limit\":1}]",
 "sql _store sha12/len=5660b9135654/616",
 "store result get_session_tail sha12/len=029534830ed6/390",
+"store read_metadata_json_many [[[\"host_rewrite_identity:1\"]],{}]",
+"sql _store \"SELECT key, value FROM metadata WHERE key IN ('host_rewrite_identity:1')\"",
+"store result read_metadata_json_many {}",
 "store read_metadata_json [[\"folded_tail_lineage:S\"],{}]",
 "sql _store \"SELECT value FROM metadata WHERE key = 'folded_tail_lineage:S'\"",
 "store result read_metadata_json null",
@@ -18904,7 +18907,7 @@
 "sql _store \"PRAGMA schema_version\"",
 "log [\"hermes_lcm.engine\",\"DEBUG\",\"LCM attribution phase=ingest lock_hold_ms=%.3f rows_written=%d bytes_written=%d busy_snapshot_retry=%s\",[0,0,0,false]]",
 "cold-return sha12/len=090cd507464b/123",
-"cold-state sha12/len=8b89919af9be/5796",
+"cold-state sha12/len=613190444345/5804",
 "payloads-cold sha12/len=bf5127ffb6ee/152"
 ],
 "opaque-raw-stub-tool-2": [
@@ -19058,6 +19061,9 @@
 "store get_session_tail [[\"S\"],{\"limit\":2}]",
 "sql _store sha12/len=3b01910b83b4/616",
 "store result get_session_tail sha12/len=ae7be52513be/779",
+"store read_metadata_json_many [[[\"host_rewrite_identity:1\",\"host_rewrite_identity:2\"]],{}]",
+"sql _store sha12/len=5579c89735fe/100",
+"store result read_metadata_json_many {}",
 "store read_metadata_json [[\"folded_tail_lineage:S\"],{}]",
 "sql _store \"SELECT value FROM metadata WHERE key = 'folded_tail_lineage:S'\"",
 "store result read_metadata_json null",
@@ -19116,7 +19122,7 @@
 "sql _store \"PRAGMA schema_version\"",
 "log [\"hermes_lcm.engine\",\"DEBUG\",\"LCM attribution phase=ingest lock_hold_ms=%.3f rows_written=%d bytes_written=%d busy_snapshot_retry=%s\",[0,0,0,false]]",
 "cold-return sha12/len=4e46855bd4f5/245",
-"cold-state sha12/len=783d9b88b32e/6380",
+"cold-state sha12/len=a01545408aa9/6397",
 "payloads-cold sha12/len=bf5127ffb6ee/152"
 ],
 "opaque-raw-stub-user-1": [
@@ -41310,8 +41316,8 @@
 "store read_metadata_json [[\"rotation_predecessor_session:S\"],{}]",
 "sql _store \"SELECT value FROM metadata WHERE key = 'rotation_predecessor_session:S'\"",
 "store result read_metadata_json null",
-"store read_metadata_json_many [[[\"host_rewrite_identity:1\",\"host_rewrite_identity:2\"]],{}]",
-"sql _store sha12/len=5579c89735fe/100",
+"store read_metadata_json_many sha12/len=6c7a9ee5006d/86",
+"sql _store sha12/len=70c1ff59151d/126",
 "store result read_metadata_json_many {}",
 "store read_metadata_json [[\"compaction_commit_proof:S\"],{}]",
 "sql _store \"SELECT value FROM metadata WHERE key = 'compaction_commit_proof:S'\"",
@@ -41378,7 +41384,7 @@
 "log [\"hermes_lcm.engine\",\"DEBUG\",\"LCM ingest route: session=%s route=%s cursor=%d reason=%s stored=%d-%d rows=%d replay_pairs=%d stripped=%d\",[\"S\",\"none\",0,\"not run\",1,3,3,0,0]]",
 "next-return sha12/len=7215c3e0c07d/872",
 "next-aliases sha12/len=62674f2353cd/83",
-"next-state sha12/len=4bee0ece07f7/15809",
+"next-state sha12/len=fd8034f21b9b/15818",
 "sql _store \"PRAGMA data_version\"",
 "sql _store \"PRAGMA schema_version\"",
 "sql _store \"SELECT value FROM ledger_meta WHERE key='digest_salt'\"",
@@ -41408,8 +41414,8 @@
 "store read_metadata_json [[\"rotation_predecessor_session:S\"],{}]",
 "sql _store \"SELECT value FROM metadata WHERE key = 'rotation_predecessor_session:S'\"",
 "store result read_metadata_json null",
-"store read_metadata_json_many [[[\"host_rewrite_identity:1\",\"host_rewrite_identity:2\"]],{}]",
-"sql _store sha12/len=5579c89735fe/100",
+"store read_metadata_json_many sha12/len=6c7a9ee5006d/86",
+"sql _store sha12/len=70c1ff59151d/126",
 "store result read_metadata_json_many {}",
 "store read_metadata_json [[\"compaction_commit_proof:S\"],{}]",
 "sql _store \"SELECT value FROM metadata WHERE key = 'compaction_commit_proof:S'\"",
@@ -41561,7 +41567,7 @@
 "sql _store \"COMMIT\"",
 "log [\"hermes_lcm.engine\",\"DEBUG\",\"LCM attribution phase=ingest lock_hold_ms=%.3f rows_written=%d bytes_written=%d busy_snapshot_retry=%s\",[0,0,0,false]]",
 "cold-return sha12/len=a3f6ee668f7d/2725",
-"cold-state sha12/len=7bea5e63af50/15268",
+"cold-state sha12/len=4e1a88e137c9/15277",
 "payloads-cold sha12/len=23ec262b4245/2811"
 ],
 "protect-large-assistant": [
@@ -42268,6 +42274,9 @@
 "store get_session_tail [[\"S\"],{\"limit\":1}]",
 "sql _store sha12/len=5660b9135654/616",
 "store result get_session_tail sha12/len=7dd9523bcc44/548",
+"store read_metadata_json_many [[[\"host_rewrite_identity:1\"]],{}]",
+"sql _store \"SELECT key, value FROM metadata WHERE key IN ('host_rewrite_identity:1')\"",
+"store result read_metadata_json_many {}",
 "store read_metadata_json [[\"folded_tail_lineage:S\"],{}]",
 "sql _store \"SELECT value FROM metadata WHERE key = 'folded_tail_lineage:S'\"",
 "store result read_metadata_json null",
@@ -42326,7 +42335,7 @@
 "sql _store \"PRAGMA schema_version\"",
 "log [\"hermes_lcm.engine\",\"DEBUG\",\"LCM attribution phase=ingest lock_hold_ms=%.3f rows_written=%d bytes_written=%d busy_snapshot_retry=%s\",[0,0,0,false]]",
 "cold-return sha12/len=f7bf31b76433/2154",
-"cold-state sha12/len=04ab677678ca/12037",
+"cold-state sha12/len=a74464cee079/12045",
 "payloads-cold sha12/len=a70868dc12a5/2660"
 ],
 "reconcile-tool-after-new": [
@@ -52480,6 +52489,9 @@
 "store get_session_tail [[\"S\"],{\"limit\":3}]",
 "sql _store sha12/len=c875205b211b/616",
 "store result get_session_tail sha12/len=82fbc7321cef/1394",
+"store read_metadata_json_many [[[\"host_rewrite_identity:1\",\"host_rewrite_identity:2\"]],{}]",
+"sql _store sha12/len=5579c89735fe/100",
+"store result read_metadata_json_many {}",
 "store read_metadata_json [[\"folded_tail_lineage:S\"],{}]",
 "sql _store \"SELECT value FROM metadata WHERE key = 'folded_tail_lineage:S'\"",
 "store result read_metadata_json null",
@@ -52538,7 +52550,7 @@
 "sql _store \"PRAGMA schema_version\"",
 "log [\"hermes_lcm.engine\",\"DEBUG\",\"LCM attribution phase=ingest lock_hold_ms=%.3f rows_written=%d bytes_written=%d busy_snapshot_retry=%s\",[0,0,0,false]]",
 "cold-return sha12/len=c1f012aaaae1/634",
-"cold-state sha12/len=e67da6d917f2/11069",
+"cold-state sha12/len=34046e3840fa/11086",
 "payloads-cold sha12/len=a431378ad08e/4719"
 ],
 "tool-stub-pair": [
@@ -52692,6 +52704,9 @@
 "store get_session_tail [[\"S\"],{\"limit\":2}]",
 "sql _store sha12/len=3b01910b83b4/616",
 "store result get_session_tail sha12/len=adb49ec1cf94/1095",
+"store read_metadata_json_many [[[\"host_rewrite_identity:1\",\"host_rewrite_identity:2\"]],{}]",
+"sql _store sha12/len=5579c89735fe/100",
+"store result read_metadata_json_many {}",
 "store read_metadata_json [[\"folded_tail_lineage:S\"],{}]",
 "sql _store \"SELECT value FROM metadata WHERE key = 'folded_tail_lineage:S'\"",
 "store result read_metadata_json null",
@@ -52750,7 +52765,7 @@
 "sql _store \"PRAGMA schema_version\"",
 "log [\"hermes_lcm.engine\",\"DEBUG\",\"LCM attribution phase=ingest lock_hold_ms=%.3f rows_written=%d bytes_written=%d busy_snapshot_retry=%s\",[0,0,0,false]]",
 "cold-return sha12/len=47a7fceec7d1/3707",
-"cold-state sha12/len=5e5b77022ab9/17054",
+"cold-state sha12/len=ce65a3ea9d98/17071",
 "payloads-cold sha12/len=a431378ad08e/4719"
 ],
 "tool-stub-recovery": [
@@ -52904,6 +52919,9 @@
 "store get_session_tail [[\"S\"],{\"limit\":2}]",
 "sql _store sha12/len=3b01910b83b4/616",
 "store result get_session_tail sha12/len=eebc925aec25/952",
+"store read_metadata_json_many [[[\"host_rewrite_identity:2\"]],{}]",
+"sql _store \"SELECT key, value FROM metadata WHERE key IN ('host_rewrite_identity:2')\"",
+"store result read_metadata_json_many {}",
 "store read_metadata_json [[\"folded_tail_lineage:S\"],{}]",
 "sql _store \"SELECT value FROM metadata WHERE key = 'folded_tail_lineage:S'\"",
 "store result read_metadata_json null",
@@ -52962,7 +52980,7 @@
 "sql _store \"PRAGMA schema_version\"",
 "log [\"hermes_lcm.engine\",\"DEBUG\",\"LCM attribution phase=ingest lock_hold_ms=%.3f rows_written=%d bytes_written=%d busy_snapshot_retry=%s\",[0,0,0,false]]",
 "cold-return sha12/len=281ae148c616/2300",
-"cold-state sha12/len=d5583b4a446b/12748",
+"cold-state sha12/len=eb7f20baaf1f/12756",
 "payloads-cold sha12/len=f06719063636/2660"
 ],
 "tool-stub-single": [
@@ -53108,6 +53126,9 @@
 "store get_session_tail [[\"S\"],{\"limit\":1}]",
 "sql _store sha12/len=5660b9135654/616",
 "store result get_session_tail sha12/len=7dd9523bcc44/548",
+"store read_metadata_json_many [[[\"host_rewrite_identity:1\"]],{}]",
+"sql _store \"SELECT key, value FROM metadata WHERE key IN ('host_rewrite_identity:1')\"",
+"store result read_metadata_json_many {}",
 "store read_metadata_json [[\"folded_tail_lineage:S\"],{}]",
 "sql _store \"SELECT value FROM metadata WHERE key = 'folded_tail_lineage:S'\"",
 "store result read_metadata_json null",
@@ -53166,7 +53187,7 @@
 "sql _store \"PRAGMA schema_version\"",
 "log [\"hermes_lcm.engine\",\"DEBUG\",\"LCM attribution phase=ingest lock_hold_ms=%.3f rows_written=%d bytes_written=%d busy_snapshot_retry=%s\",[0,0,0,false]]",
 "cold-return sha12/len=f7bf31b76433/2154",
-"cold-state sha12/len=04ab677678ca/12037",
+"cold-state sha12/len=a74464cee079/12045",
 "payloads-cold sha12/len=a70868dc12a5/2660"
 ],
 "tool-stub-warm": [
@@ -53300,6 +53321,9 @@
 "store get_session_tail [[\"S\"],{\"limit\":2}]",
 "sql _store sha12/len=3b01910b83b4/616",
 "store result get_session_tail sha12/len=5b65b8fa20bf/847",
+"store read_metadata_json_many [[[\"host_rewrite_identity:1\"]],{}]",
+"sql _store \"SELECT key, value FROM metadata WHERE key IN ('host_rewrite_identity:1')\"",
+"store result read_metadata_json_many {}",
 "store read_metadata_json [[\"folded_tail_lineage:S\"],{}]",
 "sql _store \"SELECT value FROM metadata WHERE key = 'folded_tail_lineage:S'\"",
 "store result read_metadata_json null",
@@ -53358,7 +53382,7 @@
 "sql _store \"PRAGMA schema_version\"",
 "log [\"hermes_lcm.engine\",\"DEBUG\",\"LCM attribution phase=ingest lock_hold_ms=%.3f rows_written=%d bytes_written=%d busy_snapshot_retry=%s\",[0,0,0,false]]",
 "cold-return sha12/len=8c35cfb6b347/2187",
-"cold-state sha12/len=89a306d872c9/12264",
+"cold-state sha12/len=1bb258d1c3e0/12272",
 "payloads-cold sha12/len=a70868dc12a5/2660"
 ],
 "tools-changed": [
