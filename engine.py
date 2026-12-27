@@ -643,6 +643,7 @@ def _serialize_leaf_input(
     stamps: Sequence[Stamp | None] | None = None,
     saved_tool_payloads: Optional[Dict[int, Optional[str]]] = None,
     previews: bool = True,
+    saved_preview_tokens: Optional[int] = None,
 ) -> Tuple[str, bool]:
     """Serialize messages into labeled text for the summarizer.
 
@@ -651,7 +652,8 @@ def _serialize_leaf_input(
     Stamps align with the original messages, including skipped rows. The leaf selectors charge
     labels separately from the body clip budget.
     Background preparation restores saved media before choosing a chunk.
-    ``externalize_write=False`` previews saved tool results without writing payload files.
+    ``externalize_write=False`` previews saved tool results without writing payload files, in ``saved_preview_tokens``
+    or an eighth of the budget.
     """
     parts: List[List[Any]] = []  # role label, body index, optional saved-preview index or tool-call block
     texts: List[str] = []
@@ -838,7 +840,8 @@ def _serialize_leaf_input(
     shown = bool(pending) and previews  # #3516: a try after a failed one goes without them, as main sends none
     clipped_texts = clip_to_budget(
         texts, budget, kinds,
-        preview_room=preview_room if shown else None, read_preview=read_preview if shown else None,
+        preview_room=preview_room if shown else (lambda *_: saved_preview_tokens) if saved_preview_tokens else None,
+        read_preview=read_preview if shown else None,
     )
     if shown and larger_try and count_rendered(clipped_texts) > budget:
         # #3516: previews are counted one by one, but a larger try must fit its budget as one text (the offline counter

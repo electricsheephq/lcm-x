@@ -48,6 +48,7 @@ from .ingest_protection import (
 )
 from .sidecar_ingest import SIDECAR_SESSION_PREFIX
 from .summary_attempt import is_summary_quota_error
+from .summary_input_clip import share_previews
 from .summary_prefix import is_cover_note
 from .summary_stamps import (
     DateAudit, SenderOrigins, TimeStamp, UserOriginTags, merge_append_source_ids, origin_tags_enabled,
@@ -495,6 +496,7 @@ class _LeafPrep:
         # tokens that a message's saved file adds to its placeholder; only the worker thread uses this. It decides
         # where a chunk ends, never what a summary says: the chosen chunk's files are read again.
         self._saved_sizes: dict[tuple, int] = {}
+        self._preview_sizes: dict[tuple, int] = {}
         self.counters: Counter = Counter()
 
     # -- turn thread ---------------------------------------------------------------------------------------
@@ -1370,8 +1372,16 @@ class _LeafPrep:
             if key and index in restored:
                 if len(self._saved_sizes) >= 4096:
                     self._saved_sizes.clear()
+                    self._preview_sizes.clear()
                 self._saved_sizes[key] = count - stored
+                self._preview_sizes[key] = preview_size(index)
             return count
+
+        def preview_size(index: int) -> int:
+            """What the summary reads of a tool text in a file; opens no file."""
+            if key := saved_key(index):
+                return self._preview_sizes.get(key, 0)
+            return count_tokens(saved_tools.get(id(messages[index])) or "")
 
         def starts_next_merge(previous, next_row):
             return next_row is not None and merge_append_bases.get(next_row["store_id"]) == previous["store_id"]
@@ -1398,21 +1408,34 @@ class _LeafPrep:
                 if not (config.dynamic_leaf_chunk_enabled or config.threshold_full_sweep_enabled):
                     context_cap = int(job.context_length * 0.4) if job.context_length >= 50_000 else None
                     limit = stamped_static_leaf_ceiling(config, context_cap, focus_topic=job.focus_topic)
-            used, end, sums = 0, position, [0]
+            # #1409: previews over an eighth of the input take the room of messages, so it grows no larger than for a chunk
+            # of text. The chunk ends sooner for that, but not below twice the summary we ask for: that must be shorter.
+            least = 2 * max(config.l3_truncate_tokens, _leaf_target_tokens_for(config, minimum))
+            used, over, full, end, sums = 0, -(config.leaf_chunk_tokens // 8), False, position, [0]
             while end < len(messages):
                 used += measure(end)
+                over += preview_size(end)
+                full = over > 0 and used + over > min(chunk_tokens, config.leaf_chunk_tokens) and sums[-1] >= least
                 sums.append(used)
-                if used > limit and end > position:
+                if full or used > limit and end > position:
                     break
                 end += 1
                 if used >= limit:
                     break
-            if used < minimum:
+            if used < minimum and not full:
                 return position  # never a partial chunk: the next turn brings more rows
+
+            def used_to(at):
+                return sums[min(at - position, len(sums) - 1)]
+
             safe_end = position + tool_group_safe_end(messages[position:], end - position)
+            if full and used_to(safe_end) < least:  # a group of many calls: with the few rows before it
+                group_end = safe_end + tool_group_safe_end(messages[safe_end:], 1)
+                if sum(map(measure, range(position, group_end))) <= limit:
+                    safe_end = group_end
             whole = next((at for at in range(safe_end, position, -1)
                           if unit_end(at) and rows[at - 1]["store_id"] not in joined_behind), position)
-            if 2 * sums[min(whole - position, len(sums) - 1)] >= minimum:  # not a call for a few words
+            if used_to(whole) >= (least if full else minimum / 2):  # not a call for a few words
                 return whole
             return leaf_host_unit_end(position, safe_end, len(rows), unit_end) or position
 
@@ -1483,6 +1506,26 @@ class _LeafPrep:
                     if stored_charges is not None else None
                 )
                 rescue_cost = (lambda row: charges[id(row)]) if charges is not None else None
+
+                def serialize(batch, budget_tokens=None, previews=True):
+                    saved, budget = {}, budget_tokens or config.leaf_chunk_tokens
+                    if saved_tools:
+                        text = count_messages_tokens(batch) if rescue_cost is None else sum(map(rescue_cost, batch))
+                        room = budget // 8 + (max(0, min(budget, chunk_tokens) - text) if previews else 0)  # less after a refusal
+                        saved = {"saved_tool_payloads": share_previews(saved_tools, map(id, batch), room),
+                                 "saved_preview_tokens": room}
+                    return _serialize_leaf_input(
+                        batch,
+                        config=config,
+                        hermes_home=job.hermes_home,
+                        session_id=job.session_id,
+                        externalize_write=False,
+                        budget_tokens=budget_tokens,
+                        **({"previews": False} if not previews else {}),
+                        **saved,
+                        **({"stamps": [stamps.get(id(message)) for message in batch]} if stamps else {}),
+                    )
+
                 with stamped_rescue_budget(config, stamps, cost=rescue_cost):
                     result = summarize_leaf_chunk_with_rescue(
                         chunk,
@@ -1491,17 +1534,7 @@ class _LeafPrep:
                         circuit_breaker=job.breaker,
                         spend_guard=_PrepCall(self, guard, job.conversation_id, len(chain) + 1, (job.hermes_home, job.db_path),
                                               job, kept=kept),
-                        serialize=lambda batch, budget_tokens=None, previews=True: _serialize_leaf_input(
-                            batch,
-                            config=config,
-                            hermes_home=job.hermes_home,
-                            session_id=job.session_id,
-                            externalize_write=False,
-                            budget_tokens=budget_tokens,
-                            **({"previews": False} if not previews else {}),
-                            **({"saved_tool_payloads": saved_tools} if saved_tools else {}),
-                            **({"stamps": [stamps.get(id(message)) for message in batch]} if stamps else {}),
-                        ),
+                        serialize=serialize,
                         leaf_target_tokens=lambda tokens: _leaf_target_tokens_for(
                             config, tokens
                         ),

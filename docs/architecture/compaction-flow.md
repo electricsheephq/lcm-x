@@ -109,6 +109,16 @@ its placeholder until the engine restarts, so the worker can read more of it
 than that turn. Both cut it to the chunk limit, and a long reply beside it can
 be cut too.
 
+The worker counts a saved result by its placeholder, so one of its chunks can hold
+many more of them than a chunk of the turn. Beyond the eighth, their previews take
+the room that messages leave free in the chunk, and the chunk ends where both are
+used up (`chunk_end` in `leaf_prep.py`). It doesn't end below twice the summary asked
+for, because a summary must be shorter than its source, and it never splits a tool
+group. Where the previews still don't fit, they share the room equally and each keeps
+its start and its end (`share_previews`). Below about 100 characters each, the oldest
+get none: 100 calls in one message at a chunk of 8,000 tokens. A try after a refused
+one keeps to the eighth.
+
 When both `LCM_BACKGROUND_LEAF_PREP_ENABLED` and
 `LCM_BACKGROUND_MERGE_PREP_ENABLED` are on, turn ends that already enqueue a
 preparation job also plan summary merges. The worker runs the leaf step first.
