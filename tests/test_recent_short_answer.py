@@ -1,0 +1,311 @@
+"""A person's short message in a day's answer brings the message it followed, and never anybody else's (#3333)."""
+
+from datetime import timedelta
+from unittest.mock import patch
+
+import pytest
+
+from hermes_lcm import recent
+from hermes_lcm.dag import SummaryNode
+from tests.test_issue_3688_recent_rest import CONVERSATION, CURRENT, DAY, FINALIZED, read, section
+from tests.test_issue_3688_recent_rest import reader as handles_only_reader  # noqa: F401
+from tests.test_late_message_named_on_its_day import build, leaf
+
+READ_MESSAGES = recent._recent_read_messages
+QUESTION = "When does the bus to the cup leave?"
+EVENING = 23 * 60 + 39
+NEXT_MORNING = 33 * 60
+
+
+@pytest.fixture
+def engine(handles_only_reader, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(recent, "_recent_read_messages", READ_MESSAGES)
+    return handles_only_reader[0]
+
+
+def say(engine, minute, text, role="user", *, stored=None, session=CURRENT, conversation=CONVERSATION, **more):
+    at, written = (DAY + timedelta(minutes=m) for m in (minute, minute if stored is None else stored))
+    with patch("hermes_lcm.store.time.time", return_value=written.timestamp()):
+        return engine._store.append(
+            session, {"role": role, "content": text, "timestamp": at.timestamp(), **more}, conversation_id=conversation)
+
+
+def summed(engine, source, text, session=CURRENT):
+    at = DAY.timestamp() + EVENING * 60
+    return engine._dag.add_node(SummaryNode(
+        session_id=session, summary=text, token_count=4, source_token_count=40, source_ids=[source], source_type="messages",
+        earliest_at=at, latest_at=at, created_at=at, expand_hint="node link"))
+
+
+def between(engine):
+    """A message of the chat before, so that the question doesn't stand right before the answer."""
+    say(engine, EVENING + 0.5, "From the chat before.", session=FINALIZED)
+
+
+def answered(engine, *before, text="5:55", **more):
+    """The line of a short answer after ``before``, which a summary holds, so that its words stand nowhere else."""
+    row = say(engine, EVENING + 1, text, **more)
+    if before:
+        leaf(engine, *before, text="A summary.")
+    payload, result = read(engine)
+    line, = [line for line in section(result)["messages"] if line.startswith(f"#{row} ")]
+    return line.removeprefix(f"#{row} 23:40 user: "), payload
+
+
+def test_the_agent_asks_and_the_answer_is_stored_the_next_day(engine):
+    """The person answers at 23:40, Hermes stores it the next morning, and a new chat asks what was said that day."""
+    chat = {"session": FINALIZED}
+    asked = say(engine, EVENING, QUESTION, "assistant", **chat)
+    summed(engine, asked, "The bus was asked about.", FINALIZED)
+    answer = say(engine, EVENING + 1, "5:55", stored=NEXT_MORNING, **chat)
+
+    day = section(read(engine)[1])
+
+    assert "The bus was asked about." in day["content"]
+    assert day["messages"][-1] == f"#{answer} 23:40 user: 5:55 (after #{asked} assistant: {QUESTION})"
+
+
+# ---- never somebody else's talk
+SECRET = "They will tell nobody about the divorce"
+HEAD = "[Recent Summary (d0, node {})]\n" + SECRET + "\n[Expand for details: the divorce]"
+
+
+def test_not_from_another_session(engine):
+    own = say(engine, EVENING - 1, "The cup is on Saturday.", "assistant")
+    say(engine, EVENING, SECRET, "assistant", session="somebody-else", conversation="other")
+
+    line, payload = answered(engine, own)
+
+    assert line == f"5:55 (after #{own} assistant: The cup is on Saturday.)"
+    assert SECRET not in payload
+
+
+@pytest.mark.parametrize("own, other", [(CONVERSATION, "other"), (CONVERSATION, ""), ("", "other")])
+def test_not_from_another_conversation_in_the_same_session(engine, own, other):
+    say(engine, EVENING - 1, QUESTION, "assistant", conversation=own)
+
+    line, payload = answered(engine, say(engine, EVENING, SECRET, "assistant", conversation=other), conversation=own)
+
+    assert line == "5:55"
+    assert SECRET not in payload
+
+
+@pytest.mark.parametrize("role", ["user", "assistant"])
+@pytest.mark.parametrize("marked", [True, False])
+@pytest.mark.parametrize("content", [
+    HEAD, HEAD + "\n\nand the words behind it", "Some words before it.\n\n" + HEAD, "[CONTEXT COMPACTION] " + SECRET,
+    "[Externalized payload: kind=raw; role=user; preview=" + SECRET + "]",
+], ids=["head", "carrier", "in the middle", "of Hermes", "kept as a file"])
+def test_not_from_a_summary_of_another_chat(engine, content, marked, role):
+    other = say(engine, 5, SECRET, session="somebody-else", conversation="other")
+    node = summed(engine, other, SECRET, "somebody-else")
+    row = say(engine, EVENING, content.replace("{}", str(node)), role)
+    if marked:
+        with engine._store.connection as conn:
+            conn.execute("INSERT INTO message_relations(store_id,kind) VALUES (?,'generated_unproven')", (row,))
+
+    line, payload = answered(engine, row)
+
+    assert line == "5:55"
+    assert "divorce" not in payload
+
+
+# ---- the rules
+@pytest.mark.parametrize("text, brings", [("y" * 40, True), ("y" * 41, False), ("  " + "y" * 40 + "\n", True)])
+def test_a_message_of_few_words(engine, text, brings):
+    asked = say(engine, EVENING, QUESTION, "assistant")
+    line, _ = answered(engine, asked, text=text)
+    assert line == text + (f" (after #{asked} assistant: {QUESTION})" if brings else "")
+
+
+def test_only_a_persons_message(engine):
+    asked = say(engine, EVENING, QUESTION)
+    leaf(engine, asked)
+    row = say(engine, EVENING + 1, "5:55", "assistant")
+    assert section(read(engine)[1])["messages"][-1] == f"#{row} 23:40 assistant: 5:55"
+
+
+@pytest.mark.parametrize("role", ["user", "assistant", "tool", "system"])
+def test_it_followed_a_person_or_the_agent(engine, role):
+    say(engine, EVENING - 1, "An earlier one.", "assistant")
+    say(engine, EVENING - 0.5, "From the chat before.", session=FINALIZED)
+    line, payload = answered(engine, say(engine, EVENING, "The bus.", role))
+    assert line == ("5:55 (after #3 " + role + ": The bus.)" if role in ("user", "assistant") else "5:55")
+    assert role in ("user", "assistant") or "The bus." not in payload
+
+
+def test_a_message_without_words_has_nothing_to_show(engine):
+    assert answered(engine, say(engine, EVENING, " \n ", "assistant"))[0] == "5:55"
+
+
+@pytest.mark.parametrize("sent, stored, answer_stored, brings", [
+    (EVENING - 59, None, None, True), (EVENING - 60, None, None, False),
+    (EVENING - 59, None, NEXT_MORNING, True), (EVENING - 60, None, NEXT_MORNING, False),
+    (EVENING - 59, NEXT_MORNING, NEXT_MORNING, True), (EVENING - 60, NEXT_MORNING, NEXT_MORNING, False),
+    (NEXT_MORNING, None, NEXT_MORNING, False),
+], ids=["an hour", "more", "late: an hour", "late: more", "both late: an hour", "both late: more", "it came later"])
+def test_at_most_an_hour_by_the_times_that_count(engine, sent, stored, answer_stored, brings):
+    asked = say(engine, sent, QUESTION, "assistant", stored=stored)
+    between(engine)
+    assert ("(after" in answered(engine, asked, stored=answer_stored)[0]) == brings
+
+
+def test_what_stands_right_before_is_not_repeated(engine):
+    asked = say(engine, EVENING, QUESTION, "assistant")
+    assert answered(engine)[0] == "5:55"
+    called = say(engine, EVENING + 2, "Which bus?", "assistant", tool_calls=[
+        {"id": "call-1", "type": "function", "function": {"name": "clarify", "arguments": "{}"}}])
+    row = say(engine, EVENING + 3, "the red one")
+
+    messages = section(read(engine)[1])["messages"]
+
+    assert [line.split()[0] for line in messages[1:]] == [f"#{n}" for n in (asked, asked + 1, called, called, row)]
+    assert messages[-1] == f"#{row} 23:42 user: the red one"
+
+
+def test_a_message_stored_twice_did_not_follow_itself(engine):
+    leaf(engine, say(engine, EVENING, "5:55"))
+    row = say(engine, EVENING + 1, "5:55")
+    assert section(read(engine)[1])["messages"][-1] == f"#{row} 23:40 user: 5:55"
+
+
+def test_it_is_repeated_if_another_message_stands_between(engine):
+    asked = say(engine, EVENING, QUESTION, "assistant")
+    between(engine)
+    assert answered(engine)[0] == f"5:55 (after #{asked} assistant: {QUESTION})"
+
+
+@pytest.mark.parametrize("length", [160, 161])
+def test_one_line_of_at_most_160_characters_the_end_of_it(engine, length):
+    words = "The table\n\nstands.  " + "x" * (length - 19 - len(QUESTION)) + " " + QUESTION
+    asked = say(engine, EVENING, words, "assistant")
+    line, _ = answered(engine, asked)
+    shown = line.removeprefix(f"5:55 (after #{asked} assistant: ").removesuffix(")")
+    whole = " ".join(words.split())
+    assert len(whole) == length and len(shown) == 160
+    assert shown == (whole if length == 160 else "..." + whole[-157:])
+
+
+def test_the_own_summary_in_front_of_it_is_taken_off(engine):
+    covered = say(engine, 1, "covered")
+    node = summed(engine, covered, "covered message summary")
+    asked = say(engine, EVENING, (
+        f"[Recent Summary (d0, node {node})]\ncovered message summary\n[Expand for details: node link]\n\nAnd the bus?"))
+    with engine._store.connection as conn:
+        conn.execute("INSERT INTO message_relations(store_id,kind) VALUES (?,'generated_unproven')", (asked,))
+    between(engine)
+    assert answered(engine)[0] == f"5:55 (after #{asked} user: And the bus?)"
+
+
+def test_a_secret_is_masked_as_everywhere(engine):
+    engine._store._ingest_protection_config = engine._config
+    engine._config.sensitive_patterns_enabled = True
+    engine._config.sensitive_patterns = ["api_key"]
+    asked = say(engine, EVENING, "Is it api_key=sk-abcdefghijklmnopqrstuvwxyz123456 or not?", "assistant")
+    line, payload = answered(engine, asked)
+    assert "(after" in line and "abcdefghijklmnop" not in payload
+
+
+# ---- the room
+def test_it_goes_before_a_message_is_shortened(engine, monkeypatch):
+    asked = say(engine, EVENING, QUESTION, "assistant")
+    leaf(engine, asked)
+    say(engine, EVENING + 1, "5:55")
+    long = say(engine, EVENING + 2, "?")
+    addition = f" (after #{asked} assistant: {QUESTION})"
+
+    def answer(length):
+        with engine._store.connection as conn:
+            conn.execute("UPDATE messages SET content = ? WHERE store_id = ?", ("w" * length, long))
+        payload, result = read(engine)
+        return len(payload), addition in payload, section(result)["messages_shortened"], result["truncated"]
+
+    size, *rest = answer(15_000)
+    assert rest == [True, 0, False]
+    fits = 15_000 + 20_000 - size
+    assert answer(fits) == (20_000, True, 0, False)
+    assert answer(fits + 1)[1:] == (False, 0, False)  # Without it all messages still stand whole.
+    assert answer(fits + len(addition)) == (20_000, False, 0, False)
+    assert answer(fits + len(addition) + 1)[1:] == (False, 1, True)
+
+
+def test_a_long_text_makes_room_for_it(engine):
+    asked = say(engine, EVENING, QUESTION + " Say it again." * 40, "assistant")
+    leaf(engine, asked, text="what the summary says " * 1500)
+    rows = [say(engine, EVENING + 1, "5:55", stored=NEXT_MORNING)]
+    for n in range(6):
+        leaf(engine, say(engine, EVENING + 2 + n, f"{n} " + "Say it again. " * 40, "assistant"), text="more")
+        rows.append(say(engine, EVENING + 2.5 + n, "5:55", stored=NEXT_MORNING))
+
+    day = section(read(engine)[1])
+
+    assert day["content_truncated"]
+    assert ["(after #" in line for line in day["messages"][1:]] == [True] * len(rows)
+
+
+# ---- the reading, and everybody else's answers
+def trace(engine):
+    statements = []
+    engine._dag.connection.set_trace_callback(statements.append)
+    try:
+        payload, _ = read(engine)
+    finally:
+        engine._dag.connection.set_trace_callback(None)
+    return payload, len(statements)
+
+
+def without(monkeypatch, engine):
+    with monkeypatch.context() as off:
+        off.setattr(recent, "_SHORT_ANSWER", -1)
+        return trace(engine)
+
+
+def test_one_query_for_all_short_answers(engine, monkeypatch):
+    for n in range(50):
+        say(engine, n, "yes")
+    payload, count = trace(engine)
+    assert (payload, count - 1) == without(monkeypatch, engine)
+
+
+@pytest.mark.parametrize("words", ["Is there really no earlier bus for all of us?", "yes " * 11])
+def test_other_answers_keep_their_bytes_and_cost_no_query(engine, monkeypatch, words):
+    for n in range(500 if words.startswith("yes") else 5):
+        say(engine, n, words)
+        say(engine, n + 0.5, words if n else "Short, but the agent's.", "assistant")
+    assert trace(engine) == without(monkeypatch, engine)
+
+
+def test_a_day_too_long_to_stand_whole_is_not_asked(engine, monkeypatch):
+    for n in range(400):
+        say(engine, n, "yes")
+        say(engine, n + 0.5, "word " * 20, "assistant")
+    assert trace(engine) == without(monkeypatch, engine)
+
+
+def test_without_the_index_the_line_stays(engine):
+    asked = say(engine, EVENING, QUESTION, "assistant")
+    engine._store._conn.execute("DROP INDEX idx_msg_session")
+    assert answered(engine, asked)[0] == "5:55"
+
+
+def test_beside_a_stored_text_and_without_time_for_it(engine, handles_only_reader, monkeypatch):  # noqa: F811
+    asked = say(engine, EVENING, QUESTION, "assistant")
+    leaf(engine, asked)
+    engine._config.l3_truncate_tokens = 1  # A tiny day is asked too.
+    build(handles_only_reader, DAY, model=lambda text, **_: ("The bus was asked about.", 5))
+    row = say(engine, EVENING + 1, "5:55", stored=NEXT_MORNING)
+
+    def last_line():
+        day, = read(engine)[1]["sections"]
+        assert day["kind"] == "rollup" and day["content"].endswith("The bus was asked about.")
+        return day["messages"][-1]
+
+    assert last_line() == f"#{row} 23:40 user: 5:55 (after #{asked} assistant: {QUESTION})"
+    execute = recent._RecentDayQueries.execute
+
+    def late(self, sql, params=()):
+        if "WITH pair" in sql:
+            raise recent._RecentQueryDeadline
+        return execute(self, sql, params)
+    monkeypatch.setattr(recent._RecentDayQueries, "execute", late)
+    assert last_line() == f"#{row} 23:40 user: 5:55"

@@ -1218,6 +1218,7 @@ class _RecentSection:
     uncovered: tuple[tuple[int, float], ...] = ()
     load_rest: dict[str, Any] | None = None
     said: list[_Said] | None = None
+    followed: dict[str, str] | None = None  # What a short answer followed, by the "#11" its line begins with.
     unread: int = 0  # Messages beyond the most whose words are read.
     rows: dict[int, tuple[str, float]] | None = None  # The session and time of each uncovered message, once read.
     beside: bool = False  # Its text lacks messages that a summary holds or that were stored later.
@@ -1390,6 +1391,9 @@ _PAUSE_SECONDS = 1800  # A longer silence starts a new stretch of the day.
 _STRETCH_MESSAGES = 12  # So does this many messages without one; more on a day with very many.
 _MOST_WORDS = 2000  # A busy month can have many thousands beside its text; the late ones come first.
 _MESSAGE_CUTS = (60, 200, 600, 2000, 5000, 10_000, 15_000, 20_000)
+_SHORT_ANSWER = 40  # Characters: "yes, the red one on the left please" has 35.
+_FOLLOWED_CHARS = 160
+_FOLLOWED_SECONDS = 3600
 
 
 @dataclass
@@ -1472,6 +1476,44 @@ def _read_section_messages(conn, section, event_time_dates, own):
             for name in (str(name or "a tool") for name in names):
                 run.tools[name] = run.tools.get(name, 0) + 1
     section.said = said
+    _read_what_they_followed(conn, section, behind, own)
+
+
+def _read_what_they_followed(conn, section, behind, own):
+    """Find the message that each short answer of the person followed: alone, "5:55" says nothing."""
+    section.followed, said = {}, section.said
+    short = {item.first: item.text.strip() for item in said if item.role == "user" and len(item.text.strip()) <= _SHORT_ANSWER}
+    # It is shown only if all messages stand whole.
+    if not short or section.unread or sum(item.chars for item in said) > _tools._LCM_RECENT_MAX_RESPONSE_CHARS:
+        return
+    from .engine import LCMEngine
+    try:
+        rows = conn.execute(
+            "WITH pair AS (SELECT store_id AS answer, (SELECT MAX(earlier.store_id) FROM messages earlier INDEXED BY idx_msg_session "
+            "WHERE earlier.session_id = messages.session_id AND earlier.store_id < messages.store_id) AS before "
+            "FROM json_each(?) source CROSS JOIN messages ON messages.store_id = source.value) "
+            f"SELECT answer, store_id, role, COALESCE(conversation_id, ''), timestamp, {own.sent if own else 'NULL'}, "
+            "CASE WHEN store_id = before AND role IN ('user', 'assistant') THEN content END "
+            "FROM pair CROSS JOIN messages ON store_id IN (answer, before) ORDER BY answer, store_id DESC", (json.dumps(list(short)),),
+        ).fetchall()
+    except (_RecentQueryDeadline, sqlite3.Error):
+        return
+    right_before = {later.first: item.first for item, later in zip(said, said[1:])}
+    for answer, store_id, role, conversation, stored, sent, text in rows:
+        moment = stored if sent is None else message_moment(stored, sent, own.calendar)
+        if store_id == answer:
+            chat, answered = conversation, moment
+            continue
+        text = str(behind.get(store_id, text) or "")
+        # A summary can tell of another chat, and the file note of a long message can quote one. The same words are its own copy.
+        if (conversation != chat or not 0 <= answered - moment <= _FOLLOWED_SECONDS or right_before.get(answer) == store_id
+                or text.strip() == short[answer]
+                or "[Expand for details:" in text or text.startswith("[Externalized payload:")
+                or LCMEngine._is_context_summary_content(text)):
+            continue
+        if words := " ".join(text.split()):
+            words = words if len(words) <= _FOLLOWED_CHARS else "..." + words[3 - _FOLLOWED_CHARS:]
+            section.followed[f"#{answer}"] = f" (after #{store_id} {role}: {words})"
 
 
 def _message_steps(said):
@@ -1569,6 +1611,7 @@ def _words_room(said, budget):
     """The room that the person's own words get before the texts take theirs."""
     words = [_json_text_cost(item.text[:_MESSAGE_CUTS[1]]) + 40 for _, section in said
              for item in section.said if item.role == "user"]
+    words += [_json_text_cost(more) for _, section in said for more in section.followed.values()]
     return min(sum(words) + 200 * len(said), budget // 4) if words else 0  # 200 for the names and counts around them.
 
 
@@ -1578,6 +1621,13 @@ def _fit_said(result, said, calendar, limit):
     for index, (field, section) in reversed(list(enumerate(said))):
         size = len(_encode_recent(result))
         whole &= _fit_messages(result, field, section, calendar, size + max(0, limit - size) // (index + 1))
+    room = limit - len(_encode_recent(result))
+    for field, section in said if whole else ():
+        for index, line in enumerate(field["messages"]):
+            more = section.followed.get(line.split(" ", 1)[0], "")
+            if (cost := _json_text_cost(more)) <= room:
+                field["messages"][index] += more
+                room -= cost
     return whole
 
 

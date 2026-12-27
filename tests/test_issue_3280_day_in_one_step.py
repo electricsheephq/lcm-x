@@ -390,7 +390,7 @@ def test_a_stored_summary_head_is_taken_off_without_a_search_for_the_original(re
     finally:
         engine._dag.connection.set_trace_callback(None)
 
-    assert messages[1].endswith("00:01 user: go on with the roof")
+    assert messages[1].endswith("00:01 user: go on with the roof (after #1 user: covered message)")
     # The same words at another time are another message, and unknown words are never lost.
     assert messages[2:4] == [f"#{alone} 00:05 user: words that stand nowhere else",
                              f"#{again} 00:09 user: go on with the roof"]
