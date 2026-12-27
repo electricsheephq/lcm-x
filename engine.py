@@ -13448,11 +13448,10 @@ class LCMEngine(
         *, discard_leading_assistant_witnesses=False,
     ):
         witness_rows = enumerate(rows)
+        leading, carried_heads = [], set()
         if discard_leading_assistant_witnesses:
-            # Gateway cleanup drops assistant/tool rows before the first user.
-            witness_rows = itertools.dropwhile(
-                lambda item: item[1].get("role") in {"assistant", "tool"}, witness_rows,
-            )
+            leading = list(itertools.takewhile(lambda row: row.get("role") in {"assistant", "tool"}, rows))
+            witness_rows = itertools.islice(witness_rows, len(leading), None)
         witnesses = [*leading_messages, *(row for index, row in witness_rows if index not in carriers)]
         selected_nodes = set(summary_node_ids)
         visible_nodes = selected_nodes.copy()
@@ -13512,6 +13511,8 @@ class LCMEngine(
                     projected.append(row)
                 continue
             missing = list(dict.fromkeys(node_id for node_id in node_ids if node_id not in available))
+            if leading and missing == node_ids:
+                carried_heads.add(row["content"][:prefix_end])
             if missing == node_ids and not source_visible:
                 projected.append(row)
             elif missing or not source_visible:
@@ -13533,6 +13534,12 @@ class LCMEngine(
                 seen_sources.add(source_id)
             if missing:
                 available.update(self._head_copy_represented_nodes(missing, needed - available))
+        # Only a bare copy of a verified head kept whole in a carrier can leave the front.
+        if carried_heads:
+            projected[:len(leading)] = [row for row in leading if not (
+                row.get("role") == "assistant" and isinstance(row.get("content"), str)
+                and row["content"] in carried_heads
+                and not any(row.get(key) for key in ("api_content", "tool_calls", "tool_call_id", "name")))]
         if budget_heads:
             anchor_count = self._leading_anchor_count(projected)
             projected[anchor_count:anchor_count] = budget_heads
