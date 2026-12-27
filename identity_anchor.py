@@ -1748,13 +1748,13 @@ class IdentityAnchorMixin:
             self._raise_ingest_busy(exc)
             logger.warning("LCM picture messages could not be compared (%s); storing them as before", type(exc).__name__)
 
-    def _identity_anchor_note_tool_media(self, messages) -> dict:
+    def _identity_anchor_note_tool_media(self, messages, since: int = 0) -> dict:
         """A picture that a tool returned comes back from Hermes' database as text. Record that text for the stored row, as
         for a person's picture, but for a whole step or not at all: the call and each of its results must stand for one stored
         step, else a result could be stored without its call. A model can use a call id again, so something must prove that
         it is that step: an id of Hermes, a time, or the user's message before it. With host ids on, ``host_uid`` finds the
         rows. Returns {index in ``messages``: store id} for the steps that an id or a time proves, if the list shows none of
-        their call ids a second time: that would be a new step."""
+        their call ids a second time: that would be a new step. ``since``: only steps with a row from there on."""
         known: dict = {}
         if not identity_anchor_enabled() or not self._session_id or uid_recognition_enabled(self):
             return known
@@ -1771,7 +1771,7 @@ class IdentityAnchorMixin:
             step, start, at = messages[at:end], at, end
             shown = next((k for k, m in enumerate(step) if m.get("role") == "tool" and isinstance(m.get("content"), str)
                           and _HERMES_SCREENSHOT_LINE_RE.search(m["content"])), None)
-            if not shown or step[0].get("role") != "assistant" or not step[0].get("tool_calls"):
+            if not shown or end <= since or step[0].get("role") != "assistant" or not step[0].get("tool_calls"):
                 continue
             try:
                 found = [(held, *match) for held in self._identity_anchor_stored_steps(step, shown)

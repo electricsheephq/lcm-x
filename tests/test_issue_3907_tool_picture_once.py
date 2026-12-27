@@ -88,3 +88,19 @@ def test_a_new_picture_beside_the_old_one_under_one_call_id_is_stored(tmp_path, 
                                     shot(5, "call_0", SAVED), row(8, "a cat", "assistant")], *timeless))
         calls, results = links(engine)
         assert calls == results and calls["call_0"] >= 2
+
+
+def test_a_running_chat_finds_the_row_of_a_picture(tmp_path, monkeypatch):
+    """A gateway reads its list from the database at each turn: without its row, a prepared summary of it is refused."""
+    first = [*OPENING, row(3, "look at the screen"), shot_call(4, "c1", "c2"), shot(5, "c1", parts(1)), shot(6, "c2", "a page"),
+             row(7, "a cat", "assistant")]
+    later = without_times([{**m, "content": SAVED} if m.get("tool_call_id") == "c1" else m for m in first], "assistant", "tool")
+    with opened(tmp_path) as engine:
+        turn(engine, first)
+        messages = turn(engine, later, row(8, "and now?"))
+        ids = engine._get_store_id_map_for_messages(messages)
+        assert [ids.get(id(m)) for m in messages] == list(range(1, 9))
+        asked = []
+        monkeypatch.setattr(type(engine._store), "find_session_tool_rows", lambda *a, **k: asked.append(a) or [])
+        turn(engine, messages, row(9, "a dog", "assistant"), row(10, "thanks"))
+        assert not asked and len(stored(engine)) == 10  # each picture is looked up once

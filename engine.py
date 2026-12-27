@@ -10774,6 +10774,8 @@ class LCMEngine(
                 audit_from = next((idx for idx, identity in enumerate(current_prefix_identities)
                                    if idx >= accepted_compaction_prefix
                                    and identity != cached_source_identities[idx]), None)
+                if audit_from is not None:
+                    self._identity_anchor_note_tool_media(messages, audit_from)
             try:
                 backfill_cursor = min(today, cursor) if ledger_run["k"] else cursor
                 if ((reconciled_existing_session or accepted_compaction_prefix) and backfill_cursor > 0
