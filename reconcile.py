@@ -3679,8 +3679,8 @@ class ReconcileMixin:
             # A failed turn can end with the file mark itself. Hermes appends to that short text, not the
             # restored paste, so even the joined message can be much shorter than the stored original.
             identity = self._message_replay_identity(message)
-            if any(row.get("role") == "user" and _mark_stands_alone(row["content"])
-                   and identity[1].startswith(row["content"] + "\n\n") for row in rows):
+            if any(row.get("role") == "user" and isinstance(mark := row.get("content"), str) and _mark_stands_alone(mark)
+                   and identity[1].startswith(mark + "\n\n") for row in rows):
                 return True
             held = [len(self._message_replay_identity(row, stored_row=True)[1]) for row in rows if row.get("role") == "user"]
             return bool(held) and len(identity[1]) > max(held)
