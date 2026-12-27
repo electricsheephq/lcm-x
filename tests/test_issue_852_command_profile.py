@@ -1,7 +1,6 @@
 """Slash commands must respect profile and bound-session ownership (#852)."""
 
 import importlib.util
-from contextlib import suppress
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -369,6 +368,40 @@ def test_dispose_transient_engine_marks_clone_closed(plugin, engines):
     assert transient.__dict__.get("_store") is None
 
 
+def test_cold_read_does_not_initialize_optional_storage(plugin, engines, monkeypatch, tmp_path):
+    # Launch profile enables every optional feature; a cold read must not
+    # create query-view/assertion/entity/rollup artifacts in the target
+    # store under launch policy.
+    prototype, session = engines
+    prototype._config.query_views_enabled = True
+    prototype._config.adaptive_retrieval_enabled = True
+    prototype._config.assertions_enabled = True
+    prototype._config.entities_enabled = True
+    _install_profile_helper(monkeypatch, tmp_path)
+
+    def _tables(db_path):
+        with sqlite3.connect(db_path) as conn:
+            return {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+
+    before = _tables(session._store.db_path)
+    handler, _ = _handler(plugin, monkeypatch, prototype, {
+        "HERMES_SESSION_ID": "fresh-session", "HERMES_SESSION_PROFILE": "session",
+    })
+    handler("status")
+    after = _tables(session._store.db_path)
+    leaked = {
+        name
+        for name in after - before
+        if any(k in name for k in ("query_view", "assertion", "entit", "rollup"))
+    }
+    assert leaked == set()
+
+
 def test_cold_bind_failure_preserves_sibling_preparation(
     plugin, engines, monkeypatch, tmp_path
 ):
@@ -391,7 +424,10 @@ def test_cold_bind_failure_preserves_sibling_preparation(
     generation_before = leaf_prep._LEAF_PREP.generation(db_path)
 
     # Force a late helper failure inside _bind_storage.
+    bind_attempts = []
+
     def failing_ctor(*_args, **_kwargs):
+        bind_attempts.append(1)
         raise RuntimeError("simulated helper failure")
 
     monkeypatch.setattr(
@@ -401,11 +437,12 @@ def test_cold_bind_failure_preserves_sibling_preparation(
         "HERMES_SESSION_ID": "fresh-session", "HERMES_SESSION_PROFILE": "session",
     })
 
-    # The bind failure may surface as an exception from lazy helper access;
-    # either way the sibling preparation generation must be untouched and
-    # no discard may have run.
-    with suppress(Exception):
+    # The bind failure surfaces from lazy helper access during dispatch.
+    # Prove the failure actually ran (counter == 1), then assert the
+    # sibling preparation generation is untouched and no discard ran.
+    with pytest.raises(RuntimeError, match="simulated helper failure"):
         handler("status")
+    assert bind_attempts == [1]
     assert leaf_prep._LEAF_PREP.generation(db_path) == generation_before
     assert discards == []
 

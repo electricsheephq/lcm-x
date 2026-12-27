@@ -276,6 +276,7 @@ def _make_command_handler(handle_lcm_command, engine, resolve_active_lcm_engine,
         context_session_id = _session_context_value("HERMES_SESSION_ID")
         context_conversation_id = _session_context_value("HERMES_SESSION_KEY")
         transient_engine = None
+        _selected = None
         try:
             # Classification precedes fallback construction. A cold cross-profile
             # write therefore returns the existing refusal without opening or
@@ -363,6 +364,17 @@ def _make_command_handler(handle_lcm_command, engine, resolve_active_lcm_engine,
                     # Never inherit the launch profile's sharing opt-in: the
                     # transient reader is strictly own-path/stamp-matched.
                     transient_engine._config.allow_shared_database = False
+                    # A read-only diagnostic clone must not initialize
+                    # optional storage under launch-profile policy: force
+                    # every optional feature gate _bind_storage consults
+                    # off, so binding cannot create rollup/query-view/
+                    # assertion/entity artifacts the target profile opted
+                    # out of (or never enabled).
+                    transient_engine._config.temporal_rollups_enabled = False
+                    transient_engine._config.query_views_enabled = False
+                    transient_engine._config.adaptive_retrieval_enabled = False
+                    transient_engine._config.assertions_enabled = False
+                    transient_engine._config.entities_enabled = False
                     if _cfg_path:
                         transient_engine._config.database_path = str(_selected)
                     # Default branch: leave database_path empty so status
