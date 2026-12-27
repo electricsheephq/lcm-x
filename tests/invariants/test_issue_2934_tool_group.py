@@ -5,6 +5,8 @@ from random import Random
 import pytest
 
 from hermes_lcm import host_uid_emit, tokens
+from hermes_lcm.config import LCMConfig
+from hermes_lcm.engine import LCMEngine
 from hermes_lcm.tool_pairs import repair_tool_pairs
 from tests.invariants.test_issue_2781_placeholder_walk import (
     _frontier, _group, _mode, _msg, _open, _opening, _pass, _present_node_sources, _rows,
@@ -148,3 +150,169 @@ def test_a_stored_row_between_call_and_result_does_not_split_the_group(
         engine.ingest(deepcopy(following))
         frontier = _frontier(engine)
         _check(engine, following, _pass(engine, deepcopy(following)), frontier)
+
+
+@pytest.fixture
+def shipped(tmp_path, monkeypatch, _isolated, provider):
+    _mode(monkeypatch, "unset")
+    _state_db(tmp_path, [("S", None, None)])
+    engines = []
+
+    def start(**options):
+        config = LCMConfig(database_path=str(tmp_path / "lcm.db"), **options)
+        engine = LCMEngine(config=config, hermes_home=str(tmp_path))
+        engines.append(engine)
+        engine.on_session_start("S", platform="telegram", context_length=96_000, conversation_id="conv")
+        return engine
+
+    yield start
+    for engine in engines:
+        engine.shutdown()
+
+
+def _pad(name, size):
+    return name + " abc" * size
+
+
+def _turns(start, count):
+    return [_msg(str(i), "user" if i % 2 == 0 else "assistant", _pad(str(i), 1000))
+            for i in range(start, start + 2 * count)]
+
+
+def _joined(engine, system, *, leading=0, turns=27):
+    # The host's 24k selection fits both pairs. Counting the stored caller as well
+    # stops the store walk just after the join. The first result is sent as a preview.
+    chat = Chat()
+    if system:
+        chat.rows.append(chat.row("system", "system"))
+    chat.rows += _turns(500, leading)
+    rows = chat.turn("t", "earlier", "target")
+    rows[2]["content"] = _pad("before", 8000)
+    rows[3]["content"] = _pad("caller", 4800)
+    rows[4]["content"] = _pad("target", 10_000)
+    engine.ingest([*chat.rows, *deepcopy(rows)])
+    rows.insert(3, chat.row("sent", "assistant", "the parcel has arrived"))
+    view = loaded([*chat.rows, *rows]) + _turns(0, turns)
+    engine.ingest(deepcopy(view))
+    return view
+
+
+def _compact(engine, view):
+    engine.note_turn_complete()
+    frontier = _frontier(engine)
+    out = engine.compress(deepcopy(view), current_tokens=tokens.count_messages_tokens(view))
+    _check(engine, view, out, frontier)
+    return out
+
+
+@pytest.mark.parametrize("system", [False, True])
+@pytest.mark.parametrize("limit", [9000, 7500])
+def test_size_refusal_still_covers_the_joined_call_and_result(shipped, provider, system, limit):
+    engine = shipped()
+    sizes, refused, accepted = [], [], []
+
+    def reply(prompt):
+        sizes.append(tokens.count_tokens(prompt))
+        if sizes[-1] > limit:
+            if "target abc" in prompt:
+                refused.append(sizes[-1])
+            raise RuntimeError("maximum context length exceeded")
+        if "target abc" in prompt and "caller abc" in prompt:
+            accepted.append(sizes[-1])
+        return f"Summary number {len(sizes)}.\nExpand for details about: turns"
+
+    provider.result = reply
+    view = _joined(engine, system)
+    caller, result = [row["store_id"] for row in _rows(engine)
+                      if row.get("tool_calls") or row["role"] == "tool"][-2:]
+    progress = []
+    for step in range(3):
+        if step:
+            engine.on_session_start("S", boundary_reason="compression", old_session_id="S", platform="telegram",
+                                    context_length=96_000, conversation_id="conv")
+            for turn in range(40):
+                view += _turns(100 * step + 2 * turn, 1)
+                if tokens.count_messages_tokens(view) >= engine.threshold_tokens:
+                    break
+            engine.ingest(deepcopy(view))
+        assert tokens.count_messages_tokens(view) >= engine.threshold_tokens
+        start = len(sizes)
+        view = _compact(engine, view)
+        progress.append((_frontier(engine), len(sizes) - start))
+        assert {caller, result} <= _present_node_sources(engine, view)
+    print("frontier and provider calls", limit, system, progress)
+    assert refused and accepted  # A retry read the caller and the externalized result's preview.
+    assert any({caller, result} <= set(node.source_ids) for node in engine._dag.get_session_nodes("S")
+               if node.source_type == "messages")
+
+
+def test_sweep_cost_with_twenty_rows_between_results(shipped, provider):
+    engine = shipped()
+    sizes = []
+
+    def reply(prompt):
+        sizes.append(tokens.count_tokens(prompt))
+        return f"Summary number {len(sizes)}.\nExpand for details about: turns"
+
+    provider.result = reply
+    call, one, two = _group("read")
+    call["content"] = _pad("caller", 4000)
+    one["content"], two["content"] = _pad("one", 18_500), _pad("two", 1000)
+    between, tail = _turns(0, 10), _turns(20, 17)
+    engine.ingest(deepcopy([call, one, *between, two, *tail]))
+    view = [call, one, two, *between, *tail]
+    engine.ingest(deepcopy(view))
+    assert [row["store_id"] for row in _rows(engine) if row["role"] == "tool"] == [2, 23]
+    _compact(engine, view)
+    print("sweep calls and prompt tokens", len(sizes), sum(sizes))
+    assert engine._last_threshold_full_sweep["leaf_passes"] == len(sizes)
+    assert len(_rows(engine)) == len(view)
+
+
+@pytest.mark.parametrize("system", [False, True])
+def test_prepared_piece_promotes_before_the_joined_group(shipped, _isolated, provider, system):
+    engine = shipped(background_leaf_prep_enabled=True)
+    view = _joined(engine, system, leading=11, turns=19)
+    _turn_end(engine, deepcopy(view))
+    out = _compact(engine, view)
+    assert provider.on("lcm-leaf-prep") and _isolated.counters["promoted"] > 0
+    assert provider.on("MainThread")
+    assert {row["store_id"] for row in _rows(engine) if row["role"] == "tool"} <= _present_node_sources(engine, out)
+
+
+@pytest.mark.parametrize("system", [False, True])
+def test_cold_restart_with_a_kept_group_stores_nothing_twice(shipped, provider, system):
+    def once(prompt):
+        if len(provider.calls) > 1:
+            raise RuntimeError("model not found")
+        return "First summary.\nExpand for details about: turns"
+
+    provider.result = once
+    engine = shipped()
+    view = _joined(engine, system)
+    before = [(r["store_id"], r["content"]) for r in _rows(engine)]
+    out = _compact(engine, view)
+    assert any(row.get("tool_call_id") == "t-target-id" for row in out)
+    result, = [r["store_id"] for r in _rows(engine) if r.get("tool_call_id") == "t-target-id"]
+    assert _frontier(engine) < result
+    engine.shutdown()
+
+    provider.result = "Next summary.\nExpand for details about: turns"
+    engine = shipped()
+    engine.ingest(deepcopy(out))
+    assert [(r["store_id"], r["content"]) for r in _rows(engine)] == before
+    following = out + _turns(100, 8)
+    engine.ingest(deepcopy(following))
+    assert result in _present_node_sources(engine, _compact(engine, following))
+    assert len(_rows(engine)) == len(before) + 16
+
+
+@pytest.mark.parametrize("system", [False, True])
+def test_stopped_tool_does_not_hold_its_group_forever(shipped, system):
+    engine = shipped()
+    call, one, _ = _group("read")  # Hermes stopped before the second result arrived.
+    view = ([_msg("system", "system")] if system else []) + [call, one, *_turns(0, 37)]
+    engine.ingest(deepcopy(view))
+    out = _compact(engine, view)
+    assert not any(row.get("tool_calls") or row["role"] == "tool" for row in out)
+    assert len(_rows(engine)) == len(view)

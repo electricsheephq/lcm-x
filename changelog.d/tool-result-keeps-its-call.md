@@ -1,3 +1,4 @@
 - Fix: after a compaction, a tool result could disappear from the chat until a later summary reached it.
   When a message arrives during a turn and Hermes joins it to a tool call, or when the result was stored
-  late, the chat now keeps the call with its results until the summary reaches them (#2934).
+  late, the chat keeps the call with its results if the group fits the leaf budget (24,000 tokens
+  by default). A smaller retry can still cover a joined call and its result (#2934).

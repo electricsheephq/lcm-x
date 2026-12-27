@@ -6684,6 +6684,19 @@ class CompactionMixin:
             state.noop_reason, state.unattributed_leaf_refused = "selected leaf chunk lacks raw store lineage", True
             self._remember_stuck_window_refusal(state)
             return "break", None
+        # #2934: a kept, unmapped join can head the next leaf just before the stored
+        # caller it contains. A size retry would cut between the two and leave only
+        # the join, which cannot publish. Read the call once, with its stored claim,
+        # so even the smallest retry takes the result with it.
+        if leaf.prepared is None and len(leaf.anchored_input or ()) >= 3:
+            (joined, claims), (caller, stored), (result, _) = leaf.anchored_input[:3]
+            if (not claims and id(joined) not in leaf_map and stored and joined.get("role") == "assistant"
+                    and joined.get("tool_calls") and joined["tool_calls"] == caller.get("tool_calls")
+                    and tool_group_safe_end([caller, result], 1) == 2
+                    and isinstance(text := caller.get("content") or "", str)
+                    and isinstance(combined := joined.get("content"), str)
+                    and (not text.strip() or f"\n{text.strip()}\n" in f"\n{combined.strip()}\n")):
+                leaf.anchored_input = [(joined, stored), *leaf.anchored_input[2:]]
         leaf.summary_input_chunk, leaf.sources, leaf.anchor_claims = self._leaf_summary_input(leaf.anchored_input, selected_input)
         rank = self._store_complete_order  # #2007: carrier rows are new dicts; rank their source rows
         order = {id(m): rank.get(id(leaf.sources.get(id(m), m))) for m in leaf.summary_input_chunk}
