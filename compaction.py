@@ -6684,19 +6684,6 @@ class CompactionMixin:
             state.noop_reason, state.unattributed_leaf_refused = "selected leaf chunk lacks raw store lineage", True
             self._remember_stuck_window_refusal(state)
             return "break", None
-        # #2934: a kept, unmapped join can head the next leaf just before the stored
-        # caller it contains. A size retry would cut between the two and leave only
-        # the join, which cannot publish. Read the call once, with its stored claim,
-        # so even the smallest retry takes the result with it.
-        if leaf.prepared is None and len(leaf.anchored_input or ()) >= 3:
-            (joined, claims), (caller, stored), (result, _) = leaf.anchored_input[:3]
-            if (not claims and id(joined) not in leaf_map and stored and joined.get("role") == "assistant"
-                    and joined.get("tool_calls") and joined["tool_calls"] == caller.get("tool_calls")
-                    and tool_group_safe_end([caller, result], 1) == 2
-                    and isinstance(text := caller.get("content") or "", str)
-                    and isinstance(combined := joined.get("content"), str)
-                    and (not text.strip() or f"\n{text.strip()}\n" in f"\n{combined.strip()}\n")):
-                leaf.anchored_input = [(joined, stored), *leaf.anchored_input[2:]]
         leaf.summary_input_chunk, leaf.sources, leaf.anchor_claims = self._leaf_summary_input(leaf.anchored_input, selected_input)
         rank = self._store_complete_order  # #2007: carrier rows are new dicts; rank their source rows
         order = {id(m): rank.get(id(leaf.sources.get(id(m), m))) for m in leaf.summary_input_chunk}
@@ -6747,6 +6734,33 @@ class CompactionMixin:
                 state.noop_reason, state.unattributed_leaf_refused = "selected leaf chunk lacks raw store lineage", True
                 self._remember_stuck_window_refusal(state)
                 return "break", None
+        if leaf.summary_input_chunk and leaf.summary_input_chunk[0].get("tool_calls"):
+            def admit_tool_retry(chunk):
+                if self._leaf_can_be_stored(leaf, chunk, dependent_reply_message_ids):
+                    return True
+                # #2934: a smaller prefix of a kept tool group may contain only context,
+                # or jump over rows stored before a late result. Spend the same budget
+                # on the oldest stored rows, without the unclaimed context.
+                def ids(row):
+                    placed = leaf_map.get(id(leaf.sources.get(id(row), row)))
+                    return [*leaf.anchor_claims.get(id(row), ()), *([placed] if placed else [])]
+
+                rows = sorted((m for m in leaf.summary_input_chunk if ids(m)), key=lambda m: min(ids(m)))
+                if not rows:
+                    return False
+                end = tool_group_safe_end(rows, min(len(chunk), len(rows)))
+                chunk[:] = select_oldest_leaf_chunk(rows[:end], count_messages_tokens(chunk))
+                # A host prefix through the retry may include an unread late result
+                # or a joined delivery stored later. In that case advance only the store.
+                read = {sid for row in chunk for sid in ids(row)}
+                (_, _, removed, lineage, _), _ = self._matched_leaf_consumption(leaf, chunk, dependent_reply_message_ids)
+                parts = self._host_uid_joined_parts(removed)
+                if set(lineage) != read or any(s > max(read) for group in parts.values() for s in group):
+                    for row in chunk:
+                        leaf.anchor_claims[id(row)] = ids(row)
+                    leaf.selected_raw_chunk = []
+                return self._leaf_can_be_stored(leaf, chunk, dependent_reply_message_ids)
+            leaf.can_be_stored = admit_tool_retry
         return "next", None
 
 

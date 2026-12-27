@@ -6,7 +6,7 @@ import pytest
 
 from hermes_lcm import host_uid_emit, tokens
 from hermes_lcm.config import LCMConfig
-from hermes_lcm.engine import LCMEngine
+from hermes_lcm.engine import LCMEngine, _summary_part_text
 from hermes_lcm.tool_pairs import repair_tool_pairs
 from tests.invariants.test_issue_2781_placeholder_walk import (
     _frontier, _group, _mode, _msg, _open, _opening, _pass, _present_node_sources, _rows,
@@ -50,13 +50,22 @@ def test_the_last_leaf_leaves_the_joined_call_with_its_results(tmp_path, monkeyp
         engine.shutdown()
 
 
+def _visible_sources(engine, view):
+    # A prepared pass can condense leaves. Only walk parents actually shown to the host.
+    covered = _present_node_sources(engine, view)
+    for node in engine._dag.get_session_nodes("S"):
+        if node.depth and any(_summary_part_text(node) in row["content"] for row in view):
+            covered.update(engine._dag.source_message_ids(node.node_id, limit=2**63 - 1))
+    return covered
+
+
 def _check(engine, before, after, frontier):
     """I1, I2, I4, I8 and I11. Only a summary visible in this list can account for an absent row."""
     assert after and _frontier(engine) > frontier, engine._last_compression_noop_reason
     listed = "\n".join(row["content"] for row in after)
     for role in ("user", "assistant"):
         assert next(row for row in reversed(before) if row["role"] == role)["content"] in listed
-    covered = _present_node_sources(engine, after)
+    covered = _visible_sources(engine, after)
     assert covered
     repaired = repair_tool_pairs(after, stub=lambda call: {})
     assert not repaired.dropped and not repaired.inserted
@@ -205,26 +214,7 @@ def _compact(engine, view):
     return out
 
 
-@pytest.mark.parametrize("system", [False, True])
-@pytest.mark.parametrize("limit", [9000, 7500])
-def test_size_refusal_still_covers_the_joined_call_and_result(shipped, provider, system, limit):
-    engine = shipped()
-    sizes, refused, accepted = [], [], []
-
-    def reply(prompt):
-        sizes.append(tokens.count_tokens(prompt))
-        if sizes[-1] > limit:
-            if "target abc" in prompt:
-                refused.append(sizes[-1])
-            raise RuntimeError("maximum context length exceeded")
-        if "target abc" in prompt and "caller abc" in prompt:
-            accepted.append(sizes[-1])
-        return f"Summary number {len(sizes)}.\nExpand for details about: turns"
-
-    provider.result = reply
-    view = _joined(engine, system)
-    caller, result = [row["store_id"] for row in _rows(engine)
-                      if row.get("tool_calls") or row["role"] == "tool"][-2:]
+def _three_compactions(engine, view, sizes):
     progress = []
     for step in range(3):
         if step:
@@ -239,45 +229,118 @@ def test_size_refusal_still_covers_the_joined_call_and_result(shipped, provider,
         start = len(sizes)
         view = _compact(engine, view)
         progress.append((_frontier(engine), len(sizes) - start))
-        assert {caller, result} <= _present_node_sources(engine, view)
+        yield view, progress
+
+
+@pytest.mark.parametrize("system", [False, True])
+@pytest.mark.parametrize("limit", [9000, 7500])
+@pytest.mark.parametrize("mode", ["unset", "off", "shadow", "on"])
+@pytest.mark.parametrize("sweep", [True, False])
+def test_size_refusal_still_covers_the_joined_call_and_result(shipped, provider, system, limit, mode, sweep, monkeypatch):
+    _mode(monkeypatch, mode)
+    engine = shipped(threshold_full_sweep_enabled=sweep)
+    sizes, refused, accepted = [], [], []
+
+    def reply(prompt):
+        sizes.append(tokens.count_tokens(prompt))
+        if sizes[-1] > limit:
+            if "target abc" in prompt:
+                refused.append(sizes[-1])
+            raise RuntimeError("maximum context length exceeded")
+        if "caller abc" in prompt and ("target abc" in prompt or (not sweep and "TOOL RESULT t-target-id" in prompt)):
+            accepted.append(sizes[-1])
+        return f"Summary number {len(sizes)}.\nExpand for details about: turns"
+
+    provider.result = reply
+    view = _joined(engine, system)
+    caller, result = [row["store_id"] for row in _rows(engine)
+                      if row.get("tool_calls") or row["role"] == "tool"][-2:]
+    for view, progress in _three_compactions(engine, view, sizes):
+        if sweep:
+            assert {caller, result} <= _visible_sources(engine, view)
+    assert _frontier(engine) >= result
     print("frontier and provider calls", limit, system, progress)
-    assert refused and accepted  # A retry read the caller and the externalized result's preview.
+    # Between single-leaf passes the result can already have been replaced by its saved reference.
+    assert refused and accepted
     assert any({caller, result} <= set(node.source_ids) for node in engine._dag.get_session_nodes("S")
                if node.source_type == "messages")
 
 
-def test_sweep_cost_with_twenty_rows_between_results(shipped, provider):
-    engine = shipped()
-    sizes = []
+@pytest.mark.parametrize("gap", [None, 1, 20], ids=["cost", "one-between", "twenty-between"])
+@pytest.mark.parametrize("mode", ["unset", "off", "shadow", "on"])
+@pytest.mark.parametrize("sweep", [True, False])
+def test_sweep_cost_with_twenty_rows_between_results(shipped, provider, gap, mode, sweep, monkeypatch):
+    _mode(monkeypatch, mode)
+    engine = shipped(threshold_full_sweep_enabled=sweep)
+    sizes, accepted = [], {}
 
     def reply(prompt):
         sizes.append(tokens.count_tokens(prompt))
-        return f"Summary number {len(sizes)}.\nExpand for details about: turns"
+        if gap and sizes[-1] > 9000:
+            raise RuntimeError("maximum context length exceeded")
+        title = f"Summary number {len(sizes)}."
+        accepted[title] = prompt
+        return title + "\nExpand for details about: turns"
 
     provider.result = reply
     call, one, two = _group("read")
     call["content"] = _pad("caller", 4000)
     one["content"], two["content"] = _pad("one", 18_500), _pad("two", 1000)
     between, tail = _turns(0, 10), _turns(20, 17)
+    if gap == 1:
+        between, tail = between[:1], _turns(20, 27)
+    if gap:
+        between[0]["content"] = _pad("between", 5500)
     engine.ingest(deepcopy([call, one, *between, two, *tail]))
     view = [call, one, two, *between, *tail]
     engine.ingest(deepcopy(view))
-    assert [row["store_id"] for row in _rows(engine) if row["role"] == "tool"] == [2, 23]
+    late = 3 + len(between)
+    assert [row["store_id"] for row in _rows(engine) if row["role"] == "tool"] == [2, late]
+    if gap:
+        for view, progress in _three_compactions(engine, view, sizes):
+            print("frontier and provider calls", progress)
+        assert max(sizes) > 9000
+        assert _frontier(engine) > 3
+        for node in engine._dag.get_session_nodes("S"):
+            if node.source_type != "messages":
+                continue
+            for sid, marker in ((3, "between abc"), (late, "two abc")):
+                if sid in node.source_ids:
+                    assert any(title in node.summary and marker in prompt for title, prompt in accepted.items())
+        return
     _compact(engine, view)
     print("sweep calls and prompt tokens", len(sizes), sum(sizes))
-    assert engine._last_threshold_full_sweep["leaf_passes"] == len(sizes)
+    if sweep:
+        assert engine._last_threshold_full_sweep["leaf_passes"] == len(sizes)
     assert len(_rows(engine)) == len(view)
 
 
 @pytest.mark.parametrize("system", [False, True])
-def test_prepared_piece_promotes_before_the_joined_group(shipped, _isolated, provider, system):
-    engine = shipped(background_leaf_prep_enabled=True)
+@pytest.mark.parametrize("mode", ["unset", "off", "shadow", "on"])
+@pytest.mark.parametrize("sweep", [True, False])
+def test_prepared_piece_promotes_before_the_joined_group(shipped, _isolated, provider, system, mode, sweep, monkeypatch):
+    _mode(monkeypatch, mode)
+    engine = shipped(background_leaf_prep_enabled=True, threshold_full_sweep_enabled=sweep)
     view = _joined(engine, system, leading=11, turns=19)
     _turn_end(engine, deepcopy(view))
-    out = _compact(engine, view)
+    sizes = []
+
+    def reply(prompt):
+        sizes.append(tokens.count_tokens(prompt))
+        if sizes[-1] > 9000:
+            raise RuntimeError("maximum context length exceeded")
+        return f"Summary number {len(sizes)}.\nExpand for details about: turns"
+
+    if mode == "unset":
+        out = _compact(engine, view)
+    else:
+        provider.result = reply
+        for out, progress in _three_compactions(engine, view, sizes):
+            print("prepared frontier and provider calls", progress)
+        assert max(sizes) > 9000
     assert provider.on("lcm-leaf-prep") and _isolated.counters["promoted"] > 0
     assert provider.on("MainThread")
-    assert {row["store_id"] for row in _rows(engine) if row["role"] == "tool"} <= _present_node_sources(engine, out)
+    assert {row["store_id"] for row in _rows(engine) if row["role"] == "tool"} <= _visible_sources(engine, out)
 
 
 @pytest.mark.parametrize("system", [False, True])
@@ -303,7 +366,7 @@ def test_cold_restart_with_a_kept_group_stores_nothing_twice(shipped, provider, 
     assert [(r["store_id"], r["content"]) for r in _rows(engine)] == before
     following = out + _turns(100, 8)
     engine.ingest(deepcopy(following))
-    assert result in _present_node_sources(engine, _compact(engine, following))
+    assert result in _visible_sources(engine, _compact(engine, following))
     assert len(_rows(engine)) == len(before) + 16
 
 
