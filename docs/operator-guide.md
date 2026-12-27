@@ -1335,7 +1335,7 @@ are cut to that length: long ones first, then every second pair is left out unti
 If the first available model brings no usable answer, for example because its window is smaller, LCM-X asks again in the
 same build. After a request that was longer than `LCM_LEAF_CHUNK_TOKENS`, the day's messages in each such summary get a
 request of their own, no longer than that, and the day is then made of these answers and its whole summaries. If that
-fails, too, LCM-X asks from the day's whole summaries alone, or, if it has none, from so many of its messages as have at
+fails, too, or if there are more than six such summaries, LCM-X asks from the day's whole summaries alone, or, if it has none, from so many of its messages as have at
 most 4,000 tokens with their headings; only this last request goes to the fallback models as well. While the first model
 is paused after failures, the next one gets the requests with the messages.
 

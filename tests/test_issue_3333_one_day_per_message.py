@@ -753,6 +753,20 @@ def test_what_is_cut_in_the_request_of_a_night_stands_beside_the_text(world):
     assert "The noon." in tuesday["content"] and "The answer to" not in tuesday["content"] and tuesday["uncovered"]["count"] == 4
 
 
+def test_a_day_with_many_shared_summaries_is_not_asked_for_one_by_one(world):
+    """Each would cost a request, and compactions live on the same allowance (24 in ten minutes)."""
+    world.leaf(world.say(TUESDAY + timedelta(hours=12), "The noon."), text="The noon.")
+    for n in range(8):
+        world.leaf(world.say(TUESDAY + NINE + timedelta(minutes=n), f"n{n} " + "word " * 1500),
+                   world.say(TUESDAY + NINE + timedelta(minutes=n), f"Late {n}.", SENT), text="Notes.")
+    world.engine._config.leaf_chunk_tokens = 6000
+    small_window(world, 6500)
+    world.build(TUESDAY)
+    assert len(world.requests) == 2
+    tuesday, = world.parts(TUESDAY)
+    assert "The noon." in tuesday["content"] and tuesday["uncovered"]["count"] == 8
+
+
 def test_a_night_that_is_refused_too_stands_beside_the_text(world):
     both_nights(world, words=4000)
     world.engine._config.leaf_chunk_tokens = 6000

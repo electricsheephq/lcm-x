@@ -50,6 +50,8 @@ _OWN_TEXT_MAX_TOKENS = 512
 _CUT_DAY_TOKENS = 4_000
 # What a tool returned is shortened to this, if a day's own messages don't fit otherwise.
 _TOOL_CHARACTERS = 200
+# A model with a small window gets the messages of at most so many summaries one by one: each costs a request.
+_MOST_APART = 6
 # A complete answer up to this size is stored even if it is not shorter than what the model was given.
 _ACCEPTED_ANSWER_TOKENS = 5_000
 _FRONTIER_WORK_LIMIT = 4_096
@@ -971,7 +973,8 @@ def build_day(
                 text = alone
             if text != alone:
                 # A model with a small window refuses a wide request; then each shared summary's messages get a small one first.
-                for apart in (False, True) if count_tokens(text) > config.leaf_chunk_tokens else (False,):
+                few = sum(bool(own) for *_, own in first_sources) <= _MOST_APART
+                for apart in (False, True) if few and count_tokens(text) > config.leaf_chunk_tokens else (False,):
                     try:
                         if apart:
                             told, held = [], set()
