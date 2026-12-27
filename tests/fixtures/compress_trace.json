@@ -8022,9 +8022,10 @@
 "sql BEGIN IMMEDIATE",
 "sql #1 sha12/len=4702b2b116a4/157",
 "sql COMMIT",
-"return []",
+"return sha12/len=b791113516c5/2558",
 "leaf_prep after {\"chain\":[],\"counters\":{}}",
 "assemble",
+"message assistant ca513cb8653a/2522",
 "attr _compress_dropped_ignored_rows=true",
 "attr _compress_escaped=[]",
 "attr _compress_forced_overflow=false",
@@ -8033,7 +8034,7 @@
 "attr _compress_occurrences=null",
 "attr _compress_run={\"store_ids_by_message_id\":{\"<message-1>\":1,\"<message-2>\":2,\"<message-3>\":3}}",
 "attr _foreground_budget=sha12/len=72e6f5d3e6ac/386",
-"attr _ingest_cursor=0",
+"attr _ingest_cursor=1",
 "attr _last_compression_status=\"sanitized\"",
 "attr _no_progress_ingest_generation=0",
 "attr _no_progress_observed_tokens=3000",
@@ -8042,7 +8043,7 @@
 "attr _no_progress_public_rows=sha12/len=919971a2eae2/3917",
 "attr _pending_emission_candidates=[]",
 "attr _survival_pass_observed=true",
-"attrs count=155 sha256=ba42c22aa4cc17e017a9fd7342d3465baa7b7d1bc342d9a38e6ef80919f49ca1"
+"attrs count=155 sha256=9e10f1726b1b2a90157dd7899178c083ea59d13ceaaef25e0da53f05269c605b"
 ],
 "ignored-tail-unknown-role": [
 "compress attempt=1",

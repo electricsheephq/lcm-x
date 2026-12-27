@@ -13451,11 +13451,10 @@ class LCMEngine(
         *, discard_leading_assistant_witnesses=False,
     ):
         witness_rows = enumerate(rows)
+        leading, carried_heads = [], set()
         if discard_leading_assistant_witnesses:
-            # Gateway cleanup drops assistant/tool rows before the first user.
-            witness_rows = itertools.dropwhile(
-                lambda item: item[1].get("role") in {"assistant", "tool"}, witness_rows,
-            )
+            leading = list(itertools.takewhile(lambda row: row.get("role") in {"assistant", "tool"}, rows))
+            witness_rows = itertools.islice(witness_rows, len(leading), None)
         witnesses = [*leading_messages, *(row for index, row in witness_rows if index not in carriers)]
         selected_nodes = set(summary_node_ids)
         visible_nodes = selected_nodes.copy()
@@ -13515,6 +13514,8 @@ class LCMEngine(
                     projected.append(row)
                 continue
             missing = list(dict.fromkeys(node_id for node_id in node_ids if node_id not in available))
+            if leading and missing == node_ids:
+                carried_heads.add(row["content"][:prefix_end])
             if missing == node_ids and not source_visible:
                 projected.append(row)
             elif missing or not source_visible:
@@ -13536,6 +13537,12 @@ class LCMEngine(
                 seen_sources.add(source_id)
             if missing:
                 available.update(self._head_copy_represented_nodes(missing, needed - available))
+        # Only a bare copy of a verified head kept whole in a carrier can leave the front.
+        if carried_heads:
+            projected[:len(leading)] = [row for row in leading if not (
+                row.get("role") == "assistant" and isinstance(row.get("content"), str)
+                and row["content"] in carried_heads
+                and not any(row.get(key) for key in ("api_content", "tool_calls", "tool_call_id", "name")))]
         if budget_heads:
             anchor_count = self._leading_anchor_count(projected)
             projected[anchor_count:anchor_count] = budget_heads
@@ -13904,6 +13911,7 @@ class LCMEngine(
                 unwrapped = first
                 tail_for_selection = [first, *tail_for_selection[1:]]
         tail_selected = tail_for_selection
+        tail_cut = False
         budget_head_ids = set()
         if assembly_cap is not None:
             used = count_messages_tokens(result)
@@ -13926,6 +13934,7 @@ class LCMEngine(
             else:
                 tail_selected, tail_token_total = self._select_tail_forced_recovery(
                     tail_for_selection, assembly_cap, used)
+            tail_cut = len(tail_selected) < len(tail_for_selection)
             summary_budget = max(0, assembly_cap - used - tail_token_total)
             tail_selected, summary_budget, kept_reply = self._keep_newest_reply(
                 tail_messages, anchor_source, tail_for_selection, tail_selected, summary_budget, _reply_rejected)
@@ -14090,6 +14099,36 @@ class LCMEngine(
 
             if not result and tail_selected and tail_selected[0].get("role") in {"assistant", "tool"}:
                 return render_escape_leaves()
+
+        # #283: on an uncut tail only strip replies to an ignored question. Match before adjacent
+        # answers merge, following each original tool result to its possible stub.
+        if not tail_cut and not result and len(anchor_source) > len(tail_messages):
+            front = {}
+            for row, rendered in zip(tail_messages, assembly_tail_messages):
+                if row.get("role") not in {"assistant", "tool"}:
+                    break
+                front[id(row)] = id(rendered)
+            ignored, drop = False, set()
+            for row in anchor_source:
+                if not front:
+                    break
+                if row.get("role") in {"user", "system"}:
+                    ignored = (self._matches_ignore_message_patterns(row)
+                               or self._mapped_stored_row_matches_ignore_message_patterns(row)
+                               or self._is_ignored_active_replay_placeholder(
+                                   row, text_content_for_pattern_matching(row.get("content")) or ""))
+                elif (rendered_id := front.pop(id(row), None)) is not None and ignored:
+                    drop.add(rendered_id)
+            if drop:
+                remaining = [row for row in tail_selected if id(row) not in drop]
+                tail_selected = remaining or tail_selected
+
+        # #4009: a removed task heading has no replacement until a summary is actually emitted.
+        if (summary_message is None and generated_context_row is None and anchor_source
+                and (not tail_messages or anchor_source[0] is not tail_messages[0])
+                and anchor_source[0].get("role") == "user" and self._is_preserved_todo_context_message(anchor_source[0])
+                and not self._matches_ignore_message_patterns(anchor_source[0])):
+            result.append(anchor_source[0])
         result.extend(tail_selected)
 
         generated_rows = [row for row in result if any(row is source for source in
@@ -14121,7 +14160,8 @@ class LCMEngine(
             result = self._sanitize_active_context_messages(
                 result, generated_rows=generated_rows, preserve_head_carriers=True,
             )
-        if leading_msg is None:
+        # A cap can expose a reply without its question. Keep the provider's user-first boundary.
+        if tail_cut and leading_msg is None:
             while result and result[0].get("role") in {"assistant", "tool"}:
                 result = result[1:]
         if (

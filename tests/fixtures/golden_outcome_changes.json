@@ -822,6 +822,10 @@
       "outcome_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
       "reason": "#1246 v0.30.0 removes transcript GC behavior and its writer/lock scenario."
     },
+    "ignored-tail-unanchored-eof": {
+      "outcome_sha": "32baae88ecaa76e7c6596ce444443156c5dd71b4fdb98a8bc3c893e547cbcdeb",
+      "reason": "#4009: Dropping the reply and continuation to the ignored question would empty the chat. They stay as one assistant row, so the ingest cursor follows the returned length from 0 to 1."
+    },
     "leaf-phase-rescue-keeps": {
       "outcome_sha": "d7f10b5f2700d47697d5076b68477e8c1e736a67b35594f9bf49a196981929e2",
       "reason": "#2895: head no longer nests the summary prefix: the re-assembled head carries the summary prefix once, not twice; no other outcome changed. R3a: event-span columns written at publication (#3333)"
@@ -1269,6 +1273,14 @@
     "compress-scaffold": {
       "outcome_sha": "a12c6356a5ccc7cf5cb6d27bd66f1ab4207bea1b182e7ceebcef509fc4db5ed7",
       "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "leading-reply-kept": {
+      "outcome_sha": "29b86399ea14763a7be65a5f8b78e28b76e212e8cb76fcea1942ce77425aa915",
+      "reason": "#4009: The uncut chat now keeps the original assistant reply before the next request. No ignore pattern excluded its question."
+    },
+    "leading-strip": {
+      "outcome_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "reason": "#4009: Renamed to leading-reply-kept because assembly now preserves the opening reply in this uncut chat."
     },
     "objective-trim-generated": {
       "outcome_sha": "e00229ee50b3c7fdefc1dabf5d896eb293463df580766b8372ca899b80863c86",
