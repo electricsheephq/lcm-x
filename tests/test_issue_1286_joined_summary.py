@@ -110,6 +110,24 @@ def test_a_message_of_another_chat_in_the_store_proves_nothing(cut):
     assert start(cut, head) == keys([head])
 
 
+@pytest.mark.parametrize("conversation", ["conv", "moved-here"])
+def test_a_message_of_the_conversation_before_is_stored(cut, conversation):
+    """Hermes can move a session to another conversation. The compactions there never read what was stored before, so a message
+    that only the old one holds would be in no summary. In its own conversation it is known."""
+    head = joined(cut.block, cut.question)
+    engine = LCMEngine(config=LCMConfig(database_path=str(cut.path / "lcm.db"), embeddings_enabled=False,
+                                        temporal_rollups_enabled=False), hermes_home=str(cut.path))
+    try:
+        engine.on_session_start("S", platform="telegram", context_length=48_000, conversation_id=conversation)
+        assert engine._conversation_id == conversation
+        before = len(stored(engine))
+        engine.ingest([deepcopy(head), *cut.turn("new")])
+        kept = [row[1] for row in stored(engine)[before:]]
+    finally:
+        engine.shutdown()
+    assert (head["content"] in kept) == (conversation == "moved-here")
+
+
 @pytest.mark.parametrize("quote", ["whole", "with-words", "words-first"])
 def test_a_quoted_summary_is_stored(cut, quote):
     """The person quotes our summary; the quote itself is new."""

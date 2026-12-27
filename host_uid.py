@@ -537,10 +537,12 @@ class HostUidShadowMixin:
         end, nodes = self._verified_lcm_summary_prefix(text)
         if end is None or len(set(nodes)) != len(nodes):
             return False
-        carry = self._load_compression_carry_ranges() if joined else ()
+        carry, reowned = (self._load_compression_carry_ranges(), self._reowned_receipt_store_ids()) if joined else ((), ())
+        conversation = {"", str(self._conversation_id or "")}  # the compactions of another one never read the row
         for uid in joined:
             rows = self._store.get_batch([sid for sid, _kind in (bound or {}).get(uid, ())]).values()
-            row = next((row for row in rows if row["role"] == "user" and self._identity_anchor_owned(row, carry)), None)
+            row = next((row for row in rows if row["role"] == "user" and self._identity_anchor_owned(row, carry) and (
+                str(row.get("conversation_id") or "").strip() in conversation or row["store_id"] in reowned)), None)
             if row is None or len({(one["content"] or "").rstrip() for one in rows}) > 1:  # edited: which text is meant?
                 return False
             said = [said for said in (row["content"] or "", (row["content"] or "").rstrip())  # Hermes cuts blanks off the end
