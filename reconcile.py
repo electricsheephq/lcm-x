@@ -18,6 +18,7 @@ avoid an import cycle (staticmethod resolution is identical).
 
 from __future__ import annotations
 
+import contextvars
 import copy
 import hashlib
 import json
@@ -47,9 +48,11 @@ from .emission_projection import (
     _project_emitted_occurrences as _project_emitted_occurrences,
 )
 from .externalize import (
+    _mark_stands_alone,
     extract_externalized_ref,
     externalized_tool_result_has_persisted_output_marker,
     find_externalized_tool_result_content_for_call,
+    has_embedded_externalized_placeholder,
     is_externalized_placeholder,
     load_externalized_payload,
 )
@@ -255,6 +258,9 @@ def _merge_append_cut(identity, is_base, start: int = 0) -> bool:
 _HOST_REWRITE_IDENTITY_METADATA_PREFIX = "host_rewrite_identity"
 # The in-process override cache is read-through (a miss reloads from metadata): FIFO-bounded.
 _HOST_REWRITE_OVERRIDE_CACHE_CAP = 1024
+# Set only while the digests of a commit proof are read that an older version wrote: they took a text that quotes a file mark
+# for the file.
+_QUOTED_MARKS_AS_FILES: contextvars.ContextVar[bool] = contextvars.ContextVar("lcm_quoted_marks_as_files", default=False)
 
 
 def _commit_proof_identity_digest(identity) -> str:
@@ -642,6 +648,13 @@ class _StoreCursorRun:
 def _strip_volatile_host_scaffolding(content: str) -> str:
     """Strip only the deterministic todo span (#516), then model-switch prefix."""
     _todo_idx = content.find(_PRESERVED_TODO_CONTEXT_PREFIX)
+    if _todo_idx > 0 and content.startswith("[{") and "\n" not in content[:_todo_idx]:
+        # Parts are one line. Hermes adds its list as a part of its own; a caption that quotes the heading cuts nothing off:
+        # behind it stand the path and the picture.
+        _todo_idx = content.rfind('}, {"text": "' + _PRESERVED_TODO_CONTEXT_PREFIX)
+        if _todo_idx < 0:
+            return content
+        _todo_idx += len('}, {"text": "')
     if _todo_idx > 0:
         _tail = content[_todo_annotation_span(content, _todo_idx):]
         _rest = _tail[2:] if _tail.startswith("\n\n") else _tail  # one host delimiter, never user newlines
@@ -1493,7 +1506,9 @@ class ReconcileMixin:
     def _capture_host_rewrite(self, store_id, identity, stored, message) -> None:
         """Record one override; drop the watch only once it is durable or refused."""
         watch, overrides = self._host_rewrite_state()
-        reuse = bool(extract_externalized_ref(stored))  # reuse the raw payload: no second file
+        # Reuse the raw payload, no second file, when only edge whitespace differs (not for a picture's saved text).
+        reuse = bool(extract_externalized_ref(stored)) and (
+            _proof_user_identity(self._message_replay_identity(message)) == _proof_user_identity(identity))
         protected = {"content": stored} if reuse else protect_messages_for_ingest(
             [message], config=self._config, hermes_home=self._hermes_home, session_id=self._session_id,
             context_window_tokens=self._publish_ingest_context_window(),
@@ -1566,7 +1581,7 @@ class ReconcileMixin:
             self._pruned_tool_source_store, self._pruned_tool_source_identities = store, {}
             self._pruned_tool_source_generation = generation
         known = {} if target else self._pruned_tool_source_identities
-        key = (session, conversation, call_id, tool_name)
+        key = (session, conversation, call_id, tool_name, _QUOTED_MARKS_AS_FILES.get())
         if key not in known:
             try:
                 rows = store.find_session_tool_rows(session, call_id, conversation_id=conversation,
@@ -1859,8 +1874,12 @@ class ReconcileMixin:
             )
             tool_calls = self._restore_ingest_payload_placeholders_in_value(tool_calls, session_id=session_id,
                 **(dict(hermes_home=hermes_home) if hermes_home is not None else {}))
+        # Only a mark that stands alone is the file it names. A text or a message in parts that quotes a mark is its own
+        # message: read as the file, it would share one identity with every other message that quotes the same mark.
         ref = extract_externalized_ref(content)
-        if ref and "quarantined_assistant_output" not in content:
+        if strip_payload and ref and not _mark_stands_alone(content):
+            content = content.strip()  # the reused text of a row whose edges Hermes trimmed
+        if ref and "quarantined_assistant_output" not in content and (_mark_stands_alone(content) or _QUOTED_MARKS_AS_FILES.get()):
             payload = load_externalized_payload(
                 ref,
                 config=self._config,
@@ -1868,6 +1887,8 @@ class ReconcileMixin:
             )
             if payload is not None and isinstance(payload.get("content"), str):
                 content = payload["content"].strip() if strip_payload else payload["content"]
+                if role == "user" and content.startswith("[{") and "\n" not in content:
+                    content = _strip_volatile_host_scaffolding(content)  # parts: Hermes' task list is one of them, as in the list
         tool_calls_identity = self._stable_tool_calls_identity(tool_calls)
         # WHICH TOOL RAN is part of a tool row's identity. A tool result
         # carries no ``tool_calls``, so without the name the only distinguishing
@@ -3611,7 +3632,57 @@ class ReconcileMixin:
         return coalesced
 
     def _cursor_from_durable_commit_proof(
-        self, messages, allow_replaced_tail: Optional[list] = None, *, payload=None, provisional_owners=(),
+        self, messages, allow_replaced_tail: Optional[list] = None, *, payload=None, **options
+    ) -> Optional[int]:
+        """``_walk_durable_commit_proof``; where that proves nothing, the digests of a proof without the key ``quoted_marks`` are
+        read once more as an older version wrote them. Else the first start after an update stores untimed replies again. Which
+        proof it was is kept for ``_remapped_output_metadata``, which reads its digests too."""
+        self._proof_read_with_marks_as_files = None
+        try:
+            payload = self._durable_commit_proof_payload() if payload is None else payload
+        except Exception:
+            logger.debug("LCM durable compaction-commit proof load failed", exc_info=True)
+            return None
+        cursor = self._walk_durable_commit_proof(messages, allow_replaced_tail, payload=payload, **options)
+        if cursor is None and self._quotes_marks_behind_an_older_proof(messages, payload):
+            token = _QUOTED_MARKS_AS_FILES.set(True)
+            try:
+                if allow_replaced_tail:
+                    allow_replaced_tail.clear()
+                cursor = self._walk_durable_commit_proof(messages, allow_replaced_tail, payload=payload, **options)
+                if cursor is not None:
+                    self._proof_read_with_marks_as_files = payload.get("created_at")
+            finally:
+                _QUOTED_MARKS_AS_FILES.reset(token)
+        return cursor
+
+    def _quotes_marks_behind_an_older_proof(self, messages, payload=None) -> bool:
+        """Whether a message quotes a file mark and the last compaction's proof is of a version that took it for the file."""
+        if not any(has_embedded_externalized_placeholder(normalize_content_value(m.get("content")) or "") for m in messages):
+            return False
+        try:
+            payload = self._durable_commit_proof_payload() if payload is None else payload
+        except Exception:
+            return False
+        return payload is not None and "quoted_marks" not in payload
+
+    def _grown_behind_a_quoted_mark(self, message) -> bool:
+        """In the old reading a text that quotes a mark is the file, whatever stands behind the quotation. Read as itself it is
+        longer than each stored row of its time (a long one as its file has it) when Hermes joined new words to it."""
+        if not _QUOTED_MARKS_AS_FILES.get() or message.get("role") != "user" or not has_embedded_externalized_placeholder(
+                normalize_content_value(message.get("content")) or "") or (at := _clock(message)) is None:
+            return False
+        rows = self._store.find_rows_by_observed_at(
+            str(self._conversation_id or ""), [str(self._session_id), *self._identity_anchor_chain()], [at])
+        token = _QUOTED_MARKS_AS_FILES.set(False)
+        try:
+            held = [len(self._message_replay_identity(row, stored_row=True)[1]) for row in rows if row.get("role") == "user"]
+            return bool(held) and len(self._message_replay_identity(message)[1]) > max(held)
+        finally:
+            _QUOTED_MARKS_AS_FILES.reset(token)
+
+    def _walk_durable_commit_proof(
+        self, messages, allow_replaced_tail: Optional[list] = None, *, payload, provisional_owners=(),
         emitted_only: bool = False,
     ) -> Optional[int]:
         """Cursor proven by the last compaction's durable output proof, else None.
@@ -3624,8 +3695,6 @@ class ReconcileMixin:
         the accepted carry range is appended to it.
         """
         try:
-            if payload is None:
-                payload = self._durable_commit_proof_payload()
             if payload is None:
                 return None
 
@@ -3682,6 +3751,10 @@ class ReconcileMixin:
                 if _has_lossy_redacted_identity(identity):
                     return None
                 digest = _commit_proof_identity_digest(identity)
+                if digest == target[matched] and matched == len(target) - 1 and self._grown_behind_a_quoted_mark(messages[index - 1]):
+                    index -= 1  # as in #535, where the old reading took the question and the words behind it for one file
+                    matched += 1
+                    break
                 if digest != target[matched] and matched == len(target) - 1 and _merge_append_cut(
                     identity, lambda head: _commit_proof_identity_digest(proof_identity(head)) == target[matched]
                 ):
@@ -3738,6 +3811,7 @@ class ReconcileMixin:
                 return index
             while index < n and occurrences[index] is None and projection.entries[index].kind == "recovery":
                 index += 1
+            _QUOTED_MARKS_AS_FILES.set(False)  # the stored rows behind the output are read as they are now
             after_store_id = int(payload.get("last_store_id") or 0)
             while True:
                 page = self._store.get_session_messages_after(
@@ -4409,9 +4483,7 @@ class ReconcileMixin:
         # Later cuts can mistake new rows for older equal content (#1511). Earlier ones keep their own proof.
         content_cut = (self._host_uid_tail_cut(messages, stored_tail_rows[-1], reowned=receipt_ids)
                        if budgeted and stored_tail_rows else None)
-        cursor = self._find_reconciled_cursor_for_store_tail(
-            messages,
-            stored_tail,
+        search = dict(
             stored_tail_rows=stored_tail_rows,
             allow_empty_prefix=True,
             session_count=len(stored_tail),
@@ -4420,6 +4492,19 @@ class ReconcileMixin:
             **({"content_cut": content_cut, "cut_budget": _UID_ON_CURSOR_CUT_BUDGET, "uid_cursor": uid_cursor}
                if budgeted else {}),
         )
+        cursor = self._find_reconciled_cursor_for_store_tail(messages, stored_tail, **search)
+        # Nothing found but rows of ours in front, in a store from before: search as the version that wrote it did.
+        if self._quotes_marks_behind_an_older_proof(messages) and not self._effective_replay_identities(
+                messages[:max(cursor or 0, uid_cursor)]):
+            token = _QUOTED_MARKS_AS_FILES.set(True)
+            try:
+                found = self._find_reconciled_cursor_for_store_tail(messages, [
+                    self._message_replay_identity(row, stored_row=True, allow_pruned_tool_alias=False)
+                    for row in stored_tail_rows
+                ], **search)
+            finally:
+                _QUOTED_MARKS_AS_FILES.reset(token)
+            cursor = found if (found or 0) > (cursor or 0) else cursor
         head_cursor = self._cursor_from_host_rewrite_head(messages, session_count)
         if head_cursor is not None and head_cursor > (cursor or 0):
             cursor = head_cursor  # the greatest independently proven cursor wins
