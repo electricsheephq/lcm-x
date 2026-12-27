@@ -13901,6 +13901,7 @@ class LCMEngine(
                 unwrapped = first
                 tail_for_selection = [first, *tail_for_selection[1:]]
         tail_selected = tail_for_selection
+        tail_cut = False
         budget_head_ids = set()
         if assembly_cap is not None:
             used = count_messages_tokens(result)
@@ -13923,6 +13924,7 @@ class LCMEngine(
             else:
                 tail_selected, tail_token_total = self._select_tail_forced_recovery(
                     tail_for_selection, assembly_cap, used)
+            tail_cut = len(tail_selected) < len(tail_for_selection)
             summary_budget = max(0, assembly_cap - used - tail_token_total)
             tail_selected, summary_budget, kept_reply = self._keep_newest_reply(
                 tail_messages, anchor_source, tail_for_selection, tail_selected, summary_budget, _reply_rejected)
@@ -14088,9 +14090,9 @@ class LCMEngine(
             if not result and tail_selected and tail_selected[0].get("role") in {"assistant", "tool"}:
                 return render_escape_leaves()
 
-        # #283: only strip replies to an ignored question. Match before adjacent
+        # #283: on an uncut tail only strip replies to an ignored question. Match before adjacent
         # answers merge, following each original tool result to its possible stub.
-        if not result and len(anchor_source) > len(tail_messages):
+        if not tail_cut and not result and len(anchor_source) > len(tail_messages):
             front = {}
             for row, rendered in zip(tail_messages, assembly_tail_messages):
                 if row.get("role") not in {"assistant", "tool"}:
@@ -14108,7 +14110,8 @@ class LCMEngine(
                 elif (rendered_id := front.pop(id(row), None)) is not None and ignored:
                     drop.add(rendered_id)
             if drop:
-                tail_selected = [row for row in tail_selected if id(row) not in drop]
+                remaining = [row for row in tail_selected if id(row) not in drop]
+                tail_selected = remaining or tail_selected
 
         # #4009: a removed task heading has no replacement until a summary is actually emitted.
         if (summary_message is None and generated_context_row is None and anchor_source
@@ -14147,6 +14150,10 @@ class LCMEngine(
             result = self._sanitize_active_context_messages(
                 result, generated_rows=generated_rows, preserve_head_carriers=True,
             )
+        # A cap can expose a reply without its question. Keep the provider's user-first boundary.
+        if tail_cut and leading_msg is None:
+            while result and result[0].get("role") in {"assistant", "tool"}:
+                result = result[1:]
         if (
             assembly_cap is not None
             and anchor_part is not None

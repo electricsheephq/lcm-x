@@ -5185,7 +5185,7 @@
 "after context_length 0",
 "after last_prompt_tokens 0"
 ],
-"leading-strip": [
+"leading-reply-kept": [
 "input aliases [\"object-0\",[null,[\"object-1\",[[\"object-2\",{}],[\"object-3\",{}]]],null,null]]",
 "input before [null,[{\"content\":\"durable assistant text\",\"message_uid\":\"host-0\",\"role\":\"assistant\"},{\"content\":\"next request\",\"message_uid\":\"host-1\",\"role\":\"user\"}],null,null]",
 "before _LCM_SUMMARY_PART_HEADER_RE {\"pattern\":\"\\\\[(?:Recent|Session Arc|Durable|Depth-\\\\d+) Summary \\\\(d(\\\\d+), node (\\\\d+)\\\\)\\\\]\\\\n\"}",
@@ -5235,8 +5235,9 @@
 "sql conn=1 \"COMMIT\"",
 "store.write_metadata_json return true",
 "assembly entries=1 payload scandir=0 glob=0 iterdir=0",
-"result aliases [\"object-4\",[[\"object-3\",{}]]]",
-"row 0 {\"content\":\"next request\",\"message_uid\":\"host-1\",\"role\":\"user\"}",
+"result aliases [\"object-4\",[[\"object-2\",{}],[\"object-3\",{}]]]",
+"row 0 {\"content\":\"durable assistant text\",\"message_uid\":\"host-0\",\"role\":\"assistant\"}",
+"row 1 {\"content\":\"next request\",\"message_uid\":\"host-1\",\"role\":\"user\"}",
 "input after [null,[{\"content\":\"durable assistant text\",\"message_uid\":\"host-0\",\"role\":\"assistant\"},{\"content\":\"next request\",\"message_uid\":\"host-1\",\"role\":\"user\"}],null,null]",
 "input aliases after [\"object-0\",[null,[\"object-1\",[[\"object-2\",{}],[\"object-3\",{}]]],null,null]]",
 "after _LCM_SUMMARY_PART_HEADER_RE {\"pattern\":\"\\\\[(?:Recent|Session Arc|Durable|Depth-\\\\d+) Summary \\\\(d(\\\\d+), node (\\\\d+)\\\\)\\\\]\\\\n\"}",

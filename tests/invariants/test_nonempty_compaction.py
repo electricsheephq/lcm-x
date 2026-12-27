@@ -204,14 +204,49 @@ def test_uncovered_front(engine, monkeypatch, uid, shape):
     check_chat(engine, result, original)
 
 
-@pytest.mark.parametrize("heading", [True, False], ids=["task-heading", "tools-only"])
-def test_ignored_exchange_does_not_cost_an_earlier_tool_group(engine, monkeypatch, heading):
+@pytest.fixture
+def ignore_question(engine, monkeypatch):
     from hermes_lcm import message_patterns
     from tests.engine_helpers import _FakeTimeoutRegexEngine
 
     monkeypatch.setattr(message_patterns, "_regex_engine", _FakeTimeoutRegexEngine)
     patterns = engine._config.ignore_message_patterns = ["^Ignore this"]
     engine._compiled_ignore_message_patterns = message_patterns.compile_message_patterns(patterns)
+
+
+@pytest.mark.parametrize("uid", ["off", "on"])
+@pytest.mark.parametrize("following", [False, True], ids=["alone", "followed"])
+def test_ignored_group_only_leaves_if_an_exchange_remains(engine, monkeypatch, ignore_question, uid, following):
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", uid)
+    monkeypatch.setattr("hermes_lcm.host_uid_emit._host_uid_capability", True)
+    rows = one_group()
+    rows[0]["content"] = "Ignore this question"
+    if following:
+        rows.extend([{"role": "user", "content": "What about the next build?"},
+                     {"role": "assistant", "content": "It passed."}])
+    for i, row in enumerate(rows):
+        row["message_uid"] = f"host-{i}"
+    assert count_messages_tokens(rows) >= engine.threshold_tokens
+    assert compact(engine, rows) == (rows[-2:] if following else rows[1:])
+
+
+@pytest.mark.parametrize("uid", ["off", "on"])
+@pytest.mark.parametrize("recovery", [False, True], ids=["assembly", "recovery"])
+def test_only_a_cap_that_cuts_the_tail_strips_its_leading_answer(engine, monkeypatch, uid, recovery):
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", uid)
+    monkeypatch.setattr("hermes_lcm.host_uid_emit._host_uid_capability", True)
+    rows = [{"role": "user", "content": "Old question " * 200},
+            {"role": "assistant", "content": "Old answer"},
+            {"role": "user", "content": "Next question?"}]
+    for i, row in enumerate(rows):
+        row["message_uid"] = f"host-{i}"
+    cap = count_messages_tokens(rows[1:]) + 10
+    assert engine._assemble_context(None, rows, cap, stub_over_cap_tool_results=recovery) == rows[2:]
+    assert engine._assemble_context(None, rows[1:], cap, stub_over_cap_tool_results=recovery) == rows[1:]
+
+
+@pytest.mark.parametrize("heading", [True, False], ids=["task-heading", "tools-only"])
+def test_ignored_exchange_does_not_cost_an_earlier_tool_group(engine, monkeypatch, ignore_question, heading):
     rows = long_turn(heading)
     split = 3 if heading else 2
     exchange = [{"role": "user", "content": "Ignore this question"},
