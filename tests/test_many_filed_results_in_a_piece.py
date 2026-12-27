@@ -337,17 +337,19 @@ def _talk(size, name):
     return [_long("user", size, f"question {name}"), _long("assistant", size, f"answer {name}")]
 
 
-@pytest.mark.parametrize("blocks", [[(3, 1)], [(3, 2)], [(3, 1), (4, 2), (2, 1)]], ids=["one", "two of one call", "three times"])
+@pytest.mark.parametrize("blocks", [[(3, 3)], [(3, 2)], [(3, 2), (3, 3)], [(3, 3), (4, 3), (2, 2)]],
+                         ids=["the last", "all but the first", "the second alone, then the last", "three times"])
 @pytest.mark.parametrize("ids", ["none", "shipped", "on"])
 def test_results_that_are_stored_after_the_next_question(chat, blocks, ids):
     """Hermes' list has them at their call, so a piece that ends before that question would be refused, and all behind it."""
     stored, listed, first = [], [], 1
-    for block, (count, late) in enumerate(blocks):
+    for block, (count, since) in enumerate(blocks):  # its results from this one on come late
         group = _group(count, first=first)
         first += count
         before, after = [*_talk(8_000, f"before {block}"), _long("user", 100, f"read {block}")], _talk(6_000, f"after {block}")
         after[0] = _long("user", 400, f"next {block}")
-        stored += [*before, *group[:-late], *after, *group[-late:]]
+        late = group[since:since + 1] if len(blocks) == 2 else group[since:]
+        stored += [*before, *(message for message in group if message not in late), *after, *late]
         listed += [*before, *group, *after]
 
     def order(_engine, view):
