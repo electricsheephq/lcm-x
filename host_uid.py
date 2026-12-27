@@ -910,6 +910,15 @@ class HostUidShadowMixin:
             blocks = Counter(_OOB_MESSAGE_BLOCK_RE.findall(content))
             store_ids = [sid for sid in store_ids if blocks == Counter(_OOB_MESSAGE_BLOCK_RE.findall(
                 normalize_content_value((fetched.get(int(sid)) or {}).get("content")) or ""))]
+        # A recorded screenshot form can also be a stored text version after an ambiguous restart. Let that
+        # version bind and win over the picture, or shadow's literal check stores the whole step on every start.
+        text = identity_message.get("content")
+        if (identity_message.get("role") == "tool" and (not saved_form or len(store_ids) > 1)
+                and isinstance(text, str) and _HERMES_SCREENSHOT_LINE_RE.search(text)):
+            exact = next((int(sid) for sid in store_ids if fetched.get(int(sid)) is not None
+                          and self._message_replay_identity(fetched[int(sid)], stored_row=True, **target) == identity), None)
+            if exact is not None or not saved_form:
+                return exact
         hit = next((int(sid) for sid in store_ids if fetched.get(int(sid)) is not None
                     and identity in self._stored_row_forms(fetched[int(sid)], **target)), None)
         if (hit is not None or not saved_form or store is not None or not host_uid_recognition_enabled()

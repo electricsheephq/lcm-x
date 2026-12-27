@@ -1782,9 +1782,9 @@ class IdentityAnchorMixin:
         """A picture that a tool returned comes back from Hermes' database as text. Record that text for the stored row, as
         for a person's picture, but for a whole step or not at all: the call and each of its results must stand for one stored
         step, else a result could be stored without its call. A model can use a call id again, so something must prove that
-        it is that step: an id of Hermes, a time, or the user's message before it. With host ids on, ``host_uid`` finds the
-        rows of a step whose picture has one. Returns {index in ``messages``: store id} for the steps that an id or a time proves, if the list shows none of
-        their call ids a second time: that would be a new step. ``since``: only steps with a row from there on."""
+        it is that step: an id of Hermes, a time, or the exchange before it. With host ids on, ``host_uid`` finds the
+        rows of a step whose picture has one. Returns {index in ``messages``: store id} for steps proven by id or time
+        if none of their call ids appears twice: that would be a new step. ``since``: only steps with a row from there on."""
         known: dict = {}
         if not identity_anchor_enabled() or not self._session_id:
             return known
@@ -1805,8 +1805,9 @@ class IdentityAnchorMixin:
                     or uid_recognition_enabled(self) and _valid_uid(step[shown].get("message_uid"))):
                 continue
             try:
+                reply = messages[start - 1] if start >= 2 and messages[start - 2] is asked else None
                 found = [(held, *match) for held in self._identity_anchor_stored_steps(step, shown)
-                         if (match := self._identity_anchor_step_media(step, held, asked)) is not None]
+                         if (match := self._identity_anchor_step_media(step, held, asked, reply)) is not None]
                 if len(found) == 1:
                     held, pairs, proven = found[0]
                     for row, message in pairs:
@@ -1831,10 +1832,10 @@ class IdentityAnchorMixin:
             if len(held) >= len(step) and not any(r.get("role") == "tool" for r in held[len(step):]):
                 yield held[:len(step)]
 
-    def _identity_anchor_step_media(self, step, held, asked) -> Optional[tuple]:
+    def _identity_anchor_step_media(self, step, held, asked, reply) -> Optional[tuple]:
         """The (row, message) pairs of ``step`` whose picture is stored in ``held`` and shown as text, and whether an id or a
         time proves that they are one step. None if any other row of the two steps differs or nothing proves it.
-        ``asked``: the user's message before ``step``."""
+        ``asked`` is the last question and ``reply`` the single message, if any, between it and ``step``."""
         from .config import host_message_uid_mode
         from .host_uid import _valid_uid
         from .reconcile import _clock
@@ -1865,15 +1866,22 @@ class IdentityAnchorMixin:
             pairs.append((row, message))
         if proven:
             return pairs, True
-        # The step itself has neither: the user's message before it, by its time or else by its words.
-        row = self._store.last_user_row_before(str(self._session_id), int(held[0]["store_id"])) if asked is not None else None
-        stamp, kept = (_clock(asked), row.get("observed_at")) if row is not None else (None, None)
-        if row is None or stamp is not None and kept is not None and stamp != kept:
+        # Gateway replay keeps the user's time even when it drops the step's times. The same words can start
+        # a new turn under the same call id (#3466). Don't record an alternate form on those words alone.
+        if asked is None:
             return None
-        self._load_host_rewrite_overrides([row])
-        timed = stamp is not None and kept is not None
-        same = timed or self._message_replay_identity(asked, strip_carrier=False) in self._stored_row_forms(row)
-        return (pairs, timed) if same else None
+        session, start = str(self._session_id), int(held[0]["store_id"])
+        if (stamp := _clock(asked)) is not None:
+            row = self._store.last_user_row_before(session, start)
+            return (pairs, True) if row is not None and stamp == row.get("observed_at") else None
+        # A history without times can still show the same completed exchange immediately before the call.
+        # It admits the saved form for comparison in order, never a skip past the cursor.
+        if not reply or reply.get("role") != "assistant" or not reply.get("content") or reply.get("tool_calls"):
+            return None
+        prior = self._store.get_session_rows_through(session, start - 1, limit=2)
+        if len(prior) == 2 and all(self._replay_row_admits(m, r) for m, r in zip((asked, reply), prior)):
+            return pairs, False
+        return None
 
     def _identity_anchor_same_uid(self, message, row) -> bool:
         """False only when both sides have host ids and they differ."""
