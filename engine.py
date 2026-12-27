@@ -76,6 +76,7 @@ from .escalation import (
     summarize_with_escalation,
     summary_route_available,
     verbatim_source,
+    work_of,
 )
 from .externalize import (
     _build_externalized_placeholder,
@@ -12642,6 +12643,8 @@ class LCMEngine(
             self._condensation_publication_rejections[exc.reason] += 1
             logger.info("LCM condensation publication rejected: reason=%s", exc.reason)
             raise
+        if (budget := self._foreground_budget) is not None:
+            work_of(budget)["merges_made" if prepared is None else "merges_ready"] += 1
         if date_audit is not None:
             record_summary_dates(
                 date_audit, depth=condensed_node.depth, time_zone=getattr(self._config, "summary_time_zone", "UTC"),

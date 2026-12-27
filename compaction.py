@@ -47,6 +47,7 @@ from .escalation import (
     _summary_call,
     larger_input_paused_until,
     pause_larger_input,
+    work_of,
 )
 from .externalize import (
     _is_standalone_externalized_placeholder,
@@ -1827,6 +1828,12 @@ class CompactionMixin:
                         f" failure={self._survival_fit_reason}" if reason == "error" and self._survival_fit_reason else "",
                         (" escaped=store_id:%d,role:%s,kind:%s,n:%d" % (*escaped[0], len(escaped))
                          if escaped else "") + refused)
+            work = work_of(budget)
+            if set(work) - {"calls"} and not bypassed:  # merges and prepared leaves stand in no other line
+                logger.info("LCM compaction work: merges_made=%d merges_ready=%d pieces_used=%d pieces_refused=%d calls=%d "
+                            "summary_tokens=%d", *(work[name] for name in (
+                                "merges_made", "merges_ready", "pieces_used", "pieces_refused", "calls")),
+                            self._summary_frontier_tokens())
         except Exception:
             logger.debug("LCM compaction stop line failed", exc_info=True)
         if yielded or self._bypasses_lcm_context_management():
@@ -2890,6 +2897,8 @@ class CompactionMixin:
         chain = leaf_prep.ready_chain(db_path, conversation_id, leaf.start_frontier) or [leaf]
         leaf_prep.reject(db_path, conversation_id, chain, reason)
         leaf_prep.note_refused_piece(leaf, new_leaf_helps)
+        if (budget := self._foreground_budget) is not None:
+            work_of(budget)["pieces_refused"] += len(chain)
         logger.info("LCM prepared leaf promotion rejected: reason=%s leaves=%d", reason, len(chain))
 
     def _prepared_leaf_summary(self, leaf):
@@ -6011,6 +6020,7 @@ class CompactionMixin:
         if leaf.prepared is not None:  # #787: a promoted pass spends no summariser pass
             leaf_prep.promoted(str(self._store.db_path), self._conversation_id, leaf.prepared)
             state.promoted_leaves, state.max_leaf_passes = state.promoted_leaves + 1, state.max_leaf_passes + 1
+            work_of(state.budget)["pieces_used"] += 1
             state.prep_freed += freed
             state.promoted_message_tokens += freed + leaf.summary_tokens
         state.level3_leaves += leaf.level == 3
