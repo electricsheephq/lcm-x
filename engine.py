@@ -76,6 +76,7 @@ from .escalation import (
     summarize_with_escalation,
     summary_route_available,
     verbatim_source,
+    work_of,
 )
 from .externalize import (
     _build_externalized_placeholder,
@@ -642,6 +643,7 @@ def _serialize_leaf_input(
     stamps: Sequence[Stamp | None] | None = None,
     saved_tool_payloads: Optional[Dict[int, Optional[str]]] = None,
     previews: bool = True,
+    saved_preview_tokens: Optional[int] = None,
 ) -> Tuple[str, bool]:
     """Serialize messages into labeled text for the summarizer.
 
@@ -650,7 +652,8 @@ def _serialize_leaf_input(
     Stamps align with the original messages, including skipped rows. The leaf selectors charge
     labels separately from the body clip budget.
     Background preparation restores saved media before choosing a chunk.
-    ``externalize_write=False`` previews saved tool results without writing payload files.
+    ``externalize_write=False`` previews saved tool results without writing payload files, in ``saved_preview_tokens``
+    or an eighth of the budget.
     """
     parts: List[List[Any]] = []  # role label, body index, optional saved-preview index or tool-call block
     texts: List[str] = []
@@ -837,7 +840,8 @@ def _serialize_leaf_input(
     shown = bool(pending) and previews  # #3516: a try after a failed one goes without them, as main sends none
     clipped_texts = clip_to_budget(
         texts, budget, kinds,
-        preview_room=preview_room if shown else None, read_preview=read_preview if shown else None,
+        preview_room=preview_room if shown else (lambda *_: saved_preview_tokens) if saved_preview_tokens else None,
+        read_preview=read_preview if shown else None,
     )
     if shown and larger_try and count_rendered(clipped_texts) > budget:
         # #3516: previews are counted one by one, but a larger try must fit its budget as one text (the offline counter
@@ -12020,6 +12024,21 @@ class LCMEngine(
             **({"stamps": stamps} if stamps is not None else {}),
         )
 
+    def _own_file_holds(self, stored: Dict[str, Any], words: Any) -> bool:
+        """This stored tool result is only the mark of its own file, and that file holds exactly these words. Background
+        preparation reads a preview of it, as a compaction does. Its call proves the file its own; the mark that is a
+        person's whole message can be a pasted one."""
+        mark, call = stored.get("content"), str(stored.get("tool_call_id") or "")
+        if not call or not isinstance(mark, str) or not _is_standalone_externalized_placeholder(mark):
+            return False
+        try:
+            payload = load_externalized_payload(
+                extract_externalized_ref(mark) or "", config=self._config, hermes_home=self._hermes_home) or {}
+        except (OSError, ValueError, TypeError, AttributeError, RecursionError):  # a damaged file proves nothing
+            return False
+        return (payload.get("content") == words and payload.get("session_id") == self._session_id
+                and payload.get("kind") == "tool_result" and payload.get("tool_call_id") == call)
+
     def _text_prepared_from(self, stored: Dict[str, Any]) -> Optional[str]:
         """The text background preparation reads for this stored row; None when it can't read it."""
         try:
@@ -12638,6 +12657,8 @@ class LCMEngine(
             self._condensation_publication_rejections[exc.reason] += 1
             logger.info("LCM condensation publication rejected: reason=%s", exc.reason)
             raise
+        if (budget := self._foreground_budget) is not None:
+            work_of(budget)["merges_made" if prepared is None else "merges_ready"] += 1
         if date_audit is not None:
             record_summary_dates(
                 date_audit, depth=condensed_node.depth, time_zone=getattr(self._config, "summary_time_zone", "UTC"),
