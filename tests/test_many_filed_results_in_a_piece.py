@@ -1,9 +1,11 @@
-"""Every large tool result in a prepared piece is read by its summary, however many stand in a row (#1409).
+"""The large tool results in a prepared piece are read by its summary, also many in a row (#3997).
 
 The results are kept in files; a summary gets the start and the end of each. All of them share an eighth of its input."""
 
 import json
+import random
 import re
+from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
@@ -282,6 +284,118 @@ def test_a_worker_that_knows_the_sizes_makes_the_same_pieces(chat, monkeypatch):
 
     chat(_row(100), between=again)
     assert chains[0] == chains[1] and len(chains[0]) > 1
+
+
+def _long(role, size, name):
+    time = {"timestamp": 1_790_000_000.0 + size} if role == "user" else {}  # Hermes keeps it on questions
+    return {"role": role, **time, "content": f"{name} " + ("alpha beta gamma delta epsilon " * size)[:4 * size - 60]}
+
+
+@pytest.mark.parametrize("words", ["latin", "japanese"])
+def test_no_piece_is_cut_too_short_in_front_of_a_long_answer(chat, monkeypatch, words):
+    """The place where the excerpts are full has no boundary with enough in front of it: only the few rows of the results."""
+    if words == "japanese":
+        monkeypatch.setitem(globals(), "WORDS", JAPANESE)
+    made = []
+
+    def again(engine, view):
+        made.append(len(leaf_prep.ready_chain(engine._store.db_path, "conv", _frontier(engine))))
+        view = [*view, *_turns(2, start=900)]
+        _turn_end(engine, view, tokens_now=NOW + 2_000)
+        made.append(len(leaf_prep.ready_chain(engine._store.db_path, "conv", _frontier(engine))))
+        return view
+
+    seen = chat([*_row(6), _long("user", 4_000, "a long question"), _long("assistant", 15_000, "a long answer")],
+                leaf_chunk_tokens=20_000, between=again)
+    _good(seen)
+    assert made[0] and made[1] >= made[0] and "a long answer" in seen.prompts[0]
+
+
+@pytest.mark.parametrize(("chunk", "one", "two"), [(8_000, 3_500, 3_500), (20_000, 4_000, 14_500)])
+@pytest.mark.parametrize("words", ["latin", "japanese"])
+def test_no_piece_ends_between_two_long_questions(chat, monkeypatch, words, chunk, one, two):
+    """Hermes joins them in its list, so the piece would be refused."""
+    if words == "japanese":
+        monkeypatch.setitem(globals(), "WORDS", JAPANESE)
+    ends = []
+
+    def joined(engine, view):
+        ends.extend(leaf.covered_store_ids[-1] for leaf in leaf_prep.ready_chain(engine._store.db_path, "conv", _frontier(engine)))
+        at = next(n for n, message in enumerate(view) if str(message["content"]).startswith("the first question"))
+        first, second = view[at:at + 2]
+        ends.append(-at - 1)  # the first question's row
+        return [*view[:at], {**first, "content": f"{first['content']}\n\n{second['content']}",
+                             "_absorbed_message_uids": [second["message_uid"]]}, *view[at + 2:]]
+
+    seen = chat([*_row(6), {"role": "assistant", "content": "that is what they say"}, _long("user", one, "the first question"), _long("user", two, "the second question"),
+                 {"role": "assistant", "content": "a short answer"}], ids="shipped", leaf_chunk_tokens=chunk, between=joined)
+    assert len(ends) > 1 and -ends[-1] not in ends
+    assert (seen.unread, seen.refused) == ([], 0) and seen.used >= 4  # and used in Hermes' joined form
+
+
+def _drawn(rng, monkeypatch):
+    """Messages of 10 to 16,000 tokens, some of one role in a row, and up to 40 large results in separate or common calls."""
+    rows, left, name = [], rng.randint(0, 40), 0
+    for n in range(rng.randint(20, 45)):
+        role = rng.choice(["user", "assistant"])
+        rows.append(_long(role, max(20, int(10 * 1_600 ** rng.random())), f"message {n}"))
+        while left and rng.random() < 0.6:
+            many = min(left, rng.choice([1, 1, 1, 2, 5, 20]))
+            monkeypatch.setitem(globals(), "WORDS", rng.choice([JAPANESE, "alpha beta gamma delta epsilon "]))
+            rows += _group(many, first=name + 1)
+            left, name = left - many, name + many
+    return [{"role": "system", "content": "system prompt"}, *rows, *_turns(30)]
+
+
+def _joined_behind(view):
+    """Rows behind which Hermes joins the next one: two questions in a row, or a message sent into a turn."""
+    found, sent = set(), False
+    for at in reversed(range(1, len(view) - 1)):
+        role, after = view[at]["role"], view[at + 1]["role"]
+        sent = after != "user" and (sent or role == after == "assistant")
+        if sent or role == after == "user":
+            found.add(at)
+    return found
+
+
+@pytest.mark.parametrize("first", range(0, 40, 10))
+def test_every_piece_ends_well_or_where_it_did_before(tmp_path, monkeypatch, provider, first):
+    """Drawn chats. A piece ends sooner only at a boundary with twice the summary's length in front of it."""
+    monkeypatch.setattr(tokens, "count_tokens", REAL)
+    provider.result = "Earlier.\nExpand for details about: turns"
+    count = iter(range(10_000))
+
+    def pieces(view, chunk):
+        monkeypatch.setattr(leaf_prep, "_LEAF_PREP", leaf_prep._LeafPrep())
+        engine = _engine(tmp_path / str(next(count)), window=1_000_000, leaf_chunk_tokens=chunk, context_threshold=0.8,
+                         fresh_tail_count=4, embeddings_enabled=False, large_output_externalization_enabled=True,
+                         large_output_externalization_path=str(tmp_path / "payloads"))
+        try:
+            _turn_end(engine, deepcopy(view), tokens_now=NOW)
+            return [(leaf.covered_store_ids[-1] - 1, leaf.source_tokens) for leaf in leaf_prep.ready_chain(engine._store.db_path, "conv", 0)]
+        finally:
+            engine.shutdown()
+
+    seen = {"sooner or the same": 0, "as before": 0}
+    for seed in range(first, first + 10):
+        rng = random.Random(seed)
+        view, chunk = _drawn(rng, monkeypatch), rng.choice([8_000, 20_000, 24_000])
+        start, joined = 1, _joined_behind(view)
+        for last, size in pieces(view, chunk):
+            this, following = view[last]["role"], view[last + 1]["role"]
+            covered = view[start:last + 1]
+            whole = {call["id"] for message in covered for call in message.get("tool_calls", ())} == {
+                message["tool_call_id"] for message in covered if message["role"] == "tool"}
+            assert whole and (following == "user" or this == "tool" != following), (seed, last)
+            if 4_000 <= size <= chunk and last not in joined:
+                seen["sooner or the same"] += 1
+            else:
+                with monkeypatch.context() as before:
+                    before.setattr(leaf_prep, "count_tokens", lambda text: 0 if text.startswith("\n[preview") else REAL(text))
+                    assert pieces([view[0], *view[start:]], chunk)[0][0] == last - start + 1, (seed, last, size)
+                seen["as before"] += 1
+            start = last + 1
+    assert seen["sooner or the same"] > 40
 
 
 def test_an_equal_share():
