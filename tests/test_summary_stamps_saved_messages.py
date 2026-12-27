@@ -383,4 +383,6 @@ def test_larger_first_try_saved_preview_code_budget(tmp_path, monkeypatch, mode)
         assert sent.count(f" · {code}]: ") == len(rows)
         print(f"{mode}: budget={budget} sent={count(sent)} coded_no_preview={count(coded_base)}")
         assert count(sent) <= budget
-        assert ("[preview:" in sent) == (mode == "roomy")
+        # When it is tight, the one preview is shortened to the room (#4000): its start and its end stay.
+        assert "[preview: Saved opening." in sent and "Saved closing.]" in sent
+        assert (" … " in sent) == (mode == "tight")

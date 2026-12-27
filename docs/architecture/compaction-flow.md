@@ -91,21 +91,23 @@ refused. A call that never gets its result holds nothing back.
 
 For saved tool text, the worker and the turn keep a preview of the beginning
 and end. Saved previews take at most an eighth of the active leaf input budget
-together, newest first. On a larger first try for messages that the chat no
+together. On a larger first try for messages that the chat no
 longer shows, the turn's previews take only the room still free under that
 try's budget, because the try is sized to the time left and the window. The turn counts that try's whole text again
-before sending it, and sends it without previews if they would take it over that budget. A try in the turn that
+before sending it. If the previews would take it over that budget, it fills in whole ones, newest first, up to the first that doesn't fit, and if that is too much as well, none. A try in the turn that
 follows a failed one shows no previews; the worker keeps its previews on such a try. In the
 turn a source of up to twice the summary asked for, or twice
 `LCM_L3_TRUNCATE_TOKENS` if that is more (4,000 tokens by default), gets none,
-because a summary must be shorter than its source. The turn stops reading at
-the first preview that does not fit, so it can omit a smaller, older one. It
+because a summary must be shorter than its source. If the previews of a source don't
+fit into that room together, the turn shares it equally: each keeps its start and its
+end (`share_previews`), down to about 100 characters. If even that doesn't fit, some
+of the oldest get none, in mixed scripts also when shorter ones would have fitted. To know that, it reads the files of all of them. It
 leaves the placeholder in place when the file is missing or invalid, and for a
 saved list or object. The turn can tell from the ends of a saved file that it
 holds a list or object and skip reading the whole file. A saved list or
 object recognised this way gets no excerpt in the turn, even when it does not
 decode back to its saved form; the worker still shows one. The preview room
-such an excerpt used goes to older saved text. The worker reads a
+such an excerpt used goes to the other saved texts. The worker reads a
 large raw text from its file and keeps the placeholder when the file is missing.
 A turn shows a user's large text as
 its placeholder until the engine restarts, so the worker can read more of it
