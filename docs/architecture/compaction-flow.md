@@ -84,6 +84,9 @@ the file marks their form. It reads unmarked media files as text unless the
 text has the form of a saved list or object. Then it stops before the row
 and lets a later compaction read the live message. It also stops before a
 row whose media or tool file cannot be read.
+It avoids ending a chunk between a call and a result that was stored only after a
+later message: the host's list has that result at its call, and such a chunk would be
+refused. A call that never gets its result holds nothing back.
 
 For saved tool text, the worker and the turn keep a preview of the beginning
 and end. Saved previews take at most an eighth of the active leaf input budget

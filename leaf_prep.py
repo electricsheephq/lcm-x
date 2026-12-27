@@ -41,6 +41,7 @@ from .dag import CondensationPublicationRejected, SummaryDAG, SummaryNode
 from .db_bootstrap import select_conversation_range
 from .externalize import _is_standalone_externalized_placeholder
 from .fresh_tail import resolve_fresh_tail_boundary, tool_group_safe_end
+from .message_analysis import _tool_call_id
 from .message_content import canonical_value, text_content_for_pattern_matching
 from .ingest_protection import (
     quarantine_suspicious_assistant_messages,
@@ -1242,11 +1243,21 @@ class _LeafPrep:
         }
         # A piece that ends behind one of these rows can cut a row that Hermes joins: from two questions in a row, or from a
         # message that was sent into a turn, which is stored behind the turn's answer, and the row it stood beside.
-        joined_behind, sent = set(), False
+        # Or it cuts a call from a result that was stored behind the next question: the list has it at its call.
+        joined_behind, sent, results, answered = set(), False, {}, {}
         for row in reversed(rows):
+            if row["role"] == "tool" and row.get("tool_call_id"):
+                results[str(row["tool_call_id"]).strip()] = row["store_id"]
+            for call in row.get("tool_calls") or ():  # one that never gets its result holds nothing back
+                answered[row["store_id"]] = max(answered.get(row["store_id"], 0), results.pop(_tool_call_id(call), 0))
             after = (following[row["store_id"]] or {}).get("role", "user")
             sent = after != "user" and (sent or row["role"] == after == "assistant")
             if sent or following[row["store_id"]] and row["role"] == after == "user":
+                joined_behind.add(row["store_id"])
+        open_until = 0
+        for row in rows:
+            open_until = max(open_until, answered.get(row["store_id"], 0))
+            if row["store_id"] < open_until:
                 joined_behind.add(row["store_id"])
         merge_append_bases = _stored_merge_append_bases(rows) if config.summary_input_stamps else {}
         stamp_rows = {row["store_id"]: row for row in rows} if config.summary_input_stamps else {}

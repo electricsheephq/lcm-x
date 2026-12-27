@@ -333,6 +333,50 @@ def test_no_piece_ends_between_two_long_questions(chat, monkeypatch, words, chun
     assert (seen.unread, seen.refused) == ([], 0) and seen.used >= 4  # and used in Hermes' joined form
 
 
+def _talk(size, name):
+    return [_long("user", size, f"question {name}"), _long("assistant", size, f"answer {name}")]
+
+
+@pytest.mark.parametrize("blocks", [[(3, 1)], [(3, 2)], [(3, 1), (4, 2), (2, 1)]], ids=["one", "two of one call", "three times"])
+@pytest.mark.parametrize("ids", ["none", "shipped", "on"])
+def test_results_that_are_stored_after_the_next_question(chat, blocks, ids):
+    """Hermes' list has them at their call, so a piece that ends before that question would be refused, and all behind it."""
+    stored, listed, first = [], [], 1
+    for block, (count, late) in enumerate(blocks):
+        group = _group(count, first=first)
+        first += count
+        before, after = [*_talk(8_000, f"before {block}"), _long("user", 100, f"read {block}")], _talk(6_000, f"after {block}")
+        after[0] = _long("user", 400, f"next {block}")
+        stored += [*before, *group[:-late], *after, *group[-late:]]
+        listed += [*before, *group, *after]
+
+    def order(_engine, view):
+        start = next(n for n, message in enumerate(view) if str(message["content"]).startswith("question before 0"))
+        shown = {(message["role"], str(message["content"]), message.get("tool_call_id")): message for message in view[start:start + len(stored)]}
+        shown.update({("call", message["tool_calls"][0]["id"]): message for message in view[start:start + len(stored)] if message.get("tool_calls")})
+        return [*view[:start], *(
+            shown["call", message["tool_calls"][0]["id"]] if message.get("tool_calls")
+            else shown[message["role"], str(message["content"]), message.get("tool_call_id")] for message in listed), *view[start + len(stored):]]
+
+    seen = chat(stored, ids=ids, leaf_chunk_tokens=20_000, between=order)
+    assert (seen.unread, seen.refused) == ([], 0) and seen.used >= 4
+
+
+@pytest.mark.parametrize("again", [False, True], ids=["", "and its id is used again later"])
+def test_a_call_that_never_gets_its_result_holds_nothing_back(chat, again):
+    """A turn was killed. A piece may still end in front of the next question."""
+    ends = []
+
+    def look(engine, _view):
+        ends.extend(leaf.covered_store_ids[-1] for leaf in leaf_prep.ready_chain(engine._store.db_path, "conv", _frontier(engine)))
+        ends.append(next(row["store_id"] for row in engine._store.get_session_messages("S", limit=100) if str(row["content"]).startswith("next")))
+
+    chat([*_talk(8_000, "one"), _long("user", 100, "read"), *_group(3)[:-1], {"role": "assistant", "content": "stopped"},
+          _long("user", 400, "next"), _long("assistant", 6_000, "answer"), *_talk(3_000, "two"),
+          *([_call("c3"), _result("c3", "a short one")] if again else [])], leaf_chunk_tokens=20_000, between=look)
+    assert ends[0] == ends[-1] - 1
+
+
 def _drawn(rng, monkeypatch):
     """Messages of 10 to 16,000 tokens, some of one role in a row, and up to 40 large results in separate or common calls."""
     rows, left, name = [], rng.randint(0, 40), 0
