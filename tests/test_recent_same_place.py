@@ -5,9 +5,11 @@ import json
 import re
 import sqlite3
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Barrier
 
 import pytest
 
@@ -255,7 +257,7 @@ def test_a_handover_with_command_line_chats_ignored_is_not_shown(tmp_path):
 @pytest.mark.parametrize("ignored", [True, False])
 @pytest.mark.parametrize("when", ["the running session", "the last one", "an older one"])
 @pytest.mark.parametrize("app", ["desktop", "tui", "acp"])
-def test_words_said_in_an_agent_without_a_conversation_id_are_not_shown(tmp_path, app, when, ignored):
+def test_words_said_in_an_agent_without_a_conversation_id_need_a_local_row_to_be_left_out(tmp_path, app, when, ignored):
     """`hermes serve` and the dashboard can go on with a messenger's session in their own process (tui_gateway/agent_factory.py)."""
     config = dict(temporal_rollups_enabled=False, ignore_session_patterns=[f"{app}:*"] if ignored else [])
     chats = Chats(tmp_path, **config)
@@ -272,7 +274,7 @@ def test_words_said_in_an_agent_without_a_conversation_id_are_not_shown(tmp_path
     chats = Chats(tmp_path, **config)
     _bind(chats, "own", **HERE)
     chats.engine.ingest([*begun, *private, _user("back in here", 1), _agent("good", 0)])
-    _after_new(chats, HERE, "PRIVATE", "back in here")
+    _after_new(chats, HERE, "PRIVATE", "back in here", shown=ignored)
 
 
 def test_a_session_from_before_the_notes_that_goes_on_in_the_dashboard_is_not_shown(tmp_path):
@@ -292,6 +294,109 @@ def test_a_session_from_before_the_notes_that_goes_on_in_the_dashboard_is_not_sh
     _after_new(chats, HERE, "PRIVATE", "back in here")
 
 
+@pytest.mark.parametrize("helper", [None, "telegram", "cli", "gateway_hygiene"], ids=["open-only", "review", "compact", "cleanup"])
+@pytest.mark.parametrize("noted", [True, False], ids=["noted", "before-notes"])
+def test_opening_the_dashboard_keeps_yesterday(tmp_path, helper, noted):
+    chats = Chats(tmp_path, temporal_rollups_enabled=False)
+    if noted:
+        _begin(chats, HERE, "own")
+    else:
+        _hermes(chats, "own")
+    chats.say("own", "messenger yesterday", **HERE)
+    if not noted:
+        _begin(chats, HERE, "first-note")
+        _bind(chats, "own", **HERE)
+    _bind(Chats(tmp_path, temporal_rollups_enabled=False), "own", platform="desktop")
+    if helper:  # Review inherits the messenger platform; the compactor may ingest the stop tail.
+        worker = Chats(tmp_path, temporal_rollups_enabled=False)
+        _bind(worker, "own", platform=helper)
+        if helper != "telegram":
+            worker.engine.ingest([_user("messenger stop tail", (datetime.now(timezone.utc) - NOON).total_seconds())])
+            assert worker.engine._store.connection.execute(
+                "SELECT source FROM messages WHERE content = 'messenger stop tail'").fetchone() == (helper,)
+    chats.engine.on_session_end("own", [])
+    _begin(chats, HERE, "new", parent="own", model_config=json.dumps({"_reset_from": "own"}))
+    answer = json.dumps(chats.ask())
+    assert "messenger yesterday" in answer
+
+
+@pytest.mark.parametrize("platform", ["desktop", "tui", "acp", "local", "gui", "api_server", "future_transport", ""])
+@pytest.mark.parametrize("noted", [True, False], ids=["noted", "before-notes"])
+def test_yesterday_uses_the_stored_platform_after_each_reset(tmp_path, platform, noted):
+    chats = Chats(tmp_path, temporal_rollups_enabled=False)
+    if noted:
+        _begin(chats, HERE, "own")
+    else:
+        _hermes(chats, "own")
+    chats.say("own", "messenger yesterday", **HERE)
+    if not noted:
+        _begin(chats, HERE, "first-note")
+    _bind(chats, "own", **HERE)
+    other = Chats(tmp_path, temporal_rollups_enabled=False)
+    _bind(other, "own", platform=platform)
+    other.engine.ingest([_user("another turn", (datetime.now(timezone.utc) - NOON).total_seconds() - 60)])
+    assert chats.engine._store.connection.execute(
+        "SELECT source, conversation_id FROM messages WHERE content = 'another turn'").fetchone() == (platform or "unknown", GROUP)
+    if not platform:  # Older rows can have an empty source; the current writer calls it "unknown".
+        with chats.engine._store.connection as conn:
+            conn.execute("UPDATE messages SET source = '' WHERE content = 'another turn'")
+    chats.engine.on_session_end("own", [])
+    local = platform in ("desktop", "tui", "acp", "local", "gui")
+    for parent, session in (("own", "new1"), ("new1", "new2")):
+        _begin(chats, HERE, session, parent=parent, model_config=json.dumps({"_reset_from": parent}))
+        answer = json.dumps(chats.ask())
+        assert ("another turn" in answer) is (not local and (noted or session == "new1"))
+        assert ("messenger yesterday" in answer) is ("another turn" in answer)
+        assert _began(chats).get("own") == (GROUP if noted else None)
+        chats.engine.on_session_end(session, [])
+
+
+@pytest.mark.parametrize("parallel", [False, True], ids=["failed-writes", "two-agents"])
+def test_dashboard_rows_stay_out_while_every_note_write_fails(tmp_path, busy_store, parallel):
+    chats = Chats(tmp_path, temporal_rollups_enabled=False)
+    _begin(chats, HERE, "own")
+    chats.say("own", "messenger yesterday", **HERE)
+    busy_store.append(True)
+    ready = Barrier(2)
+
+    def store_turn(platform):
+        other = Chats(tmp_path, temporal_rollups_enabled=False)
+        _bind(other, "own", platform=platform)
+        if parallel:
+            ready.wait(timeout=10)
+        other.engine.ingest([_user(f"turn from {platform}", (datetime.now(timezone.utc) - NOON).total_seconds() - 60)])
+
+    if parallel:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            desktop = pool.submit(store_turn, "desktop")
+            tui = pool.submit(store_turn, "tui")
+            desktop.result(timeout=15)
+            tui.result(timeout=15)
+    else:
+        store_turn("desktop")
+    assert _began(chats) == {"own": GROUP}
+    sources = chats.engine._store.connection.execute(
+        "SELECT source, conversation_id FROM messages WHERE content LIKE 'turn from %'").fetchall()
+    assert set(sources) == ({("desktop", GROUP), ("tui", GROUP)} if parallel else {("desktop", GROUP)})
+    _after_new(chats, HERE, "messenger yesterday", "turn from desktop", "turn from tui")
+
+
+def test_dashboard_without_lcm_is_first_ingested_as_messenger_history(tmp_path):
+    chats = Chats(tmp_path, temporal_rollups_enabled=False)
+    _begin(chats, HERE, "own")
+    history = [_user("messenger yesterday", (datetime.now(timezone.utc) - NOON).total_seconds())]
+    chats.engine.ingest(history)
+    dashboard = _user("turn without the plugin", (datetime.now(timezone.utc) - NOON).total_seconds() - 60)
+    with sqlite3.connect(chats.path / "state.db") as host:
+        host.execute("INSERT INTO messages (session_id, role) VALUES ('own', 'user')")
+    assert chats.engine._store.get_session_count("own") == 1
+    _bind(chats, "own", **HERE)
+    chats.engine.ingest([*history, dashboard])
+    assert chats.engine._store.connection.execute(
+        "SELECT source FROM messages WHERE content = 'turn without the plugin'").fetchone() == ("telegram",)
+    _after_new(chats, HERE, "turn without the plugin", shown=True)
+
+
 @pytest.mark.parametrize("way", ["compacted there", "branched there"])
 def test_a_child_of_an_agent_without_a_conversation_id_is_not_shown(tmp_path, way):
     chats = Chats(tmp_path, temporal_rollups_enabled=False, ignore_session_patterns=["desktop:*"] if "branched" in way else [])
@@ -309,6 +414,20 @@ def test_a_child_of_an_agent_without_a_conversation_id_is_not_shown(tmp_path, wa
     _bind(chats, "child", **HERE)
     chats.engine.ingest([*begun, *private, _user("back in here", 1), _agent("good", 0)])
     _after_new(chats, HERE, "PRIVATE", "back in here")
+
+
+def test_a_compaction_in_the_messenger_checks_its_predecessors_rows(tmp_path):
+    chats = Chats(tmp_path, temporal_rollups_enabled=False)
+    _begin(chats, HERE, "own")
+    chats.say("own", "messenger yesterday", **HERE)
+    desktop = Chats(tmp_path, temporal_rollups_enabled=False)
+    _bind(desktop, "own", platform="desktop")
+    desktop.engine.ingest([_user("turn from desktop", 60)])
+    _hermes(chats, "child", parent="own", model_config=None)
+    _bind(chats, "child", **HERE, boundary_reason="compression", old_session_id="own")
+    chats.say("child", "compacted account of the desktop turn", **HERE)
+    _after_new(chats, HERE, "compacted account", "turn from desktop")
+    assert _began(chats)["child"] == GROUP
 
 
 @pytest.mark.parametrize("first", ["seen in another chat", "seen at the computer", "never seen", "seen, and moved here since", "stored there before the notes"])
@@ -507,7 +626,7 @@ def test_one_note_per_session_and_none_on_a_turn(chats, monkeypatch):
     assert len(writes) == 1 and _began(chats) == {"own": GROUP}
 
 
-def test_a_session_that_goes_on_in_the_dashboard_is_noted_once(chats, monkeypatch):
+def test_a_session_opened_in_the_dashboard_gets_no_note(chats, monkeypatch):
     _begin(chats, HERE, "own")
     chats.engine.ingest([_user("one", 9), _agent("two", 8)])
     chats.engine._store.connection.execute("DELETE FROM metadata WHERE key = 'session_began:own'")  # From before the notes.
@@ -516,7 +635,7 @@ def test_a_session_that_goes_on_in_the_dashboard_is_noted_once(chats, monkeypatc
     monkeypatch.setattr(engine, "writer_connection", lambda *args, **more: (writes.append(args), connect(*args, **more))[1])
     for _ in range(3):
         _bind(chats, "own", platform="desktop")
-    assert len(writes) == 1 and _began(chats) == {"own": ""}
+    assert writes == [] and _began(chats) == {}
 
 
 def test_only_a_note_of_this_very_conversation_counts(chats):

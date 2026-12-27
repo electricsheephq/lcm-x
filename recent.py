@@ -1984,32 +1984,34 @@ def _person_asks(session):
 
 
 def _said_here(conn, engine):
-    """For a chat that has a key of Hermes and is not at the computer: a function that tells for a session whether it began in this
-    conversation, by the note that the engine made then, and whether all of its messages were said here. With `old` one that
-    is older than these notes will do. What nobody can tell is a no.
-    Where a compaction took over messages from before a move they have this conversation's id now, but its record is left."""
+    """Check a session's beginning and stored messages. With `old`, a session that predates the notes may count."""
     key, app = str(getattr(engine, "current_conversation_id", None) or ""), getattr(engine, "current_session_platform", "")
     if (not getattr(engine._config, "recent_other_chats", True) or not key.startswith("agent:") or _is_local(key, app)
             or app in _HELPER_PLATFORMS or str(engine.current_session_id or "").startswith(_HELPER_IDS)):
         return None
     # The running session and those it goes on from are its own, wherever that was said: Hermes has loaded all of it.
     running = _snapshot_raw_sessions(conn.conn, [str(engine.current_session_id or "")], engine)[0]
+    # "cli" can be the messenger's compactor. Detached and local chats keep their existing admission rules.
+    local_sources = json.dumps(sorted(_LOCAL_PLATFORMS - {"cli"}) if (_LOCAL_PLATFORMS | {"detached"}).isdisjoint(key.split(":")[2:3]) else [])
 
     @lru_cache(None)
     def said_here(session, old=False):
         if session in running:
             return True
         try:
+            family = json.dumps(_snapshot_raw_sessions(conn, [session], engine)[0])
             began, moved, elsewhere = conn.execute(
                 "SELECT (SELECT json_extract(value, '$') FROM metadata WHERE key = ?), EXISTS (SELECT 1 FROM metadata WHERE key IN (?, ?)), "
-                "(SELECT count(*) FROM messages WHERE session_id = ?) > (SELECT count(*) FROM messages WHERE conversation_id = ? AND session_id = ?)",
-                (session_began_key(session), reowned_session_rows_key(session), session_route_names_key(session), session, key, session)).fetchone()
+                "EXISTS (SELECT 1 FROM messages WHERE session_id = ? AND conversation_id IS NOT ?) OR EXISTS ("
+                "SELECT 1 FROM json_each(?) CROSS JOIN messages ON session_id = json_each.value WHERE conversation_id = ? "
+                "AND source IN (SELECT value FROM json_each(?)))",
+                (session_began_key(session), reowned_session_rows_key(session), session_route_names_key(session), session, key, family, key, local_sources)).fetchone()
             # Older than the notes: it, or one that it goes on from by a compaction, was stored before the first of them. A client of
             # the API server often gets no note at all, and nobody else reads its answers.
             old = old and began is None and (app == "api_server" or conn.execute(
                 "SELECT 1 FROM json_each(?) CROSS JOIN messages ON session_id = json_each.value WHERE ifnull(ingested_at, timestamp) < "
                 "(SELECT json_extract(value, '$') FROM metadata WHERE key = ?) LIMIT 1",
-                (json.dumps(_snapshot_raw_sessions(conn, [session], engine)[0]), SESSION_BEGAN_SINCE_KEY)).fetchone())
+                (family, SESSION_BEGAN_SINCE_KEY)).fetchone())
         except Exception:  # The time is over, or the store can't be read.
             return False
         return bool(began == key or old) and not moved and not elsewhere

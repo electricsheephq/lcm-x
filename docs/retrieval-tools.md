@@ -1019,8 +1019,8 @@ Known limits:
 - Outside the computer these sessions are left out, and the answer says that something is:
   - sessions from before this version, except the last finished one, which stands there as before: if it was moved here before
     this version and before LCM-X had it, with its words from elsewhere, until the next `/new`;
-  - one that was held in two conversations, as a whole: handed over with `/handoff`, resumed elsewhere with `/resume`, or a group's
-    chat that somebody goes on with in Desktop after `/new`. What `/new` starts there afterwards counts;
+  - a session held in two conversations (such as after `/handoff` or `/resume`), or with messages stored by Desktop or another
+    known local program. LCM-X leaves out the whole session and judges a session started with `/new` on its own;
   - the first session of a thread that was opened with `/branch`;
   - one that had a message before its first turn: a turn that failed before Hermes could make an agent (a login that ran out),
     a message that an agent sent into the chat right after `/new`, a scheduled job's message that Hermes puts into the chat
@@ -1033,9 +1033,9 @@ Known limits:
 - If LCM-X is switched off while a chat that began here goes on in another conversation, and the chat then comes back, LCM-X
   can't know it: those words count as said here. The same goes for a message that another agent sends into such a chat while
   it is resumed elsewhere (`/resume --all`), if it comes back before anybody wrote there.
-- Two faults at once can also show words from elsewhere: the store is busy for half a second just when the dashboard's own
-  process goes on with a messenger's session, and that process makes no other agent afterwards; or the very first note of a
-  store fails and the gateway ends right then.
+- If the dashboard runs without LCM-X, or LCM-X is told to ignore its chats, its messages reach LCM-X when the messenger reloads the session and are stored with the
+  messenger's platform.
+- A failed first note in a store can also show words from elsewhere if the gateway ends before retrying.
 - One very long conversation can use up the half second before any of its text is read. The note says so.
 
 ```json
