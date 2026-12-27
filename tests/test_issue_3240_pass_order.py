@@ -268,7 +268,8 @@ def _promotion_interrupted(scripted, monkeypatch):
 
 def _off_snapshot(history):
     return hashlib.sha256(json.dumps(
-        [(row["order"], row["nodes"], row["logs"]) for row in history], sort_keys=True,
+        [(row["order"], row["nodes"], [line for line in row["logs"] if not line.startswith("LCM compaction work: ")])
+         for row in history], sort_keys=True,
     ).encode()).hexdigest()
 
 
