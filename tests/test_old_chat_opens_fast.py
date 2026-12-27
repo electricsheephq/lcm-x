@@ -276,13 +276,63 @@ def test_an_exact_reference_never_cites_the_summary_as_the_persons_words(other_c
     assert "quillwort" in opened["content"]
     assert opened["exact_ref"] == f"lcm:{row}:{begin}-{begin + len('What about the garden?')}"
 
-    def pack(quote):
-        return json.loads(tools.lcm_evidence_pack({"question": "Who keeps the key?", "baseline_refs": [
-            {"exact_ref": opened["exact_ref"], "quote": quote}]}, engine=ask.engine))
+    assert pack(ask, begin, begin + 22, "Ada keeps the quillwort key.") == ([], ["quote_not_in_exact_ref"])
+    assert pack(ask, begin, begin + 22, "What about the garden?")[0] == [(opened["exact_ref"], "What about the garden?", "user")]
 
-    refused, taken = pack("Ada keeps the quillwort key."), pack("What about the garden?")
-    assert refused["evidence"] == [] and refused["rejections"][0]["reason_code"] == "quote_not_in_exact_ref"
-    assert [(part["quote"], part["role"]) for part in taken["evidence"]] == [("What about the garden?", "user")]
+
+SUMMARY_REFUSED = "quote_is_from_lcm_x_summary_not_from_the_person"
+
+
+def pack(ask, start, end, quote="", row=2):
+    """The evidence of a pack made of one reference, and why it was refused."""
+    candidate = {"exact_ref": f"lcm:{row}:{start}-{end}", **({"quote": quote} if quote else {})}
+    result = json.loads(tools.lcm_evidence_pack({"question": "Who keeps the key?", "baseline_refs": [candidate]}, engine=ask.engine))
+    return ([(part["exact_ref"], part["quote"], part["role"]) for part in result["evidence"]],
+            [part["reason_code"] for part in result["rejections"]])
+
+
+@pytest.mark.parametrize("start", [0, 3])
+def test_the_pack_cuts_a_reference_over_both_to_the_persons_words(other_chat, start):
+    """lcm_recall gives such references, and an agent can still hold one that lcm_expand of v0.34.2 gave."""
+    row, begin, ask = other_chat
+    end = begin + len("What about the garden?")
+    if start == 0:
+        given = ask("lcm_recall", query="garden", detail="answer_ready", seen_refs=[])["hits"][0]["exact_ref"]
+        assert given == f"lcm:{row}:0-{end}"
+
+    assert pack(ask, start, end) == ([(f"lcm:{row}:{begin}-{end}", "What about the garden?", "user")], [])
+    assert pack(ask, start, end, "the garden") == ([(f"lcm:{row}:{end - 11}-{end - 1}", "the garden", "user")], [])
+    for quote in ("quillwort key", "[Expand for details: so far]\n\nWhat about"):
+        assert pack(ask, start, end, quote) == ([], [SUMMARY_REFUSED])
+    assert pack(ask, start, begin - 5) == pack(ask, start, begin - 5, "quillwort") == ([], [SUMMARY_REFUSED])
+    assert pack(ask, start, end, "not there at all") == ([], ["quote_not_in_exact_ref"])
+    assert pack(ask, begin, end, "the garden") == pack(ask, start, end, "the garden")
+
+
+@pytest.mark.parametrize("other_chat", ["Ada asks about the garden."], indirect=True, ids=["same-words"])
+def test_words_that_stand_in_the_summary_too_are_the_persons_behind_it(other_chat):
+    _, begin, ask = other_chat
+    assert pack(ask, 0, begin + 22, "about the garden")[0][0][0] == f"lcm:2:{begin + 5}-{begin + 21}"
+
+
+@pytest.mark.parametrize("pasted, words", [("as it is", False), ("one letter changed", True), ("from another chat", True)])
+def test_a_summary_that_the_person_pasted(other_chat, pasted, words):
+    """Only LCM-X's own text of this chat, letter by letter, isn't taken for the person's words."""
+    _, _, ask = other_chat
+    engine = ask.engine
+    first = engine._store.append("another", {"role": "user", "content": "the first question"}, conversation_id="another")
+    ours = head(engine, [first], "The boiler comes on Friday.", session="chat" if pasted == "from another chat" else "another")
+    text = (ours.replace("Friday", "Fridax") if pasted == "one letter changed" else ours) + "\n\nIs that right?"
+    engine.ingest([{"role": "user", "content": text}])
+    row, = [row for row, in engine._store.connection.execute("SELECT store_id FROM messages WHERE content = ?", (text,))]
+    marks = engine._store.connection.execute("SELECT count(*) FROM message_relations WHERE store_id = ?", (row,)).fetchone()[0]
+    assert marks == 1
+
+    evidence, refused = pack(ask, 0, len(text), "The boiler comes on", row)
+
+    assert (bool(evidence), refused) == (words, [] if words else [SUMMARY_REFUSED])
+    assert pack(ask, 0, len(text), "Is that right?", row)[0]
+    assert pack(ask, 0, len(text), row=row)[0][0][1] == (text if words else "Is that right?")
 
 
 def test_a_retrieval_episode_takes_only_the_persons_words_as_evidence(other_chat):
