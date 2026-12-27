@@ -125,3 +125,17 @@ def test_a_store_that_holds_the_step_twice_gets_no_third_copy(tmp_path, monkeypa
             assert [r["content"] for r in rows[:len(kept)]] == [r["content"] for r in kept]
             calls, results = links(engine)
             assert calls == results and calls["c1"] == len([r for r in kept if r["tool_call_id"] == "c1"])
+
+
+def test_only_the_id_of_hermes_tells_a_new_step_from_an_equal_one(tmp_path, id_mode):
+    """The same call id, times and words, but another step, and LCM-X was away while it was new. With ids off nothing says so:
+    it counts as the stored one. `shadow` and `on` read the id and store it."""
+    first = [*OPENING, row(3, "look at the screen"), shot_call(4, "call_0"), shot(5, "call_0", parts(1)), row(6, "a cat", "assistant")]
+    again = [{**shot_call(4, "call_0"), "message_uid": "uid-new-call"}, {**shot(5, "call_0", SAVED), "message_uid": "uid-new-result"}]
+    with opened(tmp_path) as engine:
+        turn(engine, first)
+    with opened(tmp_path) as engine:
+        turn(engine, first[-1:], row(7, "look again"), *again, row(10, "a dog", "assistant"))
+        steps = 1 if id_mode == "off" else 2
+        assert links(engine) == (Counter(call_0=steps), Counter(call_0=steps))
+        assert stored(engine)[-1] == "a dog"
