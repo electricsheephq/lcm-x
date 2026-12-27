@@ -65,6 +65,14 @@ def test_the_agent_asks_and_the_answer_is_stored_the_next_day(engine):
     assert day["messages"][-1] == f"#{answer} 23:40 user: 5:55 (after #{asked} assistant: {QUESTION})"
 
 
+def test_same_day_writes_do_not_hide_the_gap_between_sending_times(engine):
+    asked = say(engine, 9 * 60, QUESTION, "assistant", stored=18 * 60)
+    leaf(engine, asked, text="The bus was asked about.")
+    answer = say(engine, 17 * 60, "5:55", stored=18 * 60)
+
+    assert section(read(engine)[1])["messages"][-1] == f"#{answer} 17:00 user: 5:55"
+
+
 # ---- never somebody else's talk
 SECRET = "They will tell nobody about the divorce"
 HEAD = "[Recent Summary (d0, node {})]\n" + SECRET + "\n[Expand for details: the divorce]"
@@ -163,25 +171,6 @@ def test_at_most_an_hour_by_the_times_that_count(engine, sent, stored, answer_st
     asked = say(engine, sent, QUESTION, "assistant", stored=stored)
     between(engine)
     assert ("(after" in answered(engine, asked, stored=answer_stored)[0]) == brings
-
-
-@pytest.mark.parametrize("seconds, time, brings", [
-    (1, None, True), (60, None, True), (120, None, False), (1, "carried", True), (1, "trusted", False),
-])
-def test_a_question_without_a_time_that_was_stored_in_the_same_go(engine, seconds, time, brings):
-    """Hermes keeps no time of the agent's messages when it loads a chat, so a late question counts for the next morning."""
-    morning = NEXT_MORNING - seconds / 60
-    asked = say(engine, morning, QUESTION, "assistant", **({} if time else {"timestamp": None}))
-    if time == "carried":
-        with engine._store.connection as conn:
-            conn.execute("INSERT INTO message_relations(store_id,kind) VALUES (?,'carried_stamp')", (asked,))
-    assert answered(engine, asked, stored=NEXT_MORNING)[0] == (
-        f"5:55 (after #{asked} assistant: {QUESTION})" if brings else "5:55")
-
-
-def test_a_persons_message_without_a_time_is_not_matched_by_write_time(engine):
-    asked = say(engine, NEXT_MORNING - 1 / 60, QUESTION, timestamp=None)
-    assert answered(engine, asked, stored=NEXT_MORNING)[0] == "5:55"
 
 
 @pytest.mark.parametrize("seconds, brings", [(1, True), (120, True), (3601, False)])

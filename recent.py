@@ -1408,7 +1408,6 @@ _MESSAGE_CUTS = (60, 200, 600, 2000, 5000, 10_000, 15_000, 20_000)
 _SHORT_ANSWER = 40  # Characters: "yes, the red one on the left please" has 35.
 _FOLLOWED_CHARS = 160
 _FOLLOWED_SECONDS = 3600
-_SAME_GO_SECONDS = 60
 
 
 @dataclass
@@ -1502,13 +1501,14 @@ def _read_what_they_followed(conn, section, behind, own, conversation_id):
     if not short or section.unread or sum(item.chars for item in said) > _tools._LCM_RECENT_MAX_RESPONSE_CHARS:
         return
     from .engine import LCMEngine
+    shown_time = (f"CASE WHEN {own.carried} THEN timestamp ELSE {_message_event_time_sql(enabled=True)} END"
+                  if own else "timestamp")
     try:
         rows = conn.execute(
             "WITH pair AS (SELECT store_id AS answer, (SELECT MAX(earlier.store_id) FROM messages earlier INDEXED BY idx_msg_session "
             "WHERE earlier.session_id = messages.session_id AND earlier.store_id < messages.store_id) AS before "
             "FROM json_each(?) source CROSS JOIN messages ON messages.store_id = source.value WHERE COALESCE(conversation_id, '') = ?) "
-            f"SELECT answer, store_id, role, timestamp, {own.sent if own else 'NULL'}, "
-            f"{f'NOT ({_message_event_time_trusted_sql()}) OR {own.carried}' if own else 0}, "
+            f"SELECT answer, store_id, role, {shown_time}, "
             "CASE WHEN store_id = before AND role IN ('user', 'assistant') AND COALESCE(conversation_id, '') = ? "
             # SQLite counts only up to the first NUL in text. Use a byte bound for those rows.
             "AND length(content) <= 20000 AND (instr(content, char(0)) = 0 OR length(CAST(content AS BLOB)) <= 20000) THEN content END "
@@ -1519,16 +1519,13 @@ def _read_what_they_followed(conn, section, behind, own, conversation_id):
     except (_RecentQueryDeadline, sqlite3.Error):
         return
     right_before = {later.first: item.first for item, later in zip(said, said[1:])}
-    for answer, store_id, role, stored, sent, timeless, text in rows:
-        moment = stored if sent is None else message_moment(stored, sent, own.calendar)
+    for answer, store_id, role, moment, text in rows:
         if store_id == answer:
-            answered, written = moment, stored
+            answered = moment
             continue
-        # Hermes keeps no time of the agent's messages when it loads a chat. Stored in the same go, they belong together.
-        same_go = role == "assistant" and timeless and 0 <= written - stored <= _SAME_GO_SECONDS
         text = str(behind.get(store_id, text) or "") if text is not None else ""
         # A summary can tell of another chat, and the file note of a long message can quote one. The same words are its own copy.
-        if (not (same_go or 0 <= answered - moment <= _FOLLOWED_SECONDS)
+        if (not 0 <= answered - moment <= _FOLLOWED_SECONDS
                 or right_before.get(answer) == store_id or text.strip() == short[answer].text.strip()
                 or "[Expand for details:" in text or text.startswith("[Externalized payload:")
                 or LCMEngine._is_context_summary_content(text)):
