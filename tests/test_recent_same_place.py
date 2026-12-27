@@ -507,7 +507,11 @@ def test_one_note_per_session_and_none_on_a_turn(chats, monkeypatch):
     assert len(writes) == 1 and _began(chats) == {"own": GROUP}
 
 
-def test_a_session_of_the_dashboard_is_noted_once(chats, monkeypatch):
+def test_a_session_that_goes_on_in_the_dashboard_is_noted_once(chats, monkeypatch):
+    _begin(chats, HERE, "own")
+    chats.engine.ingest([_user("one", 9), _agent("two", 8)])
+    chats.engine._store.connection.execute("DELETE FROM metadata WHERE key = 'session_began:own'")  # From before the notes.
+    chats.engine._store.connection.commit()
     writes, connect = [], engine.writer_connection
     monkeypatch.setattr(engine, "writer_connection", lambda *args, **more: (writes.append(args), connect(*args, **more))[1])
     for _ in range(3):

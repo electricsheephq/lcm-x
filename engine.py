@@ -7284,9 +7284,9 @@ class LCMEngine(
             # Two kinds of agents come without a conversation id: one that only compacts, as "cli", and the chats that the
             # dashboard or `hermes serve` runs in its own process. What is said there is not said in the messenger.
             away = not named and self._session_platform not in ("cli", _CLEANUP_HELPER_PLATFORM, *(began or conversation_id).split(":")[2:3])
-            if began != "" and (away or began and named and began != conversation_id):
+            if began != "" and (away and (began or conversation_id).startswith("agent:") or began and named and began != conversation_id):
                 unwritten[key] = ""
-            elif began is None and conversation_id.startswith("agent:"):
+            elif began is None and (away or conversation_id.startswith("agent:")):
                 if note(SESSION_BEGAN_SINCE_KEY) is None:
                     unwritten[SESSION_BEGAN_SINCE_KEY] = time.time()
                 with closing(sqlite3.connect(self._state_db_path().resolve().as_uri() + "?mode=ro", uri=True, timeout=0.4)) as host:
