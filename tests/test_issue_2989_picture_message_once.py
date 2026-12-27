@@ -4,9 +4,10 @@ Hermes hands LCM-X the parts first. Its own database keeps text, with a mark in 
 the next start shows that text; Hermes Desktop also writes the path in another way. The other tests name what stays two."""
 import json
 import re
+import sqlite3
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from copy import deepcopy
 from types import ModuleType
 
@@ -345,6 +346,43 @@ def summaries(monkeypatch):
     monkeypatch.setattr(escalation, "_invoke_summary_llm", lambda *args, **kwargs: "Earlier turns.\nExpand for details about: turns")
 
 
+def files_with(folder, secret):
+    """The files below ``folder`` that hold ``secret``. A connection that closes late moves the rows of ``lcm.db-wal`` into
+    ``lcm.db`` and removes the file: then all are read again, as the rows may have gone into a file that was read before."""
+    def files():
+        return sorted(path for path in folder.rglob("*") if path.is_file())
+
+    for _ in range(100):
+        before = files()
+        with suppress(FileNotFoundError):
+            held = [str(path) for path in before if secret.encode() in path.read_bytes()]
+            if files() == before:
+                return held
+        time.sleep(0.05)
+    raise AssertionError("the files kept changing")
+
+
+def test_a_password_is_found_while_the_last_connection_closes(tmp_path, monkeypatch):
+    """SQLite moves it from the file not read yet into the one just read."""
+    database, secret = tmp_path / "lcm.db", "hunter2S3cretValue"
+    connection = sqlite3.connect(database, isolation_level=None)
+    connection.execute("PRAGMA journal_mode = WAL")
+    connection.execute("CREATE TABLE messages (content TEXT)")
+    connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    connection.execute("INSERT INTO messages VALUES (?)", (secret,))
+    assert files_with(tmp_path, secret) == [f"{database}-wal"]
+    read = type(database).read_bytes
+
+    def closing(path):
+        content = read(path)
+        if path == database:
+            connection.close()
+        return content
+
+    monkeypatch.setattr(type(database), "read_bytes", closing)
+    assert files_with(tmp_path, secret) == [str(database)]
+
+
 def test_a_password_in_the_text_that_hermes_added_behind_a_picture(tmp_path, summaries):
     """The password is stored nowhere. The redacted text is no identity, so a restart stores the message once more, as before."""
     secret = "hunter2S3cretValue"
@@ -367,8 +405,7 @@ def test_a_password_in_the_text_that_hermes_added_behind_a_picture(tmp_path, sum
         assert engine._dag.get_session_nodes("S", limit=10)
         turn(engine, history, row(15, "thanks"))
         assert rows(engine) == [2, 1, 1] and stored(engine)[-1] == "thanks"
-    held = [str(path) for path in tmp_path.rglob("*") if path.is_file() and secret.encode() in path.read_bytes()]
-    assert held == []
+    assert files_with(tmp_path, secret) == []
 
 
 @pytest.mark.parametrize("restart", [False, True], ids=["next turn", "after a restart"])
