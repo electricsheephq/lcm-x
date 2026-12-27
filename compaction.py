@@ -5832,6 +5832,19 @@ class CompactionMixin:
             if first_unproved < leaf.selected_raw_len:
                 end = tool_group_safe_end(leaf.selected_raw_chunk, first_unproved)
                 leaf.selected_raw_len = end if end <= first_unproved else 0
+        # #2934: the store walk can stop inside a group the host selector took whole. A joined call
+        # may have no store id, or a retained row may stand before its result in the store. Keep the
+        # group live without undoing stored progress, even when the call is the leaf's only source.
+        end = tool_group_safe_end(leaf.selected_raw_chunk, leaf.selected_raw_len)
+        if end != leaf.selected_raw_len:
+            # At the first group safe_end extends. Use that to measure the whole group, never to
+            # remove unread results. Leave the oversized-group exception alone.
+            start = end if end < leaf.selected_raw_len else 0
+            group = leaf.selected_raw_chunk[start:]
+            stop = tool_group_safe_end(group, leaf.selected_raw_len - start)
+            if count_messages_tokens(group[:stop]) <= (leaf.stamped_budget or self._config.leaf_chunk_tokens):
+                leaf.selected_raw_len = start
+                leaf.source_lookup_chunk = leaf.source_lookup_chunk[:start]  # credit only rows that actually leave
         leaf.remaining_messages = state.working_messages[leaf.leading_anchor_count + leaf.selected_raw_len:]
         earliest_at, latest_at = note.time_bounds if note is not None else self._store.get_time_bounds(leaf.source_store_ids)
         unannotated_summary = leaf.summary_text
