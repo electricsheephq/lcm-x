@@ -1180,6 +1180,7 @@ def test_worker_opens_only_the_missing_file_again(worker_engine, monkeypatch):
         reads.clear()
         _turn_end(engine, view[:16], tokens_now=40_000)
         assert reads == [path.name] and not prompts
+    assert leaf_prep._LEAF_PREP._saved_sizes.keys() == leaf_prep._LEAF_PREP._preview_sizes.keys()
 
 
 def test_worker_retries_a_failed_size_read(worker_engine, monkeypatch):

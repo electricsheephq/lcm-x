@@ -103,6 +103,14 @@ For a named profile, write `hermes -p` and its name. Accept the host's question 
 check, have the agent call `lcm_doctor`, or type `/lcm doctor` in Hermes' terminal or
 desktop app.
 
+If your agent or a script runs the command, Hermes can't ask. It then installs the plugin but leaves it switched off,
+and says so. Run this as well, for the same profile (`hermes -p` and its name, if it is a named one), then restart
+Hermes:
+
+```bash
+hermes plugins enable hermes-lcm-x-local-embeddings
+```
+
 The commit is fixed: this folder rarely changes, so the same command fits every LCM-X release that names it. While
 the package is missing, `lcm_doctor` prints the command for your profile. The agent's first `lcm_recall` answer
 in a store carries it too, so that the agent can tell you once; not after a search written mostly in non-Latin letters

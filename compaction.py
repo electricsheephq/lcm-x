@@ -47,6 +47,7 @@ from .escalation import (
     _summary_call,
     larger_input_paused_until,
     pause_larger_input,
+    work_of,
 )
 from .externalize import (
     _is_standalone_externalized_placeholder,
@@ -311,6 +312,7 @@ class _CompressionState:
 
     level3_leaves: int = 0
     promoted_leaves: int = 0
+    refused_piece_end: int | None = None  # the pass makes one leaf up to this row, although it could stop
     slow_leaf: float = 0.0  # #3450: the usual time of one call, when two do not fit into this pass
     merge_waits: bool = False  # #3450: the merge left this pass to a leaf
     slow_merge_asked: bool = False  # #3450: a merge used time of this pass
@@ -1826,6 +1828,12 @@ class CompactionMixin:
                         f" failure={self._survival_fit_reason}" if reason == "error" and self._survival_fit_reason else "",
                         (" escaped=store_id:%d,role:%s,kind:%s,n:%d" % (*escaped[0], len(escaped))
                          if escaped else "") + refused)
+            work = work_of(budget)
+            if set(work) - {"calls"} and not bypassed:  # merges and prepared leaves stand in no other line
+                logger.info("LCM compaction work: merges_made=%d merges_ready=%d pieces_used=%d pieces_refused=%d calls=%d "
+                            "summary_tokens=%d", *(work[name] for name in (
+                                "merges_made", "merges_ready", "pieces_used", "pieces_refused", "calls")),
+                            self._summary_frontier_tokens())
         except Exception:
             logger.debug("LCM compaction stop line failed", exc_info=True)
         if yielded or self._bypasses_lcm_context_management():
@@ -2543,7 +2551,11 @@ class CompactionMixin:
                     prepared_end=last, fresh_tail_start=fresh_tail_start, detail=detail, k=k,
                 ) == (covered, covered):
                     return leaf, chunk, promotion_target
-            self._reject_prepared_chain(leaf, "host_unit_split")
+            # A new leaf here helps if the list goes on in order behind it. A message whose row was stored later would stay in
+            # front of the list, whatever that leaf covers; the messages behind it have no row here.
+            behind = mapped[k_high:k_high + 2]
+            self._reject_prepared_chain(leaf, "host_unit_split", new_leaf_helps=(
+                len(behind) == 2 and behind[1] is not None and behind[1] > behind[0]))
             with detail.guard(report_failure=True) as emit:
                 if emit and logger.isEnabledFor(logging.INFO):
                     self._log_prepared_leaf_refusal(
@@ -2627,8 +2639,8 @@ class CompactionMixin:
         words = self._generated_context_carrier_remainder(row)
         if words is None:
             words = normalize_content_value(row.get("content"))
-        if stored.get("content") == words:
-            return True
+        if stored.get("content") == words or self._own_file_holds(stored, words):
+            return True  # a mark in it is only quoted
         read = self._text_prepared_from(stored)
         if read is None or extract_externalized_ref(words) or extract_externalized_ref(read):
             return False
@@ -2879,11 +2891,14 @@ class CompactionMixin:
             logger.info("LCM prepared leaf refusal unmapped rows omitted: site=%s slice=%s omitted=%d",
                         site, slice_span, unmapped_count - emitted)
 
-    def _reject_prepared_chain(self, leaf, reason: str) -> None:
+    def _reject_prepared_chain(self, leaf, reason: str, new_leaf_helps: bool = False) -> None:
         """#787: the first rejection ends the chain from ``leaf`` on, each leaf counted under ``reason``."""
         db_path, conversation_id = str(self._store.db_path), str(self._conversation_id or "")
         chain = leaf_prep.ready_chain(db_path, conversation_id, leaf.start_frontier) or [leaf]
         leaf_prep.reject(db_path, conversation_id, chain, reason)
+        leaf_prep.note_refused_piece(leaf, new_leaf_helps)
+        if (budget := self._foreground_budget) is not None:
+            work_of(budget)["pieces_refused"] += len(chain)
         logger.info("LCM prepared leaf promotion rejected: reason=%s leaves=%d", reason, len(chain))
 
     def _prepared_leaf_summary(self, leaf):
@@ -4238,6 +4253,18 @@ class CompactionMixin:
             return False
         state.prep_stop_line = line
         return True
+
+    def _refused_piece_ahead(self, state: _CompressionState) -> Optional[int]:
+        """#3439: the pass used ready leaves, and the one behind them was refused. It makes one leaf there itself, up to this
+        row: the background would prepare the same leaf again, and the next pass, starting with it, would lose everything
+        behind it."""
+        if state.forced:
+            return None  # a typed /compress answers at once
+        try:
+            binding = self._lifecycle.get_by_conversation(self._conversation_id)
+        except sqlite3.Error:
+            return None
+        return leaf_prep.refused_piece_ahead(getattr(binding, "current_frontier_store_id", None))
 
     def _due_merge_waits(self, state: _CompressionState) -> bool:
         return (state.typed_on_prepared
@@ -5993,6 +6020,7 @@ class CompactionMixin:
         if leaf.prepared is not None:  # #787: a promoted pass spends no summariser pass
             leaf_prep.promoted(str(self._store.db_path), self._conversation_id, leaf.prepared)
             state.promoted_leaves, state.max_leaf_passes = state.promoted_leaves + 1, state.max_leaf_passes + 1
+            work_of(state.budget)["pieces_used"] += 1
             state.prep_freed += freed
             state.promoted_message_tokens += freed + leaf.summary_tokens
         state.level3_leaves += leaf.level == 3
@@ -6335,6 +6363,13 @@ class CompactionMixin:
             leaf.to_compact = []
         elif state.threshold_full_sweep_active:
             leaf.to_compact = select(candidate_raw, self._working_leaf_chunk_tokens(leaf_tokens))
+            if state.refused_piece_end is not None:  # that leaf counted a large tool result as its preview, so it can be longer
+                full_map = self._compress_run.store_ids_by_message_id or {}
+                end, _ = self._prepared_leaf_prefix_bounds(
+                    [full_map.get(id(message)) for message in candidate_raw], state.refused_piece_end)
+                if end > len(leaf.to_compact) and tool_group_safe_end(candidate_raw, end) == end:
+                    leaf.to_compact = candidate_raw[:end]
+                    leaf.stamped_budget = sum(cost(row) for row in leaf.to_compact) if cost is not None else None
         else:
             rest = self._left_of_the_typed_call(state, candidate_raw) if state.promoted_leaves else 0
             # An armed pressure yield waives the leaf-chunk minimum: the whole point of the yield is progress, and the
@@ -6949,8 +6984,10 @@ class CompactionMixin:
                 if leaf_passes >= max_leaf_passes:
                     break
             if promotion_frontier is None and self._prepared_work_is_enough(state):
-                sweep_stop_reason = "prepared_leaves_promoted"
-                break
+                state.refused_piece_end = self._refused_piece_ahead(state)
+                if state.refused_piece_end is None:
+                    sweep_stop_reason = "prepared_leaves_promoted"
+                    break
             try:
                 leaf = _LeafState()
                 state.working_messages = working_messages
