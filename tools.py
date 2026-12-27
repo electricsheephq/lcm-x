@@ -6353,14 +6353,9 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     now = time.time()
     scope_session_ids = set(_recent._recent_conversation_scope_session_ids(engine))
     current_session = str(engine.current_session_id or "")
-    bonus_session_ids = {current_session}
-    if current_session:
-        try:
-            sessions, complete = _recent._snapshot_raw_sessions(engine._store.connection, [current_session], engine)
-            if complete:
-                bonus_session_ids.update(sessions)
-        except Exception:
-            logger.debug("LCM recall compression predecessor read failed", exc_info=True)
+    # The bonus is for the running chat, also under the ids it had before a compaction, not for the chat before it.
+    bonus_session_ids = set(_recent._snapshot_raw_sessions(engine._store.connection, [current_session], engine)[0]
+                            if current_session else ())
     try:  # #1931: the current session's delegated subagents share its scope boost (only child hits need it)
         if any(entry.get("hit", {}).get("source") == _SUBAGENT_SOURCE for entry in ordered):
             descendants = engine._store.session_lineage_descendants(current_session)

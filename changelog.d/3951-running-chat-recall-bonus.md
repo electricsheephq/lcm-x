@@ -1,1 +1,0 @@
-- Changed: `lcm_recall` gives its ranking bonus to the running chat, its earlier parts before compression rotations, and its delegated subagents.

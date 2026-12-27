@@ -1,0 +1,1 @@
+- Changed: `lcm_recall` no longer prefers the chat you closed last. Its ranking bonus goes to the running chat, also under the ids it had before a compaction, and to its subagents (#3996).
