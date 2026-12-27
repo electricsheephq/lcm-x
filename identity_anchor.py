@@ -1751,16 +1751,20 @@ class IdentityAnchorMixin:
     def _identity_anchor_note_tool_media(self, messages) -> None:
         """A picture that a tool returned comes back from Hermes' database as text. Record that text for the stored row, as
         for a person's picture, but for a whole step or not at all: the call and each of its results must stand for one stored
-        step, else a result could be stored without its call. With host ids on, ``host_uid`` finds the rows."""
+        step, else a result could be stored without its call. A model can use a call id again, so something must prove that
+        it is that step: an id of Hermes, a time, or the user's message before it. With host ids on, ``host_uid`` finds the
+        rows."""
         if not identity_anchor_enabled() or not self._session_id or uid_recognition_enabled(self):
             return
         from .host_uid import _HERMES_SCREENSHOT_LINE_RE
 
-        at = 0
+        at, asked = 0, None
         while at < len(messages):
             end = at + 1
             while end < len(messages) and messages[end].get("role") == "tool":
                 end += 1
+            if messages[at].get("role") == "user":
+                asked = messages[at]
             step, at = messages[at:end], end
             shown = next((k for k, m in enumerate(step) if m.get("role") == "tool" and isinstance(m.get("content"), str)
                           and _HERMES_SCREENSHOT_LINE_RE.search(m["content"])), None)
@@ -1768,7 +1772,7 @@ class IdentityAnchorMixin:
                 continue
             try:
                 found = [pairs for held in self._identity_anchor_stored_steps(step, shown)
-                         if (pairs := self._identity_anchor_step_media(step, held)) is not None]
+                         if (pairs := self._identity_anchor_step_media(step, held, asked)) is not None]
                 if len(found) == 1:
                     for row, message in found[0]:
                         with self._ingest_evidence():
@@ -1789,25 +1793,48 @@ class IdentityAnchorMixin:
             if len(held) >= len(step) and not any(r.get("role") == "tool" for r in held[len(step):]):
                 yield held[:len(step)]
 
-    def _identity_anchor_step_media(self, step, held) -> Optional[list]:
+    def _identity_anchor_step_media(self, step, held, asked) -> Optional[list]:
         """The (row, message) pairs of ``step`` whose picture is stored in ``held`` and shown as text, None if any other row
-        of the two steps differs."""
+        of the two steps differs or nothing proves that they are one step. ``asked``: the user's message before ``step``."""
+        from .config import host_message_uid_mode
+        from .host_uid import _valid_uid
         from .reconcile import _clock
 
         self._load_host_rewrite_overrides(held)
-        pairs = []
-        for message, row in zip(step, held):
-            stamp, kept = _clock(message), row.get("observed_at")
-            if (message.get("role") != row.get("role") or stamp is not None and kept is not None and stamp != kept
-                    or str(message.get("tool_call_id") or "") != str(row.get("tool_call_id") or "")
-                    or not self._identity_anchor_same_uid(message, row)):
+        bound, pairs, proven = {}, [], False
+        if host_message_uid_mode() != "off" and any(_valid_uid(message.get("message_uid")) for message in step):
+            lineage, problem = self._host_uid_lineage_key()
+            if problem == "read_error":  # nothing is known about the ids: stored as before
                 return None
+            if lineage is not None:
+                bound = self._store.host_uid_uids_of_stores(lineage, [row["store_id"] for row in held])
+        for message, row in zip(step, held):
+            stamp, kept, uid = _clock(message), row.get("observed_at"), message.get("message_uid")
+            uids = bound.get(int(row["store_id"])) if _valid_uid(uid) else None
+            timed = stamp is not None and kept is not None
+            if (message.get("role") != row.get("role") or timed and stamp != kept or uids and uid not in uids
+                    or str(message.get("tool_call_id") or "") != str(row.get("tool_call_id") or "")):
+                return None
+            proven = proven or timed or bool(uids)
             if self._message_replay_identity(message, strip_carrier=False) in self._stored_row_forms(row):
                 continue
             if not self._uid_saved_form_matches(message, row):
                 return None
             pairs.append((row, message))
-        return pairs
+        return pairs if not pairs or proven or self._identity_anchor_asked_before(asked, held[0]) else None
+
+    def _identity_anchor_asked_before(self, asked, call) -> bool:
+        """The stored row ``call`` follows the user's message ``asked``: the same words, and the same time if both have one."""
+        from .reconcile import _clock
+
+        if asked is None:
+            return False
+        row = self._store.last_user_row_before(str(self._session_id), int(call["store_id"]))
+        if row is None:
+            return False
+        stamp, kept = _clock(asked), row.get("observed_at")
+        return (stamp is None or kept is None or stamp == kept) and (
+            self._message_replay_identity(asked, strip_carrier=False) in self._stored_row_forms(row))
 
     def _identity_anchor_same_uid(self, message, row) -> bool:
         """False only when both sides have host ids and they differ."""

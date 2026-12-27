@@ -47,3 +47,29 @@ def test_a_picture_from_a_tool_is_one_row(tmp_path, size, restart, timeless):
         assert stored(engine) == [*before, "and now?", "a dog"]
         ids = engine._get_store_id_map_for_messages(messages)
         assert [ids.get(id(m)) for m in messages] == list(range(1, 10))
+
+
+def links(engine):
+    """The rows of each call and of each result in the store, by call id."""
+    calls, results = Counter(), Counter()
+    for r in engine._store.get_session_messages("S"):
+        value = r.get("tool_calls") or []
+        calls.update(c["id"] for c in (json.loads(value) if isinstance(value, str) else value))
+        results.update([r["tool_call_id"]] if r["role"] == "tool" else [])
+    return calls, results
+
+
+@pytest.mark.parametrize("again", ["another question", "the same question"])
+@pytest.mark.parametrize("timeless", [(), ("assistant", "tool"), ("user", "assistant", "tool")],
+                         ids=["times on every row", "times on user rows", "no times"])
+def test_a_new_picture_under_a_used_call_id_is_stored(tmp_path, timeless, again):
+    """A local model counts its calls from 0 again, and LCM-X was away while the second picture was new."""
+    first = [*OPENING, row(3, "look at the screen"), shot_call(4, "call_0"), shot(5, "call_0", parts(1)), row(6, "a cat", "assistant")]
+    second = [row(7, "look again" if again == "another question" else "look at the screen"), shot_call(8, "call_0"),
+              shot(9, "call_0", SAVED), row(10, "a dog", "assistant")]
+    with opened(tmp_path) as engine:
+        turn(engine, without_times(first, *timeless))
+    with opened(tmp_path) as engine:
+        turn(engine, without_times(first[-1:], *timeless), *without_times(second, *timeless))
+        assert links(engine) == (Counter(call_0=2), Counter(call_0=2))
+        assert stored(engine)[-1] == "a dog"

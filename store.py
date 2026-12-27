@@ -2116,6 +2116,15 @@ class MessageStore:
         ).fetchall()
         return [self._row_to_dict(r) for r in rows]
 
+    def last_user_row_before(self, session_id: str, store_id: int) -> Optional[Dict[str, Any]]:
+        """This session's latest user row stored before ``store_id``."""
+        row = self._conn.execute(
+            f"""SELECT {_MESSAGE_SELECT_COLUMNS} FROM messages
+               WHERE session_id = ? AND store_id < ? AND role = 'user' ORDER BY store_id DESC LIMIT 1""",
+            (session_id, store_id),
+        ).fetchone()
+        return None if row is None else self._row_to_dict(row)
+
     def find_session_rows_by_content(self, session_id: str, role: str, content: str,
                                      end_store_id: int, limit: int = 8) -> List[Dict[str, Any]]:
         """This session's ``role`` rows at or before ``end_store_id`` whose content is exactly ``content``."""
