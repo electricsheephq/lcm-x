@@ -56,6 +56,8 @@ def clip_to_budget(texts: List[str], budget_tokens: int, kinds: Optional[List[st
             previews = share_previews(previews, slots, left)
         for index, preview in previews.items():
             fits = (size := count_tokens(preview)) <= left
+            if not (fits or share):
+                break  # a larger try that falls back takes the newest, up to the first that doesn't fit; the others are empty
             left -= size * fits
             out[index] = preview if fits else ""
         return out

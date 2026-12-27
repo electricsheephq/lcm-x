@@ -94,14 +94,14 @@ and end. Saved previews take at most an eighth of the active leaf input budget
 together. On a larger first try for messages that the chat no
 longer shows, the turn's previews take only the room still free under that
 try's budget, because the try is sized to the time left and the window. The turn counts that try's whole text again
-before sending it. If the previews would take it over that budget, it fills in whole ones, newest first, and if that is too much as well, none. A try in the turn that
+before sending it. If the previews would take it over that budget, it fills in whole ones, newest first, up to the first that doesn't fit, and if that is too much as well, none. A try in the turn that
 follows a failed one shows no previews; the worker keeps its previews on such a try. In the
 turn a source of up to twice the summary asked for, or twice
 `LCM_L3_TRUNCATE_TOKENS` if that is more (4,000 tokens by default), gets none,
 because a summary must be shorter than its source. If the previews of a source don't
 fit into that room together, the turn shares it equally: each keeps its start and its
-end (`share_previews`), down to about 100 characters. If even that doesn't fit, the
-oldest get none. To know that, it reads the files of all of them. It
+end (`share_previews`), down to about 100 characters. If even that doesn't fit, some
+of the oldest get none, in mixed scripts also when shorter ones would have fitted. To know that, it reads the files of all of them. It
 leaves the placeholder in place when the file is missing or invalid, and for a
 saved list or object. The turn can tell from the ends of a saved file that it
 holds a list or object and skip reading the whole file. A saved list or

@@ -5,7 +5,7 @@ import re
 import pytest
 
 from hermes_lcm import engine as engine_module
-from hermes_lcm import escalation, summary_input_clip
+from hermes_lcm import escalation, summary_input_clip, tokens
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine, _serialize_leaf_input
 from hermes_lcm.externalize import build_transcript_gc_placeholder, maybe_externalize_tool_output
@@ -162,6 +162,17 @@ def test_a_larger_try_over_its_budget_gets_the_newest_whole_and_then_none(make_e
                                             budget_tokens=budget)[0])
     assert [call for call, _ in found] == list(range(20 - shown, 20))
     assert all((preview == externalized_preview(_large(call)).strip()) is (shown < 20) for call, preview in found)
+
+
+def test_the_fallback_stops_at_the_first_that_does_not_fit(monkeypatch):
+    """English, Japanese, English in a room of 500: with both English ones the whole text came out too large."""
+    monkeypatch.setattr(summary_input_clip, "count_tokens", tokens._fallback_token_estimate)
+    previews = ["a" * 915, "\u5bb6" * 915, "b" * 915]  # the oldest first
+    assert [tokens._fallback_token_estimate(text) for text in previews] == [229, 611, 229]
+    fill = lambda share: summary_input_clip.clip_to_budget(  # noqa: E731
+        [""] * 3, 24_000, ["saved_preview"] * 3, preview_room=lambda *_: 500, read_preview=previews.__getitem__, share=share)
+    assert fill(False) == ["", "", previews[2]]
+    assert all(fill(True))
 
 
 def test_far_too_many_results_leave_out_the_oldest(make_engine, monkeypatch):
