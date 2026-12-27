@@ -6351,7 +6351,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             copy_filter = {"mode": "all", "status": "applied", "grouped": families.grouped}
     fts_arm_index = arm_order.index("fts") if "fts" in arm_order else None
     now = time.time()
-    scope_session_ids = set(_recent._recent_conversation_scope_session_ids(engine, for_order=True))
+    scope_session_ids = set(_recent._recent_conversation_scope_session_ids(engine))
     try:  # #1931: the current session's delegated subagents share its scope boost (only child hits need it)
         if any(entry.get("hit", {}).get("source") == _SUBAGENT_SOURCE for entry in ordered):
             scope_session_ids.update(engine._store.session_lineage_descendants(str(engine.current_session_id or "")))

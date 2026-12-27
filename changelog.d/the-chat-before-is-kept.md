@@ -1,1 +1,0 @@
-- Fix: after a crash, or when the store was busy just as a chat ended, the next new chat took an older one for the chat before, and `lcm_recall` put that chat's messages first. Now the chat that was open last comes first.

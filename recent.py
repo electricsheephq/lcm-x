@@ -30,7 +30,6 @@ from .day_sources import (
     mixed_day_replays,
     observed_rows_by_day,
 )
-from .db_bootstrap import chat_before_key
 from .lifecycle_state import LifecycleStateStore
 from .message_copy import content_hash
 from .rollup_periods import (
@@ -181,20 +180,7 @@ def _recent_window_rollups(store, window, scope):
     return (rollups, None) if rollups else ([], "rollups_unavailable")
 
 
-def _chat_before(conn, state) -> str | None:
-    """The chat that the conversation's row names as finished last, or the one that ended without a note: it was still
-    open in this conversation when this chat began, and the row names the same chat as then. Only for the order of a
-    search: that chat can go on elsewhere, and a day's answer would show what is said there."""
-    try:
-        row = conn.execute("SELECT value FROM metadata WHERE key = ?", (chat_before_key(state.current_session_id),)).fetchone()
-        conversation, left, named = json.loads(row[0]) if row else (None, None, None)
-    except (sqlite3.Error, ValueError, TypeError):
-        conversation = left = named = None
-    same = (conversation, named) == (state.conversation_id, state.last_finalized_session_id)
-    return left if left and same else state.last_finalized_session_id
-
-
-def _recent_conversation_scope_session_ids(engine: "LCMEngine", *, for_order: bool = False) -> list[str]:
+def _recent_conversation_scope_session_ids(engine: "LCMEngine") -> list[str]:
     """Session ids that make up the current conversation family for fallback.
 
     Rotation reassigns retained higher-depth/carry-forward summaries into the
@@ -215,8 +201,7 @@ def _recent_conversation_scope_session_ids(engine: "LCMEngine", *, for_order: bo
         except Exception:  # pragma: no cover - defensive read-only degradation
             state = None
         if state is not None:
-            last = _chat_before(engine._store.connection, state) if for_order else state.last_finalized_session_id
-            for sid in (state.current_session_id, last):
+            for sid in (state.current_session_id, state.last_finalized_session_id):
                 if sid and str(sid) not in ids:
                     ids.append(str(sid))
     return ids or [current]
