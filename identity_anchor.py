@@ -1753,12 +1753,14 @@ class IdentityAnchorMixin:
         for a person's picture, but for a whole step or not at all: the call and each of its results must stand for one stored
         step, else a result could be stored without its call. A model can use a call id again, so something must prove that
         it is that step: an id of Hermes, a time, or the user's message before it. With host ids on, ``host_uid`` finds the
-        rows. Returns {index in ``messages``: store id} for the steps that an id or a time proves."""
+        rows. Returns {index in ``messages``: store id} for the steps that an id or a time proves, if the list shows none of
+        their call ids a second time: that would be a new step."""
         known: dict = {}
         if not identity_anchor_enabled() or not self._session_id or uid_recognition_enabled(self):
             return known
         from .host_uid import _HERMES_SCREENSHOT_LINE_RE
 
+        uses = Counter(str(m.get("tool_call_id") or "") for m in messages if m.get("role") == "tool")
         at, asked = 0, None
         while at < len(messages):
             end = at + 1
@@ -1779,13 +1781,12 @@ class IdentityAnchorMixin:
                     for row, message in pairs:
                         with self._ingest_evidence():
                             self._record_ws_host_rewrite(row, message)
-                    if proven:
+                    if proven and all(uses[str(m.get("tool_call_id") or "")] == 1 for m in step[1:]):
                         known.update((start + k, int(row["store_id"])) for k, row in enumerate(held))
             except Exception as exc:
                 self._raise_ingest_busy(exc)
                 logger.warning("LCM tool picture could not be compared (%s); storing its step as before", type(exc).__name__)
-        shown_as = Counter(known.values())
-        return {idx: store_id for idx, store_id in known.items() if shown_as[store_id] == 1}
+        return known
 
     def _identity_anchor_stored_steps(self, step, shown: int):
         """The stored steps of this session with as many rows as ``step`` whose result ``shown`` has the same call id."""

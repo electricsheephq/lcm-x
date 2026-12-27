@@ -73,3 +73,18 @@ def test_a_new_picture_under_a_used_call_id_is_stored(tmp_path, timeless, again)
         turn(engine, without_times(first[-1:], *timeless), *without_times(second, *timeless))
         assert links(engine) == (Counter(call_0=2), Counter(call_0=2))
         assert stored(engine)[-1] == "a dog"
+
+
+@pytest.mark.parametrize("timeless", [("assistant", "tool"), ()], ids=["times on user rows", "times on every row"])
+@pytest.mark.parametrize("shown", ["the picture", "its saved text"])
+def test_a_new_picture_beside_the_old_one_under_one_call_id_is_stored(tmp_path, shown, timeless):
+    """Both steps are in the list, in one turn and in the same second. The second one is new."""
+    old = shot(5, "call_0", parts(1))
+    first = [*OPENING, row(3, "look at the screen"), shot_call(4, "call_0"), old]
+    with opened(tmp_path) as engine:
+        turn(engine, first)
+    with opened(tmp_path) as engine:
+        turn(engine, without_times([*first[:-1], old if shown == "the picture" else {**old, "content": SAVED}, shot_call(4, "call_0"),
+                                    shot(5, "call_0", SAVED), row(8, "a cat", "assistant")], *timeless))
+        calls, results = links(engine)
+        assert calls == results and calls["call_0"] >= 2
