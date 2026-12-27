@@ -180,9 +180,16 @@ def test_filter_switch_bytes(tmp_path, monkeypatch, live, enabled):
     def zone_read(statement):  # The store's own day (#3280): a call asks for it up to three times, not once per hit.
         return statement.startswith("SELECT value FROM metadata WHERE key=") and LOCAL_DAY_ZONE_KEY in statement
 
+    def earlier_part_read(statement):  # The bonus (#3920): lcm_recall asks once which chat a compaction continued.
+        return statement.startswith("SELECT value FROM metadata WHERE key = 'rotation_predecessor_session:")
+
+    earlier_part_reads = {cell: sum(map(earlier_part_read, sql)) for cell, (_raw, sql) in actual.items()}
+    assert {cell for cell, reads in earlier_part_reads.items() if reads} <= {cell for cell in actual if cell.startswith("recall-")}
+    assert max(earlier_part_reads.values()) == 1, earlier_part_reads
     zone_reads = {cell: sum(map(zone_read, sql)) for cell, (_raw, sql) in actual.items()}
     assert max(zone_reads.values()) <= 3, zone_reads
-    actual = {cell: (raw, [without_own_answer_key(statement) for statement in sql if not zone_read(statement)])
+    actual = {cell: (raw, [without_own_answer_key(statement) for statement in sql
+                           if not zone_read(statement) and not earlier_part_read(statement)])
               for cell, (raw, sql) in actual.items()}
     for index, kind in enumerate(("response", "sql")):
         observed = {cell: value[index] for cell, value in actual.items()}
