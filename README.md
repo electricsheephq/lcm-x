@@ -616,7 +616,7 @@ The manifest still declares all 16 tools.
 | Tool | Use |
 |------|-----|
 | `lcm_grep` | Search current-session raw messages and summaries. Opt into `content_scope='externalized'|'both'` for bounded payload search, or `session_scope='all'|'session'` for bounded archive recovery; broader scopes return raw-message hits and, when no message of another chat holds all the words, saved tool outputs. |
-| `lcm_recall` | Search the entire memory across ALL conversations and all time by meaning. Fuses full-text, summary-vector, and chunk-vector arms with RRF, then applies a soft current-conversation (`scope_bias`) and recency prior. Returns bounded summary and verbatim-excerpt hits with `lcm_expand` handles; uses the finished part of the local index while the rest is being built, and full text with visible coverage/reason while the local model prepares or is unavailable, and when embeddings are disabled. |
+| `lcm_recall` | Search the entire memory across ALL conversations and all time by meaning. Fuses full-text, summary-vector, and chunk-vector arms with RRF, then applies a recency prior and a ranking bonus (`scope_bias`) for the running chat, its earlier parts before compression rotations, and its delegated subagents. Returns bounded summary and verbatim-excerpt hits with `lcm_expand` handles; uses the finished part of the local index while the rest is being built, and full text with visible coverage/reason while the local model prepares or is unavailable, and when embeddings are disabled. |
 | `lcm_query_state` | Query the opt-in V4 assertion sidecar for bounded current or historical facts, preferences, recommendations, commitments, actions, and status. Every result carries an exact message ref/span/quote; conflicts stay visible. |
 | `lcm_compute` | Execute supported dates, distinct counts, compatible-unit sums, directed/absolute differences, ordering, and latest-state operations over exact cited evidence. Planning, arithmetic, and trace verification are dependency-free and provider-neutral; ambiguous or incomplete inputs fail closed. |
 | `lcm_compile_evidence` | Validate one bounded provider-neutral semantic proposal against exact stored refs and return a compact evidence brief with explicit sufficiency state and an optional canonical computation. It never returns final prose or treats model claims as finite-coverage proof. |
@@ -1249,7 +1249,7 @@ Default scopes in Hermes (all reads stay within this profile's local LCM store):
 | Tool | Default scope |
 |------|---------------|
 | `lcm_grep` | Active session and its delegated descendants; `session_scope='all'` or `'session'` opts into broader archive search. |
-| `lcm_recall` | All conversations and all time; the current conversation gets a soft ranking boost, not a scope restriction. |
+| `lcm_recall` | All conversations and all time; the running chat, also its parts before a compaction, and its subagents get a soft ranking boost, not a scope restriction. |
 | `lcm_recent` | Active conversation; leaf fallback includes its last-finalized session. |
 | `lcm_load_session` | Requires an explicit `session_id`; no implicit scope. |
 | `lcm_describe` | Current-session DAG or payload; explicit `session_id` selects another DAG. |
