@@ -4420,6 +4420,8 @@ class ReconcileMixin:
         # without borrowing the identity of an older full output.
         tail = [self._message_replay_identity(row, stored_row=True, allow_pruned_tool_alias=False) for row in rows]
         pictures = [k for k, row in enumerate(rows) if row.get("role") == "tool" and _may_have_host_form(row)]
+        if not pictures:
+            return tail
         self._load_host_rewrite_overrides([rows[k] for k in pictures])
         noted = [k for k in pictures if self._host_rewrite_override_content(rows[k]) is not None]
         if noted:
