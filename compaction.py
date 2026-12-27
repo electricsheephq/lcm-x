@@ -59,7 +59,7 @@ from .externalize import (
 from .fresh_tail import tool_group_safe_end
 from .host_uid import _uid_recognition_pass
 from .ingest_protection import redact_sensitive_value
-from . import ingest_ledger, leaf_prep
+from . import ingest_ledger, leaf_prep, survival_fit
 from .stuck_window import ResetPass
 from .lifecycle_state import (
     LifecycleBindingChangedError,
@@ -4001,6 +4001,25 @@ class CompactionMixin:
             self._set_leaf_pass_limit(state)
             state.max_leaf_passes += state.leaf_passes
 
+    def _fits_as_handed_back(self, state: _CompressionState, line: float, recall: int) -> bool:
+        """The estimate counts the rows still in the list as the host sent them. The pass hands back large old tool results
+        only as references, whoever asks for what: so that list is measured before the model is asked. Writes nothing."""
+        if state.recovery_assembly_cap is not None or not state.working_messages:
+            return False
+        cap = self._effective_assembly_token_cap()  # it must not drop rows here that no summary has (as in _stub_first_exit)
+        trial = self._assemble_committed_compaction_context(
+            state.working_messages, state.anchor_source_messages, None if cap is None else sys.maxsize, persist=False)
+        host = survival_fit._host_estimate(state.host_messages)
+        host = count_messages_tokens(state.host_messages) if host is None else host
+        beside = max(self._survival_host_overhead(state.host_messages, state.observed_prompt_tokens), state.depth_load_addend,
+                     state.observed_prompt_tokens - host)  # all of it: the overhead alone stops at half the window
+        size = self._survival_measure(trial) + recall + beside
+        if size > line:
+            return False
+        logger.info("LCM prepared leaves: no model call, the prompt is %d tokens as it is handed back, line %d (estimate %d)",
+                    size, int(line), state.estimated_active_tokens)
+        return True
+
     def _prepared_work_is_enough(self, state: _CompressionState, *, saved: int = 0) -> bool:
         """#3439: such a pass asks the model for nothing more once the prompt is at or under the ordinary low water (or
         the target, if higher). ``saved``: summary tokens that prepared merges saved and the estimate does not have yet."""
@@ -4015,7 +4034,8 @@ class CompactionMixin:
         line = max(state.depth_target_tokens, levels[1] if levels else 0)
         recall = int(self._config.proactive_recall_budget_tokens) if self._config.proactive_recall_enabled else 0
         prompt = state.estimated_active_tokens + state.depth_load_addend + recall
-        if prompt - int(round(max(0, saved) * state.depth_token_scale)) > line:
+        if (prompt - int(round(max(0, saved) * state.depth_token_scale)) > line
+                and not self._fits_as_handed_back(state, line, recall)):
             return False
         state.prep_stop_line = line
         return True
