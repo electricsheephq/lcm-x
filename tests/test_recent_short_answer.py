@@ -150,6 +150,30 @@ def test_at_most_an_hour_by_the_times_that_count(engine, sent, stored, answer_st
     assert ("(after" in answered(engine, asked, stored=answer_stored)[0]) == brings
 
 
+@pytest.mark.parametrize("seconds, time, brings", [
+    (1, None, True), (60, None, True), (120, None, False), (1, "carried", True), (1, "trusted", False),
+])
+def test_a_question_without_a_time_that_was_stored_in_the_same_go(engine, seconds, time, brings):
+    """Hermes keeps no time of the agent's messages when it loads a chat, so a late question counts for the next morning."""
+    morning = NEXT_MORNING - seconds / 60
+    asked = say(engine, morning, QUESTION, "assistant", **({} if time else {"timestamp": None}))
+    if time == "carried":
+        with engine._store.connection as conn:
+            conn.execute("INSERT INTO message_relations(store_id,kind) VALUES (?,'carried_stamp')", (asked,))
+    assert answered(engine, asked, stored=NEXT_MORNING)[0] == (
+        f"5:55 (after #{asked} assistant: {QUESTION})" if brings else "5:55")
+
+
+@pytest.mark.parametrize("seconds, brings", [(1, True), (120, True), (3601, False)])
+def test_by_stored_times_alone_the_hour_counts_as_before(engine, seconds, brings):
+    engine._config.event_time_dates = False
+    asked = say(engine, NEXT_MORNING - seconds / 60, QUESTION, "assistant", timestamp=None)
+    leaf(engine, asked)
+    row = say(engine, EVENING + 1, "5:55", stored=NEXT_MORNING)
+    line = section(read(engine, "date:2026-07-16")[1], "date:2026-07-16")["messages"][-1]
+    assert line == f"#{row} 09:00 user: 5:55" + (f" (after #{asked} assistant: {QUESTION})" if brings else "")
+
+
 def test_what_stands_right_before_is_not_repeated(engine):
     asked = say(engine, EVENING, QUESTION, "assistant")
     assert answered(engine)[0] == "5:55"

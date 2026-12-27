@@ -1394,6 +1394,7 @@ _MESSAGE_CUTS = (60, 200, 600, 2000, 5000, 10_000, 15_000, 20_000)
 _SHORT_ANSWER = 40  # Characters: "yes, the red one on the left please" has 35.
 _FOLLOWED_CHARS = 160
 _FOLLOWED_SECONDS = 3600
+_SAME_GO_SECONDS = 60
 
 
 @dataclass
@@ -1493,21 +1494,24 @@ def _read_what_they_followed(conn, section, behind, own):
             "WHERE earlier.session_id = messages.session_id AND earlier.store_id < messages.store_id) AS before "
             "FROM json_each(?) source CROSS JOIN messages ON messages.store_id = source.value) "
             f"SELECT answer, store_id, role, COALESCE(conversation_id, ''), timestamp, {own.sent if own else 'NULL'}, "
+            f"{f'NOT ({_message_event_time_trusted_sql()}) OR {own.carried}' if own else 0}, "
             "CASE WHEN store_id = before AND role IN ('user', 'assistant') THEN content END "
             "FROM pair CROSS JOIN messages ON store_id IN (answer, before) ORDER BY answer, store_id DESC", (json.dumps(list(short)),),
         ).fetchall()
     except (_RecentQueryDeadline, sqlite3.Error):
         return
     right_before = {later.first: item.first for item, later in zip(said, said[1:])}
-    for answer, store_id, role, conversation, stored, sent, text in rows:
+    for answer, store_id, role, conversation, stored, sent, timeless, text in rows:
         moment = stored if sent is None else message_moment(stored, sent, own.calendar)
         if store_id == answer:
-            chat, answered = conversation, moment
+            chat, answered, written = conversation, moment, stored
             continue
+        # Hermes keeps no time of the agent's messages when it loads a chat. Stored in the same go, they belong together.
+        same_go = timeless and 0 <= written - stored <= _SAME_GO_SECONDS
         text = str(behind.get(store_id, text) or "")
         # A summary can tell of another chat, and the file note of a long message can quote one. The same words are its own copy.
-        if (conversation != chat or not 0 <= answered - moment <= _FOLLOWED_SECONDS or right_before.get(answer) == store_id
-                or text.strip() == short[answer]
+        if (conversation != chat or not (same_go or 0 <= answered - moment <= _FOLLOWED_SECONDS)
+                or right_before.get(answer) == store_id or text.strip() == short[answer]
                 or "[Expand for details:" in text or text.startswith("[Externalized payload:")
                 or LCMEngine._is_context_summary_content(text)):
             continue

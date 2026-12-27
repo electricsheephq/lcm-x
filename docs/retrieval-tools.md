@@ -890,7 +890,8 @@ date and its time zone, then `#<store_id> HH:MM <role>: <text>`. Tool calls stan
 name, tool outputs only as a count; open one with `lcm_expand(store_id=...)`.
 A message of the person with at most 40 characters brings the end of the message right before it in the same session and
 conversation, `#11 23:40 user: 5:55 (after #10 assistant: When does the bus leave?)`, if that one is at most an hour
-older and not a summary, doesn't stand in the line before, and all messages have room to stand whole.
+older (or has no trusted time of its own and was stored at most a minute before it), is not a summary, doesn't stand in
+the line before, and all messages have room to stand whole.
 Up to a quarter of the room is kept for the person's own words in them, so a long text can be shortened for them; else
 summaries and rollups keep their text, and the messages get the room that is left of the 20,000 characters. If they don't all fit, a few words of each
 stretch of the day (ended by a pause of 30 minutes or after 12 messages) come first as far as
