@@ -212,6 +212,7 @@ from .host_uid_emit import (
 from .store_complete import HiddenBacklog, StoreCompleteMixin
 from .survival_fit import SurvivalFitMixin, _carries_survival_notice, _host_estimate, survival_reserve_fraction
 from .db_bootstrap import (
+    chat_before_key,
     refresh_legacy_conversation_ids,
     rotation_predecessor_metadata_key,
     session_route_names_key,
@@ -4141,13 +4142,25 @@ class LCMEngine(
             timeout=timeout,
         )
 
+    def _note_chat_without_an_end(self, session_id: str, row: Any) -> None:
+        """A chat that is still open in the conversation's ``row`` when a new one begins ended without a note: Hermes was
+        killed, or the store was busy then. It is the chat before, not the one that the row names as finished last."""
+        left = row.current_session_id if row is not None else None
+        try:
+            if left and left != session_id and not self._store.get_session_count(session_id) and self._store.get_session_count(left):
+                self._store.write_metadata_json([chat_before_key(session_id)], json.dumps([left, row.last_finalized_session_id]))
+        except sqlite3.Error:
+            logger.debug("LCM could not note which chat came before session %s", session_id, exc_info=True)
+
     def _bind_lifecycle_state(
         self,
         session_id: str,
         *,
         conversation_id: str | None = None,
     ) -> None:
+        row = self._lifecycle.get_by_conversation(conversation_id) if conversation_id else None
         state = self._lifecycle.bind_session(session_id, conversation_id=conversation_id)
+        self._note_chat_without_an_end(session_id, row)
         self._session_owner_backoff = None
         self._warn_turn_start_defer_ceiling()
         self._rearm_embedding_maintenance()

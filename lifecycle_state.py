@@ -354,17 +354,11 @@ class LifecycleStateStore:
                 )
                 else existing.last_rollover_at
             )
-            # A chat that is still open here ended without a note (Hermes was killed, or the store was busy then): it is
-            # the last one now, as far as it was read. A chat that comes back keeps its own note.
-            ended = existing.last_finalized_session_id, existing.last_finalized_frontier_store_id, existing.last_finalized_at
-            if existing.current_session_id and session_id not in (existing.current_session_id, existing.last_finalized_session_id):
-                ended = existing.current_session_id, existing.current_frontier_store_id, now
 
             return (
                 """
                 UPDATE lcm_lifecycle_state
                 SET current_session_id = ?, current_frontier_store_id = ?, current_bound_at = ?,
-                    last_finalized_session_id = ?, last_finalized_frontier_store_id = ?, last_finalized_at = ?,
                     last_rollover_at = ?, updated_at = ?
                 WHERE conversation_id = ?
                   AND current_session_id IS ?
@@ -373,7 +367,7 @@ class LifecycleStateStore:
                   AND last_finalized_at IS ?
                   AND last_reset_at IS ?
                 """,
-                (session_id, current_frontier, now, *ended, last_rollover_at, now, conversation_id,
+                (session_id, current_frontier, now, last_rollover_at, now, conversation_id,
                  existing.current_session_id, existing.last_finalized_session_id,
                  existing.last_finalized_frontier_store_id, existing.last_finalized_at,
                  existing.last_reset_at),

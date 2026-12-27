@@ -30,6 +30,7 @@ from .day_sources import (
     mixed_day_replays,
     observed_rows_by_day,
 )
+from .db_bootstrap import chat_before_key
 from .lifecycle_state import LifecycleStateStore
 from .message_copy import content_hash
 from .rollup_periods import (
@@ -180,6 +181,17 @@ def _recent_window_rollups(store, window, scope):
     return (rollups, None) if rollups else ([], "rollups_unavailable")
 
 
+def _chat_before(conn, state) -> str | None:
+    """The chat that the conversation's row names as finished last, or the one that ended without a note: it was still
+    open when this chat began, and the row names the same chat as then."""
+    try:
+        row = conn.execute("SELECT value FROM metadata WHERE key = ?", (chat_before_key(state.current_session_id),)).fetchone()
+        left, named = json.loads(row[0]) if row else (None, None)
+    except (sqlite3.Error, ValueError, TypeError):
+        left = named = None
+    return left if left and named == state.last_finalized_session_id else state.last_finalized_session_id
+
+
 def _recent_conversation_scope_session_ids(engine: "LCMEngine") -> list[str]:
     """Session ids that make up the current conversation family for fallback.
 
@@ -201,7 +213,7 @@ def _recent_conversation_scope_session_ids(engine: "LCMEngine") -> list[str]:
         except Exception:  # pragma: no cover - defensive read-only degradation
             state = None
         if state is not None:
-            for sid in (state.current_session_id, state.last_finalized_session_id):
+            for sid in (state.current_session_id, _chat_before(engine._store.connection, state)):
                 if sid and str(sid) not in ids:
                     ids.append(str(sid))
     return ids or [current]
@@ -624,7 +636,7 @@ def _snapshot_family(store, engine, scope):
         if state is not None:
             return list(dict.fromkeys(
                 str(session) for session in (scope, state.current_session_id,
-                                             state.last_finalized_session_id) if session
+                                             _chat_before(store.connection, state)) if session
             )) or [scope], None
     return [scope], None
 

@@ -63,6 +63,10 @@ def rotation_predecessor_session_ids(
     return walk_rotation_predecessors(read_metadata, session_id, max_hops)
 
 
+def chat_before_key(session_id: str) -> str:
+    return f"chat_before:{session_id}"
+
+
 def session_route_names_key(session_id: str) -> str:
     return f"session_route_names:{session_id}"
 

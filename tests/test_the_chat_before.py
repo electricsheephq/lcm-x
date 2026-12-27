@@ -3,12 +3,13 @@
 LCM-X notes it when a chat ends. That note can be missing: Hermes was killed, or the store was busy for the 0.05 seconds that the
 end of a chat waits. The next new chat then took an older one for the chat before (2 of 534 end-to-end runs on GitHub).
 """
+import json
 import sqlite3
 import time
 
 import pytest
 
-from hermes_lcm import recent
+from hermes_lcm import recent, tools
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
 
@@ -41,46 +42,74 @@ def test_the_chat_before_is_the_one_that_was_open_last(tmp_path, monkeypatch, en
     engine.on_session_end("party", _talk("party"))
     _open(tmp_path, "garden", engine)  # /resume
     if end == "the store was busy":
-        def busy(*_args, **_more):
-            raise sqlite3.OperationalError("database is locked")
-        monkeypatch.setattr(type(engine._lifecycle), "finalize_session", busy)
-    if end != "killed":
-        try:
-            engine.on_session_end("garden", _talk("garden"))
-        except sqlite3.OperationalError:  # Hermes logs it and goes on
-            pass
-    monkeypatch.undo()
+        _lost(engine, "garden", monkeypatch)
+    elif end == "noted":
+        engine.on_session_end("garden", _talk("garden"))
     if process == "a new one":
         engine = None if end == "killed" else engine.shutdown()
     engine = _open(tmp_path, "later", engine)
     assert recent._recent_conversation_scope_session_ids(engine) == ["later", "garden"]
 
 
-def test_the_open_chat_hands_on_how_far_it_was_read(tmp_path):
-    """It goes on from there when it is opened again, as after an end that was noted."""
+def _lost(engine, session, monkeypatch):
+    """The chat ends, and the store is busy."""
+    def busy(*_args, **_more):
+        raise sqlite3.OperationalError("database is locked")
+    with monkeypatch.context() as patch:
+        patch.setattr(type(engine._lifecycle), "finalize_session", busy)
+        try:
+            engine.on_session_end(session, _talk(session))
+        except sqlite3.OperationalError:  # Hermes logs it and goes on
+            pass
+
+
+def _evening(tmp_path, monkeypatch):
+    """garden, party, back to garden, whose end is lost; then a new chat in a new process."""
     engine = _open(tmp_path, "garden")
-    engine._lifecycle.advance_frontier(CONVERSATION, "garden", 2)
-    engine = _open(tmp_path, "later")
+    engine.on_session_end("garden", _talk("garden"))
+    _open(tmp_path, "party", engine)
+    engine.on_session_end("party", _talk("party"))
+    _open(tmp_path, "garden", engine)
+    _lost(engine, "garden", monkeypatch)
+    return _open(tmp_path, "later")
+
+
+def test_search_and_day_go_by_it(tmp_path, monkeypatch):
+    engine = _evening(tmp_path, monkeypatch)
+    hits = {hit["session_id"]: hit["score"] for hit in json.loads(tools.lcm_recall({"query": "a word in"}, engine=engine))["hits"]}
+    assert hits["garden"] > 1.4 * hits["party"]
+    section, = json.loads(tools.lcm_recent({"period": "today"}, engine=engine))["sections"]
+    assert {call["session_id"] for call in section["uncovered"]["load_rest"]} == {"later", "garden"}
+
+
+def test_the_row_of_the_conversation_stays_as_it_was(tmp_path, monkeypatch):
+    """Other places read there up to which message a chat was read, and whose summaries go on."""
+    engine = _evening(tmp_path, monkeypatch)
     row = _row(engine)
-    assert (row.last_finalized_session_id, row.last_finalized_frontier_store_id, row.current_session_id) == ("garden", 2, "later")
-    assert row.last_finalized_at and row.last_rollover_at
+    assert (row.current_session_id, row.last_finalized_session_id) == ("later", "party")
 
 
-def test_a_chat_that_is_bound_again_is_not_its_own_chat_before(tmp_path):
+def test_the_next_noted_end_counts_again(tmp_path, monkeypatch):
+    engine = _evening(tmp_path, monkeypatch)
+    engine.on_session_end("later", _talk("later"))
+    _open(tmp_path, "newest", engine)
+    assert recent._recent_conversation_scope_session_ids(engine) == ["newest", "later"]
+    engine.on_session_end("newest", _talk("newest"))
+    _open(tmp_path, "later", engine)  # Its note was about another evening.
+    assert recent._recent_conversation_scope_session_ids(engine) == ["later", "newest"]
+
+
+def test_a_chat_without_a_message_is_not_the_one_before(tmp_path):
+    engine = _open(tmp_path, "garden")
+    engine.on_session_end("garden", _talk("garden"))
+    engine.on_session_start("empty", platform="telegram", conversation_id=CONVERSATION, context_length=200000, hermes_home=str(tmp_path))
+    engine = _open(tmp_path, "later")
+    assert recent._recent_conversation_scope_session_ids(engine) == ["later", "garden"]
+
+
+def test_nothing_is_noted_when_every_end_was_or_when_a_chat_comes_back(tmp_path):
     engine = _open(tmp_path, "garden")
     engine.on_session_end("garden", _talk("garden"))
     _open(tmp_path, "party", engine)
-    before = _row(engine)
-    engine = _open(tmp_path, "party")
-    assert _row(engine).last_finalized_session_id == before.last_finalized_session_id == "garden"
-
-
-def test_a_chat_that_comes_back_keeps_its_own_note(tmp_path):
-    engine = _open(tmp_path, "garden")
-    engine._lifecycle.advance_frontier(CONVERSATION, "garden", 2)
-    engine.on_session_end("garden", _talk("garden"))
-    note = _row(engine).last_finalized_session_id, _row(engine).last_finalized_frontier_store_id
-    _open(tmp_path, "party", engine)
-    engine = _open(tmp_path, "garden")
-    assert (_row(engine).last_finalized_session_id, _row(engine).last_finalized_frontier_store_id) == note
-    assert note[0] == "garden"
+    _open(tmp_path, "garden", engine)
+    assert not engine._store.connection.execute("SELECT 1 FROM metadata WHERE key LIKE 'chat_before:%'").fetchone()
