@@ -154,10 +154,11 @@ settings are checked before use, as for every prepared leaf and merge. The job
 then ends, and the next turn's job starts from the new frontier.
 
 If a prepared leaf is refused behind others that were used, an automatic sweep makes
-one leaf there itself, up to the end of the refused one, even if the prompt is low
-enough already (`_refused_piece_ahead`). Otherwise the background would prepare the same
-leaf again, and the next sweep would start with it and lose everything behind it. A
-typed `/compress` answers at once and leaves the place to the next compaction.
+one leaf there itself, usually up to the end of the refused one, even if the prompt is
+low enough already (`_refused_piece_ahead`). This needs prepared merges and a depth
+target. Otherwise the background would prepare the same leaf again, and the next sweep
+would start with it and lose everything behind it. After `/undo` that can still happen.
+A typed `/compress` makes no call for it and leaves the place to the next compaction.
 
 Nothing that happens in another chat ends a job for good. A turn in any chat
 stops the calls; the job waits for its end and goes on where it stopped
