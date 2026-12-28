@@ -94,7 +94,7 @@ class _Clock:
         return self.real() + self.offset
 
 
-def test_p0_compaction_diagnostics_pre_leaf_soft_budget_stop(tmp_path, monkeypatch, caplog):
+def test_p0_compaction_diagnostics_pre_leaf_budget_stop(tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(survival_fit, "_host_estimate", lambda messages: None)
     monkeypatch.setattr(tokens, "count_tokens", lambda text: 0 if not text else (
         tokens._fallback_token_estimate(text) if isinstance(text, str) else len(text) // 4 + 1))
@@ -104,7 +104,7 @@ def test_p0_compaction_diagnostics_pre_leaf_soft_budget_stop(tmp_path, monkeypat
 
     def provider(prompt, max_tokens, model="", timeout=None, reasoning_effort=""):
         calls.append(clock.offset)
-        clock.offset += 31.0
+        clock.offset += 59.0  # a second call would end after the hard bound
         return "Earlier turns.\nExpand for details about: turns"
 
     monkeypatch.setattr(escalation, "_invoke_summary_llm", provider)
@@ -141,9 +141,9 @@ def test_p0_compaction_diagnostics_pre_leaf_soft_budget_stop(tmp_path, monkeypat
         assert telemetry["pre_leaf_condensation_passes"] == 1
         assert telemetry["leaf_passes"] == 0
         assert telemetry["status"] == "partial"
-        assert telemetry["stop_reason"] == "soft_target_reached"
+        assert telemetry["stop_reason"] == "time_budget_exhausted"
         assert len([node for node in engine._dag.get_session_nodes("S") if node.depth > 0]) == 1
-        reason = "foreground budget stop before a leaf (soft_target_reached)"
+        reason = "threshold sweep time budget spent before the first leaf"
         assert engine._last_compression_noop_reason == reason
         assert f"LCM compression no-op: {reason}" in caplog.text
         assert "no eligible raw backlog" not in caplog.text

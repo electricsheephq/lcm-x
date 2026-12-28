@@ -22,7 +22,9 @@ import uuid
 
 from . import config as config_choices
 from .ingest_policy import embedding_prefix_suffix, split_prefix_revision
-from .config import effective_embedding_model, embedding_provider_id, lcm_env_get
+from .config import (
+    effective_embedding_model, embedding_provider_id, hermes_auxiliary_compression_max_concurrency, lcm_env_get,
+)
 from .command_auth import CommandInvocation, Decision, authorize
 from .store_owner import StoreOwnerRefused
 from .doctor_dedupe import _doctor_dedupe_mark_text as _doctor_dedupe_mark_text
@@ -88,13 +90,13 @@ from .level3_repair import repair_level3_fragments, scan_level3_fragments
 from .assertion_rebuild import rebuild_assertions
 from .assertion_store import AssertionSchemaUnavailableError, AssertionStore
 from . import rollup_builder
-from .rollup_periods import RollupCalendar, stored_rollup_zone
+from .rollup_periods import SET_ZONE_SOURCES, engine_calendar, host_zone, resolve_first_level, stored_rollup_zone
 from .rollup_store import RollupStore
 from .sqlite_util import _sqlite_savepoint
 from .sidecar_ingest import SIDECAR_SESSION_PREFIX
 from .session_patterns import build_session_match_keys, matches_session_pattern
 from .store import build_message_fts_spec, build_message_stem_fts_spec, delete_chunk_inflight, delete_host_uid_bindings, delete_ingest_ledger_rows, delete_message_copy_marks, delete_message_relations, delete_session_lineage, \
-    run_session_purges, RecordsFormatError
+    run_session_purges, session_purges_committed, RecordsFormatError
 from .store import ensure_event_time_index
 from .survival_fit import SURVIVAL_FIT_COUNTER_KEY as SURVIVAL_FIT_COUNTER_KEY, survival_counter_store_key as survival_counter_store_key
 from .host_uid import host_uid_doctor_lines as host_uid_doctor_lines
@@ -469,6 +471,11 @@ _VOYAGE_USD_PER_MILLION_TOKENS = {
 _ROLLUPS_OUTPUT_CHAR_LIMIT = 20_000
 
 
+_ONE_SLOT_REBUILD_ORDER = (
+    "by name and in this order: missing days, then `week`, then `month`, each once it is over and with `apply`"
+)
+
+
 class _RollupBuildOutcome(str, Enum):
     READY = "ready"
     DEFERRED = "deferred"
@@ -516,7 +523,7 @@ def _fmt_size(num_bytes: int) -> str:
 
 
 def _lcm_help_text(_tokens, engine) -> str:
-    calendar = RollupCalendar.from_config(getattr(engine, "_config", None))
+    calendar = engine.tool_calendar() if hasattr(engine, "tool_calendar") else engine_calendar(engine)
     if not calendar.enabled:
         return _help_text()
     return _help_text().replace("a bounded UTC target set", f"a bounded {calendar.name} target set")
@@ -554,7 +561,8 @@ def _help_text(error: str | None = None) -> str:
         "- /lcm rotate: preview a tail-preserving in-place compact of the active session (read-only)",
         "- /lcm rotate apply: refused on Hermes (#1141); use /compress here N",
         "- /lcm rollups: show temporal-rollup status for the current session",
-        "- /lcm rollups rebuild <day|week|month|all> [date]: synchronously rebuild a bounded UTC target set",
+        "- /lcm rollups rebuild <day|week|month|all> [date] [apply]: synchronously rebuild a bounded UTC target set; a "
+        "period can take minutes, sometimes much longer",
         "- /lcm assertions rebuild [--apply] [--limit N]: preview or run one bounded exact-row assertion batch",
         "- /lcm preset show [name]: inspect shipped preset metadata and benchmark provenance",
         "- /lcm preset suggest: preview the best shipped preset for the current engine state",
@@ -1684,6 +1692,7 @@ def _delete_clean_candidates_atomically(engine, session_ids: set[str]) -> dict[s
             )
             lifecycle_deleted += cur.rowcount if cur.rowcount is not None else 0
         lifecycle_skipped = scoped_count - lifecycle_deleted
+    session_purges_committed(conn)
 
     return {
         "messages_deleted": msg_cur.rowcount if msg_cur.rowcount is not None else 0,
@@ -2069,6 +2078,18 @@ def _preset_text(tokens: list[str], engine) -> str:
     return _help_text("`/lcm preset` supports `show`, `suggest`, and `apply`.")
 
 
+def _own_days_line(engine) -> str:
+    calendar, (zone, source) = engine_calendar(engine), host_zone(engine._config)
+    noted = calendar.noted
+    if calendar.unknown:
+        return f"note: {calendar.unknown} No rollup is built here."
+    if noted and (noted != "UTC" or source in SET_ZONE_SOURCES):
+        return f"days: {noted} (from {source if zone == noted else 'an earlier start of Hermes'})"
+    return "note: Days are UTC days. To use your own: set " + (
+        "`timezone` in Hermes' config.yaml (for example Asia/Bangkok) and restart Hermes" if noted else
+        "LCM_LOCAL_DAYS=true and LCM_SUMMARY_TIME_ZONE (for example Asia/Bangkok) in the profile's .env and restart Hermes")
+
+
 def _rollups_status_text(engine) -> str:
     # Import lazily to avoid making the slash-command module part of the tool
     # module's import path while still guaranteeing both surfaces use one shape.
@@ -2080,13 +2101,29 @@ def _rollups_status_text(engine) -> str:
         f"enabled: {_fmt_bool(status['enabled'])}",
         f"scope: {status['scope'] or '(unbound)'}",
     ]
+    if "days_built_from" in status:
+        lines.append(f"days_built_from: {status['days_built_from']}")
     if "time_zone" in status:
         lines.append(f"time_zone: {status['time_zone']}")
     if "time_zone_configured" in status:
         lines.append(
             f"note: these rollups are days of {status['time_zone']}; the configured zone is "
-            f"{status['time_zone_configured']}; the next maintenance pass rebuilds them"
+            f"{status['time_zone_configured']}"
+            + ("" if "automatic_builds" in status or engine_calendar(engine).unknown else "; the next maintenance pass rebuilds them")
         )
+    if status["enabled"] and getattr(engine._config, "local_days", False) is None:
+        lines.append(_own_days_line(engine))
+    if "automatic_builds" in status:
+        lines.append(f"automatic_builds: {status['automatic_builds']}")
+    if "automatic_builds" in status and not engine_calendar(engine).unknown:  # There even a rebuild writes nothing.
+        lines.extend([
+            "note: Hermes allows one compression call at a time here, so a background rollup build would make a "
+            "compaction wait; no rollup is built by itself",
+            "note: if the model can serve two requests at once, set auxiliary.compression.max_concurrency to 2 or more "
+            "in the profile's config.yaml, or remove the line; no restart is needed, the next background pass builds "
+            "rollups again",
+            f"note: `/lcm rollups rebuild` still works, {_ONE_SLOT_REBUILD_ORDER}",
+        ])
     lines.append("period | ready | stale | building | failed")
     for kind in ("day", "week", "month"):
         counts = status["counts"][kind]
@@ -2159,13 +2196,18 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
             "status: refused",
             "error: no active session",
         ])
+    # Only a profile that allows one compression call at a time asks for `apply`; the others accept it.
+    one_slot = hermes_auxiliary_compression_max_concurrency(str(getattr(engine, "_hermes_home", "") or "")) == 1
+    apply = bool(tokens) and tokens[-1].lower() in {"apply", "--apply"}
+    if apply:
+        tokens = tokens[:-1]
     if not tokens or len(tokens) > 2:
-        return _help_text("`/lcm rollups rebuild` requires <day|week|month|all> and accepts one optional YYYY-MM-DD date.")
+        return _help_text("`/lcm rollups rebuild` requires <day|week|month|all> and accepts one optional YYYY-MM-DD date and `apply`.")
 
     kind = tokens[0].lower()
     if kind not in {"day", "week", "month", "all"}:
         return _help_text("`/lcm rollups rebuild` period must be one of: day, week, month, all.")
-    calendar = RollupCalendar.from_config(engine._config)
+    calendar = engine_calendar(engine)
     if len(tokens) == 2:
         try:
             target_date = date.fromisoformat(tokens[1])
@@ -2173,6 +2215,30 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
             return _help_text(f"`/lcm rollups rebuild` date must be a valid YYYY-MM-DD {calendar.name} date.")
     else:
         target_date = calendar.day(datetime.now(timezone.utc))
+
+    if one_slot and not apply:
+        conn, timing = engine._dag.connection, []
+        try:
+            if conn is not None:  # a closed or unreadable store: the warning comes without a time
+                longest = rollup_builder.longest_build_seconds(
+                    "day" if kind == "day" else "week", resolve_first_level(conn, engine._config))
+                timing = [
+                    f"time_per_period: about {longest / 60:g} minutes if every call runs into its limit, sometimes "
+                    "much longer: when Hermes falls back to another provider, an answer keeps streaming, or it is too "
+                    "long and is summarised again"]
+        except sqlite3.Error:
+            pass
+        return "\n".join([
+            "LCM temporal rollup rebuild",
+            "status: not started",
+            "warning: auxiliary.compression.max_concurrency is 1, so a compaction that starts during this rebuild "
+            "may have to wait until the rebuild ends",
+            *timing,
+            f"note: to rebuild anyway, run `/lcm rollups rebuild {kind} {target_date.isoformat()} apply`",
+            *([] if kind == "day" else [
+                f"note: no background pass renews rollups here, so rebuild {_ONE_SLOT_REBUILD_ORDER}",
+            ]),
+        ])
 
     scope = engine.current_session_id
     targets = _rollup_period_targets(kind, target_date)
@@ -2193,6 +2259,7 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
             raise RuntimeError("temporal rollup store is unavailable")
         # Seed only after the store is on this calendar.
         store.reconcile_calendar()
+        config = store.resolve_first_level(engine._config)
         # Durably seed a stale row for EVERY requested target BEFORE applying the
         # per-pass build budget, so targets beyond the budget remain durably
         # 'stale' (not absent) and are built by later maintenance (maintainer #391
@@ -2205,7 +2272,7 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
                 (period_kind, period_start.isoformat(), scope)
                 for period_kind, period_start in targets
             ],
-            reset_retry=engine._config.rollup_from_first_level,
+            reset_retry=config.rollup_from_first_level,
         )
 
         builders = {
@@ -2237,11 +2304,12 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
             result = builders[period_kind](
                 store,
                 engine._dag,
-                engine._config,
+                config,
                 scope,
                 period_start,
                 circuit_breaker=engine._summary_circuit_breaker,
                 spend_guard=engine._rollup_spend_guard,  # #605 D3: rollups count on their own guard
+                **({"hermes_home": str(getattr(engine, "_hermes_home", "") or "")} if period_kind == "day" else {}),
             )
             row, moved = readback(period_kind, period_key)
             outcome, detail = _classify_rollup_build_outcome(result, row)
@@ -2257,6 +2325,14 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
                     detail=detail,
                 )
             )
+        # A rebuilt day outdates its week and month, and at one call at a time no pass renews them.
+        left_open = one_slot and any(
+            row is not None and str(row["status"]) in {"stale", "failed"}
+            for row, _moved in (
+                readback(period_kind, period_start.isoformat())
+                for period_kind, period_start in _rollup_period_targets("all", target_date)
+            )
+        )
     except Exception as exc:  # pragma: no cover - defensive operator surface
         return "\n".join([
             "LCM temporal rollup rebuild",
@@ -2295,6 +2371,11 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
             if outcome.detail:
                 rendered += f" ({outcome.detail})"
         lines.append(f"- {outcome.period_kind} {outcome.period_start}: {rendered}")
+    if left_open:
+        lines.append(
+            f"note: no background pass renews rollups here; next, {_ONE_SLOT_REBUILD_ORDER}; "
+            "if a build failed and no day is missing, run the same command again"
+        )
     return "\n".join(lines)
 
 
@@ -2304,7 +2385,7 @@ def _rollups_text(tokens: list[str], engine) -> str:
     elif tokens[0].lower() == "rebuild":
         result = _rollups_rebuild_text(tokens[1:], engine)
     else:
-        result = _help_text("`/lcm rollups` accepts only `rebuild <day|week|month|all> [date]`.")
+        result = _help_text("`/lcm rollups` accepts only `rebuild <day|week|month|all> [date] [apply]`.")
     return _bounded_rollups_text(result)
 
 
@@ -3838,6 +3919,8 @@ def _record_embedding_catchup(db_path, task: str, identity: str, remaining: int 
                 if task == "chunk":
                     record["scan_max_store_id"] = state.get("max_store_id")
                     record["pending_at_scan"] = state.get("pending_at_scan")
+                    # Oldest and newest message of the finished part: recall uses it while the rest is missing.
+                    record["indexed_from"], record["indexed_through"] = state.get("bounds") or (None, None)
                 value = json.dumps(record)
                 conn.execute(
                     "INSERT INTO metadata(key, value) SELECT ?, CASE WHEN ? IS NOT NULL AND "
@@ -4898,6 +4981,19 @@ def _chunk_coverage(conn, identity_hash, low):
     return None
 
 
+def _proven_chunk_range(conn, identity_hash) -> tuple[int, int] | None:
+    """Oldest and newest message of the finished part, as the last pass noted them.
+
+    ``None`` too once their proof is gone: a deleted vector deletes the proof, not the note.
+    """
+    row = conn.execute(
+        "SELECT json_extract(value, '$.indexed_from'), json_extract(value, '$.indexed_through') FROM metadata "
+        "WHERE key = ? AND EXISTS (SELECT 1 FROM metadata WHERE key = ?)",
+        (f"embedding_catchup:chunk:{identity_hash}", f"chunk_policy_revision_through:{identity_hash}"),
+    ).fetchone()
+    return (int(row[0]), int(row[1])) if row and row[0] is not None and row[1] is not None else None
+
+
 def _chunk_coverage_value(conn, identity_hash, low, through, policy):
     previous = _chunk_coverage(conn, identity_hash, low)
     if previous and previous[2] == policy:
@@ -5499,6 +5595,9 @@ def _chunk_backfill_remaining(
                 include_boundaries=include_boundaries, include_partials=False, chunk_cache=chunk_cache,
                 gap_scan_state=gap_scan_state,
             )
+            # Only a range proven to have no gap under this policy; the "full" policy has no such proof.
+            coverage = _chunk_coverage(check_conn, identity_hash, 0)
+            scan_state["bounds"] = coverage[:2] if coverage and coverage[2] == normalize_content_policy(policy) else None
             if incremental and gap_scan_state.get("unproven"):
                 remaining = max(remaining, 1)
             # Even held/uncertain chunks leave their recorded message incomplete.
@@ -5888,6 +5987,7 @@ def _chunk_backfill_run(
     built_batches = 0
     lease_lost = False
     identity_superseded = False
+    lease_released_by_publish = False
     budget_exhausted = False
     privacy_revision: str | None = None
     privacy_transformed = 0
@@ -6260,6 +6360,7 @@ def _chunk_backfill_run(
                                 break
                             if publish_outcome is EmbeddingPublishOutcome.IDENTITY_SUPERSEDED:
                                 identity_superseded = True
+                                lease_released_by_publish = True
                                 stop_reason = "identity_superseded"
                                 failed.append(
                                     (item[0], "identity_superseded_after_remote_acceptance")
@@ -6483,7 +6584,7 @@ def _chunk_backfill_run(
                     logging.getLogger("hermes_lcm").warning("Partial-message prune failed: %s", exc)
                     partial_messages = True
                     error = f"{error}; partial-message prune failed: {exc}" if error else str(exc)
-            if lease is not None and not lease_lost and not identity_superseded:
+            if lease is not None and not lease_lost and not lease_released_by_publish:
                 try:
                     lease.release()
                 except Exception as exc:

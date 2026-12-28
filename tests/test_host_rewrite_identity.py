@@ -25,6 +25,7 @@ from tests.test_compression_boundary import (
     _stub_summarizer,
     _summary_carrier_fixture,
 )
+from tests.old_joined_row import old_joined_rows  # noqa: F401  (a fixture, asked for by name)
 
 
 def _user(i, trail=True, text=None):
@@ -327,6 +328,7 @@ def test_rekey_declines_an_ambiguous_input_occurrence(tmp_path, monkeypatch):
         host.engine.shutdown()
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 def test_rekey_host_rewrite_watch_tracks_emitted_summary_carrier(tmp_path):
     """The carrier has the historical row's replay identity, so #498's watch
     transfers that exact store occurrence to the carrier object."""

@@ -25,6 +25,7 @@ from tests.test_compression_boundary import (
     _stub_summarizer,
     _turn,
 )
+from tests.old_joined_row import old_joined_rows  # noqa: F401  (a fixture, asked for by name)
 
 
 # The real Hermes checkout is OPT-IN: set LCM_TEST_HERMES_AGENT_ROOT to a hermes-agent checkout whose
@@ -509,6 +510,7 @@ def test_dynamic_leaf_subset_keeps_authored_carrier_store_id(tmp_path, monkeypat
         engine.shutdown()
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 def test_authored_bytes_identical_to_emitted_carrier_keep_their_source(tmp_path):
     engine, _compacted, tail, tail_ids = _summary_carrier_fixture(tmp_path)
     try:

@@ -2012,9 +2012,9 @@ def test_register_skips_slash_command_when_host_context_has_no_register_command(
     assert ctx.engine is not None
 
 
-def test_register_skips_lcm_slash_command_by_default(tmp_path, monkeypatch):
+def test_register_skips_lcm_slash_command_when_switched_off(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes_home"))
-    monkeypatch.delenv("LCM_ENABLE_SLASH_COMMAND", raising=False)
+    monkeypatch.setenv("LCM_ENABLE_SLASH_COMMAND", "0")
 
     spec = importlib.util.spec_from_file_location(
         "hermes_lcm_init_runtime_disabled",
@@ -2037,7 +2037,7 @@ def test_register_skips_lcm_slash_command_by_default(tmp_path, monkeypatch):
         def register_tool(self, name, toolset, schema, handler, description="", emoji=""):
             pass
 
-        def register_command(self, name, handler, description=""):
+        def register_command(self, name, handler, description="", args_hint=""):
             self.commands[name] = (handler, description)
 
     ctx = _Ctx()
@@ -2072,7 +2072,7 @@ def test_register_allows_lcm_slash_command_when_explicitly_enabled(tmp_path, mon
         def register_tool(self, name, toolset, schema, handler, description="", emoji=""):
             pass
 
-        def register_command(self, name, handler, description=""):
+        def register_command(self, name, handler, description="", args_hint=""):
             self.commands[name] = (handler, description)
 
     ctx = _Ctx()

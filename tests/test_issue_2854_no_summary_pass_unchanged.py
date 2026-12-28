@@ -722,16 +722,22 @@ TODO_HEADER = "[Your active task list was preserved across context compression]"
 @pytest.mark.parametrize("mode", ["unset", "on"])
 def test_uid_mode_keeps_the_base_replay_decision(open_engine, monkeypatch, mode):
     # The release line's #2854 port gates the kept-replayed-head shortcut on uid recognition being off
-    # ("under the uid mode the base's replay decision below stays"); step A keeps that gate. A published
-    # summary that quotes the task-list header keeps the uid trim from running, so the gate is what decides.
+    # ("under the uid mode the base's replay decision below stays"); step A keeps that gate. A list from
+    # before v0.35.0 can show a summary that quotes the task-list header. That keeps the uid trim from running, so the
+    # gate is what decides.
     if mode == "on":
         monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "on")
     else:
         monkeypatch.delenv("LCM_HOST_MESSAGE_UID", raising=False)
+    from hermes_lcm import summary_prefix  # not at the top: tests/compat load this file with releases that lack it
+
     summary = f"Earlier turns.\n{TODO_HEADER}\nExpand for details about: turns"
     monkeypatch.setattr(engine_module, "summarize_with_escalation", lambda **_: (summary, 1))
     engine = open_engine(survival_fit=False)
-    output = published_head(engine)
+    with monkeypatch.context() as older:
+        older.setattr(engine_module, "_summary_part_text", summary_prefix._stored_summary_part_text)
+        output = published_head(engine)
+    assert TODO_HEADER in output[1]["content"]
     asked = []
     covers = engine._replayed_head_covers_frontier
     monkeypatch.setattr(engine, "_replayed_head_covers_frontier", lambda state: asked.append(1) or covers(state))

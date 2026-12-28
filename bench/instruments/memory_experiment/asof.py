@@ -130,8 +130,8 @@ def refuse_source_output(out, source, payloads):
 
 
 @contextmanager
-def new_output(out, *, completed=None):
-    """Remove only the folder this attempt created if the build fails."""
+def new_output(out, *, completed=None, partial=None):
+    """Remove only the folder this attempt created if the build fails; a ``partial`` record there stays, alone."""
     owned = False
     handlers, pending = {}, []
     try:
@@ -152,7 +152,13 @@ def new_output(out, *, completed=None):
         yield
     except BaseException as error:
         finished = isinstance(error, KeyboardInterrupt) and completed is not None and completed.is_file()
-        if owned and not finished:
+        if owned and finished and partial is not None:
+            partial.unlink(missing_ok=True)
+        elif owned and not finished and partial is not None and partial.is_file():
+            for path in out.iterdir():
+                if path != partial:
+                    shutil.rmtree(path) if path.is_dir() and not path.is_symlink() else path.unlink()
+        elif owned and not finished:
             try:
                 shutil.rmtree(out)
             except FileNotFoundError:  # an interruption just after removing an empty work folder

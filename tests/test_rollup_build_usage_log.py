@@ -15,6 +15,9 @@ from hermes_lcm.escalation import SummaryCircuitBreaker, SummarySpendGuard
 from hermes_lcm.rollup_store import RollupStore
 from hermes_lcm.tokens import count_tokens
 
+# These tests cover the older builder, which stores that already had rollups keep.
+pytestmark = pytest.mark.usefixtures("older_rollup_store")
+
 DAY = date(2026, 11, 10)
 SCOPE = "private-rollup-scope"
 SOURCE = "Detailed source material and historical decisions. " * 24
@@ -309,7 +312,9 @@ def test_truthy_one_try_preserves_keywords(run, monkeypatch, caplog):
     monkeypatch.setattr(rollup_builder, "summarize_with_escalation", received)
     assert run() == 1
     [(text, kwargs)] = expected
-    received.assert_called_once_with(text, **kwargs)
+    # The pass puts its own view around the guard: it also refuses a call once Hermes allows one at a time (#3811).
+    assert received.call_args.kwargs["spend_guard"]._guard is kwargs["spend_guard"]
+    received.assert_called_once_with(text, **{**kwargs, "spend_guard": received.call_args.kwargs["spend_guard"]})
     assert received.call_args.kwargs["attempt_outcomes"] is None
     _assert_usage(caplog, requests=1, input_tokens=kwargs["source_tokens"], output_tokens=count_tokens(ACCEPTED))
 

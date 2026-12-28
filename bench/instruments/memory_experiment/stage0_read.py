@@ -50,11 +50,12 @@ CASE_TABLE = {"cases": [CASE], "counts": CASE_COUNTS}
 GROUP = {"group": int, "silence": COUNT}
 SENSITIVITY = {"floor": read.number, "silence": COUNT, "fact": PAIR}
 FLOOR = {"floor": null_number, "choice?": COUNT}
-REPLAY = {**FLOOR, "silence?": COUNT, "bar?": BAR, "groups?": [GROUP], "group interval?": COUNT,
+INCOMPLETE = "HALF A is not complete: no floor is chosen"  # in a run that was cut short
+REPLAY = {**FLOOR, "no floor?": (INCOMPLETE,), "silence?": COUNT, "bar?": BAR, "groups?": [GROUP], "group interval?": COUNT,
           "lowest middle highest?": [int], "interval note?": (GROUPS,), "speaking tokens?": STATS,
           "all tokens?": STATS, "seconds?": STATS, "replayed tokens?": {"closed": int, "open lower bound": int},
           "case table?": CASE_TABLE, "recall bars?": [BAR], "no answer bar?": BAR, "sensitivity?": [SENSITIVITY]}
-PUBLIC = {"source": ("local", "voyage"), "meaning?": (LOCAL,), "rules": [RULES], "split": {"seed": int, "A": [int], "B": [int]},
+PUBLIC = {"source": ("local", "voyage"), "partial?": stage0.PARTIAL["rebuilds"], "meaning?": (LOCAL,), "rules": [RULES], "split": {"seed": int, "A": [int], "B": [int]},
           "reactive": {**{arm: {kind: [PAIR] for kind in ("message", "summary", "either")} for arm in ("text", "vector")},
                        "cutoffs": [int], "paired": [{key: PAIR for key in ("both", "text only", "vector only", "neither")}],
                        "facts": [REACTIVE_CASE], "superseded": [REACTIVE_CASE], "seconds": STATS, "timeouts": int, "not timed": int, "time bar": ("reached", "not reached", UNKNOWN), "recall bars": [BAR]},
@@ -333,17 +334,26 @@ def reading(record, seed, hosted=None):
     ordinary = [(frame(f), {"group": groups.get(f["turn"]), **ordinary_rows.get(f["turn"], {})}) for f in record["ordinary"]]
     if any(r["group"] is None for _, r in ordinary):
         raise RehearsalError("ordinary group missing")
-    numbers = sorted({r["group"] for _, r in ordinary})
+    cut = record.get("rebuilds")
+    # A record cut short is split as the whole one will be: over the plan's groups, not those that came first.
+    numbers = sorted(set(groups.values()) if cut else {r["group"] for _, r in ordinary})
     a = sorted(random.Random(seed).sample(numbers, len(numbers) // 2))
     b = sorted(set(numbers) - set(a))
-    out = {"source": arms["vectors"], "rules": list(RULES), "split": {"seed": seed, "A": a, "B": b}, "reactive": reactive(asked)}
+
+    def there(half):
+        """Every group of it is rebuilt."""
+        return cut is None or all(record["sample"]["groups"][g][0] in moments for g in half)
+
+    out = {"source": arms["vectors"], "rules": list(RULES), "split": {"seed": seed, "A": a, "B": b}, "reactive": reactive(asked),
+           **({"partial": cut} if cut else {})}
     if arms["vectors"] == "local":
         out["meaning"] = LOCAL
     for arm in ("changed", "reminder"):
         reminder = arm == "reminder"
         units = [(f, r, p) for f, r in ordinary for p in (calls(r) if reminder else [r.get(arm)])]
         table = out[arm] = {"note": REMINDER} if reminder else {}
-        table.update(choose([u for u in units if u[1]["group"] in a], reminder))
+        table.update(choose([u for u in units if u[1]["group"] in a], reminder) if there(a) else
+                     {"floor": None, "choice": count([]), "no floor": INCOMPLETE})
         if reminder:
             table["unavailable call lists"] = count(reason(f, r) or "missing" for f, r in ordinary if "reminders" not in r)
             if "rule_patterns" in arms:
@@ -399,6 +409,16 @@ def reading(record, seed, hosted=None):
                                                        or (FOUND if (a, b) == shape else MISS) for a, b in paired)
                                              for key, shape in zip(("both", "grouped only", "alone only", "neither"),
                                                                    ((FOUND, FOUND), (FOUND, MISS), (MISS, FOUND), (MISS, MISS)))}}
+    # No bar is decided before all its cases, or all its groups, are there.
+    halves = [out["changed"], out["reminder"]]
+    if cut and cut["done"] < cut["cases"]:
+        out["reactive"]["time bar"] = UNKNOWN
+        for part in (out["reactive"], *halves):
+            for value in (*part.get("recall bars", ()), *([part["no answer bar"]] if "no answer bar" in part else ())):
+                value["verdict"] = UNKNOWN
+    for part in halves:
+        if "bar" in part and not there(b):
+            part["bar"]["verdict"] = UNKNOWN
     if hosted is not None:
         if not arms.get("cases_sha256") or arms["cases_sha256"] != hosted["arms"].get("cases_sha256"):
             raise RehearsalError("the two records are not from one case file")  # a case number alone names no question
@@ -455,6 +475,8 @@ def case_lines(table, cases):
 
 
 def replay_lines(table):
+    if "no floor" in table:
+        return [table["no floor"]]
     if table["floor"] is None:
         return [f'No floor from 0.00 to 1.00 is silent on 95% of HALF A: {shown(table["choice"])}. Nothing is read.']
     rows = [f'Floor {table["floor"]:.2f}, chosen on HALF A: silent {shown(table["choice"])}',
@@ -504,11 +526,14 @@ def text(data):
              *(f"{key}: {shown(value)}" for key, value in data["ungrouped"].items() if key != "note")]
     if "voyage" in data:
         rows += ["", SAME, *(f'  case {q["case"]} {q["target"]}: local {q["local"]}, hosted {q["hosted"]}' for q in data["voyage"]["questions"])]
+    if "partial" in data:  # above the first line and under the empty one before each table
+        note = "PARTIAL: {done} of {of} rebuilds".format(**data["partial"])
+        rows = [note, *(line for row in rows for line in ((row, note) if row == "" else (row,)))]
     return "\n".join(rows) + "\n"
 
 
 def run(args):
-    record = read.load_public(args.record, {**stage0.PUBLIC, "arms": stage0_arms.PUBLIC})
+    record = read.load_public(args.partial or args.record, {**(stage0.PARTIAL if args.partial else stage0.PUBLIC), "arms": stage0_arms.PUBLIC})
     hosted = read.load_public(args.voyage_record, {**stage0.PUBLIC, "arms": stage0_arms.PUBLIC}) if args.voyage_record else None
     if hosted and (record["arms"]["vectors"], hosted["arms"]["vectors"]) != ("local", "voyage"):
         raise RehearsalError("expected local and voyage records")

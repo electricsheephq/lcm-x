@@ -16,10 +16,11 @@ from hermes_lcm import config, message_copy, recall_delivery, retrieval_core, st
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.mcp_reader import StoreReader
 from hermes_lcm.readonly_store import ReadOnlyVectorStore
+from hermes_lcm.rollup_periods import LOCAL_DAY_ZONE_KEY
 from tests.harness import engine_context, pin_char_counter
 from tests.test_lcm_recall import MockProvider, _seed_summary_vectors
 from tests.test_r3a_message_event_time import D1, D2, D3, D5, NOW, OTHER, QUERY, SESSION
-from tests.test_r3a_message_event_time import _add_summary, _append, _bounds
+from tests.test_r3a_message_event_time import _add_summary, _append, _bounds, without_own_answer_key
 
 
 @contextmanager
@@ -28,8 +29,9 @@ def _trace(engine, monkeypatch):
     connect = sqlite3.connect
 
     def trace(statement):
-        # SQLite prefixes statements run internally by FTS with "-- ".
-        if not statement.startswith("-- "):
+        # SQLite prefixes statements run internally by FTS with "-- ", except the reads of its own settings while it
+        # prepares a search. Which search that is depends on the statement that meets a changed schema first.
+        if not statement.startswith(("-- ", "PRAGMA 'main'.data_version", "SELECT k, v FROM 'main'.'")):
             statements.append(statement)
 
     def traced_connect(*args, **kwargs):
@@ -174,6 +176,21 @@ def _assert_event_time_sql(actual, *, enabled):
 def test_filter_switch_bytes(tmp_path, monkeypatch, live, enabled):
     actual = _observe(tmp_path, monkeypatch, live, enabled)
     _assert_event_time_sql(actual, enabled=enabled is not False)
+
+    def zone_read(statement):  # The store's own day (#3280): a call asks for it up to three times, not once per hit.
+        return statement.startswith("SELECT value FROM metadata WHERE key=") and LOCAL_DAY_ZONE_KEY in statement
+
+    def earlier_part_read(statement):  # The bonus (#3920): lcm_recall asks once which chat a compaction continued.
+        return statement.startswith("SELECT value FROM metadata WHERE key = 'rotation_predecessor_session:")
+
+    earlier_part_reads = {cell: sum(map(earlier_part_read, sql)) for cell, (_raw, sql) in actual.items()}
+    assert {cell for cell, reads in earlier_part_reads.items() if reads} <= {cell for cell in actual if cell.startswith("recall-")}
+    assert max(earlier_part_reads.values()) == 1, earlier_part_reads
+    zone_reads = {cell: sum(map(zone_read, sql)) for cell, (_raw, sql) in actual.items()}
+    assert max(zone_reads.values()) <= 3, zone_reads
+    actual = {cell: (raw, [without_own_answer_key(statement) for statement in sql
+                           if not zone_read(statement) and not earlier_part_read(statement)])
+              for cell, (raw, sql) in actual.items()}
     for index, kind in enumerate(("response", "sql")):
         observed = {cell: value[index] for cell, value in actual.items()}
         key = ("off" if enabled is False else "on", "live" if live else "replay", kind)
@@ -183,16 +200,23 @@ def test_filter_switch_bytes(tmp_path, monkeypatch, live, enabled):
 # Response pins come from 1eee642fb (OFF) and 25eccf9aa (ON), including zeroed timers.
 # ON and default SQL equal main 450850841. OFF SQL combines 1eee642fb's date semantics with
 # main's later SQL (head-copy probes, read snapshots, adjacent-reply columns).
-# The SQL was re-pinned after main moved.
+# The SQL was re-pinned after main moved, for the word search that ranks first (#3003), and for full scans that
+# read in pieces (#2748). Without those two and the fixed join order of a summary's dated messages, all eight
+# pins from before still match. The sort key for answers of LCM-X's own tools and the look at the store's own day are
+# taken out before the comparison. The four SQL pins changed once more for searches in Chinese, Japanese, Korean or emoji over
+# other chats: a hit counts as found only when its whole text holds every term, so ``grep-like-all`` and
+# ``grep-like-session`` read a row by its id. They were written anew when SQLite's own reads of the word index's settings
+# left the trace (#3280): with this trace, main at 2bec27a2d and the change gave the same fingerprints on one machine.
+# And for ``load-page`` and ``load-anchor`` alone: the page no longer searches the chat for a stored summary head.
 BASELINES = {
     ("off", "replay", "response"): "6c128982bb07518ba23ce8180c82459c901a2b127199985eb1b8bd3f8568063d",
-    ("off", "replay", "sql"): "91785dcc47f3296ef728eeaa3d3ce3b5b70c543ce423e5ad2757a3d2dbc2670a",
+    ("off", "replay", "sql"): "eaac2fa9914c9163fc124a4fed8ab52b9f0a6db6914fc9f3982d43029f205911",
     ("off", "live", "response"): "0d3c05408c04c81565171d9f918d92d91390fea156a38416c29425d7208c2d98",
-    ("off", "live", "sql"): "eef0f9d4da79fb695825961eb5daae0f20e1de0640c4820bf5e86823705129a5",
+    ("off", "live", "sql"): "70ceeddd9f7796602d82234826dd95af5e80271967d7ae2d4b8806877c293e2d",
     ("on", "replay", "response"): "cfc90e55353b4fe0097357b54bfbf02e325a50153406eb180154c24e8972a4f9",
-    ("on", "replay", "sql"): "0117e720366c83b1b2e7de49902c820184b58e4cabb95ad76392b9a2fee4d9c7",
+    ("on", "replay", "sql"): "0db3a66da871305b796a3893505265073847f33dd41d25ec29aba7c55d2f64aa",
     ("on", "live", "response"): "0d3c05408c04c81565171d9f918d92d91390fea156a38416c29425d7208c2d98",
-    ("on", "live", "sql"): "a2197ec254bcac7c2505ba314dd1a8b4a5b32a10df9cbf5e7e6dc7a2682037b9",
+    ("on", "live", "sql"): "38be5e00e490b03408e251837de75eff854d453da38ca216910d8c865f535743",
 }
 
 
@@ -233,7 +257,7 @@ def test_summary_publication_keeps_event_span_with_date_switch_off(tmp_path, mon
 def test_filter_helper_calls_are_explicit():
     expected = {
         "dag.py": 3, "recall_session.py": 1, "recent.py": 1, "retrieval_core.py": 1,
-        "store.py": 6, "tools.py": 2, "vector_store.py": 2,
+        "store.py": 6, "tools.py": 2, "vector_store.py": 3,
     }
     calls = {}
     for path in Path(store.__file__).parent.glob("*.py"):

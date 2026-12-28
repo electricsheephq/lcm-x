@@ -5,11 +5,18 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import textwrap
+from types import SimpleNamespace
 import xml.etree.ElementTree as ET
 
 import pytest
 
-from scripts.ci.check_tests_ran import changed_tests, check
+from scripts.ci import collect_test_shards
+from scripts.ci.check_tests_ran import changed_tests, check, check_shards
+
+ROOT = Path(__file__).resolve().parents[1]
+# The host suite finds its host through PYTHONPATH; keep it for the nested runs.
+PYTHONPATH = os.pathsep.join(filter(None, [str(ROOT), os.environ.get("PYTHONPATH")]))
 
 
 @pytest.fixture
@@ -324,7 +331,245 @@ def test_workflow_requires_every_report_without_changing_test_selection():
     assert '-q -m "not latency" -n 4 -o junit_family=xunit1' in workflow
     assert 'tests/test_embedding_privacy.py -q -m "not latency" -o junit_family=xunit1' in workflow
     assert "needs: [test, test-312, test-313, test-314, bench-test-root]" in workflow
-    assert "reports/test-{3.11,3.12,3.13,3.14}/shard-{1,2,3,4}/main.xml" in workflow
     assert "reports/test-{3.11,3.12,3.13,3.14}/privacy.xml" in workflow
-    assert "shard-{n}/collection.txt" in workflow
+    assert "--sharded reports/test-{3.11,3.12,3.13,3.14}\n" in workflow
+    assert 'cp "$PYTEST_SHARD_DIR/shard-${{ matrix.shard }}.txt" "$(dirname "$PYTEST_SHARD_FINGERPRINT")/tests.txt"' in workflow
     assert "if-no-files-found: error" in workflow
+
+
+def test_workflow_uses_one_shard_count_everywhere():
+    """A shard without a job, or a job without evidence, would leave tests unrun and still look green."""
+    workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml").read_text()
+    count = int(re.search(r"^ +PYTEST_SHARD_COUNT: (\d+)$", workflow, re.MULTILINE)[1])
+    numbers = [str(number) for number in range(1, count + 1)]
+    assert re.findall(r"^ +shard: \[(.*)\]$", workflow, re.MULTILINE) == [", ".join(numbers)] * 4
+    assert workflow.count(f"matrix.shard }}}}/{count})") == 4
+    assert f"reports/test-{{3.11,3.12,3.13,3.14}}/shard-{{{','.join(numbers)}}}/main.xml" in workflow
+
+
+@pytest.mark.parametrize("count", [None, 12])
+def test_collector_puts_every_test_into_exactly_one_shard(tmp_path, monkeypatch, count):
+    monkeypatch.setenv("PYTEST_SHARD_DIR", str(tmp_path / "shards"))
+    monkeypatch.setenv("PYTEST_SHARD_FINGERPRINT", str(tmp_path / "collection.txt"))
+    if count:
+        monkeypatch.setenv("PYTEST_SHARD_COUNT", str(count))
+    else:
+        monkeypatch.delenv("PYTEST_SHARD_COUNT", raising=False)
+    nodeids = [f"tests/test_{number:03}.py::test" for number in range(101)]
+    collect_test_shards.pytest_collection_finish(SimpleNamespace(items=[SimpleNamespace(nodeid=nodeid) for nodeid in nodeids]))
+    shards = sorted((tmp_path / "shards").iterdir())
+    assert len(shards) == (count or 4)
+    assert sorted(line for shard in shards for line in shard.read_text().splitlines()) == nodeids
+    assert (tmp_path / "collection.txt").read_text().startswith("101 ")
+
+
+OUTCOMES = """\
+import pytest
+
+@pytest.mark.parametrize("value", ["a/b.py::c", "[x]", "two words", "caf\u00e9", "line\\nbreak", "<&>"])
+def test_text(value): pass
+
+class TestGroup:
+    class TestInner:
+        def test_method(self): pass
+
+@pytest.mark.skip(reason="no")
+def test_skipped(): pass
+
+def test_skips_itself(): pytest.skip("no")
+
+@pytest.mark.xfail
+def test_expected_failure(): assert False
+
+@pytest.mark.xfail
+def test_unexpected_pass(): pass
+
+@pytest.fixture
+def broken_end():
+    yield
+    raise RuntimeError
+
+def test_two_reports(broken_end): assert False
+"""
+
+
+@pytest.fixture
+def sharded_run(tmp_path):
+    """Collect with the real collector and run the given shards the way ci.yml does."""
+    (tmp_path / "pytest.ini").write_text("[pytest]\n")
+    (tmp_path / "tests/part").mkdir(parents=True)
+    (tmp_path / "tests/part/test_outcomes.py").write_text(OUTCOMES, encoding="utf-8")
+    reports = tmp_path / "reports/test-3.12"
+
+    def run(count, jobs):
+        for number in jobs:
+            shard = reports / f"shard-{number}"
+            env = {**os.environ, "PYTHONPATH": PYTHONPATH, "PYTEST_SHARD_COUNT": str(count),
+                   "PYTEST_SHARD_DIR": str(tmp_path / "lists"), "PYTEST_SHARD_FINGERPRINT": str(shard / "collection.txt")}
+            command = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+            subprocess.run([*command, "tests", "--collect-only", "-p", "scripts.ci.collect_test_shards"],
+                           cwd=tmp_path, env=env, check=True, capture_output=True)
+            (shard / "tests.txt").write_bytes((tmp_path / f"lists/shard-{number}.txt").read_bytes())
+            subprocess.run([*command, f"@{shard / 'tests.txt'}", "-n", "2", "-o", "junit_family=xunit1",
+                            f"--junitxml={shard / 'main.xml'}"], cwd=tmp_path, env=env, capture_output=True)
+        return reports
+
+    return run
+
+
+def test_every_reported_outcome_counts_and_a_missing_test_does_not(sharded_run, capsys):
+    reports = sharded_run(2, [1, 2])
+    assert check_shards(reports) == []
+    assert "2 shards reported all 12 collected tests" in capsys.readouterr().out
+
+    for shard in sorted(reports.iterdir()):
+        report, listed = shard / "main.xml", (shard / "tests.txt").read_text().splitlines()
+        complete = report.read_bytes()
+        for nodeid in listed:
+            tree = ET.ElementTree(ET.fromstring(complete))
+            suite = tree.find(".//testsuite")
+            for case in suite.findall("testcase"):
+                if nodeid.endswith("::" + case.get("name")):
+                    suite.remove(case)
+            tree.write(report)
+            assert check_shards(reports) == [f"{shard}: 1 of {len(listed)} collected tests did not run: {nodeid}"]
+        report.write_bytes(complete)
+
+
+def test_a_shard_without_a_job_fails(sharded_run):
+    """Raising PYTEST_SHARD_COUNT alone leaves the last list without a job; every job that ran is green."""
+    errors = check_shards(sharded_run(3, [1, 2]))
+    assert len(errors) == 1
+    assert "do not cover the collection exactly once: 8 " in errors[0] and "instead of 12 " in errors[0]
+
+
+def test_cli_fails_on_a_shard_with_a_missing_test(sharded_run, tmp_path):
+    reports = sharded_run(2, [1, 2])
+    (tmp_path / ".github").mkdir()
+    (tmp_path / ".github/tests-ran-allowlist.txt").write_text("")
+    script = [sys.executable, str(ROOT / "scripts/ci/check_tests_ran.py"), "--junit",
+              *map(str, reports.glob("*/main.xml")), "--sharded", str(reports)]
+    env = {**os.environ, "GITHUB_EVENT_NAME": "push", "GITHUB_EVENT_PATH": "",
+           "GITHUB_STEP_SUMMARY": str(tmp_path / "summary.md")}
+    complete = subprocess.run(script, cwd=tmp_path, env=env, capture_output=True, text=True)
+    assert complete.returncode == 0, complete.stdout + complete.stderr
+
+    tree = ET.parse(reports / "shard-1/main.xml")
+    suite = tree.find(".//testsuite")
+    suite.remove(suite.find("testcase[@name='test_skipped']"))
+    tree.write(reports / "shard-1/main.xml")
+    result = subprocess.run(script, cwd=tmp_path, env=env, capture_output=True, text=True)
+    assert result.returncode == 1
+    assert "1 of 6 collected tests did not run" in (tmp_path / "summary.md").read_text()
+
+
+@pytest.mark.parametrize("damage", ["no shards", "no list", "no report", "other collection", "listed twice"])
+def test_incomplete_shard_evidence_fails(sharded_run, tmp_path, damage):
+    if damage == "no shards":
+        assert "different test lists: []" in check_shards(tmp_path / "missing")[0]
+        return
+    reports = sharded_run(2, [1, 2])
+    shard = reports / "shard-1"
+    if damage == "no list":
+        (shard / "tests.txt").unlink()
+    elif damage == "no report":
+        (shard / "main.xml").unlink()
+    elif damage == "other collection":
+        (shard / "collection.txt").write_text("11 other\n")
+    else:
+        listed = (shard / "tests.txt").read_text().splitlines()
+        (shard / "tests.txt").write_text("\n".join([listed[0], *listed[:-1]]) + "\n")
+    message = {"no list": "missing or malformed shard evidence", "no report": "missing or malformed shard evidence",
+               "other collection": "collected different test lists", "listed twice": "exactly once: 12 "}[damage]
+    errors = check_shards(reports)
+    assert len(errors) == 1 and message in errors[0]
+
+
+def nightly_step(name, cwd, **env):
+    """Run one step of invariants-nightly.yml with the workflow's own script and shell."""
+    workflow = (ROOT / ".github/workflows/invariants-nightly.yml").read_text()
+    step = workflow.split(f"      - name: {name}\n")[1]
+    script = re.search(r"^        run: \|\n((?:          .*\n|\n)+)", step, re.MULTILINE)[1]
+    temp = cwd / "runner-temp" if cwd != ROOT else Path(env.pop("temp"))
+    temp.mkdir(exist_ok=True)
+    result = subprocess.run(
+        ["bash", "-e", "-c", textwrap.dedent(script)], cwd=cwd, capture_output=True, text=True,
+        env={**os.environ, "PATH": f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}",
+             "PYTHONPATH": PYTHONPATH, "PYTEST_ADDOPTS": "-p no:cacheprovider " + env.pop("addopts", ""),
+             "RUNNER_TEMP": str(temp), "GITHUB_OUTPUT": str(temp / "output"),
+             "GITHUB_STEP_SUMMARY": str(temp / "summary"), **env},
+    )
+    log = temp / "invariants-pytest.log"
+    return result, log.read_text() if log.exists() else "", temp
+
+
+def planned_shards(cwd, **env):
+    result, _, temp = nightly_step("Collect shards", cwd, **env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    return json.loads((temp / "output").read_text().removeprefix("shards="))
+
+
+def test_nightly_runs_every_reclassify_scenario_in_exactly_one_shard(tmp_path):
+    path = "tests/invariants/test_2293_reclassify_class.py"
+    shards = [shard for shard in planned_shards(ROOT, temp=str(tmp_path)) if shard.startswith(path)]
+    collected = [line for line in (tmp_path / "collect.txt").read_text().splitlines() if line.startswith(path)]
+    assert len(shards) > 1 and len(collected) > 80
+    ran = []
+    for shard in shards:
+        result, log, _ = nightly_step("Run nightly invariants", ROOT, temp=str(tmp_path), SHARD=shard,
+                                      addopts="--collect-only")
+        assert result.returncode == 0, result.stdout + result.stderr
+        nodeids = [line for line in log.splitlines() if line.startswith(path)]
+        assert nodeids
+        ran += nodeids
+    assert sorted(ran) == sorted(collected)
+
+
+@pytest.fixture
+def nightly_tree(tmp_path):
+    (tmp_path / "pytest.ini").write_text("[pytest]\n")
+    folder = tmp_path / "tests/invariants"
+    folder.mkdir(parents=True)
+
+    def write(name, tests):
+        (folder / name).write_text(
+            f"import pytest\n@pytest.mark.parametrize('n', range({tests}))\ndef test_n(n): pass\n")
+
+    write("test_80.py", 80)
+    return tmp_path, folder, write
+
+
+def test_nightly_splits_a_file_once_it_has_grown(nightly_tree):
+    root, folder, write = nightly_tree
+    (folder / "test_machine.py").write_text("class TestOne:\n    def test(self): pass\nclass TestTwo(TestOne): pass\n")
+    write("test_81.py", 81)
+    write("test_999.py", 999)
+    names = {path: f"tests/invariants/{path}" for path in ("test_80.py", "test_81.py", "test_999.py", "test_machine.py")}
+    assert planned_shards(root) == [
+        names["test_80.py"], *(f"{names['test_81.py']} {part}/2" for part in (1, 2)),
+        *(f"{names['test_999.py']} {part}/4" for part in (1, 2, 3, 4)),
+        *(f"{names['test_machine.py']}::{name}" for name in ("TestOne", "TestTwo"))]
+    for shard, passed in ((names["test_80.py"], 80), (f"{names['test_81.py']} 1/2", 41),
+                          (f"{names['test_81.py']} 2/2", 40), (f"{names['test_machine.py']}::TestTwo", 1)):
+        result, log, _ = nightly_step("Run nightly invariants", root, SHARD=shard)
+        assert result.returncode == 0 and re.search(rf"^{passed} passed", log, re.MULTILINE), log + result.stderr
+
+
+def test_nightly_shard_that_fails_or_collects_nothing_is_red(nightly_tree):
+    root, folder, write = nightly_tree
+    (folder / "test_empty.py").write_text("")
+    (folder / "test_red.py").write_text("def test(): assert False\n")
+    write("test_two.py", 2)
+    for shard in ("test_empty.py", "test_empty.py 1/2", "test_gone.py", "test_two.py 1/3", "test_two.py 3/2", "test_red.py"):
+        result, log, _ = nightly_step("Run nightly invariants", root, SHARD=f"tests/invariants/{shard}")
+        assert result.returncode != 0, (shard, log)
+
+
+def test_nightly_plan_fails_without_tests_and_above_the_matrix_limit(nightly_tree):
+    root, folder, _ = nightly_tree
+    (folder / "test_80.py").write_text("\n".join(f"class Test{n}:\n    def test(self): pass" for n in range(257)))
+    result, _, _ = nightly_step("Collect shards", root)
+    assert result.returncode != 0 and "257 shards" in result.stderr
+    (folder / "test_80.py").write_text("")
+    result, _, _ = nightly_step("Collect shards", root)
+    assert result.returncode != 0

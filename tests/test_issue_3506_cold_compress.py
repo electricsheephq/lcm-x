@@ -292,8 +292,9 @@ def test_unaffected_compress_paths_and_cold_repair_answer(make):
     never_bound = make()
     unchanged_route = force(never_bound, copy.deepcopy(view))
     assert not never_bound._session_id
-    assert never_bound._last_compression_status == "sanitized"
-    assert not unchanged_route[0]["content"].startswith("[Recent Summary ")
+    # Without a session the old summary row leaves, as before. #4009: the first answer behind it stays.
+    assert never_bound._last_compression_status == "noop"
+    assert [row["content"] for row in unchanged_route] == [row["content"] for row in view[1:]]
     bind_cold(live, "unused")
     assert live._session_id == SESSION
     assert_summary(force(live, view))

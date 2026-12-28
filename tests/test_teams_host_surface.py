@@ -45,6 +45,9 @@ ACCESSORS = {
     "rotate_backup_path",
     # Legacy-name migration notice derived from the host config (#471).
     "identity_migration",
+    # #3280: the zone whose days the tool descriptions name. Before the store is open it reads one note of it,
+    # read-only, and no row of a chat.
+    "tool_calendar",
 }
 
 # Model-reachable, but only from a slash command that gates before reaching
@@ -96,6 +99,9 @@ HOST_ONLY = {
     # #597: turn-end notification clears only this engine's in-memory progress
     # refusal hold; it reads no store and grants no access.
     "note_turn_complete",
+    # #3448: turn-start notification clears only this engine's in-memory count
+    # of compactions over the threshold; it reads no store and grants no access.
+    "note_turn_started",
     # #1623: the host owns this object; ingest uses only its existing bound
     # context under a lease. No binding from metadata or model-facing caller.
     "on_turn_complete",

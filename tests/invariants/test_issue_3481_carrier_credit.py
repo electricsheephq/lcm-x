@@ -9,8 +9,10 @@ from tests.test_issue_3481_carrier_credit import _isolated as _isolated
 from tests.test_issue_3481_carrier_credit import advances as advances
 from tests.test_issue_3481_carrier_credit import make_engine as make_engine
 from tests.test_issue_3481_carrier_credit import provider as provider
+from tests.old_joined_row import old_joined_rows  # noqa: F401  (a fixture, asked for by name)
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 @pytest.mark.parametrize("prepared", [True, False], ids=["promoted", "foreground"])
 @pytest.mark.parametrize("depth", [0, 37_000], ids=["no-depth", "depth"])
 def test_carrier_first_sweep_estimate_matches_output(make_engine, monkeypatch, record_property, prepared, depth):
@@ -39,6 +41,7 @@ def test_carrier_first_sweep_estimate_matches_output(make_engine, monkeypatch, r
     assert abs(estimate - recount) <= RENDERING_TOLERANCE, (estimate, recount)
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 def test_carrier_first_depth_estimate_with_preparation_off(make_engine, monkeypatch, record_property):
     depth = 37_000
     engine = make_engine(depth=depth, background_leaf_prep_enabled=False)
@@ -66,6 +69,7 @@ def test_carrier_first_depth_estimate_with_preparation_off(make_engine, monkeypa
     assert abs(estimate - recount) <= RENDERING_TOLERANCE, (estimate, recount)
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 def test_carrier_first_sweep_decisions_at_defaults(make_engine, advances):
     engine = make_engine(background_leaf_prep_enabled=False)
     config = engine._config

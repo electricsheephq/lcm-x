@@ -91,6 +91,7 @@ def test_recall_option_parsing(cli, option, expected):
     "recall_delivery_order=invalid", "recall_arm_weights=fts=bad", "recall_scan_rows=",
     "recall_later_statements", "recall_query_timeout_s=bad",
     "recall_query_timeout_s=nan", "recall_scan_budget_s=inf", "recall_delivery_unit=session",
+    "recall_guidance=look",
 ])
 def test_recall_option_refused_before_stores_or_backends(cli, option):
     args = cli.args("answer", "--recall-option", option)

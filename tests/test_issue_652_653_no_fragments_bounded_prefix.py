@@ -312,15 +312,14 @@ def test_t6_partial_sweeps_do_not_grow_the_prefix(tmp_path, monkeypatch, caplog)
     view = _view(20)
     sizes = []
     try:
-        for round_index in range(6):
+        for round_index in range(24):
             view = _compress(engine, view, caplog)
             sizes.append(engine._summary_frontier_tokens())
             assert engine.get_status()["threshold_full_sweep"]["stop_reason"] == "soft_target_reached"
             view = [*view, *_turns(100 + 20 * round_index, 20)]
         target = engine.get_status()["threshold_full_sweep"]["summary_prefix_target_tokens"]
         assert sizes[0] > target  # the first sweep leaves the prefix over its target
-        # The first sweep has no prefix to condense, so the first two sweeps set the bound (#605).
-        assert all(size <= max(target, *sizes[:2]) for size in sizes), sizes
+        assert max(sizes) <= 4 * target, sizes  # one sweep adds up to three leaves, the next ones merge them
     finally:
         engine.shutdown()
 

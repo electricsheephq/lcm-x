@@ -118,7 +118,7 @@ class Child(Agent):
 
 
 @pytest.mark.parametrize("markers,reason", [
-    ({"enabled_toolsets": ["memory", "skills"]}, "toolsets_memory_only"),
+    ({"_memory_write_context": "background_review"}, "background_review"),
     ({"_memory_write_origin": "background_review"}, "background_review"),
 ])
 def test_auxiliary_bind_and_skipped_ingest(engines, caplog, markers, reason):
@@ -254,7 +254,7 @@ def test_resident_engine_conflict_skip_deduplicates_by_engine_and_session(host, 
 
 
 class BadDiagnosticAgent:
-    enabled_toolsets = ["memory", "skills"]
+    _memory_write_origin = "background_review"
 
     @property
     def _parent_session_id(self):
@@ -265,7 +265,7 @@ def test_auxiliary_logging_input_failure_does_not_break_bind(engines, caplog, mo
     engine = engines()
     engine.on_session_start("parent", platform="desktop")
     monkeypatch.setattr(engine, "_delegate_child_agent", lambda sid: BadDiagnosticAgent())
-    child = Child("bad-bind", enabled_toolsets=["memory", "skills"])
+    child = Child("bad-bind", _memory_write_origin="background_review")
     child.start(engine)
     child.ingest(engine)
     assert engine._session_id == "parent"
@@ -395,7 +395,7 @@ def test_each_delegate_link_rejection_logs_skip(engines, caplog, monkeypatch, sh
     parent = "blocked-parent" if shape == "filtered_parent" else "" if shape == "no_parent" else (
         session if shape == "self_parent" else "parent")
     if shape == "auxiliary":
-        monkeypatch.setattr(engine, "_delegate_child_agent", lambda sid: Child(sid, enabled_toolsets=["memory"]))
+        monkeypatch.setattr(engine, "_delegate_child_agent", lambda sid: Child(sid, _memory_write_origin="background_review"))
     elif shape == "remembered":
         key = engine._delegate_child_key(session)
         monkeypatch.setattr(auxiliary_module, "_DELEGATE_AUXILIARY_IDS", {key})
@@ -493,7 +493,7 @@ def test_diagnostics_log_outside_auxiliary_lock(engines, caplog, monkeypatch):
 
 
 @pytest.mark.parametrize("reason,skipped", [("frame_marker", False), ("subagent_start", False),
-                                            ("toolsets_memory_only", True)])
+                                            ("background_review", True)])
 def test_bypassed_delegate_child_ingest_is_not_logged_as_skipped(engines, caplog, monkeypatch, reason, skipped):
     # A delegated child under a stateless thread context is stored by its own path, which logs its own outcome.
     engine = engines()

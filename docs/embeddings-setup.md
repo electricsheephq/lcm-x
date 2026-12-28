@@ -61,7 +61,6 @@ export LCM_EMBEDDINGS_ENABLED=true
 export LCM_EMBEDDING_PROVIDER=voyage
 export LCM_EMBEDDING_MODEL=voyage-4-lite   # or voyage-4 / voyage-4-large
 export VOYAGE_API_KEY=...
-export LCM_ENABLE_SLASH_COMMAND=1   # optional, for /lcm status and /lcm doctor
 ```
 
 On the next session bind, the background worker registers the configured setup
@@ -96,29 +95,68 @@ worker slots).
 external service. The host installs its Python package through the stable companion plugin.
 
 ```bash
-# Use the full source commit SHA of your installed LCM-X core.
-LCM_X_REF=<LCM-X-40-character-SHA>
-hermes plugins install electricsheephq/lcm-x/companions/hermes-lcm-x-local-embeddings --ref "$LCM_X_REF"
-# Accept the host's dependency consent, enable the companion if needed, then restart Hermes.
-# No LCM_* settings or manual warmup are required for the local default.
-/lcm doctor
+hermes plugins install electricsheephq/lcm-x/companions/hermes-lcm-x-local-embeddings --ref 5f3848c49456db48bdbf11ed42cace5d9d9823cf --enable
 ```
+
+For a named profile, write `hermes -p` and its name. Accept the host's question about the Python package (about
+40 to 55 MB to download), then restart Hermes. The model (67 MB) follows by itself. No `LCM_*` setting is needed. To
+check, have the agent call `lcm_doctor`, or type `/lcm doctor` in Hermes' terminal or
+desktop app.
+
+If your agent or a script runs the command, Hermes can't ask. It then installs the plugin but leaves it switched off,
+and says so. Run this as well, for the same profile (`hermes -p` and its name, if it is a named one), then restart
+Hermes:
+
+```bash
+hermes plugins enable hermes-lcm-x-local-embeddings
+```
+
+The commit is fixed: this folder rarely changes, so the same command fits every LCM-X release that names it. While
+the package is missing, `lcm_doctor` prints the command for your profile. The agent's first `lcm_recall` answer
+in a store carries it too, so that the agent can tell you once; not after a search written mostly in non-Latin letters
+(unless you named another model), and not on a machine with 2 or fewer processors, where search by meaning needs an explicit opt-in first.
+
+The model understands English only. In our test with 30 questions in other words than the message, search by meaning
+found 18 in English, 7 in Thai, and 0 to 2 in German, French, Spanish, Portuguese, Russian, Arabic, Chinese, Japanese
+and Korean.
+
+An existing history is worked through in the background after the first restart. On a small machine (2 virtual
+processors) that ran at 1 to 2.3 messages a second and used about half of one processor, so 100,000 messages would take
+roughly 12 to 27 hours. The newest messages come first, and `lcm_recall` finds them by meaning as soon as a pass has
+noted how far the finished part reaches; word search finds the others meanwhile. While more than 200 messages are missing, each answer begins with how far
+the index has got:
+`"indexed": "search by meaning covers 12,400 of 50,000 messages so far"`.
 
 Model preparation runs the warmup path automatically in the background; it may
 download an uncached model there, never during a query or on the turn path.
 Catch-up then embeds existing history in bounded background batches. An offline
 cold start uses full text, with bounded preparation retries; preparation can
-complete after connectivity returns. A missing/disabled companion, an uncached
-or loading model, and an incomplete index all keep `lcm_recall` on full text,
-including summaries-only requests, with `degraded=true`, a precise reason and
-actual coverage. Full-text coverage of `none` is not a successful fallback.
-`/lcm doctor` reports preparing, unavailable (with the remedy), or model ready
+complete after connectivity returns. A missing/disabled companion and an uncached
+or loading model keep `lcm_recall` on full text, with `degraded=true`, a precise
+reason and actual coverage. An incomplete index is used together with full text,
+also with `degraded=true` and the reason; only a summaries-only request keeps to
+full text until the index of the summaries is complete. Three other cases keep a question
+on full text during the build: `LCM_EMBED_CONTENT_POLICY=full`, which proves no finished part; a
+question for which counting the finished part fails or takes too long; and a vector that somebody
+deleted, until an indexing pass has checked the finished part anew. Full-text coverage of `none` is not a successful fallback.
+`lcm_doctor` reports preparing, unavailable (with the remedy), or model ready
 with separate summary coverage and chunk coverage/backlog. Model ready does not
 mean index ready. Manual `/lcm embed warmup` and `/lcm embed backfill --apply`
-remain operator tools, rather than prerequisites for the default local path.
+remain operator tools, rather than prerequisites for the default local path. All `/lcm embed` commands
+on this page are locked until you set `LCM_ENABLE_SLASH_COMMAND=1` and restart Hermes.
+That unlocks every `/lcm` command, with full answers, for everybody who may type commands to the agent.
 An existing cloud profile stays held when returning to the local default. Doctor
 names its provider: restore that provider's settings with `LCM_EMBEDDINGS_ENABLED=true`,
 or switch to the local model with `/lcm embed warmup`. Existing vectors stay intact.
+
+To use another local model, set `LCM_EMBEDDING_PROVIDER=fastembed` and `LCM_EMBEDDING_MODEL`, then restart. The worker
+prepares the model, registers it and indexes the store again in the background. Until that is complete, `lcm_recall`
+finds the messages not yet done by their words only; `lcm_status` (`embeddings.local_index`) and, in Hermes' terminal or desktop app,
+`/lcm status` (`embedding_local_index`) show how many are done, without numbers when counting would take too long. The former model's vectors are kept: going back computes only what is new. To go back to the
+shipped model, name it (`BAAI/bge-small-en-v1.5`): a process that names no model never replaces the store's,
+and `lcm_doctor` then names the settings that use it. A model
+that cannot be loaded changes nothing in the store. If two processes on one store name different models, the one that
+started later wins, and `lcm_recall` in the other finds messages by their words only until its restart.
 Queries use the model's query-specific encoding (distinct from document encoding) so query/passage asymmetry is
 preserved. When `LCM_EMBEDDINGS_ENABLED=false`, `warmup` is inert: it does not resolve a provider,
 download a model, create embedding tables, or create the configured database.
@@ -158,16 +196,12 @@ and `work` for padded `Work`). Printed
 retry/enable commands retain that root and profile. A separate older copy prevents
 automatic core enablement until the printed migration is completed. Optional
 companion failure preserves successful core installation and full-text recall;
-for a non-Git archive, replace the retry's SHA placeholder with the core's published
-full commit SHA. Context-engine selection remains manual.
+for a non-Git archive, it prints the command with the fixed commit above. Context-engine selection remains manual.
 A profile-shaped `HERMES_HOME=<root>/profiles/<name>` selects that profile; a conflicting `HERMES_PROFILE` is refused before links.
 The installer never links the companion or runs pip. The qualified host
 pins require a repository subdirectory identifier rather than a local directory;
-`--ref` pins it to the installer's checkout commit. Native-route core users run
-the same companion command with their core's full source SHA. For a catalog payload,
-the installed revision is a dist commit: find the source SHA in that commit's
-`payload: <tag> <source-sha>` message or `payload-manifest.json` (`source_sha`), also
-attached to the source release. See [catalog provenance](operations/catalog-payload.md#verify-provenance).
+`--ref` pins it to the installer's checkout commit. Everybody else, catalog users included, runs the companion
+command above as printed.
 
 On hosts with the shared plugin manager, the native install owns the questions.
 Noninteractive installation or a decline leaves the companion installed but
@@ -178,16 +212,16 @@ later, run the host's printed command:
 HERMES_HOME=<root> hermes -p <profile> plugins enable hermes-lcm-x-local-embeddings
 ```
 
-The CI host pins for dependency qualification are Hermes v1.0.3, v1.0.5, v1.0.7, v1.0.8
+The CI host pins for dependency qualification are Hermes v1.0.3, v1.0.5, v1.0.7, v1.0.8, v1.1.0
 and the pinned upstream main. All have the shared plugin manager, so the
 questions and the printed command above apply to each. An older Hermes with
 the legacy dependency installer (for LCM-X v0.32.x, the last release line that
 supports it) asks no separate dependency-consent question on enable, and its first session may need a restart before fastembed
-becomes available. Restart Hermes after enable, then run `/lcm doctor` to check
+becomes available. Restart Hermes after enable, then have the agent call `lcm_doctor` to check
 provider health. Use the root and profile
 printed by the installer (`default` for the root profile); a profile-shaped home
 is normalized to its root and profile. Doctor names the same enable command when
-the companion is disabled. No model download is part of companion installation;
+the companion is disabled, and the install command when it is missing. No model download is part of companion installation;
 local model preparation and catch-up start automatically in the running plugin.
 
 The companion is a normal host-managed plugin: use host verbs to enable, disable
@@ -195,10 +229,10 @@ or uninstall it. A pinned install does not move with `hermes plugins update`.
 To deliberately replace an existing host-managed companion, use:
 
 ```bash
-hermes plugins install electricsheephq/lcm-x/companions/hermes-lcm-x-local-embeddings --force --ref "$LCM_X_REF"
+hermes plugins install electricsheephq/lcm-x/companions/hermes-lcm-x-local-embeddings --force --ref 5f3848c49456db48bdbf11ed42cace5d9d9823cf --enable
 ```
 
-The installer prints this command instead of forcing replacement. These host
+The installer prints this command, with the commit of its own checkout, instead of forcing replacement. These host
 pins reject external symlinks before processing `--force`. If an earlier install
 linked the companion, move only that link aside by hand, preserve its target,
 then run the original install command without `--force`. The installer preserves
@@ -232,7 +266,7 @@ these checkouts when the tool closure is absent. Recheck the import, then restar
 Hermes and retry ACP. A later generation sync can drop a manual install again.
 
 If fastembed is missing after an update, install or enable the companion, restart
-Hermes and run `/lcm doctor`; background preparation and catch-up fill the gap. The
+Hermes and have the agent call `lcm_doctor`; background preparation and catch-up fill the gap. The
 store and existing vectors are preserved while recall degrades to full text.
 As a last resort on an unmanaged host, `pip install -r requirements-semantic.txt`
 installs into its active environment; manual installs can be dropped on update.
@@ -248,6 +282,7 @@ export LCM_EMBEDDING_PROVIDER=ollama
 export LCM_EMBEDDING_MODEL=nomic-embed-text
 export LCM_EMBEDDING_QUERY_PREFIX="search_query: "
 export LCM_EMBEDDING_DOCUMENT_PREFIX="search_document: "
+export LCM_ENABLE_SLASH_COMMAND=1   # unlocks every /lcm command, for everybody who may type commands
 # LCM_OLLAMA_BASE_URL defaults to http://127.0.0.1:11434
 /lcm embed warmup && /lcm embed backfill --apply
 ```
@@ -339,7 +374,7 @@ this provider reactivates existing vectors without re-backfilling.
 Semantic and hybrid requests use one absolute deadline beginning at `lcm_grep` entry. It includes
 provider resolution, query embedding, optional NumPy import, bounded KNN, result hydration, any FTS
 fallback, both hybrid arms, and fusion. A semantic failure can degrade to full-text with
-`degraded_to_fts`; the fallback uses separate read-only SQLite connections with progress
+`degraded_to_fts`; a session without any summary yet gives full-text hits with a `note` instead. The fallback uses separate read-only SQLite connections with progress
 interruption. If hybrid already computed FTS results before its semantic arm times out, it may
 return that existing payload without starting new I/O. If no usable result exists when time runs
 out, the request returns an explicit `timeout` error and starts no later fallback/arm. Provider
@@ -358,8 +393,9 @@ therefore reports bounded coverage rather than claiming universal pre-bound sour
 With embeddings enabled and a registered profile (automatic for FastEmbed and
 configured cloud providers, or explicit `/lcm embed warmup` for other providers), LCM-X
 embeds new content in the background: after each leaf summary is published (condensed summaries
-are not embedding targets, as with `/lcm embed backfill`), and
-once when a session binds. Each pass handles at most one backfill batch per corpus, runs off the
+are not embedding targets, as with `/lcm embed backfill`),
+once when a session binds, and with FastEmbed or cloud catch-up also after a turn that stored new
+messages. Each pass handles at most one backfill batch per corpus, runs off the
 turn path, and uses the same lease, privacy policy, operation budget and provider timeout as
 `/lcm embed backfill`. If a manual backfill or another process holds the lease, the pass skips;
 the next pass picks up whatever is still unembedded. A manual backfill started while a pass runs
@@ -373,6 +409,11 @@ is refused until the pass ends, as with two manual runs.
   chunk indexing, with one summary pass per trigger after warmup. Remote Ollama chunk embedding
   stays operator-initiated. Manual cloud chunk backfill requires `--confirm-raw-text`
   for each invocation.
+- **FastEmbed** also works on a turn's new messages right after the turn, in the background; the turn does not wait.
+  So another open chat can find them by meaning a moment later, not only after the next session start or compaction.
+  This needs a loaded model and `LCM_EMBEDDING_AUTO_CATCHUP_ENABLED=true` (the default). It is left out where recall
+  does not search by meaning either: with two CPUs or fewer at default settings. While a pass still has rows left,
+  recall finds just those by their words only.
 - **Cloud catch-up** also starts when a turn stores new messages and continues in bounded passes on the
   embedding worker. Passes prioritize new messages before scanning older history. Catch-up
   stops after a whole-run error or repeated lack of progress. If a pass sends a request,
@@ -396,7 +437,10 @@ still have ahead of them, counted over at most 2,000 messages and shown as `N+` 
 passes skipped inside the embedded range is not counted, and a dry run of
 `/lcm embed backfill --corpus chunks` gives the exact total), the time and outcome
 of the last incremental pass (`embedding_incremental_last_pass`) and the process's skipped-pass
-count (`embedding_incremental_failures`). `/lcm embed backfill --apply` is still the way to embed
+count (`embedding_incremental_failures`). While automatic passes hold chunks after a rejected request,
+`embedding_held_chunks` adds how many, when the first is tried again, and the manual command that skips
+the wait. The holds live in the memory of the process that runs the passes: a status read from another
+process, or after a restart, does not show them. `/lcm embed backfill --apply` is still the way to embed
 an existing history in one go. When the regular backlog drains or stops making progress,
 active cloud catch-up retries uncertain rows in successive bounded passes while each
 retry pass writes vectors. A retry pass that writes none delays automatic uncertain retries

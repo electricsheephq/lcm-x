@@ -17,7 +17,7 @@ from .externalize import (
     load_externalized_payload,
 )
 from .lifecycle_state import LifecyclePublicationConflictError
-from .message_content import canonical_value, normalize_content_value
+from .message_content import canonical_value, normalize_content_value, only_repaired
 from .store import _normalize_observed_at
 from .summary_prefix import is_cover_note
 
@@ -164,7 +164,7 @@ def status_lines(engine):
             if _belongs(reset, session, conversation):
                 history = ", ".join(item["state"] for item in reset.get("history", []))
                 lines.append(f"stuck-window reset: {reset['state']}" + (f"; previous: {history}" if history else ""))
-            # A pass with nothing to compact also ends in this refusal. Only a waiting backlog is stuck.
+            # Up to v0.34 a pass with nothing to compact ended in this refusal too. Only a waiting backlog is stuck.
             if (_belongs(candidate, session, conversation) and candidate["streak"] >= 1
                     and candidate.get("backlog_tokens") != 0
                     and candidate["frontier"] == engine._store_complete_frontier()):
@@ -415,7 +415,7 @@ class ResetPass:
         store = engine._bound_store_unopened()
         if store is None or not session or not conversation:
             return None
-        raw_rows = {id(clean): raw for raw, clean in host_pairs}
+        raw_rows = {id(clean): raw for raw, clean in host_pairs if only_repaired(raw, clean)}
         host = [raw_rows.get(id(row), row) for row in messages] if raw_rows else messages
         return cls(engine, session, conversation, store, view, host, entry or {})
 

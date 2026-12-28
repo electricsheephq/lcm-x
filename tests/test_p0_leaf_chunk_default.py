@@ -58,6 +58,9 @@ def test_p0_threshold_sweep_compacts_less_than_one_default_chunk(threshold_sweep
 def test_p0_sweep_prefix_target_capped_by_threshold(threshold_sweep):
     engine, messages = threshold_sweep
     assert engine._config.summary_prefix_target_tokens == 0
+    # Messages alone reach the threshold: what they don't explain would count as a fixed load and lower the target (#2854).
+    longer = engine.threshold_tokens // count_messages_tokens(messages) + 1
+    messages = [{**message, "content": message["content"] * longer} for message in messages]
     engine.compress(messages, current_tokens=max(engine.threshold_tokens, count_messages_tokens(messages)))
     telemetry = engine.get_status()["threshold_full_sweep"]
     assert engine._config.leaf_chunk_tokens == 24_000

@@ -181,7 +181,8 @@
     "rollup_paged_read_enabled": false,
     "rollup_from_first_level": false,
     "local_days": false,
-    "cover_notes_enabled": false
+    "cover_notes_enabled": false,
+    "survival_fit_notice": "chat"
   },
   "version": 1
 }

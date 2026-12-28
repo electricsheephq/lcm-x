@@ -93,14 +93,21 @@ def test_probe_imports_the_selected_host_before_editable_install(tmp_path, monke
     assert rec["phases"] == ["A"]
 
 
-def test_a_viewer_only_host_starts_no_separate_process(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("file", "text"), [
+    ("acp_adapter/server.py", "def make():\n    return GatewayACPAgent()"),
+    ("acp_adapter/entry.py", "async def serve():\n    agent = GatewayACPAgent()"),  # from v1.1.0, which has no server.py
+])
+def test_a_viewer_only_host_starts_no_separate_process(tmp_path, monkeypatch, file, text):
     src = tmp_path / "host"
     monkeypatch.setattr(process_cell, "ProcessCell", lambda *a, **k: pytest.fail("the cell started a host"))
     host_file(src, "acp_adapter/server.py", "class HermesACPAgent:\n    pass")
     assert process_cell.viewer_only(str(src)) is None
-    host_file(src, "acp_adapter/server.py", "def make():\n    return GatewayACPAgent()")
+    host_file(src, "acp_adapter/entry.py", "async def serve():\n    agent = HermesACPAgent()")
+    assert process_cell.viewer_only(str(src)) is None
+    (src / file).unlink(missing_ok=True)
+    host_file(src, file, text)
     rec = process_cell.run_cell_process(
         cells.select("baseline/in-place/acp")[0], "fixture", {"src": str(src), "sha": "host", "python": "python"},
         {"sha": "plugin", "ref": "HEAD", "dir": "plugin", "tree": str(tmp_path), "engine": "lcm", "enabled": "lcm"},
         tmp_path / "out", 5, False, identity={"ok": True}, scratch_root=tmp_path)
-    assert rec["verdict"] == "UNSUPPORTED" and "acp_adapter/server.py:2" in rec["reason"]
+    assert rec["verdict"] == "UNSUPPORTED" and f"{file}:2" in rec["reason"]

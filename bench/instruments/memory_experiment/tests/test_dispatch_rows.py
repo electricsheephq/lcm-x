@@ -41,12 +41,13 @@ def still_hermetic(tmp_path):
 def test_provider_shapes(built, tmp_path, places, monkeypatch, mode, kind):
     monkeypatch.setattr(claude_route, "STOP_GRACE", (0.1, 0.1))
     rule = {"mode": mode, "steps": []}
+    seconds = 6 if mode == "retry_timeout" else 60  # only that one waits for its end; starting the program alone may take 2 s
     def call():
         if kind == "reader":
-            return session_of(tmp_path, places, built, [rule], seconds=2)[0]
+            return session_of(tmp_path, places, built, [rule], seconds=seconds)[0]
         judge = claude_route.ClaudeJudge(login(fake(tmp_path, judge_rules=[rule]), places))
         mark = judge.mark({"question": "q", "expected": "e", "stale": "", "reply": "r",
-                           "marks": list(marks.MARKS)}, seconds=2)
+                           "marks": list(marks.MARKS)}, seconds=seconds)
         return mark, judge.last
     if mode == "provider":  # an error result that names no cause: the session's failure (II, unknown)
         if kind == "reader":
@@ -949,7 +950,7 @@ def test_a_set_up_checks_group_is_proven_gone_on_every_way_out(tmp_path, monkeyp
             sender.start()
         try:
             output = claude_route._polled([str(program)], {"PATH": "/usr/bin:/bin"}, str(tmp_path),
-                                          seconds=1.0 if way == "timeout" else 60)
+                                          seconds=5.0 if way == "timeout" else 60)
         except BaseException as error:  # noqa: BLE001 - the interrupt's end or the time limit, looked at below
             caught = error
     if sender.ident is not None:
@@ -990,8 +991,8 @@ def test_a_set_up_check_that_never_stops_writing_ends_at_its_limit(tmp_path):
     program.chmod(0o755)
     begun = time.monotonic()
     with pytest.raises(subprocess.TimeoutExpired):
-        claude_route._polled([str(program)], {"PATH": "/usr/bin:/bin"}, str(tmp_path), seconds=0.5)
-    assert time.monotonic() - begun < 10
+        claude_route._polled([str(program)], {"PATH": "/usr/bin:/bin"}, str(tmp_path), seconds=3)
+    assert time.monotonic() - begun < 20
     pid = int(descendant.read_text())
     for _ in range(250):
         try:
@@ -1115,10 +1116,10 @@ def test_a_set_up_check_is_timed_by_its_waits_not_by_its_reads(tmp_path):
     import sys
     import time
 
-    program = "import time\nfor i in range(40):\n    print(i, flush=True)\n    time.sleep(0.01)\n"
+    program = "import time\nfor i in range(160):\n    print(i, flush=True)\n    time.sleep(0.01)\n"
     output = claude_route._polled([sys.executable, "-c", program], {"PATH": "/usr/bin:/bin"}, str(tmp_path),
-                                  seconds=1.5)
-    assert output.split() == [str(i) for i in range(40)]
+                                  seconds=6)
+    assert output.split() == [str(i) for i in range(160)]
     begun = time.monotonic()
     with pytest.raises(subprocess.TimeoutExpired):
         claude_route._polled(["/bin/sleep", "30"], {"PATH": "/usr/bin:/bin"}, str(tmp_path), seconds=0.5)
@@ -2748,12 +2749,12 @@ def test_no_prompt_is_written_after_a_rejected_proof(tmp_path):
 
     class Held(str):  # the writer reaches its prompt only once the proof was rejected and the stop decided
         def encode(self, *args):
-            assert child.stopping.wait(5)
+            assert child.stopping.wait(30)
             return super().encode(*args)
 
     child.start(Held("generated prompt"), lambda event, c: claude_route.first_message(state, event, c, tools=[],
                                                                                       servers=[]))
-    child.wait(time.monotonic() + 30)
+    child.wait(time.monotonic() + 60)
     assert state["proof"] and [e.get("got") for e in child.events if e.get("type") == "receipt"] in ([], [""])
 
 

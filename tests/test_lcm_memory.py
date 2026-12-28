@@ -10,6 +10,7 @@ from hermes_lcm import tools
 from hermes_lcm.assertion_store import AssertionCandidate
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
+from hermes_lcm.store import _own_answer_sql
 
 BASE = Path(__file__).with_name('fixtures') / 'e1a_default_bytes.json'
 
@@ -487,7 +488,7 @@ def _n2_base_store():
 
 
 def _n2_stages(records):
-    counts = dict.fromkeys(('mention', 'metadata', 'carried', 'probe', 'assertions', 'question'), 0)
+    counts = dict.fromkeys(('mention', 'metadata', 'carried', 'probe', 'assertions', 'question', 'rank_first'), 0)
     for stage, sql in records:
         text = ' '.join(sql.split())
         if text.startswith('SELECT m.store_id,m.session_id,m.timestamp,m.observed_at FROM ') or text.startswith(
@@ -503,6 +504,9 @@ def _n2_stages(records):
                 text.startswith('SELECT store_id, session_id, source, role, content,') and ' LIMIT ' in text):
             assert stage in ('mention', 'question'), (stage, text)
             key = stage
+        elif text.startswith('WITH written AS MATERIALIZED (') and ' best AS MATERIALIZED (' in text:
+            assert stage == 'question', (stage, text)  # #3003: a mention lookup reads every match anyway
+            key = 'rank_first'
         elif text.startswith('SELECT store_id FROM ') and "WHERE kind='carried_stamp'" in text and 'json_each(' in text:
             assert stage == 'lookup', (stage, text)
             key = 'carried'
@@ -540,6 +544,9 @@ def test_sql_cost_max_input_and_mention_growth(tmp_path, monkeypatch):
             for differing in (False, True):
                 values = [''.join(chr(ord(c) + 0xFEE0) for c in v) for v in names] if differing else names
                 cases.append({'name': values[0], 'aliases': values[1:], 'question': 'budget', 'limit': 50})
+        # 500 equal texts are more ties than a page holds, so the base statement still answers the cases above.
+        # Ten hits fit in one page: here the rank-first statement takes the place of the base statement.
+        cases.append({'name': 'quillon', 'aliases': [], 'question': 'budget', 'limit': 50})
         receipts = []
         for args in cases:
             records, controls, searches = [], [], []
@@ -593,21 +600,33 @@ def test_sql_cost_max_input_and_mention_growth(tmp_path, monkeypatch):
                         base_traces.setdefault(stage, []).extend(captured)
                 finally:
                     store.__class__ = native
-                # Ranked statements, including inherited paging, equal the base at identical inputs.
+                if args.get('question') and args['name'] == 'quillon':
+                    assert len(base_traces.pop('question')) == 1
+                    base_counts['question'] = 0
+                # Ranked statements, including inherited paging, equal the base at identical inputs. New since the
+                # base is one key only: answers of LCM-X's own tools go last.
+                own = ' '.join(_own_answer_sql('m.').split())
                 for stage in ('mention', 'question'):
                     ranked = [sql for label, sql in head_records if label == stage and
                               _n2_stages([(label, sql)])[stage]]
-                    assert [' '.join(sql.split()) for sql in ranked] == [
+                    ranked = [' '.join(sql.split()) for sql in ranked]
+                    assert all(f', {own} AS key_own' in sql and 'ORDER BY key_own, ' in sql for sql in ranked
+                               if sql.startswith('WITH ranked'))
+                    assert [sql.replace(f', {own} AS key_own', '').replace(f'ORDER BY {own}, ', 'ORDER BY ').replace(
+                        'ORDER BY key_own, ', 'ORDER BY ') for sql in ranked] == [
                         ' '.join(sql.split()) for sql in base_traces.get(stage, [])], stage
                 expected = {'mention': base_counts['mention'],
                             'metadata': sum(stage == 'mention' for stage, _, _ in searches),
                             'carried': 1, 'probe': int(state == 'cold'),
-                            'assertions': 1, 'question': base_counts['question']}
+                            'assertions': 1, 'question': base_counts['question'],
+                            'rank_first': int('question' in args)}
                 actual = _n2_assert(head_records, expected)
                 if args.get('question'):
                     n = 1 + len(args['aliases'])
                     differing = args['name'] != memory_tools._name(args['name'])
-                    warm_total = {(1, False): 8, (1, True): 10, (9, False): 24, (9, True): 42}[n, differing]
+                    warm_total = 1 + {(1, False): 8, (1, True): 10, (9, False): 24, (9, True): 42}[n, differing]
+                    if args['name'] == 'quillon':
+                        warm_total = 5
                     assert actual['mention'] == n * (2 if differing else 1)
                     assert len(head_records) == warm_total + (state == 'cold')
                 receipts.append({'args': args, 'state': state, 'stages': actual,
@@ -802,7 +821,7 @@ def test_equal_forms_preserve_base_counts_order_and_unaffected_aggregates(tmp_pa
             assert [s for s in statements if s in ('BEGIN', 'COMMIT')] == ['BEGIN', 'COMMIT']
             statements = [s for s in statements if s.lstrip().upper().startswith(('SELECT', 'WITH'))]
             assert len(statements) == (4 if case == 0 else 3)
-            assert sum('json_each' in q for q in statements) == 1
+            assert sum("kind='carried_stamp'" in q and 'json_each' in q for q in statements) == 1
             assert sum('sqlite_master' in q for q in statements) == (case == 0)
             actual_ids = [m['store_id'] for s in card['sessions'] for m in s['snippets']]
             assert actual_ids == ids

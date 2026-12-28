@@ -31,6 +31,7 @@ from tests.test_issue_488_emission_proof import (
     _stored_user_rows,
     _summary_block,
 )
+from tests.old_joined_row import old_joined_rows  # noqa: F401  (a fixture, asked for by name)
 
 X = "ISSUE-488-X authored remainder"
 
@@ -427,6 +428,7 @@ def test_legacy_proof_authored_summary_is_not_mapped_to_a_stored_remainder(tmp_p
         engine.shutdown()
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 def test_proof_input_and_output_keep_full_identity(tmp_path):
     """F4: the proof's input/output arrays are the full-identity multiplicity witness;
     only output_effective carries the projected remainder."""

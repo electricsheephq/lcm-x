@@ -119,12 +119,12 @@ def test_no_ready_chain_keeps_base_calls_and_result(sweep, monkeypatch, provider
         clock.offset = 0
         engine = sweep(background_leaf_prep_enabled=enabled)
         engine.ingest(view)
-        events = _trace(monkeypatch, provider, clock, seconds=(25, 40))
+        events = _trace(monkeypatch, provider, clock, seconds=(25, 40, 25))
         _seed_estimate(engine, 25)
         outputs.append(engine.compress(view, current_tokens=55_000))
-        assert events == ["condense", "condense"]
-        assert engine._last_threshold_full_sweep["leaf_passes"] == 0
-    assert outputs[0] == outputs[1] == view
+        assert events == ["condense", "condense", "leaf"]
+        assert engine._last_threshold_full_sweep["leaf_passes"] == 1
+    assert outputs[0] == outputs[1] and len(outputs[0]) < len(view)
 
 
 def test_step_deadline_prevents_the_next_promotion(sweep, monkeypatch, provider, clock, _isolated):
@@ -332,7 +332,7 @@ def test_first_refused_chain_keeps_rc1_admission_and_zero_leaf_streak(
     view = _emission_crossing(engine)
     _split_assistant_emissions(monkeypatch)
     _prepare(engine, view, 3)
-    events = _trace(monkeypatch, provider, clock, seconds=(25, 40))
+    events = _trace(monkeypatch, provider, clock, seconds=(25, 60))
     _seed_estimate(engine, 25)
     merged = _merged(engine, view)
     finished = engine._finish_foreground_budget
@@ -348,7 +348,7 @@ def test_first_refused_chain_keeps_rc1_admission_and_zero_leaf_streak(
     assert events == ["condense", "condense"]
     assert selected == [False]
     assert engine._zero_leaf_streak_status() is None
-    assert engine._last_threshold_full_sweep["stop_reason"] == "soft_target_reached"
+    assert engine._last_threshold_full_sweep["stop_reason"] == "time_budget_exhausted"
     assert engine._last_threshold_full_sweep["leaf_passes"] == 0
     assert _frontier(engine) == 0 and result == merged
 

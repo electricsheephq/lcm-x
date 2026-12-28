@@ -501,7 +501,7 @@ def test_ceiling_field_is_appended_last_for_positional_construction():
     names = [f.name for f in dataclasses.fields(LCMConfig)]
     # #3239 appended the prepared-merge switch after the earlier fields; the summary
     # fields, the two history switches and then the citation-date switch came later still.
-    assert names[-18:] == [
+    assert names[-19:] == [
         "turn_start_defer_ceiling", "embedding_auto_catchup_enabled", "event_time_dates",
         "hermes_context_timeout_seconds", "background_merge_prep_enabled",
         "summary_input_stamps", "summary_coverage_line", "summary_time_zone", "summary_sender_platforms",
@@ -512,6 +512,7 @@ def test_ceiling_field_is_appended_last_for_positional_construction():
         "rollup_from_first_level",
         "local_days",
         "cover_notes_enabled",
+        "survival_fit_notice",
     ]
     assert names[names.index("context_threshold") + 1] == "model_thresholds"
     positional = [getattr(LCMConfig(), name) for name in names[: names.index("model_thresholds")]]

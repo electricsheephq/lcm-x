@@ -207,13 +207,12 @@ def test_soft_zero_keeps_the_hard_admission_only(tmp_path, monkeypatch, clock, c
 
 # -- Astra counterexample (a): pre-leaf condensation leaves the first leaf inside the soft target -----------------
 
-def test_a_oversized_frontier_ends_by_60_and_no_leaf_starts_past_the_soft_target(
+def test_a_oversized_frontier_still_gets_one_leaf_and_ends_inside_the_hard_bound(
         tmp_path, monkeypatch, clock, caplog):
-    """Updated for addendum r2.1: the over-target condensation is the progress call; after it every call needs
-    the soft target. With 29 s calls a second condensation fits (+29..+58); a third or the first leaf would end
-    near +87, so the compaction stops at +58 with no leaf. (r2 asserted one condensation and a leaf ending by +58;
-    the r1 half-budget split admitted condensations at +0 and +29 and a first leaf ending at +87.) #909's leaf
-    reserve makes the next condensation hit its reduced hard budget; the leaf still hits the soft target."""
+    """Updated for #2955: the over-target condensation is the progress call, and the soft target stops every later call
+    but the first leaf. With 29 s calls a second condensation fits (+29..+58). #909's leaf reserve makes the third hit
+    its reduced hard budget. The first leaf ends at +87, and a second would end at +116, past the usable 115 s.
+    (r2.1 stopped at +58 with no leaf: no message left the prompt, and the next turn compacted again.)"""
     # #1481: count simulated time only, like the stop-line tests, so host load cannot move the boundary.
     ticks = iter(i / 100_000 for i in range(100_000))
     monkeypatch.setattr(clock, "_real", lambda: next(ticks))
@@ -232,9 +231,9 @@ def test_a_oversized_frontier_ends_by_60_and_no_leaf_starts_past_the_soft_target
         telemetry = engine.get_status()["threshold_full_sweep"]
         assert telemetry["pre_leaf_condensation_passes"] == 2
         assert telemetry["pre_leaf_condensation_stop_reason"] == "time_budget_exhausted"
-        assert [round(started) for _model, _timeout, started in provider.calls] == [0, 29]  # two condensations
-        assert telemetry["leaf_passes"] == 0 and clock.offset == pytest.approx(58.0)
-        assert telemetry["stop_reason"] == "soft_target_reached"
+        assert [round(started) for _model, _timeout, started in provider.calls] == [0, 29, 58]  # the last is the leaf
+        assert telemetry["leaf_passes"] == 1 and clock.offset == pytest.approx(87.0)
+        assert telemetry["stop_reason"] == "time_budget_exhausted"
     finally:
         engine.shutdown()
 
@@ -245,7 +244,7 @@ def _condensations(engine) -> list:
     return [node for node in engine._dag.get_session_nodes("S", limit=100_000) if node.depth > 0]
 
 
-def test_r21_a_31s_estimates_and_3s_pre_work_condense_once_and_refuse_the_leaf(tmp_path, monkeypatch, clock, caplog):
+def test_r21_a_31s_estimates_and_3s_pre_work_condense_once_and_store_one_leaf(tmp_path, monkeypatch, clock, caplog):
     engine = _engine(tmp_path,
         # #1013 part B: foreground timing excludes background rollup calls
         large_output_externalization_enabled=False,
@@ -260,10 +259,9 @@ def test_r21_a_31s_estimates_and_3s_pre_work_condense_once_and_refuse_the_leaf(t
     try:
         _compress(engine, _view(), caplog)
         telemetry = engine.get_status()["threshold_full_sweep"]
-        assert [round(started) for _model, _timeout, started in provider.calls] == [3]  # the condensation
-        assert len(_condensations(engine)) == 1 and _leaves(engine) == [n for n in _leaves(engine) if n.summary
-                                                                          .startswith("group")]  # no new leaf
-        assert telemetry["leaf_passes"] == 0 and telemetry["stop_reason"] == "soft_target_reached"
+        assert [round(started) for _model, _timeout, started in provider.calls] == [3, 34]  # the leaf is second (#2955)
+        assert len(_condensations(engine)) == 1
+        assert telemetry["leaf_passes"] == 1 and telemetry["stop_reason"] == "soft_target_reached"
         assert not any("deterministic truncation" in node.summary
                        for node in engine._dag.get_session_nodes("S", limit=100_000))
         assert "progress=condensation" in caplog.text
@@ -345,12 +343,12 @@ def test_r21_d_a_failed_condensation_leaves_rule_1_to_the_first_leaf(tmp_path, m
 
 def test_r3_a_condensation_that_shrinks_the_frontier_is_progress_and_arms_no_hold(
         tmp_path, monkeypatch, clock, caplog):
-    """#651 with lane A: one over-target condensation shrinks the summary prefix, the leaf is refused by the soft
-    target and the result rows are unchanged; the compaction made progress, so no no-progress hold is armed."""
+    """#651 with lane A: one over-target condensation shrinks the summary prefix, the leaf is refused by the hard
+    bound and the result rows are unchanged; the compaction made progress, so no no-progress hold is armed."""
     engine = _engine(tmp_path)
     for _ in range(8):
         engine._foreground_estimates.record_call("", 31.0)
-    _provider(monkeypatch, clock, default=31.0)
+    _provider(monkeypatch, clock, default=59.0)  # a second call would end after 115 s
     _depth_0_nodes(engine, 6)
     view = _view()
     try:
@@ -375,7 +373,7 @@ def test_r3_b_a_stored_condensation_whose_frontier_did_not_fall_arms_no_hold(
     )
     for _ in range(8):
         engine._foreground_estimates.record_call("", 31.0)
-    _provider(monkeypatch, clock, default=31.0)
+    _provider(monkeypatch, clock, default=59.0)  # a second call would end after 115 s
     _depth_0_nodes(engine, 6)
     monkeypatch.setattr(engine, "_summary_frontier_tokens", lambda: 6000)  # over target, and it never falls
     view = _view()
@@ -704,11 +702,11 @@ def test_soft_target_reached_is_a_partial_stop_in_get_status_and_lcm_status(tmp_
         engine.shutdown()
 
 
-def test_a_stored_condensation_then_the_soft_target_is_a_partial_stop_not_a_noop(tmp_path, monkeypatch, clock, caplog):
+def test_a_stored_condensation_then_the_hard_bound_is_a_partial_stop_not_a_noop(tmp_path, monkeypatch, clock, caplog):
     engine = _engine(tmp_path)
     for _ in range(8):
         engine._foreground_estimates.record_call("", 31.0)
-    _provider(monkeypatch, clock, default=31.0)
+    _provider(monkeypatch, clock, default=59.0)  # a second call would end after 115 s
     _advance_on(monkeypatch, engine, "_prepare_retained_user_anchor", clock, 3.0)
     _depth_0_nodes(engine, 6)
     try:
@@ -716,7 +714,7 @@ def test_a_stored_condensation_then_the_soft_target_is_a_partial_stop_not_a_noop
         assert len(_condensations(engine)) == 1
         status = json.loads(lcm_tools.lcm_status({}, engine=engine))["threshold_full_sweep"]
         assert status["leaf_passes"] == 0 and status["pre_leaf_condensation_passes"] == 1
-        assert status["stop_reason"] == "soft_target_reached" and status["status"] == "partial"
+        assert status["stop_reason"] == "time_budget_exhausted" and status["status"] == "partial"
         assert engine.get_status()["threshold_full_sweep"]["status"] == "partial"
     finally:
         engine.shutdown()

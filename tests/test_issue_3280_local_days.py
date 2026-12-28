@@ -618,19 +618,21 @@ def test_downgrade_with_the_switch_on_and_after_turning_it_off(h):
 
     def older_release_serves():
         # An older release ignores the note and reads ready rows by their keys as UTC days.
-        return [row[0] for row in h.store.connection.execute(
-            "SELECT summary FROM lcm_rollups WHERE status='ready' AND scope=?", (SCOPE,))]
+        # Returns the zones their texts name; a short week holds the texts of its days with their headings.
+        return {zone for (text,) in h.store.connection.execute(
+            "SELECT summary FROM lcm_rollups WHERE status='ready' AND scope=?", (SCOPE,))
+            for zone in re.findall(r"(?:Account of |\[(?:Day|Week) \S+ \()([\w/]+)", text) or [text]}
 
-    assert set(older_release_serves()) == {f"Account of {BKK}."}
+    assert older_release_serves() == {BKK}
     h.local(None)
     h.config.rollup_builds_per_pass = 1
     h.run()
     status = _temporal_rollups_status(h.engine())
     assert status["time_zone"] == "UTC" and "time_zone_configured" not in status
     assert "time_zone: UTC" in _rollups_status_text(h.engine()).splitlines()
-    assert set(older_release_serves()) <= {"Account of UTC."}
+    assert older_release_serves() <= {"UTC"}
     h.settle()
-    assert set(older_release_serves()) == {"Account of UTC."}
+    assert older_release_serves() == {"UTC"}
 
 
 # The never-on path, and what the agent and the operator see.

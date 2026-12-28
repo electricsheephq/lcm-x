@@ -61,6 +61,7 @@ def inventory(monkeypatch: pytest.MonkeyPatch) -> Any:
         _session_id="session", _conversation_id="conversation", _last_compacted_store_id=6,
         _config=SimpleNamespace(
             fresh_tail_count=1, fresh_tail_max_tokens=200, temporal_rollups_enabled=True,
+            rollup_from_first_level=None,
             ignore_session_patterns=["never*"], stateless_session_patterns=["session"],
             ignore_message_patterns=[],
         ),

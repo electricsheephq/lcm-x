@@ -441,7 +441,7 @@ def test_stub_vectors_are_no_measurement(tmp_path):
     stub.write_text(json.dumps(data))
     for first, second in ((stub, None), (good, stub)):
         with pytest.raises(RehearsalError, match="stub query vectors"):
-            reading.run(SimpleNamespace(record=first, voyage_record=second, split_seed=0, out=out))
+            reading.run(SimpleNamespace(record=first, partial=None, voyage_record=second, split_seed=0, out=out))
         assert not out.exists()
 
 
@@ -467,3 +467,66 @@ def test_command_closed_schema(tmp_path):
             run.main(args)
         assert exc.value.code == 2
         assert not Path(args[-1]).exists()
+
+
+def planned():
+    """A whole record of twelve cases, a moment each, and fourteen groups of five turns; the later a group, the louder."""
+    cases = []
+    for i in range(12):
+        f = case(i, "fact" if i < 6 else "no_answer")
+        cases.append((f, case_arm(f, recall(1), recall(1), changed=changed(candidate(1, 0.9, targets=["sources"]) if i < 6 else
+                                                                           candidate(1, 0.1)))))
+    groups = [[5000 + 10 * g + k for k in range(5)] for g in range(14)]
+    pairs = [ordinary(turn, g, changed(candidate(1, 0.4 + 0.03 * g)), changed(candidate(1, 0.3 + 0.03 * g, rule_like=True)))
+             for g, turns in enumerate(groups) for turn in turns]
+    for f, row in pairs:
+        f["moment"] = row["moment"] = groups[row["group"]][0]
+        row["ungrouped"] = False
+    whole = record(pairs, cases)
+    whole["moments"] = [dict(turn=t, build_seconds=0.1) for t in [*(1000 + i for i in range(12)), *(g[0] for g in groups)]]
+    whole["sample"] = {"groups": groups}
+    return whole
+
+
+def cut_at(whole, done):
+    part = copy.deepcopy(whole)
+    part["moments"] = part["moments"][:done]
+    kept = {m["turn"] for m in part["moments"]}
+    for holder, key in ((part, "cases"), (part, "ordinary"), (part["arms"], "rows")):
+        holder[key] = [row for row in holder[key] if row["moment"] in kept]
+    return {**part, "complete": False, "rebuilds": {"done": done, "of": 26, "cases": 12}}
+
+
+def verdicts(data, name):
+    part = data[name]
+    return [bar["verdict"] for bar in (*part.get("recall bars", ()), *([part["no answer bar"]] if "no answer bar" in part else ()))]
+
+
+def test_a_record_cut_short_gives_no_verdict_that_the_whole_one_may_not_give():
+    """At every cut: no floor before all of HALF A is there, no bar before all its cases or groups are; and once they are,
+    the whole run's own."""
+    whole = planned()
+    full = reading.reading(whole, 6)
+    a, b = full["split"]["A"], full["split"]["B"]
+    assert max(b) > max(a) > min(b) and full["changed"]["floor"] is not None and full["reactive"]["time bar"] == "reached"
+    assert set(verdicts(full, "reactive")) == {"reached"} and full["changed"]["bar"]["verdict"] != U
+    for done in range(1, 27):
+        part = reading.reading(cut_at(whole, done), 6)
+        read.validate(part, reading.PUBLIC, "stage0-reading.json")
+        lines = reading.text(part)
+        assert part["split"] == full["split"] and part["partial"]["done"] == done
+        assert (part["reactive"]["time bar"], *verdicts(part, "reactive")) == (
+            (U, U, U) if done < 12 else (full["reactive"]["time bar"], *verdicts(full, "reactive"))), done
+        ready = done - 12 > max(a)
+        for name in ("changed", "reminder"):
+            assert part[name]["floor"] == (full[name]["floor"] if ready else None) and ("no floor" in part[name]) is not ready
+            if ready:
+                assert part[name]["bar"]["verdict"] == (full[name]["bar"]["verdict"] if done == 26 else U)
+        assert lines.count(reading.INCOMPLETE) == (0 if ready else 2) and "No floor from" not in lines
+        if ready:
+            assert verdicts(part, "changed") == verdicts(full, "changed")
+    late = cut_at(whole, 26)  # the groups' moments stand among the cases': the floor is known before all cases are
+    late["rebuilds"] = {"done": 26, "of": 28, "cases": 28}
+    part = reading.reading(late, 6)
+    assert part["changed"]["floor"] is not None and set(verdicts(part, "changed")) == {U} == set(verdicts(part, "reactive"))
+    assert "no floor" not in full["changed"] and "partial" not in full

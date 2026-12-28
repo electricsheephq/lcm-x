@@ -1,6 +1,7 @@
 """#904: publish hidden leaves without growing the host view or spending its turn budget."""
 
 from copy import deepcopy
+from tests.old_form import old_form
 import hashlib
 import json
 import logging
@@ -16,6 +17,7 @@ from hermes_lcm import tools
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.tokens import count_messages_tokens
+from tests.old_joined_row import old_joined_rows  # noqa: F401  (a fixture, asked for by name)
 
 
 @pytest.fixture
@@ -173,6 +175,7 @@ def test_turn_end_allows_drain_then_host_consumption(engine):
     assert instance._no_progress_hold is None
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 @pytest.mark.parametrize("host_start", [24, 52], ids=["raw-prefix", "all-fresh-tail"])
 def test_two_pass_carrier_has_no_duplicate_node_in_adoptable_output(engine, host_start):
     """Q1: stored hidden rows precede a host carrier containing the previous summary."""
@@ -208,7 +211,7 @@ def test_host_consuming_pass_is_byte_identical_to_922_base(engine):
     assert count_messages_tokens(result) < count_messages_tokens(host)
     assert instance._store_complete_frontier() > 0
     assert instance._no_progress_hold is None
-    encoded = json.dumps(result, sort_keys=True, separators=(",", ":")).encode()
+    encoded = json.dumps(old_form(result), sort_keys=True, separators=(",", ":")).encode()
     # Captured on #922's exact base, 72044e2c, before implementing D2.
     assert hashlib.sha256(encoded).hexdigest() == "340d690302034752325b5f9f4579d96ffc8d39e31853c28e213ce29fb32bf489"
 

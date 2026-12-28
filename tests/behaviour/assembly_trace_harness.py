@@ -254,7 +254,7 @@ SCENARIOS = (
     Scenario('carrier-leading', 12, depths=(0,)),
     Scenario('identity-off', 13, leading='none', depths=(0,), identity=False),
     Scenario('identity-on', 13, leading='none', depths=(0,)),
-    Scenario('leading-strip', 14, leading='none', shape='fold'),
+    Scenario('leading-reply-kept', 14, leading='none', shape='fold'),
     Scenario('objective-overcap-without-objective', 14, shape='objective', cap=1),
     Scenario('objective-trim', 14, shape='trim', cap=1),
     Scenario('objective-trim-parts', 14, shape='trim-parts', cap=1, depths=(0,)),

@@ -1,0 +1,1 @@
+- New: `LCM_SURVIVAL_FIT_NOTICE=log` keeps the notice "To keep this conversation within the model's context window, N older messages left live context" out of the chat, also in scheduled runs (#3432). The log and `/lcm doctor` still show every cut. The default, `chat`, stays as it was.

@@ -11,7 +11,7 @@ import pytest
 
 from hermes_lcm import command, embedding_maintenance as maintenance, tools
 from hermes_lcm.command_doctor import collect_doctor, render_doctor
-from hermes_lcm.config import LCMConfig, companion_enable_command
+from hermes_lcm.config import LCMConfig, companion_command, companion_enable_command
 from hermes_lcm.diagnostics import doctor_guidance_for_check
 from tests.test_issue_1186_r3 import default_engine  # noqa: F401
 
@@ -34,6 +34,8 @@ def test_empty_target_matches_installer_printf(tmp_path, monkeypatch, empty):
         '\nprintf "%s plugins enable hermes-lcm-x-local-embeddings\\n" "$HERMES_COMMAND"'],
         env=os.environ.copy(), check=True, text=True, capture_output=True)
     check = {"check": "embedding_provider_health", "status": "warn", "detail": {"available": False}}
+    home, profile = Path(os.environ["HERMES_HOME"] or tmp_path / ".hermes"), os.environ["HERMES_PROFILE"]
+    (home / (f"profiles/{profile}" if profile else ".") / "plugins/hermes-lcm-x-local-embeddings").mkdir(parents=True)
     guidance = doctor_guidance_for_check(check)["operator_action"]
     actual = companion_enable_command()
     assert shlex.split(actual) == shlex.split(result.stdout.strip())
@@ -73,7 +75,7 @@ def test_loaded_model_coverage_error_is_a_separate_issue(default_engine, monkeyp
     probe(monkeypatch, "unavailable", available=False, reason="FastEmbed is not installed")
     text = render_doctor(collect_doctor(default_engine))
     assert "Local semantic recall unavailable (FastEmbed is not installed); full-text recall is active" in text
-    assert "synthetic coverage read failure" in text and companion_enable_command() in text
+    assert "synthetic coverage read failure" in text and companion_command() in text
 
 
 def test_text_uses_three_spec_states(default_engine, monkeypatch):
@@ -82,7 +84,7 @@ def test_text_uses_three_spec_states(default_engine, monkeypatch):
     probe(monkeypatch, available=False, reason="FastEmbed is not installed")
     text = render_doctor(collect_doctor(default_engine))
     assert "Local semantic recall unavailable (FastEmbed is not installed); full-text recall is active" in text
-    assert companion_enable_command() in text
+    assert companion_command() in text
     probe(monkeypatch)
     monkeypatch.setattr(tools, "_embedding_readiness", lambda *a: "model: present; coverage: 1/1 summaries; chunks: caught up (coverage certified); maintenance: complete")
     text = render_doctor(collect_doctor(default_engine))
@@ -256,7 +258,7 @@ def test_stall_guidance_is_actionable_on_every_host(cpus, reason):
     assert guidance["action"] == "inspect"
     assert reason in guidance["operator_action"]
     assert "`/lcm embed backfill --apply`" in guidance["operator_action"]
-    assert "`/lcm doctor`" in guidance["operator_action"]
+    assert "then call lcm_doctor again" in guidance["operator_action"]  # there with /lcm switched off too
     assert "companion" not in guidance["operator_action"]
     assert "CPU-limited as expected" not in guidance["rationale"]
 
@@ -297,13 +299,13 @@ def test_real_companion_reason_is_short_in_readiness(default_engine, monkeypatch
     from hermes_lcm import embedding_provider
     monkeypatch.setattr(embedding_provider.importlib.util, "find_spec", lambda name: None)
     real_probe = embedding_provider.probe_provider_availability(default_engine._config)
-    assert "install the dependency companion" in real_probe["detail"]
+    assert f"run `{companion_command()}`" in real_probe["detail"]
     probe(monkeypatch, available=False, reason=real_probe["detail"])
     text = render_doctor(collect_doctor(default_engine))
     line = next(line for line in text.splitlines() if line.startswith("embedding_readiness:"))
     assert line == "embedding_readiness: Local semantic recall unavailable (FastEmbed is not installed); full-text recall is active"
-    assert text.splitlines().count(f"embedding_enable_command: {companion_enable_command()}") == 1
-    assert companion_enable_command() not in line
+    assert text.splitlines().count(f"embedding_install_command: {companion_command()}") == 1
+    assert companion_command() not in line
 
 
 def test_expired_prepare_backoff_blocked_by_other_key_repolls_at_sixty_seconds(tmp_path, monkeypatch):

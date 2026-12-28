@@ -355,6 +355,8 @@ def test_environment_read_inventory():
         ("config.py", "from_env"): "identity check to distinguish routed snapshot from process mapping",
         ("config.py", "_load_hermes_config_yaml_for_env"):
             "identity check to distinguish routed snapshot from process mapping",
+        ("config.py", "companion_command"):
+            "LOCALAPPDATA: where Windows keeps Hermes' usual home, not profile configuration",
         ("config.py", "containment_base_dir"): "LCM_HERMES_BASE_DIR: operator containment root stays process-wide",
         ("embedding_provider.py", "__init__"): "FASTEMBED_CACHE_PATH: process-wide model download cache",
         ("embedding_provider.py", "_ort_reports_allowed"):
@@ -381,9 +383,12 @@ def test_environment_read_inventory():
             "Claude Code launcher through reader-override.json, never profile configuration",
         ("cloud_reader.py", "__init__"):
             "cloud recall merger process: a reader process gets the merger's environment, plus LCMX_DAYS_FROM (the "
-            "caller's home) for another store; never read as profile configuration (#3692)",
+            "caller's home) and LCMX_DAYS_ZONE (its store's own time zone) for another store; never read as profile "
+            "configuration (#3692, #3280)",
         ("mcp_reader.py", "main"):
-            "lcm-x mcp reader process: LCMX_DAYS_FROM, the home whose day settings the merger asks for (#3692)",
+            "lcm-x mcp reader process: LCMX_DAYS_FROM and LCMX_DAYS_ZONE, the home whose day settings the merger asks "
+            "for and the time zone of that home's store (#3692, #3280)",
+        ("rollup_periods.py", "_machine_zone"): "TZ: the zone of the process's own clock, not profile configuration (#3280)",
         ("docs/process/evidence/1880-persisted-hold/compat_probe.py", "main"):
             "synthetic compatibility proof tool: isolated home and lazy-install controls only",
         ("docs/process/evidence/1880-persisted-hold/cost/cost_probe.py", "main"):

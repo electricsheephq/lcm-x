@@ -34,7 +34,7 @@ try:
 except ImportError:  # Windows
     fcntl = None
 
-from .config import _parse_bool_env, lcm_env_get, sqlite_mmap_size
+from .config import _parse_bool_env, identity_anchor_enabled, lcm_env_get, sqlite_mmap_size
 from .schema_families import SchemaFinding
 
 logger = logging.getLogger(__name__)
@@ -62,6 +62,25 @@ def rotation_predecessor_session_ids(
         return json.loads(row[0]) if row and row[0] else None
 
     return walk_rotation_predecessors(read_metadata, session_id, max_hops)
+
+
+def session_route_names_key(session_id: str) -> str:
+    return f"session_route_names:{session_id}"
+
+
+def session_route_names(conn: sqlite3.Connection, conversation_id: str, session_id: str) -> list[str]:
+    """#1250: the other conversation ids that Hermes gave this same session (``/handoff``).
+
+    The bind records them (``LCMEngine._record_session_route_names``), for one conversation; any other gets none.
+    ``LCM_IDENTITY_ANCHOR=false`` turns the takeover off, so then there are none."""
+    if not identity_anchor_enabled():
+        return []
+    row = conn.execute("SELECT value FROM metadata WHERE key = ?", (session_route_names_key(session_id),)).fetchone()
+    try:
+        record = json.loads(row[0]) if row and row[0] else {}
+        return list(record["names"]) if record.get("conversation") == conversation_id else []
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return []
 
 
 def walk_rotation_predecessors(read_metadata, session_id: str, max_hops: int) -> list[str]:
@@ -265,14 +284,24 @@ _StoreLocks = dict[_File, tuple[int, int]]  # a store's files, each with the pla
 _store_locks: list[_StoreLocks] = []  # one entry for each store that this process has open
 _store_lock_names: dict[int, frozenset[str]] = {}  # keyed by the identity of each locks record
 _configured_store_names: set[str] = set()  # names this copy opens, even if it has no locks on them
-_store_locks_guard = threading.RLock()  # reentrant: a garbage collection while it is held can close a store
-_inherited_files: set[_File] = set()  # in a forked process: the files that its parent had locked
+
+
+# Unlocking touches every handle in the process. Keep each import's audit check local, but decide the last close together.
+def _process_lock_state():
+    name = "_lcm_x_store_owners"
+    state = sys.modules.setdefault(name, types.ModuleType(name))
+    return vars(state).setdefault(str(os.getpid()), (threading.RLock(), {}, set()))
+
+
+_store_locks_guard, _process_owners, _inherited_files = _process_lock_state()
 
 
 def _forget_inherited_store_locks() -> None:
     """In a forked process: SQLite's handles are its parent's too, and an unlock here would unlock them for the parent."""
-    global _store_locks_guard
-    _store_locks_guard = threading.RLock()  # another thread may have held it at that moment
+    global _store_locks_guard, _process_owners, _inherited_files
+    inherited = _inherited_files
+    _store_locks_guard, _process_owners, _inherited_files = _process_lock_state()
+    _inherited_files.update(inherited)
     registry = sys.modules.get(_AUDIT_REGISTRY)
     if registry is not None:
         registry.guard = threading.RLock()
@@ -360,6 +389,7 @@ def hold_store_locks(conn: sqlite3.Connection, path: str, locks: _StoreLocks) ->
         ) if name)
         with _store_locks_guard:
             _store_locks.append(locks)
+            _process_owners[id(locks)] = locks
             _store_lock_names[id(locks)] = names
             _watch_for_replaced_stores()
             locks.update(files)  # before the first lock is set: the close cleans up after an interrupt
@@ -378,8 +408,9 @@ def release_store_locks(locks: _StoreLocks) -> None:
     with _store_locks_guard:
         _store_locks[:] = [other for other in _store_locks if other is not locks]
         _store_lock_names.pop(id(locks), None)
+        _process_owners.pop(id(locks), None)
         last = {file: place for file, place in locks.items()
-                if file not in _inherited_files and not any(file in other for other in _store_locks)}
+                if file not in _inherited_files and not any(file in other for other in _process_owners.values())}
         if last:
             with suppress(OSError):
                 _lock_handles(last, fcntl.F_UNLCK)
@@ -3750,19 +3781,22 @@ def _is_fts_corruption_error(detail: str) -> bool:
     return any(signature in lowered for signature in _FTS_CORRUPTION_SIGNATURES)
 
 
-def check_external_content_fts_integrity(
+def check_external_content_fts_structure(
     conn: sqlite3.Connection,
     spec: ExternalContentFtsSpec,
 ) -> dict[str, str]:
-    """Run SQLite's FTS5 integrity-check for an external-content table.
+    """Check tables, columns and row counts of the index. Reads only: it never takes SQLite's write lock.
 
-    FTS5 exposes this as a special INSERT command. Wrap it in a savepoint and
-    roll it back so diagnostics can verify the index without leaving any state
-    behind on the shared connection.
-    """
-
+    The savepoint makes it one snapshot (#3941): a message that another connection stores between counting the
+    messages and counting the index rows is no broken index."""
+    savepoint_sql = quote_sql_identifier(f"lcm_fts_structure_{spec.table_name}")
     try:
-        if _fts_needs_rebuild_structural(conn, spec):
+        conn.execute(f"SAVEPOINT {savepoint_sql}")
+        try:
+            broken = _fts_needs_rebuild_structural(conn, spec)
+        finally:
+            conn.execute(f"RELEASE {savepoint_sql}")
+        if broken:
             return {"status": "fail", "detail": "structural repair needed"}
     except sqlite3.DatabaseError as exc:
         # The structural probe re-raises lock contention rather than reporting it
@@ -3775,6 +3809,23 @@ def check_external_content_fts_integrity(
         if not _is_sqlite_lock_error(exc):
             raise
         return {"status": "unchecked", "detail": str(exc)}
+    return {"status": "pass", "detail": "structure only"}
+
+
+def check_external_content_fts_integrity(
+    conn: sqlite3.Connection,
+    spec: ExternalContentFtsSpec,
+) -> dict[str, str]:
+    """Run SQLite's FTS5 integrity-check for an external-content table.
+
+    FTS5 exposes this as a special INSERT command. Wrap it in a savepoint and
+    roll it back so diagnostics can verify the index without leaving any state
+    behind on the shared connection.
+    """
+
+    structure = check_external_content_fts_structure(conn, spec)
+    if structure["status"] != "pass":
+        return structure
 
     savepoint = f"lcm_fts_integrity_{spec.table_name}"
     savepoint_sql = quote_sql_identifier(savepoint)

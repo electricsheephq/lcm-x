@@ -117,10 +117,9 @@ def test_rotate_apply_then_host_resumed_transcript(tmp_path, summarize, caplog):
         engine.shutdown()
 
 
-def test_published_leaf_not_adopted_with_hidden_copies_after_frontier(tmp_path, summarize, caplog):
-    """Natural path: the host keeps rows a published leaf consumed, and hidden re-ingest copies right above
-    the frontier defeat the #457 replay drop (its F+1 check). rc4: pass 0 publishes the copies, pass 1 raises;
-    with #1124 (copies excluded) pass 0 raises."""
+def test_published_leaf_is_adopted_with_hidden_copies_after_frontier(tmp_path, summarize, caplog):
+    """Natural path: the host keeps rows a published leaf consumed, and hidden re-ingest copies stand right above
+    the frontier. Until #3802 they defeated the #457 replay drop (its F+1 check), and the next leaf had no source."""
     engine = _engine(tmp_path, fresh_tail_count=2, leaf_chunk_tokens=400, dynamic_leaf_chunk_max=400)
     real = engine._lifecycle.stage_compaction_publication
 
@@ -148,11 +147,21 @@ def test_published_leaf_not_adopted_with_hidden_copies_after_frontier(tmp_path, 
             engine._store.append(engine._session_id, row, conversation_id="conv-1141")
         view = [*stale, *later]
         engine._ingest_cursor = len(view)
-        # The first pass can publish the hidden copies; the next selected leaf has no source.
+        # The first pass publishes the hidden copies; the next one adopts the summary of the stale rows and goes on.
+        rows = engine._store.get_session_messages(engine._session_id)
         view = engine.compress(view, current_tokens=count_messages_tokens(view))
         assert summarize.call_count == 1
         caplog.clear()
-        _two_passes(engine, view, summarize, caplog)
+        frontier = engine._store_complete_frontier()
+        engine._clear_persisted_no_progress_hold()
+        engine._no_progress_hold = None
+        with caplog.at_level(logging.INFO):
+            result = engine.compress(view, current_tokens=count_messages_tokens(view))
+        assert summarize.call_count == 2 and engine._store_complete_frontier() > frontier
+        assert WARNING not in caplog.text and CONFLICT not in caplog.text
+        kept = {row["content"] for row in result}
+        assert not kept & {row["content"] for row in stale}  # their summary stands in their place
+        assert engine._store.get_session_messages(engine._session_id) == rows
     finally:
         engine.shutdown()
 

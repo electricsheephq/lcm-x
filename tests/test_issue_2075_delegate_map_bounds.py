@@ -50,7 +50,7 @@ def test_rows_unchanged_at_scale_and_boundaries_hold_only_digests(host, monkeypa
         auxiliary_ids.append(auxiliary_id)
         ctx.hooks["subagent_start"][0](child_session_id=auxiliary_id, parent_session_id="parent")
         markers = ({"_memory_write_origin": "background_review"} if index % 2 else
-                   {"enabled_toolsets": ["memory", "skills"]})
+                   {"_memory_write_context": "background_review"})
         auxiliary = Agent(auxiliary_id, **{**DELEGATE, **markers})
         auxiliary.start(engine)
         auxiliary.turn(ctx, child_view(1), engine)

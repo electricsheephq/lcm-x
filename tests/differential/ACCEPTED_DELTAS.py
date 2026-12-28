@@ -103,3 +103,20 @@ ACCEPTED_DELTAS.append(AcceptedDelta(
     i3448_fits_after_a_rejection,
     baselines=("v0.28.0",),
 ))
+
+
+def i1247_32k_history_is_summarised(case, ga, cand, failure):
+    """#1247: only the observed 32K cell, and only while every message that left the list is under a summary."""
+    return (case.get("id") == "i1139_small_window_32k" and cand["uncovered_rows"] == 0
+            and failure["detail"] in (dict(metric="compress_runs", ga=49, candidate=78),
+                                      dict(metric="summarizer_calls", ga=3, candidate=128)))
+
+
+ACCEPTED_DELTAS.append(AcceptedDelta(
+    "D1247_32K_HISTORY_IS_SUMMARISED", "https://github.com/electricsheephq/lcm-x/issues/1247",
+    ("public",), "R3",
+    "#1247: GA stopped summarising after the second turn and left 734 messages neither live nor summarised. "
+    "The candidate summarises all of them: 128 instead of 3 provider calls over 40 turns with nine tool calls each.",
+    i1247_32k_history_is_summarised,
+    baselines=("v0.28.0",),
+))

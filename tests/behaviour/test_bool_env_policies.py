@@ -114,7 +114,7 @@ RAW_READERS = {
         "_parse_int_env", "_parse_float_env", "_parse_bool_env", "_parse_str_env",
         "_disabled_tool_names", "host_message_uid_mode", "ingest_ledger_mode", "_parse_int_env_with_source",
         "_parse_float_env_with_source", "resolve_hermes_home", "_lcm_config_string_with_source",
-        "_warn_env_range", "from_env", "containment_base_dir", "companion_enable_command",
+        "_warn_env_range", "from_env", "containment_base_dir", "_companion_target", "companion_command",
     },
     "db_bootstrap.py": {"_integrity_check_interval_hours"},
     # ORT_DISABLE_TELEMETRY is ONNX Runtime's own switch, read with that library's words (#3769), not an LCM_* policy.
@@ -124,6 +124,7 @@ RAW_READERS = {
     # The default-off recorder (#2243): its directory in install, its byte cap and
     # the profile-scoped HERMES_SESSION_* fallback in _command_context.
     "recorder.py": {"install", "start", "_command_context"},
+    "rollup_periods.py": {"host_zone"},  # Was LCM_SUMMARY_TIME_ZONE given as "UTC", or is that the default (#3280)?
 }
 
 

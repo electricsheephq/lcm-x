@@ -1,0 +1,1 @@
+- Fix: Chats open across a plugin reload keep read-only lookups, LCM-X compaction and the replacement store’s locks when the old engine closes. Thanks to @supplefrog and @DKshad0w (#2506, #4016).

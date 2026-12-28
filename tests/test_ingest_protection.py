@@ -1561,7 +1561,8 @@ def test_payload_bearing_key_uses_neutral_child_field_path(tmp_path):
     _store_id, _content, tool_calls = _single_message_row(engine, role="assistant")
     assert "data:image" not in tool_calls
     assert DATA_PAYLOAD[:80] not in tool_calls
-    payloads = [json.loads(path.read_text()) for path in _externalized_files(tmp_path)]
+    # Only the files the row names: a busy database makes the ingest run again, and the first run's files stay.
+    payloads = [json.loads((tmp_path / "externalized" / ref).read_text()) for ref in _extract_refs(tool_calls)]
     field_paths = [payload["field_path"] for payload in payloads]
     assert len(field_paths) == 2
     assert all("data:image" not in field_path for field_path in field_paths)

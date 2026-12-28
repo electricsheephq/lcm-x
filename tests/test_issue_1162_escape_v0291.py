@@ -915,7 +915,7 @@ def test_t11_prepared_escape_promotes(tmp_path, summaries, lines, monkeypatch):
         covered = tuple(int(r["store_id"]) for r in stored[:3])
         prepared = leaf_prep.PreparedLeaf(
             "S", "conv", 0, covered,
-            leaf_prep.coverage_digest([(r["store_id"], r["content"]) for r in stored[:3]]),
+            leaf_prep.coverage_digest([(r["store_id"], r["content"], None) for r in stored[:3]]),
             leaf_prep.route_fingerprint(engine._config), "Earlier turns.\nExpand for details about: turns",
             1, "stub", count_messages_tokens([retained, a, b]), 20)
         monkeypatch.setattr(leaf_prep, "ready_chain", lambda *_args: [prepared])

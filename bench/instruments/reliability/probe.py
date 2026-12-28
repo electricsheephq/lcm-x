@@ -66,6 +66,7 @@ MOVED = {
     "orphan_drop": ("session_rules/turns.py", "def _drop_stray_tool_results"),
     "commit_telemetry": ("agent/conversation_compression_telemetry.py", "context compression attempt telemetry: %s"),
     "tool_dispatch": ("tools/calls.py", "def handle_function_call("),
+    "viewer": ("acp_adapter/entry.py", "agent = GatewayACPAgent()"),  # v1.1.0 removed server.py
     "webhook_session": ("gateway/platforms/webhook.py", 'return f"webhook:v2:{token}"'),
     "webhook_close": ("gateway/platforms/webhook.py", "async def _end_webhook_session"),
 }

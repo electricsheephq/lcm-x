@@ -26,7 +26,7 @@ _HEAD_SEPARATOR = "\n\n---\n\n"
 _HARD_STOP = "time_budget_exhausted"
 _EXITS = {
     "hard-budget": _HARD_STOP,
-    "soft-after-condensation": "soft_target_reached",
+    "budget-after-condensation": _HARD_STOP,
     "stub-first": "stub_first_exit",
     "below-threshold-cleanup": None,
     "route-refused": "summary_route_unavailable",
@@ -64,7 +64,7 @@ def _seed(engine, cell):
     engine.ingest(deepcopy(rows))
     ids = [row["store_id"] for row in _rows(engine)]
     assert len(ids) == len(rows)
-    groups = (ids[:4], ids[4:8]) if cell == "soft-after-condensation" else (ids[:8],)
+    groups = (ids[:4], ids[4:8]) if cell == "budget-after-condensation" else (ids[:8],)
     frontier = 0
     nodes = []
     for group in groups:
@@ -132,8 +132,8 @@ def _run(home, host_state, patch, cell, mode):
     def summarize(**kwargs):
         nonlocal offset
         calls.append(kwargs["depth"])
-        if cell == "soft-after-condensation":
-            offset += 50
+        if cell == "budget-after-condensation":
+            offset += 95  # the leaf after it would end past the hard bound
         return "Earlier synthetic turns.\nExpand for details about: turns", 1
 
     def bind(stack):
@@ -260,8 +260,8 @@ def test_no_leaf_exit_preserves_host_rows(cell, paired_passes):
         assert result.leaves == 0, mode
         # An exit that never reaches the sweep leaves its stop reason at the initial empty string.
         assert (result.stop or None) == _EXITS[cell], (mode, result.status, result.noop_reason)
-        assert result.condensations == (1 if cell == "soft-after-condensation" else 0)
-        assert result.summary_calls == ([1] if cell == "soft-after-condensation" else [])
+        assert result.condensations == (1 if cell == "budget-after-condensation" else 0)
+        assert result.summary_calls == ([1] if cell == "budget-after-condensation" else [])
         assert [row["message_uid"] for row in result.output] == [row["message_uid"] for row in result.input_rows]
         if cell in {"below-threshold-cleanup", "no-progress-hold", "stub-first"}:
             assert result.status == "sanitized"

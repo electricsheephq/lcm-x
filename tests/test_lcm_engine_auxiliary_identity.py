@@ -142,7 +142,7 @@ class TestSessionRollover:
             def __init__(self, session_id: str, parent_session_id: str):
                 self.session_id = session_id
                 self._parent_session_id = parent_session_id
-                self.enabled_toolsets = ["memory", "skills"]
+                self._memory_write_origin = "background_review"
                 self.log_prefix = ""
 
             def on_session_start(self, lcm_engine: LCMEngine) -> None:
@@ -198,7 +198,7 @@ class TestSessionRollover:
             def __init__(self, session_id: str, parent_session_id: str):
                 self.session_id = session_id
                 self._parent_session_id = parent_session_id
-                self.enabled_toolsets = ["memory", "skills"]
+                self._memory_write_origin = "background_review"
                 self.log_prefix = ""
 
             def notify_context_engine(self, lcm_engine: LCMEngine) -> None:
@@ -408,7 +408,7 @@ class TestSessionRollover:
             def __init__(self, session_id: str, parent_session_id: str):
                 self.session_id = session_id
                 self._parent_session_id = parent_session_id
-                self.enabled_toolsets = ["memory", "skills"]
+                self._memory_write_origin = "background_review"
                 self.log_prefix = ""
 
             def update_context_engine(self, lcm_engine: LCMEngine) -> None:

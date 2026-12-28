@@ -5,6 +5,7 @@ rule that re-adds a reply the engine dropped; the flow tests commit its result a
 
 from __future__ import annotations
 
+from tests.old_form import old_form
 import hashlib
 import json
 import logging
@@ -603,5 +604,5 @@ def test_host_equal_or_none_preserves_p1_e2_base_bytes(tmp_path, monkeypatch, es
     engine.shutdown()
     out = trace[0]["out"]
     assert out[1]["content"].startswith("reply to T4") and not trace[0]["inserted"]
-    digest = hashlib.sha256(json.dumps(out, sort_keys=True).encode()).hexdigest()
+    digest = hashlib.sha256(json.dumps(old_form(out), sort_keys=True).encode()).hexdigest()
     assert digest == "1763c4d0b867b6b3f90f236b5ffcedef62b0da10cbaf23d09b349fc81ca45654", digest

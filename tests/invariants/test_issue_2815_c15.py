@@ -27,6 +27,7 @@ from tests.invariants.test_issue_2815_uid_restart import _view
 from tests.test_issue_1201_summary_model_only import _host
 from tests.test_issue_581_582_store_complete_survival import _rows, summaries as summaries
 from tests.test_issue_671_stub_first_exit import tool_pair
+from tests.old_joined_row import old_joined_rows  # noqa: F401  (a fixture, asked for by name)
 
 pytestmark = pytest.mark.issue(2815)
 SHAPES = ["plain", "carrier", "system-plain"]
@@ -212,6 +213,7 @@ def _observe_helper(engine):
     return patch.object(engine, "_uid_trimmed_base_replay", wraps=replay, create=True)
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 @pytest.mark.parametrize("shape", SHAPES)
 def test_keep_head_without_assembly(tmp_path, monkeypatch, summaries, shape):
     _mode(monkeypatch, "on")
@@ -237,6 +239,7 @@ def test_keep_head_without_assembly(tmp_path, monkeypatch, summaries, shape):
         assert not summaries
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 @pytest.mark.parametrize("shape", SHAPES)
 def test_three_pass_head_stability(tmp_path, monkeypatch, summaries, shape):
     paired = {}

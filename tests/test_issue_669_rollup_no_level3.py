@@ -21,6 +21,9 @@ from hermes_lcm.rollup_builder import build_day, run_rollup_maintenance
 from hermes_lcm.rollup_store import RollupStore
 from hermes_lcm.tokens import count_tokens
 
+# These tests cover the older builder, which stores that already had rollups keep.
+pytestmark = pytest.mark.usefixtures("older_rollup_store")
+
 DAY = date(2026, 7, 15)
 SCOPE = "S"
 LONG_SOURCE = "source material with durable decisions " * 40
@@ -301,5 +304,6 @@ def test_r6_rollup_success_does_not_reset_live_failures_and_the_reverse(parts, m
     store.mark_stale_for_day(DAY, SCOPE)
     calls = len(provider.calls)
     assert build_day(store, dag, config, SCOPE, DAY, circuit_breaker=other) is None
-    assert len(provider.calls) == calls + 1  # the third rollup failure opened the rollup keys; L2 was skipped
+    assert len(provider.calls) == calls + 2  # the third failure opens the rollup keys; this build still gets L2
+    assert not other.allows("<rollup>:" + config.summary_model)  # the live success didn't reset their count
     assert other.allows(config.summary_model)

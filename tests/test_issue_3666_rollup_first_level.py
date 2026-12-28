@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -47,6 +48,7 @@ def parts(tmp_path, monkeypatch):
     dag = SummaryDAG(path)
     store = RollupStore(path)
     config = LCMConfig(database_path=str(path), summary_prompt_version=1)
+    config.l3_truncate_tokens = 1  # Short weeks and months are asked for here, not stored as they are.
     # Also runs against the pinned base, where setting this attribute has no effect.
     config.rollup_from_first_level = True
     try:
@@ -116,6 +118,8 @@ def test_off_equals_main_over_a_month(parts, monkeypatch, zone):
     # The display zone alone must leave every day, row and request as main has them (#3280).
     # Main gives these digests for both zones.
     config.summary_time_zone = zone
+    # Main's requests had 120 seconds. That limit, set by hand, brings back every request as it was.
+    config.config_sources = {**config.config_sources, "summary_timeout_ms": "env:LCM_SUMMARY_TIMEOUT_MS"}
     config.summary_model = "generated-model"
     config.rollup_builds_per_pass = 8
     config.rollup_daily_target_tokens = config.rollup_daily_max_tokens = 64
@@ -220,6 +224,7 @@ def test_off_equals_main_over_a_month(parts, monkeypatch, zone):
         "fts_integrity_checked_at:messages_fts": "1796644800.0",
         "fts_integrity_checked_at:nodes_fts": "1796644800.0",
         "fts_stem_state": "ready",
+        "rollup_first_level_store": "1",
         "schema_version": "5",
     }
     rollups = {(row["scope"], row["period_kind"], row["period_start"]): row for row in data["lcm_rollups"]}
@@ -234,6 +239,15 @@ def test_off_equals_main_over_a_month(parts, monkeypatch, zone):
         ("failed", "RuntimeError: generated build failure"),
         ("stale", "incomplete: input does not fit the summary model's context window; parked until its sources change"),
     ]
+    # Since #3778 a prompt names at most half of its source. Main named half of the output limit, which did not change:
+    # with that number put back, every request must still be main's, byte for byte.
+    shorter = 0
+    for request in requests:
+        named, main_named = int(re.search(r"(?:Target ~|Maximum )(\d+) tokens", request["prompt"])[1]), request["max_tokens"] // 2
+        assert named <= main_named
+        shorter += named < main_named
+        request["prompt"] = re.sub(r"(Target ~|Maximum )\d+ tokens", rf"\g<1>{main_named} tokens", request["prompt"], count=1)
+    assert shorter
     digests = {
         name: hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         for name, value in data.items() if name != "metadata"
@@ -283,6 +297,7 @@ def test_undated_relative_words_do_not_defer_rollups(parts):
 def test_02_midnight_headers_and_date_policy(parts, monkeypatch):
     _, dag, config, _ = parts
     config.summary_model = "stub"
+    config.leaf_chunk_tokens = 1  # Both days are too long to be read from their own messages.
     stamps = [_ts(FRIDAY, 23), _ts(SATURDAY, 0), _ts(SATURDAY, 1)]
     leaf = _node(dag, "2026-11-06: Earlier decision. Today we shipped.", stamps)
     prompts = []

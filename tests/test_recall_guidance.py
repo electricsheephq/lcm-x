@@ -104,6 +104,7 @@ def test_v2_served_identically_on_every_path(monkeypatch, unit):
     from hermes_lcm import mcp_reader
     from hermes_lcm.config import LCMConfig
     from hermes_lcm.engine import LCMEngine
+    from hermes_lcm.rollup_periods import UTC_CALENDAR
 
     golden = json.loads((REPO_ROOT / 'tests/fixtures/recall_anchor_main_golden.json').read_text())
     guidance = _load_guidance_module()
@@ -111,7 +112,8 @@ def test_v2_served_identically_on_every_path(monkeypatch, unit):
     cfg = LCMConfig()
     cfg.recall_delivery_unit = unit
     shim = SimpleNamespace(_config=cfg, _disabled_tool_names=lambda: set(),
-                           _omitted_tool_names=lambda: set(), apply_identity_migration=lambda notice: None)
+                           _omitted_tool_names=lambda: set(), tool_calendar=lambda: UTC_CALENDAR,
+                           apply_identity_migration=lambda notice: None)
     monkeypatch.setattr(LCMConfig, 'from_env', classmethod(lambda cls: cfg))
     # register() imports within its independently loaded package.
     engine_module = __import__(f'{plugin.__name__}.engine', fromlist=['LCMEngine'])
@@ -119,7 +121,7 @@ def test_v2_served_identically_on_every_path(monkeypatch, unit):
     monkeypatch.setattr(engine_module, 'LCMEngine', lambda **kw: shim)
     monkeypatch.setattr(config_module.LCMConfig, 'from_env', classmethod(lambda cls: cfg))
     monkeypatch.setattr(plugin, '_engine_took_slot', lambda *a: True)
-    for variant in ('v1', 'v2'):
+    for variant in ('v1', 'look', 'v2'):  # look changes the prompt section only
         cfg.recall_guidance = variant
         engine = LCMEngine.get_tool_schemas(shim)
         captured = []
@@ -128,8 +130,8 @@ def test_v2_served_identically_on_every_path(monkeypatch, unit):
                               register_tool=lambda **kw: captured.append(kw['schema']))
         plugin.register(ctx)
         # Default invocation remains a backwards-compatible reader API.
-        reader = mcp_reader.tool_definitions(set(), cfg) if variant == 'v2' or unit == 'session' else mcp_reader.tool_definitions(set())
-        if variant == 'v1' and unit == 'hits':
+        reader = mcp_reader.tool_definitions(set(), cfg) if variant != 'v1' or unit == 'session' else mcp_reader.tool_definitions(set())
+        if variant != 'v2' and unit == 'hits':
             assert json.dumps(engine) == golden['engine_schemas']
             assert json.dumps(captured) == golden['engine_schemas']
             assert json.dumps(reader) == golden['reader_schemas']

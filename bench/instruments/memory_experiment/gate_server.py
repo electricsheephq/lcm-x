@@ -8,15 +8,17 @@ opens the store, then checks them against its own gate at the first call.
     python -I -B gate_server.py SPEC
 
 ``SPEC`` is a private JSON file: ``root`` (the checkout), ``home`` (HOME and HERMES_HOME of the harness), ``folder``
-(the moment), ``arm``, ``export`` and ``export_sha256`` (arm G), ``cap``, ``budget``, ``counter``, ``definitions``,
-and ``log``. The log holds no text (R10.9): a listed tool's name, the call's id as the command line gives it, sizes,
+(the moment), ``arm``, ``export`` and ``export_sha256`` (arm G), ``vectors`` (set-up V: the local model's folder and
+the checksums of its files; ``meaning``), ``cap``, ``budget``, ``counter``, ``definitions``, and ``log``. The log holds no text (R10.9): a listed tool's name, the call's id as the command line gives it, sizes,
 flags and hashes; of a refused name only that it was not in the list. It is created new with mode 600 (a log that is
 already there stops the server) and only appended to."""
 
 import json
 import os
 import re
+import socket
 import sys
+import threading
 import time
 from hashlib import sha256
 
@@ -85,13 +87,15 @@ def plain_id(value):
 class Server:
     def __init__(self, spec):
         self.spec, self.gate, self.log_path = spec, None, spec["log"]
+        self.loading, self.writing = None, threading.Lock()  # set-up V: the model, loaded beside the first answers
         descriptor = os.open(self.log_path, os.O_CREAT | os.O_EXCL | os.O_APPEND | os.O_WRONLY, 0o600)
         os.fchmod(descriptor, 0o600)
         self.out = open(descriptor, "a", encoding="utf-8")  # new, never one that was there (R11.6)
 
     def log(self, entry):
-        self.out.write(json.dumps(entry, sort_keys=True) + "\n")
-        self.out.flush()
+        with self.writing:
+            self.out.write(json.dumps(entry, sort_keys=True) + "\n")
+            self.out.flush()
 
     def open_gate(self):
         """The arm's gate on the moment, as the chain builds it; refused when its definitions are not the ones the
@@ -103,7 +107,8 @@ class Server:
         spec = self.spec
         moment = prompt.Moment.from_folder(spec["folder"])
         records = export_records(spec["export"], spec["export_sha256"]) if spec.get("export") else []
-        store = StoreReader(moment.db, moment.home, config=moment.config(), environ={})
+        store = self.loading.wait() if self.loading else \
+            StoreReader(moment.db, moment.home, config=moment.config(), environ={})
         gate = reader.Gate(spec["arm"], moment, store, records, cap=spec["cap"], budget=spec["budget"])
         if json.dumps(gate.definitions, sort_keys=True) != json.dumps(spec["definitions"], sort_keys=True):
             raise RuntimeError("the gate's tools are not the ones the session was given")
@@ -120,6 +125,10 @@ class Server:
         gate, started = self.gate, time.monotonic()
         listed = name in gate.names()
         entry, stop = gate.turn(name, arguments if isinstance(arguments, dict) else {})
+        if gate.without:
+            from bench.instruments.memory_experiment.meaning import NoVectors
+
+            raise NoVectors
         if stop:
             text = reader.NO_CALL if stop == "call limit" else reader.ROOM_UP
             self.log({"stop": stop, "listed": listed, "tool": name if listed else None, "call": call_id,
@@ -154,7 +163,8 @@ class Server:
             except Exception as error:  # noqa: BLE001 - the session fails; the cause is a type name only
                 given = name in [d["name"] for d in self.spec["definitions"]]
                 self.log({"stop": "gate error", "cause": type(error).__name__, "call": call_id,
-                          "tool": name if given else None})
+                          "tool": name if given else None,
+                          **({"without_vectors": 1} if type(error).__name__ == "NoVectors" else {})})
                 return {"jsonrpc": "2.0", "id": ident, "error": {"code": -32603, "message": "the gate failed"}}
             result = {"content": [{"type": "text", "text": text}], "isError": refused}
         elif method == "ping":
@@ -167,11 +177,22 @@ class Server:
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     spec = json.loads(open(argv[0], encoding="utf-8").read())
+    kept, vectors = {}, spec.get("vectors")
+    if vectors:  # set-up V: before anything else, for this starts the process again
+        sys.path.insert(0, spec["root"])
+        from bench.instruments.memory_experiment import meaning
+
+        if not spec.get("only_load"):
+            meaning.outlast()
+        kept = {**meaning.block_network(), **meaning.environment(vectors["folder"])}
+        socket.has_ipv6 = False  # the model's library opens a socket at import only to look for it
     clear_environment(spec["home"])
+    os.environ.update(kept)
     out = sys.stdout  # the protocol's channel; nothing else may write to it, and nothing goes to the error stream
     sys.stdout = sys.stderr = open(os.devnull, "w")
     os.umask(0o077)
-    sys.path.insert(0, spec["root"])
+    if not vectors:
+        sys.path.insert(0, spec["root"])
     import logging
 
     logging.disable(logging.CRITICAL)
@@ -187,6 +208,12 @@ def main(argv=None):
     server = Server(spec)
     server.log({"started": True, "environment": sorted(os.environ)})
     with fixed_counter(spec["counter"]):
+        if vectors:
+            server.loading = meaning.Loading(spec, server.log)
+            server.loading.thread.start()
+            if spec.get("only_load"):  # the run's one start before its first session
+                server.loading.thread.join()
+                return int(server.loading.store is None)
         for line in sys.stdin:
             if not line.strip():
                 continue
@@ -198,6 +225,9 @@ def main(argv=None):
             if reply is not None:
                 out.write(json.dumps(reply) + "\n")
                 out.flush()
+    if vectors:
+        server.loading.end()
+        os._exit(0)  # a load that did not end in its time is not waited for
     return 0
 
 

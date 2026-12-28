@@ -121,6 +121,7 @@ fi
 # companion's dependency-consent prompt; neither a TTY nor this script is consent.
 COMPANION="hermes-lcm-x-local-embeddings"
 COMPANION_SOURCE="electricsheephq/lcm-x/companions/$COMPANION"
+COMPANION_COMMIT="5f3848c49456db48bdbf11ed42cace5d9d9823cf"  # the same as in config.py
 if command -v hermes >/dev/null 2>&1; then
   if [[ "$LEGACY_PLUGIN_SEPARATE" == 0 ]]; then
     hermes -p "$INSTALL_PROFILE" plugins enable hermes-lcm-x
@@ -131,7 +132,7 @@ if command -v hermes >/dev/null 2>&1; then
   # An explicit pinned install moves with install --force --ref, never update.
   COMPANION_TARGET="$TARGET_ROOT/plugins/$COMPANION"
   if ! LCM_X_REF="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null)" || [[ ! "$LCM_X_REF" =~ ^[0-9a-f]{40}$ ]]; then
-    echo "Cannot pin the optional companion without a Git commit; supply the core's published full commit SHA. Retry: $HERMES_COMMAND plugins install $COMPANION_SOURCE --ref <LCM-X-40-character-SHA>"
+    echo "This copy has no Git commit to pin the optional companion to. Retry: $HERMES_COMMAND plugins install $COMPANION_SOURCE --ref $COMPANION_COMMIT --enable"
   elif [[ -L "$COMPANION_TARGET" ]]; then
     echo "Preserving companion symlink: $COMPANION_TARGET"
     echo "This host cannot replace an external symlink. Move only this link aside by hand,"
@@ -147,7 +148,7 @@ if command -v hermes >/dev/null 2>&1; then
   fi
 else
   echo "Hermes CLI unavailable; after installing Hermes and checking legacy migration, run: $HERMES_COMMAND plugins enable hermes-lcm-x"
-  echo "Then run: $HERMES_COMMAND plugins install $COMPANION_SOURCE --ref <LCM-X-40-character-SHA>"
+  echo "Then run: $HERMES_COMMAND plugins install $COMPANION_SOURCE --ref $COMPANION_COMMIT --enable"
 fi
 echo "If the companion is disabled, run: $HERMES_COMMAND plugins enable $COMPANION"
 

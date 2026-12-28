@@ -31,7 +31,8 @@ def scheduled_engine(tmp_path, monkeypatch):
     scheduler = maintenance_scheduler._RollupMaintenanceScheduler(kind="incremental embedding")
     monkeypatch.setattr(maintenance_scheduler, "_EMBEDDING_MAINTENANCE_SCHEDULER", scheduler)
     monkeypatch.setattr(scheduler, "schedule", lambda key, job, **options: jobs.append((job, options)))
-    monkeypatch.setattr(embedding_maintenance, "start_local_model_prepare", lambda *a, **kw: False)
+    # conftest.py already replaces start_local_model_prepare. A second replacement here would be undone last and
+    # leave conftest.py's stand-in behind for every later test.
     monkeypatch.setattr(embedding_provider, "probe_provider_availability",
                         lambda config: {"available": True, "detail": "synthetic"})
     monkeypatch.setattr(command, "resolve_provider", lambda config, **kw:

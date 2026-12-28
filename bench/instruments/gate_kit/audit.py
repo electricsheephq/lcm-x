@@ -35,6 +35,7 @@ from bench.instruments.reliability import plugin_tree  # noqa: E402
 from bench.instruments.reliability.scorers import externalized, multiset, tool_calls  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[3]
+SHOWN_PART = plugin_tree.shown_summary_part(REPO)
 FLOORS = {"turns": 200, "delegated_children": 10, "compactions": 20, "compactions_then_restart": 5, "restarts": 10,
           "restarts_cold": 5, "restarts_warm": 5, "undo_resend": 10, "tool_calls": 50, "tool_call_repeats": 10,
           "host_sources": 2}
@@ -204,7 +205,8 @@ def carrier_remainder(content, header, nodes, same_lineage):
     _generated_context_carrier_remainder; the stored row is the user's own row, which LCM-X matches by this remainder,
     reconcile.py _merged_pair_row): hosts that repair role alternation merge LCM's user-role summary with the next
     user row (``prev + "\\n\\n" + next``). Each part ``[<Label> Summary (dN, node N)]\\n<summary>\\n[Expand for
-    details: <hint>]`` must match its node in the store byte for byte, as LCM-X's verifier requires (engine.py
+    details: <hint>]`` must match its node in the store byte for byte, as stored or as LCM-X shows it
+    (``SHOWN_PART``: a confirmation phrase or a memory tag in a summary is shown changed), as LCM-X's verifier requires (engine.py
     _verified_lcm_summary_prefix: dag.get_node, the node's depth, the rendered part): ``nodes`` holds summary_nodes
     (dag.py:208) as node_id -> (session_id, depth, summary, expand_hint). The node's session must be in the row's
     lineage (``same_lineage``; LCM-X checks its bound session, and a rotation moves the nodes to the newest child).
@@ -217,7 +219,8 @@ def carrier_remainder(content, header, nodes, same_lineage):
             return content
         label = {0: "Recent", 1: "Session Arc", 2: "Durable"}.get(node[1], f"Depth-{node[1]}")
         part = f"[{label} Summary (d{node[1]}, node {hit.group(2)})]\n{node[2]}\n[Expand for details: {node[3] or ''}]"
-        if not text.startswith(part, pos):
+        part = next((form for form in (part, SHOWN_PART(part)) if text.startswith(form, pos)), None)
+        if part is None:
             return content
         pos, parts = pos + len(part), parts + 1
         if not (text.startswith("\n\n---\n\n", pos) and header.match(text, pos + 7)):

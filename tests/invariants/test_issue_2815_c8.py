@@ -266,9 +266,9 @@ def test_stub_first_exit_uses_the_base_replay_boundary(tmp_path, monkeypatch, su
             def boundary(rows, *args, uid_first=True, **kwargs):
                 result = store_map(rows, *args, uid_first=uid_first, **kwargs)
                 if len(rows) > 3 and rows[0]["content"] == view[1]["content"]:
-                    # A base mapping to a different successor prevents adoption.
-                    # The UID-first map can instead confirm the actual successor.
-                    result[id(rows[3])] = ids[4 if uid_first and mode == "on" else 5]
+                    # A base map that does not know the successor prevents adoption.
+                    # The UID-first map can instead confirm it.
+                    result[id(rows[3])] = ids[4] if uid_first and mode == "on" else 0
                 return result
 
             with monkeypatch.context() as patch:

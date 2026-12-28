@@ -42,21 +42,23 @@ each feature does and why, see [Feature overview](features-overview.md).
    `LCM_EMBEDDING_API_KEY_ENV` (default `LCM_EMBEDDING_API_KEY`) with
    `SILICONFLOW_API_KEY` as a fallback for OpenAI-compatible embeddings.
 
-Check what actually took effect at runtime with `/lcm status` (reports config
-sources) and `/lcm doctor` (flags ignored YAML keys and misconfiguration).
+Check what actually took effect at runtime in Hermes' terminal or desktop app
+with `/lcm status` (reports config sources) and `/lcm doctor` (flags ignored YAML keys and misconfiguration).
 
 ## Profile: default chat assistant
 
 Nothing to configure. Enable the plugin and stop:
 
-```yaml
-# ~/.hermes/config.yaml
-plugins:
-  enabled:
-    - hermes-lcm-x
-context:
-  engine: lcm-x
+```bash
+hermes plugins enable hermes-lcm-x
+hermes config set context.engine lcm-x
 ```
+
+If you edit Hermes' `config.yaml` by hand instead, add `- hermes-lcm-x` to the
+`enabled:` list inside the `plugins:` block, and set `engine: lcm-x` inside the
+`context:` block. Add a block or list only if the file has none: with the same
+name twice, Hermes can't read the file and goes on with its last good settings,
+or with its defaults if it has none.
 
 You get bounded active context, the summary DAG, lossless recovery, and the
 full `lcm_*` tool set at their tested defaults. The defaults are the
@@ -123,7 +125,7 @@ export LCM_EMBEDDING_PROVIDER=voyage          # or: fastembed / ollama (below)
 export LCM_EMBEDDING_MODEL=voyage-4-lite
 export VOYAGE_API_KEY=...                     # free key from dash.voyageai.com
 
-# The /lcm operator commands used below are an opt-in surface
+# The /lcm embed commands used below are locked without this
 export LCM_ENABLE_SLASH_COMMAND=1
 ```
 
@@ -152,7 +154,7 @@ export LCM_TEMPORAL_ROLLUPS_ENABLED=true
 
 export LCM_EMBEDDINGS_ENABLED=true
 export LCM_EMBEDDING_PROVIDER=fastembed       # in-process ONNX, CPU-friendly
-# Default model downloads ~90–130 MB once at warmup (bge-small / MiniLM class)
+# Default model (bge-small) downloads 67 MB once at warmup
 
 # Or, if you run Ollama on a verified loopback endpoint:
 # export LCM_EMBEDDING_PROVIDER=ollama
@@ -228,14 +230,14 @@ even if the configured endpoint happens to be local.
 hermes plugins list   # plugin + engine loaded
 ```
 
-The `/lcm` operator commands below require the opt-in command surface:
+`/lcm status`, `/lcm map` and `/lcm doctor` need no setting. `/lcm rollups` and
+`/lcm embed` below are locked without this one:
 
 ```bash
 export LCM_ENABLE_SLASH_COMMAND=1
 ```
 
-(Without it, the `lcm_status` / `lcm_doctor` *agent tools* still cover the
-read-only checks — ask the agent to call them.) Then in a session:
+Then in a session:
 
 ```
 /lcm status           # effective config + sources, context pressure

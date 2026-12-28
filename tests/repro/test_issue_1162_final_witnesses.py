@@ -8,6 +8,7 @@ from hermes_lcm.tokens import count_message_tokens
 from tests.differential.cases import call
 from tests.harness import make_engine
 from tests.repro.test_issue_1162_review_probes import SYSTEM, _leaf, _text
+from tests.old_joined_row import old_joined_rows  # noqa: F401  (a fixture, asked for by name)
 
 
 SUMMARY = "The escaped source explained the synthetic task."
@@ -58,6 +59,7 @@ def test_witness_was_transformed_before_selection(shape, tmp_path):
         engine.shutdown()
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 @pytest.mark.parametrize("shape", ["coalesce", "carrier", "fold", "splice"])
 def test_witness_was_transformed_after_selection(shape, tmp_path):
     engine = make_engine(tmp_path, window=16_000, conversation_id="conv", temporal_rollups_enabled=False)

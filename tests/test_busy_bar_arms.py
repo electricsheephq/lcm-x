@@ -119,14 +119,31 @@ def run_driver(script, tree, output, work, *flags):
     return gate.read(output), command
 
 
+# The driver, but a run ends only when each expected writer has held the lock: on a busy machine the few operations can
+# be over before a writer's thread gets there. A writer that never does leaves the assertion below red.
+WAITING_DRIVER = """import runpy, sys, time
+sys.path.insert(0, {folder!r})
+import arms
+finish = arms.StorageArms.finish
+def wait_and_finish(self, output):
+    until = time.monotonic() + 30
+    while not {expected!r} <= {{hold["writer"] for hold in self.recorder.records}} and time.monotonic() < until:
+        time.sleep(0.01)
+    return finish(self, output)
+arms.StorageArms.finish = wait_and_finish
+runpy.run_path({driver!r}, run_name="__main__")
+"""
+
+
 @pytest.mark.parametrize("writer,expected", [
     ("stem", {"stem-batch"}), ("integrity", {"integrity-scan"}),
     ("embedding", {"embedding-vector-batch"}),
     ("all", {"stem-batch", "integrity-scan", "embedding-vector-batch"}),
 ])
 def test_writer_arm_smoke(tmp_path, writer, expected):
-    output = tmp_path / "arms.jsonl"
-    rows, _ = run_driver(Path(driver.__file__), TREE, output, tmp_path / "work",
+    output, script = tmp_path / "arms.jsonl", tmp_path / "waiting_driver.py"
+    script.write_text(WAITING_DRIVER.format(folder=str(Path(driver.__file__).parent), driver=driver.__file__, expected=expected))
+    rows, _ = run_driver(script, TREE, output, tmp_path / "work",
                          "--background-writers", writer, "--stem-backlog", "1001", "--record-holds")
     for i, row in enumerate(rows):
         details = row["storage_arms"]

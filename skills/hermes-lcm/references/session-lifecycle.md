@@ -28,7 +28,10 @@ storage lease, run the same ingest/compaction/tool paths as before unload, and
 release handles again once all concurrent leases exit. Across fresh-import
 reloads on the same `PluginManager`, hooks continue resolving surviving clones
 through a manager-scoped weak registry and revalidate the selected binding
-under the engine's lifecycle lock.
+under the engine's lifecycle lock. The request middleware also recognizes
+these chats when deciding whether to suppress native compaction. When a
+chat survives in the same home, the replacement opens the existing store
+so read-only lookups work between turns. Disable releases that writer.
 
 When the last registration for a profile unloads, surviving clones can
 still ingest and use text recall. Queued embedding jobs may be discarded;

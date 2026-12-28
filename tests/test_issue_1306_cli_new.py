@@ -28,6 +28,9 @@ def engine(tmp_path, monkeypatch, request):
     tokens._count_tokens_cached.cache_clear()
     monkeypatch.setattr(escalation, "_call_llm_for_summary",
                         lambda *args, **kwargs: "Earlier turns retained. Expand for details about: turns")
+    # #3605: a session end waits only 50 ms for our own background writers, then leaves the session unfinished.
+    # Every host from 1.0.3 on starts a new engine for the next chat, so these tests wait for the writers instead.
+    monkeypatch.setattr("hermes_lcm.engine._SESSION_END_BUSY_TIMEOUT_MS", 30_000)
     instance = LCMEngine(config=LCMConfig(database_path=str(tmp_path / "lcm.db"),
                                          fresh_tail_count=2, leaf_chunk_tokens=64,
                                          # The warm-up thread writes to the store: a session end waits only 50 ms for it.
@@ -142,9 +145,11 @@ def test_finalized_foreground_rejects_unregistered_child_frame(engine):
 
 
 def reset_helpers():
-    """What newer Hermes (v0.23.6, v1.0.2) imports inside its reset. The test Python has none of Hermes' packages, and
+    """What newer Hermes (v0.23.6, v1.0.2, v1.1.0) imports inside its reset. The test Python has none of Hermes' packages, and
     Hermes only logs a failed import there: without these the engine would silently keep its old session."""
     return patch.dict(sys.modules, {
+        # v1.1.0: books advisor usage of a mixture-of-agents client; the test's agent has no client.
+        "agent.turn_usage": SimpleNamespace(flush_pending_moa_usage=lambda agent, *, session_id=None: False),
         "agent.prompt_cache_lifecycle": SimpleNamespace(
             session_totals_lock=lambda agent: contextlib.nullcontext(), reset_prompt_cache_session=lambda agent: None),
         "agent.conversation_compression": SimpleNamespace(

@@ -147,6 +147,7 @@ opens and MCP schemas/results; store building keeps defaults. Repeat the answer'
 options when judging. Non-empty sorted `recall_options` appear in the manifest
 and `/opt:k=v,...` arm suffix (values JSON-encoded, so a string reads `"time"`); control
 and treatment pair on the same harness. `recall_delivery_unit` is refused: use `--delivery-unit`.
+So is `recall_guidance=look`: it only changes the host's system prompt, which FMP doesn't build.
 
 For [#995 step 1](https://github.com/electricsheephq/lcm-x/issues/995):
 A0 = `--store-text plain --hit-label role`; A1 = `--store-text plain --hit-label speaker`;

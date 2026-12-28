@@ -76,9 +76,10 @@ the sum of those over the lineage's distinct identities. With `--since`, a score
 an identity beyond the most any earlier, unscored segment holds. Host summary rows (`_compressed_summary`) are not
 expected. A user row that begins with LCM's summary carrier (`[<Label> Summary (dN, node N)]` parts, each ending
 `[Expand for details: ...]`, as the host merges it with the next user row) is the user text behind the carrier, as
-LCM-X matches it, only when every part matches its node in the store byte for byte (LCM-X's verifier, engine.py
-`_verified_lcm_summary_prefix`; the node's session in the row's lineage); otherwise the whole row is ordinary user
-content. A merged row is one occurrence with a row of the same text and timestamp. A merged row of a text the lineage
+LCM-X matches it, only when every part matches its node in the store byte for byte, as stored or as LCM-X shows it
+(`plugin_tree.shown_summary_part`, read from the tree that holds this kit, so run the kit from the tree under test;
+LCM-X's verifier, engine.py `_verified_lcm_summary_prefix`; the node's session in the row's lineage); otherwise the
+whole row is ordinary user content. A merged row is one occurrence with a row of the same text and timestamp. A merged row of a text the lineage
 also holds at another timestamp may be the host's merged copy (a rotation handoff stamps it anew) or a resend: it is
 not counted and is listed for a hand check (`merged_carrier_repeat`). A row that is only a verified carrier, or begins with one of LCM-X's prefix carriers (objective,
 task list, overflow recovery), is not expected, with one exception (`todo_expected`, #2377): a stored user row equal

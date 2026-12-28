@@ -1,5 +1,6 @@
 """Issue #3405: one LRU bound for all background merge-preparation state."""
 
+from collections import Counter
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -43,7 +44,7 @@ def seeded(make_engine, worker, prep, monkeypatch):
         job = original if index == 0 else replace(
             original, db_path=db_path, conversation_id=f"conv-{index}",
         )
-        job = replace(job, merge_plan=leaf_prep._plan_merges(engine, job))
+        job = replace(job, merge_plan=leaf_prep._plan_merges(engine, job), tries=Counter())
         prep._prepare_merges(job, conn=None)
         return job
 
@@ -165,7 +166,8 @@ def backlog(prep, make_engine, worker, monkeypatch):
     prep.discard(original.db_path)
 
 
-def test_queued_plans_are_evicted_without_dropping_jobs(prep, backlog):
+def test_queued_plans_are_evicted_without_dropping_jobs(prep, backlog, monkeypatch):
+    monkeypatch.setattr(leaf_prep, "_PER_PROCESS", 2 * CAP)  # apart from the queue's own bound (#1145)
     original, plan = backlog
     jobs = [original]
     assert leaf_prep._LeafPrep.enqueue(prep, original)

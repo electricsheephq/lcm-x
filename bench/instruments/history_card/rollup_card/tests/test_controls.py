@@ -15,7 +15,8 @@ B2_COUNTS = {
     "mute line 19": (19, 80, 0, 20),
     "relative line 20": (20, 79, 20, 21),
 }
-CASES = ("PASS", "B1", "B2 answer", "B2 none", "B3 week", "B3 month", "B4", "B5", "INCONCLUSIVE",
+STORED = "PASS, short periods stored without a call"  # As in the product (512 tokens); the other cases ask for every period.
+CASES = ("PASS", STORED, "B1", "B2 answer", "B2 none", "B3 week", "B3 month", "B4", "B5", "INCONCLUSIVE",
          "B3 week values", "B3 month values", *B2_COUNTS)
 
 
@@ -27,7 +28,7 @@ class ControlLane(Prepared):
     def call(self, system, user, max_tokens):
         reply = super().call(system, user, max_tokens)
         source = "\n".join(user[0].splitlines()[1:-1])
-        daily = any(label in system for label in ("Target ~5000 tokens.", "Maximum 2500 tokens."))
+        daily = max_tokens in (10_000, 5_000)  # the day build's output limits
         facts = [fact for fact in self.manifest["facts"] if fact["value"] in source]
         if self.arm == "on" and self.case == "B5" and system.startswith("Summarize this conversation segment"):
             return SimpleNamespace(text="", meta=dict(prompt_tokens=len(source) // 4, completion_tokens=0))
@@ -91,7 +92,8 @@ class ControlReader(FixedReader):
 
 
 @pytest.mark.usefixtures("product")
-def test_controls(tmp_path, capsys):
+def test_controls(tmp_path, capsys, monkeypatch):
+    from hermes_lcm import rollup_builder
     results = {case: [] for case in CASES}
     for seed in range(1, 11):
         manifest = mini(seed)
@@ -104,8 +106,12 @@ def test_controls(tmp_path, capsys):
         for case in CASES:
             target = work / case
             target.mkdir()
+            monkeypatch.setattr(rollup_builder, "_OWN_TEXT_MAX_TOKENS", 512 if case == STORED else 0)
             built = run.build(manifest, original, target, ledger, dict(stage="build", seed=seed),
                               prepared=lambda arm: ControlLane(manifest, arm, case))
+            stored = {row["kind"] for row in built["on"]["rollups"]
+                      if row["ready"] and not any(attempt["calls"] for attempt in row["attempts"])}
+            assert stored == ({"week", "month"} if case == STORED else set())
             reads = run.read(manifest, {arm: target / built[arm]["store"] for arm in run.ARMS}, target,
                              ledger, dict(stage="read", seed=seed), prepared=lambda arm: ControlReader(manifest, arm, case))
             if case == "B4":
@@ -118,7 +124,7 @@ def test_controls(tmp_path, capsys):
     for case, pairs in results.items():
         result = score.bars(pairs)
         expected = case if case in ("PASS", "INCONCLUSIVE") else "MISS"
-        if case in ("mute line 19", "relative line 20"):
+        if case in (STORED, "mute line 19", "relative line 20"):
             expected = "PASS"
         missed = [case] if expected == "MISS" else []
         counts = tuple(result[key] for key in ("answer_right_off", "answer_right_on", "none_wrong_off", "none_wrong_on"))

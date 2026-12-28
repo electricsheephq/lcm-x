@@ -204,8 +204,7 @@ def test_unmatched_child_view_is_a_visible_fallback(host, caplog):
 @pytest.mark.parametrize("markers", [
     {**DELEGATE, "_memory_write_origin": "background_review"},
     {**DELEGATE, "_memory_write_context": "background_review"},
-    {**DELEGATE, "enabled_toolsets": ["memory", "skills"]},
-], ids=["review-origin", "review-context", "memory-skills-only"])
+], ids=["review-origin", "review-context"])
 @pytest.mark.parametrize("route", ["shared", "resident_no_engine"])
 def test_auxiliary_sessions_store_nothing(host, markers, route):
     load, clone = host
@@ -220,6 +219,19 @@ def test_auxiliary_sessions_store_nothing(host, markers, route):
         aux.end(parent, child_view(1))
     assert child_rows(parent, "aux") == []
     assert lineage_rows(parent) == []
+    assert parent_state(parent) == before
+
+
+def test_a_subagent_with_only_skill_tools_is_stored_like_any_other(host):
+    """#3550: the tool list says what an agent may use, not whose agent it is."""
+    load, clone = host
+    ctx, _ = load()
+    parent = clone(ctx)
+    parent.on_session_start("parent", platform="cli", context_length=200_000)
+    before = parent_state(parent)
+    Agent("child", **{**DELEGATE, "enabled_toolsets": ["skills"]}).turn(ctx, child_view(0), parent)
+    assert len(child_rows(parent)) == len(child_view(0))
+    assert lineage_rows(parent) == [("child", "parent", "parent_frame")]
     assert parent_state(parent) == before
 
 
@@ -313,8 +325,8 @@ def test_platform_patterns_exclude_delegate_storage(host, tmp_path, monkeypatch,
 
 @pytest.mark.parametrize("markers", [
     {**DELEGATE, "_memory_write_origin": "background_review"},
-    {**DELEGATE, "enabled_toolsets": ["memory", "skills"]},
-], ids=["background-review", "memory-only"])
+    {**DELEGATE, "_memory_write_context": "background_review"},
+], ids=["review-origin", "review-context"])
 @pytest.mark.parametrize("seen_at", ["start", "turn"])
 def test_auxiliary_classification_survives_frame_free_end(host, tmp_path, markers, seen_at):
     load, clone = host

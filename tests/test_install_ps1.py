@@ -1147,7 +1147,7 @@ def test_without_a_cli_the_install_prints_the_host_commands_to_run(tmp_path, her
     assert result.returncode == 0, result.stderr
     assert "Hermes CLI unavailable; after installing Hermes and checking legacy migration, run:" in result.stdout
     assert "plugins install electricsheephq/lcm-x/companions/hermes-lcm-x-local-embeddings" \
-        " --ref <LCM-X-40-character-SHA>" in result.stdout
+        " --ref 5f3848c49456db48bdbf11ed42cace5d9d9823cf --enable" in result.stdout
 
 
 @windows_pwsh_only

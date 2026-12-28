@@ -60,7 +60,7 @@ def test_t1_enabled_provider_unavailable(make_engine):
     assert "embedding_provider_health: warn (fastembed optional dependency is unavailable)" in text
     assert "embedding_provider_health" in _issues(text)
     assert "status: issues-found" in text
-    assert "/lcm embed warmup" in text
+    assert "hermes -p default plugins install " in text
     assert "- embedding_provider_health: inspect warning-only" in text
 
 

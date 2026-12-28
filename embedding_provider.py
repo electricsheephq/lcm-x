@@ -28,7 +28,7 @@ from urllib.parse import urlsplit
 
 from .ingest_policy import embedding_prefix_suffix
 from .runtime_identity import _plugin_metadata, plugin_docs_url
-from .config import companion_enable_command, effective_embedding_model, LCMConfig, embedding_provider_id, lcm_env_get, normalize_embedding_provider, profile_bound
+from .config import companion_command, effective_embedding_model, LCMConfig, embedding_provider_id, lcm_env_get, normalize_embedding_provider, profile_bound
 from .tokens import count_tokens
 
 logger = logging.getLogger(__name__)
@@ -267,6 +267,8 @@ class ProviderNotWarmedUp(EmbeddingProviderError):
 
 class ProviderCircuitOpen(EmbeddingProviderError):
     """Calls are temporarily blocked after repeated provider failures."""
+
+    last_status: int | None = None  # HTTP status of the failure before the block, if it had one.
 
 
 class ProviderRateLimited(EmbeddingProviderError):
@@ -545,11 +547,15 @@ class _ResilientProvider:
         self.breaker = breaker or EmbeddingCircuitBreaker()
         self.spend_guard = spend_guard or EmbeddingSpendGuard()
 
+    _last_failure_status: int | None = None
+
     def _guarded(self, call: Callable[[], Any]) -> Any:
         if not self.breaker.allows():
-            raise ProviderCircuitOpen(
+            blocked = ProviderCircuitOpen(
                 f"{self.provider_id} embedding circuit is cooling down"
             )
+            blocked.last_status = self._last_failure_status
+            raise blocked
         if not self.spend_guard.allows():
             raise ProviderRateLimited(
                 f"{self.provider_id} embedding call-rate guard is cooling down"
@@ -564,6 +570,7 @@ class _ResilientProvider:
             # actionable VoyageError on every attempt instead of eventually
             # replacing it with a misleading cooling-down error.
             if not (isinstance(exc, VoyageError) and exc.kind == "auth"):
+                self._last_failure_status = getattr(exc, "status_code", None)
                 self.breaker.record_failure()
             raise
         # A caller handling a definitive rejection can return the error as
@@ -2403,10 +2410,7 @@ def probe_provider_availability(config: LCMConfig) -> dict[str, Any]:
         if importlib.util.find_spec("fastembed") is None:
             return result(
                 False,
-                "FastEmbed is not installed; install the dependency companion with "
-                "`hermes plugins install electricsheephq/lcm-x/companions/"
-                "hermes-lcm-x-local-embeddings --ref <LCM-X-40-character-SHA>`; "
-                f"if already installed, run `{companion_enable_command()}`. Restart Hermes after enable; "
+                f"FastEmbed is not installed; run `{companion_command()}`, then restart Hermes; "
                 f"see {plugin_docs_url('docs/embeddings-setup.md', _plugin_metadata()['version'])}",
             )
         return result(True, "fastembed is importable")
@@ -2460,7 +2464,7 @@ def probe_provider_availability(config: LCMConfig) -> dict[str, Any]:
 def fastembed_download_size_note(model_id: str) -> str:
     """Return a deliberately approximate, operator-facing download size note."""
     known = {
-        "BAAI/bge-small-en-v1.5": "about 130 MB",
+        "BAAI/bge-small-en-v1.5": "about 67 MB",
         "sentence-transformers/all-MiniLM-L6-v2": "about 90 MB",
     }
     return known.get(model_id, "model-dependent; verify available disk space")

@@ -90,7 +90,8 @@ def test_cpu_limited_doctor_keeps_provider_and_readiness(recall_engine, monkeypa
         assert "more than 2 effective CPUs" in guidance["operator_action"]
     else:
         assert guidance["action"] == "inspect"
-        assert "warmup" in guidance["operator_action"]
+        # A missing package has one remedy, the printed command; warmup helps only once the package is there.
+        assert ("plugins install " if state == "missing" else "warmup") in guidance["operator_action"]
 
 
 @pytest.fixture

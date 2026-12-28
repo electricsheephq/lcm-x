@@ -32,7 +32,7 @@ HELP = """LCM command help
 - /lcm rotate: preview a tail-preserving in-place compact of the active session (read-only)
 - /lcm rotate apply: refused on Hermes (#1141); use /compress here N
 - /lcm rollups: show temporal-rollup status for the current session
-- /lcm rollups rebuild <day|week|month|all> [date]: synchronously rebuild a bounded UTC target set
+- /lcm rollups rebuild <day|week|month|all> [date] [apply]: synchronously rebuild a bounded UTC target set; a period can take minutes, sometimes much longer
 - /lcm assertions rebuild [--apply] [--limit N]: preview or run one bounded exact-row assertion batch
 - /lcm preset show [name]: inspect shipped preset metadata and benchmark provenance
 - /lcm preset suggest: preview the best shipped preset for the current engine state
@@ -129,11 +129,14 @@ class UntouchedEngine:
 
 
 class ConfigOnlyEngine:
-    # Help reads the configuration alone, to name the configured day (#3280).
+    # Help reads the configuration and the store's zone, to name the day (#3280).
     def __getattribute__(self, name):
         if name == "_config":
             from hermes_lcm.config import LCMConfig
             return LCMConfig()
+        if name == "tool_calendar":
+            from hermes_lcm.rollup_periods import UTC_CALENDAR
+            return lambda: UTC_CALENDAR
         raise AssertionError(f"unexpected engine read: {name}")
 
 

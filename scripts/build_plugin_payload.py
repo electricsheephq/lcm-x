@@ -90,8 +90,10 @@ def build(source, out, manifest, assets=ASSETS, *, allow_dirty_tooling=False):
     for pattern in assets.read_text().splitlines():
         if not pattern or pattern.startswith("#"):
             continue
+        optional = pattern.startswith("optional ")  # younger than some releases that can still be built
+        pattern = pattern.removeprefix("optional ")
         matches = {p for p in paths if fnmatch.fnmatchcase(p, pattern)}
-        if not matches:
+        if not matches and not optional:
             raise ValueError(f"asset allowlist matches no files: {pattern}")
         selected.update(matches)
     required = {"plugin.yaml", "LICENSE"} | {p for p in paths if p.startswith("skills/hermes-lcm/")}

@@ -3,8 +3,6 @@
 from copy import deepcopy
 from dataclasses import replace
 import json
-from statistics import median
-from time import perf_counter, thread_time
 
 import pytest
 
@@ -23,6 +21,7 @@ from tests.test_issue_1116_stub_first_exit_commit_proof import Host, committed_s
 from tests.test_issue_671_stub_first_exit import (
     THRESHOLD, exit_engine, make_engine, run, summaries, text_view, tool_view,  # noqa: F401
 )
+from tests.old_joined_row import old_joined_rows  # noqa: F401  (a fixture, asked for by name)
 
 
 pytestmark = pytest.mark.usefixtures("head_copy_subset")
@@ -131,6 +130,7 @@ def _assert_carrier(host, carrier_id, head, remainder):
     return row
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 @pytest.mark.parametrize("remainder", REMAINDERS)
 @pytest.mark.parametrize("merged", [True, False], ids=["merged", "own-row"])
 @pytest.mark.parametrize("stamped", [True, False], ids=["stamped", "unstamped"])
@@ -179,6 +179,7 @@ def _replay_carrier(host, head, own_row, *, stamp):
     return target
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 @pytest.mark.parametrize("later_covered", [False, True], ids=["fresh", "later-covered"])
 def test_replay_twin_stays_a_known_head_copy(session, later_covered):
     host = session
@@ -206,6 +207,7 @@ def test_replay_twin_stays_a_known_head_copy(session, later_covered):
     assert carrier_id not in _assembled_ids(host)
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 @pytest.mark.parametrize("stamped", [True, False], ids=["distinct-stamps", "unstamped"])
 def test_fresh_repeat_with_an_uncovered_twin_stays_visible(session, stamped):
     host = session
@@ -218,6 +220,7 @@ def test_fresh_repeat_with_an_uncovered_twin_stays_visible(session, stamped):
     assert target in _assembled_ids(host)
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 @pytest.mark.parametrize("stamped", [True, False], ids=["stamped", "unstamped"])
 def test_new_repeat_of_emitted_carrier_survives(session, stamped):
     host = session
@@ -260,6 +263,7 @@ def test_new_repeat_of_emitted_carrier_survives(session, stamped):
     assert target in _leaf_sources(host)
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 def test_unstamped_replay_without_emission_evidence_stays_visible(session):
     host = session
     remainder = "continue"
@@ -273,6 +277,7 @@ def test_unstamped_replay_without_emission_evidence_stays_visible(session):
     assert carrier_id in _assembled_ids(host)
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 @pytest.mark.parametrize("stamped", [False, True], ids=["unstamped", "flush-stamped"])
 def test_flushed_emission_matches_clean_twin(stamped, uid_mode, make_engine, summaries, caplog):  # noqa: F811
     # Exercise host flush and seed the v0.30.2 copy with its ledger placement.
@@ -451,30 +456,26 @@ def test_zero_match_cost_stays_near_rc1(guard_store):
             ("guard", row["store_id"], "", "continue"),
         ).fetchone()
 
-    queries = []
-    conn.set_trace_callback(queries.append)
-    try:
-        assert not is_known_head_copy(conn, row)
-    finally:
-        conn.set_trace_callback(None)
-    assert not any("WITH RECURSIVE walk" in query for query in queries)
+    def work(call):
+        """The call's statements, and its SQLite instructions in hundreds: the same on a busy machine."""
+        queries, steps = [], []
+        conn.set_trace_callback(queries.append)
+        conn.set_progress_handler(lambda: steps.append(1), 100)
+        try:
+            assert not call()
+        finally:
+            conn.set_progress_handler(None, 0)
+            conn.set_trace_callback(None)
+        return queries, len(steps)
 
-    def measure(call):
-        wall_start = perf_counter()
-        cpu_start = thread_time()
-        assert not call()
-        return (thread_time() - cpu_start) * 1_000, (perf_counter() - wall_start) * 1_000
-
-    rc1, guard = zip(*[(measure(rc1_remainder_query), measure(lambda: is_known_head_copy(conn, row)))
-                       for _ in range(21)])
-    rc1_cpu, rc1_wall = map(median, zip(*rc1))
-    guard_cpu, guard_wall = map(median, zip(*guard))
-    print(f"{covered:,} covered rows, 21 calls per arm. Median thread CPU: rc1 SQL {rc1_cpu:.3f} ms, "
-          f"guard predicate {guard_cpu:.3f} ms, delta {guard_cpu - rc1_cpu:+.3f} ms. "
-          f"Median elapsed: rc1 SQL {rc1_wall:.3f} ms, guard {guard_wall:.3f} ms.")
-    assert guard_cpu <= rc1_cpu + 3
+    _, rc1 = work(rc1_remainder_query)
+    queries, guard = work(lambda: is_known_head_copy(conn, row))
+    print(f"{covered:,} covered rows, hundreds of SQLite instructions: rc1 SQL {rc1:,}, guard predicate {guard:,}.")
+    assert not any("source_ids" in query for query in queries)  # without a match it never reads the covered ids
+    assert covered / 100 < rc1 and guard <= rc1  # rc1's one pass over the rows is the limit
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 @pytest.mark.parametrize("consumer", ["grep", "expand", "expand-node"])
 @pytest.mark.parametrize("stamped", [True, False], ids=["stamped", "unstamped"])
 def test_recall_finds_fresh_carrier(session, consumer, stamped):

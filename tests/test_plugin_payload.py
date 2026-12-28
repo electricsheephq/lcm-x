@@ -106,6 +106,16 @@ def test_unresolved_local_import_is_refused(builder, source, tmp_path, text):
     assert not (tmp_path / "payload").exists()
 
 
+def test_an_optional_asset_may_be_missing_in_an_older_source(builder, source, tmp_path):
+    base = "plugin.yaml\nLICENSE\nskills/hermes-lcm/**\noptional after-install.md\n"
+    assert "after-install.md" not in [row["path"] for row in build(builder, source, tmp_path, base)["files"]]
+    (source / "after-install.md").write_text("fixture note\n")
+    commit(source)
+    (tmp_path / "newer").mkdir()
+    assert "after-install.md" in [row["path"] for row in build(builder, source, tmp_path / "newer", base)["files"]]
+    assert (ROOT / "after-install.md").is_file()  # this tree has it
+
+
 @pytest.mark.parametrize("assets", ["plugin.yaml\nLICENSE\n", "plugin.yaml\nLICENSE\nmissing.md\n"])
 def test_missing_or_unlisted_assets_refused(builder, source, tmp_path, assets):
     with pytest.raises(ValueError, match="asset"):
@@ -666,12 +676,13 @@ def test_clean_default_sha_build_records_tooling_clean(builder, source, tmp_path
     assert json.loads((tmp_path / "manifest.json").read_text())["tooling_dirty"] is False
 
 
-def test_payload_readme_companion_source_sha(builder, source, tmp_path):
-    result = build(builder, source, tmp_path)
+def test_payload_readme_names_the_fixed_companion_commit(builder, source, tmp_path):
+    from hermes_lcm.config import LOCAL_EMBEDDINGS_COMPANION_COMMIT
+
+    build(builder, source, tmp_path)
     command = ("hermes plugins install electricsheephq/lcm-x/companions/"
-               f"hermes-lcm-x-local-embeddings --ref {git(source, 'rev-parse', 'HEAD')}")
+               f"hermes-lcm-x-local-embeddings --ref {LOCAL_EMBEDDINGS_COMPANION_COMMIT} --enable")
     assert command in (tmp_path / "payload/README.md").read_text()
-    assert result["source_sha"] in command
 
 
 def test_sha_readme_omits_links_missing_at_source(builder, source, tmp_path, monkeypatch):

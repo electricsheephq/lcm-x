@@ -6,7 +6,7 @@ that persists every message and provides structured retrieval tools.
 Based on the LCM paper by Ehrlich & Blackman (Voltropy PBC, Feb 2026).
 """
 
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 import importlib.util
 import json
 import logging
@@ -45,6 +45,40 @@ def lcm_system_prompt_note(disabled: set[str]) -> str:
     if "lcm_expand" not in disabled:
         note += recovery
     return note.rstrip()
+
+
+# LCM_RECALL_GUIDANCE=look puts this paragraph behind the note. Its words are the ones that were measured, so a
+# change here is a change of what the agent does (tests/test_issue_900_note_prompt_section.py holds its digest).
+LCM_WHEN_TO_LOOK_NOTE = (
+    "When to look. "
+    "Only the latest part of what you know about this person stands here; the rest is stored and can be "
+    "searched. "
+    "Before you write something that somebody will act on (a message, booking, payment, instructions, a "
+    "plan), ask which facts it rests on: a name, address, time, price, code or setting, or what was "
+    "tried before. "
+    "If a recent message here (not only a summary) gives them, or if the text only passes on what the "
+    "person just said, write it without a search. "
+    "Otherwise search by name, even if nobody asks: a fact may have changed, somebody may still go by "
+    "the old one, or it failed before. "
+    'Search too when the person points to something that does not stand here ("as last time", "the '
+    'usual"), and when they plan the day or ask what they should know: look for what you promised and '
+    "what is due. "
+    "No search for small talk. "
+    "A \"don't look it up\" holds for the whole reply: write it without a search and leave open what is "
+    "missing. "
+    'One or two are enough: lcm_recall for what is known, lcm_grep with session_scope="all" for an exact '
+    "name. "
+    "If results differ, the newest counts; say so if somebody may go by the old one. "
+    "Leave out what is not needed. "
+    "If nothing is found, say so."
+)
+
+# Behind the note where the store counts in the person's own days, in the words that were measured (same test file).
+# In UTC days the sentence brought nothing: "yesterday" is then another day than the person's.
+LCM_ASK_THE_DAY_FIRST_NOTE = (
+    "When the question is about a day or a stretch of time (today so far, yesterday, last week, since Monday), "
+    "call lcm_recent first: the messages you see can be from several days."
+)
 
 
 # Hermes' plugin load deadline (plugins.load_timeout_seconds) covers import plus
@@ -97,6 +131,12 @@ def _env_flag_enabled(name: str, default: bool = False) -> bool:
     else:  # Standalone plugin inspection has no package context.
         _parse_bool_env = _load_standalone_config()._parse_bool_env
     return _parse_bool_env(name, default, unknown=False, false_values=())
+
+
+def _slash_command_on(*, unlocked: bool = False) -> bool:
+    """Unset gives the reading commands. *unlocked*: only the operator's own yes opens the ones that write, copy,
+    delete or list (command_public.py)."""
+    return _env_flag_enabled("LCM_ENABLE_SLASH_COMMAND", default=not unlocked)
 
 
 def _disabled_tool_names() -> set[str]:
@@ -237,11 +277,12 @@ def _make_command_handler(
     engine,
     resolve_active_lcm_engine,
     *,
+    unlocked=True,
     registry=None,
     scope_home=None,
     unloaded_home="",
 ):
-    def _handler(raw_args: str):
+    def _full(raw_args: str):
         session_id = _session_context_value("HERMES_SESSION_ID")
         conversation_id = _session_context_value("HERMES_SESSION_KEY")
         session_profile = _session_context_value("HERMES_SESSION_PROFILE")
@@ -392,7 +433,17 @@ def _make_command_handler(
                 raise
             return answer
 
+    if unlocked:
+        return _full
+
+    def _handler(raw_args: str, platform: str = ""):  # Hermes passes *platform* to a handler that names it
+        from .command_public import answer
+
+        return answer(raw_args, platform, lambda: _full(raw_args))
+
     return _handler
+
+
 def _hook_question_date(payload: dict) -> object:
     """Return an explicit turn anchor without inventing event time."""
     explicit = payload.get("question_date") or payload.get("question_as_of")
@@ -682,13 +733,12 @@ def _warn_if_embedding_provider_unavailable(config) -> None:
             "unavailable: %s (provider=%s, model=%s). Semantic retrieval is "
             "degraded to full-text: lcm_recall reports degraded=true and "
             "lcm_grep mode=semantic falls back to FTS. Stored history is intact "
-            "and nothing is lost. Follow the detail's host plugin-manager "
-            "command for the local-embeddings companion, or fix the named "
-            "provider credential. Restart Hermes after companion enable, then "
-            "run `/lcm doctor` to confirm.",
+            "and nothing is lost. Run the command above, or fix the named "
+            "provider credential, and restart Hermes. To confirm, %s.",
             probe.get("detail"),
             probe.get("provider"),
             probe.get("model"),
+            "run `/lcm doctor`" if _slash_command_on() else "have the agent call lcm_doctor",
         )
     except Exception as exc:  # pragma: no cover - defensive; must never break load
         logger.debug("LCM embedding provider startup probe failed: %s", exc)
@@ -936,6 +986,20 @@ def _finish_register_plugin(
         )
 
     if active:
+        # A surviving chat releases its last writer between calls. Keep the WAL readable until this load unloads.
+        if manager_registry is not None and registered_home and not unload_group.closing.is_set():
+            with manager_registry.lock:
+                surviving = any(
+                    home == registered_home and old._unloaded_from_plugin and not old._stable_use_closed
+                    for (home, _), old in list(manager_registry.by_home_session.items())
+                )
+            if surviving and engine._db_path.is_file():
+                try:
+                    with engine._storage_lease():
+                        engine._ensure_storage()
+                except Exception:
+                    logger.warning("LCM could not reopen the store for read-only readers after reload", exc_info=True)
+
         def _lcm_prompt_section(info):
             try:
                 ok, scope_home = _hook_profile_scope()
@@ -955,7 +1019,16 @@ def _finish_register_plugin(
                     session_id, platform=resolved._lcm_session_last_platform.get(session_id, ""),
                 ):
                     return ""
-                return lcm_system_prompt_note(_disabled_tool_names())
+                disabled = _disabled_tool_names()
+                note = lcm_system_prompt_note(disabled)
+                if (getattr(resolved._config, "recall_guidance", "v1") == "look"
+                        and not disabled & {"lcm_recall", "lcm_grep"}):  # the paragraph names both
+                    note += "\n\n" + LCM_WHEN_TO_LOOK_NOTE
+                with suppress(Exception):  # then the note without the sentence
+                    days = resolved.tool_calendar()  # the days the tool descriptions name
+                    if days.enabled and days.name != "UTC" and "lcm_recent" not in disabled:
+                        note += "\n\n" + LCM_ASK_THE_DAY_FIRST_NOTE
+                return note
             except Exception:
                 return ""
 
@@ -963,6 +1036,10 @@ def _finish_register_plugin(
             ctx.register_system_prompt_section("lcm-x", _lcm_prompt_section)
         except (AttributeError, TypeError, ValueError):
             logger.info("LCM system-prompt section unavailable on this Hermes host; continuing")
+
+        from . import native_compaction
+
+        native_compaction.register(ctx, manager_registry, _hook_profile_scope)
 
     # Subscribe to the host's explicit subagent lifecycle events when available.
     # These carry the child_session_id/parent_session_id linkage directly, so LCM
@@ -1067,6 +1144,7 @@ def _finish_register_plugin(
                     or ""
                 )
                 def prepare(active_engine):
+                    getattr(active_engine, "note_turn_started", lambda: None)()
                     capture_fn = getattr(active_engine, "_capture_pending_sender", None)
                     if callable(capture_fn):
                         capture_fn(payload)
@@ -1114,10 +1192,9 @@ def _finish_register_plugin(
     if getattr(engine._config, "recall_delivery_unit", "hits") == "session":
         from .recall_session import session_schema
         _TOOLS = [(name, session_schema(schema), emoji) for name, schema, emoji in _TOOLS]
-    from .rollup_periods import RollupCalendar
     from .schemas import local_day_schemas, recall_guidance_schemas
     selected = recall_guidance_schemas([s for _, s, _ in _TOOLS], getattr(engine._config, "recall_guidance", "v1"))
-    selected = local_day_schemas(selected, RollupCalendar.from_config(engine._config))
+    selected = local_day_schemas(selected, engine.tool_calendar())
     _TOOLS = [(name, schema, emoji) for (name, _, emoji), schema in zip(_TOOLS, selected)]
     # Share the loaded-config filter with the native context-engine path:
     # explicitly disabled and flag-dormant tools cost no schema tokens.
@@ -1160,7 +1237,7 @@ def _finish_register_plugin(
         )
 
     register_command = getattr(ctx, "register_command", None)
-    slash_enabled = _env_flag_enabled("LCM_ENABLE_SLASH_COMMAND", default=False)
+    slash_enabled, unlocked = _slash_command_on(), _slash_command_on(unlocked=True)
     if callable(register_command) and slash_enabled:
         from .command import handle_lcm_command
 
@@ -1173,11 +1250,13 @@ def _finish_register_plugin(
                 registry=manager_registry,
                 scope_home=_hook_profile_scope,
                 unloaded_home=_unloaded_hook_home,
+                unlocked=unlocked,
             ),
             description="LCM status and diagnostics",
+            args_hint="[status|map|doctor|help]",  # without it Discord offers no field for the word after /lcm
         )
     elif callable(register_command):
-        logger.info("LCM slash command registration disabled (set LCM_ENABLE_SLASH_COMMAND=1 to enable /lcm)")
+        logger.info("LCM slash command registration switched off by LCM_ENABLE_SLASH_COMMAND")
     else:
         logger.info("LCM slash command registration unavailable on this Hermes host; continuing without /lcm")
 
@@ -1191,11 +1270,11 @@ def _finish_register_plugin(
     # existing _ingest_messages cursor prevents duplicates if compress() runs
     # later the same turn.
     try:
-        from .embedding_maintenance import _cloud_embedding_catchup_active
+        from .embedding_maintenance import turn_catchup_ready
 
-        def _cloud_turn_catchup_ready(active_engine):
+        def _turn_catchup_ready(active_engine):
             try:
-                return _cloud_embedding_catchup_active(active_engine._config, lambda: active_engine._store.connection)
+                return turn_catchup_ready(active_engine._config, lambda: active_engine._store.connection)
             except Exception:
                 return False
 
@@ -1235,7 +1314,7 @@ def _finish_register_plugin(
                         logger.debug("LCM post_llm_call turn-complete notification error: %s", exc)
                 turn_ingest = getattr(active_engine, "_last_ingest_attribution", None)
                 if (turn_ingest is not prior_ingest and turn_ingest and turn_ingest.get("rows_written")
-                        and _cloud_turn_catchup_ready(active_engine)):
+                        and _turn_catchup_ready(active_engine)):
                     active_engine._schedule_embedding_maintenance()
                 # #787 (default off): only an enqueue runs here; the preparation runs off-turn.
                 prepare = getattr(active_engine, "_prepare_leaves_after_turn", None)
@@ -1258,7 +1337,7 @@ def _finish_register_plugin(
                     stored = store_child(session_id, history, platform=platform, outcome=outcome, **flags)
                     try:
                         if (isinstance(stored, int) and stored > 0
-                                and _cloud_turn_catchup_ready(active_engine)):
+                                and _turn_catchup_ready(active_engine)):
                             active_engine._schedule_embedding_maintenance()
                     except Exception:
                         logger.debug("LCM could not schedule delegated-child embedding maintenance", exc_info=True)

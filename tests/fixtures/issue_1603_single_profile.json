@@ -360,8 +360,9 @@
     "turn_start_defer_ceiling": 0.0,
     "recall_exact_rerun_enabled": false,
     "rollup_paged_read_enabled": true,
-    "rollup_from_first_level": false,
-    "local_days": false,
-    "cover_notes_enabled": false
+    "rollup_from_first_level": null,
+    "local_days": null,
+    "cover_notes_enabled": false,
+    "survival_fit_notice": "chat"
   }
 }

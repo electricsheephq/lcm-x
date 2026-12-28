@@ -117,7 +117,7 @@ def _show(trace) -> str:
                      f"| noop={t['reason']!r}" for t in trace)
 
 
-def _reorder(tmp_path, sweep, *, bound=True):
+def _reorder(tmp_path, sweep, *, bound=True, tool=False):
     """#581 test (c): R moves to the END; #1403 requires proof that it is the same occurrence."""
     if bound:
         from tests.test_host_uid_shadow import _state_db
@@ -125,7 +125,7 @@ def _reorder(tmp_path, sweep, *, bound=True):
         _state_db(tmp_path, [("S", None, None)])
     engine = _engine(tmp_path, sweep, fresh_tail_count=1, leaf_chunk_tokens=1)
     r = {"role": "user", "content": "[R] retained occurrence" + PAD, "message_uid": "retained-r"}
-    stored = [*_turn("T1", 100.0), r, *[row for i in range(2, 6) for row in _turn(f"T{i}", 100.0 * i)]]
+    stored = [*_turn("T1", 100.0), r, *[row for i in range(2, 6) for row in _turn(f"T{i}", 100.0 * i, tool)]]
     engine.ingest(stored)
     view = [m for m in stored if m is not r] + [dict(r)]
     engine._ingest_cursor = len(view)
@@ -146,15 +146,29 @@ def _restore(tmp_path, sweep):
     return engine, view + _turn("T13", 1300.0, tool=True)
 
 
+def _orphan(tmp_path, sweep):
+    """``_reorder`` in a chat with tool calls, after its first pass. Then the host leaves out a call whose result stays, so the
+    pass that stops still cleans the list. (``_restore`` no longer stops: its late row is left out for one summary.)"""
+    engine, view = _reorder(tmp_path, sweep, tool=True)
+    view = engine.compress(view, current_tokens=10_000)
+    engine.note_turn_complete()
+    engine._clear_persisted_no_progress_hold()
+    engine._no_progress_hold = None
+    engine._record_retained_stop(None)
+    del view[max(i for i, m in enumerate(view) if m.get("tool_calls"))]
+    engine._ingest_cursor = len(view)
+    return engine, view
+
+
 def _scenario(name, tmp_path, sweep):
-    return (_reorder if name == "reorder" else _restore)(tmp_path, sweep)
+    return (_reorder if name == "reorder" else _orphan)(tmp_path, sweep)
 
 
 def _r_id(engine) -> int:
     return next(int(x["store_id"]) for x in _rows(engine) if x["content"].startswith("[R] retained"))
 
 
-SCENARIOS = pytest.mark.parametrize("name", ["reorder", "restore"])
+SCENARIOS = pytest.mark.parametrize("name", ["reorder", "orphan"])
 SWEEP = pytest.mark.parametrize("sweep", [True, False], ids=["sweep_on", "sweep_off"])
 
 
@@ -210,7 +224,7 @@ def test_the_first_retained_stop_names_the_blocking_row(tmp_path, summaries, lin
 def test_a_sanitizing_retained_stop_is_not_pressure_relief(tmp_path, summaries, lines, monkeypatch):
     """With the sweep off the restore stop returns a sanitized list: no leaf was written, so the fresh-tail
     pressure evidence is not reset and the reason is kept."""
-    engine, view = _restore(tmp_path, False)
+    engine, view = _orphan(tmp_path, False)
     relieved = []
     monkeypatch.setattr(engine, "_note_fresh_tail_pressure_relieved", lambda: relieved.append(1))
     monkeypatch.setattr(engine, "_replayed_head_covers_frontier", lambda _: False)
@@ -218,7 +232,7 @@ def test_a_sanitizing_retained_stop_is_not_pressure_relief(tmp_path, summaries, 
         trace = []
         while not (trace and trace[-1]["reason"].startswith(RETAINED)) and len(trace) < 4:
             relieved.clear()
-            view, step = _passes(engine, view, 1, lines, "restore")  # leaves still form before the stop
+            view, step = _passes(engine, view, 1, lines, "orphan")  # leaves still form before the stop
             trace += step
         assert trace[-1]["status"] == "sanitized" and trace[-1]["reason"].startswith(RETAINED), _show(trace)
         assert relieved == []

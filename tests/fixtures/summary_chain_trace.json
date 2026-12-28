@@ -1246,9 +1246,9 @@
         "no_content contract=closing_hint",
         10,
         0,
-        "primary"
+        "primary, route=scripted/primary"
       ],
-      "LCM summary result rejected (reason=no_content contract=closing_hint, source_tokens=10, result_tokens=0, model=primary)"
+      "LCM summary result rejected (reason=no_content contract=closing_hint, source_tokens=10, result_tokens=0, model=primary, route=scripted/primary)"
     ],
     [
       "return",
@@ -1294,9 +1294,9 @@
         "no_content contract=closing_hint",
         10,
         0,
-        "primary"
+        "primary, route=scripted/primary"
       ],
-      "LCM summary result rejected (reason=no_content contract=closing_hint, source_tokens=10, result_tokens=0, model=primary)"
+      "LCM summary result rejected (reason=no_content contract=closing_hint, source_tokens=10, result_tokens=0, model=primary, route=scripted/primary)"
     ],
     [
       "record_rejection",
@@ -1333,9 +1333,9 @@
         "no_content",
         10,
         0,
-        "primary"
+        "primary, route=scripted/primary"
       ],
-      "LCM summary result rejected (reason=no_content, source_tokens=10, result_tokens=0, model=primary)"
+      "LCM summary result rejected (reason=no_content, source_tokens=10, result_tokens=0, model=primary, route=scripted/primary)"
     ],
     [
       "return",
@@ -1381,9 +1381,9 @@
         "no_content",
         10,
         0,
-        "primary"
+        "primary, route=scripted/primary"
       ],
-      "LCM summary result rejected (reason=no_content, source_tokens=10, result_tokens=0, model=primary)"
+      "LCM summary result rejected (reason=no_content, source_tokens=10, result_tokens=0, model=primary, route=scripted/primary)"
     ],
     [
       "record_rejection",
@@ -1424,9 +1424,9 @@
         "not_shorter",
         10,
         11,
-        "primary"
+        "primary, route=scripted/primary"
       ],
-      "LCM summary result rejected (reason=not_shorter, source_tokens=10, result_tokens=11, model=primary)"
+      "LCM summary result rejected (reason=not_shorter, source_tokens=10, result_tokens=11, model=primary, route=scripted/primary)"
     ],
     [
       "return",
@@ -1476,9 +1476,9 @@
         "not_shorter",
         10,
         11,
-        "primary"
+        "primary, route=scripted/primary"
       ],
-      "LCM summary result rejected (reason=not_shorter, source_tokens=10, result_tokens=11, model=primary)"
+      "LCM summary result rejected (reason=not_shorter, source_tokens=10, result_tokens=11, model=primary, route=scripted/primary)"
     ],
     [
       "record_rejection",
@@ -1519,9 +1519,9 @@
         "not_shorter",
         10,
         11,
-        "primary"
+        "primary, route=scripted/primary"
       ],
-      "LCM summary result rejected (reason=not_shorter, source_tokens=10, result_tokens=11, model=primary)"
+      "LCM summary result rejected (reason=not_shorter, source_tokens=10, result_tokens=11, model=primary, route=scripted/primary)"
     ],
     [
       "return",
@@ -1571,9 +1571,9 @@
         "not_shorter",
         10,
         11,
-        "primary"
+        "primary, route=scripted/primary"
       ],
-      "LCM summary result rejected (reason=not_shorter, source_tokens=10, result_tokens=11, model=primary)"
+      "LCM summary result rejected (reason=not_shorter, source_tokens=10, result_tokens=11, model=primary, route=scripted/primary)"
     ],
     [
       "record_rejection",

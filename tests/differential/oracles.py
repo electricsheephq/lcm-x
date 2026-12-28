@@ -96,6 +96,8 @@ def compare(case, ga, cand, baseline=DEFAULT_BASELINE):
                   dict(ga=len(ga_passes), candidate=len(cand_passes), ga_stops=ga_stops, candidate_stops=cand_stops))
             ga_low, cand_low = (max((p["low_water"] for p in passes), default=0) for passes in (ga_passes, cand_passes))
             check("A4", cand_low <= ga_low, dict(metric="low_water", ga=ga_low, candidate=cand_low))
+            ga_used, cand_used = (sum(p["promoted"] for p in passes) for passes in (ga_passes, cand_passes))
+            check("A5", cand_used >= ga_used, dict(metric="promoted_leaves", ga=ga_used, candidate=cand_used))
             a, b = (sum(call.get("worker_calls", 0) for call in side["calls"]) for side in (ga, cand))
             check("R3", b <= a * 1.10 + 2, dict(metric="worker_calls", ga=a, candidate=b))
         for metric in ("compress_runs", "summarizer_calls"):

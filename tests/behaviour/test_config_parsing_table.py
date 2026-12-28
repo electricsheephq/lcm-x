@@ -63,6 +63,7 @@ CONFIG_ROWS = (
     ('summary_prefix_target_ratio', 'LCM_SUMMARY_PREFIX_TARGET_RATIO', 'float', 0.0),
     ('native_recovery', 'LCM_NATIVE_RECOVERY', 'bool', False),
     ('survival_fit', 'LCM_SURVIVAL_FIT', 'bool', True),
+    ('survival_fit_notice', 'LCM_SURVIVAL_FIT_NOTICE', 'str', 'chat'),
     ('embeddings_enabled', 'LCM_EMBEDDINGS_ENABLED', 'bool', True),
     ('allow_shared_database', 'LCM_ALLOW_SHARED_DATABASE', 'bool', False),
     ('rerank_enabled', 'LCM_RERANK_ENABLED', 'bool', False),
@@ -93,8 +94,8 @@ CONFIG_ROWS = (
     ('summary_coverage_line_legacy', 'LCM_SUMMARY_COVERAGE_LINE_LEGACY', 'bool', False),
     ('recall_exact_rerun_enabled', 'LCM_RECALL_EXACT_RERUN_ENABLED', 'bool', False),
     ('rollup_paged_read_enabled', 'LCM_ROLLUP_PAGED_READ_ENABLED', 'bool', True),
-    ('rollup_from_first_level', 'LCM_ROLLUP_FROM_FIRST_LEVEL', 'bool', False),
-    ('local_days', 'LCM_LOCAL_DAYS', 'bool', False),
+    ('rollup_from_first_level', 'LCM_ROLLUP_FROM_FIRST_LEVEL', 'bool', None),
+    ('local_days', 'LCM_LOCAL_DAYS', 'bool', None),
     ('cover_notes_enabled', 'LCM_COVER_NOTES_ENABLED', 'bool', False),
     ('summary_citation_dates', 'LCM_SUMMARY_CITATION_DATES', 'bool', False),
     # config._parse_float_env -> LCMConfig.from_env (construction time).
@@ -222,6 +223,7 @@ SPECIAL = {
     "recall_delivery_unit": ("hits",) * 16,
     "recall_delivery_order": ("score",) * 16,
     "recall_hide_copies": ("off",) * 16,
+    "survival_fit_notice": ("chat",) * 16,
     "recall_guidance": ("v1",) * 16,
     "fresh_tail_max_tokens": (D, D, D, D, 1, 0, D, D, D, D, D, D, D, 0, D, HUGE),
     "leaf_target_ratio": (D, D, D, D, 1.0, D, D, D, D, D, D, D, D, D, 0.5, D),
@@ -308,14 +310,14 @@ def test_invalid_recall_guidance_and_hints_yaml(monkeypatch, guidance, hints):
         assert name not in cfg.ignored_config_yaml_lcm_keys
 
 
-@pytest.mark.parametrize("raw", ["V2", " v2 "])
+@pytest.mark.parametrize("raw", ["V2", " v2 ", "look", " LOOK "])
 @pytest.mark.parametrize("yaml", [False, True])
 def test_recall_guidance_normalizes_case_and_spaces(monkeypatch, raw, yaml):
     if yaml:
         monkeypatch.setattr(config, "_load_hermes_config_yaml", lambda *a: {"lcm": {"recall_guidance": raw}})
     else:
         monkeypatch.setenv("LCM_RECALL_GUIDANCE", raw)
-    assert config.LCMConfig.from_env().recall_guidance == "v2"
+    assert config.LCMConfig.from_env().recall_guidance == raw.strip().lower()
 
 
 @pytest.mark.parametrize("name,yaml_value,default", [
@@ -336,6 +338,7 @@ def test_recall_guidance_and_hints_empty_invalid_env(monkeypatch, name, yaml_val
     assert bool(warnings) is invalid
     if invalid:
         assert "invalid env " + key in warnings[0]
+        assert warnings[0].endswith("expected v1, v2 or look" if name == "recall_guidance" else "expected bool")
 
 
 @pytest.fixture(scope="module")

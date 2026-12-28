@@ -80,6 +80,7 @@ class Capture:
                     fields["returned_ids"] = list(result)
                 self.record(label + "_return", owner=id(instance), **fields)
                 return result
+            traced._diag_1753_original = original  # for leftover_guard.py
             patch.setattr(owner, name, traced)
         for module, cls in (("store", "MessageStore"), ("dag", "SummaryDAG"), ("rollup_store", "RollupStore")):
             owner = getattr(sys.modules["hermes_lcm." + module], cls)

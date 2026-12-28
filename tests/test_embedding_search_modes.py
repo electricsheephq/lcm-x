@@ -95,6 +95,14 @@ def _seed_vectors(engine, rows):
         store.close()
 
 
+def test_an_unfinished_index_of_another_provider_is_searched_as_before(semantic_engine, monkeypatch):
+    _seed_vectors(semantic_engine, [(_add_summary(semantic_engine, "semantic result", created_at=1.0), [1.0, 0.0])])
+    monkeypatch.setattr(lcm_tools, "resolve_provider", lambda _config: MockProvider())
+    monkeypatch.setattr(lcm_tools, "_recall_catchup_reason", lambda *_args: "summary semantic index catching up")
+    payload = json.loads(lcm_tools.lcm_grep({"query": "anything", "mode": "semantic"}, engine=semantic_engine))
+    assert payload["coverage"] == "full" and payload["degraded_to_fts"] is False
+
+
 def test_semantic_happy_path_orders_by_cosine_and_surfaces_confidence_coverage(
     semantic_engine,
     monkeypatch,
@@ -319,7 +327,7 @@ def test_semantic_capacity_degrades_using_independent_full_text_workers(
 @pytest.mark.parametrize(
     ("sessions", "has_summary", "reason"),
     [
-        (None, False, "semantic vectors are unavailable (coverage=none)"),
+        (None, True, "semantic vectors are unavailable (coverage=none)"),
         ([""], False, "semantic retrieval returned no vector candidates"),  # no active session
         (["session-a"], False, "this session has no summaries yet, so search by meaning "
          "has nothing to look at here; these are full-text matches"),
@@ -331,7 +339,7 @@ def test_semantic_capacity_degrades_using_independent_full_text_workers(
          "(run /lcm embed backfill --apply); these are full-text matches"),
     ],
 )
-def test_empty_vector_search_degrades_to_same_fts_hits(
+def test_empty_vector_search_gives_the_same_fts_hits(
     semantic_engine,
     monkeypatch,
     mode,
@@ -356,11 +364,30 @@ def test_empty_vector_search_degrades_to_same_fts_hits(
     )
 
     assert payload["mode"] == mode
-    assert payload["coverage"] == "none"
-    assert payload["degraded_to_fts"] is True
     assert len(full_text["results"]) == 2
     assert payload["results"] == full_text["results"]
+    if "no summaries yet" in reason:  # nothing there yet: no fault (#3430)
+        assert (payload["coverage"], payload["degraded_to_fts"], payload["note"]) == ("full", False, reason)
+        assert "degraded_reason" not in payload and "incomplete" not in payload
+        return
+    assert payload["coverage"] == "none"
+    assert payload["degraded_to_fts"] is True
     assert payload["degraded_reason"] == reason
+    assert "note" not in payload
+
+
+def test_a_failed_word_search_in_a_session_without_summaries_is_incomplete(semantic_engine, monkeypatch):
+    """The hits come from the word search, so its failure must still lead the answer (#3430)."""
+    semantic_engine._store.append("session-a", {"role": "user", "content": "coverage fallback marker"})
+    full_text = lcm_tools._lcm_grep_full_text_with_deadline
+    monkeypatch.setattr(lcm_tools, "_lcm_grep_full_text_with_deadline",
+                        lambda *a, **k: {**full_text(*a, **k), "message_search_error": "synthetic"})
+    monkeypatch.setattr(lcm_tools, "resolve_provider", lambda _config: MockProvider())
+
+    payload = json.loads(lcm_tools.lcm_grep({"query": "coverage", "mode": "semantic"}, engine=semantic_engine))
+
+    assert "no summaries yet" in payload["note"]
+    assert next(iter(payload)) == "incomplete" and "by words" in payload["incomplete"]
 
 
 def test_provider_is_cached_until_provider_or_model_changes(

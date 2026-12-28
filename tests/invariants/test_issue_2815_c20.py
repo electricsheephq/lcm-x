@@ -32,6 +32,7 @@ from tests.invariants.test_issue_2815_c18 import (
     tool_pair,
     uid_on as uid_on,
 )
+from tests.old_joined_row import old_joined_rows  # noqa: F401  (a fixture, asked for by name)
 
 pytestmark = pytest.mark.issue(2815)
 
@@ -45,6 +46,7 @@ def _subject(engine, monkeypatch, view, *, leaf=False):
         return _run(engine, view)
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 @pytest.mark.parametrize(("shape", "case"), [
     ("plain", "plain-conflict"), ("carrier", "carrier-conflict"), ("plain", "missing-uid"),
 ])
@@ -78,6 +80,7 @@ def test_leaf_guard_compares_stub_free_restore(tmp_path, monkeypatch, summaries)
         assert engine._ingest_cursor == len(output)
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 @pytest.mark.parametrize("absorbed", ["self", "dict", "string", "distinct"])
 def test_carrier_absorbed_uid_shape(tmp_path, monkeypatch, summaries, absorbed):
     with _closing(_seed(tmp_path / "store")) as engine:
@@ -105,6 +108,7 @@ def test_carrier_absorbed_uid_shape(tmp_path, monkeypatch, summaries, absorbed):
         assert engine._ingest_cursor == len(output)
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 @pytest.mark.parametrize("shape", SHAPES)
 def test_aged_replay_result_is_stubbed(tmp_path, monkeypatch, summaries, shape):
     with _closing(_seed(tmp_path / "store")) as engine:
@@ -127,6 +131,7 @@ def test_aged_replay_result_is_stubbed(tmp_path, monkeypatch, summaries, shape):
         assert scope.legacy_replay and not forced
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 def test_pre_leaf_condensation_returns_carrier_assembly(tmp_path, monkeypatch, summaries):
     with _closing(_seed(tmp_path / "store")) as engine:
         view = _carrier_replay(engine, "engine", two_leaves=True)
@@ -166,6 +171,7 @@ def test_binding_change_returns_original(tmp_path, monkeypatch, summaries):
         assert returned is view
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 @pytest.mark.parametrize("fits", [True, False], ids=["fits", "over-cap"])
 def test_adopted_assembly_cap(tmp_path, monkeypatch, summaries, fits):
     with _closing(_seed(tmp_path / "store")) as engine:
@@ -203,6 +209,7 @@ def test_adopted_assembly_cap(tmp_path, monkeypatch, summaries, fits):
         assert engine._ingest_cursor == len(output)
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 @pytest.mark.parametrize("origin", ["cold-host", "canonical-only"])
 def test_carrier_without_warm_adoption_or_engine_uid(tmp_path, monkeypatch, summaries, origin):
     path = tmp_path / "store"

@@ -3,20 +3,26 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
-from .config import companion_enable_command
+from .config import companion_command
 from .command_status import cover_note_observation
-from .db_bootstrap import SQLITE_WAL_RESET_ACTION, sqlite_wal_reset_warning
+from .db_bootstrap import SQLITE_WAL_RESET_ACTION, check_external_content_fts_structure, sqlite_wal_reset_warning
 from .diagnostics import cover_note_opportunity, fresh_sqlite_check, hidden_rows_left_observation, sqlite_wal_reset_check
 from .lifecycle_state import LifecycleOtherWindowConflictError
+from .native_compaction import ADVICE as NATIVE_COMPACTION_ADVICE, status as native_compaction_status
 from .store import _MESSAGE_SELECT_COLUMNS
 
 
 TWO_WINDOW_REPLAY_SCAN_LIMIT = 20_000
+# False leaves out the checks that read the whole store. SQLite's two checks of the file keep the asking chat waiting (most of
+# a minute at 650,000 messages). The word index's deep check also holds SQLite's only write lock, so other chats' messages
+# would wait; the daily background check reports its own result either way.
+WHOLE_STORE_CHECKS: ContextVar[bool] = ContextVar("lcm_doctor_whole_store_checks", default=True)
 
 
 def two_window_replay_copies_check(engine: Any) -> dict[str, Any]:
@@ -169,6 +175,7 @@ class DoctorFacts:
     after_pass_prompt: tuple[int, int | str] | None = None
     cover_notes: str = ""
     cover_note_opportunity: str = ""
+    native_compaction: tuple[str, str] = ("pass", "")
 
 
 def collect_doctor(engine: Any) -> DoctorFacts:
@@ -180,6 +187,8 @@ def collect_doctor(engine: Any) -> DoctorFacts:
     store_conn = engine._store.connection
     dag_conn = engine._dag.connection
 
+    whole = WHOLE_STORE_CHECKS.get()
+    index_check = command.check_external_content_fts_integrity if whole else check_external_content_fts_structure
     probe_errors: dict[str, bool] = {}
     schema_health = command.inspect_lcm_schema_health(store_conn, database_path=str(db_path))
     schema_missing_raw = schema_health.get("missing_tables")
@@ -196,7 +205,7 @@ def collect_doctor(engine: Any) -> DoctorFacts:
             return f"error: {exc}"
 
     try:
-        integrity_ok, integrity = fresh_sqlite_check(engine, "integrity_check")
+        integrity_ok, integrity = fresh_sqlite_check(engine, "integrity_check") if whole else (True, "left out")
         if integrity.startswith("error:"):
             probe_errors["sqlite_integrity"] = True
     except Exception as exc:  # pragma: no cover - defensive
@@ -211,8 +220,7 @@ def collect_doctor(engine: Any) -> DoctorFacts:
         store_fts_count = int(store_conn.execute("SELECT COUNT(*) FROM messages_fts").fetchone()[0])
         # #2345: the check's SAVEPOINT/ROLLBACK TO must not interleave with a foreground ingest.
         with engine._store._write_lock:
-            store_fts_integrity = command.check_external_content_fts_integrity(
-                store_conn, command.build_message_fts_spec())
+            store_fts_integrity = index_check(store_conn, command.build_message_fts_spec())
         store_fts = _fts_text_status(store_fts_integrity)
     except Exception as exc:  # pragma: no cover - defensive
         store_fts_count = f"error: {exc}"
@@ -224,8 +232,7 @@ def collect_doctor(engine: Any) -> DoctorFacts:
         node_fts_count = int(dag_conn.execute("SELECT COUNT(*) FROM nodes_fts").fetchone()[0])
         # #2345: summary-tree writers hold the DAG lock on this shared connection.
         with getattr(engine._dag, "_db_lock", nullcontext()):
-            node_fts_integrity = command.check_external_content_fts_integrity(
-                dag_conn, command.build_nodes_fts_spec())
+            node_fts_integrity = index_check(dag_conn, command.build_nodes_fts_spec())
         node_fts = _fts_text_status(node_fts_integrity)
     except Exception as exc:  # pragma: no cover - defensive
         node_fts_count = f"error: {exc}"
@@ -273,7 +280,7 @@ def collect_doctor(engine: Any) -> DoctorFacts:
         journal_mode = f"error: {exc}"
         probe_errors["sqlite_journal_mode"] = True
     try:
-        _, quick_check = fresh_sqlite_check(engine, "quick_check")
+        _, quick_check = fresh_sqlite_check(engine, "quick_check") if whole else (True, "left out")
         if quick_check.startswith("error:"):
             probe_errors["sqlite_quick_check"] = True
     except Exception as exc:  # pragma: no cover - defensive
@@ -523,6 +530,7 @@ def collect_doctor(engine: Any) -> DoctorFacts:
         if hidden_only.get("hidden_only_streak", 0) >= 3 else "",
         inactive_process=inactive_process,
         inactive_action=inactive_action,
+        native_compaction=native_compaction_status(),
         embedding_check=embedding_check,
         embedding_action=embedding_action,
         triage_guidance=triage_guidance,
@@ -807,6 +815,9 @@ def render_doctor(facts: DoctorFacts) -> str:
         recommended_actions.append(facts.embedding_action)
     if facts.wal_reset_affected:
         recommended_actions.append(SQLITE_WAL_RESET_ACTION)
+    native_state, native_words = facts.native_compaction
+    if native_state == "warn":
+        recommended_actions.append(NATIVE_COMPACTION_ADVICE)
 
     doctor_status = "issues-found" if not facts.integrity_ok or issues else (
         "action-recommended" if recommended_actions else "ok"
@@ -872,6 +883,8 @@ def render_doctor(facts: DoctorFacts) -> str:
         f"token_counter_state: {facts.token_counter['state']}",
         *facts.host_uid_lines,
     ]
+    if native_words:
+        lines.append(f"openai_own_compaction: {native_state} {native_words}")
     if facts.inactive_process:
         lines.append(f"inactive_process: {facts.inactive_process}")
     if facts.embedding_check is not None:
@@ -891,7 +904,8 @@ def render_doctor(facts: DoctorFacts) -> str:
             elif readiness.startswith("model: unavailable("):
                 model_reason = readiness[len("model: unavailable("):].split("); coverage: ", 1)[0]
                 if "FastEmbed is not installed" in model_reason:
-                    lines.append(f"embedding_enable_command: {companion_enable_command()}")
+                    fix = companion_command()
+                    lines.append(f"embedding_{'install' if ' plugins install ' in fix else 'enable'}_command: {fix}")
                 model_reason = model_reason.split(";", 1)[0]
                 readiness = f"Local semantic recall unavailable ({model_reason}); full-text recall is active"
             elif readiness.startswith("model: present;"):

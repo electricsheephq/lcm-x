@@ -123,6 +123,7 @@ def unload_lab(tmp_path, monkeypatch):
         ctx.register_skill = lambda *a, **k: None
         ctx.register_system_prompt_section = lambda *a: None
         ctx.register_hook = lambda n, h: ctx.hooks.update({n: h})
+        ctx.register_middleware = ctx.register_hook
         ctx.register_tool = lambda **k: ctx.tools.update({k["name"]: k["handler"]})
         ctx.register_command = lambda n, h, **k: ctx.commands.update({n: h})
         if supports_unload:

@@ -54,7 +54,7 @@ def test_local_build_replay_runs_chunk(local_store, question, summaries):
     assert "chunk" in body["provenance"]["arms_run"]
     assert "coverage not certified" not in body.get("degraded_reason", "")
     if summaries == "none":
-        assert body["degraded"] and body["degraded_reason"] == "summary vectors are unavailable"
+        assert not body["degraded"]  # nothing summarized yet is no fault (#3430)
     else:
         assert body["provenance"]["coverage"]["summary"] == "full"
 

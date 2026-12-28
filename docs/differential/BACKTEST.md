@@ -20,6 +20,7 @@ The prepared case also requires a `prepared_leaves_promoted` stop on each side.
 A3 requires the settled estimate to be at least the sent prompt size minus 200 tokens, including host overhead.
 A4 requires a pass stopped by `prepared_leaves_promoted` to send at most its low water plus 200 tokens.
 A4 also requires the candidate's highest low water to be at most the previous GA's highest, with no tolerance.
+A5 requires the candidate's passes to use at least as many prepared leaves in all as the previous GA's, with no tolerance.
 The estimate runs about 15 tokens per leaf below the sent size. A pass with 13 or more leaves needs a wider estimate tolerance.
 At each stable release, move `PREVIOUS_GA`, add its pin and configuration in `trees.py`, fetch the pin in CI, and update `test_previous_ga_pin`.
 Keep the v0.31.5 pin for the regression test. The default sample keeps its own baseline.
@@ -33,6 +34,20 @@ Keep the v0.31.5 pin for the regression test. The default sample keeps its own b
 | Foreground, `c553bb606` | 3 | 0 | 11 / 0 | −61, −63, −48 | n/a |
 
 Seeded assembly passed in all runs. The cases use a stub summariser and a scripted clock.
+
+## 32K history is summarised (#1247, 2026-12-25)
+
+One accepted delta against v0.28.0: `D1247_32K_HISTORY_IS_SUMMARISED`, only for `i1139_small_window_32k` and only while the
+candidate leaves no message uncovered. The case has 40 turns with nine tool calls each, about 20,000 tokens a turn.
+
+| Tree | Compactions | Summary calls | Uncovered at the end |
+|---|---:|---:|---:|
+| v0.28.0 | 49 | 3 | 734 |
+| Candidate | 78 | 128 (71 for messages, 57 merges) | 0 |
+
+v0.28.0 stopped summarising after the second turn. A call that summarises messages reads 17,730 tokens in the median.
+The 40K, 48K and 64K cases make the same number of compactions and calls as before (165, 198 and 58 calls).
+`LCM_DIFFERENTIAL=1 python -m tests.differential.run --layers public --cases 0 --only i1139_small_window_32k --out differential-results/32k`
 
 ## Repinned to v0.28.0 (2026-10-19)
 
@@ -331,8 +346,8 @@ and `large_output_active_replay_stubbing_enabled=True`. Explicit case overrides 
 C1 counts non-system stored rows absent from the final live view and from all DAG message-source coverage.
 Unique synthetic row sentinels identify live rows; summary-source IDs are not message IDs.
 C1 is red only when candidate exceeds GA by more than two rows. This measures summary coverage, not store loss.
-The absolute `i1247_*` strict xfail requires zero uncovered rows on the 32K i1139 shape and catches only
-`SummaryCoverageGap`; a driver error or unrelated assertion cannot satisfy it.
+The absolute `i1247_*` test requires zero uncovered rows on the 32K i1139 shape. It was a strict xfail until the
+candidate summarised that history (see "32K history is summarised").
 
 Corrected receipts and the table below supersede the original public triage and acceptance results retained
 under the historical sections. Historical rows used the bare GA defaults and the old static objective probe.

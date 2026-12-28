@@ -106,7 +106,7 @@ class TestSessionRollover:
             self.session_id = session_id
             self._parent_session_id = parent_session_id
             self._hermes_home = hermes_home
-            self.enabled_toolsets = ["memory", "skills"]
+            self._memory_write_origin = "background_review"  # what Hermes sets on its review and curator
             self.log_prefix = "[subagent-test] "
             self._subagent_id = session_id
             self._delegate_depth = 1

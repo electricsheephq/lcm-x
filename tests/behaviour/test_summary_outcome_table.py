@@ -68,8 +68,9 @@ def _normalise(text):
 
 def _attempt_logs(outcome, model):
     """Literal observable log lines, independent of production logger templates."""
-    route = model or "<task-default>"
-    display = model or "<default>"
+    reported = f"scripted/{model or 'default'}"  # #3390: what this host names as the route it used
+    route = f"{model or '<task-default>'}, route={reported}"
+    display = f"{model or '<default>'}, route={reported}"
     if outcome.error:
         return [("DEBUG" if outcome.classification == "config_error" else "WARNING",
                  f"LLM summarization failed: {outcome.error}")]

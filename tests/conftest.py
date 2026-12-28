@@ -7,6 +7,8 @@ import hashlib
 import fnmatch
 import os
 import sys
+import threading
+import time
 import importlib.util
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,6 +20,12 @@ pytest_plugins = ["tests.diag_1753_capture"]
 # Measured with/without the CI host stub: only engine needs agent.context_engine.
 # Allow that missing host dependency, never arbitrary errors in engine itself.
 _OPTIONAL_HOST_IMPORTS = {"hermes_lcm.engine": {"agent", "agent.context_engine"}}
+
+# A new store takes the time zone of the machine (#3280). The suite runs in UTC wherever it runs, as in CI; this also
+# reaches child processes and the plugin copies that some tests load under another name.
+if hasattr(time, "tzset"):
+    os.environ["TZ"] = "UTC"
+    time.tzset()
 
 # Make the repo root importable (for agent.context_engine etc.)
 repo_root = str(Path(__file__).resolve().parent.parent.parent.parent)
@@ -81,6 +89,21 @@ def load_cli():
 
 import pytest  # noqa: E402
 
+from tests.leftover_guard import nothing_left_behind  # noqa: E402
+
+
+# pytest sets up the fixtures of this file in the order of their names, so these two come first and end last.
+@pytest.fixture(autouse=True, scope="module")
+def _a_file_leaves_nothing_replaced(request):
+    with nothing_left_behind(request.node.path.name):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _a_test_leaves_nothing_replaced(request):
+    with nothing_left_behind(request.node.path.name):
+        yield
+
 
 def _real_host_environment_changes(before, after):
     """Report host-control leaks without exposing environment values."""
@@ -113,6 +136,17 @@ def fixed_sqlite(monkeypatch):
 
 
 @pytest.fixture
+def no_look_past_late_messages(monkeypatch):
+    """#1162: a pass takes the summarised part out of the list, though a message in it was stored late. Without that look the
+    chat needs the ways behind it, and the tests that ask for this fixture are about those."""
+    from functools import partialmethod
+
+    from hermes_lcm.engine import LCMEngine
+
+    monkeypatch.setattr(LCMEngine, "_committed_replay_drops", partialmethod(LCMEngine._committed_replay_drops, tries=0))
+
+
+@pytest.fixture
 def rollup_clock(monkeypatch):
     from hermes_lcm import rollup_builder, rollup_store
 
@@ -127,6 +161,23 @@ def rollup_clock(monkeypatch):
     monkeypatch.setattr(rollup_builder, "datetime", FrozenDateTime)
     monkeypatch.setattr(rollup_store, "datetime", FrozenDateTime)
     return clock
+
+
+@pytest.fixture(autouse=True)
+def _new_stores_count_in_utc(monkeypatch):
+    """#3280: a test that sets LCM_SUMMARY_TIME_ZONE or a Hermes stand-in means the older switch, not a new store's own
+    zone. test_issue_3280_own_day.py puts the real ``host_zone`` back."""
+    from hermes_lcm import rollup_periods
+
+    monkeypatch.setattr(rollup_periods, "host_zone", lambda config: ("UTC", "this machine"))
+
+
+@pytest.fixture
+def older_rollup_store(monkeypatch):
+    """Treat every store as one that had rollup tables before new stores began to build from first-level summaries."""
+    from hermes_lcm.rollup_store import RollupStore
+
+    monkeypatch.setattr(RollupStore, "resolve_first_level", lambda store, config: config)
 
 
 @pytest.fixture(params=[False, pytest.param(True, marks=pytest.mark.latency, id="latency")], ids=["correctness", "latency"])
@@ -186,6 +237,36 @@ def _no_pause_of_larger_summaries():
     escalation = sys.modules.get("hermes_lcm.escalation")
     if escalation is not None:
         escalation.larger_input_paused_until.clear()
+
+
+@pytest.fixture(autouse=True)
+def _no_pace_of_earlier_tests():
+    """The process keeps what a chat has learned about the pace of its summary model, so for later tests too."""
+    escalation = sys.modules.get("hermes_lcm.escalation")
+    if escalation is not None:
+        escalation._kept_estimates.clear()
+
+
+@pytest.fixture(autouse=True)
+def _no_preparation_worker_outlives_its_test():
+    """A test's own ``_LeafPrep`` starts a worker that would sleep until the process ends: hundreds of threads per run."""
+    def end():
+        if threading.current_thread().name == "lcm-leaf-prep":
+            raise SystemExit
+        return []
+
+    ours = getattr(sys.modules.get("hermes_lcm.leaf_prep"), "_LEAF_PREP", None)
+    yield
+    report = threading.excepthook  # pytest's own also reports a thread that was asked to end
+    for thread in threading.enumerate():
+        prep = getattr(getattr(thread, "_target", None), "__self__", None) if thread.name == "lcm-leaf-prep" else None
+        if prep is not None and ours is not None and prep is not ours:
+            with pytest.MonkeyPatch.context() as patch:  # taken back: a plugin copy under another name serves several tests
+                patch.setattr(threading, "excepthook", lambda args: args.exc_type is SystemExit or report(args))
+                patch.setattr(prep, "_jobs_due", end)
+                with prep._condition:
+                    prep._condition.notify_all()
+                thread.join(5)
 
 
 _MAINTENANCE_SCHEDULERS = ("_ROLLUP_MAINTENANCE_SCHEDULER", "_EMBEDDING_MAINTENANCE_SCHEDULER")

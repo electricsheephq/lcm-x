@@ -56,11 +56,12 @@ def test_reference_diagnostic_choices():
         ),
         "preanswer_evidence_mode": ("off", "legacy_selective", "requirements_v1"),
         "embedding_storage_dtype": ("float32", "int8"),
+        "survival_fit_notice": ("chat", "log"),
     }
 
 
 @pytest.mark.parametrize("key,removal", (
-    ("LCM_DEFERRED_MAINTENANCE_ENABLED", "v0.33.0"),
+    ("LCM_DEFERRED_MAINTENANCE_ENABLED", "v0.36.0"),
 ))
 def test_reference_deprecation_warning_bytes(monkeypatch, key, removal):
     for name in tuple(config.os.environ):

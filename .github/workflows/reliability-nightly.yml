@@ -246,8 +246,8 @@ jobs:
         run: test "$BASELINE_STATUS" = ready && test "$COMPARE_STATUS" = 0
 
   alarm:
-    needs: compare
-    if: ${{ !cancelled() && github.event_name == 'schedule' && needs.compare.outputs.alarm != '' }}
+    needs: [compare, latency]
+    if: ${{ !cancelled() && github.event_name == 'schedule' && (needs.compare.outputs.alarm != '' || needs.latency.result != 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:
@@ -265,6 +265,7 @@ jobs:
           python-version: "3.12"
 
       - name: Update the nightly regression issue
+        if: needs.compare.outputs.alarm != ''
         env:
           GH_TOKEN: ${{ github.token }}
           ALARM_RESULT: ${{ needs.compare.outputs.alarm }}
@@ -272,6 +273,15 @@ jobs:
         run: |
           printf '%s' "$ALARM_RESULT" | base64 -d | gzip -d > "$RUNNER_TEMP/alarm.json"
           python -m bench.instruments.reliability.ci alarm --post "$RUNNER_TEMP/alarm.json" --scratch "$RUNNER_TEMP"
+
+      - name: Name the failed latency tests in the issue
+        if: ${{ !cancelled() && needs.latency.result != 'success' }}
+        timeout-minutes: 3  # a request that hangs must not use up the job's 10 minutes
+        continue-on-error: true  # publish needs this job's success for the comparison only; the run is red already
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FAILED_TESTS: ${{ needs.latency.outputs.failed || '[]' }}
+        run: python -m bench.instruments.reliability.ci alarm --post-latency "$FAILED_TESTS" --scratch "$RUNNER_TEMP"
 
   publish:
     needs: [compare, alarm]
@@ -298,6 +308,8 @@ jobs:
   latency:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    outputs:
+      failed: ${{ steps.failed.outputs.failed }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -434,4 +446,11 @@ jobs:
       - name: Run latency budgets under low file descriptor limit
         run: |
           ulimit -n 1024
-          python -m pytest tests/ -q -m latency
+          python -m pytest tests/ -q -m latency --junitxml="$RUNNER_TEMP/latency.xml"
+
+      - name: Collect the failed tests for the alarm
+        id: failed
+        if: failure()
+        run: |
+          failed=$(python -m bench.instruments.reliability.ci failed-tests "$RUNNER_TEMP/latency.xml")
+          echo "failed=$failed" >> "$GITHUB_OUTPUT"

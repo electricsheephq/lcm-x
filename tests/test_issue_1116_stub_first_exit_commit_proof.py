@@ -36,6 +36,7 @@ import hermes_lcm.engine as lcm_engine
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.tokens import count_messages_tokens
+from tests.old_joined_row import old_joined_rows  # noqa: F401  (a fixture, asked for by name)
 
 SID, CID = "stub-first-proof", "stub-first-proof-conv"
 CONTEXT = 60_000  # threshold 0.75 x 60k = 45k tokens
@@ -270,6 +271,7 @@ def test_pure_summary_head_cold_rebind_after_stub_first_pass_maps_and_progresses
 # -- (b) carrier head (summary prefix + the glued real user row) -------------------------------------------------
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 def test_carrier_head_stub_first_pass_keeps_one_summary_prefix(stub_first_session):
     host = stub_first_session("carrier", stub_first=True)
     before, after = host.head_before, host.live[0]
@@ -278,6 +280,7 @@ def test_carrier_head_stub_first_pass_keeps_one_summary_prefix(stub_first_sessio
     assert len(after["content"]) == len(before["content"])
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 def test_carrier_head_cold_rebind_after_stub_first_pass_maps_and_progresses(stub_first_session, caplog):
     host = stub_first_session("carrier", stub_first=True)
     assert cold_rebind_problems(host, caplog) == []
@@ -286,6 +289,7 @@ def test_carrier_head_cold_rebind_after_stub_first_pass_maps_and_progresses(stub
 # -- (c) control: the same flow without the stub-first pass --------------------------------------------------------
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 @pytest.mark.parametrize("head", ["summary", "carrier"])
 def test_control_cold_rebind_without_stub_first_pass_maps_and_progresses(stub_first_session, caplog, head):
     host = stub_first_session(head, stub_first=False)
@@ -401,6 +405,7 @@ def test_a_summary_equal_user_row_that_is_no_stub_first_head_is_stored(stub_firs
 # -- (f) the host refuses or rolls back the stub-first list --------------------------------------------------------
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 @pytest.mark.parametrize("restart", [True, False], ids=["cold", "warm"])
 @pytest.mark.parametrize("head", ["summary", "carrier"])
 def test_a_stub_first_list_the_host_does_not_adopt_writes_no_proof(stub_first_session, caplog, head, restart):
@@ -461,6 +466,7 @@ def test_a_refused_stub_first_proof_is_not_made_durable_by_a_later_commit(stub_f
 # -- (h) Hermes's in-place order: the session-end commit, then the boundary --------------------------------------
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 @pytest.mark.parametrize("restart", [True, False], ids=["cold", "warm"])
 @pytest.mark.parametrize("head", ["summary", "carrier"])
 def test_a_stub_first_list_committed_in_hermes_order_maps_and_progresses(stub_first_session, caplog, head, restart):

@@ -1,5 +1,6 @@
 """Prepared-leaf refusals explain the host boundary without changing promotion."""
 
+from tests.old_form import old_form
 import hashlib
 import json
 import logging
@@ -164,7 +165,7 @@ def _digest(value):
 
 def _assert_base_output(leaves, result):
     assert _digest(leaves) == _BASE_LEAVES
-    assert _digest(result) == _BASE_RETURN
+    assert _digest(old_form(result)) == _BASE_RETURN
 
 
 def test_d5_refused_pass_matches_base(engine, _isolated, provider, monkeypatch, caplog):

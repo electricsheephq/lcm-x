@@ -2357,7 +2357,9 @@ class TestHandleGrepExternalizedPayloads:
         assert payload is not None
         assert payload["session_id"] == "test-session"
         assert sum(bytes_read) <= lcm_tools._LCM_GREP_EXTERNALIZED_DOCUMENT_TAIL_BYTES
-    def test_externalized_scope_rejects_cross_session_search(self, externalized_search_engine):
+    def test_externalized_scope_searches_other_sessions(self, externalized_search_engine):
+        # #3661: the refusal is gone; tests/test_issue_3661_saved_outputs_all_chats.py holds the details.
+        self._externalize(externalized_search_engine, "private external needle " * 20)
         result = json.loads(
             externalized_search_engine.handle_tool_call(
                 "lcm_grep",
@@ -2365,7 +2367,8 @@ class TestHandleGrepExternalizedPayloads:
             )
         )
 
-        assert "session_scope=current only" in result["error"]
+        assert "error" not in result
+        assert result["externalized_scan"]["active_session_only"] is False
 
     @pytest.mark.parametrize("content_scope", ["externalized", "both"])
     @pytest.mark.parametrize(

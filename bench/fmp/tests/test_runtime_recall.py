@@ -173,8 +173,7 @@ def test_round_two_shapes_accounted(local_store, question, tmp_path, monkeypatch
     payload = json.loads(raw)
     expected = ("error" if shape in {"empty_query", "zero", "bad_include"} else
                 "arm_failed" if shape in {"chunk_arm", "summary_arm"} else "timeout" if shape == "timeout" else
-                "summary_vectors_unavailable" if summaries == "none" and shape not in {"verbatim", "empty_scope"}
-                else "none")
+                "none")  # also without summaries: nothing summarized yet is no fault (#3430)
     assert error == (expected == "error")
     assert_metadata(json.loads(mcp.log.read_text()), payload, expected)
 
@@ -217,8 +216,7 @@ def test_dev_retrieval_metadata(local_store, question, monkeypatch, summaries):
     local_store.build(question)
     replies = capture(monkeypatch)
     value = dev.retrieve(question, local_store, {"delivery_unit": "session"})
-    assert_metadata(value["metadata"], json.loads(replies[-1]),
-                    "summary_vectors_unavailable" if summaries == "none" else "none")
+    assert_metadata(value["metadata"], json.loads(replies[-1]), "none")
 
 
 @pytest.mark.parametrize("module", [run, dev], ids=["run", "dev"])

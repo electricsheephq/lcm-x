@@ -1,5 +1,6 @@
 """The memory experiment: build one store as of each moment of a case file and check them (stage 1); on them,
-build each arm's prompt, let a reader answer, mark the replies and read the result (stage 2).
+build each arm's prompt, let a reader answer, mark the replies and read the result (stage 2); of a test in several runs,
+check them before the judge, judge them, and give the verdict.
 
     run.py survey --store STORE [--cases CASES]
     run.py asof --store STORE --payloads FOLDER --cases CASES --out OUT --rule RULE.md [--carry-vectors]
@@ -8,6 +9,21 @@ build each arm's prompt, let a reader answer, mark the replies and read the resu
     run.py chain --built OUT --cases CASES --out RUN --reader ROUTE [--reader-script FILE] --judge ROUTE
                  [--window TOKENS] [--answers TOKENS] [--reserve TOKENS] [--cap TOKENS] [--step-seconds SECONDS]
                  [--claude PATH] [--spacing SECONDS] [--claude-home FOLDER] [--claude-temp FOLDER]
+                 [--reader-model MODEL --reader-effort EFFORT] [--judge-model MODEL --judge-effort EFFORT]
+                 [--arms ARM,ARM,...] [--seed N] [--only new] [--readers-only (then no --judge)]
+                 [--like RUN [--another-reader]]
+    run.py check --run RUN [--run RUN ...] [--apart RUN] [--replaced RUN] --cases CASES --left-out LIST --page FILE
+                 --judge-text FILE --sheet-seed N --out CHECK
+    run.py judge --out FOLDER (--items FILE | --run RUN [--run RUN ...] --cases CASES --check CHECK) --judge ROUTE
+                 [--judge-text FILE] [--judge-model MODEL --judge-effort EFFORT]
+                 [--claude PATH] [--spacing SECONDS] [--claude-home FOLDER] [--claude-temp FOLDER]
+    run.py join --out CASES --file SET=PATH [--file SET=PATH ...] [--promises IDS]
+    run.py left-out --built OUT --cases CASES --out LIST [--window TOKENS] [--answers TOKENS] [--reserve TOKENS]
+    run.py second-sheet --run RUN [--run RUN ...] --judged FOLDER --cases CASES --left-out LIST --check CHECK --out SHEET
+    run.py verdict --run RUN [--run RUN ...] --judged FOLDER [--second FOLDER] --cases CASES --left-out LIST --check CHECK
+                 --sheet SHEET --filled FILE --page FILE --out OUT [--accept-code-change REASON] [--marked-by WHO]
+                 [--questions-by WHO]
+    run.py effort-trial --out OUT --model MODEL [--model MODEL ...] [--effort EFFORT ...]
     run.py read --out RUN [--person FILLED_SHEET]
 """
 import os
@@ -38,9 +54,13 @@ from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError, Socke
 
 from .asof import LEFT, REASONS, VECTOR_PARENTS, in_memory, sqlite_int, temp_in_memory
 
-KINDS = ("old fact", "changed fact", "rule", "action", "no answer")
+KINDS = ("old fact", "changed fact", "rule", "action", "no answer", "promise")
 CASE = {"turn": int, "question?": str, "expected": str, "holds": lambda v: v is None or type(v) is int,
-        "stale?": str, "kind": KINDS, "extra?": {"text": str, "written_at": read.number}}  # extra: arm X's text
+        "stale?": str, "kind": KINDS, "set?": ("old", "new"), "extra?": {"text": str, "written_at": read.number},  # extra: arm X's text
+        # What ``join`` adds, and the fields a line in stage 0's form came with.
+        "source_sha256?": read.keyed_hash, "id?": str, "cohort?": ("fact", "superseded", "no_answer"), "opening?": str,
+        "derived?": dict, "sources?": [int], "old?": [int], "new?": [int], "answer?": str, "answer_alt?": [str],
+        "stale_answer?": str}
 COUNTS = ("messages", "summaries", "summaries_moved", "links", "relations", "payloads", "absent_references", "bytes")
 LEFT_OUT = {kind: dict.fromkeys(reasons, int) for kind, reasons in LEFT.items()}  # every row left out, by reason
 SHA256 = {"store": str, "moment": str, "saved_results": str, "record": str}  # "record": the entry's own counts
@@ -65,9 +85,15 @@ SURVEY = {"messages": int, "imported": int, "turns": int, "lost_to_clock": int, 
 RULE_HASH = "ea2d214610271089c9772b3702a49e0e114369a54193ba69d428b3f9852be61f"
 
 
+def _no_model(args, kind):
+    if getattr(args, f"{kind}_model", None) is not None or getattr(args, f"{kind}_effort", None) is not None:
+        raise RehearsalError(f"the scripted {kind} runs no model")
+
+
 def _scripted_reader(path, args=None):
     from .reader import ScriptedReader
 
+    _no_model(args, "reader")
     if path is None:
         raise RehearsalError("the scripted reader needs its script")
     return ScriptedReader(json.loads(path.read_text(encoding="utf-8")))
@@ -76,6 +102,9 @@ def _scripted_reader(path, args=None):
 def _scripted_judge(args=None):
     from .marks import ScriptedJudge
 
+    if getattr(args, "judge_text", None) is not None:
+        raise RehearsalError("the scripted judge takes no text")
+    _no_model(args, "judge")
     return ScriptedJudge()
 
 
@@ -101,16 +130,33 @@ def _pressure(args):
     return args.memory_pressure_gate
 
 
+def _model(args, kind):
+    """The model and effort named for the ``kind`` of route, checked before the login."""
+    from .claude_route import model_choice
+
+    named = {"model": getattr(args, f"{kind}_model", None), "effort": getattr(args, f"{kind}_effort", None)}
+    model_choice(kind, **named)
+    return named
+
+
 def _claude_reader(path, args):
     from .claude_route import ClaudeReader
 
-    return ClaudeReader(pressure_gate=_pressure(args), account=_account(args), spacing=args.spacing)  # refused first
+    return ClaudeReader(**_model(args, "reader"), pressure_gate=_pressure(args), account=_account(args), spacing=args.spacing)  # refused first
+
+
+def _judge_text(args):
+    text = args.judge_text.read_text(encoding="utf-8").strip()
+    if not text:
+        raise RehearsalError("the judge's text is empty")
+    return text
 
 
 def _claude_judge(args):
     from .claude_route import ClaudeJudge
 
-    return ClaudeJudge(pressure_gate=_pressure(args), account=_account(args), spacing=args.spacing)
+    text = {} if getattr(args, "judge_text", None) is None else {"text": _judge_text(args)}
+    return ClaudeJudge(**text, **_model(args, "judge"), pressure_gate=_pressure(args), account=_account(args), spacing=args.spacing)
 
 
 # The routes a run may name (reader.NAMES, marks.NAMES); a run names both, and there is no default.
@@ -150,11 +196,19 @@ def case_snapshot(path):
     return cases, sha256(data).hexdigest()
 
 
+def answer_ids(case):
+    """The messages that hold the case's answer: of a changed fact the new ones alone."""
+    return case.get("new") or case.get("sources") or ([] if case["holds"] is None else [case["holds"]])
+
+
 def answer(conn, case, turn, decided):
     """The case's own checks: its answer must be a kept message, and not one that names a missing saved result."""
-    holds = case["holds"]
-    if case["kind"] == "no answer" and holds is None:
+    if case["kind"] == "no answer" and case["holds"] is None:
         return {}
+    return next(filter(None, (kept(conn, holds, turn, decided) for holds in answer_ids(case) or [None])), {})
+
+
+def kept(conn, holds, turn, decided):
     row = conn.execute("SELECT 1 FROM messages WHERE store_id = ?", (holds,)).fetchone() \
         if sqlite_int(holds) else None
     if row is None or holds >= turn:
@@ -370,6 +424,13 @@ class Parser(argparse.ArgumentParser):
         self.exit(2, "memory experiment: the command's arguments are not valid; see --help\n")
 
 
+def labelled(text):
+    label, _, path = text.partition("=")
+    if label not in ("old", "new") or not path:
+        raise ValueError
+    return label, Path(path)
+
+
 def main(argv=None, *, command=False):
     embedding = list(sys.argv[1:] if argv is None else argv)[:1] == ["stage0-embed"]
     try:
@@ -399,7 +460,9 @@ def _main(argv, command):
     stage0_embed.arguments(commands)
     stage0_local.arguments(commands)
     stage0_reading = commands.add_parser("stage0-read")
-    stage0_reading.add_argument("--record", required=True, type=Path)
+    which = stage0_reading.add_mutually_exclusive_group(required=True)
+    which.add_argument("--record", type=Path)
+    which.add_argument("--partial", type=Path, help="partial.json of a stage0 that was cut short")
     stage0_reading.add_argument("--voyage-record", type=Path)
     stage0_reading.add_argument("--split-seed", required=True, type=int)
     stage0_reading.add_argument("--out", required=True, type=Path)
@@ -414,22 +477,81 @@ def _main(argv, command):
         ask.add_argument(f"--{name}", required=True, type=Path)
     ask.add_argument("--reader", required=True, choices=sorted(READERS), help="the reader route; no default")
     ask.add_argument("--reader-script", type=Path, help="private file of the scripted reader's rules")
-    ask.add_argument("--judge", required=True, choices=sorted(JUDGES), help="the judge route; no default")
+    ask.add_argument("--judge", choices=sorted(JUDGES), help="the judge route; no default; none with --readers-only")
+    ask.add_argument("--arms", help="the set-ups to ask, with commas between (default: 0,A,N,G,X,A2; S and V only when named)")
+    ask.add_argument("--model-cache", type=Path, help="set-up V: the folder of the local model that stage0-local used")
+    ask.add_argument("--local-record", type=Path, help="set-up V: stage0-local.json of the store stage 1 was built from")
+    ask.add_argument("--seed", type=int, help="the seed of the order of the set-ups within a case")
+    ask.add_argument("--only", choices=("all", "new"), default="all", help="which cases to ask")
+    ask.add_argument("--reader-model", help="the model of claude-p's reader, with --reader-effort (README)")
+    ask.add_argument("--reader-effort", help="the effort of claude-p's reader, with --reader-model")
+    ask.add_argument("--readers-only", action="store_true", help="stop when the readers are done; `judge` marks later")
+    ask.add_argument("--like", type=Path, help="the folder of the test's first block: stop before any reader when this "
+                     "run would differ from it in what the blocks share")
+    ask.add_argument("--another-reader", action="store_true", help="with --like: this is the reading shown apart")
     ask.add_argument("--window", type=int, default=200_000)
     ask.add_argument("--answers", type=int, default=32_000, help="tokens set aside for tool answers")
     ask.add_argument("--reserve", type=int, default=20_000, help="tokens every arm sets aside for an arm's own text")
     ask.add_argument("--cap", type=int, default=8_000, help="tokens of one tool answer")
     ask.add_argument("--step-seconds", type=float, default=None,
                      help="the time a route may take for one step (600), or for one session of claude-p (1200)")
-    ask.add_argument("--claude", help="the command line claude-p runs (default: the one on PATH)")
-    ask.add_argument("--spacing", type=float, default=2.0, help="seconds between two sessions of claude-p")
-    ask.add_argument("--claude-home", help="the home folder claude-p's command line runs with (default: the account's "
-                                           "home from the password database; never a surrounding HOME)")
-    ask.add_argument("--claude-temp", help="where claude-p makes its working folders (default: the account's own temp folder on "
-                                           "macOS; required elsewhere)")
-    ask.add_argument("--memory-pressure-gate", action="store_true",
-                     help="before each session, wait while the system's memory pressure is not normal (macOS)")
+    judging = commands.add_parser("judge")
+    judging.add_argument("--out", required=True, type=Path, help="a folder of this judging alone")
+    judging.add_argument("--items", type=Path, help="private file of items, one JSON object a line")
+    judging.add_argument("--run", action="append", type=Path, help="a run made with --readers-only; may be given again")
+    judging.add_argument("--cases", type=Path, help="the runs' case file")
+    judging.add_argument("--check", type=Path, help="the record of `check` over these runs; it must have passed")
+    judging.add_argument("--judge", required=True, choices=sorted(JUDGES), help="the judge route; no default")
+    judging.add_argument("--judge-text", type=Path, help="file with the judge's whole instruction (claude-p)")
+    trial = commands.add_parser("effort-trial")
+    trial.add_argument("--out", required=True, type=Path, help="a new private folder for the sessions' streams")
+    trial.add_argument("--model", required=True, action="append", help="may be given again")
+    trial.add_argument("--effort", action="append", help="may be given again (default: low, medium, high)")
+    for command_ in (ask, judging, trial):
+        if command_ is not trial:
+            command_.add_argument("--judge-model", help="the model of claude-p's judge, with --judge-effort (README)")
+            command_.add_argument("--judge-effort", help="the effort of claude-p's judge, with --judge-model")
+        command_.add_argument("--claude", help="the command line claude-p runs (default: the one on PATH)")
+        command_.add_argument("--spacing", type=float, default=2.0, help="seconds between two sessions of claude-p")
+        command_.add_argument("--claude-home", help="the home folder claude-p's command line runs with (default: the "
+                              "account's home from the password database; never a surrounding HOME)")
+        command_.add_argument("--claude-temp", help="where claude-p makes its working folders (default: the account's own "
+                              "temp folder on macOS; required elsewhere)")
+        command_.add_argument("--memory-pressure-gate", action="store_true",
+                              help="before each session, wait while the system's memory pressure is not normal (macOS)")
     ask.add_argument("--max-export-bytes", type=int, help="stop before any session when a moment's export is larger")
+    join = commands.add_parser("join")
+    join.add_argument("--out", required=True, type=Path, help="the joined case file (private)")
+    join.add_argument("--file", required=True, action="append", type=labelled, help="old=PATH or new=PATH")
+    join.add_argument("--promises", type=Path, help="private file of the ids whose kind is promise, one a line")
+    leaving = commands.add_parser("left-out")
+    for name in ("built", "cases", "out"):
+        leaving.add_argument(f"--{name}", required=True, type=Path)
+    for name, value in (("window", 200_000), ("answers", 32_000), ("reserve", 20_000)):
+        leaving.add_argument(f"--{name}", type=int, default=value, help="as for the chain")
+    checking = commands.add_parser("check")
+    second = commands.add_parser("second-sheet")
+    deciding = commands.add_parser("verdict")
+    for command_ in (checking, second, deciding):
+        command_.add_argument("--run", required=True, action="append", type=Path, help="a run made with --readers-only")
+        for name in ("cases", "left-out", "out"):
+            command_.add_argument(f"--{name}", required=True, type=Path)
+    checking.add_argument("--apart", action="append", default=[], type=Path, help="a run of the reader shown apart")
+    checking.add_argument("--replaced", action="append", default=[], type=Path, help="a block that was run again; may be given again")
+    checking.add_argument("--judge-text", required=True, type=Path, help="file with the judge's whole instruction: no other judges")
+    checking.add_argument("--sheet-seed", required=True, type=int, help="the seed of the second marker's sheet")
+    for command_ in (checking, deciding):
+        command_.add_argument("--page", required=True, type=Path, help="the page of rules")
+    for command_ in (second, deciding):
+        command_.add_argument("--judged", required=True, type=Path, help="the folder of the judging")
+        command_.add_argument("--check", required=True, type=Path, help="the record of `check`")
+    deciding.add_argument("--sheet", required=True, type=Path, help="the folder `second-sheet` made")
+    deciding.add_argument("--filled", required=True, type=Path, help="its sheet with the second marker's marks")
+    deciding.add_argument("--second", type=Path, help="the folder of the second judge's judging")
+    deciding.add_argument("--accept-code-change", metavar="REASON", help="a verdict although a step after the readers ran on "
+                          "other code; the reason stands in the first line")
+    deciding.add_argument("--marked-by", help="who filled the sheet, for the page")
+    deciding.add_argument("--questions-by", help="who wrote the questions, for the page")
     reading = commands.add_parser("read")
     reading.add_argument("--out", required=True, type=Path)
     reading.add_argument("--person", type=Path, help="the person's filled sheet (private)")
@@ -442,8 +564,13 @@ def _main(argv, command):
         except (RehearsalError, OSError, ValueError):
             parser.exit(2, "memory experiment: stage0-read refused record or output\n")
         return 0
+    if args.command == "chain" and (args.readers_only != (args.judge is None) or args.judge is None and (
+            args.judge_model or args.judge_effort) or args.another_reader and args.like is None) or args.command == "judge" and (
+            (args.items is None) == (args.run is None) or (args.run is None) != (args.cases is None)
+            or (args.run is None) != (args.check is None)):
+        parser.error("")
     args.sandbox = command  # a caller in the same process keeps its process
-    if args.command != "chain":
+    if args.command not in ("chain", "judge", "effort-trial"):
         if args.command in ("stage0", "stage0-embed", "stage0-local"):
             # Both as KeyboardInterrupt: a finished record must be recognised, whichever signal comes.
             previous = {sig: signal.signal(sig, stage0.interrupt) for sig in (signal.SIGTERM, signal.SIGINT)}
@@ -459,16 +586,24 @@ def _main(argv, command):
         return _run(args)
 
 
+def _again(line, command):
+    """The words of a stop, for a command that cannot go on in its output folder."""
+    return line.replace("run the same command to continue the run", "run it again with a new --out") if command == "effort-trial" else line
+
+
 def _interrupted(command=None):
-    print("memory experiment interrupted; " + ("remove its private working copy, or name new folders, before running it again"
-          if command == "stage0-local" else "run the same command to continue the run"), file=sys.stderr)
+    print("memory experiment interrupted; " + {
+        "stage0-local": "remove its private working copy, or name new folders, before running it again",
+        **dict.fromkeys(("effort-trial", "join", "left-out", "check", "second-sheet", "verdict"), "run it again with a new --out"),
+        "stage0": "name new output and work folders before running it again; what it has counted is in partial.json, if that is there",
+    }.get(command, "run the same command to continue the run"), file=sys.stderr)
     return 130
 
 
 def _run(args):
     from bench.instruments.exact_rerun_rehearsal.run import isolated_home
 
-    from .reader import INTERRUPTS, ExportTooLarge, MemoryPressure, ProviderStop, RouteStop, Stuck
+    from .reader import INTERRUPTS, ExportTooLarge, MemoryPressure, ProviderStop, RouteStop, Stuck, VectorStop
 
     guard, undo = None, None
     try:
@@ -503,11 +638,59 @@ def _run(args):
                 seconds = args.step_seconds if args.step_seconds is not None else \
                     SESSION_SECONDS if args.reader == "claude-p" else STEP_SECONDS
                 check_seconds(seconds), check_spacing(args.spacing), check_tokens(args.window, args.reserve)  # first
+                arms = args.arms.split(",") if args.arms is not None else None
+                chain.chosen(arms)  # refused before a login check
                 record = chain.chain(args.built, args.cases, args.out, READERS[args.reader](args.reader_script, args),
-                                     JUDGES[args.judge](args), window=args.window, answers=args.answers,
-                                     reserve=args.reserve, cap=args.cap, step_seconds=seconds,
-                                     max_export_bytes=args.max_export_bytes)
+                                     JUDGES[args.judge](args) if args.judge else None, window=args.window,
+                                     answers=args.answers, reserve=args.reserve, cap=args.cap, step_seconds=seconds,
+                                     max_export_bytes=args.max_export_bytes, arms=arms, only=args.only,
+                                     seed=chain.SEED if args.seed is None else args.seed, readers_only=args.readers_only,
+                                     like=args.like, another_reader=args.another_reader, model_cache=args.model_cache,
+                                     local_record=args.local_record)
                 report, failed = f"{len(record['cases'])} cases run\n", False
+            elif args.command == "judge":
+                from . import judging
+                from .reader import check_spacing
+
+                check_spacing(args.spacing)
+                items, source = (judging.file_items(args.items), None) if args.run is None else \
+                    judging.run_items(args.run, args.cases, args.check)
+                record = judging.judge_folder(args.out, items, JUDGES[args.judge](args), source)
+                report, failed = f"{record['items']} replies judged, {record['failed']} judgings failed\n", record["failed"] > 0
+            elif args.command == "effort-trial":
+                from .reader import check_spacing
+                from .trial import EFFORTS, trial
+
+                check_spacing(args.spacing)
+                report, failed = trial(_account(args), args.model, args.effort or EFFORTS, args.out, spacing=args.spacing,
+                                       pressure_gate=_pressure(args)), False
+            elif args.command == "check":
+                from . import before_judging
+
+                record = before_judging.check(args.run, args.apart, args.cases, args.left_out, args.out, page=args.page,
+                                              judge_text=_judge_text(args), sheet_seed=args.sheet_seed, replaced=args.replaced)
+                report, failed = before_judging.lines_of(record), not record["passed"]
+            elif args.command == "second-sheet":
+                from . import verdict
+
+                rows = verdict.second_sheet(args.run, args.judged, args.cases, args.left_out, args.check, args.out)
+                report, failed = f"{rows} replies on the sheet\n", False
+            elif args.command == "verdict":
+                from . import verdict
+
+                report, failed = verdict.verdict(args.run, args.judged, args.cases, args.left_out, args.check, args.sheet,
+                                                 args.filled, args.out, page=args.page, second=args.second,
+                                                 accept=args.accept_code_change, marked_by=args.marked_by,
+                                                 questions_by=args.questions_by), False
+            elif args.command == "join":
+                from . import cases
+
+                report, failed = json.dumps(cases.join(args.file, args.out, args.promises), indent=1) + "\n", False
+            elif args.command == "left-out":
+                from . import cases
+
+                report, failed = json.dumps(cases.left_out(args.built, args.cases, args.out, window=args.window, answers=
+                                                           args.answers, reserve=args.reserve), indent=1) + "\n", False
             elif args.command == "read":
                 from . import chain
 
@@ -546,16 +729,17 @@ def _run(args):
             guard.check()
         print(report, end="")
         return int(failed)
-    except (MemoryPressure, ExportTooLarge, RouteStop) as error:  # the large-store guards; the route's own stop
+    except (MemoryPressure, ExportTooLarge, RouteStop, VectorStop) as error:  # the large-store guards; the route's own
+        # stop; set-up V's
         if INTERRUPTS.pending():
-            return _interrupted()
-        print(error.line, file=sys.stderr)
+            return _interrupted(args.command)
+        print(_again(error.line, args.command), file=sys.stderr)
         return error.code
     except ProviderStop as error:
         line = str(error)  # made first: an interrupt counted on the stop's way out ends the run as the interrupt
         if INTERRUPTS.pending():
-            return _interrupted()
-        print(line, file=sys.stderr)
+            return _interrupted(args.command)
+        print(_again(line, args.command), file=sys.stderr)
         return 75
     except KeyboardInterrupt:  # after the child's group was proven gone
         published = getattr(args, "_stage0_publishing", None)
@@ -564,16 +748,16 @@ def _run(args):
             return 0
         return _interrupted(args.command)
     except Stuck:
-        print("memory experiment stuck: a child's process group was not proven gone; verify that it has stopped, "
-              "then run the same command to continue the run", file=sys.stderr)
+        print(_again("memory experiment stuck: a child's process group was not proven gone; verify that it has stopped, "
+                     "then run the same command to continue the run", args.command), file=sys.stderr)
         return 3
     except RehearsalError as error:
         if INTERRUPTS.pending():  # an interrupt counted in set-up ends the run as the interrupt
-            return _interrupted()
+            return _interrupted(args.command)
         print(f"memory experiment failed: {error}", file=sys.stderr)
     except Exception as error:  # Fail without printing store-derived exception text.
         if INTERRUPTS.pending():
-            return _interrupted()
+            return _interrupted(args.command)
         blocked = guard is not None and guard.attempted.is_set()
         print("memory experiment failed: " + ("socket attempt blocked" if blocked else
               f"during {args.command} ({type(error).__name__})"), file=sys.stderr)

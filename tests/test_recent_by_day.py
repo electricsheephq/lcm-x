@@ -210,9 +210,15 @@ def test_sparse_week_rollup_keeps_uncovered_tail_and_empty_days(reader, monkeypa
         {"start": "2026-07-09", "end": "2026-07-12", "days": 4},
     ]
     assert result["unknown_ranges"] == []
-    assert _read(engine, period, limit=1)[0] == _legacy(engine, period, limit=1)
+
+    def assert_the_week_alone_names_the_tail(**limit):
+        _, alone = _read(engine, period, **limit)
+        assert alone["sections"][0].pop("uncovered")["store_ids"] == [tail]
+        assert alone == json.loads(_legacy(engine, period, **limit))
+
+    assert_the_week_alone_names_the_tail(limit=1)
     monkeypatch.setattr(tools, "_LCM_RECENT_MAX_RESPONSE_CHARS", len(payload) - 100)
-    assert _read(engine, period)[0] == _legacy(engine, period)
+    assert_the_week_alone_names_the_tail()
 
 
 def test_week_keeps_main_rollup_while_daily_rollup_rebuilds(reader):
@@ -1027,7 +1033,11 @@ def test_main_rollup_survives_deadline_after_legacy_read(reader, monkeypatch):
 
     monkeypatch.setattr(recent, "monotonic", lambda: clock[0])
     monkeypatch.setattr(recent, "_legacy_response", expire_after_legacy)
-    assert _read(engine, "yesterday")[0] == expected
+    _, result = _read(engine, "yesterday")
+    # The rollup is kept as it is; the day's messages were not checked, and the answer says so first.
+    assert next(iter(result)) == "incomplete"
+    assert "messages of 2026-07-14 was cut off" in result.pop("incomplete")
+    assert result == json.loads(expected)
 
 
 def test_limit_counts_returned_days_and_lists_older_periods(reader):

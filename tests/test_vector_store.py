@@ -132,6 +132,37 @@ def test_store_dim_query_matches_caller_truncation(tmp_path, task, dtype, prescr
 
 
 @pytest.mark.parametrize("prescreen", [False, True])
+@pytest.mark.parametrize("profile", [False, True])
+def test_a_store_without_summaries_or_messages_is_empty_not_broken(tmp_path, prescreen, profile):
+    """#3430: nothing to search is not the same as missing vectors, also without a session filter."""
+    pytest.importorskip("numpy")
+    db_path = tmp_path / "new.db"
+    dag, messages = SummaryDAG(db_path), MessageStore(db_path)
+    store = VectorStore(db_path, config=LCMConfig(embedding_binary_prescreen=prescreen))
+    try:
+        if profile:  # warmup and the background pass register them before the first summary
+            store.register_profile("scope", "mock", 2)
+            store.register_profile("scope", "mock", 2, task="chunk")
+            store.ensure_chunk_schema()
+
+        def search():
+            return [(found.coverage, found.reason) for found in (
+                store.knn([1.0, 0.0], model="scope"), store.knn([1.0, 0.0], model="scope", since=1.0),
+                store.knn_chunks([1.0, 0.0], model="scope"), store.knn_chunks([1.0, 0.0], model="scope", since=1.0))]
+
+        # Without the chunk tables the chunk search asks nothing more.
+        assert search() == [("full", "no_summaries_in_scope")] * 2 + [
+            ("full", "no_messages_in_scope") if profile else ("none", None)] * 2
+        messages.append("s", {"role": "user", "content": "A message without a chunk vector."})
+        _add_summary(dag, session_id="s", created_at=2.0)
+        assert search() == [("none", None)] * 4
+    finally:
+        store.close()
+        messages.close()
+        dag.close()
+
+
+@pytest.mark.parametrize("prescreen", [False, True])
 def test_knn_scope_distinguishes_empty_sessions_and_missing_vectors(tmp_path, prescreen):
     pytest.importorskip("numpy")
     db_path = tmp_path / "summary-scope.db"
@@ -166,6 +197,9 @@ def test_knn_scope_distinguishes_empty_sessions_and_missing_vectors(tmp_path, pr
             dag.add_node(SummaryNode(session_id=session, depth=depth, summary=text, created_at=1.0))
             not_embeddable = search([session])
             assert (not_embeddable, not_embeddable.coverage, not_embeddable.reason) == ([], "none", None)
+        # Without a session filter an unembedded store still lacks vectors.
+        whole = store.knn([1.0, 0.0], model="other")
+        assert (whole, whole.coverage, whole.reason) == ([], "none", None)
         with_no_profile = search(["empty"], provider="unknown")
         assert (with_no_profile.coverage, with_no_profile.reason) == ("full", "no_summaries_in_scope")
     finally:
@@ -552,7 +586,8 @@ def test_multi_batch_scan_does_not_populate_or_thrash_the_matrix_cache(tmp_path)
     """Review finding 2: a sweep needing more batches than the 4-entry LRU
     evicts each entry before the next sweep reaches it — zero hits, while
     retaining 4 float32 matrices and breaking the one-batch memory bound.
-    Multi-batch sweeps therefore stream past the cache entirely."""
+    Multi-batch sweeps therefore stream past the cache entirely.
+    (A scan with a time budget goes batch by batch; without one it reads in pieces, #2748.)"""
     db_path = tmp_path / "cache-thrash.db"
     dag = SummaryDAG(db_path)
     store = VectorStore(db_path, bounded_scan_rows=2)  # 2-row batches, 12 vectors
@@ -563,6 +598,7 @@ def test_multi_batch_scan_does_not_populate_or_thrash_the_matrix_cache(tmp_path)
         assert len(store._matrix_cache) == 0
 
         for _ in range(3):  # repeat: the old code re-loaded all 6 batches each time
+            store.knn([1.0, 0.0, 0.0], k=1, model="scan", full_scan=True, scan_budget_s=60)
             store.knn([1.0, 0.0, 0.0], k=1, model="scan", full_scan=True)
 
         assert len(store._matrix_cache) == 0
@@ -613,7 +649,8 @@ def test_multi_batch_scan_releases_matrices_warmed_before_it(tmp_path, monkeypat
             return original(np, identity_hash, dim, embedded_ids, dtype)
 
         monkeypatch.setattr(store, "_load_matrix", probe)
-        result = store.knn([1.0, 0.0, 0.0], k=1, model="scan", full_scan=True)
+        # A time budget: the scan that goes batch by batch (#2748).
+        result = store.knn([1.0, 0.0, 0.0], k=1, model="scan", full_scan=True, scan_budget_s=60)
 
         assert result.coverage == "full"
         assert len(observed) == 4  # 8 vectors, 2 per batch
@@ -630,7 +667,7 @@ def test_multi_batch_scan_releases_matrices_warmed_before_it(tmp_path, monkeypat
 
 
 def test_single_batch_scan_still_caches_its_matrix(tmp_path):
-    """The warm pooled-store path is unchanged when one batch covers the corpus."""
+    """With a time budget, one batch that covers the corpus is kept; a scan without one reads in pieces and keeps nothing."""
     db_path = tmp_path / "cache-single.db"
     dag = SummaryDAG(db_path)
     store = VectorStore(db_path, bounded_scan_rows=50)  # one batch covers all 5
@@ -640,8 +677,11 @@ def test_single_batch_scan_still_caches_its_matrix(tmp_path):
         )
 
         store.knn([1.0, 0.0, 0.0], k=1, model="scan", full_scan=True)
+        assert len(store._matrix_cache) == 0  # Read in pieces (#2748): nothing is kept.
 
-        assert len(store._matrix_cache) == 1
+        for _ in range(2):
+            store.knn([1.0, 0.0, 0.0], k=1, model="scan", full_scan=True, scan_budget_s=60)
+            assert len(store._matrix_cache) == 1
     finally:
         store.close()
         dag.close()
@@ -783,6 +823,9 @@ def test_full_scan_absolute_deadline_stops_between_batches(tmp_path, monkeypatch
 
             def count_after_deadline(*args, **kwargs):
                 raise AssertionError("deadline expiry must not start COUNT(*)")
+
+            # The scan that goes batch by batch; test_vectors_in_pieces.py has the other one (#2748).
+            clock_patch.setattr(store, "_reads_pieces", lambda *_args: False)
 
             def timed_load(self, *args, **kwargs):
                 loaded = original_load(self, *args, **kwargs)
@@ -1978,6 +2021,8 @@ def test_full_scan_exception_releases_owned_read_transaction(tmp_path, monkeypat
         def fail_decode(*_args, **_kwargs):
             raise RuntimeError("simulated decode failure")
 
+        # Both ways of reading fail: in pieces (#2748), then row by row.
+        monkeypatch.setattr(store, "_read_piece", fail_decode)
         monkeypatch.setattr(store, "_decode_stored_vec", fail_decode)
         with pytest.raises(RuntimeError, match="simulated decode failure"):
             store.knn(

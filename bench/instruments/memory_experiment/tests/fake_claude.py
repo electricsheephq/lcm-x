@@ -77,6 +77,14 @@ class Server:
         return json.loads(self.proc.stdout.readline())
 
     def close(self):
+        if PLAN.get("kills"):  # as the real command line: signals to the process it started, the last one after half a second
+            for sig, wait in ((signal.SIGINT, 0.1), (signal.SIGTERM, 0.4), (signal.SIGKILL, None)):
+                self.proc.send_signal(sig)
+                try:
+                    self.proc.wait(wait)
+                    return
+                except subprocess.TimeoutExpired:
+                    pass
         try:
             self.proc.stdin.close()
         except OSError:

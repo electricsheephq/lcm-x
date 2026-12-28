@@ -1,5 +1,6 @@
 plugin.yaml
 LICENSE
+optional after-install.md
 skills/hermes-lcm/SKILL.md
 skills/hermes-lcm/references/architecture.md
 skills/hermes-lcm/references/configuration.md
