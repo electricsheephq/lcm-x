@@ -1077,8 +1077,10 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                     conn.execute("BEGIN DEFERRED")
                 store = _SnapshotStoreReads(conn)
                 said_here = None if require_summary_leads else _said_here(_RecentDayQueries(conn, deadline), engine)
+                source_times = own_times(conn, calendar, None, ()) if event_time_dates or said_here else None
+                timed = event_time_dates and source_times is not None
                 from_here = said_here and (lambda session: session == scope or said_here(session, True) and _texts_from_here(
-                    _RecentDayQueries(conn, deadline), said_here, session, window, now))
+                    _RecentDayQueries(conn, deadline), said_here, session, window, now, source_times, timed, conversation_id))
                 family, rollup_family_error = _snapshot_family(store, engine, scope, from_here) if enabled else ([scope], None)
                 # Read the zone note in the rollups' snapshot. Rollups of another
                 # zone are missing for every path below, the legacy one included.
@@ -1127,7 +1129,8 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
 
                 if event_time_dates:
                     sessions, chain_complete = _snapshot_raw_sessions(conn, family, engine)
-                    own = own_times(conn, calendar, str(conversation_id or ""), sessions)
+                    if timed:
+                        own = own_times(conn, calendar, str(conversation_id or ""), sessions, carried=source_times.carried)
                     first_day, last_day = (calendar.bounds("day", calendar.day(at)) for at in (
                         window.start, window.end - timedelta(microseconds=1)))
                     span = first_day[0].timestamp(), last_day[1].timestamp()
@@ -1189,8 +1192,8 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                     legacy_sections = legacy["sections"]
                     failure = "deadline"
                 if not require_summary_leads:
-                    others = _read_other_chats(queries, engine, said_here, window, now, family, enabled, event_time_dates,
-                                               sections and sections[:limit])
+                    others = _read_other_chats(queries, engine, said_here, window, now, family, enabled, timed,
+                                               source_times, sections and sections[:limit])
             finally:
                 if owns_transaction and conn.in_transaction:
                     conn.rollback()
@@ -2065,7 +2068,7 @@ def _fit_recent(result, sections, now, limit, legacy_sections, scope, legacy_byt
     total = len(labels) + len(carried)
     _section_metadata(result, fields, total, False)
     # Share what the summaries leave with the other chats, up to what they need.
-    free = max(0, cap - len(_encode_recent(result)))
+    free = max(0, cap - len(_encode_recent(result)) - words_room)
     others_room = min(others_need, max(free // 2, min(_LEAST_ROOM, free)))
     whole = _fit_said(result, said, calendar, cap - others_room, followed)
     truncated = (
@@ -2247,7 +2250,7 @@ def _session_rows(conn, session, conversation, later, lo, hi, own, indexed, day)
     for *row, stored, sent in conn.rows(sql, params):
         moment = message_moment(stored, sent, own.calendar) if own else stored
         if lo <= moment < hi:
-            rows.append((*row, day(moment // 900), stored))
+            rows.append((*row, day(moment // 900), stored, moment))
     return rows
 
 
@@ -2276,7 +2279,7 @@ def _branch_parents(conn, engine, sessions):
     return branches, known
 
 
-def _texts_from_here(conn, said_here, session, window, now):
+def _texts_from_here(conn, said_here, session, window, now, source_times, timed, conversation):
     """Whether the summaries that the last finished session has for the window are made of what was said here, and no stored copy of
     a summary hides where it is from. If not, the session is read like the earlier ones, without them."""
     lo, hi = window.start.timestamp(), min(window.end, now).timestamp()
@@ -2284,13 +2287,18 @@ def _texts_from_here(conn, said_here, session, window, now):
         last = conn.execute(
             "SELECT max(coalesce(latest_at, created_at)) FROM summary_nodes WHERE session_id = ? AND coalesce(earliest_at, created_at) < ?",
             (session, hi)).fetchone()[0]
-        own = own_times(conn, window.calendar, None, ())  # Prove origin even for sources outside the window.
+        own = own_times(conn, window.calendar, conversation, (session,), carried=source_times.carried) if timed else None
+        sent = own.sent if own else "NULL"
+        late = " OR observed_at >= ? AND observed_at < ?" if own else ""
         return _made_from_here(conn, lambda one: said_here(one, True), day_sources(
             conn, [session], lo, max(hi, (last or 0) + 1), cap=_tools._LCM_RECENT_FRONTIER_WORK_LIMIT,
-            own=own, span=(float("-inf"), float("inf")), wide=True)) and all(
-            text_behind_head(conn, dict(zip(("store_id", "session_id", "role", "content"), row))) is not None for row in conn.rows(
-                "SELECT store_id, session_id, role, content FROM messages INDEXED BY idx_msg_session_ts WHERE session_id = ? "
-                "AND timestamp >= ? AND timestamp < ? AND instr(content, '[Expand for details:')", (session, lo, hi)))
+            own=source_times, span=(float("-inf"), float("inf")), wide=True)) and all(
+            text_behind_head(conn, dict(zip(("store_id", "session_id", "role", "content"), row))) is not None
+            for *row, stored, sent_at in conn.rows(
+                f"SELECT store_id, session_id, role, content, timestamp, {sent} FROM messages INDEXED BY idx_msg_session_ts "
+                f"WHERE session_id = ? AND timestamp >= ? AND (timestamp < ?{late}) AND instr(content, '[Expand for details:')",
+                (session, lo, hi, *((lo, hi) if own else ())))
+            if lo <= message_moment(stored, sent_at, window.calendar) < hi)
     except _RecentQueryDeadline:
         return False
 
@@ -2313,7 +2321,7 @@ def _first_own_message(conn, engine, session, parent):
     return float("inf") if copied else 0
 
 
-def _read_other_chats(conn, engine, said_here, window, now, family, enabled, event_time_dates, sections):
+def _read_other_chats(conn, engine, said_here, window, now, family, enabled, timed, source_times, sections):
     """The other chats at this computer with messages in the window, for a chat at the computer. For any other chat (`said_here`)
     the earlier sessions of its own conversation. None for a helper run, a turn at the computer that isn't the person's own, a
     chat without a key of Hermes elsewhere, and when switched off. It uses what the running chat's part (`sections`) left of the half second."""
@@ -2327,7 +2335,6 @@ def _read_other_chats(conn, engine, said_here, window, now, family, enabled, eve
     # Every time zone starts its days on a quarter hour.
     day = lru_cache(None)(lambda quarter: window.calendar.day(quarter * 900))
     try:
-        timed = event_time_dates and own_times(conn, window.calendar, None, ()) is not None
         indexed = timed and has_event_time_index(conn)
         found = _window_sessions(conn, others, lo, hi, timed,
                                  conversation if said_here else None) if lo < hi else {}
@@ -2352,7 +2359,7 @@ def _read_other_chats(conn, engine, said_here, window, now, family, enabled, eve
                     conn, "SELECT 1 FROM session_lineage WHERE child_session_id = ? AND child_role IS NOT 'fork'", (session,)):
                     continue
                 _, key, later = found[session]
-                times = own_times(conn, window.calendar, key, (session,)) if timed else None
+                times = own_times(conn, window.calendar, key, (session,), carried=source_times.carried) if timed else None
                 rows = _session_rows(conn, session, key, later, lo, hi, times, indexed, day)
                 names = {(str(row[2] or ""), str(row[3] or "")) for row in rows}
                 if not rows or any(source in _HELPER_PLATFORMS or engine._session_id_matches_lcm_bypass_filters(
@@ -2381,7 +2388,7 @@ def _read_other_chats(conn, engine, said_here, window, now, family, enabled, eve
                 # The same chat may have stored a message again after a reset.
                 sessions = list(dict.fromkeys(row[0] for row in rows))
                 key = rows[0][2]
-                own = own_times(conn, window.calendar, key, sessions)
+                own = own_times(conn, window.calendar, key, sessions, carried=source_times.carried)
                 days = {}
                 for row in rows:
                     days.setdefault(row[7], []).append(row)
@@ -2402,7 +2409,8 @@ def _read_other_chats(conn, engine, said_here, window, now, family, enabled, eve
             elif rows:
                 others.chats.append(_OtherChat(_chat_entry(rows)))
                 if len(others.chats) <= _TEXT_CHATS:
-                    _read_chat_text(conn, others, said_here, parts.values(), window, now, family, enabled, engine._config, timed, sections)
+                    _read_chat_text(conn, others, said_here, parts.values(), window, now, family, enabled, engine._config,
+                                    timed, source_times, sections)
     except Exception:  # Whatever goes wrong here, the running chat keeps its answer.
         logger.debug("LCM recent read of the other chats was cut off", exc_info=True)
         others.cut = True
@@ -2418,7 +2426,8 @@ def _chat_entry(rows):
     def span(rows):
         return min(row[5] for row in rows), max(row[5] for row in rows)
 
-    sessions, (start, end) = list(dict.fromkeys(row[0] for row in rows)), span(rows)
+    sessions = list(dict.fromkeys(row[0] for row in rows))
+    start, end = min(row[9] for row in rows), max(row[9] for row in rows)
     spans = [(session, *span([row for row in rows if row[0] == session])) for session in sessions[:4]]
     entry = {"platform": " and ".join(sorted({str(row[3] or "") for row in rows})), "start": _span_timestamp(int(start)),
              "end": _span_timestamp(int(end)), "messages": len(rows), "tool_results": sum(row[4] == "tool" for row in rows),
@@ -2427,7 +2436,7 @@ def _chat_entry(rows):
     return {**entry, "load_rest_more_sessions": len(sessions) - 4} if len(sessions) > 4 else entry
 
 
-def _read_chat_text(conn, others, said_here, parts, window, now, family, enabled, config, timed, sections):
+def _read_chat_text(conn, others, said_here, parts, window, now, family, enabled, config, timed, source_times, sections):
     """Day by day: day texts or summaries, then the messages they do not cover. Outside the computer a text stands here only if
     all that is behind it is proven to be said in this chat; day texts are left to the summaries they are made of."""
     chat, calendar, summaries, known, shown, partly = others.chats[-1], window.calendar, {}, set(), set(), False
@@ -2444,14 +2453,14 @@ def _read_chat_text(conn, others, said_here, parts, window, now, family, enabled
             given = not set(covering).isdisjoint(family) and (sections is None or any(
                 section.start < end and start < section.end for section in sections))
             sessions = list(dict.fromkeys((*covering, *family))) if given else covering
-            own = own_times(conn, calendar, key, sessions) if timed else None
+            own = own_times(conn, calendar, key, sessions, carried=source_times.carried) if timed else None
             read = _probe_recent_day(conn, sessions, max(window.start, start), min(now, end),
                                      end <= now, enabled and not said_here, True, own, calendar, config, span, window.subday)
             proof = read.sources
             if said_here and not given and own is None and proof.nodes:
                 # Even in stored-time mode, a summary may also hold rows outside this day.
                 proof = day_sources(conn, sessions, read.start.timestamp(), read.end.timestamp(),
-                                    cap=_tools._LCM_RECENT_FRONTIER_WORK_LIMIT, own=own_times(conn, calendar, None, ()),
+                                    cap=_tools._LCM_RECENT_FRONTIER_WORK_LIMIT, own=source_times,
                                     span=(float("-inf"), float("inf")), wide=True)
             if said_here and not given and not _made_from_here(conn, said_here, proof):
                 others.hidden.add(day)

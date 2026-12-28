@@ -1035,6 +1035,7 @@ Known limits:
   local chat.
 - A message that was stored after its day stands under the day on which it was said. It can come a second time in the
   summary or day text of the next day. A message that was stored twice can stand there twice.
+  A message stored again days later in another session can appear under both days.
 - A `/branch` is known by its marker in Hermes' database. If Hermes has deleted the branch itself, nothing tells that it was one:
   copies count twice, and the copied words of a group chat count as local. The same goes for a branch that Hermes compacted
   before LCM-X was installed. A branch's own summary of copied words can repeat what the first chat says.

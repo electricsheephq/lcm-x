@@ -76,18 +76,19 @@ class OwnTimes:
     carried: str
 
 
-def own_times(conn, calendar, conversation_id, sessions) -> OwnTimes | None:
+def own_times(conn, calendar, conversation_id, sessions, *, carried=None) -> OwnTimes | None:
     """The trusted times of a conversation's messages in the sessions that an answer reaches; None in an old store.
 
     A message that no answer would find on the day it was sent keeps the day it was stored on, and so does one whose
     time Hermes carried over from an earlier message. ``sent`` is NULL, too, where the time can't change the day.
     """
-    if not {"observed_at", "conversation_id"} <= {row[1] for row in conn.execute("PRAGMA table_info(messages)")}:
-        return None
-    carried = "0"
-    if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'message_relations'").fetchone():
-        carried = ("EXISTS (SELECT 1 FROM message_relations carried WHERE carried.store_id = messages.store_id "
-                   "AND carried.kind = 'carried_stamp')")
+    if carried is None:  # Callers sharing a snapshot can reuse the checked expression.
+        if not {"observed_at", "conversation_id"} <= {row[1] for row in conn.execute("PRAGMA table_info(messages)")}:
+            return None
+        carried = "0"
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'message_relations'").fetchone():
+            carried = ("EXISTS (SELECT 1 FROM message_relations carried WHERE carried.store_id = messages.store_id "
+                       "AND carried.kind = 'carried_stamp')")
 
     def one_of(names):
         return "IN (SELECT value FROM json_each('{}'))".format(json.dumps(names).replace("'", "''"))

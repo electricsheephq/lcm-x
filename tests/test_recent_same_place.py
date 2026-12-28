@@ -105,6 +105,10 @@ def test_earlier_group_session_uses_the_same_midnight_rule(chats, monkeypatch, i
     assert evening["messages"] == morning["messages"] == 1
     assert late in evening["content"] and within_grace not in evening["content"]
     assert within_grace in morning["content"] and late not in morning["content"]
+    stored = midnight + timedelta(minutes=2)
+    assert morning["start"] == morning["end"] == stored.strftime("%Y-%m-%dT%H:%M:%SZ")
+    sent = (midnight - timedelta(minutes=1)).timestamp()
+    assert morning["load_rest"][0]["time_from"] == morning["load_rest"][0]["time_to"] == sent
 
     chats.say("before", late, at=midnight - timedelta(minutes=10), stored=midnight + timedelta(minutes=25), **HERE)
     (evening,) = chats.ask("yesterday")["other_chats"]
@@ -1153,6 +1157,45 @@ def test_the_last_finished_session_shows_no_text_from_elsewhere(tmp_path, text):
     _never(chats, "PRIVATE")
     answer = chats.ask()
     assert "ownword" in json.dumps(answer) and LEFT_OUT in answer["other_chats_note"]
+
+
+def test_the_last_finished_session_checks_all_summary_sources_with_sending_times_off(tmp_path):
+    chats = Chats(tmp_path, temporal_rollups_enabled=False, event_time_dates=False)
+    _begin(chats, DIRECT, "dm")
+    _begin(chats, HERE, "first", "second")
+    foreign = chats.say("dm", "foreign source", at=NOON - timedelta(days=2), **DIRECT)
+    chats.start("first", **HERE)
+    own = chats.say("first", "a word from this room", **HERE)
+    _node(chats, "first", "summary of both conversations", own + foreign)
+    chats.engine.on_session_end("first", [])
+    chats.start("second", **HERE)
+
+    answer = json.dumps(chats.ask())
+    assert "summary of both conversations" not in answer
+    assert "a word from this room" in answer
+
+
+@pytest.mark.parametrize("indexed", [True, False])
+@pytest.mark.parametrize("period_kind", ["date", "week"])
+def test_the_last_finished_session_checks_a_copy_written_after_the_window(tmp_path, indexed, period_kind):
+    chats = Chats(tmp_path, temporal_rollups_enabled=False)
+    _begin(chats, HERE, "first", "second")
+    saturday = NOON - timedelta(days=(NOON.weekday() - 5) % 7 + 7)
+    chats.start("first", **HERE)
+    copy = "[Recent Summary (d0, node 99)]\nwords from another room\n[Expand for details: node link]\n\nmy words"
+    chats.say("first", copy, at=saturday, stored=saturday + timedelta(days=2), **HERE)
+    chats.say("first", "a Saturday word from this room", at=saturday, **HERE)
+    chats.say("first", "a Sunday word from this room", at=saturday + timedelta(days=1), **HERE)
+    if indexed:
+        chats.engine._store._ensure_identity_anchor_schema()
+    chats.engine.on_session_end("first", [])
+    chats.start("second", **HERE)
+
+    year, week, _ = saturday.isocalendar()
+    period = f"date:{saturday.date()}" if period_kind == "date" else f"week:{year}-W{week:02d}"
+    answer = json.dumps(chats.ask(period))
+    assert "words from another room" not in answer
+    assert "a Saturday word from this room" in answer
 
 
 def test_the_last_finished_session_shows_no_such_text_on_an_empty_day_either(tmp_path):

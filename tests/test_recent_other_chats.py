@@ -219,6 +219,16 @@ def _statements(chats, period):
     return answer, seen
 
 
+def test_sending_time_schema_is_read_once_for_a_week_with_other_sessions(chats):
+    for i in range(5):
+        chats.say(f"past{i}", f"session number {i}", at=NOON - timedelta(days=i))
+    chats.start()
+    answer, statements = _statements(chats, "7d")
+    checks = [sql for sql in statements if sql == "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'message_relations'"]
+    assert len(answer["other_chats"]) == 5
+    assert len(checks) == 1
+
+
 @pytest.mark.parametrize("viewer", VIEWERS.values(), ids=VIEWERS)
 def test_without_a_key_of_hermes_nothing_changes(tmp_path, monkeypatch, viewer):
     """The same bytes and the same SQL statements as with the switch off, which is the answer of before."""
@@ -937,6 +947,33 @@ def _shares(answer):
 
 
 LONG = ["my long word " * 40, "long answer " * 80] * 30
+
+
+@pytest.mark.parametrize("viewer", [{}, dict(key=GROUP, platform="telegram", sender=ONE)], ids=["computer", "room"])
+@pytest.mark.parametrize("late", [False, True], ids=["on-time", "stored-next-day"])
+def test_full_summaries_keep_room_for_a_message_from_the_evening(tmp_path, viewer, late):
+    chats = Chats(tmp_path, temporal_rollups_enabled=False)
+    midnight = NOON + timedelta(hours=12)
+    chats.start(**viewer)
+    for i, letter in enumerate("abc"):
+        at = NOON + timedelta(hours=i)
+        chats.summary("new", letter * 7500, chats.say("new", f"source {letter}", at=at, **viewer), at=at)
+
+    sent = midnight - timedelta(minutes=10 if late else 30)
+    stored = midnight + timedelta(minutes=20) if late else sent
+    next_day = midnight + timedelta(minutes=30)
+    words = "the plumber comes at five"
+    evening = chats.say("new", words, at=sent, stored=stored, **viewer)
+    morning = chats.say("new", "a morning message", at=next_day, **viewer)
+    chats.engine._dag.add_node(SummaryNode(
+        session_id="new", summary="Both days", source_ids=evening + morning, source_type="messages", depth=0, token_count=9,
+        source_token_count=90, created_at=next_day.timestamp(), earliest_at=sent.timestamp(), latest_at=next_day.timestamp()))
+    if not viewer:
+        chats.say("old", "a word from one other chat")
+
+    (section,) = chats.ask()["sections"]
+    assert section["content_truncated"]
+    assert words in "\n".join(section.get("messages", []))
 
 
 def test_the_room_is_shared_half_and_half(chats):
