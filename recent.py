@@ -1994,8 +1994,8 @@ def _said_here(conn, engine):
         return None
     # The running session and those it goes on from are its own, wherever that was said: Hermes has loaded all of it.
     running = _snapshot_raw_sessions(conn.conn, [str(engine.current_session_id or "")], engine)[0]
-    # "cli" can be the messenger's compactor. Detached and local chats keep their existing admission rules.
-    local_sources = json.dumps(sorted(_LOCAL_PLATFORMS - {"cli"}) if (_LOCAL_PLATFORMS | {"detached"}).isdisjoint(key.split(":")[2:3]) else [])
+    # The gateway's compactor stores under the chat's own platform. Detached and local chats keep their existing admission rules.
+    local_sources = json.dumps(sorted(_LOCAL_PLATFORMS) if (_LOCAL_PLATFORMS | {"detached"}).isdisjoint(key.split(":")[2:3]) else [])
 
     held = {}
 

@@ -7291,9 +7291,12 @@ class LCMEngine(
             def note(key):
                 return unwritten[key] if key in unwritten else self._store.read_metadata_json(key)
             began = note(key)
-            # Two kinds of agents come without a conversation id: one that only compacts, as "cli", and the chats that the
-            # dashboard or `hermes serve` runs in its own process. What is said there is not said in the messenger.
-            away = not named and self._session_platform not in ("cli", _CLEANUP_HELPER_PLATFORM, *(began or conversation_id).split(":")[2:3])
+            # Agents that come without a conversation id: the gateway's own, which only compacts; the chats that the dashboard or
+            # `hermes serve` runs in its own process; the terminal (`hermes --resume`). Only the first adds nothing from elsewhere.
+            # Hermes calls it "cli", too, but it names no platform itself, or the clean-up's. No agent found: the terminal.
+            place, app = began or conversation_id, self._session_platform
+            away = not named and app not in (_CLEANUP_HELPER_PLATFORM, *place.split(":")[2:3]) and (app != "cli" or place.startswith(
+                "agent:") and getattr(self._delegate_child_agent(session_id), "platform", app) not in (None, "", _CLEANUP_HELPER_PLATFORM))
             if began != "" and (away and (began or conversation_id).startswith("agent:") or began and named and began != conversation_id):
                 unwritten[key] = ""
             elif began is None and (away or conversation_id.startswith("agent:")):

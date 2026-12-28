@@ -315,3 +315,53 @@ def test_a_chat_that_the_person_excluded_stays_out(tmp_path, path, surface):
     report = play(tmp_path, path, 80, LCM_IGNORE_SESSION_PATTERNS=surface, PROBE_SURFACE=surface)
     assert report["first"]["rows"] == report["then"]["rows"] == report["last"]["rows"] == 0, report
     assert report["messages"][1] < report["messages"][0], report  # Hermes' own compressor serves it, as before
+
+
+WHO_IT_WAS = PROBE.split("\nbusy = []\n")[0] + textwrap.dedent(r"""
+    def seen():
+        db = sqlite3.connect(f"file:{home / 'lcm.db'}?mode=ro", uri=True)
+        try:
+            note = db.execute("SELECT value FROM metadata WHERE key = ?", (f"session_began:{chat}",)).fetchone()
+            rows = db.execute("SELECT DISTINCT source FROM messages WHERE conversation_id = ? ORDER BY source", (key,)).fetchall()
+            return {"note": note and json.loads(note[0]), "sources": [source for source, in rows]}
+        finally:
+            db.close()
+
+    report = {}
+    with open_persistence(profile_scope(), eager=True) as store:
+        Runner.persistence = store
+        if path == "begin":
+            store.sessions.create(NewSession(session_id=chat, source="telegram", model="test/model"))
+            with sqlite3.connect(home / "state.db") as db:
+                db.execute("UPDATE sessions SET session_key = ?, source = 'telegram', created_source = 'telegram' WHERE id = ?", (key, chat))
+            turn("u-group", chat)[0].close()
+        elif path == "helper":  # a new process, and the first agent of this chat in it is the one that only compacts
+            from agent.conversation_compression_manual import parse_compress_args
+            source = NS(platform=Platform.TELEGRAM, chat_id="777", chat_type="dm", thread_id=None, profile=None, user_id="777")
+            entry = NS(session_id=chat, session_key=key, last_prompt_tokens=0)
+            asyncio.run(Runner()._run_manual_compression_outcome(source, entry, transcript(chat), parse_compress_args("")))
+        else:  # `hermes --resume ID`: hermes_cli/cli_agent_setup_mixin.py names the platform and no conversation
+            surface = "cli"
+            agent = live_agent(chat, None)
+            report["opened"] = seen()
+            agent.run_conversation(user_message=text("u-home"), conversation_history=transcript(chat), task_id=chat)
+            agent.close()
+        report["after"] = seen()
+        print(json.dumps(report))
+""")
+
+
+def test_hermes_own_helper_leaves_the_note_and_the_terminal_does_not(tmp_path):
+    """#3280: LCM-X hears "cli" from both. In the real program only the terminal's agent names it."""
+    home, (python, src) = make_home(tmp_path), HERMES
+    env = {"HOME": str(tmp_path), "HERMES_HOME": str(home), "PATH": "/usr/bin:/bin", "TMPDIR": str(tmp_path),
+           "HERMES_DISABLE_LAZY_INSTALLS": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+    report = {}
+    for step in ("begin", "helper", "terminal"):
+        run = subprocess.run([python, "-c", WHO_IT_WAS, step, "0", "0"], cwd=src or None, env=env, capture_output=True, text=True,
+                             timeout=300, check=False)
+        assert run.returncode == 0, run.stderr[-6000:]
+        report[step] = json.loads(run.stdout.strip().splitlines()[-1])
+    place = "agent:main:telegram:dm:777"
+    assert report["begin"]["after"] == report["helper"]["after"] == {"note": place, "sources": ["telegram"]}, report
+    assert report["terminal"] == {"opened": {"note": "", "sources": ["telegram"]}, "after": {"note": "", "sources": ["cli", "telegram"]}}, report
