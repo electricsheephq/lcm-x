@@ -180,9 +180,16 @@ def test_filter_switch_bytes(tmp_path, monkeypatch, live, enabled):
     def zone_read(statement):  # The store's own day (#3280): a call asks for it up to three times, not once per hit.
         return statement.startswith("SELECT value FROM metadata WHERE key=") and LOCAL_DAY_ZONE_KEY in statement
 
+    def earlier_part_read(statement):  # The bonus (#3920): lcm_recall asks once which chat a compaction continued.
+        return statement.startswith("SELECT value FROM metadata WHERE key = 'rotation_predecessor_session:")
+
+    earlier_part_reads = {cell: sum(map(earlier_part_read, sql)) for cell, (_raw, sql) in actual.items()}
+    assert {cell for cell, reads in earlier_part_reads.items() if reads} <= {cell for cell in actual if cell.startswith("recall-")}
+    assert max(earlier_part_reads.values()) == 1, earlier_part_reads
     zone_reads = {cell: sum(map(zone_read, sql)) for cell, (_raw, sql) in actual.items()}
     assert max(zone_reads.values()) <= 3, zone_reads
-    actual = {cell: (raw, [without_own_answer_key(statement) for statement in sql if not zone_read(statement)])
+    actual = {cell: (raw, [without_own_answer_key(statement) for statement in sql
+                           if not zone_read(statement) and not earlier_part_read(statement)])
               for cell, (raw, sql) in actual.items()}
     for index, kind in enumerate(("response", "sql")):
         observed = {cell: value[index] for cell, value in actual.items()}
@@ -249,7 +256,8 @@ def test_summary_publication_keeps_event_span_with_date_switch_off(tmp_path, mon
 
 def test_filter_helper_calls_are_explicit():
     expected = {
-        "dag.py": 3, "recall_session.py": 1, "recent.py": 2, "retrieval_core.py": 1,
+        # Recent uses the helper for load hints, short-answer quotes, and other-chat load bounds.
+        "dag.py": 3, "recall_session.py": 1, "recent.py": 3, "retrieval_core.py": 1,
         "store.py": 6, "tools.py": 2, "vector_store.py": 3,
     }
     calls = {}

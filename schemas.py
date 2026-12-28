@@ -970,9 +970,13 @@ LCM_RECENT = {
         "Open one message or tool output with lcm_expand(store_id=...). "
         "Newly composed sections name their "
         "input in source. Carried legacy rollup sections have kind, period_kind and period_start instead. "
-        "Coverage reports probe completeness, and ranges identify verified empty days or days without a "
+        "Coverage reports probe completeness, and ranges identify empty days or days without a "
         "coverage result. If you need more than the answer shows and uncovered.load_rest is present, call the "
         "named tool with those values, and follow next_cursor. "
+        "At the computer other_chats brings the other local chats of the period, elsewhere the earlier sessions of this "
+        "conversation, so this also answers in a new chat; "
+        "other_chats_note says what is not in it. An empty day means none in the chats looked at. "
+        "Read a chat without content, or with cut content, with its load_rest if it has one. "
         "If the answer has `incomplete`, some days were not read: ask once more, or for fewer days. "
         "If it is cut off again, tell the person which days are missing."
     ),
@@ -990,7 +994,7 @@ LCM_RECENT = {
             "scope": {
                 "type": "string",
                 "enum": ["conversation"],
-                "description": "Use the active conversation. Cross-session rollups are future work.",
+                "description": "The only value is conversation.",
                 "default": "conversation",
             },
             "limit": {

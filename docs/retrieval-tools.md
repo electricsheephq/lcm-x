@@ -38,13 +38,13 @@ tool, even when its flag is enabled. The manifest retains all 16 declarations.
 | Tool | Use |
 |------|-----|
 | `lcm_grep` | Search current-session raw messages and summaries. `mode='full_text'` is the byte-compatible default; `mode='semantic'` searches embedded summaries; `mode='hybrid'` combines full-text and semantic ranks with RRF. Set `exclude_current_session=true` or pass `exclude_session_ids` to remove sessions before candidate caps, fusion, and final ranking. Opt into `content_scope='externalized'` or `'both'` for bounded search over saved tool outputs. Opt into `session_scope='all'` or `session_scope='session'` (with `session_id`) for bounded archive recovery over rows already present in `lcm.db`, including externally backfilled rows that may carry source strings such as `openclaw-lcm:*`; broader scopes return raw-message hits and, in full-text mode without `content_scope`, saved tool outputs when no message of another chat holds all the words. Raw-message filters `role`, `time_from`, `time_to`, `source`, and `conversation_id` are pushed into the full-text query; when any is supplied, externalized payload results are omitted, and summary hits are omitted for the role/conversation filters so the filter contract stays exact; with `time_from`/`time_to`, current-scope full-text search also returns summaries whose covered span overlaps the window (inclusive at both ends). Without `role`, stored answers of LCM-X's own tools (also `mcp__<server>__lcm_*`) go behind all other results in every sort order, never use up the fetch, and do not keep the any-term retry from running; such a result carries `tool_name`. When only such answers held all the words, the first of them that found them, and does not only repeat the question, keeps the last place of the any-term page. A saved output opened with `lcm_expand` counts as the output itself, not as such an answer: the store holds its text in no other row. Use `session_search` for earlier separate sessions or broad cross-session recall. |
-| `lcm_recall` | Search the agent's entire memory across ALL conversations and all time by meaning. Runs three arms over the whole local database — full-text raw messages, embedded summary KNN, and verbatim chunk KNN — removes sessions selected by `exclude_current_session` or `exclude_session_ids`, then fuses the remaining candidates with RRF, dedupes chunk hits against FTS by `store_id`, and applies a soft prior `final_score = rank_score × (1 + scope_bias × is_current_conversation) × recency_boost(half_life=30d, floor 0.5)`. `scope_bias` (0..1, default 0.5) and recency are ranking BOOSTS, never filters. Messages of this chat that the model still has word for word, from the same speaker, in its context go behind all other hits the search fetched (each search fetches 50 at the default `limit`); their scores stay the same. Behind them stand stored answers of LCM-X's own tools: they are copies of what was found before. Three options that are off by default (`recall_min_sessions`, `recall_adjacent_reply`, `recall_later_statements`) choose their extra entries after that and can bring such a message forward again. `include` selects `all`/`summaries`/`verbatim`. An optional voyage `rerank-2.5-lite` stage (`LCM_RERANK_ENABLED`, default off) reorders the top window of candidates AFTER the scope/recency prior (it can lift messages of the context and LCM-X's own answers again), as a pure rank-reorder (voyage relevance is never spliced onto the RRF scale); transient failures (no provider, network, deadline) preserve the incoming order. If the privacy residual detector refuses a candidate, the rerank stage also keeps that order and sends no rerank request (`provenance.rerank`: `skipped: privacy-withheld candidate (N of M)`, #3122). Other rerank privacy-policy errors propagate. When embeddings are disabled or the vector corpora are empty the tool degrades to the full-text arm — including for `include='summaries'`, whose only vector arm is dead in that state, so a summaries request still returns full-text hits rather than nothing; a stale cloud identity preserves the full-text arm and reports `embedding_identity_stale:`, while invalid policies, refused queries, and dispatch-time errors still raise (#370). Each hit carries an `expand_hint`: verbatim excerpts get `lcm_expand(store_id=..., content_offset=...)`, current-session summary hits get `lcm_expand(node_id=...)`, and cross-session summary hits get `lcm_expand(node_id=..., session_id=...)`. Every verbatim message hit, in both `detail='snippets'` and `detail='answer_ready'`, also carries `event_time` (ISO 8601 UTC to the second, e.g. `2024-03-20T13:45:30Z`) when the row has a host observation time (`messages.observed_at`), plus `event_time_source` (e.g. `host_message_timestamp`) when that is recorded; rows without one, such as imported history, carry neither key, and the hit `timestamp` stays LCM's write time. A hit of the model's own call (Hermes or the MCP reader) without these fields, summaries included, carries `stored` instead, the day of its `timestamp` (`2024-03-20`): the day LCM stored it (for a summary, its newest message), or for imported chats the day it was written if the source said so (a message without a time of its own in an export has the date of its conversation). It is a day of the zone in which the store counts, like a plain date in `time_from` and `time_to`, and the tool description names that zone if it isn't UTC. In a store that counts in UTC it can be one day off the local date. A hit whose event time was not read or did not fit has it too; the `event_time_unavailable` marker tells the two apart. Times before 2000 and optional extra entries get none. It is added last, best hit first, only while the answer has room, and never costs a hit. Summary hits do not carry the event-time fields, and they change neither ranking nor `content`. A missing `event_time` means no recorded time only when the response has no `event_time_unavailable` marker: when the event-time read was skipped because the request deadline was spent, or failed, the response carries `event_time_unavailable: true` and `event_time_unavailable_reason` (`deadline` or `read_error`), and the hits it covered carry no event-time fields. The fields never cost a hit under the response cap: the cap sizes the whole response without them, and a response over the cap with them loses the fields, lowest-ranked hit first, before any hit, with reason `response_cap` (left out only when the marker itself would be what evicts a hit). The read is bounded by `recall_query_timeout_s` and never extends the call. Use `lcm_grep(mode='full_text')` for exact text in a known range and `lcm_load_session` for full transcripts. |
+| `lcm_recall` | Search the agent's entire memory across ALL conversations and all time by meaning. Runs three arms over the whole local database — full-text raw messages, embedded summary KNN, and verbatim chunk KNN — removes sessions selected by `exclude_current_session` or `exclude_session_ids`, then fuses the remaining candidates with RRF, dedupes chunk hits against FTS by `store_id`, and applies a soft prior `final_score = rank_score × (1 + scope_bias × is_running_chat) × recency_boost(half_life=30d, floor 0.5)`. `is_running_chat` includes the running chat, its earlier parts before compression rotations, and its delegated subagents. `scope_bias` (0..1, default 0.5) and recency affect rank only. Messages of this chat that the model still has word for word, from the same speaker, in its context go behind all other hits the search fetched (each search fetches 50 at the default `limit`); their scores stay the same. Behind them stand stored answers of LCM-X's own tools: they are copies of what was found before. Three options that are off by default (`recall_min_sessions`, `recall_adjacent_reply`, `recall_later_statements`) choose their extra entries after that and can bring such a message forward again. `include` selects `all`/`summaries`/`verbatim`. An optional voyage `rerank-2.5-lite` stage (`LCM_RERANK_ENABLED`, default off) reorders the top window of candidates AFTER the scope/recency prior (it can lift messages of the context and LCM-X's own answers again), as a pure rank-reorder (voyage relevance is never spliced onto the RRF scale); transient failures (no provider, network, deadline) preserve the incoming order. If the privacy residual detector refuses a candidate, the rerank stage also keeps that order and sends no rerank request (`provenance.rerank`: `skipped: privacy-withheld candidate (N of M)`, #3122). Other rerank privacy-policy errors propagate. When embeddings are disabled or the vector corpora are empty the tool degrades to the full-text arm — including for `include='summaries'`, whose only vector arm is dead in that state, so a summaries request still returns full-text hits rather than nothing; a stale cloud identity preserves the full-text arm and reports `embedding_identity_stale:`, while invalid policies, refused queries, and dispatch-time errors still raise (#370). Each hit carries an `expand_hint`: verbatim excerpts get `lcm_expand(store_id=..., content_offset=...)`, current-session summary hits get `lcm_expand(node_id=...)`, and cross-session summary hits get `lcm_expand(node_id=..., session_id=...)`. Every verbatim message hit, in both `detail='snippets'` and `detail='answer_ready'`, also carries `event_time` (ISO 8601 UTC to the second, e.g. `2024-03-20T13:45:30Z`) when the row has a host observation time (`messages.observed_at`), plus `event_time_source` (e.g. `host_message_timestamp`) when that is recorded; rows without one, such as imported history, carry neither key, and the hit `timestamp` stays LCM's write time. A hit of the model's own call (Hermes or the MCP reader) without these fields, summaries included, carries `stored` instead, the day of its `timestamp` (`2024-03-20`): the day LCM stored it (for a summary, its newest message), or for imported chats the day it was written if the source said so (a message without a time of its own in an export has the date of its conversation). It is a day of the zone in which the store counts, like a plain date in `time_from` and `time_to`, and the tool description names that zone if it isn't UTC. In a store that counts in UTC it can be one day off the local date. A hit whose event time was not read or did not fit has it too; the `event_time_unavailable` marker tells the two apart. Times before 2000 and optional extra entries get none. It is added last, best hit first, only while the answer has room, and never costs a hit. Summary hits do not carry the event-time fields, and they change neither ranking nor `content`. A missing `event_time` means no recorded time only when the response has no `event_time_unavailable` marker: when the event-time read was skipped because the request deadline was spent, or failed, the response carries `event_time_unavailable: true` and `event_time_unavailable_reason` (`deadline` or `read_error`), and the hits it covered carry no event-time fields. The fields never cost a hit under the response cap: the cap sizes the whole response without them, and a response over the cap with them loses the fields, lowest-ranked hit first, before any hit, with reason `response_cap` (left out only when the marker itself would be what evicts a hit). The read is bounded by `recall_query_timeout_s` and never extends the call. Use `lcm_grep(mode='full_text')` for exact text in a known range and `lcm_load_session` for full transcripts. |
 | `lcm_query_state` | Query the feature-flagged same-DB V4 assertion sidecar by canonical subject, optional predicate/kind/scope/speaker, and optional as-of boundary. Returns typed lifecycle state with exact message store IDs, character spans, hashes, and quotes. It preserves unresolved conflicts and never treats recency alone as supersession. |
 | `lcm_compute` | Execute a question-derived, provider-neutral date/count/sum/difference/order/latest-state operation over exact raw spans or assertion IDs. Values, units, labels, keys, dates, operand order, completeness, and final wording are validated; unsupported or ambiguous inputs return an evidence-only fallback. |
 | `lcm_compile_evidence` | Turn one bounded semantic proposal into an exact-source-grounded evidence brief. The proposal may name facets and operands, but product code validates refs, quotes, spans, entities, dates, values, units, distinct keys, roles, and sources; finite coverage is never accepted from the proposal alone. |
 | `lcm_evidence_pack` | Build a bounded, same-`lcm.db` packet from baseline exact refs. It resolves only unique quote spans inside declared windows, validates facets and occurrence time, deduplicates refs, and may emit an immutable canonical computation trace. It returns no prose and never accepts caller-asserted open-cardinality completeness as proof. |
 | `lcm_retrieve` | With `LCM_ADAPTIVE_RETRIEVAL_ENABLED=true`, coordinate one bounded retrieval episode inside the existing answerer turn. Named evidence requirements close only against exact observed refs; at most three calls to `lcm_recall`, `lcm_recent`, `lcm_query_state`, `lcm_load_session`, or `lcm_expand` are allowed. Warm reuse validates exact positive dependencies and the corpus coverage watermark. Final prose is never cached. |
-| `lcm_recent` | Read recent days, in the store's time zone, from ready rollups, summaries, and the words of messages that these lack. |
+| `lcm_recent` | Read recent days in the store's time zone from ready rollups, summaries, and the words of messages they lack. At the computer, include other local chats from those days. Elsewhere, include earlier sessions of the same conversation. |
 | `lcm_load_session` | Load one ordered raw-message transcript page for an explicit `session_id`. This is not search: it returns raw rows in `store_id` order, bounded by `limit`, with per-message content bounded by `max_content_chars`, and continues with `after_store_id` from `next_cursor`. Set `include_exact_ref=true` when rows will feed exact citation or computation; the default response stays byte-compatible. |
 | `lcm_describe` | Inspect the current-session DAG by default, or pass `session_id` to inspect a known node/DAG in another LCM session; a node must belong to the requested session. Previews an `externalized_ref` without loading full content; `externalized_ref` reads a payload of the current session or of a session it replaced at a compression-boundary rotation, and cannot be combined with `session_id`. |
 | `lcm_expand` | Recover source messages, child summaries, or externalized payloads with pagination. `node_id` lookup defaults to the current session; cross-session DAG expansion requires a matching explicit `session_id` (also accepted with `externalized_ref`, rejected with `store_id`). Use `store_id` to fetch a single raw message regardless of session, suitable for drilling into a cross-session `lcm_grep` result; in `store_id` mode, `include_exact_ref=true` adds the exact returned slice without changing default bytes. `externalized_ref` reads a payload of the current or explicitly requested session, or of a session it replaced at a compression-boundary rotation. Cross-session `store_id` rows referencing a payload carry `externalized_expand_hint` with the exact call. |
@@ -280,8 +280,8 @@ without naming the plan, in 6 answers with the sentence and in 2 without. Once t
 missed it: 10 and 7 of 28 named it, too few to judge the sentence there.
 
 All of this was measured in one chat that runs on, and the 36 questions and the plans come from made-up months that had
-been used in earlier tests. In a new chat `lcm_recent` finds nothing of earlier chats, except after `/new` in the same
-messenger conversation the one before it. Real chats and other models haven't been measured.
+been used in earlier tests. In a new chat `lcm_recent` finds only the chats named
+under [Other chats](#other-chats). Real chats and other models haven't been measured.
 
 A local day is the day of the time zone that the store has noted: `LCM_SUMMARY_TIME_ZONE` if you set it, otherwise Hermes'
 `timezone`, otherwise the machine's. So if neither is set, a server in another zone counts in its own days.
@@ -622,7 +622,7 @@ and `delivered` says whether the anchored hit is among the hits finally returned
 response size cap after the anchor, so a fired anchor can report
 `delivered: false`.
 
-Age and the current conversation can rank a weaker summary above the one the
+Age and the running chat's ranking bonus can rank a weaker summary above the one the
 summary search found closest. When summaries are among the hits but the closest
 one is not, the two change places: it stands where the lowest of them stood, and
 every message keeps its place. Proactive recall, `detail="answer_ready"`, session
@@ -828,7 +828,7 @@ When a closed day has summaries in the active session and its rollup is missing
 or stale, the reader can request a background build. The current response uses
 the evidence already available.
 Each newly composed section names its `source` and can report a `rollup_miss`.
-`empty_ranges` lists verified empty days, with the open day checked up to now.
+`empty_ranges` lists days without messages in the chats looked at, with the open day checked up to now.
 The reader checks the conversation family by stored time first, then checks the
 family and up to 256 recorded predecessor hops per family session by event
 time. It uses trusted host times for rows owned by the conversation or with a
@@ -933,7 +933,7 @@ a named call. That count is also a lower bound for a partial section.
 A very busy day may omit messages whose host time lies on another day.
 Sessions that the sample did not show may also be missing.
 Complete legacy answers
-keep their original bytes. A composed answer also carries, unchanged, every rollup
+keep their original bytes, apart from what is added about other chats. A composed answer also carries, unchanged, every rollup
 section the legacy answer returned (fields `kind`, `period_kind`, `period_start`)
 unless it serves the same rollup itself. The one exception to both is a message that was stored late or that
 a summary shares with another day: it adds `uncovered` to that section, and a full
@@ -943,6 +943,132 @@ gets `uncovered` for the messages no summary holds too: the three newest by numb
 the count of all of them, and `load_rest` calls for up to four sessions, and the words
 of these messages as far as they fit. As above, the count can be a lower bound and
 `load_rest` can be missing.
+
+#### Other chats
+
+When chats besides the running one hold messages of the window, the answer starts with `other_chats_note`, which says how many chats and messages. `other_chats` lists them, newest first, each with `platform`, `start`,
+`end`, `messages`, how many of these are `tool_results`, and `load_rest`, the calls that read it (one for each of its
+newest four sessions; `load_rest_more_sessions` counts the others). The sessions of one conversation are one chat. What
+Hermes' `/branch` copied counts once, in the first chat, on the day it was said. A day of such a chat is not in
+`empty_ranges`. `coverage` is `incomplete`, with the reason `other_chats`, while a chat stands there without content, does
+not fit or was not read, and when something was left out. If the time was over before all chats were looked at, the days without messages so far are in
+`unknown_ranges` with the reason `other_chats`.
+
+`content` holds what a chat has for the window: for each day its ready day text or its summaries, then the messages
+they do not cover, as `#<store_id> user: ...`. Open one with `lcm_expand(store_id=...)`. Other chats use the same
+day rule as the running chat. For example, a trusted 23:50 message stored at 00:20 belongs to the
+evening, and a message stored in the five-minute grace period belongs to the new day. With `LCM_EVENT_TIME_DATES=false`,
+other chats also use the stored day. The short-answer quotes in `sections` do not appear in `other_chats`.
+Text spanning several days has a line `[YYYY-MM-DD]` before each day. Tool results are not in it. Long texts are shortened first, the agent's
+answers most; if that is not enough, single messages are left out, the oldest first, and `left_out` says how many.
+Both set `content_truncated`. A chat without `content` has nothing but tool results there, or no room was left.
+`in_sections` means that the running chat's `sections` hold summaries or words of this chat, because it is that chat's
+last finished session; they are not repeated. Days that are not in `sections` stand in `content`.
+
+All of it shares the 20,000 characters. The summaries and day texts of the running chat have the room of before.
+(One exception: when they fill the answer, a day that only another chat has splits a range in `empty_ranges` in two, which can
+cost them a few characters.) What
+they leave goes half to that chat's own `messages` and half to the other chats, at least 2,000 characters if there are
+so many; each side also gets what the other does not need. Both reads share one time limit, and the running chat is
+read first. If less than about 800 are left, the note says only that they did not fit; an answer that is full to the
+last characters says nothing about them. `limit` counts only the running chat's sections.
+`LCM_RECENT_OTHER_CHATS=false` brings back the answer and the cost of before: `lcm_recent` reads the running chat only
+and says nothing about others.
+
+Whose chats count:
+
+- Asked at the computer (command line, Desktop): all other local chats of the store. Of the chats from messengers and
+  other apps the note says only how many the store holds for the period, that it does not know whose they are, and
+  the `lcm_grep` call that searches them.
+- Asked anywhere else (a direct chat, a group, a channel, a thread, a hosted room, any other app): only the earlier
+  sessions of the same conversation, with exactly the same conversation id. Another topic of the same direct chat is
+  another conversation, unless Hermes is set to join them. A chat that Hermes gave no conversation key keeps the answer of before.
+- Asked at the computer, but not by the person: none, and the answer of before. That is a turn that another agent wrote
+  (Hermes puts such a question into a Desktop chat), a turn that Hermes starts by itself (a result that wakes the chat, a
+  message sent with `hermes peer dm`), a chat that an agent starts with `hermes chat -q` and a kanban worker. If LCM-X can't
+  see who asks, it also counts as not the person.
+
+Outside the computer a session counts only if all of this is certain:
+
+- **It began in this conversation.** LCM-X writes that down when Hermes makes the session's first agent, before the first
+  turn: at that moment Hermes' database has no message of the session yet. When something was said or stored plays no part,
+  so a turn that was stopped, failed or ran for an hour costs nothing. A session that a compaction or `/branch` made from
+  another one takes over what is noted for that one. LCM-X also records when a session is held in another conversation or
+  came with messages it doesn't have, as with an old, imported or moved chat.
+- **The dashboard and `hermes serve`.** By default (`dashboard.sessions: gateway`) Hermes runs their chats in the gateway.
+  What you type there into the messenger's running session then counts as said here, as Hermes itself treats it; the
+  messenger gets the answer, but not your message. Reading a session there changes nothing, and an older one that goes on
+  there is left out.
+  Where the dashboard runs chats itself (`dashboard.sessions: legacy`, agents that Hermes Cloud hosts, an old Desktop's own
+  backend, or a machine on which no gateway runs and Hermes may not start one), opening a messenger's session marks it as from elsewhere, even if you only read it. From then on `lcm_recent`
+  leaves out the whole session after `/new`; the sessions before and after it are judged on their own. If that mark can't be
+  written, LCM-X also checks the stored messages for a local platform, and the next agent in the same process tries again.
+- Every message LCM-X stored of it was said in this conversation.
+- LCM-X has no record that messages in it were taken over from another conversation.
+
+Sessions from before this version have no such note. They are left out, except the last finished session of the running chat.
+
+The summaries of a day count only if that holds for all messages behind them; otherwise the day's own messages stand there,
+and there is no `load_rest`, which would open what is left out. There is none either if not everything of the period was
+looked at: more than 400 messages without a summary, or the time was over. What is not certain is left out, and the note says so. This
+also goes for the last finished session of the running chat: after a chat was handed over from the computer into a group and
+`/new` was sent there, the group no longer sees the summaries of the time at the computer. In the moved chat itself nothing
+changes. Ready day texts of other sessions are used only at the computer. The note ends with one fixed sentence on what the
+answer covers (only an answer that is full to the last characters lacks it) and gives no hint of any other chat, so a day in
+`empty_ranges`, and `coverage`, speak only of this conversation.
+
+A local chat that also holds messages from a messenger or another app, at whatever time, is only counted, because its
+summaries can cover both. The same goes for a chat that goes on from such a chat, and for a `/branch` whose first chat was
+elsewhere or is no longer in Hermes' database. If that database can't be read, or not in time, the chats it was not asked about
+are only counted, too.
+
+Scheduled jobs, subagents, webhooks, batch runs, `/background` runs, the preview helper of Desktop and sessions on the
+ignore or stateless lists never count.
+
+Known limits:
+
+- A Desktop chat sees the chats of its own profile and those stored without a profile (older command-line chats, editor
+  sessions). A command-line chat has no profile in its id, so it sees the chats of every profile that shares the store.
+- Profiles that share one store are not reliably kept apart: the chats of two of them can have the same profile in their ids.
+- After a profile is renamed, a Desktop chat does not see the chats under the old name.
+- A scheduled run, a kanban worker, or a run started with `--source tool`, that carries a local platform is listed as a
+  local chat.
+- A message that was stored after its day stands under the day on which it was said. It can come a second time in the
+  summary or day text of the next day. A message that was stored twice can stand there twice.
+- A `/branch` is known by its marker in Hermes' database. If Hermes has deleted the branch itself, nothing tells that it was one:
+  copies count twice, and the copied words of a group chat count as local. The same goes for a branch that Hermes compacted
+  before LCM-X was installed. A branch's own summary of copied words can repeat what the first chat says.
+- A day on which only a chat from a messenger or another app has messages is not in `empty_ranges` either.
+- A summary that `/new` carries over from a chat elsewhere that LCM-X never stored counts as local.
+- The answer stays in the record of the chat that asked, so whoever writes or reads there later can get those words.
+- An agent that takes Hermes' mark off before it starts `hermes chat -q` in its terminal, or types into an open chat, looks like
+  the person.
+- A few turns of the person get the answer without other chats: one that Hermes resumes after a restart, and hidden turns of
+  Desktop (goals, preview). A `/branch` of a chat that Hermes keeps as `oneshot` (`hermes chat -q` without a terminal) or `tool` is
+  only counted.
+- Outside the computer these sessions are left out, and the answer says that something is:
+  - sessions from before this version, except the last finished one, which stands there as before: if it was moved here before
+    this version and before LCM-X had it, with its words from elsewhere, until the next `/new`;
+  - a session held in two conversations, such as after `/handoff` or `/resume`;
+  - the first session of a thread that was opened with `/branch`;
+  - one that had a message before its first turn: a turn that failed before Hermes could make an agent (a login that ran out),
+    a message that an agent sent into the chat right after `/new`, a scheduled job's message that Hermes puts into the chat
+    (`cron.mirror_delivery`), and in Telegram groups with `observe_unmentioned_group_messages` whatever was written before
+    somebody addressed the agent;
+  - one whose beginning LCM-X couldn't note: Hermes' database couldn't be read, or the gateway ended before a busy store could be
+    written. This also hides it as the last finished one;
+  - one of an API client that Hermes first hears of with the message itself (`/v1/chat/completions`). Its last
+    finished session is still shown, as before, if LCM-X had stored its first turn before the second request came.
+- If LCM-X is switched off while a chat that began here goes on in another conversation, and the chat then comes back, LCM-X
+  can't know it: those words count as said here. The same goes for a message that another agent sends into such a chat while
+  it is resumed elsewhere (`/resume --all`), if it comes back before anybody wrote there.
+- Words from the dashboard or `hermes serve` can still show after `/new` if LCM-X couldn't record the opening and the
+  stored words carry no local platform. For example, the dashboard may run without LCM-X or LCM-X may be set to ignore
+  the turn. When the messenger reloads those words, it stores them under its own platform.
+- Words from elsewhere can also show if the very first note in a store fails and the gateway ends before retrying.
+- The check of the stored messages covers the opened session itself, not a branch of it: if the note can't be written and somebody
+  makes a branch in the messenger before the next try, words from the dashboard can show through a summary of that branch. The same goes for a compaction that LCM-X has no record of.
+- One very long conversation can use up the half second before any of its text is read. The note says so.
 
 ```json
 {"period": "today"}
