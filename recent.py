@@ -1437,12 +1437,15 @@ class _Said:
 def _recent_read_messages(conn, sections, event_time_dates, own, conversation_id):
     """Read the words of the newest section that has uncovered messages, and of those whose text lacks some of its time."""
     sections = [section for section in sections if section.uncovered]
-    for section in sections[:1] + [section for section in sections[1:] if section.beside]:
-        _read_section_messages(conn, section, event_time_dates, own, conversation_id)
+    sections = sections[:1] + [section for section in sections[1:] if section.beside]
+    behind = [_read_section_messages(conn, section, event_time_dates, own) for section in sections]
+    for section, heads in zip(sections, behind):  # The words of all of them come first; this is only an addition.
+        if heads is not None:
+            _read_what_they_followed(conn, section, heads, own, conversation_id or "")
 
 
-def _read_section_messages(conn, section, event_time_dates, own, conversation_id):
-    """Without the words the handles stay."""
+def _read_section_messages(conn, section, event_time_dates, own):
+    """Without the words the handles stay. Returns the words behind a summary's head, by message."""
     try:
         conn.check_deadline()
         stamps = section.rows or _load_rest_rows(conn, [store_id for store_id, _ in section.uncovered], event_time_dates)
@@ -1469,7 +1472,7 @@ def _read_section_messages(conn, section, event_time_dates, own, conversation_id
             conn, dict(store_id=store_id, session_id=stamps[store_id][0], role=role, content=text))) is not None}
         conn.check_deadline()
     except (_RecentQueryDeadline, sqlite3.Error):
-        return
+        return None
     said = []
     seen = {(stamps[store_id][1], text) for store_id, role, text, _ in rows if role == "user" and store_id not in behind}
     for store_id, role, text, calls in sorted(rows, key=lambda row: (stamps[row[0]][1], row[0])):
@@ -1490,7 +1493,7 @@ def _read_section_messages(conn, section, event_time_dates, own, conversation_id
             for name in (str(name or "a tool") for name in names):
                 run.tools[name] = run.tools.get(name, 0) + 1
     section.said = said
-    _read_what_they_followed(conn, section, behind, own, conversation_id or "")
+    return behind
 
 
 def _read_what_they_followed(conn, section, behind, own, conversation_id):
@@ -1519,6 +1522,7 @@ def _read_what_they_followed(conn, section, behind, own, conversation_id):
     except (_RecentQueryDeadline, sqlite3.Error):
         return
     right_before = {later.first: item.first for item, later in zip(said, said[1:])}
+    found, times = {}, {}
     for answer, store_id, role, moment, text in rows:
         if store_id == answer:
             answered = moment
@@ -1532,7 +1536,23 @@ def _read_what_they_followed(conn, section, behind, own, conversation_id):
             continue
         if words := " ".join(text.split()):
             words = words if len(words) <= _FOLLOWED_CHARS else "..." + words[3 - _FOLLOWED_CHARS:]
-            section.followed[f"#{answer}"] = (short[answer].at, answer), moment, f" (after #{store_id}", f" {role}: {words})"
+            found[answer] = (short[answer].at, answer), moment, f" (after #{store_id}", f" {role}: {words})"
+            times[answer] = moment, answered
+    if own and found:
+        # Stored right before is not said right before: an old message can be stored again in between, or only some come late.
+        try:
+            for answer, in conn.execute(
+                    "SELECT answer.store_id FROM json_each(?) pair CROSS JOIN messages answer ON answer.store_id = pair.key WHERE EXISTS ("
+                    "SELECT 1 FROM messages INDEXED BY idx_msg_session_ts WHERE messages.session_id = answer.session_id "
+                    "AND messages.timestamp >= json_extract(pair.value, '$[0]') AND messages.timestamp <= json_extract(pair.value, '$[1]') + ? "
+                    f"AND messages.role IN ('user', 'assistant') AND {_message_event_time_trusted_sql('messages.')} AND NOT {own.carried} "
+                    "AND messages.observed_at > json_extract(pair.value, '$[0]') AND messages.observed_at < json_extract(pair.value, '$[1]'))",
+                    (json.dumps(times), _FOLLOWED_SECONDS)).fetchall():
+                del found[answer]
+            conn.check_deadline()
+        except (_RecentQueryDeadline, sqlite3.Error):
+            return
+    section.followed = {f"#{answer}": quote for answer, quote in found.items()}
 
 
 def _message_steps(said):
@@ -1633,6 +1653,13 @@ def _words_room(said, budget):
     return min(sum(words) + 200 * len(said), budget // 4) if words else 0  # 200 for the names and counts around them.
 
 
+def _dated_quote(found, calendar):
+    """The message that a short answer followed. Said the evening before, it would read as said on the answer's day."""
+    (at, answer), moment, after, words = found
+    day = "" if calendar.day(moment) == calendar.day(at) else f" {datetime.fromtimestamp(moment, calendar.zone):%Y-%m-%d %H:%M}"
+    return (at, answer), after + day + words
+
+
 def _fit_said(result, said, calendar, limit, followed):
     """Fit the messages oldest section first, each into its share of the room; the newest takes what is left."""
     whole = True
@@ -1640,12 +1667,10 @@ def _fit_said(result, said, calendar, limit, followed):
         size = len(_encode_recent(result))
         whole &= _fit_messages(result, field, section, calendar, size + max(0, limit - size) // (index + 1))
     for field, section in said if whole else ():
-        for index, line in enumerate(field["messages"]) if section.followed else ():
-            if found := section.followed.get(line.split(" ", 1)[0]):
-                (at, answer), moment, after, words = found
-                # Said the evening before, it would read as said on this line's day.
-                day = "" if calendar.day(moment) == calendar.day(at) else f" {datetime.fromtimestamp(moment, calendar.zone):%Y-%m-%d %H:%M}"
-                followed.setdefault(tuple(field["messages"]), []).append((index, ((at, answer), after + day + words)))
+        if section.followed:
+            followed[tuple(field["messages"])] = [
+                (index, _dated_quote(section.followed[key], calendar)) for index, line in enumerate(field["messages"])
+                if (key := line.split(" ", 1)[0]) in section.followed]
     return whole
 
 

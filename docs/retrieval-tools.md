@@ -893,7 +893,7 @@ if both belong to the asker's conversation, room is left and all messages fit wh
 (`#11 23:40 user: 5:55 (after #10 assistant: When does the bus leave?)`). If that one is from another day, its date and time
 stand there: `(after #10 2026-12-07 23:58 assistant: ...)`. It must be at most an hour older by the times shown: the trusted
 sending time, else the stored one. Nothing is shown if it is a tool or system row, a summary, the note of a stored file, the
-same text again, on the line before, or longer than 20,000 characters.
+same text again, on the line before, or longer than 20,000 characters, or if another message of the session was sent between the two.
 Up to a quarter of the room is kept for the person's own words in them, so a long text can be shortened for them; else
 summaries and rollups keep their text, and the messages get the room that is left of the 20,000 characters. If they don't all fit, a few words of each
 stretch of the day (ended by a pause of 30 minutes or after 12 messages) come first as far as

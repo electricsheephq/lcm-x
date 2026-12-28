@@ -81,6 +81,38 @@ def test_a_question_of_the_evening_before_has_its_date(engine, asked_at, shown):
     assert section(read(engine)[1])["messages"][-1] == f"#{answer} 00:02 user: 5:55 (after #{asked}{shown} assistant: {QUESTION})"
 
 
+def test_an_old_message_stored_again_in_between_is_not_what_it_followed(engine):
+    """"yes" at 00:10 answers the cap of 23:58, although the train of 23:50 was stored again at 00:06."""
+    train = say(engine, -10, "Shall I book the train?", "assistant")
+    cap = say(engine, -2, "Do you want the red cup?", "assistant")
+    leaf(engine, train, cap)
+    say(engine, -10, "Shall I book the train?", "assistant", stored=6)
+    answer = say(engine, 10, "yes")
+    assert section(read(engine)[1])["messages"][-1] == f"#{answer} 00:10 user: yes"
+
+
+def test_if_only_the_persons_messages_come_late_nothing_wrong_is_shown(engine):
+    """Stored right before "the blue one" is "5:55", but the agent's next question was said in between."""
+    asked = [say(engine, EVENING, QUESTION, "assistant"), say(engine, EVENING + 2, "Red or blue?", "assistant")]
+    first = say(engine, EVENING + 1, "5:55", stored=NEXT_MORNING)
+    second = say(engine, EVENING + 3, "the blue one", stored=NEXT_MORNING)
+    assert section(read(engine)[1])["messages"][1:] == [
+        f"#{asked[0]} 23:39 assistant: {QUESTION}", f"#{first} 23:40 user: 5:55",
+        f"#{asked[1]} 23:41 assistant: Red or blue?", f"#{second} 23:42 user: the blue one"]
+
+
+def test_a_stored_text_and_the_answer_around_it_show_it_once(engine, handles_only_reader):  # noqa: F811
+    """A finished day with a text, asked for alone, and one more message that no summary has yet."""
+    asked = say(engine, EVENING, QUESTION, "assistant")
+    leaf(engine, asked)
+    engine._config.l3_truncate_tokens = 1  # A tiny day is asked too.
+    row = say(engine, EVENING + 1, "5:55")
+    build(handles_only_reader, DAY, model=lambda text, **_: ("The bus was asked about.", 5))
+    say(engine, EVENING + 2, "A loose one that no summary has yet.", "assistant")
+    lines = [line for part in read(engine)[1]["sections"] for line in part.get("messages", []) if line.startswith(f"#{row} ")]
+    assert lines and all(line.count("(after") == 1 for line in lines), lines
+
+
 # ---- never somebody else's talk
 SECRET = "They will tell nobody about the divorce"
 HEAD = "[Recent Summary (d0, node {})]\n" + SECRET + "\n[Expand for details: the divorce]"
@@ -366,6 +398,14 @@ def test_one_query_for_all_short_answers(engine, monkeypatch):
         say(engine, n, "yes")
     payload, count = trace(engine)
     assert (payload, count - 1) == without(monkeypatch, engine)
+
+
+def test_and_one_more_if_there_is_something_to_show(engine, monkeypatch):
+    for n in range(0, 60, 2):
+        leaf(engine, say(engine, n, QUESTION, "assistant"))
+        say(engine, n + 1, "yes")
+    payload, count = trace(engine)
+    assert payload.count("(after") == 30 and count - 2 == without(monkeypatch, engine)[1]
 
 
 @pytest.mark.parametrize("words", ["Is there really no earlier bus for all of us?", "yes " * 11])
