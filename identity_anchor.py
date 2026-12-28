@@ -578,15 +578,40 @@ class IdentityAnchorMixin:
                 self._capture_merged_user_head(identity_messages[idx], by_stamp[stamps[idx]], consumed)
                 self._identity_anchor_user_row(idx, identity, stamps[idx], by_stamp, consumed, matched, plan, view_count,
                                                shown)
-                if idx not in plan["replayed"]:
-                    group = self._identity_anchor_carrier_group(identity_messages[idx], consumed)
-                    if group is not None:
-                        self._identity_anchor_take(idx, group, consumed, matched, plan)
             elif idx not in stamps and idx not in plan["replayed"]:  # D-D plan (ii): H1 merged LCM's carrier
-                group = self._identity_anchor_carrier_group(identity_messages[idx], consumed)
+                group = self._identity_anchor_carrier_group(identity_messages[idx], consumed, uid_message=messages[idx])
                 group = group if group is not None else emitted_carrier(idx)  # #1000: a survival fit's carrier
                 if group is not None:
                     self._identity_anchor_take(idx, group, consumed, matched, plan)
+        for idx in range(start, n if wanted else start):  # #4013: occurrence-proven saved-media carrier
+            if (
+                idx in ledger_pairs
+                or idx in plan["replayed"]
+                or idx in plan["remainders"]
+                or identity_messages[idx].get("role") != "user"
+            ):
+                continue
+            candidate = self._identity_anchor_carrier_candidate(
+                identity_messages[idx], consumed, allow_single=True, uid_message=messages[idx],
+            )
+            if candidate is None:
+                continue
+            group, next_row, uid_status = candidate
+            if uid_status is False:
+                continue
+            same_stamp = (
+                idx in stamps
+                and len(group) == 1
+                and _normalize_observed_at(group[0].get("observed_at")) == stamps[idx]
+            )
+            follower_matched = (
+                next_row is not None
+                and idx + 1 < n
+                and bool(matched.get(idx + 1))
+                and int(matched[idx + 1][0]["store_id"]) == int(next_row["store_id"])
+            )
+            if uid_status is True or same_stamp or follower_matched:
+                self._identity_anchor_take(idx, group, consumed, matched, plan)
         for idx in sorted(plan["replayed"]):  # a replayed survival-fit projection: its stored replies follow it
             if len(matched.get(idx, ())) == 1 and callable(getattr(self, "_survival_projection_followers", None)):
                 for k, row in self._survival_projection_followers(identity_messages, idx, matched[idx][0], stamps):
@@ -1801,9 +1826,66 @@ class IdentityAnchorMixin:
             return False
         return uid in bound.get(int(row["store_id"]), {uid})
 
-    def _identity_anchor_carrier_group(self, message, consumed) -> Optional[list]:
-        """D-D plan (ii): H1 merged LCM's DAG-verified carrier (R8) with user rows: the remainder's one exact
-        R2 decomposition into the stored user run right after the carrier's coverage end, else None (bytes)."""
+    def _identity_anchor_carrier_uid_check(self, message, group) -> Optional[bool]:
+        """Validate absorbed host UIDs on a carrier against the stored rows in ``group``.
+
+        Returns True when host UID mode is active and every row in ``group`` is matched in order by a valid
+        absorbed UID bound to that row in this lineage; False when host UID mode is active and absorbed UIDs
+        are missing, malformed, contradicted, or unreadable while any row in ``group`` has bound host UIDs
+        (or ``message`` claims absorbed UIDs); None when host UID mode is off or neither side carries UIDs.
+        """
+        from .config import host_message_uid_mode
+        from .host_uid import _valid_uid
+
+        if host_message_uid_mode() == "off":
+            return None
+        absorbed = message.get("_absorbed_message_uids")
+        has_absorbed = absorbed is not None and absorbed != [] and absorbed != ()
+        try:
+            lineage, problem = self._host_uid_lineage_key()
+            if problem == "read_error":
+                return False
+            if lineage is None:
+                return None
+            bound = self._store.host_uid_uids_of_stores(lineage, [int(row["store_id"]) for row in group])
+        except Exception as exc:
+            self._raise_ingest_busy(exc)
+            logger.warning(
+                "LCM carrier group: its host ids could not be read (%s); storing it as before",
+                type(exc).__name__,
+            )
+            return False
+        has_bound = any(bound.get(int(row["store_id"])) for row in group)
+        if not has_bound and not has_absorbed:
+            return None
+        if not isinstance(absorbed, (list, tuple)) or len(absorbed) != len(group):
+            return False
+        if not all(
+            _valid_uid(uid) and uid in bound.get(int(row["store_id"]), ())
+            for uid, row in zip(absorbed, group)
+        ):
+            return False
+        try:
+            uid_bindings = self._store.host_uid_bindings_for(lineage, set(absorbed))
+            all_sids = sorted({sid for items in uid_bindings.values() for sid, _kind in items})
+            fetched = self._store.get_batch(all_sids) if all_sids else {}
+        except Exception as exc:
+            self._raise_ingest_busy(exc)
+            logger.warning(
+                "LCM carrier group: its host id versions could not be read (%s); storing it as before",
+                type(exc).__name__,
+            )
+            return False
+        for uid in absorbed:
+            uid_rows = [fetched[sid] for sid, _kind in uid_bindings.get(uid, ()) if sid in fetched]
+            if not uid_rows or len({(one["content"] or "").rstrip() for one in uid_rows}) > 1:
+                return False
+        return True
+
+    def _identity_anchor_carrier_candidate(
+        self, message, consumed, *, allow_single: bool = False, uid_message=None,
+    ) -> Optional[tuple[list, Optional[dict], Optional[bool]]]:
+        """Resolve a DAG-verified carrier against the contiguous eligible stored user run after its coverage end."""
         if message.get("role") != "user" or message.get("tool_calls"):
             return None
         from .reconcile import _clock
@@ -1817,38 +1899,79 @@ class IdentityAnchorMixin:
         rest = self._message_replay_identity(probe)[1]  # the carrier stripped (DAG-verified, #483)
         parts = self._verified_lcm_summary_prefix(unmarked)[1]
         has_media_mark = bool(_MEDIA_MARK_RE.search(rest))
-        covered = self._dag.coverage_end(parts) if parts and ("\n\n" in rest or has_media_mark) else None
+        covered = self._dag.coverage_end(parts) if parts and ("\n\n" in rest or (allow_single and has_media_mark)) else None
         if not covered:
             return None
+        reowned = (
+            self._reowned_receipt_store_ids()
+            if callable(getattr(self, "_reowned_receipt_store_ids", None))
+            else frozenset()
+        )
+        conversation = {"", str(self._conversation_id or "").strip()}
         rows = sorted((row for session in [str(self._session_id), *self._identity_anchor_chain()]
                        for row in self._store.get_range(session, start_id=covered + 1, end_id=covered + _POOL_WINDOW,
                                                         limit=_POOL_WINDOW)), key=lambda row: int(row["store_id"]))
+
+        def eligible(row: dict) -> bool:
+            return (
+                str(row.get("conversation_id") or "").strip() in conversation
+                or int(row["store_id"]) in reowned
+            )
+
         run = []
+        next_row = None
         for row in rows:  # the host merged consecutive user rows: the run ends at the first other row
+            if not eligible(row):
+                break
             if row.get("role") != "user" or int(row["store_id"]) in consumed:
+                next_row = row
                 break
             run.append(row)
+        if not run:
+            return None
         self._load_host_rewrite_overrides(run)
         joined = bool(message.get("_merged_turn_prefix"))
         forms = []
+        media_forms = []
         for row in run:
             stored_forms = self._stored_row_forms(row)
             row_forms = {form[1] for form in stored_forms}
+            row_media_forms = set()
             for stored in stored_forms:
                 for media_form in _host_media_forms(stored[1], row.get("observed_at")):
                     for text in (media_form, _host_media_cut(media_form)):
                         if isinstance(text, str) and _host_media_uncut(text, raw_rest, joined):
-                            row_forms.add(
-                                self._message_replay_identity({"role": "user", "content": text}, strip_carrier=False)[1]
-                            )
+                            ident = self._message_replay_identity(
+                                {"role": "user", "content": text}, strip_carrier=False
+                            )[1]
+                            row_forms.add(ident)
+                            row_media_forms.add(ident)
             forms.append(row_forms)
-        found = _decompositions(rest, set().union(*forms), partial=False) if run else None
+            media_forms.append(row_media_forms)
+        found = _decompositions(rest, set().union(*forms), partial=False)
         full = [parts for parts, remainder in found or () if not remainder]
-        if run and rest in forms[0] and [rest] not in full:
+        if allow_single and rest in media_forms[0] and [rest] not in full:
             full.append([rest])
         if len(full) != 1 or len(full[0]) > len(run) or any(text not in forms[i] for i, text in enumerate(full[0])):
             return None
-        return run[:len(full[0])]
+        group = run[:len(full[0])]
+        after = run[len(group)] if len(group) < len(run) else next_row
+        uid_status = self._identity_anchor_carrier_uid_check(uid_message if uid_message is not None else message, group)
+        return group, after, uid_status
+
+    def _identity_anchor_carrier_group(self, message, consumed, *, uid_message=None) -> Optional[list]:
+        """D-D plan (ii): H1 merged LCM's DAG-verified carrier (R8) with user rows: the remainder's one exact
+        R2 decomposition into the stored user run right after the carrier's coverage end, else None (bytes)."""
+        candidate = self._identity_anchor_carrier_candidate(
+            message, consumed, allow_single=False, uid_message=uid_message,
+        )
+        if candidate is None:
+            return None
+        group, _after, uid_status = candidate
+        uid_source = uid_message if uid_message is not None else message
+        if uid_status is False and uid_source.get("_absorbed_message_uids") is not None:
+            return None
+        return group
 
     def _identity_anchor_emitted_carriers(self, identity_messages, proof, carriers) -> dict:
         """#1000: ``{idx: entry}`` for each carrier descriptor of the active proof that the view still holds as the
