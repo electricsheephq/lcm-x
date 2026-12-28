@@ -980,6 +980,10 @@ Outside the computer a session counts only if all of this is certain:
   backend, or a machine on which no gateway runs and Hermes may not start one), opening a messenger's session marks it as from elsewhere, even if you only read it. From then on `lcm_recent`
   leaves out the whole session after `/new`; the sessions before and after it are judged on their own. If that mark can't be
   written, LCM-X also checks the stored messages for a local platform, and the next agent in the same process tries again.
+- **The terminal.** `hermes --resume ID` finds a messenger's session, too. Going on with it there, or only opening it, marks it
+  in the same way: after `/new` the messenger no longer sees any of that session. Hermes' own agent that compacts a chat
+  (`/compress`, the clean-up before a turn) looks alike to a plugin, but names no platform itself, and changes nothing.
+  Where the terminal runs its chats through the gateway, the sentences on the gateway above hold.
 - Every message LCM-X stored of it was said in this conversation.
 - LCM-X has no record that messages in it were taken over from another conversation.
 
