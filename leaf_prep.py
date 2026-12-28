@@ -962,11 +962,15 @@ class _LeafPrep:
             )
 
     def wait_idle_for_paths(self, db_paths, timeout: float) -> bool:
-        """True once no job for any path in ``db_paths`` is queued or running."""
+        """The profile's last unload: True once no job for any path in ``db_paths`` is queued or running."""
         targets = {str(p) for p in db_paths if p and str(p) != ":memory:"}
         if not targets:
             return True
         with self._condition:
+            # A surviving chat's job that waits for a background call, for up to ten minutes, must not outlive the plugin.
+            for key in [key for key, job in self._jobs.items()
+                        if key[0] in targets and job.owner is None and job.again_at > time.monotonic()]:
+                del self._jobs[key]
             return self._condition.wait_for(
                 lambda: (
                     self._active_db_path not in targets

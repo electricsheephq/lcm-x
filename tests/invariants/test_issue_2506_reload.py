@@ -145,3 +145,23 @@ if sys.argv[1] in ("legacy", "reload"):
         with closing(sqlite3.connect(db)) as conn:
             rows = conn.execute("SELECT role, content, observed_at FROM messages ORDER BY store_id").fetchall()
         assert rows == [(m["role"], m["content"], m["timestamp"]) for m in _history()], mode
+
+
+def test_the_last_unload_does_not_wait_for_a_job_that_waits_for_a_background_call(tmp_path):
+    """A surviving chat's job has no owner. Parked for minutes, it used up the unload's time and called the model afterwards."""
+    from types import SimpleNamespace
+    import time
+
+    from hermes_lcm import leaf_prep
+
+    prep, path = leaf_prep._LeafPrep(), str(tmp_path / "lcm.db")
+    parked = SimpleNamespace(owner=None, again_at=time.monotonic() + 600)
+    due = SimpleNamespace(owner=None, again_at=0.0)
+    owned = SimpleNamespace(owner=object(), again_at=time.monotonic() + 600)
+    prep._jobs.update({(path, "parked"): parked, ("other.db", "parked"): parked})
+    assert prep.wait_idle_for_paths({path}, 0.0)
+    assert list(prep._jobs) == [("other.db", "parked")]
+    for job in (due, owned):  # one that may start now, and one that its owner's unload takes out
+        prep._jobs[(path, "stays")] = job
+        assert not prep.wait_idle_for_paths({path}, 0.0)
+        assert (path, "stays") in prep._jobs

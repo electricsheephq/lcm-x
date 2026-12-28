@@ -410,7 +410,7 @@ def release_store_locks(locks: _StoreLocks) -> None:
         _store_lock_names.pop(id(locks), None)
         _process_owners.pop(id(locks), None)
         last = {file: place for file, place in locks.items()
-                if file not in _inherited_files and not any(file in other for other in _process_owners.values())}
+                if file not in _inherited_files and not any(file in other for other in list(_process_owners.values()))}
         if last:
             with suppress(OSError):
                 _lock_handles(last, fcntl.F_UNLCK)
