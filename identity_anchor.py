@@ -556,6 +556,14 @@ class IdentityAnchorMixin:
             matched[idx] = [next(r for r, _forms in by_stamp[stamps[idx]] if int(r["store_id"]) == store_id)]
             if idx >= start:
                 plan["replayed"].add(idx)
+        # #4013: the emergency cut gives the summary a new stamp. Only its first kept row can supply the media.
+        head = int(messages[0].get("role") == "system")
+        if start <= head < n and head not in matched and head not in plan["replayed"]:
+            media = self._identity_anchor_carried_media(messages[head], consumed, matched.get(head + 1))
+            if media is not None:
+                row, shown = media
+                plan.setdefault("ws", []).append((row, shown))
+                self._identity_anchor_take(head, [row], consumed, matched, plan)
         for idx in range(start, n if wanted else start):  # nothing stamped: only the #633 audit below
             if idx in ledger_pairs:
                 continue
@@ -1714,6 +1722,45 @@ class IdentityAnchorMixin:
             if (row.get("role") == "user" and int(row["store_id"]) not in consumed
                     and _normalize_observed_at(row.get("observed_at")) == stamp and _ws_equivalent(stored, identity)):
                 return row
+        return None
+
+    def _identity_anchor_carried_media(self, message, consumed, following):
+        """A saved picture or sound immediately after the summary's coverage. Compare the whole suffix literally:
+        Hermes can join new words behind a mark too. Only the media text is a rewrite of the stored row."""
+        text = message.get("content")
+        if (message.get("role") != "user" or message.get("tool_calls") or message.get("tool_call_id")
+                or not isinstance(text, str) or not text.startswith("[") or not _MEDIA_MARK_RE.search(text)
+                or self._has_independent_api_content(message)):
+            return None
+        end, nodes = self._verified_lcm_summary_prefix(text)
+        if end is None or not text.startswith("\n\n", end) or len(set(nodes)) != len(nodes):
+            return None
+        covered = self._dag.coverage_end(nodes)
+        if not covered:
+            return None
+        rows = self._store.get_range(self._session_id, covered + 1, limit=1, conversation_id=self._conversation_id)
+        if not rows or (row := rows[0])["role"] != "user" or row["store_id"] in consumed:
+            return None
+        from .config import host_message_uid_mode
+        from .host_uid import _valid_uid
+
+        if host_message_uid_mode() == "off":
+            # Without an absorbed id, require the next occurrence to place this head in the replay too.
+            if not following or following[0]["store_id"] <= row["store_id"]:
+                return None
+        else:
+            joined = message.get("_absorbed_message_uids")
+            if not isinstance(joined, (list, tuple)) or len(joined) != 1 or not _valid_uid(joined[0]):
+                return None
+            lineage = self._host_uid_lineage_key()[0]
+            bound = self._store.host_uid_bindings_for(lineage, joined).get(joined[0], ()) if lineage else ()
+            if {sid for sid, _kind in bound} != {row["store_id"]}:
+                return None
+        stored = self._message_replay_identity(row, stored_row=True)
+        rest = text[end + 2:]
+        if not _lossy(stored) and any(rest in (form, _host_media_cut(form))
+                                      for form in _host_media_forms(stored[1], row.get("observed_at"))):
+            return row, {"role": "user", "content": rest}
         return None
 
     def _identity_anchor_media_row(self, identity, message, rows, consumed) -> Optional[dict]:

@@ -13,6 +13,7 @@ from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
 from tests.test_host_uid_shadow import _state_db
 from tests.test_issue_581_582_store_complete_survival import _covered, _rows, _stage, summaries as summaries
+from tests.test_issue_2989_picture_message_once import FORMS, asked, saved
 
 
 @contextmanager
@@ -52,36 +53,72 @@ def test_saved_picture_behind_a_summary_is_not_a_new_question(tmp_path, monkeypa
     monkeypatch.setitem(sys.modules, clock.__name__, clock)
     monkeypatch.setattr(message_content, "_host_time", None, raising=False)
 
-    caption = "look\n\n[Image attached at: /m/1.png]"
-    parts = [{"type": "text", "text": caption},
-             {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "1" * 30_000}}]
-    rows = [row(1, "hello"), row(2, "hi", "assistant"), row(3, parts), row(4, "two cats", "assistant"),
-            row(5, "what else?"), row(6, "a dog", "assistant")]
-    with opened(tmp_path) as engine:
-        engine.ingest(deepcopy(rows))
-        _stage(engine, 0, [1, 2])
-        before = _rows(engine)
-        block = engine._render_summary_part(engine._dag.get_node(1))
-        saved = caption + "\n[screenshot]"
-        view = [{"role": "user", "content": block + "\n\nhello"}, rows[1], row(3, saved), *rows[3:]]
-        cut, *_ = engine._survival_cut(view, 1, 1000, True, "emergency", {}, whole_turns=True)
-        assert cut[0]["content"] == block + "\n\n" + saved
-        assert cut[1:] == rows[3:] and _covered(engine) == [1, 2] and len(before) == len(rows)
-        cut[0].setdefault("message_uid", "new-head")
-        cut[0]["timestamp"] = 1_790_000_100.0
-        if mode != "off":
-            assert cut[0]["_absorbed_message_uids"] == [rows[2]["message_uid"]]
+    cut, before = cut_media(tmp_path, asked("look", 1), saved("look", 1), tools=False)
+    if mode != "off":
+        assert cut[0]["_absorbed_message_uids"] == ["uid-0003"]
     if times:
         for message in cut:
             if message["role"] == "user":
                 message["content"] = stamps.format_message_timestamp(message["timestamp"]) + " " + message["content"]
     with opened(tmp_path) as engine:
         engine.ingest(cut)
-        assert [r["content"] for r in _rows(engine)[:len(before)]] == [r["content"] for r in before]
-        added = _rows(engine)[len(before):]
-        if [(r["role"], r["content"]) for r in added] == [("user", block + "\n\n" + saved)]:
-            pytest.xfail("#4013, the same on v0.34.2 and rc1: the saved picture and summary are stored as a question")
-        assert added == []
+        assert _rows(engine) == before
+
+
+def cut_media(tmp_path, parts, shown, system=False, tools=True):
+    call = {"id": "see", "type": "function", "function": {"name": "look", "arguments": "{}"}}
+    pair = [row(4, "", "assistant", tool_calls=[call]), row(5, "two cats", "tool", tool_call_id="see")] if tools else []
+    rows = [row(1, "hello"), row(2, "hi", "assistant"), row(3, parts), *pair,
+            row(4 + len(pair), "two cats", "assistant"), row(5 + len(pair), "what else?"),
+            row(6 + len(pair), "a dog", "assistant")]
+    with opened(tmp_path) as engine:
+        engine.ingest(deepcopy(rows))
+        _stage(engine, 0, [1, 2])
+        before = _rows(engine)
+        block = engine._render_summary_part(engine._dag.get_node(1))
+        front = [{"role": "system", "content": "Help."}] if system else []
+        view = [*front, {"role": "user", "content": block + "\n\nhello"}, rows[1], row(3, shown), *rows[3:]]
+        cut, *_ = engine._survival_cut(view, len(front) + 1, 1000, True, "emergency", {}, whole_turns=True)
+        assert cut and len(cut) < len(view)
+        head = cut[len(front)]
+        assert head["content"] == block + "\n\n" + shown
+        assert cut[len(front) + 1:] == rows[3:] and _covered(engine) == [1, 2] and len(before) == len(rows)
+        head.setdefault("message_uid", "new-head")
+        head["timestamp"] = 1_790_000_100.0
+        return cut, before
+
+
+@pytest.mark.parametrize("form", ["two pictures", "sound", "desktop, after a restart", "literal mark"])
+@pytest.mark.parametrize("system", [False, True])
+def test_only_the_saved_message_behind_the_summary_is_known(tmp_path, form, system):
+    caption = "what does [screenshot] mean?"
+    parts, shown = (asked(caption, 1), saved(caption, 1)) if form == "literal mark" else FORMS[form]
+    cut, before = cut_media(tmp_path, parts, shown, system=system)
+    with opened(tmp_path) as engine:
+        engine.ingest(cut)
+        assert _rows(engine) == before
+        assert engine._get_store_id_map_for_messages(cut)[id(cut[int(system)])] == 3
+
+
+@pytest.mark.parametrize("change", ["heading", "picture", "words", "another picture", "other id"])
+def test_a_persons_addition_to_a_join_is_stored(tmp_path, change):
+    cut, before = cut_media(tmp_path, asked("look", 1), saved("look", 1))
+    head = cut[0]
+    if change == "heading":
+        head["content"] = head["content"].splitlines()[0] + "\n\n" + saved("look", 1)
+    elif change == "picture":
+        head["content"] = head["content"].replace("/m/1.png", "/m/2.png")
+    elif change == "words":
+        head["content"] += "\nDo not send it"
+    elif change == "another picture":
+        head["content"] += "\n[screenshot]"
+    else:
+        head["_absorbed_message_uids"] = ["new-picture"]
+    with opened(tmp_path) as engine:
+        engine.ingest(deepcopy(cut))
+        after = _rows(engine)
+        assert after[:len(before)] == before
+        assert [(r["role"], r["content"]) for r in after[len(before):]] == [("user", head["content"])]
 
 
 def test_instruction_behind_an_old_file_reference_survives_restart(tmp_path, monkeypatch, summaries):
