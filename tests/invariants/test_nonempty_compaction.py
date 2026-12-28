@@ -102,10 +102,6 @@ class MissingQuestion(AssertionError):
     """Only the uncovered question behind the task heading may satisfy this xfail."""
 
 
-@pytest.mark.xfail(
-    strict=True, raises=MissingQuestion,
-    reason="#4007: the task heading makes the whole first user row look regenerated, even with a question after it",
-)
 def test_first_question_after_task_heading_survives(engine):
     result = compact(engine, long_turn(True))
     first = engine._store.get_session_messages("S")[0]
@@ -255,3 +251,38 @@ def test_ignored_exchange_does_not_cost_an_earlier_tool_group(engine, monkeypatc
     monkeypatch.setattr("hermes_lcm.engine.summarize_with_escalation", lambda **kw: ("x", 3))
     result = compact(engine, [*rows[:split], *exchange, *rows[split:]])
     assert result == rows
+
+
+def test_standalone_task_heading_stays_scaffold_while_joined_question_is_preserved(engine):
+    from hermes_lcm.reconcile import (
+        _PRESERVED_TODO_CONTEXT_PREFIX,
+        _TODO_CLOSING_LINE,
+        _is_whole_preserved_todo_text,
+    )
+
+    standalone_items = (
+        f"{_PRESERVED_TODO_CONTEXT_PREFIX}\n"
+        "- [>] Finish rollout (in_progress)\n"
+        "- [ ] Verify metrics (pending)"
+    )
+    standalone_closed = f"{standalone_items}\n{_TODO_CLOSING_LINE}"
+    standalone_multiline = (
+        f"{_PRESERVED_TODO_CONTEXT_PREFIX}\n"
+        "- [ ] 1. first line\n\nsecond line (pending)"
+    )
+    standalone_plain = f"{_PRESERVED_TODO_CONTEXT_PREFIX}\n1. Check logs\n2. Restart worker"
+    joined_question = f"{standalone_items}\n\nWhy did the canary spike after deploy?"
+    joined_closed_question = f"{standalone_closed}\n\nWhy did the canary spike after deploy?"
+    joined_plain_question = f"{standalone_plain}\n\nShould we roll back now?"
+
+    assert _is_whole_preserved_todo_text(standalone_items) is True
+    assert _is_whole_preserved_todo_text(standalone_closed) is True
+    assert _is_whole_preserved_todo_text(standalone_multiline) is True
+    assert _is_whole_preserved_todo_text(standalone_plain) is True
+    assert _is_whole_preserved_todo_text(joined_question) is False
+    assert _is_whole_preserved_todo_text(joined_closed_question) is False
+    assert _is_whole_preserved_todo_text(joined_plain_question) is False
+    assert engine._is_preserved_todo_context_message({"role": "user", "content": standalone_items}) is True
+    assert engine._is_preserved_todo_context_message({"role": "user", "content": standalone_closed}) is True
+    assert engine._is_preserved_todo_context_message({"role": "user", "content": joined_question}) is False
+    assert engine._is_preserved_todo_context_message({"role": "user", "content": joined_closed_question}) is False
