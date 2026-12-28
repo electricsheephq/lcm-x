@@ -327,7 +327,7 @@ Outside the computer a session counts only if all of this is certain:
   messenger gets the answer, but not your message. Reading a session there changes nothing, and an older one that goes on
   there is left out.
   Where the dashboard runs chats itself (`dashboard.sessions: legacy`, agents that Hermes Cloud hosts, an old Desktop's own
-  backend), opening a messenger's session marks it as from elsewhere, even if you only read it. From then on `lcm_recent`
+  backend, or a machine on which no gateway runs and Hermes may not start one), opening a messenger's session marks it as from elsewhere, even if you only read it. From then on `lcm_recent`
   leaves out the whole session after `/new`; the sessions before and after it are judged on their own. If that mark can't be
   written, LCM-X also checks the stored messages for a local platform, and the next agent in the same process tries again.
 - Every message LCM-X stored of it was said in this conversation.
@@ -394,7 +394,7 @@ Known limits:
   the turn. When the messenger reloads those words, it stores them under its own platform.
 - Words from elsewhere can also show if the very first note in a store fails and the gateway ends before retrying.
 - The check of the stored messages covers the opened session itself, not a branch of it: if the note can't be written and somebody
-  makes a branch in the messenger before the next try, words from the dashboard can show through a summary of that branch.
+  makes a branch in the messenger before the next try, words from the dashboard can show through a summary of that branch. The same goes for a compaction that LCM-X has no record of.
 - One very long conversation can use up the half second before any of its text is read. The note says so.
 
 ## Exact evidence and computation
