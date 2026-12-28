@@ -615,6 +615,58 @@ def _engine_took_slot(ctx, engine, hermes_home: str) -> bool:
     return False
 
 
+_UNLOAD_TIMEOUT_S = 2.0
+
+
+def release_idle_sqlite(engine, timeout: float = _UNLOAD_TIMEOUT_S) -> bool:
+    """Close idle LCM stores. A busy pass closes them when it finishes.
+
+    Calling this twice is safe. Unload sets ``_compaction_closing`` so a new
+    pass does not start, and returns while the current pass is still in flight.
+    ``timeout`` is validated for callers. The busy pass is not joined.
+    """
+    max(0.0, float(timeout))
+    if engine is None or getattr(engine, "_stable_use_closed", False):
+        return True
+    gate = getattr(engine, "_compaction_gate", None)
+    close_now = False
+    if gate is not None:
+        with gate:
+            if getattr(engine, "_stable_use_closed", False):
+                return True
+            engine._compaction_closing = True
+            if getattr(engine, "_compaction_inflight", 0) == 0:
+                close_now = True
+            else:
+                engine._sqlite_close_after_pass = True
+                return True
+    elif getattr(engine, "_compaction_inflight", 0) == 0:
+        close_now = True
+    else:
+        engine._sqlite_close_after_pass = True
+        return True
+    if not close_now:
+        return True
+    shutdown = getattr(engine, "shutdown", None)
+    if not callable(shutdown):
+        return False
+    shutdown()
+    return True
+
+
+def _release_registered_generation(engine_box: dict) -> None:
+    try:
+        from . import leaf_prep, maintenance_scheduler
+        leaf_prep.release_leaf_prep(_UNLOAD_TIMEOUT_S)
+        maintenance_scheduler.release_maintenance(_UNLOAD_TIMEOUT_S)
+    except Exception:
+        logger.warning("LCM generation drain failed during unload", exc_info=True)
+    try:
+        release_idle_sqlite(engine_box.get("engine"), _UNLOAD_TIMEOUT_S)
+    except Exception:
+        logger.warning("LCM idle SQLite release failed during unload", exc_info=True)
+
+
 def register(ctx):
     """Plugin entry point — register the LCM context engine and tools."""
     from . import engine_registry, leaf_prep
@@ -653,7 +705,20 @@ def register(ctx):
         )
         return
 
-    config = LCMConfig.from_env()
+    engine_box: dict = {}
+
+    def _unload_generation() -> None:
+        _release_registered_generation(engine_box)
+
+    on_unload = getattr(ctx, "on_unload", None)
+    if callable(on_unload):
+        on_unload(_unload_generation)
+
+    try:
+        config = LCMConfig.from_env()
+    except Exception:
+        _unload_generation()
+        raise
 
     # Resolve hermes_home for profile-scoped storage
     hermes_home = ""
@@ -665,6 +730,7 @@ def register(ctx):
         hermes_home = lcm_env_get("HERMES_HOME", os.path.expanduser("~/.hermes"))
 
     engine = LCMEngine(config=config, hermes_home=hermes_home)
+    engine_box["engine"] = engine
     if _env_flag_enabled("LCM_RECORDER_ENABLED", default=False):  # #2243: off imports and installs nothing
         from . import recorder
         recorder.install(ctx, engine)

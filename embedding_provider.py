@@ -28,7 +28,7 @@ from urllib.parse import urlsplit
 
 from .ingest_policy import embedding_prefix_suffix
 from .runtime_identity import _plugin_metadata, plugin_docs_url
-from .config import companion_command, effective_embedding_model, LCMConfig, embedding_provider_id, lcm_env_get, normalize_embedding_provider, profile_bound
+from .config import companion_command, effective_embedding_model, LCMConfig, embedding_provider_id, lcm_env_get, normalize_embedding_provider, profile_bound, resolve_hermes_home
 from .tokens import count_tokens
 
 logger = logging.getLogger(__name__)
@@ -101,10 +101,28 @@ _VOYAGE_CONTEXT_REQUEST_TOKEN_BUDGET = int(
 _MAX_ATTEMPTS = 3
 _RETRY_AFTER_BUDGET_S = 60.0
 _FASTEMBED_THREADS = 2
-_FASTEMBED_MODEL_LOCK = threading.RLock()
-_FASTEMBED_MODELS: dict[tuple[str, str, int], Any] = {}
+
+
+def _fastembed_process_cache() -> dict:
+    """Keep constructed local models across reloads of this package."""
+    table = getattr(sys, "hermes_lcm_x_fastembed_caches", None)
+    if not isinstance(table, dict):
+        table = {}
+        setattr(sys, "hermes_lcm_x_fastembed_caches", table)
+    key = __package__ or __name__
+    slot = table.get(key)
+    if not isinstance(slot, dict) or "models" not in slot or "build_locks" not in slot:
+        slot = {"lock": threading.RLock(), "models": {}, "build_locks": {}}
+        table[key] = slot
+    return slot
+
+
+_FASTEMBED_CACHE = _fastembed_process_cache()
+_FASTEMBED_MODEL_LOCK = _FASTEMBED_CACHE["lock"]
+_FASTEMBED_MODELS: dict[tuple, Any] = _FASTEMBED_CACHE["models"]
 # Cached-only loads never wait for a download of the same key.
-_FASTEMBED_BUILD_LOCKS: dict[tuple[tuple[str, str, int], bool], Any] = {}
+_FASTEMBED_BUILD_LOCKS: dict[tuple[tuple, bool], Any] = _FASTEMBED_CACHE["build_locks"]
+_FASTEMBED_CACHE_MAX = 8
 _LOCAL_EMBED_MAX_WORKERS = 4
 _LOCAL_EMBED_WORKER_SLOTS = threading.BoundedSemaphore(_LOCAL_EMBED_MAX_WORKERS)
 
@@ -2102,6 +2120,7 @@ class FastembedProvider(_ResilientProvider):
         timeout: float = 3.0,
         breaker: EmbeddingCircuitBreaker | None = None,
         spend_guard: EmbeddingSpendGuard | None = None,
+        profile: str | None = None,
     ) -> None:
         super().__init__(breaker=breaker, spend_guard=spend_guard)
         self._model_id = str(model).strip()
@@ -2111,6 +2130,7 @@ class FastembedProvider(_ResilientProvider):
             cache_dir = os.environ.get("FASTEMBED_CACHE_PATH", "").strip() or Path.home() / ".cache" / "fastembed"
         self.cache_dir = Path(cache_dir)
         self.timeout = float(timeout)
+        self._profile = str(profile) if profile else ""
         self._model: Any = None
         self._dim = 0
 
@@ -2122,19 +2142,48 @@ class FastembedProvider(_ResilientProvider):
     def dim(self) -> int:
         return self._dim
 
-    def _construct(self, *, allow_download: bool) -> Any:
-        key = self._cache_key()
-        with _FASTEMBED_MODEL_LOCK:
-            if key in _FASTEMBED_MODELS:
-                return _FASTEMBED_MODELS[key]
-        model = self._construct_uncached(allow_download=allow_download)
-        with _FASTEMBED_MODEL_LOCK:
-            return _FASTEMBED_MODELS.setdefault(key, model)
+    def _thread_count(self) -> int:
+        # #1586: one intra-op thread per process for bge-small, not a CPU quota.
+        return 1 if self.model_id == "BAAI/bge-small-en-v1.5" else _FASTEMBED_THREADS
 
     def _cache_key(self) -> tuple[str, str, int]:
-        # #1586: one intra-op thread per process for bge-small, not a CPU quota.
-        threads = 1 if self.model_id == "BAAI/bge-small-en-v1.5" else _FASTEMBED_THREADS
-        return self.model_id, str(self.cache_dir.resolve()), threads
+        return self.model_id, str(self.cache_dir.resolve()), self._thread_count()
+
+    def _model_cache_key(self) -> tuple:
+        # The process cache outlives a plugin reload (#2230), so the key also names the profile:
+        # two Hermes homes in one process never share a constructed model.
+        if self._profile:
+            home = str(Path(self._profile).expanduser())
+        else:
+            try:
+                home = str(resolve_hermes_home())
+            except Exception:
+                home = str(Path(os.environ.get("HERMES_HOME", "~/.hermes")).expanduser())
+        model_id, cache_dir, threads = self._cache_key()
+        return (model_id, cache_dir, threads, "fastembed", home)
+
+    def _remember(self, key, model):
+        current = _FASTEMBED_MODELS.get(key)
+        if current is not None:
+            _FASTEMBED_MODELS.pop(key, None)
+            _FASTEMBED_MODELS[key] = current
+            return current
+        _FASTEMBED_MODELS[key] = model
+        while len(_FASTEMBED_MODELS) > _FASTEMBED_CACHE_MAX:
+            oldest = next(iter(_FASTEMBED_MODELS))
+            if oldest == key:
+                break
+            _FASTEMBED_MODELS.pop(oldest, None)
+        return _FASTEMBED_MODELS[key]
+
+    def _construct(self, *, allow_download: bool) -> Any:
+        key = self._model_cache_key()
+        with _FASTEMBED_MODEL_LOCK:
+            if key in _FASTEMBED_MODELS:
+                return self._remember(key, None)
+        model = self._construct_uncached(allow_download=allow_download)
+        with _FASTEMBED_MODEL_LOCK:
+            return self._remember(key, model)
 
     def _construct_uncached(self, *, allow_download: bool) -> Any:
         try:
@@ -2147,7 +2196,7 @@ class FastembedProvider(_ResilientProvider):
             return text_embedding(
                 model_name=self.model_id,
                 cache_dir=str(self.cache_dir),
-                threads=self._cache_key()[2],
+                threads=self._thread_count(),
                 local_files_only=not allow_download,
             )
         except Exception as exc:
@@ -2162,7 +2211,7 @@ class FastembedProvider(_ResilientProvider):
 
     def _ensure_local(self, *, allow_download: bool = False) -> Any:
         if self._model is None:
-            key = self._cache_key()
+            key = self._model_cache_key()
             with _FASTEMBED_MODEL_LOCK:
                 build_lock = _FASTEMBED_BUILD_LOCKS.setdefault((key, allow_download), threading.Lock())
             # Serialize each construction mode outside the cache lock. Queries
@@ -2173,7 +2222,7 @@ class FastembedProvider(_ResilientProvider):
                 if model is None:
                     model = self._construct(allow_download=allow_download)
                 with _FASTEMBED_MODEL_LOCK:
-                    self._model = _FASTEMBED_MODELS.setdefault(key, model)
+                    self._model = self._remember(key, model)
         return self._model
 
     def _embed(
@@ -2347,7 +2396,8 @@ def resolve_provider(
         )
     if embedding_provider_id(provider) == "fastembed":
         return FastembedProvider(
-            model, timeout=timeout, spend_guard=spend_guard
+            model, timeout=timeout, spend_guard=spend_guard,
+            profile=str(resolve_hermes_home(getattr(config, "hermes_home", None))),
         )
     if embedding_provider_id(provider) == "openai-compatible":
         return OpenAICompatibleProvider(

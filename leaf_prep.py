@@ -26,6 +26,7 @@ import math
 import os
 import re
 import sqlite3
+import sys
 import threading
 import time
 import weakref
@@ -473,6 +474,7 @@ class _LeafPrep:
         self._open: "weakref.WeakKeyDictionary[Any, str]" = weakref.WeakKeyDictionary()  # engines and their database
         self._worker: Optional[threading.Thread] = None
         self._running = False
+        self._closed = False
         self._call_slot = threading.BoundedSemaphore(1)
         self._turns: dict[tuple[str, str], float] = {}
         self._compressing = 0
@@ -532,11 +534,13 @@ class _LeafPrep:
         now = time.monotonic()
         return [job for job in self._jobs.values() if job.again_at <= now]
 
-    def _next_job(self) -> _Job:
+    def _next_job(self) -> Optional[_Job]:
         """The worker sleeps while no job can run: during a turn or a compaction, and while every job waits for a background
         call. The end of the turn, of a mark that nobody took back, or of that wait wakes it. A chat near its trigger goes first,
         then the one whose last call is longest ago, or one chat would take the calls of every window."""
         while True:
+            if self._closed:
+                return None
             jobs, busy = self._jobs_due(), self._foreground_active()
             if jobs and not busy:
                 job = self._jobs.pop(min(jobs, key=lambda job: (job.early, self._called.get(job.key, 0.0))).key)
@@ -575,6 +579,8 @@ class _LeafPrep:
 
     def enqueue(self, job: _Job) -> bool:
         with self._condition:
+            if self._closed:
+                return False
             if job.generation != self._generations.get(job.db_path, 0):
                 return False
             remembered = self._merge_plans.get(job.key)
@@ -928,12 +934,26 @@ class _LeafPrep:
                 lambda: not self._running and (not self._jobs_due() or self._foreground_active()), timeout
             )
 
+    def stop(self, timeout: float = 2.0) -> bool:
+        """Drop queued prep and wake the worker. The running job finishes, then the thread exits."""
+        with self._condition:
+            self._closed = True
+            self._jobs.clear()
+            self._condition.notify_all()
+            worker = self._worker
+        if worker is None or not worker.is_alive():
+            return True
+        worker.join(max(0.0, float(timeout)))
+        return not worker.is_alive()
+
     def _run(self) -> None:
         while True:
             with self._condition:
                 self._running, self._job = False, None
                 self._condition.notify_all()
                 job = self._next_job()
+                if job is None:
+                    return
                 self._running, self._job = True, job
             try:
                 job.context.run(
@@ -1769,6 +1789,38 @@ class _PrepCall:
 
 
 _LEAF_PREP = _LeafPrep()
+_LEAF_SLOT = "hermes_lcm_x_leaf_preps"
+_PACKAGE = __package__ or __name__
+
+
+def _leaf_slot_table() -> dict:
+    table = getattr(sys, _LEAF_SLOT, None)
+    if not isinstance(table, dict):
+        table = {}
+        setattr(sys, _LEAF_SLOT, table)
+    return table
+
+
+def release_leaf_prep(timeout: float = 2.0) -> bool:
+    """Stop this generation's leaf-prep worker. A second call returns immediately."""
+    table = _leaf_slot_table()
+    if table.get(_PACKAGE) is _LEAF_PREP:
+        table[_PACKAGE] = None
+    return _LEAF_PREP.stop(timeout)
+
+
+def _adopt_leaf_prep() -> None:
+    table = _leaf_slot_table()
+    previous = table.get(_PACKAGE)
+    table[_PACKAGE] = _LEAF_PREP
+    if previous is not None and previous is not _LEAF_PREP:
+        try:
+            previous.stop(2.0)
+        except Exception:
+            logger.warning("LCM could not stop the previous leaf-prep worker", exc_info=True)
+
+
+_adopt_leaf_prep()
 
 
 def oldest_of_their_depth(merge: PreparedMerge, frontier) -> bool:
