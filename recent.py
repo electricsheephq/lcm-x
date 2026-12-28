@@ -1544,7 +1544,8 @@ def _read_what_they_followed(conn, section, behind, own, conversation_id):
             for answer, in conn.execute(
                     "SELECT answer.store_id FROM json_each(?) pair CROSS JOIN messages answer ON answer.store_id = pair.key WHERE EXISTS ("
                     "SELECT 1 FROM messages INDEXED BY idx_msg_session_ts WHERE messages.session_id = answer.session_id "
-                    "AND messages.timestamp >= json_extract(pair.value, '$[0]') AND messages.timestamp <= json_extract(pair.value, '$[1]') + ? "
+                    "AND messages.timestamp >= json_extract(pair.value, '$[0]') "
+                    "AND messages.timestamp <= max(answer.timestamp, json_extract(pair.value, '$[1]') + ?) "
                     f"AND messages.role IN ('user', 'assistant') AND {_message_event_time_trusted_sql('messages.')} AND NOT {own.carried} "
                     "AND messages.observed_at > json_extract(pair.value, '$[0]') AND messages.observed_at < json_extract(pair.value, '$[1]'))",
                     (json.dumps(times), _FOLLOWED_SECONDS)).fetchall():

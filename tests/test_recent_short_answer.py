@@ -81,13 +81,13 @@ def test_a_question_of_the_evening_before_has_its_date(engine, asked_at, shown):
     assert section(read(engine)[1])["messages"][-1] == f"#{answer} 00:02 user: 5:55 (after #{asked}{shown} assistant: {QUESTION})"
 
 
-def test_an_old_message_stored_again_in_between_is_not_what_it_followed(engine):
-    """"yes" at 00:10 answers the cap of 23:58, although the train of 23:50 was stored again at 00:06."""
+@pytest.mark.parametrize("cap, again, answered_at", [(-2, 6, 10), (540, 540, 540)], ids=["at once", "all in the morning"])
+def test_an_old_message_stored_again_in_between_is_not_what_it_followed(engine, cap, again, answered_at):
+    """"yes" at 00:10 answers the cap of 23:58, although the train of 23:50 was stored again right before it."""
     train = say(engine, -10, "Shall I book the train?", "assistant")
-    cap = say(engine, -2, "Do you want the red cup?", "assistant")
-    leaf(engine, train, cap)
-    say(engine, -10, "Shall I book the train?", "assistant", stored=6)
-    answer = say(engine, 10, "yes")
+    leaf(engine, train, say(engine, -2, "Do you want the red cup?", "assistant", stored=cap))
+    say(engine, -10, "Shall I book the train?", "assistant", stored=again)
+    answer = say(engine, 10, "yes", stored=answered_at)
     assert section(read(engine)[1])["messages"][-1] == f"#{answer} 00:10 user: yes"
 
 
