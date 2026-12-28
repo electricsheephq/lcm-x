@@ -17,7 +17,7 @@ recall searches by words. Restart Hermes afterwards.
 hermes plugins install electricsheephq/lcm-x/companions/hermes-lcm-x-local-embeddings --ref 5f3848c49456db48bdbf11ed42cace5d9d9823cf --enable
 ```
 
-- [Setup and configuration](https://github.com/electricsheephq/lcm-x/blob/d8027e79f743a2f53ea9f617f4a899b68ee867a9/README.md)
-- [Embedding setup](https://github.com/electricsheephq/lcm-x/blob/d8027e79f743a2f53ea9f617f4a899b68ee867a9/docs/embeddings-setup.md)
-- [Catalog payload and provenance](https://github.com/electricsheephq/lcm-x/blob/d8027e79f743a2f53ea9f617f4a899b68ee867a9/docs/operations/catalog-payload.md)
-- [License](https://github.com/electricsheephq/lcm-x/blob/d8027e79f743a2f53ea9f617f4a899b68ee867a9/LICENSE)
+- [Setup and configuration](https://github.com/electricsheephq/lcm-x/blob/f309368ec5fdea26783a56ae25a98aba288f43e1/README.md)
+- [Embedding setup](https://github.com/electricsheephq/lcm-x/blob/f309368ec5fdea26783a56ae25a98aba288f43e1/docs/embeddings-setup.md)
+- [Catalog payload and provenance](https://github.com/electricsheephq/lcm-x/blob/f309368ec5fdea26783a56ae25a98aba288f43e1/docs/operations/catalog-payload.md)
+- [License](https://github.com/electricsheephq/lcm-x/blob/f309368ec5fdea26783a56ae25a98aba288f43e1/LICENSE)

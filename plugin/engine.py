@@ -76,6 +76,7 @@ from .escalation import (
     summarize_with_escalation,
     summary_route_available,
     verbatim_source,
+    work_of,
 )
 from .externalize import (
     _build_externalized_placeholder,
@@ -185,11 +186,11 @@ from . import aux_session as _aux_session
 from .aux_session import _DELEGATE_SOURCE, AuxiliarySessionMixin, DelegateChildMixin, drain_live_child_stores
 from .placeholder_ledger import PlaceholderLedgerMixin
 from .reconcile import _COMPACTION_COMMIT_PROOF_METADATA_PREFIX, ReconcileMixin, _PRESERVED_OBJECTIVE_CONTEXT_PREFIX
-from .reconcile import _HERMES_PRUNED_TOOL_PLACEHOLDER, _emission_identity, _strip_volatile_host_scaffolding
+from .reconcile import _HERMES_PRUNED_TOOL_PLACEHOLDER, _QUOTED_MARKS_AS_FILES, _emission_identity, _strip_volatile_host_scaffolding
 from .reconcile import _hermes_salvage_protected_positions
 from .reconcile import (
     _OOB_MESSAGE_BLOCK_MARKER, _commit_proof_identity_digest, _emitted_user_replay_digest,
-    _has_lossy_redacted_identity, _host_row_key, _merge_append_cut, _proof_user_identity,
+    _clock, _has_lossy_redacted_identity, _host_row_key, _merge_append_cut, _proof_user_identity, SessionRebound,
 )
 from . import compaction
 from .compaction import (
@@ -199,7 +200,9 @@ from .stuck_window import load_keys as load_stuck_window_keys
 from . import leaf_prep, native_compaction
 from .compaction_request import CompactionRequest
 from .compress_run import CompressRun
-from .identity_anchor import IdentityAnchorMixin, _ROTATION_LINEAGE_UNRECORDED, _raw_remainder, _trip_key
+from .identity_anchor import (
+    IdentityAnchorMixin, _ROTATION_LINEAGE_UNRECORDED, _host_media_shown, _raw_remainder, _trip_key,
+)
 from .host_uid import HostUidShadowMixin, _uid_recognition_pass, _valid_uid
 from .host_row_recovery import HostPersistenceReader, HostRowRecoveryMixin
 from .unended_catchup import UnendedCatchupMixin
@@ -224,6 +227,7 @@ from .message_content import (
     canonical_value,
     decode_canonical_content,
     normalize_content_value,
+    only_repaired,
     own_letters,
     stored_text_content_for_pattern_matching,
     text_content_for_pattern_matching,
@@ -429,6 +433,7 @@ def _condensation_summary_args(nodes, config, focus_topic, *, source=None) -> di
         custom_instructions=config.custom_instructions,
         prompt_version=getattr(config, "summary_prompt_version", 1),
         verbatim_small_source=True,  # #605 F2
+        parts=len(nodes),
         **({"policy_context": policy_context} if policy_context else {}),
     )
 
@@ -638,6 +643,7 @@ def _serialize_leaf_input(
     stamps: Sequence[Stamp | None] | None = None,
     saved_tool_payloads: Optional[Dict[int, Optional[str]]] = None,
     previews: bool = True,
+    saved_preview_tokens: Optional[int] = None,
 ) -> Tuple[str, bool]:
     """Serialize messages into labeled text for the summarizer.
 
@@ -646,7 +652,8 @@ def _serialize_leaf_input(
     Stamps align with the original messages, including skipped rows. The leaf selectors charge
     labels separately from the body clip budget.
     Background preparation restores saved media before choosing a chunk.
-    ``externalize_write=False`` previews saved tool results without writing payload files.
+    ``externalize_write=False`` previews saved tool results without writing payload files, in ``saved_preview_tokens``
+    or an eighth of the budget.
     """
     parts: List[List[Any]] = []  # role label, body index, optional saved-preview index or tool-call block
     texts: List[str] = []
@@ -831,13 +838,17 @@ def _serialize_leaf_input(
         return min(left, max(0, budget - base)) if larger_try else left
 
     shown = bool(pending) and previews  # #3516: a try after a failed one goes without them, as main sends none
-    clipped_texts = clip_to_budget(
-        texts, budget, kinds,
-        preview_room=preview_room if shown else None, read_preview=read_preview if shown else None,
-    )
-    if shown and larger_try and count_rendered(clipped_texts) > budget:
+    for share in (True, False):
+        clipped_texts = clip_to_budget(
+            texts, budget, kinds, share=share,
+            preview_room=preview_room if shown else (lambda *_: saved_preview_tokens) if saved_preview_tokens else None,
+            read_preview=read_preview if shown else None,
+        )
         # #3516: previews are counted one by one, but a larger try must fit its budget as one text (the offline counter
-        # does not add up across scripts), so a larger try that the previews take over its budget goes without them.
+        # does not add up across scripts). If the shared ones take it over, it gets the newest whole, then none (#4000).
+        if not (over := shown and larger_try and count_rendered(clipped_texts) > budget):
+            break
+    if over:
         clipped_texts = clip_to_budget(texts, budget, kinds)
     if unavailable:
         logger.debug("Saved tool previews unavailable for %d rows", unavailable)
@@ -3181,10 +3192,10 @@ class LCMEngine(
             logger.info("LCM deferred compaction refusal restored")
 
     def _discard_prepared_leaves(self) -> None:
-        """#787: shutdown and storage rebind drop this store's queued preparations and prepared leaves."""
+        """#787: shutdown and storage rebind end the preparation of this chat, and of the store with its last engine."""
         store = self.__dict__.get("_store")
         if store is not None:
-            leaf_prep.discard(store.db_path)
+            leaf_prep.engine_left(self, store.db_path)
 
     def _prepare_leaves_after_turn(self, history) -> None:
         """Enqueue background preparation after ingest (#787, default off).
@@ -3195,6 +3206,7 @@ class LCMEngine(
         if not getattr(self._config, "background_leaf_prep_enabled", False):
             return
         try:
+            leaf_prep.engine_opened(self, self._store.db_path)
             leaf_prep.enqueue_after_turn(self, history)
         except Exception:
             logger.debug("LCM background leaf preparation enqueue failed", exc_info=True)
@@ -3580,10 +3592,14 @@ class LCMEngine(
                         or active_engine._session_stateless or active_engine._thread_context_stateless()):
                     return
                 cached = getattr(active_engine, "_last_active_replay_source_identities", None)
+                as_read, _pairs = active_engine._with_send_times_as_stored(messages)  # #3774: `cached` holds the rows as read
                 if (active_engine._ingest_cursor <= 0 or active_engine._pending_reset_session_id
                         or active_engine._ingest_cursor_needs_reconcile or cached is None
-                        or cached != [active_engine._message_replay_identity(message, strip_carrier=False)
-                                      for message in messages[:len(cached)]]):
+                        or len(as_read) < len(cached) or any(  # a picture may stand there in its saved form by now
+                            was != now and ((was[0], was[2:]) != (now[0], now[2:])
+                                            or not _host_media_shown(was[1], now[1], _clock(message)))
+                            for was, now, message in ((was, active_engine._message_replay_identity(message, strip_carrier=False), message)
+                                                      for was, message in zip(cached, as_read)))):
                     # Check under the lease: a reset/rebind may have won admission.
                     logger.debug("LCM stopped-turn ownership unproven; defer to completed-turn catch-up")
                     return
@@ -3805,6 +3821,7 @@ class LCMEngine(
                     messages,
                     conversation_id=self._conversation_id,
                 )
+                messages, host_pairs = self._with_send_times_as_stored(messages, host_pairs)
                 self._ingest_messages(messages, **({"host_pairs": host_pairs} if host_pairs else {}))
                 self._record_ingest_success()
                 note_companion_hint(self._store)
@@ -6900,6 +6917,7 @@ class LCMEngine(
         with self._attribution_span("classifier"):
             replaced = getattr(self, "_replaced_list_proof", None)
             proof = getattr(self, "_compress_commit_proof", None) or replaced
+            given = self._as_compress_read_it(messages, proof)
             reason = next((reason for reason, gate in (
                 ("no_proof", lambda: proof),
                 ("session_mismatch", lambda: proof.get("session_id") == session_id),
@@ -6908,7 +6926,7 @@ class LCMEngine(
                 ("input_unavailable", lambda: proof.get("input") is not None),
                 ("length_mismatch", lambda: len(messages) == len(proof["input"])),
                 ("identity_mismatch", lambda: [self._proof_replay_identity(m, strip_carrier=False)
-                                              for m in messages] == proof["input"]),
+                                              for m in given] == proof["input"]),
                 ("occurrence_mismatch", lambda: proof is not replaced or not newest_row_exchanged()),
                 # Last, because it reads the store: the replaced list is stored only where compress() stored it.
                 ("binding_mismatch", lambda: proof is not replaced or replaced_binding_matches()),
@@ -6921,7 +6939,7 @@ class LCMEngine(
             # finalize: the end may be a real exit after a cancelled commit, and
             # the compression start rebinds this session's own frontier (C3).
             self._persist_ingest_sidecars(
-                session_id, self._conversation_id, self._session_platform, messages,
+                session_id, self._conversation_id, self._session_platform, given,
                 busy_timeout=_SESSION_END_BUSY_TIMEOUT_MS,
             )
             self._frontier_holder().mark_end_consumed(proof)  # one-shot; a second identical end re-ingests
@@ -6976,6 +6994,7 @@ class LCMEngine(
                     # consume session-end replay proof; ordinary ingest never
                     # does, so a host-supplied history cannot skip a fresh delta.
                     self._session_end_flush_active = True
+                    messages, host_pairs = self._with_send_times_as_stored(messages, host_pairs)
                     with self._attribution_span("ingest"):
                         self._ingest_messages(
                             messages,
@@ -7415,10 +7434,11 @@ class LCMEngine(
                 if self._maybe_reclassify_current_session_as_auxiliary_before_message_ingest():
                     self._remember_lcm_bypass_message_prefix(self._bypass_lcm_session_id(), messages)
                 elif not (self._session_ignored or self._session_stateless or self._thread_context_stateless()):
-                    self._ingest_messages(messages, **host_view)
+                    messages, host_pairs = self._with_send_times_as_stored(messages, host_view.get("host_pairs", ()))
+                    self._ingest_messages(messages, **({"host_pairs": host_pairs} if host_pairs else {}))
                     self._record_ingest_success()
                     self._clear_foreground_rebind_candidate_if_bound_session_confirmed()
-            except StoreOwnerRefused as exc:
+            except (StoreOwnerRefused, SessionRebound) as exc:
                 return json.dumps({"error": str(exc)})
             except Exception as e:
                 self._record_ingest_failure("tool-call ingest", e)
@@ -8782,7 +8802,13 @@ class LCMEngine(
         if not target:
             return {}
         result, matched = {}, 0
-        projection, identities = self._occurrence_replay_identities(messages[:cursor], proof, restore_objective=True)
+        # In the reading in which the walk proved these digests.
+        known = getattr(self, "_proof_read_with_marks_as_files", None)
+        reading = _QUOTED_MARKS_AS_FILES.set(known is not None and proof.get("created_at") == known)
+        try:
+            projection, identities = self._occurrence_replay_identities(messages[:cursor], proof, restore_objective=True)
+        finally:
+            _QUOTED_MARKS_AS_FILES.reset(reading)
         for index, identity in enumerate(identities):
             if identity is None:
                 continue
@@ -10613,6 +10639,7 @@ class LCMEngine(
         provisional_tool_rewind: set[int] = set()
         if self._ingest_cursor_needs_reconcile:
             reconcile_messages = self._cold_reader_replay_messages(messages, replay_messages, ignored_original_messages)
+            self._identity_anchor_note_media(messages)
 
             @lru_cache(maxsize=1)
             def ingest_drop_decisions() -> list[bool]:
@@ -11045,10 +11072,12 @@ class LCMEngine(
         if prepared is not None:
             prepared.update(protected=protected_messages, replay=replay_messages)
 
+        # #3774: the sender was noted for the host's own row, with its send time.
+        sent = {id(copy): raw for raw, copy in host_pairs if not only_repaired(raw, copy)}
         store_ids = self._store_ingest_rows(
             messages_to_store_with_index=messages_to_store_with_index,
             protected_messages=protected_messages,
-            sender_originals=[(idx, messages[idx]) for idx, _msg in messages_to_store_with_index],
+            sender_originals=[(idx, sent.get(id(messages[idx]), messages[idx])) for idx, _msg in messages_to_store_with_index],
             sender_excluded=anchor_remainders,
             after_commit=after_commit,
             view_only=(prepared or {}).get("view_only"),
@@ -11987,6 +12016,21 @@ class LCMEngine(
             **({"stamps": stamps} if stamps is not None else {}),
         )
 
+    def _own_file_holds(self, stored: Dict[str, Any], words: Any) -> bool:
+        """This stored tool result is only the mark of its own file, and that file holds exactly these words. Background
+        preparation reads a preview of it, as a compaction does. Its call proves the file its own; the mark that is a
+        person's whole message can be a pasted one."""
+        mark, call = stored.get("content"), str(stored.get("tool_call_id") or "")
+        if not call or not isinstance(mark, str) or not _is_standalone_externalized_placeholder(mark):
+            return False
+        try:
+            payload = load_externalized_payload(
+                extract_externalized_ref(mark) or "", config=self._config, hermes_home=self._hermes_home) or {}
+        except (OSError, ValueError, TypeError, AttributeError, RecursionError):  # a damaged file proves nothing
+            return False
+        return (payload.get("content") == words and payload.get("session_id") == self._session_id
+                and payload.get("kind") == "tool_result" and payload.get("tool_call_id") == call)
+
     def _text_prepared_from(self, stored: Dict[str, Any]) -> Optional[str]:
         """The text background preparation reads for this stored row; None when it can't read it."""
         try:
@@ -12378,6 +12422,7 @@ class LCMEngine(
         *,
         force_overflow: bool = False,
         allow_prepared: bool = True,
+        at_most: int | None = None,
     ) -> int:
         """Check if any depth level has enough nodes for condensation."""
         self._last_condensation_suppressed_reason = ""
@@ -12403,6 +12448,8 @@ class LCMEngine(
         fanin = max(1, self._config.condensation_fanin)
 
         for depth in range(upper):
+            if at_most is not None and condensation_passes >= at_most:
+                break
             uncondensed = self._dag.get_uncondensed_at_depth(
                 self._session_id, depth
             )
@@ -12602,6 +12649,8 @@ class LCMEngine(
             self._condensation_publication_rejections[exc.reason] += 1
             logger.info("LCM condensation publication rejected: reason=%s", exc.reason)
             raise
+        if (budget := self._foreground_budget) is not None:
+            work_of(budget)["merges_made" if prepared is None else "merges_ready"] += 1
         if date_audit is not None:
             record_summary_dates(
                 date_audit, depth=condensed_node.depth, time_zone=getattr(self._config, "summary_time_zone", "UTC"),
@@ -13402,11 +13451,10 @@ class LCMEngine(
         *, discard_leading_assistant_witnesses=False,
     ):
         witness_rows = enumerate(rows)
+        leading, carried_heads = [], set()
         if discard_leading_assistant_witnesses:
-            # Gateway cleanup drops assistant/tool rows before the first user.
-            witness_rows = itertools.dropwhile(
-                lambda item: item[1].get("role") in {"assistant", "tool"}, witness_rows,
-            )
+            leading = list(itertools.takewhile(lambda row: row.get("role") in {"assistant", "tool"}, rows))
+            witness_rows = itertools.islice(witness_rows, len(leading), None)
         witnesses = [*leading_messages, *(row for index, row in witness_rows if index not in carriers)]
         selected_nodes = set(summary_node_ids)
         visible_nodes = selected_nodes.copy()
@@ -13466,6 +13514,8 @@ class LCMEngine(
                     projected.append(row)
                 continue
             missing = list(dict.fromkeys(node_id for node_id in node_ids if node_id not in available))
+            if leading and missing == node_ids:
+                carried_heads.add(row["content"][:prefix_end])
             if missing == node_ids and not source_visible:
                 projected.append(row)
             elif missing or not source_visible:
@@ -13487,6 +13537,12 @@ class LCMEngine(
                 seen_sources.add(source_id)
             if missing:
                 available.update(self._head_copy_represented_nodes(missing, needed - available))
+        # Only a bare copy of a verified head kept whole in a carrier can leave the front.
+        if carried_heads:
+            projected[:len(leading)] = [row for row in leading if not (
+                row.get("role") == "assistant" and isinstance(row.get("content"), str)
+                and row["content"] in carried_heads
+                and not any(row.get(key) for key in ("api_content", "tool_calls", "tool_call_id", "name")))]
         if budget_heads:
             anchor_count = self._leading_anchor_count(projected)
             projected[anchor_count:anchor_count] = budget_heads
@@ -13855,6 +13911,7 @@ class LCMEngine(
                 unwrapped = first
                 tail_for_selection = [first, *tail_for_selection[1:]]
         tail_selected = tail_for_selection
+        tail_cut = False
         budget_head_ids = set()
         if assembly_cap is not None:
             used = count_messages_tokens(result)
@@ -13877,6 +13934,7 @@ class LCMEngine(
             else:
                 tail_selected, tail_token_total = self._select_tail_forced_recovery(
                     tail_for_selection, assembly_cap, used)
+            tail_cut = len(tail_selected) < len(tail_for_selection)
             summary_budget = max(0, assembly_cap - used - tail_token_total)
             tail_selected, summary_budget, kept_reply = self._keep_newest_reply(
                 tail_messages, anchor_source, tail_for_selection, tail_selected, summary_budget, _reply_rejected)
@@ -14041,6 +14099,36 @@ class LCMEngine(
 
             if not result and tail_selected and tail_selected[0].get("role") in {"assistant", "tool"}:
                 return render_escape_leaves()
+
+        # #283: on an uncut tail only strip replies to an ignored question. Match before adjacent
+        # answers merge, following each original tool result to its possible stub.
+        if not tail_cut and not result and len(anchor_source) > len(tail_messages):
+            front = {}
+            for row, rendered in zip(tail_messages, assembly_tail_messages):
+                if row.get("role") not in {"assistant", "tool"}:
+                    break
+                front[id(row)] = id(rendered)
+            ignored, drop = False, set()
+            for row in anchor_source:
+                if not front:
+                    break
+                if row.get("role") in {"user", "system"}:
+                    ignored = (self._matches_ignore_message_patterns(row)
+                               or self._mapped_stored_row_matches_ignore_message_patterns(row)
+                               or self._is_ignored_active_replay_placeholder(
+                                   row, text_content_for_pattern_matching(row.get("content")) or ""))
+                elif (rendered_id := front.pop(id(row), None)) is not None and ignored:
+                    drop.add(rendered_id)
+            if drop:
+                remaining = [row for row in tail_selected if id(row) not in drop]
+                tail_selected = remaining or tail_selected
+
+        # #4009: a removed task heading has no replacement until a summary is actually emitted.
+        if (summary_message is None and generated_context_row is None and anchor_source
+                and (not tail_messages or anchor_source[0] is not tail_messages[0])
+                and anchor_source[0].get("role") == "user" and self._is_preserved_todo_context_message(anchor_source[0])
+                and not self._matches_ignore_message_patterns(anchor_source[0])):
+            result.append(anchor_source[0])
         result.extend(tail_selected)
 
         generated_rows = [row for row in result if any(row is source for source in
@@ -14072,7 +14160,8 @@ class LCMEngine(
             result = self._sanitize_active_context_messages(
                 result, generated_rows=generated_rows, preserve_head_carriers=True,
             )
-        if leading_msg is None:
+        # A cap can expose a reply without its question. Keep the provider's user-first boundary.
+        if tail_cut and leading_msg is None:
             while result and result[0].get("role") in {"assistant", "tool"}:
                 result = result[1:]
         if (
