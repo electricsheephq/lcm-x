@@ -131,7 +131,7 @@ from .search_query import (
 )
 from .sidecar_ingest import sidecar_session_id
 from .head_copy import (
-    _head_copy_candidate, exclude_head_copies, head_copies_in_list, known_head_copies_in_rows, known_head_copy_ids,
+    SUMMARY_TAKEN_OFF as _SUMMARY_TAKEN_OFF, _could_be_head_copy, _head_copy_candidate, exclude_head_copies, head_copies_in_list, known_head_copies_in_rows, known_head_copy_ids,
 )
 from .store import _normalize_observed_at, build_message_fts_spec, is_own_answer
 from .vector_store import VectorStore, _interrupt_read_on_deadline
@@ -1096,10 +1096,6 @@ def _parse_load_session_roles(value: Any) -> tuple[list[str], str | None]:
     return roles, None
 
 
-# In front of a stored row's words once LCM-X's own summary head is taken off. Offsets count the stored text without it.
-_SUMMARY_TAKEN_OFF = "[summary taken off] "
-
-
 def _slice_loaded_content(content: Any, max_content_chars: int, words_start: int | None = None) -> dict[str, Any]:
     text = content or ""
     start = words_start or 0
@@ -1714,6 +1710,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                             results[-1]["_like_excerpt"] = hit["_like_excerpt"]
                         results[-1]["_filled_snippet"] = _lcm_recall_filled_snippet(
                             results[-1]["snippet"], hit.get("content"))
+                        results[-1]["_summary_in_front"] = _could_be_head_copy(hit.get("role"), hit.get("content"))
         except Exception as exc:
             # Grep degrades to whatever the other stages produce, but the
             # failure must reach the PAYLOAD, not just the log: lcm_recall's
@@ -4497,7 +4494,9 @@ def _lcm_recall_fts_arm(
             hit["_like_excerpt"] = row["_like_excerpt"]
         if row.get("_filled_snippet"):
             hit["_filled_snippet"] = row["_filled_snippet"]
-        hit["expand_hint"] = _lcm_recall_excerpt_expand_hint(hit)
+        # The 0 above only means that no place is known. In a row with a summary in front it would open the summary.
+        hit["expand_hint"] = (f"lcm_expand(store_id={store_id})" if row.get("_summary_in_front")
+                              else _lcm_recall_excerpt_expand_hint(hit))
         hits.append(hit)
     return hits, None
 
@@ -4787,19 +4786,16 @@ def _recall_index_reach(engine, deadline: float) -> tuple[int, int, int, int] | 
     """Oldest and newest message of the finished part of the local message index, how many lie between them, and all.
 
     Counts on an index of ``messages``, so it stays fast in a big store. Tool results count like every other
-    message. ``None`` when the last pass left no bounds, the read fails or the time is over: then recall keeps to
-    words only.
+    message. ``None`` when the last pass left no bounds, their proof is gone (a vector was deleted since), the read
+    fails or the time is over: then recall keeps to words only.
     """
     from . import command
 
     try:
         with closing(command._embedding_read_connection(engine._store.db_path)) as conn:
+            conn.execute(f"PRAGMA busy_timeout = {max(0, int((deadline - time.monotonic()) * 1000))}")
             conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
-            profile = command._chunk_current_profile(conn)
-            record = json.loads(conn.execute(
-                "SELECT value FROM metadata WHERE key = ?", (f"embedding_catchup:chunk:{profile['identity_hash']}",)
-            ).fetchone()[0])
-            low, high = int(record["indexed_from"]), int(record["indexed_through"])
+            low, high = command._proven_chunk_range(conn, command._chunk_current_profile(conn)["identity_hash"])
             reached, total = conn.execute(
                 "SELECT COUNT(CASE WHEN store_id BETWEEN ? AND ? THEN 1 END), COUNT(*) FROM messages", (low, high),
             ).fetchone()
@@ -5742,8 +5738,8 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
 
     Fuses three arms over the whole local database — FTS raw messages, embedded
     summary KNN, and verbatim chunk KNN — with RRF, then applies a soft
-    scope/recency prior and (optionally) a cross-encoder rerank. The current
-    conversation is a ranking boost by default; explicit session exclusions are
+    scope/recency prior and (optionally) a cross-encoder rerank. The running chat
+    and its compression predecessors get a ranking boost; session exclusions are
     hard filters applied before fusion, as are optional time bounds.
     """
     timing = _RecallTiming()
@@ -6356,9 +6352,19 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     fts_arm_index = arm_order.index("fts") if "fts" in arm_order else None
     now = time.time()
     scope_session_ids = set(_recent._recent_conversation_scope_session_ids(engine))
+    current_session = str(engine.current_session_id or "")
+    # The bonus is for the running chat, also under the ids it had before a compaction, not for the chat before it.
+    bonus_session_ids = {current_session} if current_session else set()
+    try:
+        if current_session:
+            bonus_session_ids.update(_recent._snapshot_raw_sessions(engine._store.connection, [current_session], engine)[0])
+    except Exception as exc:
+        logger.debug("LCM read of the running chat's earlier parts failed: %s", exc)
     try:  # #1931: the current session's delegated subagents share its scope boost (only child hits need it)
         if any(entry.get("hit", {}).get("source") == _SUBAGENT_SOURCE for entry in ordered):
-            scope_session_ids.update(engine._store.session_lineage_descendants(str(engine.current_session_id or "")))
+            descendants = engine._store.session_lineage_descendants(current_session)
+            scope_session_ids.update(descendants)
+            bonus_session_ids.update(descendants)
     except Exception as exc:
         logger.debug("LCM subagent scope read failed: %s", exc)
     fused = ordered
@@ -6369,7 +6375,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
 
     def _placed(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
         entries = apply_prior(
-            entries, scope_session_ids, now, scope_bias,
+            entries, bonus_session_ids, now, scope_bias,
             recency_floor=kwargs.get("recency_floor", getattr(engine._config, "recall_recency_floor", 0.5)),
         )
         return window_rows_last(window_rows_last(entries, window), own)
@@ -6385,7 +6391,8 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                               for entry in fused if fts_arm_index in entry["ranks"]])
         if history_missing:
             chunk = arm_order.index("chunk") if "chunk" in arm_order else -1
-            nearest = sorted((entry for entry in ordered if chunk in entry["ranks"]), key=lambda entry: entry["ranks"][chunk])
+            nearest = sorted((entry for entry in ordered if chunk in entry["ranks"] and arm_weights[chunk] > 0),
+                             key=lambda entry: entry["ranks"][chunk])
             joined = {_hit_identity(entry["hit"]): entry for entry in ordered}
             ordered = words_then_meaning(word_order, window_rows_last(window_rows_last(nearest, window), own), ordered, limit)
             ordered = window_rows_last(window_rows_last(ordered, window), own)

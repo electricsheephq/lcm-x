@@ -15,8 +15,8 @@ This version was written on 26 December 2026, and "today" below means that day.
 | Release | What you get | No later than |
 |---|---|---|
 | **v0.34.2** | Compactions in long chats with many large tool outputs lose less time. | shipped 24 December |
-| **v0.34.3** | With a Codex sign-in, LCM-X makes its summaries again. A message sent with `hermes send` while the agent works is stored. | 29 December; the test version is out |
-| **v0.35.0** | The agent finds what was said, and fewer chats stop compacting. Details below. | 14 January 2027; the first test version comes on 27 December |
+| **v0.34.3** | With a Codex sign-in, LCM-X makes its summaries again. A message sent with `hermes send` while the agent works is stored. | 31 December; the test version is out |
+| **v0.35.0** | The agent finds what was said, and fewer chats stop compacting. Details below. | 14 January 2027; two test versions are out |
 | **v0.36.0** | Features that are still switched off become the default or leave the code. Older stores get what new stores get in v0.35.0. | no date yet; we name it here when v0.35.0 ships |
 | **After that** | The list further down. | no dates |
 
@@ -34,7 +34,7 @@ Everything before v0.34.2 is on the [releases page](https://github.com/electrics
 
 **2. Fewer chats get stuck. Some wait less for compactions, but long chats still wait.**
 
-- **Still open in this release: no waiting at all.** LCM-X can write its summaries in the background, before a compaction needs them. By 29 December we decide from tests of whole chats whether that comes on for everybody. If any kind of chat would wait longer than before, v0.35.0 ships without it.
+- **Not in this release: no waiting at all.** LCM-X can write its summaries in the background, before a compaction needs them. In our tests of whole chats most compactions still had to wait with the default sizes (191 of 200), so v0.35.0 ships with this switched off. We decide again for v0.36.0.
 - **Fewer chats stop compacting:** after `/handoff` or `/resume` ([#1250](https://github.com/electricsheephq/lcm-x/issues/1250)), after `/undo` or a Stop ([#3802](https://github.com/electricsheephq/lcm-x/issues/3802)), when a large tool result is stored twice ([#3761](https://github.com/electricsheephq/lcm-x/issues/3761)), and when messages were stored late ([#1162](https://github.com/electricsheephq/lcm-x/issues/1162)): of 201 made-up chats of that last kind 10 are still stuck after 25 compactions, without the repair 16.
 - **After `/branch`,** the agent keeps what was said before the branch ([#3809](https://github.com/electricsheephq/lcm-x/issues/3809)).
 
