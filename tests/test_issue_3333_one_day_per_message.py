@@ -297,7 +297,7 @@ def test_a_carried_time_does_not_move_a_message(world):
         conn.execute("INSERT INTO message_relations (store_id, kind) VALUES (?, 'carried_stamp')", (new,))
     assert "Cancel it." not in world.day(MONDAY)
     tuesday = section(read(world.engine, label(TUESDAY))[1], label(TUESDAY))
-    assert tuesday["messages"] == ["2026-07-07 (UTC)", f"#{new} 00:12 user: Cancel it. (after #{new - 1} user: Book the train.)"]
+    assert tuesday["messages"] == ["2026-07-07 (UTC)", f"#{new} 00:12 user: Cancel it. (after #{new - 1} 2026-07-06 23:50 user: Book the train.)"]
 
 
 def test_a_message_no_other_day_would_find_stays(world):

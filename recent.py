@@ -1232,7 +1232,7 @@ class _RecentSection:
     uncovered: tuple[tuple[int, float], ...] = ()
     load_rest: dict[str, Any] | None = None
     said: list[_Said] | None = None
-    followed: dict[str, tuple[tuple[float, int], str]] | None = None  # Quote and ordering key by answer handle.
+    followed: dict[str, tuple[tuple[float, int], float, str, str]] | None = None  # By answer handle: order, time, the quote's two ends.
     unread: int = 0  # Messages beyond the most whose words are read.
     rows: dict[int, tuple[str, float]] | None = None  # The session and time of each uncovered message, once read.
     beside: bool = False  # Its text lacks messages that a summary holds or that were stored later.
@@ -1527,12 +1527,12 @@ def _read_what_they_followed(conn, section, behind, own, conversation_id):
         # A summary can tell of another chat, and the file note of a long message can quote one. The same words are its own copy.
         if (not 0 <= answered - moment <= _FOLLOWED_SECONDS
                 or right_before.get(answer) == store_id or text.strip() == short[answer].text.strip()
-                or "[Expand for details:" in text or text.startswith("[Externalized payload:")
+                or "[Expand for details:" in text or "[Externalized LCM ingest payload:" in text or text.startswith("[Externalized payload:")
                 or LCMEngine._is_context_summary_content(text)):
             continue
         if words := " ".join(text.split()):
             words = words if len(words) <= _FOLLOWED_CHARS else "..." + words[3 - _FOLLOWED_CHARS:]
-            section.followed[f"#{answer}"] = (short[answer].at, answer), f" (after #{store_id} {role}: {words})"
+            section.followed[f"#{answer}"] = (short[answer].at, answer), moment, f" (after #{store_id}", f" {role}: {words})"
 
 
 def _message_steps(said):
@@ -1640,10 +1640,12 @@ def _fit_said(result, said, calendar, limit, followed):
         size = len(_encode_recent(result))
         whole &= _fit_messages(result, field, section, calendar, size + max(0, limit - size) // (index + 1))
     for field, section in said if whole else ():
-        if section.followed:
-            followed[tuple(field["messages"])] = [
-                (index, section.followed[key]) for index, line in enumerate(field["messages"])
-                if (key := line.split(" ", 1)[0]) in section.followed]
+        for index, line in enumerate(field["messages"]) if section.followed else ():
+            if found := section.followed.get(line.split(" ", 1)[0]):
+                (at, answer), moment, after, words = found
+                # Said the evening before, it would read as said on this line's day.
+                day = "" if calendar.day(moment) == calendar.day(at) else f" {datetime.fromtimestamp(moment, calendar.zone):%Y-%m-%d %H:%M}"
+                followed.setdefault(tuple(field["messages"]), []).append((index, ((at, answer), after + day + words)))
     return whole
 
 

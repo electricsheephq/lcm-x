@@ -73,6 +73,14 @@ def test_same_day_writes_do_not_hide_the_gap_between_sending_times(engine):
     assert section(read(engine)[1])["messages"][-1] == f"#{answer} 17:00 user: 5:55"
 
 
+@pytest.mark.parametrize("asked_at, shown", [(-2, " 2026-07-14 23:58"), (0, "")], ids=["the evening before", "at midnight"])
+def test_a_question_of_the_evening_before_has_its_date(engine, asked_at, shown):
+    asked = say(engine, asked_at, QUESTION, "assistant")
+    leaf(engine, asked, text="The bus was asked about.")
+    answer = say(engine, 2, "5:55")
+    assert section(read(engine)[1])["messages"][-1] == f"#{answer} 00:02 user: 5:55 (after #{asked}{shown} assistant: {QUESTION})"
+
+
 # ---- never somebody else's talk
 SECRET = "They will tell nobody about the divorce"
 HEAD = "[Recent Summary (d0, node {})]\n" + SECRET + "\n[Expand for details: the divorce]"
@@ -111,6 +119,19 @@ def test_both_rows_belong_to_the_askers_conversation(engine, foreign):
     if not foreign:
         engine.current_conversation_id = ""
         assert section(read(engine)[1])["messages"][-1].endswith(f" (after #{asked} assistant: {QUESTION})")
+
+
+def test_only_the_short_answer_is_foreign(engine):
+    asked = say(engine, EVENING, QUESTION, "assistant")
+    leaf(engine, asked)
+    answer = say(engine, EVENING + 1, "5:55", conversation="other")
+    lines = [line for line in section(read(engine)[1]).get("messages", []) if line.startswith(f"#{answer} ")]
+    assert all("(after" not in line for line in lines)
+
+
+def test_not_the_note_of_a_picture(engine):
+    note = '[{"type": "image_url", "image_url": {"url": "[Externalized LCM ingest payload: kind=image_url.url; chars=322; ref=a.json]"}}]'
+    assert answered(engine, say(engine, EVENING, note))[0] == "5:55"
 
 
 @pytest.mark.parametrize("role", ["user", "assistant"])
@@ -171,6 +192,13 @@ def test_at_most_an_hour_by_the_times_that_count(engine, sent, stored, answer_st
     asked = say(engine, sent, QUESTION, "assistant", stored=stored)
     between(engine)
     assert ("(after" in answered(engine, asked, stored=answer_stored)[0]) == brings
+
+
+def test_a_time_carried_over_from_an_older_message_does_not_count(engine):
+    asked = say(engine, EVENING - 180, QUESTION, "assistant", stored=EVENING)
+    engine._store.add_message_relations([[(asked, "carried_stamp", None, 0, int(DAY.timestamp()))]])
+    between(engine)
+    assert answered(engine, asked)[0] == f"5:55 (after #{asked} assistant: {QUESTION})"
 
 
 @pytest.mark.parametrize("seconds, brings", [(1, True), (120, True), (3601, False)])
@@ -299,6 +327,21 @@ def test_the_newest_addition_gets_the_room_first(engine):
     older, newer = [line for line in section(day)["messages"] if "user: 5:55" in line]
     assert older == f"#{pairs[0][1]} 23:40 user: 5:55"
     assert newer == f"#{pairs[1][1]} 23:43 user: 5:55 (after #{pairs[1][0]} assistant: {QUESTION})"
+
+
+def test_the_room_counts_every_character_as_it_is_sent(engine):
+    """Quotation marks take two characters in the answer."""
+    asked = say(engine, EVENING, 'He said "go" and "stay" and "wait" and "run" and "no".', "assistant")
+    leaf(engine, asked)
+    say(engine, EVENING + 1, "5:55")
+    last = say(engine, EVENING + 2, "w", "assistant")
+    full = len(read(engine)[0])
+    with engine._store.connection as conn:
+        conn.execute("UPDATE messages SET content = ? WHERE store_id = ?", ("w" * (20_001 - full), last))
+    assert len(read(engine)[0]) == 20_000 and "(after" in read(engine)[0]
+    with engine._store.connection as conn:
+        conn.execute("UPDATE messages SET content = ? WHERE store_id = ?", ("w" * (20_002 - full), last))
+    assert len(read(engine)[0]) <= 20_000 and "(after" not in read(engine)[0]
 
 
 # ---- the reading, and everybody else's answers
