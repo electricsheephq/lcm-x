@@ -286,3 +286,109 @@ def test_standalone_task_heading_stays_scaffold_while_joined_question_is_preserv
     assert engine._is_preserved_todo_context_message({"role": "user", "content": standalone_closed}) is True
     assert engine._is_preserved_todo_context_message({"role": "user", "content": joined_question}) is False
     assert engine._is_preserved_todo_context_message({"role": "user", "content": joined_closed_question}) is False
+
+
+def test_todo_closing_status_ahead_matches_suffix_scan():
+    from hermes_lcm.reconcile import (
+        _PRESERVED_TODO_CONTEXT_PREFIX,
+        _PRUNED_SKILL_RELOAD_NOTICE_HEADER,
+        _TODO_CLOSING_LINE,
+        _TODO_ITEM_END_RE,
+        _TODO_ITEM_LINE_RE,
+        _todo_closing_status_ahead,
+    )
+
+    def reference_has_closing(lines: list[str], start_index: int) -> bool:
+        for follow in lines[start_index:]:
+            if _TODO_ITEM_LINE_RE.match(follow):
+                return False
+            if _TODO_ITEM_END_RE.search(follow):
+                return True
+        return False
+
+    cases = [
+        f"{_PRESERVED_TODO_CONTEXT_PREFIX}\n- [ ] 1. single (pending)",
+        f"{_PRESERVED_TODO_CONTEXT_PREFIX}\n- [ ] 1. first\n\nsecond (pending)\n- [>] 2. next (in_progress)",
+        f"{_PRESERVED_TODO_CONTEXT_PREFIX}\n- [ ] 1. unclosed\n\nWhy did the job fail?",
+        f"{_PRESERVED_TODO_CONTEXT_PREFIX}\n- [ ] 1. unclosed\n- [ ] 2. closed (pending)\n\nWhy did the job fail?",
+        (
+            f"{_PRESERVED_TODO_CONTEXT_PREFIX}\n"
+            "- [ ] 1. multi\n"
+            f"{_TODO_CLOSING_LINE}\n"
+            "still inside\n\n"
+            "done (completed)\n"
+            f"{_TODO_CLOSING_LINE}\n\n"
+            "User question after closing line"
+        ),
+        (
+            f"{_PRESERVED_TODO_CONTEXT_PREFIX}\n"
+            "- [ ] 1. multi\n\n"
+            "continued (pending)\n\n"
+            f"{_PRUNED_SKILL_RELOAD_NOTICE_HEADER}\n"
+            "reload first\n\n"
+            "User question after notice"
+        ),
+        f"{_PRESERVED_TODO_CONTEXT_PREFIX}\n- [ ] 1. unclosed\n\n- [ ] 2. next item\n\nstill item 2 (pending)",
+        f"{_PRESERVED_TODO_CONTEXT_PREFIX}\n- [ ] 1. trailing unclosed",
+    ]
+    for text in cases:
+        lines = text.split("\n")
+        for base_idx in range(2, len(lines) + 1):
+            ahead = _todo_closing_status_ahead(lines, base_idx)
+            expected = [reference_has_closing(lines, idx) for idx in range(base_idx, len(lines) + 1)]
+            assert ahead == expected
+
+
+def test_todo_annotation_span_preserves_boundaries_at_linear_scale():
+    import time
+    from hermes_lcm.reconcile import (
+        _PRESERVED_TODO_CONTEXT_PREFIX,
+        _PRUNED_SKILL_RELOAD_NOTICE_HEADER,
+        _TODO_CLOSING_LINE,
+        _is_whole_preserved_todo_text,
+        _todo_annotation_span,
+    )
+
+    unclosed_then_question = f"{_PRESERVED_TODO_CONTEXT_PREFIX}\n- [ ] 1. unclosed\n\nWhy did the job fail?"
+    assert _todo_annotation_span(unclosed_then_question, 0) == len(f"{_PRESERVED_TODO_CONTEXT_PREFIX}\n- [ ] 1. unclosed")
+    assert _is_whole_preserved_todo_text(unclosed_then_question) is False
+
+    unclosed_then_closed_then_question = (
+        f"{_PRESERVED_TODO_CONTEXT_PREFIX}\n- [ ] 1. unclosed\n- [ ] 2. closed (pending)\n\nWhy did the job fail?"
+    )
+    assert _todo_annotation_span(unclosed_then_closed_then_question, 0) == len(
+        f"{_PRESERVED_TODO_CONTEXT_PREFIX}\n- [ ] 1. unclosed\n- [ ] 2. closed (pending)"
+    )
+    assert _is_whole_preserved_todo_text(unclosed_then_closed_then_question) is False
+
+    multi_with_notice_head = (
+        f"{_PRESERVED_TODO_CONTEXT_PREFIX}\n- [ ] 1. multi\n\ncontinued (pending)\n\n"
+        f"{_PRUNED_SKILL_RELOAD_NOTICE_HEADER}\nreload first"
+    )
+    multi_with_notice_and_q = f"{multi_with_notice_head}\n\nUser question after notice"
+    assert _todo_annotation_span(multi_with_notice_and_q, 0) == len(multi_with_notice_head)
+    assert _is_whole_preserved_todo_text(multi_with_notice_and_q) is False
+    assert _is_whole_preserved_todo_text(multi_with_notice_head) is True
+
+    closed_multi_head = (
+        f"{_PRESERVED_TODO_CONTEXT_PREFIX}\n- [ ] 1. multi\n{_TODO_CLOSING_LINE}\nstill inside\n\n"
+        f"done (completed)\n{_TODO_CLOSING_LINE}"
+    )
+    closed_multi_and_q = f"{closed_multi_head}\n\nUser question after closing line"
+    assert _todo_annotation_span(closed_multi_and_q, 0) == len(closed_multi_head)
+    assert _is_whole_preserved_todo_text(closed_multi_and_q) is False
+
+    long_multiline = (
+        f"{_PRESERVED_TODO_CONTEXT_PREFIX}\n- [ ] 1. explain\n"
+        + ("line\n" * 8000)
+        + "done (pending)"
+    )
+    t0 = time.perf_counter()
+    assert _todo_annotation_span(long_multiline, 0) == len(long_multiline)
+    assert _is_whole_preserved_todo_text(long_multiline) is True
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 0.5, f"expected linear-time scan, took {elapsed:.3f}s"
+
+    long_with_question = long_multiline + "\n\nActual user question"
+    assert _todo_annotation_span(long_with_question, 0) == len(long_multiline)
+    assert _is_whole_preserved_todo_text(long_with_question) is False
