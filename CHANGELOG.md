@@ -10,7 +10,8 @@ including the `v1.0.0-beta.*` prereleases, have none. GitHub Releases are publis
 
 A minor release, cut from main on `release/v0.35.0`. It needs Hermes 1.0.3 or newer, as v0.34.2 does; the rollback target is
 v0.34.2. No table and no column is new. Changed at the defaults: the order of `lcm_recall`'s hits, vectors after each turn with
-the local embedding model, day, week and month summaries from first-level summaries in new stores, and read-only `/lcm` commands.
+the local embedding model, day, week and month summaries from first-level summaries in new stores, read-only `/lcm` commands,
+which chats `lcm_recall` prefers, and how much of large tool results a summary reads.
 
 ### Finding and remembering
 
@@ -442,6 +443,7 @@ the local embedding model, day, week and month summaries from first-level summar
   the new text.
 - Fix: after an update, LCM-X now stores the instruction Hermes joins to the file reference for a long paste when the
   previous turn failed. Before, it could mistake the reference and the new words together for the original paste.
+  With `gateway.message_timestamps` on, that can still happen.
 
 ### Commands, install and tests
 

@@ -6,7 +6,7 @@ This page says what comes next and when. The [vision](VISION.md) says what we ar
 - **No date beats a lost message.** A release that newly loses a stored message does not ship.
 - **When a date moves,** we say so on the issues it concerns.
 
-This version was written on 26 December 2026, and "today" below means that day.
+This version was written on 26 December 2026, and "today" below means that day. The table with the releases is that of 29 December.
 
 <a id="the-order-roadmap-v6"></a>
 
