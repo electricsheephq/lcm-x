@@ -103,6 +103,14 @@ For a named profile, write `hermes -p` and its name. Accept the host's question 
 check, have the agent call `lcm_doctor`, or type `/lcm doctor` in Hermes' terminal or
 desktop app.
 
+If your agent or a script runs the command, Hermes can't ask. It then installs the plugin but leaves it switched off,
+and says so. Run this as well, for the same profile (`hermes -p` and its name, if it is a named one), then restart
+Hermes:
+
+```bash
+hermes plugins enable hermes-lcm-x-local-embeddings
+```
+
 The commit is fixed: this folder rarely changes, so the same command fits every LCM-X release that names it. While
 the package is missing, `lcm_doctor` prints the command for your profile. The agent's first `lcm_recall` answer
 in a store carries it too, so that the agent can tell you once; not after a search written mostly in non-Latin letters
@@ -127,7 +135,10 @@ complete after connectivity returns. A missing/disabled companion and an uncache
 or loading model keep `lcm_recall` on full text, with `degraded=true`, a precise
 reason and actual coverage. An incomplete index is used together with full text,
 also with `degraded=true` and the reason; only a summaries-only request keeps to
-full text until the index of the summaries is complete. Full-text coverage of `none` is not a successful fallback.
+full text until the index of the summaries is complete. Three other cases keep a question
+on full text during the build: `LCM_EMBED_CONTENT_POLICY=full`, which proves no finished part; a
+question for which counting the finished part fails or takes too long; and a vector that somebody
+deleted, until an indexing pass has checked the finished part anew. Full-text coverage of `none` is not a successful fallback.
 `lcm_doctor` reports preparing, unavailable (with the remedy), or model ready
 with separate summary coverage and chunk coverage/backlog. Model ready does not
 mean index ready. Manual `/lcm embed warmup` and `/lcm embed backfill --apply`

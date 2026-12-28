@@ -105,8 +105,8 @@
       "reason": "#1894: trace config fingerprints keep only values that differ from the pinned defaults; no other outcome changed. #2126 / PR #2162: add the IPv4 Ollama default observation to the pinned trace config. PR 3631: rollup_paged_read_enabled defaults to true; the pinned trace baseline keeps false, so config observations record the change. #3666: rollup_from_first_level defaults to null (the store decides); the pinned trace baseline keeps false, so config observations record the change. #3280: local_days defaults to null (a new store counts in its own time zone); the pinned trace baseline keeps false, so config observations record the change"
     },
     "durable-metadata-conflict": {
-      "outcome_sha": "03e1b9081cebea461719b6e059f3aa9916eb621121bbe01fcc6143ab84253482",
-      "reason": "#2378: re-stamped carried row linked possible_replay_of; stored rows unchanged. #2126 / PR #2162: add the IPv4 Ollama default observation to the pinned trace config. PR 3631: rollup_paged_read_enabled defaults to true; the pinned trace baseline keeps false, so config observations record the change. #3666: rollup_from_first_level defaults to null (the store decides); the pinned trace baseline keeps false, so config observations record the change. #3280: local_days defaults to null (a new store counts in its own time zone); the pinned trace baseline keeps false, so config observations record the change"
+      "outcome_sha": "7a7b6722b10f6b498f1468265f93286d8143f3ae52e0996bdf1d52251615c1b8",
+      "reason": "#2378: re-stamped carried row linked possible_replay_of; stored rows unchanged. #2126 / PR #2162: add the IPv4 Ollama default observation to the pinned trace config. PR 3631: rollup_paged_read_enabled defaults to true; the pinned trace baseline keeps false, so config observations record the change. #3666: rollup_from_first_level defaults to null (the store decides); the pinned trace baseline keeps false, so config observations record the change. #3280: local_days defaults to null (a new store counts in its own time zone); the pinned trace baseline keeps false, so config observations record the change; #2989: the only cause is the new key `quoted_marks` in the compaction's record; without it the old recording matches"
     },
     "durable-v2-allow-end": {
       "outcome_sha": "6224bef5c1a47d792bedc346ea67bdf5961bc97d371a9867342ede77e705dd71",
@@ -617,20 +617,20 @@
       "reason": "#1894: trace config fingerprints keep only values that differ from the pinned defaults; no other outcome changed. #2126 / PR #2162: add the IPv4 Ollama default observation to the pinned trace config. PR 3631: rollup_paged_read_enabled defaults to true; the pinned trace baseline keeps false, so config observations record the change. #3666: rollup_from_first_level defaults to null (the store decides); the pinned trace baseline keeps false, so config observations record the change. #3280: local_days defaults to null (a new store counts in its own time zone); the pinned trace baseline keeps false, so config observations record the change"
     },
     "sequence-compaction": {
-      "outcome_sha": "b177e44a642fce7142e61a19561193e68405eab84ba10a2437b456be6ad944d0",
-      "reason": "PR 3631: rollup_paged_read_enabled defaults to true; the pinned trace baseline keeps false, so config observations record the change. #3666: rollup_from_first_level defaults to null (the store decides); the pinned trace baseline keeps false, so config observations record the change. #3280: local_days defaults to null (a new store counts in its own time zone); the pinned trace baseline keeps false, so config observations record the change"
+      "outcome_sha": "d9edb9d605f0874eb7e12efd5163baa125fbfb047a943ba8838ae722880733f0",
+      "reason": "PR 3631: rollup_paged_read_enabled defaults to true; the pinned trace baseline keeps false, so config observations record the change. #3666: rollup_from_first_level defaults to null (the store decides); the pinned trace baseline keeps false, so config observations record the change. #3280: local_days defaults to null (a new store counts in its own time zone); the pinned trace baseline keeps false, so config observations record the change; #2989: the only cause is the new key `quoted_marks` in the compaction's record; without it the old recording matches"
     },
     "sequence-host-merge": {
-      "outcome_sha": "d19bf119ef7ff46e017e8ac0f8e06a9e3f19dd2c48973ee5baf320bca85b9bd7",
-      "reason": "PR 3631: rollup_paged_read_enabled defaults to true; the pinned trace baseline keeps false, so config observations record the change. #3666: rollup_from_first_level defaults to null (the store decides); the pinned trace baseline keeps false, so config observations record the change. #3280: local_days defaults to null (a new store counts in its own time zone); the pinned trace baseline keeps false, so config observations record the change"
+      "outcome_sha": "c90404801c5e2131d0f8d799107e4e5145d46267b7b24dee476c5e216aec03ff",
+      "reason": "PR 3631: rollup_paged_read_enabled defaults to true; the pinned trace baseline keeps false, so config observations record the change. #3666: rollup_from_first_level defaults to null (the store decides); the pinned trace baseline keeps false, so config observations record the change. #3280: local_days defaults to null (a new store counts in its own time zone); the pinned trace baseline keeps false, so config observations record the change; #2989: the only cause is the new key `quoted_marks` in the compaction's record; without it the old recording matches"
     },
     "sequence-rewrite": {
-      "outcome_sha": "cf8e1dad0064dc6630fd7b8cf057cdee6e4f6fd04c1a773ba90aa81cf88d6d2b",
-      "reason": "PR 3631: rollup_paged_read_enabled defaults to true; the pinned trace baseline keeps false, so config observations record the change. #3666: rollup_from_first_level defaults to null (the store decides); the pinned trace baseline keeps false, so config observations record the change. #3280: local_days defaults to null (a new store counts in its own time zone); the pinned trace baseline keeps false, so config observations record the change"
+      "outcome_sha": "8d948bd5780fc10c927664c8f705e5fa79403588a9e0b869a6095f842773bf3f",
+      "reason": "PR 3631: rollup_paged_read_enabled defaults to true; the pinned trace baseline keeps false, so config observations record the change. #3666: rollup_from_first_level defaults to null (the store decides); the pinned trace baseline keeps false, so config observations record the change. #3280: local_days defaults to null (a new store counts in its own time zone); the pinned trace baseline keeps false, so config observations record the change; #2989: the only cause is the new key `quoted_marks` in the compaction's record; without it the old recording matches"
     },
     "sequence-rotation": {
-      "outcome_sha": "c961f1d7750a86aeed3cded55876cd64473e02ae9135a8391f261a7b217a4ade",
-      "reason": "PR 3631: rollup_paged_read_enabled defaults to true; the pinned trace baseline keeps false, so config observations record the change. #3666: rollup_from_first_level defaults to null (the store decides); the pinned trace baseline keeps false, so config observations record the change. #3280: local_days defaults to null (a new store counts in its own time zone); the pinned trace baseline keeps false, so config observations record the change"
+      "outcome_sha": "781d31f621fbe97592b3e2bd0f87a122fd90f79087be9f5c311b046ccf3e5e0b",
+      "reason": "PR 3631: rollup_paged_read_enabled defaults to true; the pinned trace baseline keeps false, so config observations record the change. #3666: rollup_from_first_level defaults to null (the store decides); the pinned trace baseline keeps false, so config observations record the change. #3280: local_days defaults to null (a new store counts in its own time zone); the pinned trace baseline keeps false, so config observations record the change; #2989: the only cause is the new key `quoted_marks` in the compaction's record (two records here); without it the old recording matches"
     },
     "sqlite-append": {
       "outcome_sha": "8b8684663e2903725eb8cbb7a8a516c48008fecb1098b67483b0960d018ea48e",
@@ -822,6 +822,10 @@
       "outcome_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
       "reason": "#1246 v0.30.0 removes transcript GC behavior and its writer/lock scenario."
     },
+    "ignored-tail-unanchored-eof": {
+      "outcome_sha": "32baae88ecaa76e7c6596ce444443156c5dd71b4fdb98a8bc3c893e547cbcdeb",
+      "reason": "#4009: Dropping the reply and continuation to the ignored question would empty the chat. They stay as one assistant row, so the ingest cursor follows the returned length from 0 to 1."
+    },
     "leaf-phase-rescue-keeps": {
       "outcome_sha": "d7f10b5f2700d47697d5076b68477e8c1e736a67b35594f9bf49a196981929e2",
       "reason": "#2895: head no longer nests the summary prefix: the re-assembled head carries the summary prefix once, not twice; no other outcome changed. R3a: event-span columns written at publication (#3333)"
@@ -843,8 +847,8 @@
       "reason": "#2895: head no longer nests the summary prefix: the re-assembled head carries the summary prefix once, not twice; no other outcome changed. R3a: event-span columns written at publication (#3333)"
     },
     "stop-reason-retained-escape": {
-      "outcome_sha": "53bd0eb5710e362e7515468860823ef6c5e66e4fbcf9faed60c0c1183cbd607d",
-      "reason": "#2895: head no longer nests the summary prefix: the re-assembled head carries the summary prefix once, not twice; no other outcome changed. R3a: event-span columns written at publication (#3333); #3006: the second pass read 2,727 characters of messages without a stored row, could not save the summary and only cleaned the list (17 rows to 16). Such a leaf now counts as empty, so the pass takes the shown messages in (#1162) and compacts.; #3586: generated rows carry display_metadata.model_only, as on Hermes >=1.0.3"
+      "outcome_sha": "80bed61a9824183074ce6fb9546e4d975e513614c5369b5fbe0b5c35b984a357",
+      "reason": "#2895: head no longer nests the summary prefix: the re-assembled head carries the summary prefix once, not twice; no other outcome changed. R3a: event-span columns written at publication (#3333); #3006: the second pass read 2,727 characters of messages without a stored row, could not save the summary and only cleaned the list (17 rows to 16). Such a leaf now counts as empty, so the pass takes the shown messages in (#1162) and compacts.; #3586: generated rows carry display_metadata.model_only, as on Hermes >=1.0.3; #1162/#3802: the second pass recognizes one more stored message as covered by the first summary, although list and store order differ, so it no longer summarizes that message a second time (model input 20,637 to 19,360 characters)."
     },
     "stub-first-exit": {
       "outcome_sha": "53a294c5cd980bb9f375840fbd0f627ca0ebc1608c347334088bbb5a864e6bec",
@@ -1269,6 +1273,14 @@
     "compress-scaffold": {
       "outcome_sha": "a12c6356a5ccc7cf5cb6d27bd66f1ab4207bea1b182e7ceebcef509fc4db5ed7",
       "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "leading-reply-kept": {
+      "outcome_sha": "29b86399ea14763a7be65a5f8b78e28b76e212e8cb76fcea1942ce77425aa915",
+      "reason": "#4009: The uncut chat now keeps the original assistant reply before the next request. No ignore pattern excluded its question."
+    },
+    "leading-strip": {
+      "outcome_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "reason": "#4009: Renamed to leading-reply-kept because assembly now preserves the opening reply in this uncut chat."
     },
     "objective-trim-generated": {
       "outcome_sha": "e00229ee50b3c7fdefc1dabf5d896eb293463df580766b8372ca899b80863c86",

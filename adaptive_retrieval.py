@@ -21,6 +21,7 @@ import time
 from typing import Any, Callable, Iterable, Literal, Mapping, Sequence
 import uuid
 
+from .head_copy import evidence_start, without_mark
 from .store import get_recall_message
 from .query_view_store import (
     CorpusSnapshot,
@@ -462,11 +463,10 @@ def _candidate_from_item(
     content = str(row.get("content") or "")
     explicit_span = "span_start" in ref or "span_end" in ref
     quote_value = ref.get("quote") if explicit_span else item.get("content")
-    quote = str(quote_value or "")
+    begins = evidence_start(getattr(engine._store, "connection", None), row)
+    quote = without_mark(str(quote_value or ""), content, begins)
     if not quote:
         return None
-    if len(quote) > MAX_EVIDENCE_CHARS:
-        quote = quote[:MAX_EVIDENCE_CHARS]
     try:
         start = int(ref.get("span_start")) if explicit_span else int(item.get("content_offset", 0))
     except (TypeError, ValueError, OverflowError):
@@ -488,6 +488,10 @@ def _candidate_from_item(
             return None
         start = first
         end = first + len(quote)
+    start = max(start, begins)
+    if not (quote := content[start:end][:MAX_EVIDENCE_CHARS]):
+        return None  # LCM-X's own summary in front of the words is not what the person said.
+    end = start + len(quote)
     assertion_id = str(item.get("assertion_id") or "").strip().casefold()
     if assertion_id and not _SHA256_RE.fullmatch(assertion_id):
         return None

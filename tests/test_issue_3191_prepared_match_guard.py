@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hermes_lcm import escalation, externalize, host_uid_emit, leaf_prep
+from hermes_lcm import escalation, externalize, host_uid_emit, leaf_prep, reconcile
 from hermes_lcm.compaction import _has_embedded_payload_marker
 from hermes_lcm.message_content import normalize_content_value
 from tests.harness import engine_context, pin_char_counter
@@ -452,20 +452,30 @@ def _payload_marker(engine, row):
     return externalized["placeholder"]
 
 
-@pytest.mark.parametrize("role, appended", [("user", True), ("user", False), ("assistant", True)],
-                         ids=["merged-user", "marker-only", "merged-assistant"])
-def test_prepared_payload_marker_must_account_for_appended_text(tmp_path, monkeypatch, uid_mode, role, appended):
-    _run_prepared_payload_marker(tmp_path, monkeypatch, uid_mode, role, appended)
+@pytest.fixture(params=["mark-is-the-file", "mark-is-a-quote"])
+def quoted(request, monkeypatch):
+    """The guard in both readings of a message that only quotes a mark. Until #2989 the replay identity put the file in its
+    place, so the map could hand such a message to a row that is not its own; the guard must stop that whatever the map says.
+    Now the message is itself (True): it gets no foreign row in the first place, and the piece is refused all the same."""
+    if request.param == "mark-is-the-file":
+        monkeypatch.setattr(reconcile, "_mark_stands_alone", lambda content: True)
+    return request.param == "mark-is-a-quote"
 
 
 @pytest.mark.parametrize("role, appended", [("user", True), ("user", False), ("assistant", True)],
                          ids=["merged-user", "marker-only", "merged-assistant"])
-def test_prepared_payload_marker_with_anchoring_off(tmp_path, monkeypatch, uid_mode, role, appended):
+def test_prepared_payload_marker_must_account_for_appended_text(tmp_path, monkeypatch, uid_mode, role, appended, quoted):
+    _run_prepared_payload_marker(tmp_path, monkeypatch, uid_mode, role, appended, quoted)
+
+
+@pytest.mark.parametrize("role, appended", [("user", True), ("user", False), ("assistant", True)],
+                         ids=["merged-user", "marker-only", "merged-assistant"])
+def test_prepared_payload_marker_with_anchoring_off(tmp_path, monkeypatch, uid_mode, role, appended, quoted):
     monkeypatch.setenv("LCM_IDENTITY_ANCHOR", "off")
-    _run_prepared_payload_marker(tmp_path, monkeypatch, uid_mode, role, appended)
+    _run_prepared_payload_marker(tmp_path, monkeypatch, uid_mode, role, appended, quoted)
 
 
-def _run_prepared_payload_marker(tmp_path, monkeypatch, uid_mode, role, appended):
+def _run_prepared_payload_marker(tmp_path, monkeypatch, uid_mode, role, appended, quoted):
     _home(tmp_path)
     stored = [_message(i, 1_200 if i == 4 else 100, role if i in (1, 4) else "user") for i in range(9)]
     if uid_mode is None:
@@ -479,7 +489,9 @@ def _run_prepared_payload_marker(tmp_path, monkeypatch, uid_mode, role, appended
         merged = dict(first, content=marker + ("\n\n" if role == "user" else "\n") + stored[4]["content"])
         view = ([stored[0], merged, stored[3], stored[2], *stored[5:]] if appended
                 else [stored[0], first, *stored[2:]])
-        assert engine._message_replay_identity(view[1]) == engine._message_replay_identity(stored[1])
+        own = quoted and appended  # the marker with text behind it is a message of its own
+        assert (engine._message_replay_identity(view[1]) == engine._message_replay_identity(stored[1])) is not own
+        assert (engine._get_store_id_map_for_messages(view).get(id(view[1])) == 2) is not own
         prep = _prepare(engine, monkeypatch, 2)
         matches = _observe_matches(engine, monkeypatch)
         published = _observe_publications(engine, monkeypatch)
@@ -537,7 +549,7 @@ def test_placeholder_builders_and_legacy_literals_are_marker_only(whitespace):
 @pytest.mark.parametrize("extra_part", [None, {"type": "text", "text": "Keep this instruction."},
                                        {"type": "image_url", "image_url": {"url": "https://example.test/a.png"}}],
                          ids=["marker-only", "extra-text", "extra-image"])
-def test_prepared_structured_payload_marker(tmp_path, monkeypatch, uid_mode, extra_part):
+def test_prepared_structured_payload_marker(tmp_path, monkeypatch, uid_mode, extra_part, quoted):
     _home(tmp_path)
     stored = [_message(i) for i in range(9)]
     if uid_mode is None:
@@ -551,13 +563,14 @@ def test_prepared_structured_payload_marker(tmp_path, monkeypatch, uid_mode, ext
         if extra_part is not None:
             parts.append(extra_part)
         host_row = dict(stored[1], content=parts)
-        assert engine._message_replay_identity(host_row) == engine._message_replay_identity(stored[1])
+        own = quoted and extra_part is not None
+        assert (engine._message_replay_identity(host_row) == engine._message_replay_identity(stored[1])) is not own
         prep = _prepare(engine, monkeypatch, 2)
         matches = _observe_matches(engine, monkeypatch)
         published = _observe_publications(engine, monkeypatch)
         engine.compress([stored[0], host_row, *stored[2:]], current_tokens=PROMPT)
         print("structured marker:", matches, published, prep.counters)
-        assert matches[0][0][:2] == (1, 2), matches
+        assert matches[0][0][:2] == ((1, None) if own else (1, 2)), matches
         if extra_part is None:
             assert prep.counters["promoted"] == 1, (matches, published)
             assert published[0] == ((1, 2), {})
@@ -678,7 +691,7 @@ def test_our_own_summary_with_a_marker_in_front_of_a_message(tmp_path, monkeypat
 @pytest.mark.parametrize("inside", [True, False], ids=["question-inside", "question-outside"])
 @pytest.mark.parametrize("shown", [True, False], ids=["paste-shown", "paste-gone"])
 @pytest.mark.parametrize("stamp", ["question", "paste", "none"])
-def test_our_summary_quotes_the_marker_of_a_paste_in_front_of_a_question(tmp_path, monkeypatch, ids, inside, shown, stamp):
+def test_our_summary_quotes_the_marker_of_a_paste_in_front_of_a_question(tmp_path, monkeypatch, ids, inside, shown, stamp, quoted):
     """The replay identity puts the paste, a source of the piece, in place of our summary and the question behind it. The
     piece has not read the question, so it may not take it out of the list."""
     monkeypatch.setenv("LCM_HOST_MESSAGE_UID", ids)
@@ -701,14 +714,14 @@ def test_our_summary_quotes_the_marker_of_a_paste_in_front_of_a_question(tmp_pat
         joined = dict(question, content=f"{head}\n\n{question['content']}")
         if stamp != "question":
             joined["timestamp"] = stored[2]["timestamp"] if stamp == "paste" else None
-        assert engine._message_replay_identity(joined, strip_carrier=False)[1] == stored[2]["content"]
+        assert (engine._message_replay_identity(joined, strip_carrier=False)[1] == stored[2]["content"]) is not quoted
         assert engine._generated_context_carrier_remainder(joined) == question["content"]
         view = [joined, *(row for row in stored[2:] if row is not question and (shown or row is not stored[2]))]
         prep = _prepare(engine, monkeypatch, 4)
         published = _observe_publications(engine, monkeypatch)
         mapped = engine._get_store_id_map_for_messages(view)
         output = engine.compress(view, current_tokens=PROMPT)
-        assert (mapped.get(id(joined)) == 3) is not shown  # the wrong row, where the paste itself is not in the list
+        assert (mapped.get(id(joined)) == 3) is not (shown or quoted)  # the wrong row, where the paste itself is not in the list
         assert prep.counters["promoted"] == 0, (mapped.get(id(joined)), published)
         assert not any(sources == (3, 4) for sources, _copies in published), published
         read = {store_id for sources, copies in published for store_id in (*sources, *copies)}
@@ -718,7 +731,7 @@ def test_our_summary_quotes_the_marker_of_a_paste_in_front_of_a_question(tmp_pat
 @pytest.mark.parametrize("ids", ["off", "shadow", "on"])
 @pytest.mark.parametrize("held, used", [("quoted", False), ("alone behind a blank", False), ("another role's", False), ("alone", True)],
                          ids=["quoted", "behind-a-blank", "of-another-role", "alone"])
-def test_a_paste_behind_our_summary_and_a_stored_row_that_names_its_file(tmp_path, monkeypatch, ids, held, used):
+def test_a_paste_behind_our_summary_and_a_stored_row_that_names_its_file(tmp_path, monkeypatch, ids, held, used, quoted):
     """The list shows the pasted text; the mapped row holds the marker of its file. The leaf's worker read the paste only
     where the marker is the whole row, and of a file of the same role. Everywhere else it read a few words about it."""
     monkeypatch.setenv("LCM_HOST_MESSAGE_UID", ids)
@@ -749,13 +762,14 @@ def test_a_paste_behind_our_summary_and_a_stored_row_that_names_its_file(tmp_pat
         published = _observe_publications(engine, monkeypatch)
         mapped = engine._get_store_id_map_for_messages(view)
         output = engine.compress(view, current_tokens=PROMPT)
-        assert mapped.get(id(joined)) == (7 if ids == "on" and not used else 3)  # Hermes' id finds the paste's own row
+        # The file's text found a row, with Hermes' id the paste's own. Read as itself, the joined message has none.
+        assert mapped.get(id(joined)) == (3 if used else None if quoted else 7 if ids == "on" else 3)
         assert prep.counters["promoted"] == used, published
         assert used or any("lock the shed" in text for text in [*prompts, *(str(row["content"]) for row in output)]), published
 
 
 @pytest.mark.parametrize("shape", ["split-before-ref", "bare-string-list", "output-text-extra-field"])
-def test_prepared_structured_payload_marker_replay_shapes(tmp_path, monkeypatch, uid_mode, shape):
+def test_prepared_structured_payload_marker_replay_shapes(tmp_path, monkeypatch, uid_mode, shape, quoted):
     _home(tmp_path)
     stored = [_message(i, 1_200 if i == 4 else 100) for i in range(9)]
     if uid_mode is None:
@@ -775,12 +789,13 @@ def test_prepared_structured_payload_marker_replay_shapes(tmp_path, monkeypatch,
         host_row = dict(stored[1], content=content)
         view = ([stored[0], host_row, *stored[2:]] if shape == "bare-string-list"
                 else [stored[0], host_row, stored[3], stored[2], *stored[5:]])
-        assert engine._message_replay_identity(host_row) == engine._message_replay_identity(stored[1])
+        own = quoted and shape != "bare-string-list"
+        assert (engine._message_replay_identity(host_row) == engine._message_replay_identity(stored[1])) is not own
         prep = _prepare(engine, monkeypatch, 2)
         matches = _observe_matches(engine, monkeypatch)
         published = _observe_publications(engine, monkeypatch)
         output = engine.compress(view, current_tokens=PROMPT)
-        assert matches[0][0][:2] == (1, 2), matches
+        assert matches[0][0][:2] == ((1, None) if own else (1, 2)), matches
         retained = any(appended in (normalize_content_value(row["content"]) or "") for row in output)
         # Compare structured output and committed rows using the same serialized content.
         normalized_output = [dict(row, content=normalize_content_value(row["content"])) for row in output]
@@ -820,7 +835,7 @@ def _observe_retained_escape_guard(engine, monkeypatch):
     return seen
 
 
-def test_prepared_payload_marker_cannot_use_retained_escape(tmp_path, monkeypatch):
+def test_prepared_payload_marker_cannot_use_retained_escape(tmp_path, monkeypatch, quoted):
     _home(tmp_path)
     stored = [_message(i) for i in range(9)]
     with _session(tmp_path, large_output_externalization_enabled=True,
@@ -834,7 +849,7 @@ def test_prepared_payload_marker_cannot_use_retained_escape(tmp_path, monkeypatc
         engine._record_retained_escape([(2, "user", "shown")])
         marker = _payload_marker(engine, stored[1])
         merged = {"role": "user", "content": marker + "\n\n" + stored[4]["content"]}
-        assert engine._retained_escape_covered_view(merged)
+        assert bool(engine._retained_escape_covered_view(merged)) is not quoted
         prep = _prepare(engine, monkeypatch, 4)
         matches = _observe_matches(engine, monkeypatch)
         escape_checks = _observe_retained_escape_guard(engine, monkeypatch)
@@ -848,8 +863,10 @@ def test_prepared_payload_marker_cannot_use_retained_escape(tmp_path, monkeypatc
         assert escape_checks[0] == ((3, 4), (), False)
 
 
-def test_prepared_leaf_over_retained_escape_rows(tmp_path, monkeypatch, caplog):
+@pytest.mark.parametrize("host_ids", [False, True], ids=["host-without-ids", "host-with-ids"])
+def test_prepared_leaf_over_retained_escape_rows(tmp_path, monkeypatch, caplog, host_ids):
     _home(tmp_path)
+    monkeypatch.setattr(host_uid_emit, "_host_uid_capability", host_ids)
     monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "on")
     seed, history, prompts, backlog, _ = _barrier_view(twins=True)
     replay = deepcopy(history)
@@ -887,12 +904,24 @@ def test_prepared_leaf_over_retained_escape_rows(tmp_path, monkeypatch, caplog):
         narration, call = history[-3:-1]
         emission = "\n".join(row["content"].strip() for row in (narration, call))
         print("retained escape:", frontier, len(escaped), matches[0][1:], escape_checks, published[-1])
-        assert escape_checks == [(tuple(range(39, 63)), ((emission, False),), False)]
-        assert matches[0][1:] == ([(26, None)], None)
-        assert prep.counters["promoted"] == 0
-        assert prep.counters["rejected_host_unit_split"] == 1
-        assert published[-1] == (tuple(range(39, 62)), {})
-        assert len(second) == 24
+        if host_ids:  # Hermes' ids lead every row to its own stored row: the leaf holds them all and is used
+            assert {check for check in escape_checks} == {(tuple(range(39, 63)), (), True)}
+            assert matches[0][1:] == ([(24, (list(range(39, 63)), list(range(39, 63))))], 24)
+            assert prep.counters["promoted"] == 1 and prep.counters["rejected_host_unit_split"] == 0
+            assert published[-2:] == [(tuple(range(39, 63)), {}), (tuple(range(63, 83)), {})]
+            assert len(second) == 3
+        else:
+            assert escape_checks == [(tuple(range(39, 63)), ((emission, False),), False)]
+            assert matches[0][1:] == ([(26, None)], None)
+            assert prep.counters["promoted"] == 0
+            assert prep.counters["rejected_host_unit_split"] == 1
+            assert published[-1] == (tuple(range(39, 62)), {})
+            assert len(second) == 24
+        # In both: every row is in the list or under a summary, itself or as the copy of one that is.
+        held = {store_id for sources, copies in published for store_id in (*sources, *copies)}
+        shown = "\n".join(str(row["content"]) for row in second)
+        rows = engine._store.get_session_messages(engine._session_id, limit=999)
+        assert not [row["store_id"] for row in rows if row["store_id"] not in held and str(row["content"]).strip() not in shown]
 
 
 @pytest.mark.parametrize("shape", ["unmapped", "inside", "partly-inside", "outside"])

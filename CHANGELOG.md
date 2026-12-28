@@ -10,7 +10,8 @@ including the `v1.0.0-beta.*` prereleases, have none. GitHub Releases are publis
 
 A minor release, cut from main on `release/v0.35.0`. It needs Hermes 1.0.3 or newer, as v0.34.2 does; the rollback target is
 v0.34.2. No table and no column is new. Changed at the defaults: the order of `lcm_recall`'s hits, vectors after each turn with
-the local embedding model, day, week and month summaries from first-level summaries in new stores, and read-only `/lcm` commands.
+the local embedding model, day, week and month summaries from first-level summaries in new stores, read-only `/lcm` commands,
+which chats `lcm_recall` prefers, and how much of large tool results a summary reads.
 
 ### Finding and remembering
 
@@ -158,6 +159,20 @@ the local embedding model, day, week and month summaries from first-level summar
 - New: while automatic embedding passes hold chunks after a rejected request, `/lcm status` (`embedding_held_chunks`)
   and `lcm_status` (`embeddings.held_chunks`) say how many, when the first is tried again, and which manual command
   skips the wait. With nothing held, the output is unchanged (#3764).
+- Changed: `lcm_recall` no longer prefers the chat you closed last. Its ranking bonus goes to the running chat, also under the ids it had before a compaction, and to its subagents (#3996). The memory block that is off by default (`LCM_PROACTIVE_RECALL_ENABLED`) uses the same bonus, so a weak hit from the last chat can fall under its limit.
+- Fix: while the index for the search by meaning is being built, a locked database no longer holds a `lcm_recall` question up for as long as five seconds, a search by meaning whose weight is 0 no longer has a quarter of the page reserved for it, and after a vector was deleted the finished part of the index counts again only once an indexing pass has checked it anew. A summary with a very long run of blanks behind a `<` no longer costs seconds.
+- Fix: `lcm_evidence_pack`, `lcm_compile_evidence` and `lcm_compute` no longer take LCM-X's own summary in front of a
+  stored message for the person's words. A quote from it is refused with a reason, and nothing is calculated from it.
+  This also holds for references from `lcm_recall`, for those an agent still has from an older version, and for the stub of
+  a large message stored as a file. A message that is only a summary, or a proven copy, is reported as missing.
+- Fix: `lcm_compile_evidence` with `mode="auto"` counts something once if its message is stored a second time behind such
+  a summary. Before, it gave no number.
+- Fix: `lcm_retrieve` (off by default) now finds the person's words behind such a summary. Before, it took no evidence
+  from such a message when it was opened without an offset, or when the summary was longer than 2,400 characters.
+- Fix: `lcm_recall` can quote LCM-X's own summary that stands in front of a person's words in a stored message. If it
+  knows the place, the `lcm_expand` call it suggests shows that text again; otherwise the message opens at the person's
+  words. The new key `summary_in_front` says where these begin and how to see the summary. The `exact_ref` of
+  `lcm_expand` covers the person's words only.
 
 ### Compaction
 
@@ -261,6 +276,42 @@ the local embedding model, day, week and month summaries from first-level summar
   stored message for it and give up. Compaction then paused for ten minutes, the list grew, and in the end old turns were cut
   out of the agent's view. The pass now goes past the block, after the same checks as before: every summary in it is LCM's
   own, none stands there twice, and nothing in it is newer than what is already summarised.
+- Fix: a summary made during a compaction that covered more than about 13 large tool results knew only the tool, the size
+  and the file name of the oldest ones. Now they share the same room, and in our tests up to 60 were read with their start
+  and their end, only shorter. With many more, or in mixed scripts, the oldest can still be left out (#4000).
+- Fix: when several summaries are merged into one, the request to the model now says how many there are and asks for every one of them. Before,
+  some merged summaries told only the first and the agent didn't know that there was more. Merged summaries get somewhat longer. Prompt version
+  `2` keeps its own words, and summaries that already exist stay as they are (#3982).
+- Fix: a chat goes on compacting after a compaction was stopped or cut off, also when its summaries cover a message that LCM
+  had stored late (Refs #1162). The list and the store then hold the same messages in a different order, and the next
+  compaction didn't recognise them: it stopped, or summarised everything again.
+  With `LCM_HOST_MESSAGE_UID=on` nothing changes.
+- Fix: a chat no longer pays twice for summaries it already has when a message was stored late (Refs #1162). When a
+  compaction was stopped or cut off after its summaries were stored, the next one finds them and takes the summarised
+  messages out of the list. One message that LCM had stored after later ones kept it from finding them, and the whole run was
+  summarised again. The late message now stays in the list, and the others go.
+  With `LCM_HOST_MESSAGE_UID=on` nothing changes.
+- Fix: a chat with a message that LCM had stored late goes on compacting when Hermes gives it a new session after a
+  compaction (Refs #1162). The late message hid the messages behind it from the new session. Its next summary then covered
+  only the late one, and compaction stood still from there on.
+  With `LCM_HOST_MESSAGE_UID=on` nothing changes.
+- Fix: a chat with large messages or pictures goes on compacting when Hermes puts the last reply back into the list (Refs
+  #1162). Hermes keeps the reply it has just delivered in view after a compaction, though a summary already covers it. When a
+  large message stood behind it, the next compaction found nothing to summarise and gave up, again and again, until old turns
+  were cut out of the agent's view. The reply now leaves the list when the summaries in front of it cover it.
+- Fix: after a long run of tool calls, compaction could hand Hermes an empty chat or just the latest question.
+  Without a replacement summary, LCM-X restores the task-list heading. Large tool results may appear as references.
+  If no cap cuts the front of the chat, opening replies and tool rows stay. Those from an ignored question
+  leave only if other rows remain. If an assembly or recovery cap cuts the front, LCM-X still removes
+  any replies and tool rows left at the start of the chat.
+  A question attached to a preserved task list can still disappear from the active chat after a successful summary.
+- Changed: when a summary fails and the chat is over its limit, LCM-X first shows old tool outputs of more than 2,000 tokens
+  as references that the agent can open with `lcm_expand`, and only then lets whole turns leave the list. Before, it did so
+  only when one of its summaries stood alone at the front; in every other chat turns left while old outputs stayed in full.
+  Chats without large tool outputs, or with `LCM_LARGE_OUTPUT_ACTIVE_REPLAY_STUBBING_ENABLED=false`, work as before.
+- Fix: a tool result stays with its call when the summarised part of a chat ends between the two (Refs #3802). After a
+  compaction that was stopped or cut off, the next one took the call out of the list. Hermes then dropped the result, though
+  no summary had read it. Now the call and all its results stay until a summary covers them.
 
 ### Days, weeks and months
 
@@ -339,6 +390,10 @@ the local embedding model, day, week and month summaries from first-level summar
 - Fix: In a store that counts in your own days, a plain date in a search across several stores means the same hours in all of them: those of your own time zone (#3692). Before, a store with other settings refused the date or searched other hours.
 - New: In a store that counts in your own days, the agent's instructions have one more sentence: for a question about a day
   or a stretch of time, call `lcm_recent` first (#3280).
+- Fix: a finished month or week can have too many active days to show beside its stored text, at the default limit a
+  month with ten or more. `lcm_recent` then answers with that text alone, and now it also names the three newest
+  messages that no summary holds yet, counts all of them and gives calls to load the rest from up to four sessions.
+  Before, it didn't say that anything was missing.
 
 ### Storing
 
@@ -353,6 +408,42 @@ the local embedding model, day, week and month summaries from first-level summar
   happened after a stopped or crashed turn, once Hermes had built the agent anew: with an older, large result that a compaction had
   replaced by a pointer to a file, and with a stopped tool whose result Hermes shows as `[Orphan recovery: …]`. Hermes keeps the
   message's id in both cases, and LCM-X now uses it. The copies could also keep later compactions from putting a stored summary to use (#3073).
+- Fix: a message with a picture or sound was stored a second time when Hermes gave it back as text. It is now stored once,
+  and background summaries that cover it are used instead of thrown away. A picture or sound whose path Hermes does not write into the message (a picture from an
+  editor over ACP or from a terminal chat on a gateway's agent, a sound through the API) is stored as before (#2989, #3907).
+- Fix: messages that quote one of LCM-X's own file marks are told apart again. LCM-X read such a
+  message as the file itself, so different messages with the same quote counted as one, and after a restart or a session
+  split some of them could leave the chat without a summary; the stored rows were never deleted. Only a mark that stands
+  alone is read as its file now (#2989, #3907).
+- Fixed: while the summary model did not answer, LCM-X only shortened the list, with one of your messages behind its
+  own summary in the same row. After a restart, or a pause that made Hermes start a new engine, that row was stored as
+  if you had written it, one more after every such cut (#1286). When the summaries were long (above 100,000 characters
+  or from 25,000 tokens on, more in a window above 250,000 tokens), the row was also moved to a file, and the agent saw
+  a reference where its summaries had stood until a compaction worked again. LCM-X now knows the row when each message
+  behind its summary is stored already, word for word under its own id; blanks that Hermes cut off the end of a message
+  make no difference. The request that LCM-X puts in front of its summary no longer hides the summary either, if that
+  request is one stored message that a summary covers. In every other case the row is stored as before: with a message
+  that was edited, with `LCM_HOST_MESSAGE_UID=off`, and with Hermes' setting `compression.in_place: false`, where the
+  message belongs to the session before.
+- Fix: with Hermes' message timestamps on (`gateway.message_timestamps`), LCM stored its own summary block as a user
+  message, and the next compaction summarized that block as if the person had written it. It also stored each new
+  message twice, once with its send time and once without. The block now stays LCM's own, and a message is one row with
+  its time or without it. A time that a person typed or quoted stays part of the message. Rows and summaries that were
+  already stored this way are not repaired (#3774).
+- Fix: once this version compacts a chat in its own unshared `<home>/lcm.db`, moving or copying Hermes' home folder
+  no longer stores the chat's open messages a second time on the first turn (#3925). Reaching the same home directory
+  through a link or alias works immediately too. Chats compacted only by an earlier version behave as before until
+  their next compaction here, and two distinct homes sharing one database still refuse each other's proofs.
+- Fix: three edge shapes of a message delivered during a turn (`hermes send`) no longer drop the delivery or store
+  the surrounding exchange again (#3927): a reply beside the delivery that quotes `CONTEXT SUMMARY`, a later delivery
+  arriving after deliveries on both sides of a stored reply before the user writes again, and a stamped delivery
+  directly before a plain reply on a host that keeps message timestamps. Known limitation (unchanged from `main`,
+  lossless): when deliveries land on both sides of a stored reply before the first ingest, that initial joined row
+  still stores the middle reply text alongside the two deliveries; later deliveries on the same row then store only
+  the new text.
+- Fix: after an update, LCM-X now stores the instruction Hermes joins to the file reference for a long paste when the
+  previous turn failed. Before, it could mistake the reference and the new words together for the original paste.
+  With `gateway.message_timestamps` on, that can still happen.
 
 ### Commands, install and tests
 
@@ -367,6 +458,10 @@ the local embedding model, day, week and month summaries from first-level summar
   counting. That holds for `/lcm doctor`, the agent's `lcm_doctor` and the daily check in the background, which kept its
   false finding in the store until its next good check (#3941).
 - New: Windows installer `scripts/install.ps1` (PowerShell 7.2+), a workalike of `install.sh`: the same preflight, refusals, canonical-profile rules, activation and migration output, and host step (with the Hermes CLI on `PATH`: `plugins enable hermes-lcm-x`, then the local-embeddings companion pinned to the checkout's commit). The Hermes home is resolved the way Hermes does (`HERMES_HOME`, else `%LOCALAPPDATA%\hermes`), links use symbolic links with directory-junction fallback, nothing is deleted, and the printed commands use PowerShell syntax. The parity tests run both installers against a logging `hermes` stub and never reach a real Hermes CLI.
+- Fix: in Hermes' terminal and desktop app, `/lcm doctor` and `/lcm status` now say how to unlock the other `/lcm`
+  commands when their advice names a locked one.
+- Test: after a restart, compaction keeps working when replies come back without a time and their message ids are
+  missing or switched off. The test includes large tool results that quote a file mark (#1674, #3761).
 
 ### Behind a setting, not finished
 
@@ -398,6 +493,27 @@ These changes do nothing unless you set the setting they name. They are not fini
   what was dropped (#3439).
 - Changed: with background preparation on, a restart no longer loses the summaries that are ready. They lie in a small file
   beside the database, are checked at the next start, and what no longer fits is prepared again (#3439).
+- Changed: with merge preparation and a depth target, background preparation starts as soon as one whole leaf lies above
+  the target, if that is earlier than before. A chat far below its threshold leaves half of the background calls to
+  chats that are in use (#3439).
+- Fix: a turn in another chat, or the end of another chat's agent, no longer ends the preparation of a chat. It goes on
+  where it stopped (#3439).
+- Changed: with background preparation, merge preparation and a depth target, a typed `/compress` without a topic uses
+  the summaries that are ready, also below the threshold. Below the usual low line it asks the model only if they cover
+  less than its one call would, and below the threshold for at most one merge, once the summaries take more than twice
+  their target. So more small summaries can stay in the prompt than before (#3439).
+- Fix: with background summaries on, a summary that covered more than about 12 large tool results in a row knew only the
+  tool, the size and the file name of the oldest ones. It now reads the start and the end of each, in all chats we
+  played with up to 100 of them at the default size; such a summary covers fewer messages instead. With very small chunks
+  or many calls in one message some can still be missing (#3997).
+- Fix: with background summaries on, a tool result that arrived only after your next message could make the next
+  compaction throw every prepared summary away, and you waited. They now usually end elsewhere and are used (#3997).
+- Fix: a message sent into a chat with `hermes send`, or a question that got no answer, no longer makes most of the
+  summaries prepared in the background useless. Hermes joins such a message with the one beside it, LCM-X stores them one by
+  one, and the compaction refused every prepared summary over that place and wrote it again while you waited. It now accepts
+  a joined message when all its parts are stored word for word and summarised. A prepared piece also ends in front of
+  such messages where it can. Without Hermes' message ids (`LCM_HOST_MESSAGE_UID=off`) only the place where a piece ends
+  changes. After `/undo` prepared summaries are still refused.
 
 ## v0.34.2 (long chats: a compaction no longer reads the whole chat again and again)
 
