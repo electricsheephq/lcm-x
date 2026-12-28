@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .externalize import (
+    _read_payload,
     extract_externalized_ref,
     get_large_output_storage_dir,
     is_externalized_placeholder,
@@ -56,9 +57,7 @@ def _marker_payload_metadata(original, config, home):
     if not ref or Path(ref).name != ref:
         return None
     try:
-        payload = json.loads((get_large_output_storage_dir(config, hermes_home=home, create=False) / ref).read_text(
-            encoding="utf-8"))
-        return payload if isinstance(payload, dict) else None
+        return _read_payload(get_large_output_storage_dir(config, hermes_home=home, create=False) / ref)
     except (OSError, ValueError):
         return None
 
