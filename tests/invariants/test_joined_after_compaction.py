@@ -79,8 +79,6 @@ def test_saved_picture_behind_a_summary_is_not_a_new_question(tmp_path, monkeypa
         engine.ingest(cut)
         assert [r["content"] for r in _rows(engine)[:len(before)]] == [r["content"] for r in before]
         added = _rows(engine)[len(before):]
-        if [(r["role"], r["content"]) for r in added] == [("user", block + "\n\n" + saved)]:
-            pytest.xfail("#4013, the same on v0.34.2 and rc1: the saved picture and summary are stored as a question")
         assert added == []
 
 
@@ -118,3 +116,47 @@ def test_instruction_behind_an_old_file_reference_survives_restart(tmp_path, mon
             assert [r["content"] for r in _rows(engine)[:len(before)]] == [r["content"] for r in before]
             added = _rows(engine)[len(before):]
             assert [(r["role"], r["content"].endswith("Cancel the booking")) for r in added] == [("user", True)]
+
+
+@pytest.mark.parametrize("mode", ["shadow", "on", "off"])
+@pytest.mark.parametrize("times", [False, True])
+def test_new_words_behind_summary_and_saved_picture_still_ingest(tmp_path, monkeypatch, mode, times):
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+    stamps, clock = ModuleType("gateway.message_timestamps"), ModuleType("hermes_time")
+
+    def formatted(at, tz=timezone.utc):
+        return f"[{datetime.fromtimestamp(at, tz):%a %Y-%m-%d %H:%M:%S %Z}]"
+
+    stamps.format_message_timestamp = formatted
+    clock.get_timezone = lambda: timezone.utc
+    monkeypatch.setitem(sys.modules, stamps.__name__, stamps)
+    monkeypatch.setitem(sys.modules, clock.__name__, clock)
+    monkeypatch.setattr(message_content, "_host_time", None, raising=False)
+
+    caption = "look\n\n[Image attached at: /m/1.png]"
+    parts = [{"type": "text", "text": caption},
+             {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "1" * 30_000}}]
+    rows = [row(1, "hello"), row(2, "hi", "assistant"), row(3, parts), row(4, "two cats", "assistant"),
+            row(5, "what else?"), row(6, "a dog", "assistant")]
+    with opened(tmp_path) as engine:
+        engine.ingest(deepcopy(rows))
+        _stage(engine, 0, [1, 2])
+        before = _rows(engine)
+        block = engine._render_summary_part(engine._dag.get_node(1))
+        saved = caption + "\n[screenshot]"
+        view = [{"role": "user", "content": block + "\n\nhello"}, rows[1], row(3, saved), *rows[3:]]
+        cut, *_ = engine._survival_cut(view, 1, 1000, True, "emergency", {}, whole_turns=True)
+        cut[0]["content"] = cut[0]["content"] + "\n\nWait, check the second cat"
+        cut[0].setdefault("message_uid", "new-head")
+        cut[0]["timestamp"] = 1_790_000_100.0
+    if times:
+        for message in cut:
+            if message["role"] == "user":
+                message["content"] = stamps.format_message_timestamp(message["timestamp"]) + " " + message["content"]
+    with opened(tmp_path) as engine:
+        engine.ingest(cut)
+        assert [r["content"] for r in _rows(engine)[:len(before)]] == [r["content"] for r in before]
+        added = _rows(engine)[len(before):]
+        assert len(added) == 1
+        assert added[0]["role"] == "user"
+        assert "Wait, check the second cat" in added[0]["content"]

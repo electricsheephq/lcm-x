@@ -578,6 +578,10 @@ class IdentityAnchorMixin:
                 self._capture_merged_user_head(identity_messages[idx], by_stamp[stamps[idx]], consumed)
                 self._identity_anchor_user_row(idx, identity, stamps[idx], by_stamp, consumed, matched, plan, view_count,
                                                shown)
+                if idx not in plan["replayed"]:
+                    group = self._identity_anchor_carrier_group(identity_messages[idx], consumed)
+                    if group is not None:
+                        self._identity_anchor_take(idx, group, consumed, matched, plan)
             elif idx not in stamps and idx not in plan["replayed"]:  # D-D plan (ii): H1 merged LCM's carrier
                 group = self._identity_anchor_carrier_group(identity_messages[idx], consumed)
                 group = group if group is not None else emitted_carrier(idx)  # #1000: a survival fit's carrier
@@ -1800,12 +1804,20 @@ class IdentityAnchorMixin:
     def _identity_anchor_carrier_group(self, message, consumed) -> Optional[list]:
         """D-D plan (ii): H1 merged LCM's DAG-verified carrier (R8) with user rows: the remainder's one exact
         R2 decomposition into the stored user run right after the carrier's coverage end, else None (bytes)."""
-        if (message.get("role") != "user" or message.get("tool_calls")
-                or self._generated_context_carrier_remainder(message) is None):
+        if message.get("role") != "user" or message.get("tool_calls"):
             return None
-        rest = self._message_replay_identity(message)[1]  # the carrier stripped (DAG-verified, #483)
-        parts = self._verified_lcm_summary_prefix(normalize_content_value(message.get("content")) or "")[1]
-        covered = self._dag.coverage_end(parts) if parts and "\n\n" in rest else None
+        from .reconcile import _clock
+
+        raw = normalize_content_value(message.get("content")) or ""
+        unmarked = _without_send_time(raw, _clock(message))
+        probe = message if unmarked == raw else {**message, "content": unmarked}
+        raw_rest = self._generated_context_carrier_remainder(probe)
+        if raw_rest is None:
+            return None
+        rest = self._message_replay_identity(probe)[1]  # the carrier stripped (DAG-verified, #483)
+        parts = self._verified_lcm_summary_prefix(unmarked)[1]
+        has_media_mark = bool(_MEDIA_MARK_RE.search(rest))
+        covered = self._dag.coverage_end(parts) if parts and ("\n\n" in rest or has_media_mark) else None
         if not covered:
             return None
         rows = sorted((row for session in [str(self._session_id), *self._identity_anchor_chain()]
@@ -1817,9 +1829,23 @@ class IdentityAnchorMixin:
                 break
             run.append(row)
         self._load_host_rewrite_overrides(run)
-        forms = [{form[1] for form in self._stored_row_forms(row)} for row in run]
+        joined = bool(message.get("_merged_turn_prefix"))
+        forms = []
+        for row in run:
+            stored_forms = self._stored_row_forms(row)
+            row_forms = {form[1] for form in stored_forms}
+            for stored in stored_forms:
+                for media_form in _host_media_forms(stored[1], row.get("observed_at")):
+                    for text in (media_form, _host_media_cut(media_form)):
+                        if isinstance(text, str) and _host_media_uncut(text, raw_rest, joined):
+                            row_forms.add(
+                                self._message_replay_identity({"role": "user", "content": text}, strip_carrier=False)[1]
+                            )
+            forms.append(row_forms)
         found = _decompositions(rest, set().union(*forms), partial=False) if run else None
         full = [parts for parts, remainder in found or () if not remainder]
+        if run and rest in forms[0] and [rest] not in full:
+            full.append([rest])
         if len(full) != 1 or len(full[0]) > len(run) or any(text not in forms[i] for i, text in enumerate(full[0])):
             return None
         return run[:len(full[0])]
