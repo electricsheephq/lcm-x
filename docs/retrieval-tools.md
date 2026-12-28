@@ -972,10 +972,14 @@ Outside the computer a session counts only if all of this is certain:
   so a turn that was stopped, failed or ran for an hour costs nothing. A session that a compaction or `/branch` made from
   another one takes over what is noted for that one. LCM-X also records when a session is held in another conversation or
   came with messages it doesn't have, as with an old, imported or moved chat.
-- Opening a messenger session in the dashboard or `hermes serve` marks it as from elsewhere, even if you only read it.
-  From then on, `lcm_recent` leaves out the whole session after `/new`. Sessions before it still count if they qualify, and
-  each session started with `/new` is judged on its own. If the opening note can't be written, LCM-X also checks for a
-  local platform on the stored messages. The next agent in the same process retries a failed note.
+- **The dashboard and `hermes serve`.** By default (`dashboard.sessions: gateway`) Hermes runs their chats in the gateway.
+  What you type there into the messenger's running session then counts as said here, as Hermes itself treats it; the
+  messenger gets the answer, but not your message. Reading a session there changes nothing, and an older one that goes on
+  there is left out.
+  Where the dashboard runs chats itself (`dashboard.sessions: legacy`, agents that Hermes Cloud hosts, an old Desktop's own
+  backend), opening a messenger's session marks it as from elsewhere, even if you only read it. From then on `lcm_recent`
+  leaves out the whole session after `/new`; the sessions before and after it are judged on their own. If that mark can't be
+  written, LCM-X also checks the stored messages for a local platform, and the next agent in the same process tries again.
 - Every message LCM-X stored of it was said in this conversation.
 - LCM-X has no record that messages in it were taken over from another conversation.
 

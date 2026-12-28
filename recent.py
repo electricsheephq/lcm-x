@@ -2027,9 +2027,9 @@ def _said_here(conn, engine):
                 "SELECT 1 FROM json_each(?) CROSS JOIN messages ON session_id = json_each.value WHERE ifnull(ingested_at, timestamp) < "
                 "(SELECT json_extract(value, '$') FROM metadata WHERE key = ?) LIMIT 1",
                 (json.dumps(_snapshot_raw_sessions(conn, [session], engine)[0]), SESSION_BEGAN_SINCE_KEY)).fetchone())
+            return bool(began == key or old) and not moved and not elsewhere and not held_locally(session)
         except Exception:  # The time is over, or the store can't be read.
             return False
-        return bool(began == key or old) and not moved and not elsewhere and not held_locally(session)
 
     return said_here
 

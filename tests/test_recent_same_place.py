@@ -819,6 +819,54 @@ def busy_store(monkeypatch):
     return busy
 
 
+def test_a_compaction_after_a_failed_note_checks_the_part_before_it(tmp_path, busy_store):
+    """The dashboard's words stand in the part before the compaction; the new part has only the messenger's rows."""
+    chats = Chats(tmp_path, temporal_rollups_enabled=False)
+    _begin(chats, HERE, "own")
+    begun = [_user("begun in here", 9000), _agent("good", 8990)]
+    chats.engine.ingest(begun)
+    busy_store.append(True)
+    desktop = Chats(tmp_path, temporal_rollups_enabled=False)
+    _bind(desktop, "own", platform="desktop")
+    desktop.engine.ingest([*begun, _user("PRIVATE one", 3600), _agent("PRIVATE answer", 3590)])
+    busy_store.clear()
+    engine._UNWRITTEN_BEGINNINGS.clear()  # What waits is in the dashboard's process; the gateway is another one.
+    assert _began(chats) == {"own": GROUP}
+    _bind(chats, "own", **HERE)
+    _hermes(chats, "child", parent="own", model_config=None)
+    _bind(chats, "child", **HERE, boundary_reason="compression", old_session_id="own")
+    chats.engine.ingest([_user("an account of PRIVATE one", 100), _agent("ok", 99)])
+    _after_new(chats, HERE, "PRIVATE")
+
+
+def test_words_typed_in_a_dashboard_that_the_gateway_runs_count_as_said_here(chats):
+    """`dashboard.sessions: gateway`, Hermes' default: the turn runs on the messenger's own route, so nothing tells it apart."""
+    _begin(chats, HERE, "own")
+    begun = [_user("begun in here", 9000), _agent("good", 8990)]
+    chats.engine.ingest(begun)
+    _bind(chats, "own", **HERE)
+    chats.engine.ingest([*begun, _user("typed in the dashboard", 3600), _agent("fine", 3590)])
+    _after_new(chats, HERE, "typed in the dashboard", shown=True)
+
+
+def test_the_time_ends_while_the_rows_are_checked(chats, monkeypatch):
+    _begin(chats, HERE, "own")
+    chats.say("own", "ownword", **HERE)
+    chats.engine.on_session_end("own", [])
+    _begin(chats, HERE, "new")
+    chats.say("new", "b", at=NOON + timedelta(hours=1), **HERE)
+    execute, over = recent._RecentDayQueries.execute, []
+    monkeypatch.setattr(recent, "monotonic", lambda: 1e9 if over else 0.0)
+
+    def until_the_rows(self, sql, values=()):
+        if "json_each(?) platform" in sql:
+            over.append(True)
+        return execute(self, sql, values)
+    monkeypatch.setattr(recent._RecentDayQueries, "execute", until_the_rows)
+    answer = chats.ask()
+    assert over and "read_error" not in (answer.get("incomplete_reasons") or [])
+
+
 @pytest.mark.parametrize("ended", [False, True])
 @pytest.mark.parametrize("own", [True, False])
 def test_a_note_that_could_not_be_written_is_never_taken_for_an_old_session(tmp_path, busy_store, own, ended):
