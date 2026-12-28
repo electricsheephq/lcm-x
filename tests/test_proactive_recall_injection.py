@@ -342,6 +342,38 @@ def test_block_respects_token_budget(tmp_path, provider):
     assert engine._proactive_recall_injected_count == 1
 
 
+@pytest.mark.parametrize("position", [0, 1, 2])
+def test_oversized_hit_is_skipped_not_the_rest(tmp_path, monkeypatch, provider, position):
+    import json
+    from hermes_lcm.tokens import count_message_tokens
+
+    engine = _make_engine(tmp_path, proactive_recall_budget_tokens=200)
+    snippets = ["first short memory", "second short memory"]
+    snippets.insert(position, "long quoted note " * 200)
+    hits = [{"snippet": snippet, "score": 0.016, "from_current_session": False} for snippet in snippets]
+    monkeypatch.setattr(lcm_tools, "lcm_recall", lambda *a, **k: json.dumps({"hits": hits}))
+
+    msg = engine._build_proactive_recall_message(_tail(), "user", set())
+
+    assert msg is not None
+    assert msg["content"].index("first short memory") < msg["content"].index("second short memory")
+    assert "long quoted note" not in msg["content"]
+    assert count_message_tokens(msg) <= 200
+    assert engine._proactive_recall_injected_count == 1
+    assert engine._proactive_recall_skipped_count == 0
+
+
+def test_only_oversized_hits_inject_nothing(tmp_path, monkeypatch, provider):
+    import json
+
+    engine = _make_engine(tmp_path, proactive_recall_budget_tokens=200)
+    hits = [{"snippet": "long quoted note " * 200, "score": 0.016, "from_current_session": False}] * 3
+    monkeypatch.setattr(lcm_tools, "lcm_recall", lambda *a, **k: json.dumps({"hits": hits}))
+
+    assert engine._build_proactive_recall_message(_tail(), "user", set()) is None
+    assert engine._proactive_recall_skipped_count == 1
+
+
 # ── Failure / timeout inject nothing (never block assembly) ──
 
 

@@ -13344,7 +13344,7 @@ class LCMEngine(
             candidate_lines = rendered_lines + [line]
             block = self._wrap_relevant_memories(header, candidate_lines)
             if count_message_tokens({"role": summary_role, "content": block}) > budget_tokens:
-                break
+                continue  # #1877: a later, shorter hit may still fit
             rendered_lines = candidate_lines
 
         if not rendered_lines:
