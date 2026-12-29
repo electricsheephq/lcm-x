@@ -2270,6 +2270,6 @@ def warn_removed_settings(config: LCMConfig) -> None:
         value = getattr(config, spec.name)
         if isinstance(value, str):
             value = value.strip().lower()
-        if value != getattr(LCMConfig, spec.name) or config.config_sources.get(spec.name) == "invalid_removed":
+        if value != getattr(type(config), spec.name) or config.config_sources.get(spec.name) == "invalid_removed":
             _REMOVED_SETTINGS_WARNED.add(spec.env_key)
             logger.warning("%s was removed in %s and has no effect", spec.env_key, spec.removed)
