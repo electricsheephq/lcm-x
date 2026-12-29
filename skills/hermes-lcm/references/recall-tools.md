@@ -175,6 +175,8 @@ the rollups are rebuilt for a new zone, the reader answers from summaries: first
 `time_zone`, then section by section with the usual ones, such as `rollups_unavailable`, until each
 period is ready.
 
+In a direct chat, a terminal checks earlier sessions too because the chat key names a different platform.
+
 Composed responses are newest first. A newly composed section's `source` is `rollup` for a
 ready closed period or `summaries` for summary evidence. The open day and rolling
 hour windows use summaries and uncovered message handles. When a closed day has

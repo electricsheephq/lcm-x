@@ -3105,7 +3105,8 @@ def _asks_in_plain_words(query: str) -> bool:
     return not {'"', "*"}.intersection(query) and (len(query.split()) > 1 or (query.isalpha() and query[1:] == query[1:].lower()))
 
 
-def _model_reads_all_hits(engine: "LCMEngine", hits: list[dict[str, Any]], live_messages: list[dict[str, Any]] | None) -> bool:
+def _model_reads_all_hits(engine: "LCMEngine", hits: list[dict[str, Any]],
+                          live_messages: list[dict[str, Any]] | None, deadline: float) -> bool:
     """Whether all matches are messages the model still reads, such as the question it searches for, and own answers."""
     if not live_messages or not hits:
         return False
@@ -3113,7 +3114,7 @@ def _model_reads_all_hits(engine: "LCMEngine", hits: list[dict[str, Any]], live_
         rows = {hit.get("store_id"): engine._store.get(hit["store_id"]) if hit.get("store_id") else None
                 for hit in hits if not is_own_answer(hit)}
         return bool(rows) and None not in rows.values() and rows.keys() == rows_in_window(
-            rows, set(_recent._recent_conversation_scope_session_ids(engine)), live_messages)
+            rows, set(_recent._recent_conversation_scope_session_ids(engine, deadline)), live_messages)
     except sqlite3.Error as exc:
         logger.debug("LCM grep could not compare its hits with the chat: %s", exc)
         return False
@@ -3222,6 +3223,7 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
     parsed_args["_reader_default_payloads"] = _reader_any_session(engine) and mode == "full_text" and "content_scope" not in args
     # Hermes outside the current session: one search of the saved outputs per call, as in the reader.
     wide_payloads = _reader_any_session(engine) or str(args.get("session_scope", "current")).lower() in {"all", "session"}
+    deadline = request_started + max(0.001, float(getattr(engine._config, "embedding_query_timeout_s", 3.0)))
     if mode == "full_text":
         if getattr(engine._config, "recall_grep_stemmed", False):
             # MessageStore.search owns the same readiness/failure fallback as recall.
@@ -3251,7 +3253,7 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
         only_own = bool(first_hits) and is_own_answer(first_hits[0])  # they stand last
         kept = [hit for hit in first_hits if hit.pop("_found", False)][:1]
         only_read = not only_own and behind is not None and _model_reads_all_hits(
-            engine, first_hits + behind, live_messages)
+            engine, first_hits + behind, live_messages, deadline)
         read = {_grep_hit_key(hit) for hit in first_hits + behind} if only_read else set()
         # The wider tries find what was read again, so they look that much further.
         wider = {"limit": min(payload["limit"] + len(read), _LCM_GREP_HARD_LIMIT_CAP)} if read else {}
@@ -3352,11 +3354,6 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
                 payload["sort"] = first_sort
         return json.dumps(payload)
 
-    timeout_s = max(
-        0.001,
-        float(getattr(engine._config, "embedding_query_timeout_s", 3.0)),
-    )
-    deadline = request_started + timeout_s
     if time.monotonic() >= deadline:
         return _lcm_grep_timed_answer(_lcm_grep_deadline_error(mode, "tool_entry"))
     if mode == "semantic":
@@ -6351,7 +6348,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             copy_filter = {"mode": "all", "status": "applied", "grouped": families.grouped}
     fts_arm_index = arm_order.index("fts") if "fts" in arm_order else None
     now = time.time()
-    scope_session_ids = set(_recent._recent_conversation_scope_session_ids(engine))
+    scope_session_ids = set(_recent._recent_conversation_scope_session_ids(engine, deadline))
     current_session = str(engine.current_session_id or "")
     # The bonus is for the running chat, also under the ids it had before a compaction, not for the chat before it.
     bonus_session_ids = {current_session} if current_session else set()
