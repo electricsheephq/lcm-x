@@ -17,6 +17,12 @@ EVENING = 23 * 60 + 39
 NEXT_MORNING = 33 * 60
 
 
+@pytest.fixture(autouse=True)
+def _no_hurry(monkeypatch):
+    """On a slow machine the half second ends an answer early. Tests about time set the clock themselves."""
+    monkeypatch.setattr(recent, "monotonic", lambda: 0.0)
+
+
 @pytest.fixture
 def engine(handles_only_reader, monkeypatch):  # noqa: F811
     monkeypatch.setattr(recent, "_recent_read_messages", READ_MESSAGES)
