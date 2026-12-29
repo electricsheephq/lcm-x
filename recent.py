@@ -2330,7 +2330,8 @@ def _summaries_from_here(conn, said_here, session, lo, hi, copied):
             return False  # One is gone, so nobody knows what it was made of.
         known, below = known | below, set()
         for _, kind, sources in rows:
-            if kind not in ("messages", "nodes") or not isinstance(sources := json.loads(sources or "[]"), list) or not sources:
+            sources = json.loads(sources or "[]")
+            if kind not in ("messages", "nodes") or not sources or not isinstance(sources, list) or any(type(one) is not int for one in sources):
                 return False
             (below if kind == "nodes" else messages).update(sources)
         below -= known
@@ -2385,10 +2386,10 @@ def _read_other_chats(conn, engine, said_here, window, now, family, enabled, tim
     day = lru_cache(None)(lambda quarter: window.calendar.day(quarter * 900))
     try:
         indexed = timed and has_event_time_index(conn)
-        spans = {window.calendar.day(at) for session in refused for first, last in conn.rows(
+        reach = [(window.calendar.day(max(first, lo)), window.calendar.day(min(last, hi - 0.001))) for session in refused for first, last in conn.rows(
             "SELECT coalesce(earliest_at, created_at), coalesce(latest_at, created_at) FROM summary_nodes WHERE session_id = ? "
-            "AND coalesce(earliest_at, created_at) < ? AND coalesce(latest_at, created_at) >= ?", (session, hi, lo))
-            for at in (*range(int(max(first, lo)), int(min(last, hi - 1)), 86400), min(last, hi - 1))}
+            "AND coalesce(earliest_at, created_at) < ? AND coalesce(latest_at, created_at) >= ?", (session, hi, lo))]
+        spans = {first + n * _DAY for first, last in reach for n in range((last - first).days + 1)}
         if not adds:
             for session in _snapshot_raw_sessions(conn, sorted(refused), engine)[0]:
                 times = own_times(conn, window.calendar, conversation, (session,), carried=source_times.carried) if timed else None

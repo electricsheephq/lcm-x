@@ -1553,7 +1553,7 @@ def test_a_summary_that_a_message_is_a_copy_of_is_proven_too(tmp_path, here, per
     assert ("please go on" in answer or LEFT_OUT in answer) and ("heron pump" not in answer or here)
 
 
-@pytest.mark.parametrize("sources, kind", [("[]", "messages"), ("{}", "messages"), ("", "nodes"), ("7", "messages"), ("[null]", "messages"), ("{", "nodes"), ("[1, 2]", "")])
+@pytest.mark.parametrize("sources, kind", [("[]", "messages"), ("{}", "messages"), ("", "nodes"), ("7", "messages"), ("[null]", "messages"), ("[true]", "messages"), ("{", "nodes"), ("[1, 2]", "")])
 def test_a_summary_of_unknown_sources_is_not_shown_and_the_rest_stays(tmp_path, sources, kind):
     chats = Chats(tmp_path, temporal_rollups_enabled=False)
     _begin(chats, HERE, "last")
