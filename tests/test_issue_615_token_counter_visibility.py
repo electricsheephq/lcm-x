@@ -144,6 +144,7 @@ def test_lcm_status_tool_payload_names_counter(monkeypatch, make_engine):
     assert unbound.get("token_counter") == expected
 
 
+@pytest.mark.usefixtures("no_native_compaction_setting")
 def test_status_and_doctor_text_name_counter(monkeypatch, make_engine):
     _fallback(monkeypatch)
     engine = make_engine()

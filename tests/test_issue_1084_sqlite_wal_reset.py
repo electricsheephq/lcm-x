@@ -82,6 +82,7 @@ def test_warning_once_per_process(tmp_path, monkeypatch, caplog, affected, concu
     ((3, 46, 1), True), ((3, 51, 3), False), ((3, 53, 1), False),
     ((3, 50, 7), False), ((3, 44, 6), False),
 ])
+@pytest.mark.usefixtures("no_native_compaction_setting")
 def test_linked_version_on_all_warning_surfaces(
     tmp_path, monkeypatch, caplog, journal_mode, version, affected,
 ):

@@ -457,6 +457,7 @@ def collect_trace(engine: Any, surface: str, patch: pytest.MonkeyPatch) -> list[
 
 
 @pytest.mark.parametrize("case", CASES)
+@pytest.mark.usefixtures("no_native_compaction_setting")
 def test_doctor_text_bytes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
