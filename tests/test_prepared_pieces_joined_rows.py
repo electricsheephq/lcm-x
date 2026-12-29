@@ -251,7 +251,7 @@ def test_a_sent_message_the_store_does_not_have_stays_with_the_agent(make, provi
 
 
 def test_a_piece_is_not_cut_down_to_a_tiny_turn(make, provider, _isolated):
-    """A few words, then a long turn with a message sent into it: no summary for the few words alone, the long turn is cut as always."""
+    """A few words before a long turn with a message sent into it do not get a summary of their own."""
     engine = make()
     grown = Grown(engine, turns=0)
     chat = grown.chat
@@ -263,4 +263,4 @@ def test_a_piece_is_not_cut_down_to_a_tiny_turn(make, provider, _isolated):
         grown.turn()
     _turn_end(engine, grown.view, tokens_now=engine.threshold_tokens)
     chain = leaf_prep.ready_chain(engine._store.db_path, "conv", 0)
-    assert len(chain) >= 4 and min(leaf.source_tokens for leaf in chain) >= CHUNK / 2
+    assert chain[-1].covered_end == 37 and min(leaf.source_tokens for leaf in chain) >= CHUNK / 2

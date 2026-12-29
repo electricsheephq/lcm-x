@@ -889,6 +889,8 @@ def summarize_leaf_chunk_with_rescue(
     admit_rescue: Optional[Callable[[list], bool]] = None,
     hidden_summary_budget: int | None = None,
     hidden_summary_route: str | None = None,
+    prepared_fallback: int | None = None,
+    leaf_paces: dict[str, list[float]] | None = None,
     policy_context: LeafPolicyContext = "",
     date_audit_out: list[DateAudit] | None = None,
     starts_with_merge_pair: Callable[[list], bool] | None = None,
@@ -932,7 +934,9 @@ def summarize_leaf_chunk_with_rescue(
         rescue_budget = clip_budget
         # #1132: an indivisible chunk, or an oversized final shrink, can still use #611's floor clip.
         if large_attempt:
-            if cost is None:
+            if prepared_fallback is not None:
+                rescue_chunk = attempt_chunk[:prepared_fallback]
+            elif cost is None:
                 rescue_chunk = select_oldest_leaf_chunk(attempt_chunk, normal_budget)
             else:
                 rescue_chunk = select_leaf_by_cost(attempt_chunk, normal_budget, cost)
@@ -960,7 +964,7 @@ def summarize_leaf_chunk_with_rescue(
             )
             can_rescue = bool(rescue_chunk) and len(rescue_chunk) < len(attempt_chunk)
         reserved_until = None
-        if large_attempt:
+        if large_attempt and prepared_fallback is None:
             with _LARGER_INPUT_PAUSE_LOCK:
                 if (
                     hidden_summary_route is not None
@@ -986,7 +990,9 @@ def summarize_leaf_chunk_with_rescue(
                     raise SweepBudgetExhausted("threshold full sweep time budget exhausted")
                 timeout_seconds = min(timeout_seconds, remaining_seconds)
             provenance: dict[str, str] = {}
-            sample_pace = budget is not None and source_tokens * 2 >= normal_budget and source_tokens > 0
+            if budget is not None:
+                leaf_paces = budget.estimates.leaf_seconds_per_token
+            sample_pace = leaf_paces is not None and source_tokens * 2 >= normal_budget and source_tokens > 0
             started = time.monotonic() if sample_pace else 0.0
             attempt_context = policy_context(attempt_chunk) if callable(policy_context) else policy_context
             summary_text, level = summarize_with_escalation(
@@ -1028,8 +1034,9 @@ def summarize_leaf_chunk_with_rescue(
                         **({"policy_context": attempt_context} if attempt_context else {}),
                     ))
                     rate = elapsed / max(1, sent_tokens)
-                rates = budget.estimates.leaf_seconds_per_token.setdefault(provenance.get("model", ""), [])
-                rates[:] = [*rates, rate][-8:]
+                with _LARGER_INPUT_PAUSE_LOCK:  # a prepared leaf can finish during a foreground call
+                    rates = leaf_paces.setdefault(provenance.get("model", ""), [])
+                    rates[:] = [*rates, rate][-8:]
             if level == 3 and provenance.get("context_length_error") and summary_text != source_text and can_rescue:
                 if admit_rescue is not None and not admit_rescue(rescue_chunk):  # #1147 r1: refuse before retry.
                     raise UnattributedRescueRefused()
@@ -1071,7 +1078,7 @@ def summarize_leaf_chunk_with_rescue(
             )
             attempt_chunk = rescue_chunk
             clip_budget = rescue_budget
-            previews = False
+            previews = large_attempt and prepared_fallback is not None  # the ordinary prepared piece gets its previews
 
     raise RuntimeError("adaptive leaf rescue exhausted without a valid chunk")
 

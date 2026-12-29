@@ -416,14 +416,16 @@ def test_every_piece_ends_well_or_where_it_did_before(tmp_path, monkeypatch, pro
     provider.result = "Earlier.\nExpand for details about: turns"
     count = iter(range(10_000))
 
-    def pieces(view, chunk):
+    def pieces(view, chunk, known=False):
         monkeypatch.setattr(leaf_prep, "_LEAF_PREP", leaf_prep._LeafPrep())
         engine = _engine(tmp_path / str(next(count)), window=1_000_000, leaf_chunk_tokens=chunk, context_threshold=0.8,
                          fresh_tail_count=4, embeddings_enabled=False, large_output_externalization_enabled=True,
                          large_output_externalization_path=str(tmp_path / "payloads"))
         try:
+            if known:  # Replay the suffix with the same fast model the preceding pieces already measured.
+                engine._estimates_of_this_route().leaf_seconds_per_token[engine._primary_summary_route()] = [1 / chunk]
             _turn_end(engine, deepcopy(view), tokens_now=NOW)
-            return [(leaf.covered_store_ids[-1] - 1, leaf.source_tokens) for leaf in leaf_prep.ready_chain(engine._store.db_path, "conv", 0)]
+            return leaf_prep.ready_chain(engine._store.db_path, "conv", 0)
         finally:
             engine.shutdown()
 
@@ -432,7 +434,9 @@ def test_every_piece_ends_well_or_where_it_did_before(tmp_path, monkeypatch, pro
         rng = random.Random(seed)
         view, chunk = _drawn(rng, monkeypatch), rng.choice([8_000, 20_000, 24_000])
         start, joined = 1, _joined_behind(view)
-        for last, size in pieces(view, chunk):
+        known = False
+        for leaf in pieces(view, chunk):
+            last, size = leaf.covered_store_ids[-1] - 1, leaf.source_tokens
             this, following = view[last]["role"], view[last + 1]["role"]
             covered = view[start:last + 1]
             whole = {call["id"] for message in covered for call in message.get("tool_calls", ())} == {
@@ -443,8 +447,10 @@ def test_every_piece_ends_well_or_where_it_did_before(tmp_path, monkeypatch, pro
             else:
                 with monkeypatch.context() as before:
                     before.setattr(leaf_prep, "count_tokens", lambda text: 0 if text.startswith("\n[preview") else REAL(text))
-                    assert pieces([view[0], *view[start:]], chunk)[0][0] == last - start + 1, (seed, last, size)
+                    replay = pieces([view[0], *view[start:]], chunk, known)
+                    assert replay[0].covered_end - 1 == last - start + 1, (seed, last, size)
                 seen["as before"] += 1
+            known |= leaf.level == 1 and size * 2 >= chunk
             start = last + 1
     assert seen["sooner or the same"] > 40
 
