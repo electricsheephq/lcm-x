@@ -17,6 +17,7 @@ import re
 import time
 from typing import Any, Callable, Mapping, Sequence
 
+from .externalize import _RAW_PAYLOAD_PREVIEW_JOINER, is_externalized_placeholder
 from .head_copy import QUOTE_FROM_SUMMARY, evidence_start, known_head_copies_in_rows, without_mark
 from .store import get_recall_message
 from .answer_contract import (
@@ -1889,6 +1890,19 @@ def _finite_enumeration(
     for row in scan.get("rows") or []:
         content = str(row.get("content") or "")
         begins = evidence_start(getattr(engine._store, "connection", None), row)
+        # A saved picture may match its original without adding a row. Its full caption can disprove coverage,
+        # but only the preview has exact row offsets, so never use the saved text as an operand.
+        if (not begins and row.get("role") == "user" and content.startswith("[Externalized payload: kind=media_payload;")
+                and _RAW_PAYLOAD_PREVIEW_JOINER in content and is_externalized_placeholder(content)):
+            read_saved = getattr(engine, "_host_rewrite_override_content", None)
+            saved = read_saved(row) if read_saved else None
+            if not saved or is_externalized_placeholder(saved) or any(
+                clause not in content and _source_event_clause(
+                    clause, role="user", unit=contract.requested_unit, question=question)
+                for _, _, clause in _material_clauses(saved, contract.requested_unit)
+            ):
+                certificate["truncated"] = True
+                return None, [], certificate, "finite_scan_truncated"
         for start, end, clause in _material_clauses(content, contract.requested_unit):
             if start < begins or row["store_id"] in copies or not _source_event_clause(
                 clause,
