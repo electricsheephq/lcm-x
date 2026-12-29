@@ -1183,6 +1183,7 @@ class LCMEngine(
         self._compress_reentry_refusals = 0
         self._compaction_inflight = 0
         self._compaction_closing = False
+        self._sqlite_close_after_pass = False
         # #667: node ids a condensation has selected, until it publishes or fails; the level 3 repair skips them.
         self._condensation_inflight_ids: Counter[int] = Counter()
         self._condensation_inflight_lock = threading.Lock()
@@ -3771,6 +3772,7 @@ class LCMEngine(
                         self._schedule_rollup_maintenance(scope)
                 finally:
                     del self._rollup_compaction.finishing
+            self._close_sqlite_after_last_pass()
         if result is messages or not isinstance(result, list):
             return result
         if (old_item and self._last_compression_status == "compacted"
@@ -15976,6 +15978,23 @@ class LCMEngine(
         finally:
             self._stable_use_owner_thread = None
             self._stable_use_lock.release()
+
+    def _close_sqlite_after_last_pass(self) -> None:
+        """Close stores when unload asked and this pass was the last one.
+
+        The pass thread closes. There is no waiter. Admission is already fenced
+        by ``_compaction_closing``, so a new pass cannot increment inflight.
+        """
+        if not self._sqlite_close_after_pass:
+            return
+        with self._compaction_gate:
+            if not self._sqlite_close_after_pass or self._compaction_inflight != 0:
+                return
+            self._sqlite_close_after_pass = False
+        try:
+            self.shutdown()
+        except Exception:
+            logger.warning("LCM deferred SQLite close failed", exc_info=True)
 
     def _compaction_is_closing(self) -> bool:
         with self._compaction_gate:

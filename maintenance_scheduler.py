@@ -2,9 +2,11 @@
 
 import asyncio
 import atexit
+import sys
 import logging
 import threading
 import time
+import types
 from collections import deque
 from typing import Any, Callable
 
@@ -149,9 +151,8 @@ class _RollupMaintenanceScheduler:
                 self._not_before.pop(key, None)
                 return False
             if self._worker is None or not self._worker.is_alive():
-                if self is _EMBEDDING_MAINTENANCE_SCHEDULER and not _EMBEDDING_EXIT_QUIESCE_REGISTERED:
-                    atexit.register(_quiesce_embedding_maintenance)
-                    _EMBEDDING_EXIT_QUIESCE_REGISTERED = True
+                if self is _EMBEDDING_MAINTENANCE_SCHEDULER:
+                    _arm_embedding_exit()
                 worker = threading.Thread(
                     target=self._run,
                     name=self._thread_name,
@@ -405,12 +406,142 @@ _EMBEDDING_MAINTENANCE_SCHEDULER = _RollupMaintenanceScheduler(
 # One in-flight provider batch plus publication, with headroom for a 2-vCPU host.
 # Session retirement keeps its separate budget and never signals process exit.
 _EMBEDDING_EXIT_TIMEOUT_S = 10.0
-_EMBEDDING_EXIT_QUIESCE_REGISTERED = False
+_PROCESS_SLOT = "hermes_lcm_x_maintenance_slots"
+_PACKAGE = __package__ or __name__
 
 
 def _quiesce_embedding_maintenance() -> bool:
     _flush_pending_tails_at_exit()
     return _EMBEDDING_MAINTENANCE_SCHEDULER.quiesce(_EMBEDDING_EXIT_TIMEOUT_S)
+
+
+def _exit_dispatcher(slot: dict):
+    """One hook per slot whose globals are not a plugin generation.
+
+    A function defined in the plugin module would pin that generation for the
+    life of the process. The dispatch runs in its own module namespace, held by
+    the slot, which the host's plugin eviction does not drop.
+    """
+    stable = slot.get("dispatcher")
+    if isinstance(stable, types.ModuleType):
+        return stable
+    stable = types.ModuleType("hermes_lcm_x_exit_hooks")
+    exec(
+        "import logging\n"
+        "def dispatch():\n"
+        "    slot = state.get('slot')\n"
+        "    if not isinstance(slot, dict):\n"
+        "        return\n"
+        "    embed = slot.get('embed')\n"
+        "    tails = slot.get('tails')\n"
+        "    log = logging.getLogger('hermes_lcm_x.exit')\n"
+        "    if callable(embed):\n"
+        "        try:\n"
+        "            embed()\n"
+        "        except Exception:\n"
+        "            log.warning('LCM embedding exit quiesce failed', exc_info=True)\n"
+        "    if callable(tails):\n"
+        "        try:\n"
+        "            tails()\n"
+        "        except Exception:\n"
+        "            log.warning('LCM pending-tail exit flush failed', exc_info=True)\n",
+        stable.__dict__,
+    )
+    stable.state = {"slot": slot}
+    slot["dispatcher"] = stable
+    return stable
+
+
+def _slot_table() -> dict:
+    table = getattr(sys, _PROCESS_SLOT, None)
+    if not isinstance(table, dict):
+        table = {}
+        setattr(sys, _PROCESS_SLOT, table)
+    return table
+
+
+def _maintenance_slot() -> dict:
+    """This package's process-owned slot. Reloads replace callbacks instead of stacking atexit hooks."""
+    table = _slot_table()
+    slot = table.get(_PACKAGE)
+    if not isinstance(slot, dict):
+        slot = {"schedulers": [], "tails": None, "embed": None, "hooked": False, "hook": None,
+                "dispatcher": None}
+        table[_PACKAGE] = slot
+    stable = _exit_dispatcher(slot)
+    if not slot.get("hooked"):
+        atexit.register(stable.dispatch)
+        slot["hook"] = stable.dispatch
+        slot["hooked"] = True
+    return slot
+
+
+def release_maintenance(timeout: float = 2.0) -> bool:
+    """Stop this generation's schedulers inside one deadline and drop its exit hook.
+
+    A second call is a no-op once the workers are closed and the hook is gone.
+    A job that is still running when the deadline passes is left alive; the
+    scheduler is closed so it does not take more work.
+    """
+    slot = _slot_table().get(_PACKAGE)
+    if not isinstance(slot, dict):
+        atexit.unregister(_flush_pending_tails_at_exit)
+        atexit.unregister(_quiesce_embedding_maintenance)
+        return True
+    schedulers = (
+        _ROLLUP_MAINTENANCE_SCHEDULER,
+        _HOST_ROW_RECOVERY_SCHEDULER,
+        _EMBEDDING_MAINTENANCE_SCHEDULER,
+    )
+    owns = slot.get("tails") is _flush_pending_tails_at_exit or slot.get("embed") is _quiesce_embedding_maintenance
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    ok = True
+    for scheduler in schedulers:
+        remaining = max(0.0, deadline - time.monotonic())
+        try:
+            if scheduler.quiesce(remaining) is False:
+                ok = False
+        except Exception:
+            logger.warning("LCM maintenance quiesce failed during unload", exc_info=True)
+            ok = False
+    for scheduler in schedulers:
+        worker = scheduler._worker
+        if worker is None or not worker.is_alive():
+            continue
+        remaining = max(0.0, deadline - time.monotonic())
+        worker.join(remaining)
+        if worker.is_alive():
+            ok = False
+    if owns:
+        slot["tails"] = None
+        slot["embed"] = None
+        current = [item for item in (slot.get("schedulers") or []) if item not in schedulers]
+        slot["schedulers"] = current
+        hook = slot.get("hook")
+        if hook is not None and slot.get("tails") is None and slot.get("embed") is None:
+            atexit.unregister(hook)
+            slot["hooked"] = False
+            slot["hook"] = None
+    atexit.unregister(_flush_pending_tails_at_exit)
+    atexit.unregister(_quiesce_embedding_maintenance)
+    return ok
+
+
+def _arm_embedding_exit() -> None:
+    _maintenance_slot()["embed"] = _quiesce_embedding_maintenance
+
+
+def _retire_previous_schedulers(current: list) -> None:
+    slot = _maintenance_slot()
+    previous = [scheduler for scheduler in slot.get("schedulers") or [] if scheduler not in current]
+    slot["schedulers"] = list(current)
+    slot["tails"] = _flush_pending_tails_at_exit
+    deadline = time.monotonic() + 2.0
+    for scheduler in previous:
+        try:
+            scheduler.quiesce(max(0.0, deadline - time.monotonic()))
+        except Exception:
+            logger.warning("LCM could not retire a previous maintenance scheduler", exc_info=True)
 
 
 _SESSION_END_SHUTDOWN_TIMEOUT_MS = 5000
@@ -428,4 +559,8 @@ def _flush_pending_tails_at_exit() -> None:
                 engine._warn_unflushed_session_tails("lifecycle lock", deadline=deadline)
 
 
-atexit.register(_flush_pending_tails_at_exit)
+_retire_previous_schedulers([
+    _ROLLUP_MAINTENANCE_SCHEDULER,
+    _HOST_ROW_RECOVERY_SCHEDULER,
+    _EMBEDDING_MAINTENANCE_SCHEDULER,
+])
