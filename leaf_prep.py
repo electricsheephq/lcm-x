@@ -171,6 +171,7 @@ class _Job:
     breaker: Any
     foreground_guard: Any
     context: contextvars.Context = field(repr=False)
+    leaf_paces: dict[str, list[float]] = field(default_factory=dict)
     dependent_records: tuple = ()  # the session's marked ignored-dependent replies, read at enqueue
     merge_plan: tuple[tuple[_MergeSource, ...], ...] = ()
     merges_first: bool = False
@@ -502,6 +503,7 @@ class _LeafPrep:
         # where a chunk ends, never what a summary says: the chosen chunk's files are read again.
         self._saved_sizes: dict[tuple, int] = {}
         self._preview_sizes: dict[tuple, int] = {}
+        self._extended: OrderedDict[tuple, None] = OrderedDict()  # starts tried even if the job had to yield
         self.counters: Counter = Counter()
 
     # -- turn thread ---------------------------------------------------------------------------------------
@@ -1277,7 +1279,7 @@ class _LeafPrep:
                 self.save_changed()
 
     def _prepare_on(self, job: _Job, conn: sqlite3.Connection) -> None:
-        from .compaction import select_oldest_leaf_chunk
+        from .compaction import _HIDDEN_LEAF_MAX_TOKENS, select_oldest_leaf_chunk
         from .engine import (
             LeafPrepUnavailable,
             _is_retry_worthy_leaf_summary_error,
@@ -1289,7 +1291,7 @@ class _LeafPrep:
             stamped_rescue_budget,
             summarize_leaf_chunk_with_rescue,
         )
-        from .escalation import summary_route_available
+        from .escalation import larger_input_paused_until, summary_route_available
         from .head_copy import is_known_head_copy
         from .summary_stamps import (
             best_row_time,
@@ -1345,6 +1347,15 @@ class _LeafPrep:
             sent = after != "user" and (sent or row["role"] == after == "assistant")
             if sent or following[row["store_id"]] and row["role"] == after == "user":
                 joined_behind.add(row["store_id"])
+        # Hermes puts a late result back at its call and joins the answers on either side.
+        # With joined questions next, neither host row maps singly to mark the cut between them.
+        for left, result, right in zip(rows, rows[1:], rows[2:]):
+            if (left["role"] == right["role"] == "assistant" and not left.get("tool_calls")
+                    and result["role"] == "tool"):
+                joined_behind.add(result["store_id"])
+                question = following[right["store_id"]]
+                if question and question["role"] == "user" and question["store_id"] in joined_behind:
+                    joined_behind.add(right["store_id"])
         open_until = 0
         for row in rows:
             open_until = max(open_until, answered.get(row["store_id"], 0))
@@ -1502,6 +1513,8 @@ class _LeafPrep:
             return unit_end(end) and rows[end - 1]["store_id"] not in joined_behind
 
         def chunk_end(measure) -> int:
+            nonlocal extended_budget, least, fallback, route
+            extended_budget = None
             minimum = limit = chunk_tokens
             if stored_charges is not None:
                 minimum = limit = working_leaf_chunk_tokens(
@@ -1535,8 +1548,40 @@ class _LeafPrep:
             whole = next((at for at in range(safe_end, position, -1) if boundary(at)), position)
             if 2 * sums[min(whole - position, len(sums) - 1)] >= minimum:  # not a call for a few words
                 return whole
-            return leaf_host_unit_end(position, safe_end, len(rows), unit_end) or position
 
+            # #3405: only reconsider the fallback. A shorter safe prefix can still support the summary.
+            if sums[whole - position] >= least:
+                return whole
+
+            # Look through the first row that didn't fit (already in sums), up to #3081's
+            # larger input limit. Beyond it keep the old cut so the next piece can still start.
+            fallback = leaf_host_unit_end(position, safe_end, len(rows), unit_end) or position
+            route = _primary_summary_route_for(config, job.breaker)
+            if (not (rates := job.leaf_paces.get(route)) or start_key in self._extended or guard.remaining() <= kept + 1
+                    or larger_input_paused_until.get(route, 0) > time.monotonic()):
+                return fallback
+            # Split off a viable prefix only if the following group alone overfills the preview share.
+            # Previews already in the prefix are no reason to stop before a long stretch of text.
+            if over > 0 and fallback == whole and sums[whole - position] >= least // 2:
+                if over > sum(preview_size(i) for i in range(position, whole)):
+                    return fallback
+            cap = int(job.context_length * 0.4)
+            if stored_charges is not None:
+                cap = stamped_leaf_transcript_cap(config, cap, focus_topic=job.focus_topic)
+            cap = min(cap, _HIDDEN_LEAF_MAX_TOKENS, config.leaf_chunk_tokens * 10 // 3)
+            at = position + len(sums) - 1
+            while used <= cap and used * max(rates) <= 0.8 * config.summary_timeout_ms / 1000:
+                if used >= least and boundary(at):
+                    if at != fallback:
+                        extended_budget = used
+                    return at
+                if at == len(messages):
+                    break
+                used += measure(at)
+                at += 1
+            return fallback
+
+        least, extended_budget, fallback, route = 0, None, 0, None
         starts_early = bounds[0] < job.threshold_tokens - 0.15 * job.context_length
         while freed < need and len(chain) < self._leaf_limit(job.key, starts_early) and position < len(rows):
             if self._gives_way(job):
@@ -1555,6 +1600,7 @@ class _LeafPrep:
                 self._goes_on_with_calls(job, job.foreground_guard, _MIN_FOREGROUND_SLOTS)
                 return
             kept = self._calls_kept_for_others(guard, job.key) if job.early else 0
+            start_key = (job.key, job.generation, rows[position]["store_id"])
             if guard.remaining() <= kept:  # what is kept is for the chats that come close to their trigger
                 if chunk_end(lambda index: measure(index, cached=True)) > position:  # opens no file
                     if not guard.allows():
@@ -1571,10 +1617,18 @@ class _LeafPrep:
                 if self.generation(job.db_path) != job.generation:
                     return
                 end = chunk_end(measure)
+                if extended_budget is not None:
+                    self._extended[start_key] = None
+                    if len(self._extended) > _LEAVES_PER_PROCESS:
+                        self._extended.popitem(last=False)
+                    if end > unavailable:  # known to be gone: open only what the ordinary piece needs
+                        end, extended_budget = fallback, None
                 if end == position or end > unavailable:
                     return
                 for index in range(position, end):
                     restore(index)
+                if end > unavailable and extended_budget is not None:
+                    end, extended_budget = fallback, None
                 if end > unavailable:
                     return
                 chunk = messages[position:end]
@@ -1605,6 +1659,18 @@ class _LeafPrep:
                 )
                 rescue_cost = (lambda row: charges[id(row)]) if charges is not None else None
 
+                def next_rescue_chunk(batch, tokens, final=False):
+                    smaller = _next_leaf_rescue_chunk_for(
+                        config, select_oldest_leaf_chunk, batch, tokens, final=final,
+                        **({"boundary": lambda _batch, end: unit_end(position + end)} if rescue_cost is not None else {}),
+                    )
+                    if start_key in self._extended:
+                        return smaller  # after an extension, keep the ordinary rescue cuts too
+                    # The smaller budget is fixed. Keep the original retry if no usable prefix fits.
+                    stop = next((i for i in range(len(smaller), 0, -1) if boundary(position + i)), 0)
+                    prefix = smaller[:stop]
+                    return prefix if sum(map(rescue_cost or count_message_tokens, prefix)) >= least else smaller
+
                 def serialize(batch, budget_tokens=None, previews=True):
                     saved, budget = {}, budget_tokens or config.leaf_chunk_tokens
                     if saved_tools:
@@ -1633,15 +1699,14 @@ class _LeafPrep:
                         spend_guard=_PrepCall(self, guard, job.conversation_id, len(chain) + 1, (job.hermes_home, job.db_path),
                                               job, kept=kept),
                         serialize=serialize,
+                        leaf_paces=job.leaf_paces,
+                        **({"hidden_summary_budget": max(config.leaf_chunk_tokens, extended_budget),
+                            "hidden_summary_route": route, "prepared_fallback": fallback - position}
+                           if extended_budget is not None else {}),
                         leaf_target_tokens=lambda tokens: _leaf_target_tokens_for(
                             config, tokens
                         ),
-                        next_rescue_chunk=lambda batch, tokens, final=False: (
-                            _next_leaf_rescue_chunk_for(
-                                config, select_oldest_leaf_chunk, batch, tokens, final=final,
-                                **({"boundary": lambda _batch, end: unit_end(position + end)} if rescue_cost is not None else {}),
-                            )
-                        ),
+                        next_rescue_chunk=next_rescue_chunk,
                         primary_route=lambda: _primary_summary_route_for(
                             config, job.breaker
                         ),
@@ -1653,6 +1718,8 @@ class _LeafPrep:
                            if rescue_cost is not None and position + 1 < end else {}),
                     )
             except LeafPrepUnavailable:
+                if extended_budget is not None and not job.again_at:  # set by a quota stop: ask nothing more now
+                    continue  # the longer piece holds something unusable: the ordinary one at once
                 return
             except Exception:
                 self._count("failed")
@@ -2032,6 +2099,8 @@ def _enqueue(engine, history, tokens: int, threshold: int, window: int) -> bool:
         focus_topic=engine._derive_auto_focus_topic(recent),
         breaker=engine._summary_circuit_breaker,
         foreground_guard=engine._summary_spend_guard,
+        # A chat that never waits learns only from preparation. Share just the leaf rates, never the turn budget.
+        leaf_paces=engine._estimates_of_this_route().leaf_seconds_per_token,
         context=contextvars.copy_context(),
         dependent_records=tuple(
             engine._load_generated_ignored_dependent_reply_records()
