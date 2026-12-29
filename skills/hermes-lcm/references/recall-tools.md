@@ -313,8 +313,8 @@ they leave goes half to that chat's own `messages` and half to the other chats, 
 so many; each side also gets what the other does not need. Both reads share one time limit, and the running chat is
 read first. If less than about 800 are left, the note says only that they did not fit; an answer that is full to the
 last characters says nothing about them. `limit` counts only the running chat's sections.
-`LCM_RECENT_OTHER_CHATS=false` brings back the answer and the cost of before: `lcm_recent` reads the running chat only
-and says nothing about others.
+With `LCM_RECENT_OTHER_CHATS=false` nothing is added: `lcm_recent` reads the running chat with its last finished session only
+and says nothing about others. Elsewhere than at the computer that session still has to have been said there, as below.
 
 Whose chats count:
 
@@ -353,7 +353,8 @@ Sessions from before this version have no such note. They are left out, except t
 The summaries of a day count only if that holds for all messages behind them; otherwise the day's own messages stand there,
 and there is no `load_rest`, which would open what is left out. There is none either if not everything of the period was
 looked at: more than 400 messages without a summary, or the time was over. What is not certain is left out, and the note says so. This
-also goes for the last finished session of the running chat. In the running session itself nothing changes. Ready day texts of
+also goes for the last finished session of the running chat, for the `lcm_recent` search that `lcm_retrieve` runs, and with
+`LCM_RECENT_OTHER_CHATS=false`. In the running session itself nothing changes. Ready day texts of
 other sessions are used only at the computer. The note ends with one fixed sentence on what the
 answer covers (only an answer that is full to the last characters lacks it) and gives no hint of any other chat, so a day in
 `empty_ranges`, and `coverage`, speak only of this conversation.

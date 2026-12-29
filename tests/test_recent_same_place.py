@@ -16,6 +16,7 @@ import pytest
 from hermes_lcm import engine, recent
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.summary_prefix import summary_part_renderings
+from tests.test_adaptive_retrieval import _call as _call_retrieval, _start as _start_retrieval
 from tests.test_recent_other_chats import (  # noqa: F401
     DM, DM_TWO, GROUP, NOON, ONE, TWO, WINDOW, Chats, _never, _place, _sessions, _statements, chats, hermes, slow_clock,
     KINDS, PLATFORMS,
@@ -1439,7 +1440,38 @@ def test_the_running_chat_keeps_a_summary_of_words_from_elsewhere(tmp_path):
     assert "a summary the chat came with" in shown and "repaired" in shown
 
 
-def test_the_switch_brings_back_the_answer_of_before(tmp_path):
+def test_the_switch_adds_nothing_and_the_check_stays_on(tmp_path):
+    """Switched off, only the running chat and its last finished session are read, as before #3280. But the question where something
+    was said is no addition: that session has to pass it all the same, and the answer says that something is left out."""
     chats = Chats(tmp_path, temporal_rollups_enabled=False, recent_other_chats=False)
     seen = {step: chats.ask() for step in _handover(chats)}
-    assert "PRIVATE summary" in json.dumps(seen["third"]) and not any("other_chats_note" in answer for answer in seen.values())
+    assert all("PRIVATE summary" in json.dumps(seen[step]) and "other_chats_note" not in seen[step] for step in ("moved", "compacted"))
+    assert "PRIVATE" not in json.dumps(seen["third"]) and seen["third"]["other_chats_note"] == LEFT_OUT
+    assert "other_chats" in seen["third"]["incomplete_reasons"] and seen["third"]["coverage"] == "incomplete"
+    assert not any("other_chats" in answer for answer in seen.values()) and "other_chats_note" not in seen["fourth"]
+
+
+@pytest.mark.parametrize("reader", ["switched off", "lcm_retrieve"])
+@pytest.mark.parametrize("place, noted, shown", [
+    (HERE, True, True), (HERE, False, False), (DIRECT, True, True), (DIRECT, False, True)],
+    ids=["group", "group, no note", "direct chat", "direct chat, no note"])
+def test_every_reader_of_the_last_finished_session_asks_where_it_was_said(tmp_path, reader, place, noted, shown):
+    chats = Chats(tmp_path, temporal_rollups_enabled=False, recent_other_chats=reader == "lcm_retrieve", adaptive_retrieval_enabled=True)
+    _begin(chats, place, "last")
+    chats.summary("last", "The heron pump was repaired.", chats.say("last", "one", "two", **place))
+    node, = chats.engine._dag.get_session_nodes("last")
+    chats.engine.on_session_end("last", [])
+    _begin(chats, place, "current", parent="last", model_config='{"_reset_from":"last"}')
+    if not noted:
+        with chats.engine._store.connection as conn:
+            conn.execute("DELETE FROM metadata WHERE key = 'session_began:last'")
+            conn.execute("UPDATE metadata SET value = ? WHERE key = 'session_began_since'", (str(NOON.timestamp() + 3600),))
+    if reader == "switched off":
+        answer = chats.ask()
+        assert ("repaired" in json.dumps(answer["sections"])) is shown and answer.get("other_chats_note") == (None if shown else LEFT_OUT)
+        return
+    retrieval = _start_retrieval(chats.engine, identity_changes={"conversation_id": place["key"]})
+    answer = _call_retrieval(chats.engine, action="search", retrieval_id=retrieval["retrieval_id"], missing_slot="visits", tool="lcm_recent",
+                             tool_args={"period": "yesterday"})
+    assert (node.node_id in [lead.get("node_id") for lead in answer["leads"]]) is shown and answer.get("incomplete") == (None if shown else LEFT_OUT)
+    assert ("repaired" in json.dumps(answer)) <= shown

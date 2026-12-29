@@ -1076,11 +1076,17 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                 if owns_transaction:
                     conn.execute("BEGIN DEFERRED")
                 store = _SnapshotStoreReads(conn)
-                said_here = None if require_summary_leads else _said_here(_RecentDayQueries(conn, deadline), engine)
+                said_here = _said_here(_RecentDayQueries(conn, deadline), engine)
+                adds, refused = not require_summary_leads and getattr(engine._config, "recent_other_chats", True), set()
                 source_times = own_times(conn, calendar, None, ()) if event_time_dates or said_here else None
                 timed = event_time_dates and source_times is not None
-                from_here = said_here and (lambda session: session == scope or said_here(session, True) and _texts_from_here(
-                    _RecentDayQueries(conn, deadline), engine, said_here, session, window, now, source_times, timed, conversation_id))
+
+                def proven(session):
+                    here = session == scope or said_here(session, True) and _texts_from_here(
+                        _RecentDayQueries(conn, deadline), engine, said_here, session, window, now, source_times, timed, conversation_id)
+                    refused.update(() if here else (session,))
+                    return here
+                from_here = said_here and proven
                 family, rollup_family_error = _snapshot_family(store, engine, scope, from_here) if enabled else ([scope], None)
                 # Read the zone note in the rollups' snapshot. Rollups of another
                 # zone are missing for every path below, the legacy one included.
@@ -1192,9 +1198,8 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                     rollups, legacy, legacy_bytes, _ = without_wrong_texts(rollups, legacy_bytes, frontier_count)
                     legacy_sections = legacy["sections"]
                     failure = "deadline"
-                if not require_summary_leads:
-                    others = _read_other_chats(queries, engine, said_here, window, now, family, enabled, timed,
-                                               source_times, sections and sections[:limit])
+                others = _read_other_chats(queries, engine, said_here, window, now, family, enabled, timed,
+                                           source_times, sections and sections[:limit], None if adds else refused)
             finally:
                 if owns_transaction and conn.in_transaction:
                     conn.rollback()
@@ -2144,7 +2149,7 @@ def _said_here(conn, engine):
     With `old`, a session that predates the notes may count.
     """
     key, app = str(getattr(engine, "current_conversation_id", None) or ""), getattr(engine, "current_session_platform", "")
-    if (not getattr(engine._config, "recent_other_chats", True) or not key.startswith("agent:") or _is_local(key, app)
+    if (not key.startswith("agent:") or _is_local(key, app)
             or app in _HELPER_PLATFORMS or str(engine.current_session_id or "").startswith(_HELPER_IDS)):
         return None
     # The running session and those it goes on from are its own, wherever that was said: Hermes has loaded all of it.
@@ -2342,15 +2347,16 @@ def _first_own_message(conn, session, origins):
     return float("inf") if copied else 0
 
 
-def _read_other_chats(conn, engine, said_here, window, now, family, enabled, timed, source_times, sections):
+def _read_other_chats(conn, engine, said_here, window, now, family, enabled, timed, source_times, sections, only=None):
     """The other chats at this computer with messages in the window, for a chat at the computer. For any other chat (`said_here`)
     the earlier sessions of its own conversation. None for a helper run, a turn at the computer that isn't the person's own, a
-    chat without a key of Hermes elsewhere, and when switched off. It uses what the running chat's part (`sections`) left of the half second."""
+    chat without a key of Hermes elsewhere. It uses what the running chat's part (`sections`) left of the half second. When switched
+    off, it adds nothing: `only` names the finished sessions that part had to leave out, and the answer says so for their days."""
     scope, conversation = str(engine.current_session_id or ""), str(getattr(engine, "current_conversation_id", None) or "")
-    if (not getattr(engine._config, "recent_other_chats", True) or scope.startswith(_HELPER_IDS)
+    if (only is not None and not only or scope.startswith(_HELPER_IDS)
             or not said_here and not (_is_local(conversation, getattr(engine, "current_session_platform", "")) and _person_asks(scope))):
         return None
-    others = _OtherChats(_THIS_ONLY if said_here else "", " If the person agrees, search them with lcm_grep: query=words to look for, session_scope='all', "
+    others = _OtherChats(_THIS_ONLY if said_here and only is None else "", " If the person agrees, search them with lcm_grep: query=words to look for, session_scope='all', "
                          f"time_from='{_recent_iso(window.start)}', time_to='{_recent_iso(window.end)}'.")
     lo, hi = window.start.timestamp(), min(window.end, now).timestamp()
     # Every time zone starts its days on a quarter hour.
@@ -2359,6 +2365,9 @@ def _read_other_chats(conn, engine, said_here, window, now, family, enabled, tim
         indexed = timed and has_event_time_index(conn)
         found = _window_sessions(conn, others, lo, hi, timed,
                                  conversation if said_here else None) if lo < hi else {}
+        if only is not None:
+            left_out = _snapshot_raw_sessions(conn, sorted(only), engine)[0]
+            found = {session: found[session] for session in found if session in left_out}
         chats, heads = {}, {}  # Sessions of one conversation are one chat, and so are those a compaction split.
         for session in sorted(found, key=lambda session: found[session][0], reverse=True):
             if session not in heads:
@@ -2388,7 +2397,7 @@ def _read_other_chats(conn, engine, said_here, window, now, family, enabled, tim
                     continue
                 if not said_here and _other_profile(conversation, names):
                     continue
-                if said_here and not said_here(session):  # Its call in load_rest would open the words from elsewhere too.
+                if said_here and (only is not None or not said_here(session)):  # Its call in load_rest would open the words from elsewhere too.
                     others.hidden |= {row[7] for row in rows if row[2] == conversation}
                     continue
                 if session in branches:
