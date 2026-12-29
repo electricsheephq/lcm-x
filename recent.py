@@ -2555,7 +2555,7 @@ def _read_chat_text(conn, others, said_here, parts, window, now, family, enabled
     chat.items = list(reversed(summaries.values()))
     for row in fresh:
         words = behind.get(row[1], texts[row[1]])
-        if said_here and row[1] not in behind and "[Expand for details:" in words:
+        if said_here and "[Expand for details:" in words:
             others.hidden.add(row[7])  # A summary of LCM-X that can't be taken off: nobody knows where it is from.
             partly = True
             continue
