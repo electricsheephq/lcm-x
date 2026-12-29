@@ -347,8 +347,8 @@ Outside the computer a session counts only if all of this is certain:
 - Every message LCM-X stored of it was said in this conversation.
 - LCM-X has no record that messages in it were taken over from another conversation.
 
-Sessions from before this version have no such note. They are left out, except the last finished session of a direct chat or of
-a client of the API server.
+Sessions from before this version have no such note. They are left out, except the last finished session of a direct chat
+(Telegram, Discord, WhatsApp, Signal, Mattermost, iMessage, SMS) or of a client of the API server.
 
 The summaries of a day count only if that holds for all messages behind them; otherwise the day's own messages stand there,
 and there is no `load_rest`, which would open what is left out. There is none either if not everything of the period was
@@ -388,7 +388,7 @@ Known limits:
   Desktop (goals, preview). A `/branch` of a chat that Hermes keeps as `oneshot` (`hermes chat -q` without a terminal) or `tool` is
   only counted.
 - Outside the computer these sessions are left out, and the answer says that something is:
-  - sessions from before this version, except the last finished one of a direct chat. In a group or channel, "yesterday" can
+  - sessions from before this version, except the last finished one of a direct chat, as above. Elsewhere "yesterday" can
     therefore miss one session after the update, until the next one has ended;
   - a session held in two conversations, such as after `/handoff` or `/resume`;
   - the first session of a thread that was opened with `/branch`;
