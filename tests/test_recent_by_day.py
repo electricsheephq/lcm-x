@@ -42,7 +42,7 @@ def timed_reader(tmp_path, monkeypatch):
     lifecycle = LifecycleStateStore(path)
     engine = SimpleNamespace(
         _dag=dag, _store=messages, _lifecycle=lifecycle,
-        _config=LCMConfig(database_path=str(path), temporal_rollups_enabled=True),
+        _config=LCMConfig(database_path=str(path), temporal_rollups_enabled=True, recent_other_chats=False),
         current_session_id=CURRENT, current_conversation_id="conversation",
     )
     with lifecycle.connection:
@@ -214,9 +214,13 @@ def test_sparse_week_rollup_keeps_uncovered_tail_and_empty_days(reader, monkeypa
     def assert_the_week_alone_names_the_tail(**limit):
         _, alone = _read(engine, period, **limit)
         assert alone["sections"][0].pop("uncovered")["store_ids"] == [tail]
+        for beside in ("omitted", "messages", "messages_left_out", "messages_shortened"):
+            alone["sections"][0].pop(beside, None)
         assert alone == json.loads(_legacy(engine, period, **limit))
 
     assert_the_week_alone_names_the_tail(limit=1)
+    monkeypatch.setattr(recent, "_recent_read_messages", lambda *_: None)
+    payload, _ = _read(engine, period)
     monkeypatch.setattr(tools, "_LCM_RECENT_MAX_RESPONSE_CHARS", len(payload) - 100)
     assert_the_week_alone_names_the_tail()
 
@@ -912,9 +916,13 @@ def test_alternating_ranges_and_long_session_leads_fit_cap(reader):
     assert result["returned_sections"] > 0
 
 
-def test_omitted_raw_handles_set_truncated(reader):
+def test_omitted_raw_handles_set_truncated(reader, monkeypatch):
     engine, _ = reader
     _raw_batch(engine, DAY, 4)
+    _, result = _read(engine, "today")
+    assert result["sections"][0]["omitted"] == 0  # Their words stand in the answer.
+    assert not result["truncated"]
+    monkeypatch.setattr(recent, "_recent_read_messages", lambda *_: None)
     _, result = _read(engine, "today")
     assert result["sections"][0]["omitted"] == 1
     assert result["truncated"]
