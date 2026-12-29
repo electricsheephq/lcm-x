@@ -678,28 +678,6 @@ def lcm_compile_evidence(args: Dict[str, Any], **kwargs) -> str:
     return _evidence_tools.lcm_compile_evidence(args, **kwargs)
 
 
-_LCM_RETRIEVE_RESPONSE_CHAR_CAP = 64_000
-_LCM_RETRIEVE_ARGUMENTS = frozenset({
-    "action",
-    "retrieval_id",
-    "question",
-    "question_date",
-    "identity",
-    "requirements",
-    "missing_slot",
-    "tool",
-    "tool_args",
-    "resolved_slots",
-    "selected_refs",
-    "computation",
-})
-
-
-def lcm_retrieve(args: Dict[str, Any], **kwargs) -> str:
-    """Drive one bounded retrieval episode inside the answerer's tool turn."""
-    return _evidence_tools.lcm_retrieve(args, **kwargs)
-
-
 def _slice_content_for_response(content: str, max_tokens: int, content_offset: int = 0) -> dict[str, Any]:
     content = content or ""
     content_offset = min(max(0, content_offset), len(content))
@@ -2628,38 +2606,8 @@ def _resolve_recall_provider(
     engine: "LCMEngine",
     *,
     deadline: float | None = None,
-    provider_override: str | None = None,
 ) -> Any:
-    """Resolve the embedding provider for a recall query.
-
-    ``provider_override`` (SPEC F proactive injection) lets the injection path
-    embed its query with a different provider than interactive search — e.g. a
-    local fastembed provider for the offline path even when search uses voyage.
-    It caches under its own engine slot so it never evicts the main
-    interactive-search provider cache (no per-turn thrash between the two).
-    Empty override falls straight through to the shared resolver, so normal
-    tool calls are byte-identical.
-    """
-    override = str(provider_override or "").strip()
-    if not override:
-        return _lcm_grep_resolve_provider(engine, deadline=deadline)
-    config = engine._config
-    cache_key = (
-        override.lower(),
-        effective_embedding_model(override, getattr(config, "embedding_model", "")),
-    )
-    cached = getattr(engine, "_lcm_proactive_provider_cache", None)
-    if cached is not None and cached[0] == cache_key:
-        return cached[1]
-    if deadline is not None and time.monotonic() >= deadline:
-        raise TimeoutError("provider resolution deadline exhausted")
-    override_config = copy.copy(config)
-    override_config.embedding_provider = override
-    provider = resolve_provider(override_config)
-    if deadline is not None and time.monotonic() >= deadline:
-        raise TimeoutError("provider resolution deadline exhausted")
-    engine._lcm_proactive_provider_cache = (cache_key, provider)
-    return provider
+    return _lcm_grep_resolve_provider(engine, deadline=deadline)
 
 
 def _resolve_recall_chunk_provider(
@@ -5578,8 +5526,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     rerank_window = min(50, max(1, limit * 4))
 
     embeddings_enabled = bool(getattr(engine._config, "embeddings_enabled", False))
-    provider_override = str(kwargs.get("provider_override") or "").strip()
-    cpu_limited = not provider_override and default_semantic_cpu_limited(engine._config)
+    cpu_limited = default_semantic_cpu_limited(engine._config)
     embeddings_enabled = embeddings_enabled and not cpu_limited
     # FTS runs for verbatim/all normally, but ALSO whenever embeddings are
     # disabled -- including for include='summaries', whose only vector arm is dead
@@ -5588,7 +5535,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     run_fts = include in {"all", "verbatim"} or not embeddings_enabled
     run_summary = include in {"all", "summaries"}
     run_chunk = include in {"all", "verbatim"}
-    selected_provider = provider_override or getattr(engine._config, "embedding_provider", "")
+    selected_provider = getattr(engine._config, "embedding_provider", "")
     local_fallback_reasons = []
     still_filling = False
     index_reach: tuple[int, int, int, int] | None = None
@@ -5660,7 +5607,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         nonlocal timed_out, served_fts_index, fts_capped_expiry
         fts_deadline = deadline
         fts_sub_budget_applied = False
-        configured_provider = provider_override or str(
+        configured_provider = str(
             getattr(engine._config, "embedding_provider", "") or ""
         ).strip()
         configured_model = effective_embedding_model(configured_provider, getattr(engine._config, "embedding_model", ""))
@@ -5801,7 +5748,6 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                         lambda: _resolve_recall_provider(
                             engine,
                             deadline=deadline,
-                            provider_override=provider_override,
                         ),
                         remaining_s=deadline - time.monotonic(),
                         name="lcm-provider-resolution",
@@ -6090,7 +6036,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             joined = {_hit_identity(entry["hit"]): entry for entry in ordered}
             ordered = words_then_meaning(word_order, window_rows_last(window_rows_last(nearest, window), own), ordered, limit)
             ordered = window_rows_last(window_rows_last(ordered, window), own)
-            # word_order's copies carry the score of the words alone; proactive recall drops hits by their score.
+            # word_order's copies carry the score of the words alone.
             ordered = [joined[_hit_identity(entry["hit"])] for entry in ordered]
     # The #950 anchor is for a message the model does not have: it must not bring one of the window or an own answer back.
     behind = window | own
@@ -6105,21 +6051,17 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     )
 
     # -- FTS anchor slot (#950), after rerank so rerank cannot undo it. Inert
-    #    with a single arm, so FTS-only (embeddings-off) output is unchanged.
-    #    Proactive recall passes ``fts_anchor=False`` (an internal keyword, not
-    #    a tool argument): it filters hits by a score floor after the call, so
-    #    an FTS-only anchor below that floor would displace an eligible hit. --
+    #    with a single arm, so FTS-only (embeddings-off) output is unchanged. --
     fts_anchor_info: dict[str, Any] | None = None
-    if bool(kwargs.get("fts_anchor", True)) and bool(
+    if bool(
         getattr(engine._config, "recall_fts_anchor", True)
     ) and not (word_order and history_missing):  # that page is the word search's own
         ordered, fts_anchor_info = place_fts_anchor(
             ordered, anchor_hits, arm_order, limit, arm_weights=arm_weights
         )
     # -- A few messages missing: the page a complete index gives, except that newest messages the words find stay on it,
-    #    this chat's own on up to half of the places, those of other chats on up to a quarter.
-    #    Proactive recall keeps out as with the anchor: it drops hits by their own score. --
-    if word_order and not history_missing and kwargs.get("fts_anchor", True):
+    #    this chat's own on up to half of the places, those of other chats on up to a quarter. --
+    if word_order and not history_missing:
         # The best word hit keeps its place, whether #950 moved it or it stood on the page by itself.
         at = fts_anchor_index(ordered, anchor_hits, arm_order, limit, arm_weights) if fts_anchor_info is not None else None
         anchored = ordered[at] if at is not None and at < limit else None
@@ -6132,11 +6074,9 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         if anchored is not None and fts_anchor_info["fired"]:
             fts_anchor_info["position"] = next(i for i, entry in enumerate(ordered, 1) if entry is anchored)
     # -- Best summary for the lowest other one; every message keeps its place, also the anchored one and those of the window.
-    #    Proactive recall keeps out with the same internal keyword: it drops hits by their own score.
     #    Answer mode and the session floor choose messages by what is already
     #    shown (a summary counts for its chat and its first source message), so there a swap could cost one. --
-    if (detail == "snippets" and not min_sessions
-            and kwargs.get("fts_anchor", True)):
+    if detail == "snippets" and not min_sessions:
         ordered = swap_in_best_summary(ordered, arm_hits, limit)
     anchor_index = (fts_anchor_info["position"] - 1 if fts_anchor_info["fired"] else
                     fts_anchor_index(ordered, anchor_hits, arm_order, limit, arm_weights)) if min_sessions and fts_anchor_info is not None else None
@@ -6188,7 +6128,6 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         guidance_v2=kwargs.get("recall_guidance", getattr(engine._config, "recall_guidance", "v1")) == "v2",
         limit_cap=_LCM_RECALL_LIMIT_CAP,
         snippet_chars=_LCM_RECALL_SNIPPET_CHARS,
-        fill_snippets=kwargs.get("fill_snippets", True),
         response_char_cap=_LCM_RECALL_RESPONSE_CHAR_CAP,
         per_session_limit=_LCM_RECALL_ANSWER_READY_PER_SESSION_LIMIT,
         expanded_hit_limit=_LCM_RECALL_ANSWER_READY_EXPANDED_HIT_LIMIT,
@@ -6404,10 +6343,6 @@ def _embedding_provider_health_check(engine: "LCMEngine") -> dict[str, Any]:
         "reachability_probed": bool(probe.get("probed")),
         "reason": probe.get("detail"),
     }
-    override = str(getattr(config, "proactive_recall_provider", "") or "").strip()
-    if (override.lower() not in {"", "fastembed", "fast-embed"}
-            and not (config.embeddings_enabled_explicit and config._embeddings_enabled_supplied)):
-        detail["proactive_recall_note"] = f"proactive override {override} is inert; set LCM_EMBEDDINGS_ENABLED=true to enable it"
     if embedding_provider_id(str(probe.get("provider") or "")) == "fastembed":
         detail["readiness"] = _embedding_readiness(engine, probe)
         held = _lcm_recall_catchup_reason(engine, SimpleNamespace(provider_id="fastembed", model_id=probe.get("model")), "summary")
@@ -7077,18 +7012,6 @@ def lcm_status(args: Dict[str, Any], **kwargs) -> str:
             **cover_note_fields,
         },
         "config": _lcm_status_config(engine),
-        "proactive_recall": {
-            "enabled": bool(getattr(engine._config, "proactive_recall_enabled", False)),
-            "min_score": getattr(engine._config, "proactive_recall_min_score", 0.0),
-            "budget_tokens": getattr(engine._config, "proactive_recall_budget_tokens", 0),
-            "provider_override": getattr(engine._config, "proactive_recall_provider", "") or "",
-            "injected": int(getattr(engine, "_proactive_recall_injected_count", 0) or 0),
-            "skipped": int(getattr(engine, "_proactive_recall_skipped_count", 0) or 0),
-            "timeout": int(getattr(engine, "_proactive_recall_timeout_count", 0) or 0),
-            "privacy_policy_errors": int(
-                getattr(engine, "_proactive_recall_privacy_error_count", 0) or 0
-            ),
-        },
         "config_sources": config_sources,
         "config_source_warnings": config_source_warnings,
         "ignored_config_yaml_lcm_keys": ignored_config_yaml_lcm_keys,

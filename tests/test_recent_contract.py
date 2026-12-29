@@ -152,7 +152,7 @@ def test_tools_facade_does_not_reexport_recent_private_helpers(
     # Keep this existing guard's ID while characterizing the next facade family.
     for handler in (
         tools.lcm_compute, tools.lcm_evidence_pack,
-        tools.lcm_compile_evidence, tools.lcm_retrieve,
+        tools.lcm_compile_evidence,
     ):
         assert handler({}) == '{"error": "LCM engine not initialized"}'
         assert handler.__module__ == "hermes_lcm.tools"
@@ -161,15 +161,6 @@ def test_tools_facade_does_not_reexport_recent_private_helpers(
     assert tools.lcm_compile_evidence({"mode": "invalid"}, engine=engine) == (
         '{"error": "mode must be one of: proposal, auto"}'
     )
-    assert tools.lcm_retrieve({}, engine=engine) == json.dumps({
-        "status": "disabled",
-        "reason": "adaptive retrieval is disabled",
-        "enable_with": "LCM_ADAPTIVE_RETRIEVAL_ENABLED=true",
-        "provenance": {"controller": {
-            "transport": "deterministic_local", "provider": "none", "model": "none",
-        }},
-    })
-
     from hermes_lcm import evidence_compiler, evidence_pack
 
     calls: list[dict[str, Any]] = []

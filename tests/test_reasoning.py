@@ -607,6 +607,12 @@ def test_latest_fact_and_stored_fact_ids_fall_back(evidence_db):
     assert (refused.status, refused.reason) == (
         "fallback", "operands[0]: assertion_id requires the V4 assertion store")
 
+    result = json.loads(lcm_compute({
+        "question": "How much more did Alice spend than Bob?",
+        "operands": [{"assertion_id": "a" * 64, "value": 30}],
+    }, engine=SimpleNamespace(_store=messages)))
+    assert (result["status"], result["reason"]) == (refused.status, refused.reason)
+
 
 def test_verifier_preserves_result_entities_units_and_exact_citations(evidence_db):
     messages = evidence_db

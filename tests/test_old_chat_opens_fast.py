@@ -335,15 +335,6 @@ def test_a_summary_that_the_person_pasted(other_chat, pasted, words):
     assert pack(ask, 0, len(text), row=row)[0][0][1] == (text if words else "Is that right?")
 
 
-def test_a_retrieval_episode_takes_only_the_persons_words_as_evidence(other_chat):
-    row, begin, ask = other_chat
-    from hermes_lcm.adaptive_retrieval import _candidate_from_item
-    item = ask("lcm_expand", store_id=row, content_offset=0)
-    found = _candidate_from_item(item, engine=ask.engine)
-    assert (found.quote, found.span_start) == ("What about the garden?", begin)
-    assert _candidate_from_item({**item, "content": item["content"][:40]}, engine=ask.engine) is None
-
-
 def test_a_grep_hit_from_the_summary_opens_with_a_word_on_whose_it_is(other_chat):
     row, begin, ask = other_chat
     hit, = ask("lcm_grep", query="quillwort", session_scope="all")["results"]

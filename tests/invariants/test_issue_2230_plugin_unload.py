@@ -676,17 +676,14 @@ def test_fresh_import_reload_leaks_zero_threads_and_zero_clones(unload_lab, monk
     (unload_lab.home / "lcm.db").unlink()
 
 
-def test_optional_stores_public_methods_and_permanent_shutdown(unload_lab, monkeypatch):
-    """Council Neon #5/#12/#14: optional stores & public methods work after unload; shutdown stays closed."""
-    monkeypatch.setenv("LCM_QUERY_VIEWS_ENABLED", "1")
+def test_optional_stores_public_methods_and_permanent_shutdown(unload_lab):
+    """Council Neon #5/#12/#14: public methods work after unload; shutdown stays closed."""
     proto, ctx = unload_lab.register()
     clone = proto.clone_for_agent()
     clone.on_session_start("opt-s", platform="cli")
     clone.ingest([{"role": "user", "content": "optional store check"}])
-    assert clone._query_views is not None
 
     ctx.unload_callbacks[0]()
-    assert clone.__dict__["_query_views"]._conn is None
 
     status = clone.get_status()
     identity = clone.get_runtime_identity()
@@ -698,7 +695,6 @@ def test_optional_stores_public_methods_and_permanent_shutdown(unload_lab, monke
     assert isinstance(rotate_preview, dict)
     assert clone._session_id == "opt-s-2"
     assert clone.__dict__["_store"]._conn is None
-    assert clone.__dict__["_query_views"]._conn is None
 
     # Explicit shutdown is permanent and never resurrects.
     clone.shutdown()

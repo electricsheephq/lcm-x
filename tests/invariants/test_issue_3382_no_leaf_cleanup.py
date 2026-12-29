@@ -103,7 +103,7 @@ def _mint_head(engine, monkeypatch, head):
     assert bindings == {head["message_uid"]: [(0, "engine")]}
 
 
-def _persist_view(engine, stored_view, host_view):
+def _persist_host_view(engine, stored_view, host_view):
     head = host_view[0]
     engine._ingest_cursor = len(host_view)
     engine._pending_emission_candidates = [{
@@ -135,7 +135,7 @@ def _stale_head(home, monkeypatch, caplog, trailing_rows, *, fresh_tail_count=5,
         _mint_head(writer, monkeypatch, head)
         assert count_message_tokens(short) < 400 < count_message_tokens(head)
         short_view = [short, *tail]
-        _persist_view(writer, seed + tail, short_view)
+        _persist_host_view(writer, seed + tail, short_view)
 
     with _engine(home, **settings) as writer:
         writer.ingest(deepcopy(short_view))
@@ -422,7 +422,7 @@ def test_projected_head_publishes_and_keeps_eof(tmp_path, monkeypatch, caplog, u
         head = {"role": "user", "content": _summary_part_text(node)}
         _mint_head(engine, monkeypatch, head)
         view = [head, *backlog, *tail]
-        _persist_view(engine, history, view)
+        _persist_host_view(engine, history, view)
         occurrences, uses_projection = engine._replay_occurrences(view)
         assert uses_projection and occurrences[0][0].generated_span is not None
         frontier = _frontier(engine)

@@ -1264,15 +1264,6 @@ def test_a_command_line_chat_sees_every_profile_of_the_store(chats):
     assert _sessions(chats.ask()) == ["work"]
 
 
-def test_an_answer_for_lcm_retrieve_has_no_other_chats(chats):
-    chats.say("old", "we fixed the heron pump")
-    chats.start()
-    agent = chats.agent()
-    answer = json.loads(tools.lcm_recent({"period": "yesterday"}, engine=chats.engine, require_summary_leads=True))
-    assert agent and "other_chats" in chats.ask()
-    assert "other_chats" not in answer and "other_chats_note" not in answer
-
-
 def test_local_days_decide_which_day_a_message_belongs_to(tmp_path):
     chats = Chats(tmp_path, local_days=True, summary_time_zone="Asia/Tokyo")
     midnight = datetime.now(ZoneInfo("Asia/Tokyo")).replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=1)

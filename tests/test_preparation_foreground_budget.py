@@ -82,8 +82,7 @@ def test_larger_preparation_pieces_keep_the_free_exit(make_engine, monkeypatch, 
 
 @pytest.mark.parametrize("system", [True, False])
 def test_one_ready_piece_still_leaves_one_ordinary_call(tmp_path, monkeypatch, clock, provider, system):
-    engine = _engine(tmp_path, **PREP, depth_target_ratio=.3, background_leaf_prep_max_calls=1,
-                     proactive_recall_enabled=False)
+    engine = _engine(tmp_path, **PREP, depth_target_ratio=.3, background_leaf_prep_max_calls=1)
     try:
         view = _crossing_view(engine)[0 if system else 1:]
         _prepare(engine, view, 1)
@@ -231,7 +230,7 @@ def test_refused_larger_try_cuts_and_clips_at_the_ordinary_limit(make_engine, cl
 def test_refused_piece_rejoins_the_ready_chain_after_one_ordinary_call(
         tmp_path, monkeypatch, clock, provider, system, index, restart):
     settings = dict(window=800_000, **PREP, depth_target_ratio=.60, leaf_chunk_tokens=40_000,
-                    proactive_recall_enabled=False, background_leaf_prep_max_calls=6)
+                    background_leaf_prep_max_calls=6)
     engine = _engine(tmp_path, **settings)
     try:
         view = _view(395)[0 if system else 1:]

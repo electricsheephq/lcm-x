@@ -17,7 +17,6 @@ from hermes_lcm.evidence_compiler import (
     compile_evidence,
     derive_evidence_request,
 )
-from hermes_lcm.query_view_store import QueryViewStore
 from hermes_lcm.schemas import LCM_COMPILE_EVIDENCE
 from hermes_lcm.store import MessageStore
 from hermes_lcm.tools import lcm_compile_evidence
@@ -787,168 +786,6 @@ def test_public_proposal_schema_does_not_require_code_derived_operation(tmp_path
     assert payload["reason_code"] != "selector_schema_invalid"
 
 
-def test_selective_query_view_persistence_is_same_db_and_default_off(tmp_path):
-    engine = _engine(tmp_path)
-    query_views = QueryViewStore(engine._config.database_path)
-    engine._query_views = query_views
-    source = _append(engine, "Maya owns the Atlas rollout.")
-    selector = _selector(
-        _claim("owner", source, "atlas-owner", entity="Maya", role="user")
-    )
-    try:
-        default_result = _compile(
-            engine,
-            "Who owns the Atlas rollout?",
-            refs=[source],
-            selector=selector,
-        )
-        persisted_result = compile_evidence(
-            "Who owns the Atlas rollout?",
-            engine=engine,
-            baseline_refs=[source],
-            selector=selector,
-            enabled=True,
-            persist_view=True,
-        )
-        count = query_views._conn.execute(
-            "SELECT COUNT(*) FROM lcm_query_view_versions"
-        ).fetchone()[0]
-    finally:
-        query_views.close()
-        engine._store.close()
-
-    assert default_result["persistence"]["status"] == "not_requested"
-    assert default_result["provenance"]["persisted"] is False
-    assert persisted_result["persistence"]["status"] == "published"
-    assert persisted_result["provenance"]["persisted"] is True
-    assert persisted_result["persistence"]["view_id"]
-    assert count == 1
-
-
-def test_persist_compiled_view_releases_lease_on_publish_failure(tmp_path, monkeypatch):
-    """A claim_build() lease must not survive a post-claim publish_ready()
-    exception -- otherwise the view sits status='building' for the full
-    300s lease and an immediate, correct retry reports busy instead of
-    rebuilding (F-PR436-2)."""
-    engine = _engine(tmp_path)
-    query_views = QueryViewStore(engine._config.database_path)
-    engine._query_views = query_views
-    source = _append(engine, "Maya owns the Atlas rollout.")
-    selector = _selector(
-        _claim("owner", source, "atlas-owner", entity="Maya", role="user")
-    )
-    try:
-        monkeypatch.setattr(
-            QueryViewStore,
-            "publish_ready",
-            lambda self, token, **kwargs: (_ for _ in ()).throw(
-                ValueError("simulated manifest rejection")
-            ),
-        )
-        failed_result = compile_evidence(
-            "Who owns the Atlas rollout?",
-            engine=engine,
-            baseline_refs=[source],
-            selector=selector,
-            enabled=True,
-            persist_view=True,
-        )
-        assert failed_result["persistence"]["status"] == "error"
-        assert failed_result["persistence"]["reason_code"] == "query_view_publish_failed"
-
-        row = query_views._conn.execute(
-            "SELECT status, build_nonce FROM lcm_query_views"
-        ).fetchone()
-        assert row["status"] != "building"
-        assert row["build_nonce"] == ""
-
-        monkeypatch.undo()
-        retried_result = compile_evidence(
-            "Who owns the Atlas rollout?",
-            engine=engine,
-            baseline_refs=[source],
-            selector=selector,
-            enabled=True,
-            persist_view=True,
-        )
-    finally:
-        query_views.close()
-        engine._store.close()
-
-    assert retried_result["persistence"]["status"] == "published"
-
-
-def test_persist_compiled_view_cleanup_failure_does_not_escape(tmp_path, monkeypatch):
-    engine = _engine(tmp_path)
-    query_views = QueryViewStore(engine._config.database_path)
-    engine._query_views = query_views
-    source = _append(engine, "Maya owns the Atlas rollout.")
-    selector = _selector(
-        _claim("owner", source, "atlas-owner", entity="Maya", role="user")
-    )
-    try:
-        monkeypatch.setattr(
-            QueryViewStore,
-            "publish_ready",
-            lambda self, token, **kwargs: (_ for _ in ()).throw(
-                ValueError("original publish failure")
-            ),
-        )
-        monkeypatch.setattr(
-            QueryViewStore,
-            "mark_failed",
-            lambda self, token, error: (_ for _ in ()).throw(
-                RuntimeError("cleanup failure")
-            ),
-        )
-
-        result = compile_evidence(
-            "Who owns the Atlas rollout?",
-            engine=engine,
-            baseline_refs=[source],
-            selector=selector,
-            enabled=True,
-            persist_view=True,
-        )
-    finally:
-        query_views.close()
-        engine._store.close()
-
-    assert result["persistence"]["status"] == "error"
-    assert result["persistence"]["reason_code"] == "query_view_publish_failed"
-
-
-def test_selective_persistence_rejects_generic_or_ungrounded_state(tmp_path):
-    engine = _engine(tmp_path)
-    query_views = QueryViewStore(engine._config.database_path)
-    engine._query_views = query_views
-    source = _append(engine, "The Atlas color is blue.")
-    try:
-        result = compile_evidence(
-            "What color is Atlas?",
-            engine=engine,
-            baseline_refs=[source],
-            selector=_selector(_claim("answer", source, "atlas-color", value="blue")),
-            enabled=True,
-            persist_view=True,
-        )
-        count = query_views._conn.execute(
-            "SELECT COUNT(*) FROM lcm_query_view_versions"
-        ).fetchone()[0]
-    finally:
-        query_views.close()
-        engine._store.close()
-
-    assert result["state"] == "answer_sufficient"
-    assert result["persistence"] == {
-        "requested": True,
-        "status": "not_eligible",
-        "view_id": None,
-        "reason_code": "no_high_value_grounded_state",
-    }
-    assert count == 0
-
-
 @pytest.mark.parametrize("mode", [None, "proposal", "auto"])
 @pytest.mark.parametrize("error", [sqlite3.OperationalError, ValueError])
 def test_compile_tool_read_failure_contract(tmp_path, monkeypatch, mode, error):
@@ -969,5 +806,24 @@ def test_compile_tool_read_failure_contract(tmp_path, monkeypatch, mode, error):
                 "status": "fallback", "state": "unknown", "reason": "store_unavailable",
                 "reason_code": "store_unavailable", "next_path": "evidence_only",
                 "context": None, "computation": None, "evidence": []}
+    finally:
+        engine._store.close()
+
+
+def test_removed_persist_view_argument_is_ignored(tmp_path, monkeypatch):
+    from hermes_lcm import evidence_compiler
+
+    engine = _engine(tmp_path)
+    source = _append(engine, "Maya owns the Atlas rollout.")
+    args = {
+        "question": "Who owns the Atlas rollout?",
+        "baseline_refs": [source],
+        "proposal": _selector(_claim("owner", source, "atlas-owner", entity="Maya", role="user"))(None),
+    }
+    monkeypatch.setattr(evidence_compiler.time, "perf_counter", lambda: 10.0)
+    try:
+        ordinary = lcm_compile_evidence(args, engine=engine)
+        assert ordinary == lcm_compile_evidence({**args, "persist_view": True}, engine=engine)
+        assert json.loads(ordinary)["persistence"]["status"] == "not_requested"
     finally:
         engine._store.close()

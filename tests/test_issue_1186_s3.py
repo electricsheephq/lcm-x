@@ -56,12 +56,6 @@ def test_cloud_without_model_rejected(provider):
         resolve_provider(LCMConfig(embedding_provider=provider))
 
 
-def test_proactive_cloud_without_model_rejected():
-    engine = SimpleNamespace(_config=LCMConfig(proactive_recall_provider="voyage"))
-    with pytest.raises(ProviderUnavailable, match="must both be set"):
-        tools._resolve_recall_provider(engine, provider_override="voyage")
-
-
 def test_explicit_fastembed_model_wins(monkeypatch):
     monkeypatch.setenv("LCM_EMBEDDING_PROVIDER", "fastembed")
     monkeypatch.setenv("LCM_EMBEDDING_MODEL", "explicit-local-model")
@@ -166,10 +160,8 @@ def test_small_host_prefix_parity_with_binding_store(tmp_path, monkeypatch):
     monkeypatch.setattr(engine_module, "count_tokens", tokens._fallback_token_estimate)
     monkeypatch.setattr(survival_fit, "_host_estimate", lambda messages: None)
     monkeypatch.setattr(tools, "effective_cpus", lambda: 1)
-    with engine_context(tmp_path, window=40_000, temporal_rollups_enabled=False,
-                        proactive_recall_enabled=True, proactive_recall_budget_tokens=500) as engine:
+    with engine_context(tmp_path, window=40_000, temporal_rollups_enabled=False) as engine:
         engine._config.embeddings_enabled_explicit = False
-        monkeypatch.setattr(engine, "_build_proactive_recall_message", lambda *a, **k: None)
         ids = add_nodes(engine, 1, 100, token_count=400)
         tail = [{"role": "user", "content": "current question"}]
         engine._config.embeddings_enabled = False
@@ -177,8 +169,6 @@ def test_small_host_prefix_parity_with_binding_store(tmp_path, monkeypatch):
         assert 0 < len(visible_node_ids(off)) < len(ids)
         engine._config.embeddings_enabled = True
         assert json.dumps(assemble(engine, tail), sort_keys=True) == json.dumps(off, sort_keys=True)
-        engine._config.proactive_recall_provider = "fastembed"
-        assert len(visible_node_ids(assemble(engine, tail))) < len(visible_node_ids(off))
 
 
 @pytest.mark.parametrize("state", ["missing", "preparing"])
