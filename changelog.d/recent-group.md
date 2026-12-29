@@ -1,1 +1,0 @@
-- Fix: In shared chats, `lcm_recent` checks that earlier messages and summaries belong to the conversation even after a session is reopened, and says when it leaves one out. It no longer calls days empty in that case. `lcm_recall` and `lcm_grep` stop checking when their time runs out and keep the matches.

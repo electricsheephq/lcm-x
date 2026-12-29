@@ -315,6 +315,10 @@ which chats `lcm_recall` prefers, and how much of large tool results a summary r
 
 ### Days, weeks and months
 
+- Fix: in chats that several people can read, `lcm_recent` shows an earlier session of the conversation only if all its messages
+  and everything behind its summaries were said there. Otherwise it leaves the session out, says so, and calls no day of that
+  answer empty. `lcm_grep` and `lcm_recall` use the same check for their small preference for the running conversation, inside
+  their own time. A chat that LCM-X first stored when it was already going on there is shown as before (#4039).
 - Changed: A store that Hermes opens empty, with rollups on, counts its days, weeks and months in the time zone in
   which Hermes tells your agent the date (#3280). "Yesterday" in `lcm_recent`, the day rollups and plain dates in
   `lcm_grep` and `lcm_recall`, which need a zone other than UTC, then mean your day. Before, they were UTC days: in Bangkok the day changed at seven in

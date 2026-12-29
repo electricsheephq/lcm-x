@@ -220,7 +220,7 @@ installed stable product.
 
 The `release/v0.35.0` branch, cut from `main` at `a23c99e0` and brought up to `main` at
 `19701ce3` for the second release candidate, carries the identity `hermes-lcm-x v0.35.0`.
-The `v0.35.0-rc1` tag carries it first, `v0.35.0-rc2` second. Verify a release by its tag and commit.
+The `v0.35.0-rc1` tag carries it first, then `v0.35.0-rc2` and `v0.35.0-rc3`. Verify a release by its tag and commit.
 The manifest declares 16 tools; runtime discovery advertises 13 by default.
 `LCM_ASSERTIONS_ENABLED` adds `lcm_query_state`, `LCM_ADAPTIVE_RETRIEVAL_ENABLED`
 adds `lcm_retrieve`, and `LCM_ENTITIES_ENABLED` adds `lcm_memory`: 16 with all three on,
