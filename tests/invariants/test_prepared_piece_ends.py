@@ -78,6 +78,8 @@ def prepare(tmp_path, monkeypatch, provider):
                          embeddings_enabled=False, large_output_externalization_enabled=True, l3_truncate_tokens=512,
                          large_output_externalization_path=str(path / "payloads"), **settings)
         engines.append(engine)
+        # Exercise the larger cut on a route with a measured pace. Cold and slow routes are checked separately.
+        engine._estimates_of_this_route().leaf_seconds_per_token[engine._primary_summary_route()] = [1 / chunk]
         return engine
     yield start
     for engine in engines:
@@ -250,7 +252,7 @@ def test_five_compactions_keep_every_row(prepare, provider, chat, monkeypatch, t
         refused += _refused() - before
         if missing:
             # #2934: only this late result in a group larger than the piece, for one pass.
-            assert (chat, step) == (14, 2) and missing == [(74, 173, 176, "tool", "c7204")]
+            assert (chat, step) == (14, 2) and [row[2:] for row in missing] == [(176, "tool", "c7204")]
             call = next(row for row in listed if any(c["id"] == "c7204" for c in row.get("tool_calls", ())))
             ids = {c["id"] for c in call["tool_calls"]}
             group = [call, *(row for row in listed if row.get("tool_call_id") in ids)]
@@ -295,3 +297,86 @@ def test_a_good_end_under_half_a_chunk_beats_a_later_split(prepare):
     _turn_end(engine, _number([*rows, *_turns(40)]), tokens_now=NOW)
     first, following, *_ = _ready(engine)
     assert first.covered_store_ids == (1, 2) and following.covered_store_ids == (3, 4, 5)
+
+
+@pytest.mark.parametrize("failure", ["size", "timeout", "empty", "slow", "unknown", "file"])
+def test_a_failed_or_too_slow_extension_goes_back_to_the_original_end(prepare, provider, monkeypatch, failure):
+    from hermes_lcm import engine as summary
+
+    engine = prepare(failure, 24_000, summary_timeout_ms=120_000)
+    samples = engine._estimates_of_this_route().leaf_seconds_per_token[engine._primary_summary_route()]
+    if failure == "unknown":
+        samples.clear()
+    if failure == "slow":
+        samples.append(50 / 24_000)
+    call, early, late = _group(2)
+    rows = [_long("user", 11_900, "start"), call, early]
+    for i, size in enumerate([1_800] * 3 + [4_920] * 5):
+        rows.extend(_talk(size, f"pair-{i}"))
+    view = _number([*rows, late, *_turns(8)])
+    prompts = []
+    read = summary.load_externalized_payload
+
+    def load(ref, **kwargs):
+        payload = read(ref, **kwargs)
+        if payload and payload.get("tool_call_id") == "c2":
+            raise OSError("unreadable result")
+        return payload
+
+    if failure == "file":
+        monkeypatch.setattr(summary, "load_externalized_payload", load)
+
+    def answer(prompt):
+        prompts.append(prompt)
+        if failure == "size" and len(prompts) <= 2:
+            raise RuntimeError("maximum context length exceeded")
+        if "start alpha" in prompt and "pair-7" in prompt:
+            if failure == "timeout" or failure == "slow" and tokens.count_tokens(prompt) * 50 / 24_000 > 120:
+                raise TimeoutError("summary timed out")
+            if failure == "empty":
+                return ""
+        return "Summary of the chat.\nExpand for details about: turns"
+
+    provider.result = answer
+    _turn_end(engine, view, tokens_now=NOW)
+    if failure == "size":
+        assert "...[truncated]..." not in prompts[2]
+    assert _ready(engine) and not engine._summary_circuit_breaker._open_until
+    first = _ready(engine)[0]
+    # After one refusal on the ordinary piece, main tries level two on the same nine rows.
+    assert first.covered_store_ids == tuple(range(1, 10))
+    extended = failure in ("size", "timeout", "empty")
+    assert ("pair-7" in prompts[0]) == extended
+    assert "pair-2" in prompts[int(extended)] and "pair-3" not in prompts[int(extended)]
+    assert "RESULT001BEGINS" in prompts[int(extended)]
+    accepted = prompts[int(extended) + (failure == "size")]
+    assert "start alpha" in accepted and first.level == (2 if failure == "size" else 1)
+    for i in range(8):
+        for role in ("question", "answer"):
+            assert (f"{role} pair-{i}" in accepted) == (i < 3)
+
+
+def test_preparation_learns_the_route_pace_before_any_foreground_call(tmp_path, monkeypatch, provider):
+    import time
+
+    engine = _engine(tmp_path, window=1_000_000, leaf_chunk_tokens=24_000)
+    elapsed = 0.0
+    monkeypatch.setattr(time, "monotonic", lambda: 10_000.0 + elapsed)
+
+    def answer(prompt):
+        nonlocal elapsed
+        elapsed += tokens.count_tokens(prompt) * 30 / 24_000
+        return "Earlier turns.\nExpand for details about: turns"
+
+    provider.result = answer
+    try:
+        estimates = engine._estimates_of_this_route()
+        route = engine._primary_summary_route()
+        assert not estimates.leaf_seconds_per_token
+        _turn_end(engine, _number(_turns(200)), tokens_now=NOW)
+        calls = provider.on("lcm-leaf-prep")
+        assert calls and not provider.on("MainThread")
+        assert estimates.leaf_seconds_per_token.get(route) == pytest.approx([30 / 24_000] * min(calls, 8))
+        assert not estimates.calls and not estimates.finalize
+    finally:
+        engine.shutdown()

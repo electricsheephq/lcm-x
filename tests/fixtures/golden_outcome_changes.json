@@ -1155,8 +1155,8 @@
       "reason": "R3a: event-span columns written at publication (#3333)"
     },
     "selection-prepared-hidden": {
-      "outcome_sha": "4c0d2ee364931b396b596c95eb0bd1104cc2bf8f8561b3da17c4e9a40a83d9cc",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "906608cd66e52bcfa940b772dd48a4793e59dce4d243dfcdbc703837466b0fe2",
+      "reason": "R3a: event-span columns written at publication (#3333); then #3405: background preparation teaches the compaction the model's pace, so its one call takes eight hidden messages instead of two."
     },
     "selection-prepared-input-price-change": {
       "outcome_sha": "14f8b367d9f7a50f4a8cd54f4aa7b91b131571b7b8f85d3ca0e00e8f41c9ab13",

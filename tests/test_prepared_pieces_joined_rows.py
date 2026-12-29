@@ -251,7 +251,7 @@ def test_a_sent_message_the_store_does_not_have_stays_with_the_agent(make, provi
 
 
 def test_a_piece_is_not_cut_down_to_a_tiny_turn(make, provider, _isolated):
-    """A few words, then a long turn with a message sent into it: no summary for the few words alone, the long turn is cut as always."""
+    """A few words before a long turn with a message sent into it do not get a summary of their own."""
     engine = make()
     grown = Grown(engine, turns=0)
     chat = grown.chat
