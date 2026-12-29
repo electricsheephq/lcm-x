@@ -263,4 +263,4 @@ def test_a_piece_is_not_cut_down_to_a_tiny_turn(make, provider, _isolated):
         grown.turn()
     _turn_end(engine, grown.view, tokens_now=engine.threshold_tokens)
     chain = leaf_prep.ready_chain(engine._store.db_path, "conv", 0)
-    assert len(chain) >= 4 and min(leaf.source_tokens for leaf in chain) >= CHUNK / 2
+    assert chain[-1].covered_end == 37 and min(leaf.source_tokens for leaf in chain) >= CHUNK / 2
