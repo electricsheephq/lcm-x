@@ -272,9 +272,7 @@ jobs:
         if: steps.relevance.outputs.relevant == 'true'
         shell: bash
         env:
-          # main right before #2506. A newer main has the unload itself, and the comparison would be with itself.
-          LCMX_2230_BASE_REF: 990d3cb322ce9e54bd28d3f6d5f666dfba7d9e31
-          LCMX_2230_REQUIRE_BASE: "1"
+          LCMX_2230_REQUIRE_BASE: "1"  # the test names its base: main right before #2506
         run: |
           python -m pytest tests/invariants/test_issue_2230_main_differential.py -q -rx -p no:randomly
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
