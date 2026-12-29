@@ -64,7 +64,7 @@ leaves right after the turn is rejected for five reasons:
   only when the live prompt meets a normal compression trigger (the threshold or the full sweep): `should_compress`
   then reports true despite the hold. Below a trigger nothing is promoted early, so the active prompt and its cache
   prefix change only at the boundaries they change at today. If the estimate is then below the #671 target,
-  `min(T − leaf_chunk, 0.95·T)`, the pass makes no foreground summariser call at all:
+  `min(T − min(leaf_chunk, 24,000), 0.95·T)`, the pass makes no foreground summariser call at all:
   no remainder leaf, no pre-leaf or post-drain condensation. Otherwise today's path runs for the gap.
 - Each batch is checked inside the transaction. Any failure marks it `rejected` with a reason and the fallback
   continues. The checks are those listed under "Atomic promotion" below, plus a host-row check: the host rows from

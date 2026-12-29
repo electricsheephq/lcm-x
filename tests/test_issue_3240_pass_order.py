@@ -373,9 +373,13 @@ def test_under_cap_prepared_merge_controls(scripted, admissions, overrides, toke
 def test_under_cap_prepared_merge_with_default_budgets_and_depth_target(scripted, admissions):
     row, = scripted(**(SOFT_PUSH | dict(hard=0, depth_target=True)))
     assert row["depth_target"]
-    assert (row["leaves"], count_messages_tokens(row["output"])) == (3, 1306)
+    assert row["before"] < CAP < row["after"]
+    # The cached merge leaves room for the first leaf. Depth cannot buy another 70s call past the 60s target.
+    assert row["order"] in {"PPLC", "PPCL"}
+    assert row["reason"] == "soft_target_reached"
+    assert (row["leaves"], count_messages_tokens(row["output"])) == (3, 1576)
     assert _returned_digest(row, normalize_node_ids=True) == (
-        "115448baf4360d1bddabcabdd65ff7c8980c0793ae7d4d48334ec577b002d17f"
+        "3895d4f45d4d91910a804685f83890711f812f94039efcffe2af8c57912765fd"
     )
 
 
