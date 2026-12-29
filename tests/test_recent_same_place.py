@@ -775,9 +775,9 @@ def test_only_a_note_of_this_very_conversation_counts(chats):
 @pytest.mark.parametrize("over", [True, False], ids=["after /new", "still running"])
 @pytest.mark.parametrize("platform", ["cli", "tui", "desktop"])
 @pytest.mark.parametrize("place", [HERE, DIRECT], ids=["group", "direct"])
-def test_what_is_typed_in_the_terminal_stays_out_of_the_messenger(tmp_path, place, platform, over, lock):
-    """`hermes --resume ID` finds the session of a messenger, too, and comes without its conversation id, as the compactor does. But the
-    terminal's agent names its platform (hermes_cli/cli_agent_setup_mixin.py)."""
+def test_what_another_program_adds_to_the_session_stays_out_of_the_messenger(tmp_path, place, platform, over, lock):
+    """An agent that a program makes for a messenger's session comes without its conversation id, as the compactor does, but it names its
+    platform. (Hermes' own terminal makes none: its turns run in the gateway, hermes_cli/gateway_agent.py.)"""
     chats, terminal = (Chats(tmp_path, temporal_rollups_enabled=False) for _ in range(2))
     _begin(chats, place, "own")
     said = [_user("groupword", 9000), _agent("good", 8990)]
