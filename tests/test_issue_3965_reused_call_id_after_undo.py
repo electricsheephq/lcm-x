@@ -175,12 +175,13 @@ def test_reused_call_id_query_uses_idx_host_uid_store(tmp_path, monkeypatch):
     turn = _turn_factory()
     try:
         engine.ingest(turn("one", "call_0", "Oslo", "rain"))
-        plan = list(engine._store._conn.execute(
-            "EXPLAIN QUERY PLAN SELECT store_id, uid, kind, proof_kind, disagree_seen "
-            "FROM host_uid_bindings INDEXED BY idx_host_uid_store "
-            "WHERE store_id IN (?, ?) AND lineage_key = ?",
-            (1, 2, "0009176db55cf841:S"),
-        ))
+        sql = []
+        engine._store._conn.set_trace_callback(sql.append)
+        engine.ingest(turn("two", "call_0", "Lima", "fog"))
+        engine._store._conn.set_trace_callback(None)
+        proof_query, = [statement for statement in sql
+                        if statement.startswith("SELECT store_id, uid, kind, proof_kind, disagree_seen")]
+        plan = list(engine._store._conn.execute("EXPLAIN QUERY PLAN " + proof_query))
         detail = " ".join(str(row[-1]) for row in plan)
         assert "idx_host_uid_store" in detail, detail
     finally:
