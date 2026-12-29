@@ -61,10 +61,9 @@ name twice, Hermes can't read the file and goes on with its last good settings,
 or with its defaults if it has none.
 
 You get bounded active context, the summary DAG, lossless recovery, and the
-full `lcm_*` tool set at their tested defaults. The defaults are the
-configuration the managed deployment runs: compaction at `0.75` of the window,
-a 24-message fresh tail capped at 24000 tokens, 24000-token leaf chunks, the
-threshold full sweep.
+full `lcm_*` tool set at their tested defaults. The product defaults include compaction at `0.75` of the window,
+a 24-message fresh tail capped at 24000 tokens, 40,000-token leaf chunks
+(24,000 without background preparation), and the threshold full sweep.
 
 ## Profile: heavy tool-use coding agent
 

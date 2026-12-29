@@ -1316,7 +1316,7 @@ def _finish_register_plugin(
                 if (turn_ingest is not prior_ingest and turn_ingest and turn_ingest.get("rows_written")
                         and _turn_catchup_ready(active_engine)):
                     active_engine._schedule_embedding_maintenance()
-                # #787 (default off): only an enqueue runs here; the preparation runs off-turn.
+                # #787: only an enqueue runs here; the preparation runs off-turn.
                 prepare = getattr(active_engine, "_prepare_leaves_after_turn", None)
                 if callable(prepare) and not kwargs.get("interrupted"):
                     prepare(history)

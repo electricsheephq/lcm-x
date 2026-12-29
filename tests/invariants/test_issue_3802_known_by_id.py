@@ -33,6 +33,7 @@ def add(chat, role, content, **more):
 
 def shown_as(chat, row, content):
     chat.rows[next(at for at, other in enumerate(chat.rows) if other is row)] = {**row, "content": content}
+    row["notice"] = content
 
 
 def called(chat, output):
@@ -106,7 +107,8 @@ def reply_the_summary_holds(chat):
     chat.turn()
     chat.say("assistant", "[m905] The build is done.")
     reply, sent = chat.rows[-2:]
-    compacted(chat)
+    # A second 40k leaf must cover the reply before the host puts it back.
+    compacted(chat, minimum=119_000 if chat.engine._config.depth_target_ratio else 0)
     assert reply not in chat.rows and sent not in chat.rows
     chat.rows.insert(1, {**reply, "content": f"{reply['content']}\n{sent['content']}", "_absorbed_message_uids": [sent["message_uid"]]})
     chat.engine.shutdown()
@@ -146,10 +148,10 @@ FORMS = {"order": [sent_into_a_turn], "stopped tool": [stopped_tool], "order and
          "two stopped calls stored again": [stopped_call_stored_again, stopped_call_stored_again]}
 
 
-def compacted(chat):
+def compacted(chat, minimum=0):
     while True:
         chat.say("user")
-        if chat.engine.should_compress(chat.size):
+        if chat.size >= minimum and chat.engine.should_compress(chat.size):
             break
         chat.say("assistant")
     _goes_on(chat)
@@ -168,6 +170,23 @@ def came_back(chat, form, later=1, before=False):
         load()
     chat.engine.shutdown()
     chat.open()
+
+
+# One leaf suffices at the new target. After an earlier compaction there are two stored leaves,
+# so these cases also exercise the shipped cut. Keep the two-leaf interruption fixtures below.
+@pytest.mark.usefixtures("shipped_defaults")
+@pytest.mark.parametrize("form", FORMS)
+def test_uncovered_reply_after_an_earlier_compaction(chat, form):
+    test_a_row_that_no_summary_holds_is_kept(chat, form, before=True)
+
+
+@pytest.mark.usefixtures("shipped_defaults")
+@pytest.mark.parametrize("form,mode", [
+    ("order and no reply", "shadow"), ("order and stopped tool", "shadow"), ("stopped tool", "shadow"),
+    ("reply under the summary", "shadow"), ("reply under the summary", "on"),
+])
+def test_rewritten_reply_after_an_earlier_compaction(chat, form, mode, monkeypatch):
+    test_the_next_compaction_goes_on(chat, form, 1, True, mode, monkeypatch)
 
 
 @pytest.mark.parametrize("mode", ["shadow", "on"])

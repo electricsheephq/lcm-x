@@ -13,6 +13,7 @@ def isolated_env(monkeypatch, tmp_path):
         if key.startswith("LCM_"):
             monkeypatch.delenv(key)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text("model:\n  provider: openrouter\n")
 
 
 # key suffix, field, raw, value used, warning before this fix, warning after.
@@ -38,7 +39,7 @@ ROWS = [
 ] + [
     (key, field, raw, value, malformed, warns)
     for key, field, default in [
-        ("LEAF_CHUNK_TOKENS", "leaf_chunk_tokens", 24000),
+        ("LEAF_CHUNK_TOKENS", "leaf_chunk_tokens", 40000),
         ("SUMMARY_TIMEOUT_MS", "summary_timeout_ms", 120000),
     ]
     for raw, value, malformed, warns in [

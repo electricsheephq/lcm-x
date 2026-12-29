@@ -1,4 +1,4 @@
-"""#787 slice 1: background leaf preparation (default off) and promotion at the threshold crossing.
+"""#787 slice 1: background leaf preparation and promotion at the threshold crossing.
 
 The provider stands in at ``escalation._invoke_summary_llm``, so the real escalation chain, its breaker keys and
 spend guards run on both the worker and the turn thread. Every test uses its own process-wide preparation state.
@@ -188,12 +188,12 @@ def _crossing_view(engine) -> list[dict]:
 # 1. off ------------------------------------------------------------------------------------------------------
 
 
-def test_setting_defaults_off_and_parses_like_the_other_booleans(monkeypatch):
-    assert LCMConfig().background_leaf_prep_enabled is False
+def test_setting_defaults_on_and_parses_like_the_other_booleans(monkeypatch, shipped_defaults):
+    assert LCMConfig().background_leaf_prep_enabled is True
     assert (
         LCMConfig().background_leaf_prep_max_calls,
         LCMConfig().background_leaf_prep_window_s,
-    ) == (8, 600.0)
+    ) == (12, 600.0)
     monkeypatch.setenv("LCM_BACKGROUND_LEAF_PREP_ENABLED", "true")
     monkeypatch.setenv("LCM_BACKGROUND_LEAF_PREP_MAX_CALLS", "3")
     monkeypatch.setenv("LCM_BACKGROUND_LEAF_PREP_WINDOW_S", "60")
@@ -778,6 +778,16 @@ def test_worker_has_its_own_spend_guard(engine, provider, _isolated):
         engine._summary_spend_guard.remaining()
         == engine._config.summary_spend_max_calls
     )
+
+
+def test_one_slot_allows_an_explicit_opt_in(tmp_path, engine, provider, _isolated, monkeypatch, shipped_defaults):
+    (tmp_path / "config.yaml").write_text("auxiliary:\n  compression:\n    max_concurrency: 1\n")
+    monkeypatch.setenv("LCM_BACKGROUND_LEAF_PREP_ENABLED", "true")
+    config = LCMConfig.from_env()
+    assert config.background_leaf_prep_enabled
+    engine._config.config_sources = config.config_sources
+    _turn_end(engine, _crossing_view(engine))
+    assert provider.calls and _isolated.counters["prepared"] >= 1
 
 
 def test_host_single_aux_slot_turns_the_worker_off(

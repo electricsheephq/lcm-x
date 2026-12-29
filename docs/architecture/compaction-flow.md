@@ -75,7 +75,13 @@ passes with the ratio unset or zero use the base admission budget.
 
 ## Prepared leaves: preparation, match and refusal
 
-Background leaf preparation (`background_leaf_prep_enabled`, off by default)
+At profile load, `LCMConfig.from_env` checks the compression route, the main route when inherited,
+and summary fallbacks without network access. Local, one-slot and unresolved routes default to
+foreground work only (24,000 tokens, no depth target). An explicit opt-in overrides this check.
+Otherwise the defaults are 40,000 tokens per leaf, a 60% depth target and 12 calls per 600 seconds
+shared between leaves and merges. Explicit sizes and ratios take precedence.
+
+Background leaf preparation (`background_leaf_prep_enabled`, on by default)
 summarises chunks of stored rows between turns, so that a later pass can
 publish them without a model call. A prepared leaf is used only when the pass
 would have built the same leaf itself. A refusal normally drops the rest of the
@@ -226,7 +232,7 @@ flowchart TD
   sweeps are on (`threshold_full_sweep_enabled`) and a depth target is set
   below the low-water mark, the depth target takes its place.
 - **Both steps pause** when the host allows a single
-  auxiliary compression call (`auxiliary.compression.max_concurrency: 1`),
+  auxiliary compression call (`auxiliary.compression.max_concurrency: 1`) without an explicit opt-in,
   or while a provider quota stop is in force for the profile. Leaves also wait
   when the low-water mark is not positive or when 2,000 or more rows wait
   above the frontier.

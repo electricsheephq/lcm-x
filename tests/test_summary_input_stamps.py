@@ -862,7 +862,7 @@ def _capture_leaf_requests(monkeypatch, *, limit=None):
 
 def _budget_compaction(tmp_path, monkeypatch, view, *, window, current_tokens=None, focus=None, **config):
     requests = _capture_leaf_requests(monkeypatch)
-    config.setdefault("leaf_chunk_tokens", LCMConfig.leaf_chunk_tokens)
+    config.setdefault("leaf_chunk_tokens", 24_000)  # Foreground-only budget, preparation explicitly off below.
     instance = _engine(tmp_path, window=window, fresh_tail_count=24, background_leaf_prep_enabled=False,
                        **config)
     try:

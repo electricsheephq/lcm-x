@@ -14,7 +14,7 @@ from hermes_lcm.vector_store import VectorStore
 
 @pytest.mark.parametrize("preset", shipped_presets(), ids=lambda preset: preset.name)
 def test_preset_leaf_chunk_matches_product_default(preset):
-    # #1129 raised the leaf default to 24k. #1139 caps the summary PREFIX
+    # #1139 caps the summary PREFIX
     # at a quarter of the threshold, not the leaf-chunk recommendation.
     assert preset.runtime_env["leaf_chunk_tokens"] == LCMConfig().leaf_chunk_tokens
 

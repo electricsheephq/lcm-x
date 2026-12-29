@@ -1,0 +1,116 @@
+"""The summary route decides whether an idle call could hold up the next question."""
+
+import pytest
+
+from hermes_lcm.config import LCMConfig
+
+CLOUD = {"provider": "openai-codex"}
+LOCAL = {"provider": "custom", "base_url": "http://127.0.0.1:8000/v1"}
+NAMED = {"desk": LOCAL, "remote": {"base_url": "https://api.example.org/v1"}}
+
+
+@pytest.mark.parametrize("main,aux,settings,leaf,merge,size", [
+    (CLOUD, {}, {}, True, True, 40_000),
+    (LOCAL, {}, {}, False, False, 24_000),
+    (CLOUD, {"base_url": "http://10.2.3.4"}, {}, False, False, 24_000),
+    (CLOUD, {"max_concurrency": 1}, {}, False, False, 24_000),
+    (LOCAL, {}, {"BACKGROUND_LEAF_PREP_ENABLED": "true"}, True, True, 40_000),
+    (CLOUD, {}, {"BACKGROUND_LEAF_PREP_ENABLED": "false"}, False, False, 24_000),
+    (CLOUD, {}, {"BACKGROUND_MERGE_PREP_ENABLED": "false"}, True, False, 40_000),
+    (CLOUD, {}, {"SUMMARY_MODEL": "custom:desk/small"}, False, False, 24_000),
+    (LOCAL, {}, {"SUMMARY_MODEL": "remote/small"}, True, True, 40_000),
+    (CLOUD, {}, {"SUMMARY_FALLBACK_MODELS": "openai-codex/fast,desk/small"}, False, False, 24_000),
+    ({}, {}, {}, False, False, 24_000),
+    (LOCAL, {"provider": "remote"}, {"LEAF_CHUNK_TOKENS": "18000"}, True, True, 18_000),
+], ids=["cloud", "loopback", "lan", "one-slot", "opt-in", "opt-out", "leaves", "own-local", "own-cloud",
+        "fallback", "unknown", "task-cloud"])
+def test_summary_route_defaults(tmp_path, monkeypatch, main, aux, settings, leaf, merge, size):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr("hermes_lcm.config._load_hermes_config_yaml", lambda *args: {
+        "model": main, "auxiliary": {"compression": aux}, "providers": NAMED,
+    })
+    for key, value in settings.items():
+        monkeypatch.setenv("LCM_" + key, value)
+    cfg = LCMConfig.from_env()
+    assert (cfg.background_leaf_prep_enabled, cfg.background_merge_prep_enabled) == (leaf, merge)
+    assert cfg.leaf_chunk_tokens == size
+    assert cfg.depth_target_ratio == (0.6 if leaf else 0)
+    assert cfg.background_leaf_prep_max_calls == (12 if leaf else 8)
+
+
+@pytest.mark.parametrize("endpoint", [
+    "http://localhost:8000", "127.1.2.3", "http://[::1]:11434", "https://[::ffff:10.1.2.3]",
+    "10.0.0.1", "172.16.0.1", "172.31.255.254", "192.168.10.1", "[fc00::1]", "[fd12::2]",
+    "169.254.1.2", "http://[fe80::a%25en0]", "https://Office.LOCAL.:9000/v1", "worker:8080",
+    "unix:///run/model.sock", "/run/model.sock", "http+unix://%2Frun%2Fmodel.sock",
+])
+def test_local_summary_addresses_never_require_a_lookup(endpoint, monkeypatch):
+    from hermes_lcm.config import _address_hold, _LOCAL_ROUTE
+
+    monkeypatch.setattr("socket.getaddrinfo", lambda *a, **k: pytest.fail("unexpected DNS"))
+    assert _address_hold(endpoint) == _LOCAL_ROUTE
+
+
+@pytest.mark.parametrize("endpoint", ["https://model.example.org/v1", "172.15.255.255", "172.32.0.1", "[2606:4700::1]"])
+def test_known_public_endpoints_allow_preparation(endpoint):
+    from hermes_lcm.config import _address_hold
+
+    assert not _address_hold(endpoint)
+
+
+def test_one_slot_keeps_explicit_values(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text("auxiliary:\n  compression:\n    max_concurrency: 1\n")
+    for key, value in {
+        "LEAF_CHUNK_TOKENS": "20000", "BACKGROUND_LEAF_PREP_MAX_CALLS": "5", "DEPTH_TARGET_RATIO": "0.55",
+        "BACKGROUND_MERGE_PREP_ENABLED": "false",
+    }.items():
+        monkeypatch.setenv("LCM_" + key, value)
+    cfg = LCMConfig.from_env()
+    assert not cfg.background_leaf_prep_enabled and not cfg.background_merge_prep_enabled
+    assert (cfg.leaf_chunk_tokens, cfg.background_leaf_prep_max_calls, cfg.depth_target_ratio) == (20_000, 5, 0.55)
+
+
+@pytest.mark.parametrize("profile", [
+    {"model": CLOUD, "auxiliary": {"compression": {"fallback_chain": [LOCAL]}}},
+    {"model": CLOUD, "fallback_providers": [LOCAL]},
+    {"model": CLOUD, "fallback_model": LOCAL},
+    {"model": LOCAL, "auxiliary": {"compression": {"provider": "auto", "base_url": "https://cloud.example.org"}}},
+    {"model": {"provider": "custom:lab"}, "providers": {"lab": {"api": "http://lab.local"}}},
+    {"model": {"provider": "old-lab"}, "custom_providers": [{"name": "Old Lab", "base_url": "http://desk"}]},
+    {"model": {"provider": "custom", "base_url": "https://[broken"}},
+])
+def test_inherited_or_unresolved_endpoint_stays_foreground(profile, monkeypatch):
+    monkeypatch.setattr("hermes_lcm.config._load_hermes_config_yaml", lambda: profile)
+    assert not LCMConfig.from_env().background_leaf_prep_enabled
+
+
+def test_local_runtime_overrides_cloud_profile(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    monkeypatch.setattr("hermes_lcm.config._load_hermes_config_yaml", lambda: {"model": CLOUD})
+    monkeypatch.setitem(sys.modules, "agent.auxiliary_client", SimpleNamespace(_runtime_main_value=LOCAL.__getitem__))
+    assert not LCMConfig.from_env().background_leaf_prep_enabled
+
+
+@pytest.mark.parametrize("provider,reason", [
+    (LOCAL, "runs on this computer"), ({}, "address is unknown"), (CLOUD, ""),
+])
+def test_status_explains_only_an_automatic_hold(tmp_path, monkeypatch, provider, reason):
+    from hermes_lcm.command import handle_lcm_command
+    from hermes_lcm.engine import LCMEngine
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr("hermes_lcm.config._load_hermes_config_yaml", lambda *args: {"model": provider})
+    cfg = LCMConfig.from_env()
+    cfg.database_path = str(tmp_path / "lcm.db")
+    engine = LCMEngine(config=cfg, hermes_home=str(tmp_path))
+    try:
+        engine.on_session_start("S", context_length=128_000)
+        lines = [line for line in handle_lcm_command("status", engine).splitlines() if "Background preparation" in line]
+        assert len(lines) == int(bool(reason))
+        if reason:
+            assert reason in lines[0] and "LCM_BACKGROUND_LEAF_PREP_ENABLED=true" in lines[0]
+    finally:
+        engine.shutdown()

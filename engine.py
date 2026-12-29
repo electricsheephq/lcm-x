@@ -540,8 +540,8 @@ def _next_leaf_rescue_chunk_for(
         current_source_tokens = sum(cost(row) for row in current_chunk)
 
     # #1123: the rescue may shrink to the pre-v0.27.0 8,000-token chunk, and the last attempt goes straight to it,
-    # so a 24,000-token default leaf reaches a small-context summariser within its three attempts
-    # (24k -> 18k -> 8k); at or below 8,000 nothing changes.
+    # so a 40,000-token default leaf reaches a small-context summariser within its three attempts
+    # (40k -> 30k -> 8k); at or below 8,000 nothing changes.
     floor_tokens = max(1, min(config.leaf_chunk_tokens, _LEAF_RESCUE_FLOOR_TOKENS))
     if final and floor_tokens < config.leaf_chunk_tokens:
         shrink_targets = [floor_tokens]
@@ -927,6 +927,10 @@ def summarize_leaf_chunk_with_rescue(
             serialize(attempt_chunk, budget_tokens=clip_budget, **options)
         )
         source_text = str(serialized) if isinstance(serialized, StampedLeafText) else serialized
+        # A late result can leave just its call in this piece. The serializer omits unmatched calls.
+        # Keep a nonempty expansion pointer without inventing a result or asking the model about blank input.
+        if not source_text.strip() and any(row.get("tool_calls") for row in attempt_chunk):
+            serialized = source_text = "[Tool call. Expand for details.]"
         token_budget = leaf_target_tokens(source_tokens)
         logger.info(  # #611 recorder: the serialized summariser input of this leaf call
             "LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d",
@@ -3750,7 +3754,7 @@ class LCMEngine(
             leaf_prep.engine_left(self, store.db_path)
 
     def _prepare_leaves_after_turn(self, history) -> None:
-        """Enqueue background preparation after ingest (#787, default off).
+        """Enqueue background preparation after ingest (#787).
 
         With merge planning enabled, read the frontier once per enqueue and select only
         when the frontier, cached leaves or sweep target changed.

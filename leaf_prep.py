@@ -1,4 +1,4 @@
-"""#787 slice 1: prepare leaf summaries off-turn, publish them at the threshold crossing (default off).
+"""#787 slice 1: prepare leaf summaries off-turn, publish them at the threshold crossing.
 
 Turn end (the post_llm_call hook, after its ingest) only enqueues a snapshot: the binding, the durable frontier,
 a copy of the config, the host token count and a ``contextvars.copy_context()``. One daemon thread per process
@@ -461,6 +461,12 @@ def _summary_input(
             )
         redacted.append(message)
     return redacted
+
+
+def _single_slot_hold(job: _Job) -> bool:
+    # Recheck the live host limit before work, except when the profile explicitly opted in.
+    return ("background_leaf_prep_enabled" not in job.config.config_sources
+            and hermes_auxiliary_compression_max_concurrency(job.hermes_home) == 1)
 
 
 class _LeafPrep:
@@ -1176,9 +1182,7 @@ class _LeafPrep:
         if time.monotonic() < quota:
             job.again_at = quota  # another chat ran into it: this one tries for itself afterwards
             return
-        if (
-            hermes_auxiliary_compression_max_concurrency(job.hermes_home) == 1
-        ):  # D-7: the host's single aux slot
+        if _single_slot_hold(job):
             return
         if job.db_path != ":memory:" and not Path(job.db_path).is_file():
             return
@@ -1232,7 +1236,7 @@ class _LeafPrep:
             if (
                 not self._current(job, conn)  # includes the generation check
                 or time.monotonic() < self._quota_until.get(profile, 0)
-                or hermes_auxiliary_compression_max_concurrency(job.hermes_home) == 1
+                or _single_slot_hold(job)
                 or not summary_route_available(config.summary_model, config.summary_fallback_models, job.breaker, prune=False)
             ):
                 return

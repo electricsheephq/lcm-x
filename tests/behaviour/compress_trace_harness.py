@@ -38,7 +38,8 @@ import tests.conftest  # noqa: F401
 from tests.behaviour.frontier_observer import REFUSED_INPUT, observed_attribute
 from tests.behaviour.trace_config import LCMConfig, trace_config
 from tests.phase0_hygiene import product_env_keys
-from tests.harness import engine_context, pin_char_counter
+from tests.harness.engine import trace_engine_context as engine_context  # noqa: E402
+from tests.harness import pin_char_counter
 
 compaction: Any = importlib.import_module("hermes_lcm.compaction")
 escalation: Any = importlib.import_module("hermes_lcm.escalation")

@@ -3848,12 +3848,15 @@ class CompactionMixin:
                 return [], ids, 0, 0
         replies = {"assistant", "tool"}
         asked = any(row.get("role") == "user" for row in working[start:end] if id(row) in parts)
-        low, high = (min(lineage), max(lineage)) if lineage else (0, 0)
+        high = max(lineage, default=0)
         if not lineage or not merged_ids <= lineage or any(
             int(row["store_id"]) > high and str(row.get("role") or "") not in replies
             for row in rows
         ):
             return [], ids, 0, 0
+        # A previous compaction may already have a summary in the list. Its sources cannot prove that
+        # an uncovered reply at the very start of this replay was folded into the new publication.
+        low = min((int(row["store_id"]) for row in rows if int(row["store_id"]) in lineage), default=frontier)
         dropped = {
             start + offset: int(row["store_id"])
             for offset, row in enumerate(rows)

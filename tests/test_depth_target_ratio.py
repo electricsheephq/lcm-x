@@ -110,14 +110,16 @@ def _leaves(engine):
     (None, 0.0), ("0", 0.0), ("0.4", 0.4), ("0.999", 0.999),
     ("-0.1", 0.0), ("1", 0.0), ("1.5", 0.0), ("nan", 0.0), ("abc", 0.0),
 ])
-def test_t1_ratio_config(monkeypatch, field, raw, expected):
+def test_t1_ratio_config(monkeypatch, field, raw, expected, shipped_defaults):
+    monkeypatch.setattr("hermes_lcm.config._load_hermes_config_yaml", lambda: {"model": {"provider": "openrouter"}})
     key = f"LCM_{field.upper()}"
     if raw is not None:
         monkeypatch.setenv(key, raw)
     config = LCMConfig.from_env()
     valid = raw in {"0", "0.4", "0.999"}
-    assert getattr(LCMConfig(), field) == 0.0
-    assert getattr(config, field) == expected
+    default = 0.6 if field == "depth_target_ratio" else 0.0
+    assert getattr(LCMConfig(), field) == default
+    assert getattr(config, field) == (expected if valid else default)
     assert config.config_sources[field] == (f"env:{key}" if valid else "default")
     assert any(key in warning for warning in config.config_source_warnings) == (raw is not None and not valid)
 
