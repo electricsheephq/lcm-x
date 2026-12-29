@@ -495,11 +495,12 @@ def lcm_evidence_pack(args: Dict[str, Any], **kwargs: Any) -> str:
 
 
 def _noting_cuts(search: Any, cuts: list[str]) -> Any:
-    """Run a search for another tool and keep its ``incomplete`` sentence."""
+    """Run a search for another tool and keep its sentences on what is missing: ``incomplete``, or that sessions are left out."""
     def run(*args: Any) -> Any:
         raw = search(*args)
-        if raw.startswith('{"incomplete": '):
-            cuts.append(json.loads(raw)["incomplete"])
+        if raw.startswith(('{"incomplete": ', '{"other_chats_note": ')):
+            answer = json.loads(raw)
+            cuts.append(" ".join(answer[key] for key in ("incomplete", "other_chats_note") if key in answer))
         return raw
     return run
 
