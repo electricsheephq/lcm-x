@@ -893,6 +893,8 @@ class _LeafPrep:
                            for key in self._changed]
                 self._changed.clear()
             for key, leaves, merges in changed:
+                # A leaf that closes a gap was prepared last. Restore walks from the frontier.
+                leaves.sort(key=lambda leaf: leaf.start_frontier)
                 newer = key in self._unsaved and prep_file.written_at(*key) != self._unsaved[key]  # by another process
                 saved = newer or prep_file.save(*key, leaves, merges, quiet=bool(self._unsaved))  # one warning for all in a row
                 with self._condition:  # it stays in the memory and is saved again, unless its engine has ended meanwhile
@@ -1280,7 +1282,7 @@ class _LeafPrep:
                 self.save_changed()
 
     def _prepare_on(self, job: _Job, conn: sqlite3.Connection) -> None:
-        from .compaction import _HIDDEN_LEAF_MAX_TOKENS, select_oldest_leaf_chunk
+        from .compaction import _FREE_EXIT_CHUNK_TOKENS, _HIDDEN_LEAF_MAX_TOKENS, select_oldest_leaf_chunk
         from .engine import (
             LeafPrepUnavailable,
             _is_retry_worthy_leaf_summary_error,
@@ -1414,7 +1416,12 @@ class _LeafPrep:
 
         hidden = sum(row["store_id"] <= job.hidden_end for row in rows)
         position, freed = 0, 0
-        chain = self.ready_chain(job.db_path, job.conversation_id, job.frontier)
+        # A capped foreground leaf can end inside a refused piece. Prepare just the gap to the saved suffix.
+        resume = job.frontier
+        if config.background_merge_prep_enabled and config.leaf_chunk_tokens > _FREE_EXIT_CHUNK_TOKENS:
+            with self._condition:
+                resume = min((leaf.start_frontier for leaf in self._cache.get(job.key, ())), default=job.frontier)
+        chain = [] if resume > job.frontier else self.ready_chain(job.db_path, job.conversation_id, job.frontier)
         for index, leaf in enumerate(chain):
             covered = [
                 int(row["store_id"])
@@ -1540,6 +1547,8 @@ class _LeafPrep:
                 full = over > 0 and used + over > min(chunk_tokens, config.leaf_chunk_tokens)
                 if least <= used <= limit and not (full and good > position) and boundary(end + 1):
                     good = end + 1
+                    if rows[end]["store_id"] == resume:
+                        return good
                 if full and good > position:
                     return good
                 sums.append(used)
@@ -1797,6 +1806,8 @@ class _LeafPrep:
                 return  # this job's picture of the chat is old; the next turn's job goes on behind the leaf
             if position < hidden and (leaf.covered_end > job.hidden_end or not job.publisher(leaf, covered_rows)):
                 return
+            if leaf.covered_end == resume:
+                return  # Publish a hidden gap before stopping at the pieces already prepared.
             for message in result.chunk:
                 saved_tools.pop(id(message), None)
             chain.append(leaf)

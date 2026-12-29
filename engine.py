@@ -883,6 +883,7 @@ def summarize_leaf_chunk_with_rescue(
     deadline: Optional[float] = None,
     route_key_prefix: str = "",
     admit_rescue: Optional[Callable[[list], bool]] = None,
+    ordinary_budget: int | None = None,
     hidden_summary_budget: int | None = None,
     hidden_summary_route: str | None = None,
     prepared_fallback: int | None = None,
@@ -897,7 +898,7 @@ def summarize_leaf_chunk_with_rescue(
     attempt_chunk = list(initial_chunk)
     max_attempts = 3 if hidden_summary_budget is None else 4  # #3081: a refused larger try costs no rescue step
     attempt_number = 0
-    normal_budget = config.leaf_chunk_tokens
+    normal_budget = ordinary_budget or config.leaf_chunk_tokens
     clip_budget = hidden_summary_budget if hidden_summary_budget is not None else normal_budget
     floor = min(normal_budget, _LEAF_RESCUE_FLOOR_TOKENS)
     prompt_version = getattr(config, "summary_prompt_version", 1)
@@ -4430,6 +4431,7 @@ class LCMEngine(
         focus_topic: Optional[str] = None,
         deadline: Optional[float] = None,
         *,
+        ordinary_budget: int | None = None,
         hidden_summary_budget: int | None = None,
         hidden_summary_route: str | None = None,
         stamps: dict[int, Stamp] | None = None,
@@ -4466,6 +4468,7 @@ class LCMEngine(
                 budget=self._foreground_call_budget(),
                 deadline=deadline,
                 admit_rescue=getattr(self, "_leaf_rescue_admit", None),
+                ordinary_budget=ordinary_budget,
                 hidden_summary_budget=hidden_summary_budget,
                 hidden_summary_route=hidden_summary_route,
                 **({"policy_context": attempt_policy} if attempt_policy else {}),
