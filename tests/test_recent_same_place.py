@@ -43,6 +43,19 @@ def _bind(chats, session, key=None, platform="cli", sender=None, **more):
                                   **({"conversation_id": key} if key else {}), **more)
 
 
+class _Helper:
+    """The agent that Hermes' gateway makes only to compact: it names no platform itself, so LCM-X hears "cli" (agent/agent_init.py)."""
+
+    def __init__(self, chats, session, platform=None):
+        self.session_id, self.platform = session, platform
+        _bind(chats, session)
+
+    def store(self, engine, *messages):
+        self.platform = "gateway_hygiene"  # gateway/run_turn_hygiene.py stamps it once the agent is made
+        engine._maybe_reclassify_current_session_as_auxiliary_before_message_ingest()
+        engine.ingest([*messages])
+
+
 def _begin(chats, place, *sessions, **more):
     """Sessions that begin in `place`: Hermes makes the row, then the agent, and the first turn writes the first message."""
     for session in sessions:
@@ -157,7 +170,8 @@ def test_the_answer_is_the_same_byte_for_byte_with_and_without_somebody_elses_ch
     window = re.compile(r'"end": "[^"]*"')  # A running day ends now.
     assert [window.sub("", text) for text in after] == [window.sub("", text) for text in before]
     assert all("This covers this chat only" in json.loads(text)["other_chats_note"] for text in after)
-    assert not own or "ownword" in after[0]
+    # Hermes calls no messenger's own agent "cli" (gateway/run_turn.py). Words that are stored so could be the terminal's.
+    assert not own or ("ownword" in after[0]) is (viewer["platform"] != "cli")
 
 
 def _strangers(chats, viewer, count=1600):
@@ -347,13 +361,17 @@ def test_a_read_only_dashboard_open_excludes_just_its_session_but_helpers_alone_
         _hermes(chats, "own")
     chats.say("own", "messenger yesterday", **HERE)
     _bind(chats, "own", **HERE)
-    worker = Chats(tmp_path, temporal_rollups_enabled=False)
-    _bind(worker, "own", platform=platform)
+    worker, tail = Chats(tmp_path, temporal_rollups_enabled=False), _user("messenger stop tail", (datetime.now(timezone.utc) - NOON).total_seconds())
     # Review inherits the messenger platform. The compactor and cleanup can ingest the stop tail.
+    if platform == "cli":
+        _Helper(worker, "own").store(worker.engine, tail)
+    else:
+        _bind(worker, "own", platform=platform)
+    if platform == "gateway_hygiene":
+        worker.engine.ingest([tail])
     if platform in ("cli", "gateway_hygiene"):
-        worker.engine.ingest([_user("messenger stop tail", (datetime.now(timezone.utc) - NOON).total_seconds())])
-        assert worker.engine._store.connection.execute(
-            "SELECT source FROM messages WHERE content = 'messenger stop tail'").fetchone() == (platform,)
+        assert worker.engine._store.connection.execute("SELECT source FROM messages WHERE content = 'messenger stop tail'").fetchone() == (
+            "telegram" if platform == "cli" else platform,)
     opened = platform == "desktop"
     assert _began(chats).get("own") == ("" if opened else GROUP if noted else None)
     chats.engine.on_session_end("own", [])
@@ -581,7 +599,7 @@ def test_a_session_that_the_clean_up_compacted_is_shown(tmp_path):
     chats = Chats(tmp_path, temporal_rollups_enabled=False)
     _begin(chats, HERE, "own")
     chats.engine.ingest([_user("ownword", 9000), _agent("good", 8990)])
-    _bind(chats, "own", platform="cli")
+    _Helper(chats, "own")
     _hermes(chats, "next", parent="own", model_config=None, said=2)
     _bind(chats, "next", platform="gateway_hygiene", boundary_reason="compression", old_session_id="own")
     _bind(chats, "next", **HERE)
@@ -789,6 +807,39 @@ def test_only_a_note_of_this_very_conversation_counts(chats):
     _never(chats, "PRIVATE")
 
 
+@pytest.mark.parametrize("lock", ["both", "the note alone", "the rows alone", "before the notes"])
+@pytest.mark.parametrize("over", [True, False], ids=["after /new", "still running"])
+@pytest.mark.parametrize("platform", ["cli", "tui", "desktop"])
+@pytest.mark.parametrize("place", [HERE, DIRECT], ids=["group", "direct"])
+def test_what_another_program_adds_to_the_session_stays_out_of_the_messenger(tmp_path, place, platform, over, lock):
+    """An agent that a program makes for a messenger's session comes without its conversation id, as the compactor does, but it names its
+    platform. (Hermes' own terminal makes none: its turns run in the gateway, hermes_cli/gateway_agent.py.)"""
+    chats, terminal = (Chats(tmp_path, temporal_rollups_enabled=False) for _ in range(2))
+    _begin(chats, place, "own")
+    said = [_user("groupword", 9000), _agent("good", 8990)]
+    chats.engine.ingest(said)
+    if over:
+        chats.engine.on_session_end("own", said)
+        _begin(chats, place, "second", parent="own", model_config=json.dumps({"_reset_from": "own"}))
+        chats.engine.ingest([_user("secondword", 8000)])
+    agent = _Helper(terminal, "own", platform) if platform == "cli" else None
+    if not agent:
+        _bind(terminal, "own", platform=platform)
+    assert _began(chats)["own"] == ""
+    if lock != "the note alone":
+        private = [*said, _user("PRIVATE typed at home", 60), _agent("PRIVATE answer", 50)]
+        terminal.engine.ingest(private)
+        terminal.engine.on_session_end("own", private)
+        assert {source for source, in terminal.engine._store.connection.execute(
+            "SELECT source FROM messages WHERE content LIKE 'PRIVATE%'")} == {platform}
+    if lock == "the rows alone":
+        chats.engine._store.write_metadata_json(["session_began:own"], json.dumps(place["key"]))
+    elif lock == "before the notes":
+        with chats.engine._store.connection as store:
+            store.execute("DELETE FROM metadata WHERE key = 'session_began:own'")
+    _after_new(chats, place, "PRIVATE", "groupword", left_out=True)
+
+
 @pytest.mark.parametrize("platform", ["cli", "gateway_hygiene", "telegram"])
 @pytest.mark.parametrize("known", [True, False])
 def test_an_agent_that_only_compacts_changes_no_note(tmp_path, known, platform):
@@ -798,10 +849,12 @@ def test_an_agent_that_only_compacts_changes_no_note(tmp_path, known, platform):
     _begin(chats, HERE, "own")
     if not known:
         chats.engine._lifecycle.connection.execute("DELETE FROM lcm_lifecycle_state")
-    _bind(chats, "own", platform=platform)
+    helper = _Helper(chats, "own") if platform == "cli" else _bind(chats, "own", platform=platform)
     if known:
-        chats.engine.ingest([_user("ownword", 60), _agent("good", 50)])
-        assert chats.engine._store.connection.execute("SELECT DISTINCT source, conversation_id FROM messages").fetchall() == [(platform, GROUP)]
+        said = [_user("ownword", 60), _agent("good", 50)]
+        helper.store(chats.engine, *said) if helper else chats.engine.ingest(said)
+        assert chats.engine._store.connection.execute("SELECT DISTINCT source, conversation_id FROM messages").fetchall() == [
+            ("telegram" if helper else platform, GROUP)]
         _bind(chats, "own", **HERE)
         _after_new(chats, HERE, "ownword", shown=True)
     assert _began(chats)["own"] == GROUP
