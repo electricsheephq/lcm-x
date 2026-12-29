@@ -1618,11 +1618,13 @@ class _LeafPrep:
                         self._held_by_spend_guard((job.hermes_home, job.db_path), job.conversation_id, guard)
                     self._goes_on_with_calls(job, guard, kept + 1)
                 return
-            if job.tries[False, len(chain) + 1] >= _TRIES_PER_JOB or not self._call_slot.acquire(
+            # Published leaves leave the chain when this job resumes. Only the log uses their ordinal.
+            first_id = rows[position]["store_id"]
+            if job.tries[False, first_id] >= _TRIES_PER_JOB or not self._call_slot.acquire(
                 blocking=False
             ):  # D-7: one worker model call per process
                 return
-            job.tries[False, len(chain) + 1] += 1
+            job.tries[False, first_id] += 1
             date_audits: list[DateAudit] = []
             try:
                 if self.generation(job.db_path) != job.generation:
@@ -1714,7 +1716,7 @@ class _LeafPrep:
                         focus_topic=job.focus_topic,
                         circuit_breaker=job.breaker,
                         spend_guard=_PrepCall(self, guard, job.conversation_id, len(chain) + 1, (job.hermes_home, job.db_path),
-                                              job, kept=kept),
+                                              job, kept=kept, first_id=first_id),
                         serialize=serialize,
                         leaf_paces=job.leaf_paces,
                         **({"hidden_summary_budget": max(config.leaf_chunk_tokens, extended_budget),
@@ -1890,6 +1892,7 @@ class _PrepCall:
     first: bool = False  # a merge that goes before further leaves
     kept: int = 0  # calls that an early leaf leaves to other chats, also on its second and third try
     asked: bool = False  # this try has made a call
+    first_id: int = 0  # leaf retries follow the first store ID; merges keep their group number
 
     def try_record_call(self):
         from .engine import LeafPrepUnavailable
@@ -1898,7 +1901,7 @@ class _PrepCall:
             job = self.job
             if self.state._foreground_active():
                 job.interrupted = True
-                job.tries[self.sources > 0, self.leaf] -= not self.asked
+                job.tries[self.sources > 0, self.leaf if self.sources else self.first_id] -= not self.asked
                 raise LeafPrepUnavailable("foreground turn in flight")
             reserve = _calls_kept_for_leaves(self.guard, self.first) if self.sources else self.kept
             if self.guard.remaining() > reserve and self.guard.try_record_call():
@@ -2195,6 +2198,10 @@ def _cut_publisher(engine, job, cut):
                                          publication_excluded_store_ids=list(leaf.excluded_store_ids),
                                          filter_exclusion_proofs={}, carried_ranges=e._load_compression_carry_ranges(),
                                          store_complete=True, before_publication=verify)
+            except PromotionRejected as exc:
+                if exc.reason != "binding_changed":
+                    _LEAF_PREP.reject(*job.key, [cached], exc.reason)
+                return False
             except sqlite3.OperationalError as exc:
                 if _is_ingest_busy_error(exc):
                     return False
@@ -2203,7 +2210,10 @@ def _cut_publisher(engine, job, cut):
                 dag._db_lock.release()
             e._last_compacted_store_id = job.frontier = leaf.covered_end
             _LEAF_PREP.promoted(*job.key, cached)
-            e._invalidate_rollups_for_published_node(node)
+            e._schedule_embedding_maintenance()
+            # The insert committed the days and scope to the outbox. Let maintenance take the writer.
+            if e._config.temporal_rollups_enabled:
+                e._schedule_rollup_maintenance(node.session_id)
             return True
         return engine._run_stably(commit, timeout=0).value
     return publish

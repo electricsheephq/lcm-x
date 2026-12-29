@@ -1,6 +1,7 @@
 """#4025: an emergency cut leaves a stored prefix that a background leaf can cover (I2, I14)."""
 
 import json
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -11,6 +12,8 @@ import pytest
 
 from hermes_lcm import leaf_prep
 from hermes_lcm.dag import SummaryNode
+from hermes_lcm.engine import LeafPrepUnavailable
+from hermes_lcm.rollup_store import RollupStore
 from hermes_lcm.survival_fit import survival_fit_notice
 from tests import test_787_slice1_background_leaf_prep as prep_cases
 from tests.test_787_slice1_background_leaf_prep import (
@@ -236,6 +239,142 @@ def test_joined_question_keeps_both_sender_sources(tmp_path, provider):
         assert _leaf_sources(engine) == [hidden]
     finally:
         engine.shutdown()
+
+
+@pytest.mark.parametrize("backfill", [False, True])
+def test_binding_change_keeps_the_piece_until_its_stamp_changes(tmp_path, provider, monkeypatch, backfill):
+    engine = _engine(tmp_path, summary_input_stamps=True, summary_prompt_version=5)
+    try:
+        history = _view(12)[1:]
+        del history[0]["timestamp"]
+        hidden, view = _hidden(engine, history, 2)
+        validate = engine._prepared_leaf_revalidation
+
+        def move_cut(leaf):
+            # Same rows, but a new cut while verify is running.
+            engine._prep_cut = (*engine._prep_cut,)
+            return validate(leaf)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(engine, "_prepared_leaf_revalidation", move_cut)
+            _prepare(engine, view, tokens=36000)
+        assert not _leaf_sources(engine) and len(provider.calls) == 1
+        assert leaf_prep.ready_chain(engine._store.db_path, "conv", 0)
+        if backfill:
+            assert engine._store.backfill_observed_at(hidden[0], 1795500000)
+        _prepare(engine, view, tokens=36000)
+        if backfill:
+            assert not _leaf_sources(engine)
+        _prepare(engine, view, tokens=36000)
+        assert _leaf_sources(engine) == [hidden]
+        assert len(provider.calls) == 1 + backfill
+    finally:
+        engine.shutdown()
+
+
+def test_one_job_resumes_after_each_published_piece(tmp_path, provider, monkeypatch):
+    engine = _engine(tmp_path)
+    prep = leaf_prep._LEAF_PREP
+    promoted = prep.promoted
+
+    def interrupt(*args):
+        promoted(*args)
+        prep._job.interrupted = True  # the dispatcher resumes the same job with a shorter chain
+
+    monkeypatch.setattr(prep, "promoted", interrupt)
+    try:
+        hidden, view = _hidden(engine, _view(24)[1:], 20)
+        _prepare(engine, view, tokens=36000)
+        pieces = _leaf_sources(engine)
+        assert len(pieces) >= 4
+        assert [i for piece in pieces for i in piece] == hidden
+        assert len(provider.calls) == len(pieces)
+    finally:
+        engine.shutdown()
+
+
+def test_only_asked_calls_count_toward_two_tries(tmp_path, provider, monkeypatch):
+    engine = _engine(tmp_path)
+    prep = leaf_prep._LEAF_PREP
+    record = leaf_prep._PrepCall.try_record_call
+    attempts = []
+
+    def interrupt(call):
+        attempts.append(call)
+        if len(attempts) <= 2:
+            with monkeypatch.context() as patch:
+                patch.setattr(prep, "_foreground_active", lambda: True)
+                return record(call)
+        return record(call)
+
+    def fail():
+        prep._job.interrupted = len(provider.calls) < 3
+        raise LeafPrepUnavailable("interrupted call")
+
+    monkeypatch.setattr(leaf_prep._PrepCall, "try_record_call", interrupt)
+    provider.hook = fail
+    try:
+        # The system anchor makes the first store ID different from the leaf number in the log.
+        _, view = _hidden(engine, _view(12), 3)
+        _prepare(engine, view, tokens=36000)
+        assert len(provider.calls) == 2 and not _leaf_sources(engine)
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("action", ["new", "unload"])
+def test_rollup_writer_after_commit_leaves_engine_free(tmp_path, provider, monkeypatch, action):
+    scheduled = []
+    monkeypatch.setattr(prep_cases.LCMEngine, "_schedule_rollup_maintenance", lambda e, scope: scheduled.append(scope))
+    engine = _engine(tmp_path, temporal_rollups_enabled=True, new_session_retain_depth=-1)
+    path = engine._store.db_path
+    writer = sqlite3.connect(path, check_same_thread=False)
+    locked = threading.Event()
+    prep = leaf_prep._LEAF_PREP
+    promoted = prep.promoted
+
+    def take_writer(*args):
+        writer.execute("BEGIN IMMEDIATE")
+        locked.set()
+        promoted(*args)
+
+    try:
+        _, view = _hidden(engine, _view(12)[1:], 2)
+        scheduled.clear()
+        monkeypatch.setattr(prep, "promoted", take_writer)
+        engine.last_prompt_tokens = 36000
+        engine._prepare_leaves_after_turn(view)
+        assert locked.wait(3)
+        assert engine._run_stably(lambda e: e.note_turn_started(), timeout=0.25).used
+        assert engine._run_stably(lambda e: e.note_turn_complete(), timeout=0.25).used
+        assert prep.wait_idle(1) and scheduled == ["S"]
+        if action == "new":
+            reset = engine._lifecycle.record_reset
+
+            def write_reset(conversation):
+                writer.rollback()  # /new has the engine lock now and needs its own SQLite write
+                return reset(conversation)
+
+            monkeypatch.setattr(engine._lifecycle, "record_reset", write_reset)
+            engine.on_session_reset()
+            engine.on_session_start("N", platform="telegram", conversation_id="next", context_length=prep_cases.WINDOW)
+            assert engine._session_id == "N"
+        else:
+            deadline = time.monotonic() + 0.5
+            engine._begin_plugin_unload(deadline=deadline)
+            assert engine._unload_release_connections(deadline=deadline)
+    finally:
+        writer.close()
+        engine.shutdown()
+    # Even losing the scheduled pass leaves the original chat's event for the next opener.
+    store = RollupStore(path)
+    try:
+        assert store.drain_invalidations() == 1
+        assert store.connection.execute(
+            "SELECT status FROM lcm_rollups WHERE scope='S' AND period_kind='day'"
+        ).fetchone()[0] == "stale"
+    finally:
+        store.close()
 
 
 def test_busy_writer_yields_to_turn_and_reuses_leaf(tmp_path, provider, caplog):

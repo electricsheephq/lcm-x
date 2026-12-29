@@ -3,3 +3,6 @@
   starting a compaction. The summaries appear the next time LCM-X assembles the chat. (#4025)
   Catch-up stops at a complete turn before the cut, keeps sender information for joined questions,
   and retries a busy database on the next turn without paying for the same summary again. (#4027)
+  Catch-up replaces a prepared summary if a timestamp or sender changes.
+  It can resume after repeated interruptions without waiting for another turn.
+  With daily summaries on, a busy database no longer holds up the next turn while catch-up marks days out of date.
