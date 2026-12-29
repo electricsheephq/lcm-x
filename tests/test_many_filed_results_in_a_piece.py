@@ -215,10 +215,15 @@ def test_too_many_calls_in_one_message_for_a_small_chunk(chat):
     assert 0 < len(seen.unread) <= 60 and seen.unread == [*range(1, len(seen.unread) + 1)] and seen.waited == 0
 
 
-def test_a_route_that_refuses_large_inputs_gets_no_larger_ones_afterwards(chat):
-    """A try after a refusal keeps to an eighth for them, as before."""
-    seen = chat(_row(40), route=17_000)
+def test_a_route_that_refuses_large_inputs_gets_smaller_ones_until_one_fits(chat):
+    """A try after a refusal keeps to an eighth for them, as before. The next piece starts with its usual size again."""
+    route = 17_000
+    seen = chat(_row(40), route=route)
     assert seen.used and not seen.refused
+    sizes = [REAL(prompt) for prompt in seen.prompts]
+    after_a_refusal = [(size, later) for size, later in zip(sizes, sizes[1:]) if size > route]
+    assert sizes[0] > route and len(after_a_refusal) > 2 and sizes[-1] <= route
+    assert all(later < size for size, later in after_a_refusal)
 
 
 @pytest.mark.parametrize("settings", [

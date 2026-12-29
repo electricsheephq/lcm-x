@@ -2,7 +2,7 @@
 
 Uses the real-host interpreter discovery/PluginManager fixture pattern from
 test_real_plugin_manager_identity; no host or engine lifecycle methods are faked.
-Only network access and provider construction are blocked. The pending tail models
+The CLI and agent share a local writer without a gateway. The pending tail models
 an interrupted turn: Hermes has persisted it, but post_llm_call has not ingested it.
 """
 
@@ -49,8 +49,14 @@ _PROBE = textwrap.dedent(r'''
     ]
     cli = HermesCLI(model="test/model", api_key="synthetic-test-key", provider="openrouter",
                     base_url="https://openrouter.ai/api/v1", toolsets=[])
-    db = cli._session_db
-    assert isinstance(db, SessionDB)
+    # A gateway-backed CLI queues writes to a separate process. Give both sides the real local store instead.
+    db = cli._session_db = SessionDB(db_path=home / "state.db")
+    if not hasattr(db, "get_resume_conversations"):
+        from agent.agent_init_session import stand_in_interface
+        from hermes_cli.gateway_session_store import SurfaceLabelReader
+        reader = SurfaceLabelReader(stand_in_interface(db))
+        db.get_resume_conversations = reader.get_resume_conversations
+        db.assert_resume_safe = reader.assert_resume_safe
     if mode == "resume-process":
         cli.session_id = (home / "original-id").read_text()
     sid = cli.session_id

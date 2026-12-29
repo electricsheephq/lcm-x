@@ -98,17 +98,17 @@ def install_native(monkeypatch, behavior=None):
                 return behavior(self, messages)
             return [{"role": "assistant", "content": "native summary"}] + messages[-3:]
 
-    # Tests run with the repository's minimal Hermes dependency stub.
+    import agent
     import sys
-    monkeypatch.setitem(
-        sys.modules,
-        "agent.context_compressor",
-        SimpleNamespace(
-            ContextCompressor=Native,
-            _COMPACTION_TAIL_MARKER=Native._COMPACTION_TAIL_MARKER,
-            _DB_PERSISTED_MARKER=Native._DB_PERSISTED_MARKER,
-        ),
+
+    compressor = SimpleNamespace(
+        ContextCompressor=Native,
+        _COMPACTION_TAIL_MARKER=Native._COMPACTION_TAIL_MARKER,
+        _DB_PERSISTED_MARKER=Native._DB_PERSISTED_MARKER,
     )
+    # A previous import leaves the real compressor on the parent package, where the legacy writer looks first.
+    monkeypatch.setitem(sys.modules, "agent.context_compressor", compressor)
+    monkeypatch.setattr(agent, "context_compressor", compressor, raising=False)
     return calls
 
 

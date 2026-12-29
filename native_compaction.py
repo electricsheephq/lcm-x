@@ -69,9 +69,12 @@ def _warn_once() -> None:
         logger.warning("OpenAI's own compaction: %s", words)
 
 
-def _run_by_lcm(session_id: str) -> bool:
+def _run_by_lcm(session_id: str, registry=None, scope=None) -> bool:
     """Whether LCM-X manages this chat's context (the test of the system-prompt section)."""
-    engine = resolve_active_lcm_engine(session_id=session_id) if session_id else None
+    engine = resolve_active_lcm_engine(
+        session_id=session_id, registry=registry, scope_fn=scope,
+        unloaded_hermes_home=scope.unloaded_home() if scope else "",
+    ) if session_id else None
     return engine is not None and not engine._session_id_bypasses_lcm(
         session_id, platform=engine._lcm_session_last_platform.get(session_id, ""),
     )
@@ -81,14 +84,16 @@ def _is_item(entry: Any) -> bool:
     return isinstance(entry, dict) and entry.get("type") == "compaction"
 
 
-def keep_native_compaction_out(request: Any = None, session_id: str = "", **_: Any) -> dict[str, Any] | None:
+def keep_native_compaction_out(
+    request: Any = None, session_id: str = "", *, _registry=None, _scope=None, **_: Any,
+) -> dict[str, Any] | None:
     """``llm_request`` middleware: the request without OpenAI's compaction, or None for no change. Never raises."""
     try:
         entries = request.get("context_management") if isinstance(request, dict) else None
         if not isinstance(entries, list):
             return None
         kept = [entry for entry in entries if not _is_item(entry)]
-        if len(kept) == len(entries) or not _run_by_lcm(str(session_id or "")):
+        if len(kept) == len(entries) or not _run_by_lcm(str(session_id or ""), _registry, _scope):
             return None
         if _host_setting() == "on":
             _warn_once()
@@ -169,12 +174,15 @@ def without_old_items(messages: list[Any]) -> list[Any]:
     return cleaned
 
 
-def register(ctx: Any) -> None:
+def register(ctx: Any, registry=None, scope=None) -> None:
     """Hook into Hermes' request middleware; without it, say once what the user can set."""
     global _registered
     _registered = False
     try:
-        ctx.register_middleware("llm_request", keep_native_compaction_out)
+        def middleware(request=None, session_id="", **_):
+            return keep_native_compaction_out(request, session_id, _registry=registry, _scope=scope)
+
+        ctx.register_middleware("llm_request", middleware)
         _registered = True
     except Exception as exc:
         logger.debug("LCM-X could not register the llm_request middleware: %s", exc)
