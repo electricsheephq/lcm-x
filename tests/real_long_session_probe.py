@@ -233,8 +233,23 @@ def run(first: int, last: int, out: Path) -> None:
     provider.reply_for = reply_for
     original_serve = provider.serve
 
+    def check_resumed(messages: list[dict[str, Any]]) -> None:
+        """The leading system prompt is host-owned. The first list after a restart holds the entire restored
+        conversation before the new user turn, unchanged and in order. That is the first request, or the list a
+        compaction gets when one is due in that very turn: the request then holds its result."""
+        nonlocal resume_request_checked
+        if terminal is None or resume_request_checked:
+            return
+        assert canonical(messages[-1]) == canonical({"role": "user", "content": user_text(first)}), \
+            "I5 continuity: first request newest user changed"
+        restored = messages[-len(terminal["history"]) - 1:-1]
+        (out / "resume-request.json").write_text(json.dumps(restored, indent=2))
+        assert_restored_history(restored, terminal["history"])
+        assert_ordered_tail(restored, terminal["tail"])
+        resume_request_checked = True
+
     def serve(handler: Any, body: dict[str, Any], api: str) -> None:
-        nonlocal pending_tail, resume_request_checked
+        nonlocal pending_tail
         if fake.role_of(body.get("model", "")) == "main":
             messages = body["messages"]
             try:
@@ -244,17 +259,7 @@ def run(first: int, last: int, out: Path) -> None:
                 assert any(OBJECTIVE in str(m.get("content") or "") for m in messages), \
                     f"I2 assembly at turn {turn}: objective missing"
                 paired(messages)
-                if terminal is not None and not resume_request_checked:
-                    # The leading system prompt is host-owned. Before answering
-                    # the first new user turn, the entire restored conversation
-                    # must still precede it, unchanged and in order.
-                    assert canonical(messages[-1]) == canonical({"role": "user", "content": user_text(first)}), \
-                        "I5 continuity: first request newest user changed"
-                    restored = messages[-len(terminal["history"]) - 1:-1]
-                    (out / "resume-request.json").write_text(json.dumps(restored, indent=2))
-                    assert_restored_history(restored, terminal["history"])
-                    assert_ordered_tail(restored, terminal["tail"])
-                    resume_request_checked = True
+                check_resumed(messages)
                 if pending_tail is not None:
                     # The provider must receive the very same emitted suffix,
                     # including any verified summary carrier at position zero.
@@ -306,6 +311,10 @@ def run(first: int, last: int, out: Path) -> None:
 
     def compress(messages: list[dict[str, Any]], *args: Any, **kwargs: Any) -> Any:
         nonlocal pending_tail
+        try:
+            check_resumed(messages)
+        except AssertionError as exc:
+            failures.append(str(exc))
         protected = [canonical(m) for m in messages[-TAIL:]]
         started = time.perf_counter()
         result = original_compress(messages, *args, **kwargs)

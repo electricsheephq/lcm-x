@@ -167,7 +167,6 @@ class _Job:
     threshold_tokens: int
     context_length: int
     fresh_tail_max_tokens: int
-    focus_topic: Optional[str]
     breaker: Any
     foreground_guard: Any
     context: contextvars.Context = field(repr=False)
@@ -188,7 +187,7 @@ class _Job:
         return (self.db_path, self.conversation_id)
 
 def route_fingerprint(config) -> str:
-    """Everything that shapes a leaf's summary except the focus topic, which every pass re-derives (D-4)."""
+    """Settings that shape a prepared leaf. A typed topic bypasses preparation."""
     values = [
         getattr(config, name, None)
         for name in (
@@ -275,12 +274,12 @@ def committed_user_origins(
     return user_origin_snapshot(user_groups, flags)
 
 
-def working_leaf_chunk_tokens(config, context_length: int, raw_tokens: int, *, focus_topic=None) -> int:
+def working_leaf_chunk_tokens(config, context_length: int, raw_tokens: int) -> int:
     """The foreground's sweep chunk (compaction.py ``_working_leaf_chunk_tokens``) from a snapshot."""
     base = max(1, config.leaf_chunk_tokens)
     ctx_cap = max(1, int(context_length * 0.4)) if context_length >= 50_000 else None
     if ctx_cap is not None and getattr(config, "summary_input_stamps", False):
-        ctx_cap = stamped_leaf_transcript_cap(config, ctx_cap, focus_topic=focus_topic)
+        ctx_cap = stamped_leaf_transcript_cap(config, ctx_cap)
     if ctx_cap is not None and base > ctx_cap:
         base = ctx_cap
     if not config.dynamic_leaf_chunk_enabled:
@@ -1249,7 +1248,7 @@ class _LeafPrep:
             provenance: dict[str, str] = {}
             try:
                 summary, level = summarize_with_escalation(
-                    **_condensation_summary_args(group, config, job.focus_topic),
+                    **_condensation_summary_args(group, config, None),
                     circuit_breaker=job.breaker, timeout=config.summary_timeout_ms / 1000,
                     spend_guard=_PrepCall(self, guard, job.conversation_id, index, profile, job, sources=len(ids),
                                           first=first),
@@ -1403,10 +1402,7 @@ class _LeafPrep:
             replace(config, summary_input_stamps=False)
             if config.summary_input_stamps and stored_charges is None else config
         )
-        chunk_tokens = working_leaf_chunk_tokens(
-            sizing_config, job.context_length, raw_tokens,
-            **({"focus_topic": job.focus_topic} if stored_charges is not None else {}),
-        )
+        chunk_tokens = working_leaf_chunk_tokens(sizing_config, job.context_length, raw_tokens)
         bounds = levels(
             job.threshold_tokens, job.context_length, chunk_tokens,
             depth_target_ratio=config.depth_target_ratio if config.threshold_full_sweep_enabled else 0.0,
@@ -1535,11 +1531,11 @@ class _LeafPrep:
             minimum = limit = chunk_tokens
             if stored_charges is not None:
                 minimum = limit = working_leaf_chunk_tokens(
-                    config, job.context_length, sum(stored_charges[position:]), focus_topic=job.focus_topic,
+                    config, job.context_length, sum(stored_charges[position:]),
                 )
                 if not (config.dynamic_leaf_chunk_enabled or config.threshold_full_sweep_enabled):
                     context_cap = int(job.context_length * 0.4) if job.context_length >= 50_000 else None
-                    limit = stamped_static_leaf_ceiling(config, context_cap, focus_topic=job.focus_topic)
+                    limit = stamped_static_leaf_ceiling(config, context_cap)
             # #1409: previews over an eighth of the input take the room of messages, so it grows no larger than for a chunk
             # of text. The chunk then ends at the last boundary before that, or the first one after it, with twice the
             # summary we ask for in front, which must be shorter. Without such a boundary it ends as if there were none.
@@ -1586,7 +1582,7 @@ class _LeafPrep:
                     return fallback
             cap = int(job.context_length * 0.4)
             if stored_charges is not None:
-                cap = stamped_leaf_transcript_cap(config, cap, focus_topic=job.focus_topic)
+                cap = stamped_leaf_transcript_cap(config, cap)
             cap = min(cap, _HIDDEN_LEAF_MAX_TOKENS, config.leaf_chunk_tokens * 10 // 3)
             at = position + len(sums) - 1
             while used <= cap and used * max(rates) <= 0.8 * config.summary_timeout_ms / 1000:
@@ -1722,7 +1718,7 @@ class _LeafPrep:
                     result = summarize_leaf_chunk_with_rescue(
                         chunk,
                         config=config,
-                        focus_topic=job.focus_topic,
+                        focus_topic=None,
                         circuit_breaker=job.breaker,
                         spend_guard=_PrepCall(self, guard, job.conversation_id, len(chain) + 1, (job.hermes_home, job.db_path),
                                               job, kept=kept, first_id=first_id),
@@ -2106,7 +2102,6 @@ def _enqueue(engine, history, tokens: int, threshold: int, window: int) -> bool:
     if db_path != ":memory:" and not Path(db_path).is_file():
         return False
     config = copy.copy(engine._config)
-    recent = engine._redact_active_replay_messages(canonical_value(list(history or [])[-64:]))
     raw_owner = getattr(engine, "_unload_group", None)
     owner = raw_owner if getattr(raw_owner, "_is_lcm_unload_group", False) is True else None
     if owner is not None and owner.closing.is_set():
@@ -2128,8 +2123,6 @@ def _enqueue(engine, history, tokens: int, threshold: int, window: int) -> bool:
         threshold_tokens=threshold,
         context_length=window,
         fresh_tail_max_tokens=int(engine._effective_fresh_tail_max_tokens()),
-        # the foreground's own steering hint from recent turns (it steers; it is not summarised content)
-        focus_topic=engine._derive_auto_focus_topic(recent),
         breaker=engine._summary_circuit_breaker,
         foreground_guard=engine._summary_spend_guard,
         # A chat that never waits learns only from preparation. Share just the leaf rates, never the turn budget.

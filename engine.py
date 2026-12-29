@@ -147,7 +147,6 @@ from .ingest_protection import (
     protect_messages_for_ingest,
     quarantine_suspicious_assistant_messages,
     recover_hermes_persisted_output_with_file_stat,
-    redact_sensitive_text,
     redact_sensitive_value,
     restore_ingest_payload_placeholders,
     sensitive_pattern_status,
@@ -397,16 +396,6 @@ _CONDENSATION_LIGHT_GROUP_TOKENS = 512
 # #1123: the smallest source the adaptive leaf rescue shrinks to (the pre-v0.27.0 default leaf chunk)
 _LEAF_RESCUE_FLOOR_TOKENS = 8_000
 _TOTAL_COMPACTIONS_SCOPE = "current_conversation"
-
-# Auto-focus topic derivation: infer a compact focus hint from the most recent
-# real user turns so that summarization can prioritise current user intent.
-# Mirrors Hermes upstream fix/compression-auto-focus-topic (#44687 branch).
-_AUTO_FOCUS_MAX_TURNS = 3
-_AUTO_FOCUS_TURN_MAX_CHARS = 260
-_AUTO_FOCUS_MAX_CHARS = 700
-# escalation._normalized_focus_topic keeps the first 160 chars (its max_chars
-# default); lay out auto-focus so the newest turn fits inside that window (#613).
-_AUTO_FOCUS_PROMPT_MAX_CHARS = 160
 
 _SUMMARY_NODE_NAME_RE = re.compile(r"\[(?:Recent|Session Arc|Durable|Depth-\d+) Summary \(d\d+, node (\d+)\)\]")
 _PRESERVED_TODO_CONTEXT_PREFIX = "[Your active task list was preserved across context compression]"
@@ -15614,114 +15603,6 @@ class LCMEngine(
         )
         pattern = rf"^{block}(?:\n\n---\n\n{block})*$"
         return re.fullmatch(pattern, content, flags=re.DOTALL) is not None
-
-    def _derive_auto_focus_topic(
-        self,
-        messages: List[Dict[str, Any]],
-    ) -> Optional[str]:
-        """Infer a compact focus hint from the most recent real user turns.
-
-        Walks the message list backwards, collecting up to
-        ``_AUTO_FOCUS_MAX_TURNS`` user messages (skipping context summaries
-        and empty turns).  Returns a brief text block suitable for injection
-        into the summarizer prompt as ``focus_topic``.
-        The block is emitted newest first, with its newest bullet sized to
-        survive the 160-char prompt window (#613).
-
-        IMPORTANT: The ``messages`` parameter must be ``working_messages``
-        (output of ``_ingest_messages``), not raw messages.  ``working_messages``
-        has already been redacted by ``_redact_active_replay_messages``.
-
-        As an additional safety layer, text extracted by
-        ``text_content_for_pattern_matching`` is run through
-        ``redact_sensitive_text`` with the active config.  This covers
-        sensitive values that ``_redact_active_replay_messages`` misses
-        (e.g., dict/JSON token content deserialized into text,
-        bearer-style auth text that survived structured-content flattening).
-
-        Mirrors Hermes upstream ``ContextCompressor._derive_auto_focus_topic``
-        from ``fix/compression-auto-focus-topic``, except that both truncation
-        passes here protect the newest turn (issue #90): upstream cuts from the
-        head, which drops the operative request out of a host-composed payload
-        and leaves the summarizer steering on stale intent.
-        """
-        candidates: list[str] = []
-        for idx in range(len(messages) - 1, -1, -1):
-            msg = messages[idx]
-            if msg.get("role") != "user":
-                continue
-            content = msg.get("content")
-            # Skip context compaction summaries — they are synthetic, not
-            # real user intent.
-            if self._is_context_summary_content(content):
-                continue
-            text = (text_content_for_pattern_matching(content) or "").strip()
-            if self._matches_ignore_message_patterns(msg) or self._is_volatile_ignored_quarantine_placeholder(
-                msg,
-                text,
-            ) or self._is_ignored_active_replay_placeholder(msg, text):
-                continue
-            # Additional redaction safety net: run extracted text through the
-            # configured redaction path.  _redact_active_replay_messages uses
-            # parse_json_strings=False for content, so structured content
-            # (dict/JSON tokens, bearer-style auth text) may not be fully
-            # covered.  This extra pass ensures the same redaction rules apply
-            # to whatever text is extracted for the focus topic.
-            text = redact_sensitive_text(text, self._config)
-            if not text:
-                continue
-            text = " ".join(text.split())
-            text = self._clamp_focus_turn_text(text, _AUTO_FOCUS_TURN_MAX_CHARS)
-            candidates.append(text)
-            if len(candidates) >= _AUTO_FOCUS_MAX_TURNS:
-                break
-
-        if not candidates:
-            return None
-
-        # ``candidates`` is newest-first here.  Spend the block budget from the
-        # newest turn backwards so a tight budget drops stale turns rather than
-        # the turn the host is about to answer.
-        header = "Recent user focus: newest first\n"
-        # The prompt normalizer keeps 159 chars plus "…" when longer. Size the
-        # newest bullet so the whitespace-joined header and bullet fit that head.
-        newest_limit = _AUTO_FOCUS_PROMPT_MAX_CHARS - 1 - len(header.strip()) - len(" - ")
-        budget = _AUTO_FOCUS_MAX_CHARS - len(header)
-        selected: list[str] = []
-        for position, item in enumerate(candidates):
-            if position == 0:
-                item = self._clamp_focus_turn_text(item, newest_limit)
-            line = f"- {item}"
-            cost = len(line) + (1 if selected else 0)
-            if cost > budget:
-                if position == 0:
-                    # The newest turn alone overruns the block. Clamp it rather
-                    # than emit a focus topic that states no current intent.
-                    selected.append(f"- {self._clamp_focus_turn_text(item, budget - 2)}")
-                break
-            budget -= cost
-            selected.append(line)
-
-        # Emit newest-first so the prompt's head window holds the current request (#613).
-        return header + "\n".join(selected)
-
-    @staticmethod
-    def _clamp_focus_turn_text(text: str, limit: int) -> str:
-        """Clamp one focus bullet to ``limit`` chars, keeping both ends.
-
-        Gateway hosts compose a user turn as auto-loaded preamble (skill text,
-        reminders) followed by the operative request, so a head-only cut drops
-        exactly the part that states current intent while shorter, older turns
-        survive intact.  Eliding the middle keeps both ends.
-        """
-        if len(text) <= limit:
-            return text
-        if limit <= 1:
-            return "…"
-        keep = limit - 1
-        head = keep // 2
-        tail = keep - head
-        return text[:head].rstrip() + "…" + text[len(text) - tail:].lstrip()
 
     @staticmethod
     def _is_context_summary_content(content: Any) -> bool:

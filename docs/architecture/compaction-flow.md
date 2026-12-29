@@ -141,8 +141,8 @@ preparation job also plan summary merges. The worker runs the leaf step first.
 Merges use at most half the shared background call window, a merge call needs more than half of the limit left and at least two calls, so a limit of 1 allows none. That changes with a depth target once the prepared leaves are enough for the next compaction: due merges then go before further leaves and may use every call left in the window. The worker can prepare merges even when the leaf level rule prepares no
 leaves. A merge that returns a last-resort result is eligible again when its
 sources or summary route change. A threshold sweep can publish matching
-in-memory merges without a model call. A cached merge keeps its original focus
-hint.
+in-memory merges without a model call. Prepared leaves and merges have no topic.
+A typed `/compress <topic>` asks the model directly for both.
 
 With a depth target as well, nobody waits for work that the background can do
 (#3439). A sweep that used prepared leaves also publishes the prepared merges of
