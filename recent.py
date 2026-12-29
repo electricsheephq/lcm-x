@@ -1084,8 +1084,7 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                 @lru_cache(None)
                 def proven(session):
                     here = session == scope or said_here(session, True) and _texts_from_here(
-                        _RecentDayQueries(conn, deadline), engine, said_here, session, window, now, source_times, timed, conversation_id,
-                        coarse=require_summary_leads or not timed)
+                        _RecentDayQueries(conn, deadline), engine, said_here, session, window, now, source_times, timed, conversation_id)
                     refused.update(() if here else (session,))
                     return here
                 from_here = said_here and proven
@@ -2290,24 +2289,18 @@ def _branch_parents(conn, engine, sessions):
     return branches, known
 
 
-def _texts_from_here(conn, engine, said_here, session, window, now, source_times, timed, conversation, coarse):
-    """Whether the summaries that the last finished session has for the window are made of what was said here, and no stored copy of
-    a summary hides where it is from. If not, the session is read like the earlier ones, without them. `coarse`: a summary that also
-    holds other days can be shown, so all of its messages count."""
+def _texts_from_here(conn, engine, said_here, session, window, now, source_times, timed, conversation):
+    """Whether everything that the last finished session has for the window was said here, and no stored copy of a summary hides
+    where it is from. If not, the session is read like the earlier ones, without its summaries."""
     lo, hi = window.start.timestamp(), min(window.end, now).timestamp()
-    try:  # A summary that reaches over an empty day is shown there, too: look at all of its days up to its last one.
-        last = conn.execute(
-            "SELECT max(coalesce(latest_at, created_at)) FROM summary_nodes WHERE session_id = ? AND coalesce(earliest_at, created_at) < ?",
-            (session, hi)).fetchone()[0]
+    try:
         parts = _snapshot_raw_sessions(conn, [session], engine)[0]
         if not all(said_here(part, True) for part in parts):  # Every part before a compaction, too.
             return False
         own = own_times(conn, window.calendar, conversation, parts, carried=source_times.carried) if timed else None
         sent = own.sent if own else "NULL"
         late = " OR observed_at >= ? AND observed_at < ?" if own else ""
-        return _made_from_here(conn, lambda one: said_here(one, True), day_sources(
-            conn, [session], lo, max(hi, (last or 0) + 1), cap=_tools._LCM_RECENT_FRONTIER_WORK_LIMIT,
-            own=source_times, span=(float("-inf"), float("inf")), wide=True, coarse=coarse)) and all(
+        return _summaries_from_here(conn, said_here, session, lo, window.end.timestamp()) and all(
             # A compaction takes a session's summaries along, but not its messages: look for them where they are now.
             text_behind_head(conn, {**dict(zip(("store_id", "session_id", "role", "content"), row)), "session_id": session}) is not None
             for *row, stored, sent_at in conn.rows(
@@ -2316,8 +2309,29 @@ def _texts_from_here(conn, engine, said_here, session, window, now, source_times
                 f"WHERE timestamp >= ? AND (timestamp < ?{late}) AND instr(content, '[Expand for details:')",
                 (json.dumps(parts), lo, hi, *((lo, hi) if own else ())))
             if lo <= message_moment(stored, sent_at, window.calendar) < hi)
-    except _RecentQueryDeadline:
+    except (_RecentQueryDeadline, TypeError, ValueError):  # The time is over, or a list of sources can't be read.
         return False
+
+
+def _summaries_from_here(conn, said_here, session, lo, hi):
+    """Whether each summary of the session that reaches into the time, of whatever level, is made only of messages said here. A reader
+    can show any of these, the finest or the coarsest, for the day or for the last hour, so the proof doesn't ask which it takes."""
+    columns = "SELECT node_id, source_type, source_ids FROM"
+    rows = list(conn.rows(f"{columns} summary_nodes WHERE session_id = ? AND coalesce(earliest_at, created_at) < ? "
+                          "AND coalesce(latest_at, created_at) >= ?", (session, hi, lo)))
+    known, messages = {row[0] for row in rows}, set()
+    while rows:
+        below = set()
+        for _, kind, sources in rows:
+            (below if kind == "nodes" else messages).update(json.loads(sources or "[]"))
+        below -= known
+        rows = list(conn.rows(f"{columns} json_each(?) CROSS JOIN summary_nodes ON node_id = value", (json.dumps([*below]),)))
+        if len(rows) < len(below):
+            return False  # One is gone, so nobody knows what it was made of.
+        known |= below
+    sessions = conn.execute("SELECT session_id, count(*) FROM json_each(?) CROSS JOIN messages ON store_id = value GROUP BY session_id",
+                            (json.dumps([*messages]),)).fetchall()
+    return sum(count for _, count in sessions) == len(messages) and all(said_here(one, True) for one, _ in sessions)
 
 
 def _made_from_here(conn, said_here, sources):
@@ -2367,9 +2381,12 @@ def _read_other_chats(conn, engine, said_here, window, now, family, enabled, tim
     try:
         indexed = timed and has_event_time_index(conn)
         if only is not None:
-            found = dict.fromkeys(_snapshot_raw_sessions(conn, sorted(only), engine)[0], (0, conversation, True))
-        else:
-            found = _window_sessions(conn, others, lo, hi, timed, conversation if said_here else None) if lo < hi else {}
+            for session in _snapshot_raw_sessions(conn, sorted(only), engine)[0]:
+                times = own_times(conn, window.calendar, conversation, (session,), carried=source_times.carried) if timed else None
+                others.hidden |= {row[7] for row in _session_rows(conn, session, conversation, True, lo, hi, times, indexed, day)
+                                  if row[2] == conversation}
+            return others
+        found = _window_sessions(conn, others, lo, hi, timed, conversation if said_here else None) if lo < hi else {}
         chats, heads = {}, {}  # Sessions of one conversation are one chat, and so are those a compaction split.
         for session in sorted(found, key=lambda session: found[session][0], reverse=True):
             if session not in heads:
@@ -2399,7 +2416,7 @@ def _read_other_chats(conn, engine, said_here, window, now, family, enabled, tim
                     continue
                 if not said_here and _other_profile(conversation, names):
                     continue
-                if said_here and (only is not None or not said_here(session)):  # Its call in load_rest would open the words from elsewhere too.
+                if said_here and not said_here(session):  # Its call in load_rest would open the words from elsewhere too.
                     others.hidden |= {row[7] for row in rows if row[2] == conversation}
                     continue
                 if session in branches:

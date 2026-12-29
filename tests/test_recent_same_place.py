@@ -1502,3 +1502,26 @@ def test_every_summary_that_can_be_shown_is_proven(tmp_path, period, reader):
     else:
         answer = json.dumps(chats.ask(period))
         assert "PRIVATE" not in answer and (LEFT_OUT in answer or "The heron pump was repaired." in answer)
+
+
+@pytest.mark.parametrize("change", [{}, {"event_time_dates": False}, {"recent_other_chats": False}], ids=["defaults", "own dates off", "switched off"])
+@pytest.mark.parametrize("ends", ["set", "missing"])
+@pytest.mark.parametrize("period", ["last 1h", "last 6h", "7d"])
+@pytest.mark.parametrize("here", [True, False], ids=["all said here", "one part elsewhere"])
+def test_a_summary_of_one_day_is_proven_for_the_last_hours_too(tmp_path, here, period, ends, change):
+    now = datetime.now(timezone.utc)
+    chats = Chats(tmp_path, temporal_rollups_enabled=False, **change)
+    first, early, late = HERE if here else dict(key="agent:main:local:dm:first", platform="cli"), now - timedelta(hours=5), now - timedelta(minutes=40)
+    _begin(chats, first, "first")
+    old = _node(chats, "last", "early", chats.say("first", "one", "two", at=early, **first), at=early)
+    chats.engine.on_session_end("first", [])
+    _begin(chats, HERE, "last")
+    young = _node(chats, "last", "late", chats.say("last", "three", "four", at=late, **HERE), at=late)
+    both = _node(chats, "last", "The heron pump was repaired.", [old, young], kind="nodes", at=late)
+    with chats.engine._dag.connection as conn:
+        conn.execute("UPDATE summary_nodes SET earliest_at = ? WHERE node_id = ?", (early.timestamp(), both))
+        if ends == "missing":  # As in older stores.
+            conn.execute("UPDATE summary_nodes SET earliest_at = NULL, latest_at = NULL, created_at = ? WHERE node_id = ?", (late.timestamp(), old))
+    chats.engine.on_session_end("last", [])
+    _begin(chats, HERE, "current", parent="last", model_config='{"_reset_from":"last"}')
+    assert ("The heron pump was repaired." in json.dumps(chats.ask(period))) is here
