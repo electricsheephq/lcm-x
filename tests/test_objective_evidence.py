@@ -101,7 +101,8 @@ def test_expand_does_not_call_the_task_our_summary(tmp_path):
         assert "exact_ref" not in result
 
 
-@pytest.mark.parametrize("quoted_kind", ["changed", "foreign", "behind-head", "our-multipart"])
+@pytest.mark.parametrize("quoted_kind", ["changed", "foreign", "behind-head", pytest.param("our-multipart", marks=pytest.mark.xfail(
+    strict=True, reason="as before #4035: the first verified block ends the search; taking the last would hide words between two"))])
 def test_a_quoted_header_in_the_task_does_not_hide_our_summary(tmp_path, quoted_kind):
     from tests.test_issue_1286_joined_summary import TASK
     from tests.test_old_chat_opens_fast import head, marked
