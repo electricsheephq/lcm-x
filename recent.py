@@ -2289,7 +2289,7 @@ def _texts_from_here(conn, engine, said_here, session, window, now, source_times
             "SELECT max(coalesce(latest_at, created_at)) FROM summary_nodes WHERE session_id = ? AND coalesce(earliest_at, created_at) < ?",
             (session, hi)).fetchone()[0]
         parts = _snapshot_raw_sessions(conn, [session], engine)[0]
-        if not all(said_here(part, True) for part in parts):  # It was handed over before the notes, and compacted since.
+        if not all(said_here(part, True) for part in parts):  # Every part before a compaction, too.
             return False
         own = own_times(conn, window.calendar, conversation, parts, carried=source_times.carried) if timed else None
         sent = own.sent if own else "NULL"

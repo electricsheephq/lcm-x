@@ -761,8 +761,7 @@ def test_a_session_from_before_the_notes_that_was_moved_since_is_not_shown(tmp_p
 @pytest.mark.parametrize("event_time_dates", [True, False])
 @pytest.mark.parametrize("copy", [False, True], ids=["words alone", "and a copy of their summary"])
 @pytest.mark.parametrize("period", [f"date:{(NOON - timedelta(days=3)).date()}", f"date:{(NOON - timedelta(days=2)).date()}", "7d"])
-def test_a_session_handed_over_before_the_notes_and_compacted_since_is_not_shown(tmp_path, period, copy, event_time_dates):
-    """Its newest part was said here in full. What was typed at the computer stands in the part before the compaction."""
+def test_a_session_is_shown_only_if_every_part_of_it_was_said_here(tmp_path, period, copy, event_time_dates):
     chats = Chats(tmp_path, temporal_rollups_enabled=False, event_time_dates=event_time_dates)
     chats.engine._store._ensure_identity_anchor_schema()
     computer, day = dict(key="agent:main:local:dm:moved", platform="cli"), NOON - timedelta(days=20)
