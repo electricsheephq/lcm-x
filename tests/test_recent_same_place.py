@@ -380,7 +380,7 @@ def test_a_read_only_dashboard_open_excludes_just_its_session_but_helpers_alone_
     chats.say("after", "a later session", at=NOON + timedelta(hours=1), **HERE)
     first = json.dumps(chats.ask())
     assert "an earlier session" in first
-    assert ("messenger yesterday" in first) is (not opened)
+    assert ("messenger yesterday" in first) is (not opened and noted)
     chats.engine.on_session_end("after", [])
     _begin(chats, HERE, "new", parent="after", model_config=json.dumps({"_reset_from": "after"}))
     second = json.dumps(chats.ask())
@@ -728,22 +728,28 @@ def test_a_session_of_two_conversations_is_shown_in_neither(tmp_path, way):
         _after_new(chats, thread, "groupword", "threadword")
 
 
-def test_sessions_from_before_the_notes_are_left_out_except_the_last_one(tmp_path):
-    chats = Chats(tmp_path, temporal_rollups_enabled=False)
+@pytest.mark.parametrize("event_time_dates", [True, False])
+@pytest.mark.parametrize("place", [DIRECT, HERE, *(_place(app, kind) for app, kind in (
+    ("discord", "channel"), ("discord", "thread"), ("slack", "group"), ("matrix", "group")))], ids=lambda place: ":".join(place["key"].split(":")[2:4]))
+def test_sessions_from_before_the_notes_are_left_out_except_the_last_one_of_a_direct_chat(tmp_path, place, event_time_dates):
+    """Where others read along, only a note says that all of a session was said there."""
+    direct = place is DIRECT
+    chats = Chats(tmp_path, temporal_rollups_enabled=False, event_time_dates=event_time_dates)
     for session in ("older", "old"):
-        _hermes(chats, session)
-        ids = chats.say(session, f"{session}word", "good", "a third word", **HERE)
+        _hermes(chats, session, app=place["platform"])
+        ids = chats.say(session, f"{session}word", "good", "a third word", **place)
         chats.summary(session, f"{session} summary", ids[:2])
-        _bind(chats, session, **HERE)  # The update came in the middle of it: LCM-X has it from before.
+        _bind(chats, session, **place)  # The update came in the middle of it: LCM-X has it from before.
         chats.engine.on_session_end(session, [])
     assert _began(chats) == {}
-    _begin(chats, HERE, "new")
-    chats.say("new", "what did we do?", at=datetime.now(timezone.utc), **HERE)
+    _begin(chats, place, "new")
+    chats.say("new", "what did we do?", at=datetime.now(timezone.utc), **place)
     answer = chats.ask()
-    assert "old summary" in json.dumps(answer["sections"]) and "olderword" not in json.dumps(answer) and "older summary" not in json.dumps(answer)
+    assert ("old summary" in json.dumps(answer["sections"])) is direct and ("oldword" in json.dumps(answer) or "old summary" in json.dumps(answer)) is direct
+    assert "olderword" not in json.dumps(answer) and "older summary" not in json.dumps(answer)
     assert LEFT_OUT in answer["other_chats_note"]
     chats.engine.on_session_end("new", [])
-    _begin(chats, HERE, "newer")
+    _begin(chats, place, "newer")
     _never(chats, "old summary", "oldword")
 
 
@@ -789,19 +795,20 @@ def test_a_session_is_shown_only_if_every_part_of_it_was_said_here(tmp_path, per
         assert LEFT_OUT in answer["other_chats_note"]
 
 
-def test_a_compaction_of_a_session_from_before_the_notes_keeps_the_last_one(tmp_path):
+@pytest.mark.parametrize("place", [DIRECT, HERE], ids=["direct chat", "group"])
+def test_a_compaction_of_a_session_from_before_the_notes_keeps_the_last_one_of_a_direct_chat(tmp_path, place):
     chats = Chats(tmp_path, temporal_rollups_enabled=False)
-    _hermes(chats, "old")
-    ids = chats.say("old", "oldword", "good", **HERE)
-    _bind(chats, "old", **HERE)
+    _hermes(chats, "old", app=place["platform"])
+    ids = chats.say("old", "oldword", "good", **place)
+    _bind(chats, "old", **place)
     chats.summary("old", "old summary", ids)
-    _hermes(chats, "next", parent="old", model_config=None)
-    _bind(chats, "next", **HERE, boundary_reason="compression", old_session_id="old")
-    chats.say("next", "nextword", at=NOON + timedelta(hours=1), stored=datetime.now(timezone.utc), **HERE)
+    _hermes(chats, "next", app=place["platform"], parent="old", model_config=None)
+    _bind(chats, "next", **place, boundary_reason="compression", old_session_id="old")
+    chats.say("next", "nextword", at=NOON + timedelta(hours=1), stored=datetime.now(timezone.utc), **place)
     chats.engine.on_session_end("next", [])
-    _begin(chats, HERE, "new")
-    chats.say("new", "what did we do?", at=datetime.now(timezone.utc), **HERE)
-    assert _began(chats) == {"new": GROUP} and "old summary" in json.dumps(chats.ask()["sections"])
+    _begin(chats, place, "new")
+    chats.say("new", "what did we do?", at=datetime.now(timezone.utc), **place)
+    assert _began(chats) == {"new": place["key"]} and ("old summary" in json.dumps(chats.ask())) is (place is DIRECT)
 
 
 # The note itself.
@@ -1361,19 +1368,20 @@ def test_the_last_finished_session_keeps_its_summaries_with_an_own_copy_before_c
     """The copy stays in the part before the compaction, and the summary it was made of moves on."""
     chats = Chats(tmp_path, temporal_rollups_enabled=False, event_time_dates=event_time_dates)
     chats.engine._store._ensure_identity_anchor_schema()
-    _begin(chats, HERE, "before")
-    said = chats.say("before", "raw question", "raw answer", at=NOON - timedelta(hours=2), **HERE)
+    place = HERE if noted else DIRECT  # A group needs the note.
+    _begin(chats, place, "before")
+    said = chats.say("before", "raw question", "raw answer", at=NOON - timedelta(hours=2), **place)
     chats.summary("before", "The heron pump was repaired.", said, at=NOON - timedelta(hours=2))
     node, = chats.engine._dag.get_session_nodes("before")
-    copy, = chats.say("before", list(summary_part_renderings(node))[0] + "\n\nplease go on", at=NOON - timedelta(hours=1), **HERE)
+    copy, = chats.say("before", list(summary_part_renderings(node))[0] + "\n\nplease go on", at=NOON - timedelta(hours=1), **place)
     with chats.engine._store.connection as conn:
         conn.execute("INSERT INTO message_relations(store_id, kind) VALUES (?, 'generated_unproven')", (copy,))
     _hermes(chats, "compacted", parent="before", model_config=None)
-    _bind(chats, "compacted", **HERE, boundary_reason="compression", old_session_id="before")
-    more = chats.say("compacted", "after compaction", "fine", at=NOON, **HERE)
+    _bind(chats, "compacted", **place, boundary_reason="compression", old_session_id="before")
+    more = chats.say("compacted", "after compaction", "fine", at=NOON, **place)
     chats.summary("compacted", "The otter bridge was painted.", more, at=NOON)
     chats.engine.on_session_end("compacted", [])
-    _begin(chats, HERE, "current", parent="compacted", model_config='{"_reset_from":"compacted"}')
+    _begin(chats, place, "current", parent="compacted", model_config='{"_reset_from":"compacted"}')
     if not noted:  # A session from before the notes: only its summaries can show it.
         with chats.engine._store.connection as conn:
             conn.execute("DELETE FROM metadata WHERE key IN ('session_began:before', 'session_began:compacted')")

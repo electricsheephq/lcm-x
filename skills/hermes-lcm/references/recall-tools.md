@@ -347,14 +347,13 @@ Outside the computer a session counts only if all of this is certain:
 - Every message LCM-X stored of it was said in this conversation.
 - LCM-X has no record that messages in it were taken over from another conversation.
 
-Sessions from before this version have no such note. They are left out, except the last finished session of the running chat.
+Sessions from before this version have no such note. They are left out, except the last finished session of a direct chat.
 
 The summaries of a day count only if that holds for all messages behind them; otherwise the day's own messages stand there,
 and there is no `load_rest`, which would open what is left out. There is none either if not everything of the period was
 looked at: more than 400 messages without a summary, or the time was over. What is not certain is left out, and the note says so. This
-also goes for the last finished session of the running chat: after a chat was handed over from the computer into a group and
-`/new` was sent there, the group no longer sees the summaries of the time at the computer. In the moved chat itself nothing
-changes. Ready day texts of other sessions are used only at the computer. The note ends with one fixed sentence on what the
+also goes for the last finished session of the running chat: after `/handoff` and `/new`, what was said at the computer is not
+shown. In the running chat itself nothing changes. Ready day texts of other sessions are used only at the computer. The note ends with one fixed sentence on what the
 answer covers (only an answer that is full to the last characters lacks it) and gives no hint of any other chat, so a day in
 `empty_ranges`, and `coverage`, speak only of this conversation.
 
@@ -388,8 +387,8 @@ Known limits:
   Desktop (goals, preview). A `/branch` of a chat that Hermes keeps as `oneshot` (`hermes chat -q` without a terminal) or `tool` is
   only counted.
 - Outside the computer these sessions are left out, and the answer says that something is:
-  - sessions from before this version, except the last finished one, which stands there as before: if it was moved here before
-    this version and before LCM-X had it, with its words from elsewhere, until the next `/new`;
+  - sessions from before this version, except the last finished one of a direct chat. In a group or channel, "yesterday" can
+    therefore miss one session after the update, until the next one has ended;
   - a session held in two conversations, such as after `/handoff` or `/resume`;
   - the first session of a thread that was opened with `/branch`;
   - one that had a message before its first turn: a turn that failed before Hermes could make an agent (a login that ran out),
