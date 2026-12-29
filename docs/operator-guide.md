@@ -413,7 +413,7 @@ Older `v0.23.x` stable tags report `hermes-lcm v0.23.x (15 tools)` and
 engine `lcm`. Version text alone is not release proof; verify the loaded commit
 and tag. v0.35.0 is a minor release cut from `main` at `a23c99e0`
 on `release/v0.35.0` and brought up to `main` at `19701ce3` for the second release candidate.
-The `v0.35.0-rc1` tag carries it first, `v0.35.0-rc2` second. It requires Hermes 1.0.3 or newer,
+The `v0.35.0-rc1` tag carries it first, then `v0.35.0-rc2` and `v0.35.0-rc3`. It requires Hermes 1.0.3 or newer,
 as v0.34.2 does. Real-host CI checks Hermes 1.0.3, 1.0.5, 1.0.7, 1.0.8, 1.1.0
 and Hermes `main`.
 The gauntlet runs at the last rc tag. The GA tree must be that rc tree plus the

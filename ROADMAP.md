@@ -16,7 +16,7 @@ This version was written on 26 December 2026, and "today" below means that day. 
 |---|---|---|
 | **v0.34.2** | Compactions in long chats with many large tool outputs lose less time. | shipped 24 December |
 | **v0.34.3** | With a Codex sign-in, LCM-X makes its summaries again. A message sent with `hermes send` while the agent works is stored. | 31 December; the test version is out |
-| **v0.35.0** | The agent finds what was said, and fewer chats stop compacting. Details below. | 14 January 2027; two test versions are out |
+| **v0.35.0** | The agent finds what was said, and fewer chats stop compacting. Details below. | 14 January 2027; three test versions are out |
 | **v0.36.0** | Features that are still switched off become the default or leave the code. Older stores get what new stores get in v0.35.0. | no date yet; we name it here when v0.35.0 ships |
 | **After that** | The list further down. | no dates |
 
