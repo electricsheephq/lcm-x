@@ -11,6 +11,9 @@ from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.summary_prefix import summary_part_renderings
+from tests.invariants.test_issue_1250_handoff import DESKTOP, EARLY, LATER, SESSION, hermes_rows
+from tests.invariants.test_issue_1250_publication_reown import open_engine as open_engine
+from tests.test_issue_3550_compress_first import HostAgent
 
 
 GROUP = "agent:main:telegram:group:-100555"
@@ -19,7 +22,8 @@ NOON = (datetime.now(timezone.utc) - timedelta(days=1)).replace(hour=12, minute=
 NOTE = "The previous session was left out because its conversation could not be verified."
 
 
-def _history(path, *, key=GROUP, first=GROUP, rotate=False, dated=True, copy=False, fresh=True, rollups=False):
+def _history(path, *, key=GROUP, first=GROUP, rotate=False, dated=True, copy=False, fresh=True, rollups=False,
+             platform=None):
     config = LCMConfig(database_path=str(path / "lcm.db"), embeddings_enabled=False,
                        temporal_rollups_enabled=rollups, event_time_dates=dated)
     engine = LCMEngine(config=config, hermes_home=str(path))
@@ -29,18 +33,17 @@ def _history(path, *, key=GROUP, first=GROUP, rotate=False, dated=True, copy=Fal
         host.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT)")
 
     def bind(session, owner, parent=None, *, reset=False, new=True):
-        platform = owner.split(":")[2]
-        if platform == "local":
-            platform = "cli"
+        app = owner.split(":")[2]
+        surface = platform if session == "now" and platform else ("cli" if app == "local" else app)
         if new:
             with sqlite3.connect(path / "state.db") as host:
                 model = {"_reset_from": parent} if reset else {}
                 host.execute("INSERT INTO sessions (id, parent_session_id, source, created_source, "
                              "model_config) VALUES (?,?,?,?,?)",
-                             (session, parent, platform, platform, json.dumps(model)))
+                             (session, parent, surface, surface, json.dumps(model)))
                 host.execute("INSERT INTO messages (session_id, role) VALUES (?, 'user')", (session,))
         extra = {"boundary_reason": "compression", "old_session_id": parent} if parent and not reset else {}
-        engine.on_session_start(session, platform=platform, context_length=200000, hermes_home=str(path),
+        engine.on_session_start(session, platform=surface, context_length=200000, hermes_home=str(path),
                                 conversation_id=owner, **extra)
 
     def put(session, owner, when, texts, summary=None):
@@ -227,3 +230,147 @@ def test_recent_requires_summary_sources(history, kind, sources):
                      (kind, sources))
     answer = tools.lcm_recent({"period": "yesterday"}, engine=engine)
     assert NOTE in answer and "second overview" not in answer
+
+
+@pytest.mark.parametrize("rotate", [False, True])
+@pytest.mark.parametrize("start", [None, DESKTOP, GROUP], ids=["session", "window", "return"])
+def test_recent_compacted_history(open_engine, start, rotate):
+    def begin(place, session=SESSION, parent=None, **boundary):
+        engine = open_engine(fresh_tail_count=2)
+        model = {"_reset_from": parent} if parent and not boundary else {}
+        hermes_rows(engine, (session, place, parent, json.dumps(model)))
+        engine.on_session_start(session, platform="telegram" if place == GROUP else "desktop",
+                                conversation_id=place, context_length=200_000, **boundary)
+        return engine
+
+    begin(start).ingest(list(EARLY))
+    if start == GROUP:
+        begin(DESKTOP).ingest(EARLY + LATER[:2])
+    engine = begin(GROUP)
+    sent = EARLY + LATER + [{"role": "assistant", "content": "The plan is ready."}]
+    engine.ingest(sent)
+    view = engine.compress(sent, force=True)
+    assert engine.last_compression_status == "compacted"
+    assert "Cobalt summary." in json.dumps(view)
+    assert [m["content"] for m in view[-2:]] == [m["content"] for m in sent[-2:]]
+    rows = engine._store.get_session_messages(SESSION)
+    assert [row["content"] for row in rows] == [row["content"] for row in sent]
+    assert {row["conversation_id"] for row in rows} == {GROUP}
+    if rotate:
+        engine = begin(GROUP, "next", SESSION, boundary_reason="compression", old_session_id=SESSION)
+    last = engine.current_session_id
+    engine.on_session_end(last, [])
+    current = begin(GROUP, "now", last)
+    assert current._lifecycle.get_by_conversation(GROUP).last_finalized_session_id == last
+    answer = tools.lcm_recent({"period": "today"}, engine=current)
+    assert NOTE in answer and "Cobalt" not in answer
+
+
+@pytest.mark.parametrize("source", ["cli", "desktop", "tui", "gui", "local", "acp"])
+@pytest.mark.parametrize("rotate", [False, True])
+def test_recent_session_sources(history, source, rotate):
+    engine = history(rotate=rotate)
+    engine._store.append("a", {"role": "user", "content": "another draft"}, source=source, conversation_id=GROUP)
+    answer = tools.lcm_recent({"period": "7d"}, engine=engine)
+    assert NOTE in answer and "second overview" not in answer
+
+
+@pytest.mark.parametrize("key,platform", [
+    ("agent:main:line:room:1", "line"), ("agent:main:feishu:forum:1", "feishu"),
+    ("agent:main:webhook:event:1", "webhook"), ("agent:main:detached:one", "telegram"),
+    ("agent:main:local:dm:room", "bot_room"), ("agent:main:future:new:one", "future"),
+])
+def test_recent_conversation_kinds(history, key, platform):
+    engine = history(key=key, platform=platform)
+    answer = tools.lcm_recent({"period": "7d"}, engine=engine)
+    assert NOTE in answer and "early revision" not in answer
+
+
+def test_recent_reads_history_once(history, monkeypatch):
+    engine = history(rollups=True)
+    check, reads = recent._recent_finalized, []
+
+    def count(*args, **kwargs):
+        reads.append(1)
+        return check(*args, **kwargs)
+
+    monkeypatch.setattr(recent, "_recent_finalized", count)
+    answer = tools.lcm_recent({"period": "yesterday"}, engine=engine)
+    assert "second overview" in answer and len(reads) == 1
+
+
+def test_recent_running_session(history):
+    engine = history()
+    with engine._dag.connection as conn:
+        conn.execute("UPDATE lcm_lifecycle_state SET last_finalized_session_id='now' WHERE conversation_id=?", (GROUP,))
+    engine._record_rotation_predecessor("now", "now")
+    answer = tools.lcm_recent({"period": "today"}, engine=engine)
+    assert NOTE not in answer and "error" not in json.loads(answer)
+
+
+def test_recent_history_budget(history, monkeypatch):
+    engine = history(rollups=True)
+    clock = [0.0]
+    monkeypatch.setattr(recent, "monotonic", lambda: clock[0])
+
+    def tick(sql):
+        if "WITH RECURSIVE history" in sql:
+            clock[0] = 0.51
+
+    conn = engine._dag.connection
+    conn.set_trace_callback(tick)
+    try:
+        answer = tools.lcm_recent({"period": "yesterday"}, engine=engine)
+    finally:
+        conn.set_trace_callback(None)
+    assert NOTE in answer and "second overview" not in answer
+
+
+@pytest.mark.parametrize("record", ["session_route_names", "reowned_session_rows"])
+@pytest.mark.parametrize("rotate", [False, True])
+def test_recent_uses_session_records(history, record, rotate):
+    engine = history(rotate=rotate)
+    engine._store.write_metadata_json([f"{record}:a"], "[]")
+    answer = tools.lcm_recent({"period": "7d"}, engine=engine)
+    assert NOTE in answer and "second overview" not in answer
+
+
+def test_recent_uses_stored_sources(open_engine):
+    engine = open_engine()
+    chat = HostAgent(engine, SESSION, platform="telegram", key=GROUP, toolsets=("terminal", "file"))
+    chat.turn(list(EARLY))
+    other = HostAgent(open_engine(), SESSION, platform="cli", toolsets=("terminal", "file"))
+    other.turn(EARLY + LATER[:2])
+    rows = engine._store.get_session_messages(SESSION)
+    assert [(row["source"], row["conversation_id"]) for row in rows[-2:]] == [("cli", GROUP)] * 2
+    chat.close([])
+    current = open_engine()
+    HostAgent(current, "now", platform="telegram", key=GROUP, toolsets=("terminal", "file"))
+    answer = tools.lcm_recent({"period": "today"}, engine=current)
+    assert NOTE in answer and "Cobalt" not in answer
+
+
+@pytest.mark.parametrize("tool", [tools.lcm_grep, tools.lcm_recall])
+@pytest.mark.parametrize("late", [False, True])
+def test_recent_scope_budget(history, monkeypatch, tool, late):
+    engine = history()
+    clock, decisions = [0.0], []
+    monkeypatch.setattr(recent, "monotonic", lambda: clock[0])
+    check = recent._recent_finalized
+
+    def observe(*args):
+        decisions.append(check(*args))
+        return decisions[-1]
+
+    def tick(sql):
+        if late and "WITH RECURSIVE history" in sql:
+            clock[0] = 0.51
+
+    monkeypatch.setattr(recent, "_recent_finalized", observe)
+    conn = engine._lifecycle.connection
+    conn.set_trace_callback(tick)
+    try:
+        answer = tool({"query": "what"}, engine=engine, live_messages=[{"role": "user", "content": "what did we do?"}])
+    finally:
+        conn.set_trace_callback(None)
+    assert "error" not in json.loads(answer) and decisions == [None if late else "a"]

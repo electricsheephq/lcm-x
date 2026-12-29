@@ -30,7 +30,8 @@ from .day_sources import (
     mixed_day_replays,
     observed_rows_by_day,
 )
-from .lifecycle_state import LifecycleStateStore
+from .db_bootstrap import session_route_names_key
+from .lifecycle_state import LifecycleStateStore, reowned_session_rows_key
 from .message_copy import content_hash
 from .rollup_periods import (
     CoverageNode,
@@ -197,8 +198,10 @@ def _recent_conversation_scope_session_ids(engine: "LCMEngine") -> list[str]:
     conversation_id = getattr(engine, "current_conversation_id", None)
     if lifecycle is not None and conversation_id:
         try:
+            deadline = monotonic() + _READ_SECONDS
             state = lifecycle.get_by_conversation(conversation_id)
-            last = state and _recent_finalized(engine, lifecycle, conversation_id, state.last_finalized_session_id)
+            last = _recent_finalized(engine, lifecycle, conversation_id, state and state.last_finalized_session_id,
+                                     deadline)
         except Exception:  # pragma: no cover - defensive read-only degradation
             state = None
         if state is not None:
@@ -547,6 +550,7 @@ def _legacy_response(engine, window, requested_limit, limit, rollups, fallback_r
 
 MAX_DAY_PROBES = 400
 _OMITTED = "The previous session was left out because its conversation could not be verified."
+_LOCAL_PLATFORMS = {"cli", "desktop", "tui", "acp", "local", "gui"}
 _ONE_PERSON_DMS = {"telegram", "discord", "whatsapp", "whatsapp_cloud", "signal", "mattermost", "bluebubbles", "sms"}
 _DAY_SAMPLE = 16
 _RAW_HANDLES = 3
@@ -617,18 +621,20 @@ class _SnapshotStoreReads:
         self.omitted = False
 
 
-def _recent_finalized(engine, store, conversation, last):
+def _recent_finalized(engine, store, conversation, last, deadline):
     parts = conversation.split(":", 4)[2 if conversation.startswith("agent:") else 0:]
-    if not last or len(parts) < 2 or parts[1] not in {"dm", "group", "channel", "supergroup", "thread", "topic"}:
+    platform = getattr(engine, "current_session_platform", None)
+    if not last or last == engine.current_session_id or (not platform and ":" not in conversation):
         return last
-    app, kind = parts[:2]
-    if kind == "dm" and app in _ONE_PERSON_DMS | {"api_server", "local", "desktop", "cli", "tui", "acp", "gui"}:
+    app, direct = (parts[0] if parts else ""), parts[1:2] == ["dm"]
+    if platform == "api_server" or (direct and app == platform and app in _ONE_PERSON_DMS):
         return last
-    conn = store.connection
-    sessions, complete = _snapshot_raw_sessions(conn, [last], engine)
+    if platform in _LOCAL_PLATFORMS and (":" not in conversation or direct and app in _LOCAL_PLATFORMS):
+        return last
+    conn = _RecentDayQueries(store.connection, deadline)
     # Before v0.19 only the platform was stored. Keep that history on its own messenger.
     other = ("CASE WHEN coalesce(trim(conversation_id), '') = '' THEN source IS NOT :app "
-             "ELSE trim(conversation_id) != :conversation END")
+             "ELSE trim(conversation_id) != :conversation END OR source IN (SELECT value FROM json_each(:local))")
     # Check every level, including summaries outside the window. A later message can repeat one.
     sql = f"""
         WITH RECURSIVE history(id) AS (
@@ -637,24 +643,32 @@ def _recent_finalized(engine, store, conversation, last):
             SELECT j.value FROM history h JOIN summary_nodes n ON n.node_id=h.id, json_each(n.source_ids) j
             WHERE n.source_type='nodes' AND j.value < h.id
         )
-        SELECT 1 FROM messages WHERE session_id IN (SELECT value FROM json_each(:sessions)) AND {other}
+        SELECT {other} FROM messages WHERE session_id IN (SELECT value FROM json_each(:sessions))
         UNION ALL
-        SELECT 1 FROM history h LEFT JOIN summary_nodes n ON n.node_id=h.id
-        LEFT JOIN json_each(n.source_ids) j
-        LEFT JOIN messages m ON n.source_type='messages' AND m.store_id=j.value
-        WHERE json_type(n.source_ids) IS NOT 'array' OR j.type IS NOT 'integer'
+        SELECT json_type(n.source_ids) IS NOT 'array' OR j.type IS NOT 'integer'
            OR CASE n.source_type WHEN 'nodes' THEN j.value >= h.id
                   WHEN 'messages' THEN m.store_id IS NULL OR {other} ELSE 1 END
-        LIMIT 1"""
+        FROM history h LEFT JOIN summary_nodes n ON n.node_id=h.id
+        LEFT JOIN json_each(n.source_ids) j
+        LEFT JOIN messages m ON n.source_type='messages' AND m.store_id=j.value"""
     try:
-        args = {"sessions": json.dumps(sessions), "app": app, "conversation": conversation}
-        if complete and not conn.execute(sql, args).fetchone():
-            return last
-    except sqlite3.Error:
+        sessions, complete = _snapshot_raw_sessions(conn, [last], engine)
+        for part in sessions:
+            moved = (reowned_session_rows_key(part), session_route_names_key(part))
+            if not complete or conn.execute("SELECT 1 FROM metadata WHERE key IN (?, ?)", moved).fetchone():
+                return None
+        args = {"sessions": json.dumps(sessions), "app": app, "conversation": conversation,
+                "local": json.dumps(sorted(_LOCAL_PLATFORMS))}
+        # Stream the verdicts so we can stop without replacing the shared connection's progress handler.
+        for (other_chat,) in conn.execute(sql, args):
+            if other_chat or monotonic() >= deadline:
+                return None
+        return last if monotonic() < deadline else None
+    except (sqlite3.Error, _RecentQueryDeadline):
         return None
 
 
-def _snapshot_family(store, engine, scope):
+def _snapshot_family(store, engine, scope, deadline):
     conversation = getattr(engine, "current_conversation_id", None)
     if getattr(engine, "_lifecycle", None) is not None and conversation:
         try:
@@ -663,7 +677,7 @@ def _snapshot_family(store, engine, scope):
             logger.debug("LCM recent family read failed", exc_info=True)
             return [scope], exc
         if state is not None:
-            last = _recent_finalized(engine, store, conversation, state.last_finalized_session_id)
+            last = _recent_finalized(engine, store, conversation, state.last_finalized_session_id, deadline)
             store.omitted = last != state.last_finalized_session_id
             return list(dict.fromkeys(
                 str(session) for session in (scope, state.current_session_id, last) if session
@@ -1110,7 +1124,7 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                 if owns_transaction:
                     conn.execute("BEGIN DEFERRED")
                 store = _SnapshotStoreReads(conn)
-                family, rollup_family_error = _snapshot_family(store, engine, scope) if enabled else ([scope], None)
+                family, rollup_family_error = _snapshot_family(store, engine, scope, deadline)
                 # Read the zone note in the rollups' snapshot. Rollups of another
                 # zone are missing for every path below, the legacy one included.
                 mismatch = enabled and (calendar.unknown or (stored_rollup_zone(conn) or "UTC") != calendar.name)
@@ -1122,10 +1136,9 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                 if require_summary_leads and rollups:
                     rollups, reason = [], "rollups_without_summary_leads"
                 leaf_family_error = None
-                if not rollups:
-                    # Main resolves the family again on the leaf path, including
-                    # when the earlier rollup lookup failed transiently.
-                    family, leaf_family_error = _snapshot_family(store, engine, scope)
+                if not rollups and rollup_family_error is not None:
+                    # Only a transient lookup failure needs another read in the same snapshot.
+                    family, leaf_family_error = _snapshot_family(store, engine, scope, deadline)
                 # Main's bounded read keeps its own SQLite waits and frontier
                 # semantics even when acquiring the lock spent the deadline.
                 legacy_bytes, frontier_count = _legacy_response(

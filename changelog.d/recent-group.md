@@ -1,1 +1,1 @@
-- Fix: In shared chats, `lcm_recent` checks that earlier messages and summaries belong to the conversation and says when it leaves out a previous session.
+- Fix: In shared chats, `lcm_recent` checks earlier history once and says when it cannot verify it in time.
