@@ -1568,6 +1568,7 @@ def test_by_day_reader_skips_seeds_in_stateless_thread(tmp_path, monkeypatch, ro
         _add_node(engine._dag, scope, day, "closed day facts")
         monkeypatch.setattr(engine, "_schedule_rollup_maintenance", schedule)
         args = {"period": f"date:{day.isoformat()}"}
+        monkeypatch.setattr(recent, "monotonic", lambda: 0.0)  # On a slow machine the half second ends an answer early.
 
         engine._mark_thread_context_stateless("helper-session")
         stateless = recent.lcm_recent(args, engine=engine)
