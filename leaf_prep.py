@@ -2,7 +2,7 @@
 
 Turn end (the post_llm_call hook, after its ingest) only enqueues a snapshot: the binding, the durable frontier,
 a copy of the config, the host token count and a ``contextvars.copy_context()``. One daemon thread per process
-runs the jobs, each inside its enqueue-time context. A job never touches the live engine: it opens its own
+runs the jobs, each inside its enqueue-time context. For preparation it opens its own
 read-only SQLite connection, reads the owned rows above the durable frontier (never the fresh tail), and
 summarises one chunk per leaf through the foreground's
 summariser with that snapshot, its own breaker keys (``prep:``), its own spend guard and no foreground budget.
@@ -12,7 +12,7 @@ Prepared leaves live in a bounded in-memory cache. At the crossing, compress() p
 starts at the durable frontier through the fenced publication, re-checking each leaf's coverage digest, route
 fingerprint and any stamp times and sender tags inside the publication transaction; a rejected leaf ends the chain and the foreground
 path runs as before. A shutdown or a storage rebind empties the cache. ``prep_file`` keeps a copy
-beside the database for the next start (``restore``); nothing is written into the database off-turn.
+beside the database for the next start (``restore``). Only a proven survival-cut prefix can publish off-turn.
 """
 
 from __future__ import annotations
@@ -172,6 +172,8 @@ class _Job:
     foreground_guard: Any
     context: contextvars.Context = field(repr=False)
     dependent_records: tuple = ()  # the session's marked ignored-dependent replies, read at enqueue
+    hidden_end: int = 0
+    publisher: Any = None
     merge_plan: tuple[tuple[_MergeSource, ...], ...] = ()
     merges_first: bool = False
     early: bool = False  # more than 15 % of the window below the trigger
@@ -1316,6 +1318,7 @@ class _LeafPrep:
             job.tokens - bounds[1] + chunk_tokens
         )  # D-10: down to L, plus one chunk of lookahead
 
+        hidden = sum(row["store_id"] <= job.hidden_end for row in rows)
         position, freed = 0, 0
         chain = self.ready_chain(job.db_path, job.conversation_id, job.frontier)
         for index, leaf in enumerate(chain):
@@ -1337,6 +1340,13 @@ class _LeafPrep:
                     self._remove_locked(job.key, chain[index:], None)
                 chain = chain[:index]
                 break
+            if position < hidden:
+                if position + len(covered) > hidden:
+                    self.reject(*job.key, chain[index:], "host_unit_split")
+                    chain = chain[:index]
+                    break
+                if not job.publisher(leaf, rows[position:position + len(covered)]):
+                    return
             position += len(covered)
             freed += leaf.source_tokens - leaf.summary_tokens
         guard = self._guard(job)
@@ -1451,7 +1461,8 @@ class _LeafPrep:
             return leaf_host_unit_end(position, safe_end, len(rows), unit_end) or position
 
         starts_early = bounds[0] < job.threshold_tokens - 0.15 * job.context_length
-        while freed < need and len(chain) < self._leaf_limit(job.key, starts_early) and position < len(rows):
+        while position < hidden or (freed < need and position < len(rows)
+                                    and len(chain) < self._leaf_limit(job.key, starts_early)):
             if self._gives_way(job):
                 return
             if _is_stored_preserved_context(rows[position]):
@@ -1484,6 +1495,8 @@ class _LeafPrep:
                 if self.generation(job.db_path) != job.generation:
                     return
                 end = chunk_end(measure)
+                if position < hidden and (end == position or end > hidden) and boundary(hidden):
+                    end = hidden  # even a short final piece must not take the first visible turn with it
                 if end == position or end > unavailable:
                     return
                 for index in range(position, end):
@@ -1626,6 +1639,8 @@ class _LeafPrep:
             self.save_changed()
             if late:
                 return  # this job's picture of the chat is old; the next turn's job goes on behind the leaf
+            if position < hidden and (leaf.covered_end > job.hidden_end or not job.publisher(leaf, covered_rows)):
+                return
             for message in result.chunk:
                 saved_tools.pop(id(message), None)
             chain.append(leaf)
@@ -1941,12 +1956,69 @@ def _enqueue(engine, history, tokens: int, threshold: int, window: int) -> bool:
         ),
     )
     job.early = tokens < threshold - 0.15 * window
+    cut = getattr(engine, "_prep_cut", None)
+    if cut and cut[1] > job.frontier and cut[0] == engine._emission_binding():
+        # A failed match is not evidence of absence. Account for the whole retained view, including late results.
+        live = [m for m in history if m.get("role") != "system" and not engine._is_verified_replay_scaffold_message(m)]
+        mapped = engine._get_store_id_map_for_messages(live)
+        if live and all(mapped.get(id(m), 0) > cut[1] for m in live) and not getattr(mapped, "held", None):
+            job.hidden_end = cut[1]
+            job.publisher = _cut_publisher(engine, job, cut)
     if config.background_leaf_prep_enabled and config.background_merge_prep_enabled:
         try:
             job.merge_plan = _plan_merges(engine, job)
         except Exception:
             logger.debug("LCM background merge planning failed", exc_info=True)
     return _LEAF_PREP.enqueue(job)
+
+
+def _cut_publisher(engine, job, cut):
+    from .summary_stamps import citation_dates_enabled, with_coverage_line
+
+    owner, call, turn = weakref.ref(engine), engine._compress_calls, _LEAF_PREP._turn_ends.get(job.key)
+    def publish(leaf, rows):
+        engine = owner()
+        if not engine or leaf.session_id != job.session_id or _LEAF_PREP._gives_way(job):
+            return False
+        ids = list(leaf.covered_store_ids)
+        calls = Counter(_tool_call_id(c) for r in rows for c in r.get("tool_calls") or ())
+        if calls != Counter(r.get("tool_call_id") for r in rows if r["role"] == "tool"):
+            return False
+        cached = leaf
+        if origin_tags_enabled(job.config):
+            leaf = replace(leaf, promotion_user_groups={r["store_id"]: (r["store_id"],)
+                                                       for r in rows if r["role"] == "user"})
+        def verify(conn):
+            engine._prepared_leaf_revalidation(leaf)(conn)
+            current = select_conversation_range(conn, "store_id, role, tool_call_id", job.session_id,
+                                                job.conversation_id, job.frontier, leaf.covered_end)
+            shape = [(r["store_id"], r["role"], r.get("tool_call_id")) for r in rows]
+            if ([tuple(r) for r in current if r[0] in ids] != shape
+                    or engine._compress_calls != call or engine._prep_cut is not cut or _LEAF_PREP._gives_way(job)
+                    or not _LEAF_PREP._current(job, conn) or _LEAF_PREP._turn_ends.get(job.key) != turn):
+                raise PromotionRejected("binding_changed")
+        def commit(e):
+            if (e._emission_binding() != cut[0] or str(e._store.db_path) != job.db_path or e._compaction_is_closing()
+                    or _LEAF_PREP._turn_ends.get(job.key) != turn or not e._config.background_leaf_prep_enabled):
+                return False
+            text = leaf.summary
+            if job.config.summary_coverage_line:
+                text = with_coverage_line(e._store.connection, ids, "messages", text, job.config.summary_time_zone,
+                                       deterministic=leaf.level == 3, citation_dates=citation_dates_enabled(job.config))
+            first, last = e._store.get_time_bounds(ids)
+            node = SummaryNode(session_id=job.session_id, summary=text, source_ids=ids, token_count=count_tokens(text),
+                               source_token_count=leaf.source_tokens, earliest_at=first, latest_at=last,
+                               created_at=time.time(), expand_hint=e._extract_expand_hint(leaf.summary))
+            e._publish_leaf_node(node, level=leaf.level, model=leaf.model, expected_frontier=leaf.start_frontier,
+                                 consumed_store_ids=ids, publication_excluded_store_ids=list(leaf.excluded_store_ids),
+                                 filter_exclusion_proofs={}, carried_ranges=e._load_compression_carry_ranges(),
+                                 store_complete=True, before_publication=verify)
+            e._last_compacted_store_id = job.frontier = leaf.covered_end
+            _LEAF_PREP.promoted(*job.key, cached)
+            e._invalidate_rollups_for_published_node(node)
+            return True
+        return engine._run_stably(commit, timeout=0).value
+    return publish
 
 
 def forget(real_path) -> None:
