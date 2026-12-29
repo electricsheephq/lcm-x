@@ -593,7 +593,7 @@ The scanner also lists these lower-severity (medium/low) findings:
   maintainer skills and config examples that reference `AGENTS.md`,
   `config.yaml`, or loopback endpoints.
 
-`hermes plugins validate` also warns that the 16 `provides_tools` are not
+`hermes plugins validate` also warns that the 14 `provides_tools` are not
 registered by `register()`: LCM-X serves its tools through the context-engine
 tool schemas (`ContextEngine.get_tool_schemas`), which is the intended path.
 
