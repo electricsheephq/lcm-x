@@ -286,7 +286,7 @@ def test_a_good_end_under_half_a_chunk_beats_a_later_split(prepare):
     assert first.covered_store_ids == (1, 2) and following.covered_store_ids == (3, 4, 5)
 
 
-@pytest.mark.parametrize("failure", ["size", "timeout", "empty", "slow", "unknown", "file", "unusable"])
+@pytest.mark.parametrize("failure", ["size", "timeout", "empty", "slow", "unknown", "file", "unusable", "quota"])
 def test_a_failed_or_too_slow_extension_goes_back_to_the_original_end(prepare, provider, monkeypatch, failure):
     from hermes_lcm import engine as summary
 
@@ -324,6 +324,8 @@ def test_a_failed_or_too_slow_extension_goes_back_to_the_original_end(prepare, p
 
     def answer(prompt):
         prompts.append(prompt)
+        if failure == "quota":
+            raise RuntimeError("Error code: 429 - insufficient_quota: You exceeded your current quota")
         if failure == "size" and len(prompts) <= 2:
             raise RuntimeError("maximum context length exceeded")
         if "start alpha" in prompt and "pair-7" in prompt:
@@ -335,6 +337,9 @@ def test_a_failed_or_too_slow_extension_goes_back_to_the_original_end(prepare, p
 
     provider.result = answer
     _turn_end(engine, view, tokens_now=NOW)
+    if failure == "quota":
+        assert len(prompts) == 1 and "pair-7" in prompts[0] and not _ready(engine)  # it waits, as main does
+        return
     if failure == "size":
         assert "...[truncated]..." not in prompts[2]
     assert _ready(engine) and not engine._summary_circuit_breaker._open_until

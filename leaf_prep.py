@@ -1631,7 +1631,7 @@ class _LeafPrep:
                            if rescue_cost is not None and position + 1 < end else {}),
                     )
             except LeafPrepUnavailable:
-                if extended_budget is not None:
+                if extended_budget is not None and not job.again_at:  # set by a quota stop: ask nothing more now
                     continue  # the longer piece holds something unusable: the ordinary one at once
                 return
             except Exception:
