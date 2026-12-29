@@ -16,6 +16,7 @@ import pytest
 from hermes_lcm import engine, recent
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.summary_prefix import summary_part_renderings
+from tests.test_adaptive_retrieval import _call as _call_retrieval, _start as _start_retrieval
 from tests.test_recent_other_chats import (  # noqa: F401
     DM, DM_TWO, GROUP, NOON, ONE, TWO, WINDOW, Chats, _never, _place, _sessions, _statements, chats, hermes, slow_clock,
     KINDS, PLATFORMS,
@@ -1439,7 +1440,165 @@ def test_the_running_chat_keeps_a_summary_of_words_from_elsewhere(tmp_path):
     assert "a summary the chat came with" in shown and "repaired" in shown
 
 
-def test_the_switch_brings_back_the_answer_of_before(tmp_path):
+def test_the_switch_adds_nothing_and_the_check_stays_on(tmp_path):
+    """Switched off, only the running chat and its last finished session are read, as before #3280. But the question where something
+    was said is no addition: that session has to pass it all the same, and the answer says that something is left out."""
     chats = Chats(tmp_path, temporal_rollups_enabled=False, recent_other_chats=False)
     seen = {step: chats.ask() for step in _handover(chats)}
-    assert "PRIVATE summary" in json.dumps(seen["third"]) and not any("other_chats_note" in answer for answer in seen.values())
+    assert all("PRIVATE summary" in json.dumps(seen[step]) and "other_chats_note" not in seen[step] for step in ("moved", "compacted"))
+    assert "PRIVATE" not in json.dumps(seen["third"]) and seen["third"]["other_chats_note"] == LEFT_OUT
+    assert "other_chats" in seen["third"]["incomplete_reasons"] and seen["third"]["coverage"] == "incomplete"
+    assert not any("other_chats" in answer for answer in seen.values()) and "other_chats_note" not in seen["fourth"]
+
+
+@pytest.mark.parametrize("reader", ["switched off", "lcm_retrieve"])
+@pytest.mark.parametrize("place, noted, shown", [
+    (HERE, True, True), (HERE, False, False), (DIRECT, True, True), (DIRECT, False, True)],
+    ids=["group", "group, no note", "direct chat", "direct chat, no note"])
+def test_every_reader_of_the_last_finished_session_asks_where_it_was_said(tmp_path, reader, place, noted, shown):
+    chats = Chats(tmp_path, temporal_rollups_enabled=False, recent_other_chats=reader == "lcm_retrieve", adaptive_retrieval_enabled=True)
+    _begin(chats, place, "last")
+    chats.summary("last", "The heron pump was repaired.", chats.say("last", "one", "two", **place))
+    node, = chats.engine._dag.get_session_nodes("last")
+    chats.engine.on_session_end("last", [])
+    _begin(chats, place, "current", parent="last", model_config='{"_reset_from":"last"}')
+    if not noted:
+        with chats.engine._store.connection as conn:
+            conn.execute("DELETE FROM metadata WHERE key = 'session_began:last'")
+            conn.execute("UPDATE metadata SET value = ? WHERE key = 'session_began_since'", (str(NOON.timestamp() + 3600),))
+    if reader == "switched off":
+        answer = chats.ask()
+        assert ("repaired" in json.dumps(answer["sections"])) is shown and answer.get("other_chats_note") == (None if shown else LEFT_OUT)
+        return
+    retrieval = _start_retrieval(chats.engine, identity_changes={"conversation_id": place["key"]})
+    answer = _call_retrieval(chats.engine, action="search", retrieval_id=retrieval["retrieval_id"], missing_slot="visits", tool="lcm_recent",
+                             tool_args={"period": "yesterday"})
+    assert (node.node_id in [lead.get("node_id") for lead in answer["leads"]]) is shown and answer.get("incomplete") == (None if shown else LEFT_OUT)
+    assert ("repaired" in json.dumps(answer)) <= shown
+
+
+@pytest.mark.parametrize("reader", ["own dates on", "own dates off", "switched off", "switched off, own dates off", "lcm_retrieve"])
+@pytest.mark.parametrize("period", ["yesterday", "7d", "30d"])
+def test_every_summary_that_can_be_shown_is_proven(tmp_path, period, reader):
+    """A summary of two others reaches over many days. Its younger part was said here, its older one was carried over from elsewhere."""
+    chats = Chats(tmp_path, temporal_rollups_enabled=False, recent_other_chats="switched" not in reader, event_time_dates="dates off" not in reader,
+                  adaptive_retrieval_enabled=True)
+    computer, long_ago = dict(key="agent:main:local:dm:elsewhere", platform="cli"), NOON - timedelta(days=12)
+    _begin(chats, computer, "elsewhere")
+    old = _node(chats, "last", "PRIVATE summary", chats.say("elsewhere", "PRIVATE words", "PRIVATE answer", at=long_ago, **computer), at=long_ago)
+    chats.engine.on_session_end("elsewhere", [])
+    _begin(chats, HERE, "last")
+    young = _node(chats, "last", "The heron pump was repaired.", chats.say("last", "one", "two", **HERE))
+    both = _node(chats, "last", "PRIVATE summary of both", [old, young], kind="nodes")
+    with chats.engine._dag.connection as conn:
+        conn.execute("UPDATE summary_nodes SET earliest_at = ? WHERE node_id = ?", (long_ago.timestamp(), both))
+    chats.engine.on_session_end("last", [])
+    _begin(chats, HERE, "current", parent="last", model_config='{"_reset_from":"last"}')
+    if reader == "lcm_retrieve":
+        retrieval = _start_retrieval(chats.engine, identity_changes={"conversation_id": GROUP})
+        answer = _call_retrieval(chats.engine, action="search", retrieval_id=retrieval["retrieval_id"], missing_slot="visits", tool="lcm_recent",
+                                 tool_args={"period": period})
+        assert not {old, both} & {lead.get("node_id") for lead in answer["leads"]} and answer["incomplete"] == LEFT_OUT
+    else:
+        answer = json.dumps(chats.ask(period))
+        assert "PRIVATE" not in answer and (LEFT_OUT in answer or "The heron pump was repaired." in answer)
+
+
+@pytest.mark.parametrize("change", [{}, {"event_time_dates": False}, {"recent_other_chats": False}], ids=["defaults", "own dates off", "switched off"])
+@pytest.mark.parametrize("ends", ["set", "missing"])
+@pytest.mark.parametrize("period", ["last 1h", "last 6h", "7d"])
+@pytest.mark.parametrize("here", [True, False], ids=["all said here", "one part elsewhere"])
+def test_a_summary_of_one_day_is_proven_for_the_last_hours_too(tmp_path, here, period, ends, change):
+    now = datetime.now(timezone.utc)
+    chats = Chats(tmp_path, temporal_rollups_enabled=False, **change)
+    first, early, late = HERE if here else dict(key="agent:main:local:dm:first", platform="cli"), now - timedelta(hours=5), now - timedelta(minutes=40)
+    _begin(chats, first, "first")
+    old = _node(chats, "last", "early", chats.say("first", "one", "two", at=early, **first), at=early)
+    chats.engine.on_session_end("first", [])
+    _begin(chats, HERE, "last")
+    young = _node(chats, "last", "late", chats.say("last", "three", "four", at=late, **HERE), at=late)
+    both = _node(chats, "last", "The heron pump was repaired.", [old, young], kind="nodes", at=late)
+    with chats.engine._dag.connection as conn:
+        conn.execute("UPDATE summary_nodes SET earliest_at = ? WHERE node_id = ?", (early.timestamp(), both))
+        if ends == "missing":  # As in older stores.
+            conn.execute("UPDATE summary_nodes SET earliest_at = NULL, latest_at = NULL, created_at = ? WHERE node_id = ?", (late.timestamp(), old))
+    chats.engine.on_session_end("last", [])
+    _begin(chats, HERE, "current", parent="last", model_config='{"_reset_from":"last"}')
+    assert ("The heron pump was repaired." in json.dumps(chats.ask(period))) is here
+
+
+@pytest.mark.parametrize("switch", [True, False], ids=["defaults", "switched off"])
+@pytest.mark.parametrize("period", [f"date:{(NOON - timedelta(days=3)).date()}", "7d"])
+@pytest.mark.parametrize("here", [True, False], ids=["all said here", "summary from elsewhere"])
+def test_a_summary_that_a_message_is_a_copy_of_is_proven_too(tmp_path, here, period, switch):
+    """The summary itself is older than the time asked for, and a compaction has moved it on to the next session."""
+    chats = Chats(tmp_path, temporal_rollups_enabled=False, recent_other_chats=switch)
+    chats.engine._store._ensure_identity_anchor_schema()
+    first, long_ago, sent = HERE if here else dict(key="agent:main:local:dm:first", platform="cli"), NOON - timedelta(days=20), NOON - timedelta(days=3)
+    _begin(chats, first, "first")
+    ids = chats.say("first", "one", "two", at=long_ago, **first)
+    chats.engine.on_session_end("first", [])
+    _begin(chats, HERE, "before")
+    _node(chats, "before", "The heron pump was repaired.", ids, at=long_ago)
+    node, = chats.engine._dag.get_session_nodes("before")
+    copy, = chats.say("before", list(summary_part_renderings(node))[0] + "\n\nplease go on", at=sent, stored=sent + timedelta(days=2), **HERE)
+    with chats.engine._store.connection as conn:
+        conn.execute("INSERT INTO message_relations(store_id, kind) VALUES (?, 'generated_unproven')", (copy,))
+    _hermes(chats, "compacted", parent="before", model_config=None)
+    _bind(chats, "compacted", **HERE, boundary_reason="compression", old_session_id="before")
+    chats.say("compacted", "after compaction", "fine", **HERE)
+    chats.engine.on_session_end("compacted", [])
+    _begin(chats, HERE, "current", parent="compacted", model_config='{"_reset_from":"compacted"}')
+    answer = json.dumps(chats.ask(period))
+    assert ("please go on" in answer or LEFT_OUT in answer) and ("heron pump" not in answer or here)
+
+
+@pytest.mark.parametrize("sources, kind", [("[]", "messages"), ("{}", "messages"), ("", "nodes"), ("7", "messages"), ("[null]", "messages"), ("[true]", "messages"), ("{", "nodes"), ("[1, 2]", "")])
+def test_a_summary_of_unknown_sources_is_not_shown_and_the_rest_stays(tmp_path, sources, kind):
+    chats = Chats(tmp_path, temporal_rollups_enabled=False)
+    _begin(chats, HERE, "last")
+    node = _node(chats, "last", "The heron pump was repaired.", chats.say("last", "the first word", "good", **HERE))
+    with chats.engine._dag.connection as conn:
+        conn.execute("UPDATE summary_nodes SET source_ids = ?, source_type = ? WHERE node_id = ?", (sources, kind, node))
+    chats.engine.on_session_end("last", [])
+    _begin(chats, HERE, "current", parent="last", model_config='{"_reset_from":"last"}')
+    answer = json.dumps(chats.ask())
+    assert "heron pump" not in answer and "the first word" in answer
+
+
+@pytest.mark.parametrize("switch", [True, False], ids=["defaults", "switched off"])
+def test_a_day_that_only_a_left_out_summary_knows_is_not_empty(tmp_path, switch):
+    """It is made of the day before and the day after, and one of these parts is from elsewhere."""
+    chats = Chats(tmp_path, temporal_rollups_enabled=False, recent_other_chats=switch)
+    first, before, after = dict(key="agent:main:local:dm:first", platform="cli"), NOON - timedelta(days=4), NOON - timedelta(days=2)
+    _begin(chats, first, "first")
+    old = _node(chats, "last", "early", chats.say("first", "one", "two", at=before, **first), at=before)
+    chats.engine.on_session_end("first", [])
+    _begin(chats, HERE, "last")
+    young = _node(chats, "last", "late", chats.say("last", "three", "four", at=after, **HERE), at=after)
+    both = _node(chats, "last", "The heron pump was repaired.", [old, young], kind="nodes", at=after)
+    with chats.engine._dag.connection as conn:
+        conn.execute("UPDATE summary_nodes SET earliest_at = ? WHERE node_id = ?", (before.timestamp(), both))
+    chats.engine.on_session_end("last", [])
+    _begin(chats, HERE, "current", parent="last", model_config='{"_reset_from":"last"}')
+    answer = chats.ask(f"date:{(NOON - timedelta(days=3)).date()}")
+    assert "heron pump" not in json.dumps(answer) and answer["other_chats_note"].startswith(LEFT_OUT)
+    assert answer["coverage"] == "incomplete" and not answer.get("empty_ranges")
+
+
+@pytest.mark.parametrize("period", [f"date:{(NOON - timedelta(days=3)).date()}", "7d"])
+def test_a_second_summary_behind_the_first_in_one_message_is_not_shown(tmp_path, period):
+    """The first is the session's own and can be taken off, and nobody knows where the second is from."""
+    chats, sent = Chats(tmp_path, temporal_rollups_enabled=False), NOON - timedelta(days=3)
+    chats.engine._store._ensure_identity_anchor_schema()
+    _begin(chats, HERE, "last")
+    chats.summary("last", "The heron pump was repaired.", chats.say("last", "one", "two", at=sent, **HERE), at=sent)
+    node, = chats.engine._dag.get_session_nodes("last")
+    second = "[Recent Summary (d0, node 99)]\nunknown summary words\n[Expand for details: node link]\n\nplease go on"
+    copy, = chats.say("last", list(summary_part_renderings(node))[0] + "\n\n" + second, at=sent + timedelta(hours=1), **HERE)
+    with chats.engine._store.connection as conn:
+        conn.execute("INSERT INTO message_relations(store_id, kind) VALUES (?, 'generated_unproven')", (copy,))
+    chats.engine.on_session_end("last", [])
+    _begin(chats, HERE, "current", parent="last", model_config='{"_reset_from":"last"}')
+    answer = json.dumps(chats.ask(period))
+    assert "unknown summary words" not in answer and LEFT_OUT in answer
