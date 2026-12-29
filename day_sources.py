@@ -405,10 +405,11 @@ def summary_spans(conn, sessions, start, end, *, cap):
     return spans
 
 
-def day_sources(conn, session_ids, day_start, day_end, *, cap, own=None, span=None, wide=False, spans=None) -> DaySources:
+def day_sources(conn, session_ids, day_start, day_end, *, cap, own=None, span=None, wide=False, spans=None, coarse=False) -> DaySources:
     """Return finest surviving sources and proved message IDs in a UTC interval.
 
     With ``own`` times only summaries stay whose messages all belong to the day, or to ``span`` if that is ``wide``.
+    With ``coarse`` the messages behind every summary that reaches into the interval are sources, for a proof of whatever is shown.
 
     Bounds are Unix timestamps, start inclusive and end exclusive. The cap
     bounds candidate rows per session. ``spans`` are the ``summary_spans`` of a time around the day. The caller owns the connection and transaction.
@@ -458,6 +459,9 @@ def day_sources(conn, session_ids, day_start, day_end, *, cap, own=None, span=No
     if own is not None:
         selected, covered, split = _split_sources(
             nodes, roots, selected, result, times, in_day, day_start, day_end, span or (day_start, day_end), wide)
+    if coarse:
+        split["other_source_ids"] = frozenset(times)
+        uncertain |= any(child not in nodes for node in nodes.values() if node.source_type == "nodes" for child in node.source_ids or ())
     ordered = sorted((nodes[node_id] for node_id in selected),
                      key=lambda node: (node.latest_at or 0, node.node_id), reverse=True)
     return DaySources(tuple(ordered), frozenset(covered), uncertain or unresolved, **split)

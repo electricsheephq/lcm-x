@@ -1081,9 +1081,11 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                 source_times = own_times(conn, calendar, None, ()) if event_time_dates or said_here else None
                 timed = event_time_dates and source_times is not None
 
+                @lru_cache(None)
                 def proven(session):
                     here = session == scope or said_here(session, True) and _texts_from_here(
-                        _RecentDayQueries(conn, deadline), engine, said_here, session, window, now, source_times, timed, conversation_id)
+                        _RecentDayQueries(conn, deadline), engine, said_here, session, window, now, source_times, timed, conversation_id,
+                        coarse=require_summary_leads or not timed)
                     refused.update(() if here else (session,))
                     return here
                 from_here = said_here and proven
@@ -2288,9 +2290,10 @@ def _branch_parents(conn, engine, sessions):
     return branches, known
 
 
-def _texts_from_here(conn, engine, said_here, session, window, now, source_times, timed, conversation):
+def _texts_from_here(conn, engine, said_here, session, window, now, source_times, timed, conversation, coarse):
     """Whether the summaries that the last finished session has for the window are made of what was said here, and no stored copy of
-    a summary hides where it is from. If not, the session is read like the earlier ones, without them."""
+    a summary hides where it is from. If not, the session is read like the earlier ones, without them. `coarse`: a summary that also
+    holds other days can be shown, so all of its messages count."""
     lo, hi = window.start.timestamp(), min(window.end, now).timestamp()
     try:  # A summary that reaches over an empty day is shown there, too: look at all of its days up to its last one.
         last = conn.execute(
@@ -2304,7 +2307,7 @@ def _texts_from_here(conn, engine, said_here, session, window, now, source_times
         late = " OR observed_at >= ? AND observed_at < ?" if own else ""
         return _made_from_here(conn, lambda one: said_here(one, True), day_sources(
             conn, [session], lo, max(hi, (last or 0) + 1), cap=_tools._LCM_RECENT_FRONTIER_WORK_LIMIT,
-            own=source_times, span=(float("-inf"), float("inf")), wide=True)) and all(
+            own=source_times, span=(float("-inf"), float("inf")), wide=True, coarse=coarse)) and all(
             # A compaction takes a session's summaries along, but not its messages: look for them where they are now.
             text_behind_head(conn, {**dict(zip(("store_id", "session_id", "role", "content"), row)), "session_id": session}) is not None
             for *row, stored, sent_at in conn.rows(
@@ -2363,11 +2366,10 @@ def _read_other_chats(conn, engine, said_here, window, now, family, enabled, tim
     day = lru_cache(None)(lambda quarter: window.calendar.day(quarter * 900))
     try:
         indexed = timed and has_event_time_index(conn)
-        found = _window_sessions(conn, others, lo, hi, timed,
-                                 conversation if said_here else None) if lo < hi else {}
         if only is not None:
-            left_out = _snapshot_raw_sessions(conn, sorted(only), engine)[0]
-            found = {session: found[session] for session in found if session in left_out}
+            found = dict.fromkeys(_snapshot_raw_sessions(conn, sorted(only), engine)[0], (0, conversation, True))
+        else:
+            found = _window_sessions(conn, others, lo, hi, timed, conversation if said_here else None) if lo < hi else {}
         chats, heads = {}, {}  # Sessions of one conversation are one chat, and so are those a compaction split.
         for session in sorted(found, key=lambda session: found[session][0], reverse=True):
             if session not in heads:
@@ -2630,7 +2632,7 @@ def _add_other_chats(payload, others):
             "content" not in entry and "in_sections" not in entry for entry in entries):
         result.update(coverage="incomplete", incomplete_reasons=[*result.get("incomplete_reasons", ()), "other_chats"])
     first = {"incomplete": result.pop("incomplete")} if "incomplete" in result else {}
-    short = others.about.strip() or f"This window also has {_count_chats(counts)} that did not fit."
+    short = others.about.strip() or (f"This window also has {_count_chats(counts)} that did not fit." if counts else "")
     # The last two are for a running chat that leaves no room for more.
     for note, shown in ((_other_chats_note(others, len(entries)), entries), (short, []), ("", [])):
         answer = _encode_recent({**first, **({"other_chats_note": note} if note else {}), **result,

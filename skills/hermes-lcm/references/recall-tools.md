@@ -356,7 +356,7 @@ looked at: more than 400 messages without a summary, or the time was over. What 
 also goes for the last finished session of the running chat, for the `lcm_recent` search that `lcm_retrieve` runs, and with
 `LCM_RECENT_OTHER_CHATS=false`. In the running session itself nothing changes. Ready day texts of
 other sessions are used only at the computer. The note ends with one fixed sentence on what the
-answer covers (only an answer that is full to the last characters lacks it) and gives no hint of any other chat, so a day in
+answer covers (only an answer that is full to the last characters lacks it, and one with `LCM_RECENT_OTHER_CHATS=false`) and gives no hint of any other chat, so a day in
 `empty_ranges`, and `coverage`, speak only of this conversation.
 
 A local chat that also holds messages from a messenger or another app, at whatever time, is only counted, because its

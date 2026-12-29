@@ -1475,3 +1475,30 @@ def test_every_reader_of_the_last_finished_session_asks_where_it_was_said(tmp_pa
                              tool_args={"period": "yesterday"})
     assert (node.node_id in [lead.get("node_id") for lead in answer["leads"]]) is shown and answer.get("incomplete") == (None if shown else LEFT_OUT)
     assert ("repaired" in json.dumps(answer)) <= shown
+
+
+@pytest.mark.parametrize("reader", ["own dates on", "own dates off", "switched off", "switched off, own dates off", "lcm_retrieve"])
+@pytest.mark.parametrize("period", ["yesterday", "7d", "30d"])
+def test_every_summary_that_can_be_shown_is_proven(tmp_path, period, reader):
+    """A summary of two others reaches over many days. Its younger part was said here, its older one was carried over from elsewhere."""
+    chats = Chats(tmp_path, temporal_rollups_enabled=False, recent_other_chats="switched" not in reader, event_time_dates="dates off" not in reader,
+                  adaptive_retrieval_enabled=True)
+    computer, long_ago = dict(key="agent:main:local:dm:elsewhere", platform="cli"), NOON - timedelta(days=12)
+    _begin(chats, computer, "elsewhere")
+    old = _node(chats, "last", "PRIVATE summary", chats.say("elsewhere", "PRIVATE words", "PRIVATE answer", at=long_ago, **computer), at=long_ago)
+    chats.engine.on_session_end("elsewhere", [])
+    _begin(chats, HERE, "last")
+    young = _node(chats, "last", "The heron pump was repaired.", chats.say("last", "one", "two", **HERE))
+    both = _node(chats, "last", "PRIVATE summary of both", [old, young], kind="nodes")
+    with chats.engine._dag.connection as conn:
+        conn.execute("UPDATE summary_nodes SET earliest_at = ? WHERE node_id = ?", (long_ago.timestamp(), both))
+    chats.engine.on_session_end("last", [])
+    _begin(chats, HERE, "current", parent="last", model_config='{"_reset_from":"last"}')
+    if reader == "lcm_retrieve":
+        retrieval = _start_retrieval(chats.engine, identity_changes={"conversation_id": GROUP})
+        answer = _call_retrieval(chats.engine, action="search", retrieval_id=retrieval["retrieval_id"], missing_slot="visits", tool="lcm_recent",
+                                 tool_args={"period": period})
+        assert not {old, both} & {lead.get("node_id") for lead in answer["leads"]} and answer["incomplete"] == LEFT_OUT
+    else:
+        answer = json.dumps(chats.ask(period))
+        assert "PRIVATE" not in answer and (LEFT_OUT in answer or "The heron pump was repaired." in answer)
