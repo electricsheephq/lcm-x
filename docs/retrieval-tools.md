@@ -47,7 +47,7 @@ tool, even when its flag is enabled. The manifest retains all 16 declarations.
 | `lcm_recent` | Read recent days in the store's time zone from ready rollups, summaries, and the words of messages they lack. At the computer, include other local chats from those days. Elsewhere, include earlier sessions of the same conversation. |
 | `lcm_load_session` | Load one ordered raw-message transcript page for an explicit `session_id`. This is not search: it returns raw rows in `store_id` order, bounded by `limit`, with per-message content bounded by `max_content_chars`, and continues with `after_store_id` from `next_cursor`. Set `include_exact_ref=true` when rows will feed exact citation or computation; the default response stays byte-compatible. |
 | `lcm_describe` | Inspect the current-session DAG by default, or pass `session_id` to inspect a known node/DAG in another LCM session; a node must belong to the requested session. Previews an `externalized_ref` without loading full content; `externalized_ref` reads a payload of the current session or of a session it replaced at a compression-boundary rotation, and cannot be combined with `session_id`. |
-| `lcm_expand` | Recover source messages, child summaries, or externalized payloads with pagination. `node_id` lookup defaults to the current session; cross-session DAG expansion requires a matching explicit `session_id` (also accepted with `externalized_ref`, rejected with `store_id`). Use `store_id` to fetch a single raw message regardless of session, suitable for drilling into a cross-session `lcm_grep` result; in `store_id` mode, `include_exact_ref=true` adds the exact returned slice without changing default bytes. `externalized_ref` reads a payload of the current or explicitly requested session, or of a session it replaced at a compression-boundary rotation. Cross-session `store_id` rows referencing a payload carry `externalized_expand_hint` with the exact call. A message with tool calls also carries `tool_calls` with each call's name and arguments, in `store_id` mode within the room that its text leaves of `max_tokens` (at least 200 characters each), under a summary up to 400 characters each (a little more where the cut would split a mark or a file reference), with a mark such as `[inline data, 48213 characters]` in place of inline data (base64 whose line breaks stand as `\n` in the JSON arguments of an old row shows as stored); where one is cut, `session_hint` names the `lcm_load_session` call that shows it whole. |
+| `lcm_expand` | Recover source messages, child summaries, or externalized payloads with pagination. `node_id` lookup defaults to the current session; cross-session DAG expansion requires a matching explicit `session_id` (also accepted with `externalized_ref`, rejected with `store_id`). Use `store_id` to fetch a single raw message regardless of session, suitable for drilling into a cross-session `lcm_grep` result; in `store_id` mode, `include_exact_ref=true` adds the exact returned slice without changing default bytes. `externalized_ref` reads a payload of the current or explicitly requested session, or of a session it replaced at a compression-boundary rotation. Cross-session `store_id` rows referencing a payload carry `externalized_expand_hint` with the exact call. A message with tool calls also carries `tool_calls` with each call's name and arguments, in `store_id` mode within the room that its text leaves of `max_tokens` (at least 200 characters each), under a summary up to 400 characters each (a little more where the cut would split a mark or a file reference), with a mark such as `[inline data, 48213 characters]` in place of inline data (base64 whose line breaks stand as `\n` in the JSON arguments of an old row shows as stored); names are capped at 200 characters in `store_id` mode and 400 under a summary, with the same allowance for whole marks and file references. Where a name or arguments are cut, `name_truncated` or `arguments_truncated` is set and `session_hint` names the `lcm_load_session` call that shows the full call. |
 | `lcm_expand_query` | Retrieve from the active session by default or up to 20 explicit `session_ids`. `output='answer'` runs bounded synthesis; `output='evidence'` returns bounded serialized context without an LLM call. Responses include bounded, tool-extracted `evidence_provenance` for the context supplied to synthesis. |
 | `lcm_status` | Show runtime health, context pressure, config, source lineage, lifecycle stats, and embedding catch-up. |
 | `lcm_inspect` | Read-only operator inventory for current-session lineage, message/frontier metadata, fresh tail, externalized refs/readability, compaction skip/no-op reasons, and matched ignore/stateless patterns. It returns metadata only; use `lcm_load_session`/`lcm_expand` when you need content. |
@@ -975,8 +975,12 @@ they leave goes half to that chat's own `messages` and half to the other chats, 
 so many; each side also gets what the other does not need. Both reads share one time limit, and the running chat is
 read first. If less than about 800 are left, the note says only that they did not fit; an answer that is full to the
 last characters says nothing about them. `limit` counts only the running chat's sections.
-`LCM_RECENT_OTHER_CHATS=false` brings back the answer and the cost of before: `lcm_recent` reads the running chat only
-and says nothing about others.
+With `LCM_RECENT_OTHER_CHATS=false` nothing is added: `lcm_recent` reads the running chat with its last finished session only
+and says nothing about others. Elsewhere than at the computer that session still has to have been said there, as below.
+
+This is about `lcm_recent` only. An agent has one memory: with `lcm_recall`, or `lcm_grep` with `session_scope='all'`, it can
+search every chat that LCM-X has stored, from any chat. Whoever talks to an agent in a group talks to an agent that knows its
+other chats, too.
 
 Whose chats count:
 
@@ -1013,15 +1017,16 @@ Outside the computer a session counts only if all of this is certain:
 - Every message LCM-X stored of it was said in this conversation.
 - LCM-X has no record that messages in it were taken over from another conversation.
 
-Sessions from before this version have no such note. They are left out, except the last finished session of the running chat.
+Sessions from before this version have no such note. They are left out, except the last finished session of a direct chat
+(Telegram, Discord, WhatsApp, Signal, Mattermost, iMessage over BlueBubbles, SMS) or of a client of the API server.
 
 The summaries of a day count only if that holds for all messages behind them; otherwise the day's own messages stand there,
 and there is no `load_rest`, which would open what is left out. There is none either if not everything of the period was
 looked at: more than 400 messages without a summary, or the time was over. What is not certain is left out, and the note says so. This
-also goes for the last finished session of the running chat: after a chat was handed over from the computer into a group and
-`/new` was sent there, the group no longer sees the summaries of the time at the computer. In the moved chat itself nothing
-changes. Ready day texts of other sessions are used only at the computer. The note ends with one fixed sentence on what the
-answer covers (only an answer that is full to the last characters lacks it) and gives no hint of any other chat, so a day in
+also goes for the last finished session of the running chat, for the `lcm_recent` search that `lcm_retrieve` runs, and with
+`LCM_RECENT_OTHER_CHATS=false`; the last two leave such a session out as a whole. In the running session itself nothing changes. Ready day texts of
+other sessions are used only at the computer. The note ends with one fixed sentence on what the
+answer covers (only an answer that is full to the last characters lacks it, and one with `LCM_RECENT_OTHER_CHATS=false`) and gives no hint of any other chat, so a day in
 `empty_ranges`, and `coverage`, speak only of this conversation.
 
 A local chat that also holds messages from a messenger or another app, at whatever time, is only counted, because its
@@ -1055,8 +1060,8 @@ Known limits:
   Desktop (goals, preview). A `/branch` of a chat that Hermes keeps as `oneshot` (`hermes chat -q` without a terminal) or `tool` is
   only counted.
 - Outside the computer these sessions are left out, and the answer says that something is:
-  - sessions from before this version, except the last finished one, which stands there as before: if it was moved here before
-    this version and before LCM-X had it, with its words from elsewhere, until the next `/new`;
+  - sessions from before this version, except the last finished one of a direct chat, as above. Elsewhere "yesterday" can
+    therefore miss one session after the update, until the next one has ended;
   - a session held in two conversations, such as after `/handoff` or `/resume`;
   - the first session of a thread that was opened with `/branch`;
   - one that had a message before its first turn: a turn that failed before Hermes could make an agent (a login that ran out),

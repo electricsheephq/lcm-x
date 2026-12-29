@@ -830,6 +830,12 @@ def _own_day_text(dag, config, scope, sources, hermes_home, limit, short=False):
                     messages = [m for n, m in enumerate(messages) if n % 4 < 2] if len(messages) > 2 else messages[:1]
                 clipped = True
                 size = count_tokens(body := serialize(messages, budget_tokens=budget)[0]) + heading
+            if not parts and size > limit:  # One message is left, and it alone is too long for a very small limit.
+                body, clipped = _deterministic_truncate(body, limit - count_tokens(top)), True
+                size = count_tokens(top + body)
+                if not body or size > limit:
+                    whole = False
+                    continue
             if parts and (clipped or size > room):
                 whole = False
                 continue

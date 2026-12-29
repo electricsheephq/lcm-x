@@ -390,13 +390,19 @@ def _legacy_span_sources(conn, sessions, start, end, cap):
     return DaySources(tuple(nodes), frozenset(), uncertain=True)
 
 
-def summary_spans(conn, sessions, start, end):
-    """When the summaries of a longer time begin and end. The look for a single day reads every later summary again."""
+def summary_spans(conn, sessions, start, end, *, cap):
+    """Cache spans when every session fits the cap. On overflow, let each day query its own spans."""
     columns = "node_id, COALESCE(earliest_at, created_at), COALESCE(latest_at, created_at)"
+    spans = {}
     try:
-        return {session: _candidate_rows(conn, session, start, end, 1 << 62, columns=columns) for session in sessions}
+        for session in sessions:
+            rows = _candidate_rows(conn, session, start, end, cap + 1, columns=columns)
+            if len(rows) > cap:
+                return None
+            spans[session] = rows
     except sqlite3.OperationalError:  # The look for each day says what is wrong.
         return None
+    return spans
 
 
 def day_sources(conn, session_ids, day_start, day_end, *, cap, own=None, span=None, wide=False, spans=None) -> DaySources:
