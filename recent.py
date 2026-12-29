@@ -6,6 +6,7 @@ import inspect
 import json
 import logging
 import os
+import re
 import sqlite3
 import sys
 from contextlib import closing, nullcontext
@@ -36,7 +37,7 @@ from .day_sources import (
     summary_spans,
 )
 from .db_bootstrap import SESSION_BEGAN_SINCE_KEY, rotation_predecessor_metadata_key, session_began_key, session_route_names_key
-from .head_copy import evidence_start, known_head_copy_parts, text_behind_head
+from .head_copy import known_head_copy_parts, text_behind_head, words_start
 from .lifecycle_state import LifecycleStateStore, reowned_session_rows_key
 from .message_copy import content_hash
 from .rollup_periods import (
@@ -1508,8 +1509,8 @@ def _read_section_messages(conn, section, event_time_dates, own):
         conn.check_deadline()
         # The proof of a copy searches the whole chain for its original. Here the head alone is
         # verified and taken off; the words behind it are left out if they stand in the answer already.
-        behind = {store_id: text[start:] for store_id, role, text, calls in rows if not calls and (start := evidence_start(
-            conn, dict(store_id=store_id, session_id=stamps[store_id][0], role=role, content=text)))}
+        behind = {store_id: text[start:] for store_id, role, text, calls in rows if not calls and (start := words_start(
+            conn, dict(store_id=store_id, session_id=stamps[store_id][0], role=role, content=text), moved=True))}
         conn.check_deadline()
     except (_RecentQueryDeadline, sqlite3.Error):
         return None
@@ -2329,14 +2330,14 @@ def _summaries_from_here(conn, said_here, session, lo, hi, copied):
         if len(rows) < len(below):
             return False  # One is gone, so nobody knows what it was made of.
         known, below = known | below, set()
-        for _, kind, sources in rows:
+        for node_id, kind, sources in rows:
             sources = json.loads(sources or "[]")
             if kind not in ("messages", "nodes") or not sources or not isinstance(sources, list) or any(type(one) is not int for one in sources):
                 return False
+            if kind == "nodes" and max(sources) >= node_id:
+                return False  # A summary is made of older ones, so two that name each other prove nothing.
             (below if kind == "nodes" else messages).update(sources)
         below -= known
-    if known and not messages:
-        return False  # They name only each other.
     sessions = conn.execute("SELECT session_id, count(*) FROM json_each(?) CROSS JOIN messages ON store_id = value GROUP BY session_id",
                             (json.dumps([*messages]),)).fetchall()
     return sum(count for _, count in sessions) == len(messages) and all(said_here(one, True) for one, _ in sessions)
@@ -2353,15 +2354,15 @@ def _first_own_message(conn, session, origins):
 
     A sure copy has its original's text and time; Hermes hands a copied answer over without a time, and a new one with it. Not each copy
     is like its original (a picture gets another mark, a long text another file, Hermes joins two messages), so what the first chat lacks
-    is a copy, too, if a sure one follows. An answer with a time is none, also if the first chat got the same later. And behind the person's
-    last sure copy, a time that the first chat doesn't know makes a message new. The time alone proves no copy: Hermes joins a new message to
+    is a copy, too, if a sure one follows. With one exception, because both chats can get the same answer later: behind the person's last
+    sure copy, a time that the first chat doesn't know makes a message new. The time alone proves no copy: Hermes joins a new message to
     one without an answer, under its time."""
     said = "SELECT store_id, role, observed_at, content FROM messages WHERE session_id = ? AND role IN ('user', 'assistant') ORDER BY store_id"
     held = {tuple(row[1:]) for part in origins for row in conn.rows(said, (part,))}
     times, answers = {at for role, at, _ in held if role == "user" and at is not None}, {text for role, _, text in held if role == "assistant"}
     rows = [(row[0], tuple(row[1:])) for row in conn.rows(said, (session,))]
     sure = [(store_id, message[0]) for store_id, message in rows
-            if (message[1] is None and message[2] in answers if message[0] == "assistant" else message[1] is not None and message in held)]
+            if (message in held if message[1] is not None else message[0] == "assistant" and message[2] in answers)]
     last, person = (max((store_id for store_id, role in sure if role in roles), default=0) for roles in (("user", "assistant"), ("user",)))
     copied = False
     for store_id, message in rows:
@@ -2499,6 +2500,10 @@ def _chat_entry(rows):
     return {**entry, "load_rest_more_sessions": len(sessions) - 4} if len(sessions) > 4 else entry
 
 
+# The first words of a message kept as a file stand without their brackets.
+_SUMMARY_SHOWS = re.compile(r"\[Expand for details:|(?:Recent|Session Arc|Durable|Depth-\d+) Summary \(d\d+, node \d+\)")
+
+
 def _read_chat_text(conn, others, said_here, parts, window, now, family, enabled, config, timed, source_times, sections):
     """Day by day: day texts or summaries, then the messages they do not cover. Outside the computer a text stands here only if
     all that is behind it is proven to be said in this chat; day texts are left to the summaries they are made of."""
@@ -2551,14 +2556,14 @@ def _read_chat_text(conn, others, said_here, parts, window, now, family, enabled
                               "FROM json_each(?) source CROSS JOIN messages ON store_id = source.value",
                               (_MESSAGE_CHARS + 1, json.dumps([row[1] for row in fresh]))))
     # As in the running chat's part: a stored copy of a summary is taken off, and the words behind it stand once.
-    behind = {row[1]: texts[row[1]][start:] for row in fresh if (start := evidence_start(
-        conn, dict(store_id=row[1], session_id=row[0], role=row[4], content=texts[row[1]])))}
+    behind = {row[1]: texts[row[1]][start:] for row in fresh if (start := words_start(
+        conn, dict(store_id=row[1], session_id=row[0], role=row[4], content=texts[row[1]]), moved=True))}
     seen = {(row[5], texts[row[1]]) for row in fresh if row[4] == "user" and row[1] not in behind}
     chat.items = list(reversed(summaries.values()))
     for row in fresh:
         words = behind.get(row[1], texts[row[1]])
-        if said_here and "[Expand for details:" in words:
-            others.hidden.add(row[7])  # A summary of LCM-X that can't be taken off: nobody knows where it is from.
+        if said_here and _SUMMARY_SHOWS.search(words):
+            others.hidden.add(row[7])  # A summary of LCM-X that can't be taken off, or its first words before a file: nobody knows where it is from.
             partly = True
             continue
         if row[1] in behind:

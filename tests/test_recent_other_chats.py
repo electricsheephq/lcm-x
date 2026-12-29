@@ -16,6 +16,8 @@ from hermes_lcm import day_sources, recent, tools
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.engine import LCMEngine
+from hermes_lcm.externalize import _build_externalized_placeholder
+from hermes_lcm.reconcile import _PRESERVED_OBJECTIVE_CONTEXT_PREFIX
 
 NOON = datetime.now(timezone.utc).replace(hour=12, minute=0, second=0, microsecond=0) - timedelta(days=1)
 DM, DM_TWO = "agent:main:telegram:dm:1001", "agent:main:telegram:dm:2002"
@@ -950,7 +952,7 @@ def _moved_summary(chats, owner, *said):
 
 
 @pytest.mark.parametrize("last", ["new", "after"], ids=["the running chat", "another chat"])
-@pytest.mark.parametrize("copy", ["moved on", "two in one message", "kept as a file"])
+@pytest.mark.parametrize("copy", ["moved on", "two in one message", "a number without end", "a list of the person's own in front", "kept as a file"])
 def test_a_stored_copy_is_taken_off_wherever_its_summary_lies_now(tmp_path, last, copy):
     """Without in-place compaction the summary goes on to the new session, and its copy stays in the old one."""
     chats, place = Chats(tmp_path, temporal_rollups_enabled=False), {**WINDOW, "key": f"agent:main:local:dm:{last}"}
@@ -960,7 +962,10 @@ def test_a_stored_copy_is_taken_off_wherever_its_summary_lies_now(tmp_path, last
     node = _moved_summary(chats, last, *chats.say("before", "rawone", "rawtwo", at=NOON - timedelta(hours=5), **place))
     head = f"[Recent Summary (d0, node {node})]\nThe heron pump was repaired.\n[Expand for details: node link]"
     text = {"moved on": head + "\n\nwords of mine", "two in one message": f"{head}\n\n{head}\n\nwords of mine",
-            "kept as a file": f"[Externalized payload: kind=raw_payload; role=user; chars=90000; bytes=90000; ref=x.json]\n{head[:60]}"}[copy]
+            "a number without end": f"{head}\n\n---\n\n[Recent Summary (d{'9' * 5000}, node 1)]\nwords of mine",
+            "a list of the person's own in front": f"{_PRESERVED_OBJECTIVE_CONTEXT_PREFIX}\nwords of mine\n\n---\n\n{head}\n\nmore",
+            "kept as a file": _build_externalized_placeholder(dict(kind="raw_payload", role="user", content_chars=130000, ref="x.json"),
+                                                              content=f"words of mine: {'log ' * 200}{head}{' log' * 30000}")}[copy]
     (row,) = chats.say("before", text, **place)
     with chats.engine._store.connection as conn:
         conn.execute("INSERT INTO message_relations(store_id, kind) VALUES (?, 'generated_unproven')", (row,))
@@ -968,9 +973,12 @@ def test_a_stored_copy_is_taken_off_wherever_its_summary_lies_now(tmp_path, last
     chats.say(last, "the next turn", at=NOON + timedelta(minutes=2), **place)
     chats.start(**{**WINDOW, "key": "agent:main:local:dm:new"})
     answer = json.dumps(chats.ask())
-    assert "Recent Summary" not in answer and "Externalized" not in answer
-    assert answer.count("The heron pump was repaired.") == 1 and answer.count("the next turn") == 1
-    assert answer.count("words of mine") == (copy != "kept as a file")
+    assert answer.count("the next turn") == 1
+    assert answer.count("words of mine") == 1 or copy == "a number without end" and '"content_truncated": true' in answer
+    if copy in ("moved on", "two in one message"):
+        assert "Recent Summary" not in answer and answer.count("The heron pump was repaired.") == 1
+    elif copy == "kept as a file":  # The way to all of it stays.
+        assert "ref=x.json" in answer
 
 
 # The room and the time, together with the running chat's own words of the day.
@@ -1127,8 +1135,9 @@ def _branch_cases():
             person(None, "head question"), answer(None, ""), answer(None, "head answer"), person(None, "heron pump"), answer(None, ""), answer(None, "noted")]),
         "the same report to both later": (head + tail + report, head + tail + new + report),
         "a new message joined to an unanswered one": (head + [person(60, "a bird")], head + [person(60, "a bird\n\nheron pump"), answer(401, "noted")]),
-        "a joined message, then the same report to both": (head + [person(60, "a bird")] + report, head + [
-            person(60, "a bird\n\nheron pump"), answer(401, "noted")] + report),
+        # Hermes takes the time anew for each chat that it hands a report to (gateway/mirror.py).
+        "a joined message, then a report to both": (head + [person(60, "a bird")] + report, head + [
+            person(60, "a bird\n\nheron pump"), answer(401, "noted"), answer(900.5, "nightly report")]),
         "a summary in front": (head + tail, [person(2, "[CONTEXT COMPACTION] Summary: the head")] + tail + new),
     }
 
@@ -1157,7 +1166,7 @@ def test_a_branch_brings_what_is_new_and_no_copy(chats, case):
     answer = chats.ask()
     text, words = json.dumps(answer), ("head question", "head answer", "a bird", "tail question", "tail answer", "heron pump", "noted")
     twice = {"a new message joined to an unanswered one": {"a bird"},  # It stands in the joined message, too.
-             "a joined message, then the same report to both": {"a bird"},
+             "a joined message, then a report to both": {"a bird"},
              "a copied time, and an old answer's words again": {"head answer"}}.get(case, set())
     assert {word: text.count(word) for word in words} == {
         word: (word in twice) + any(word in str(row[2]) for row in first + branch) for word in words}

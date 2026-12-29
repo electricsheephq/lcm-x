@@ -15,6 +15,7 @@ import pytest
 
 from hermes_lcm import engine, recent
 from hermes_lcm.dag import SummaryNode
+from hermes_lcm.externalize import _build_externalized_placeholder
 from hermes_lcm.summary_prefix import summary_part_renderings
 from tests.test_adaptive_retrieval import _call as _call_retrieval, _start as _start_retrieval
 from tests.test_recent_other_chats import (  # noqa: F401
@@ -1201,15 +1202,25 @@ def test_a_copy_of_a_summary_that_cannot_be_taken_off_is_not_shown(chats, before
     assert "load_rest" not in json.dumps(answer)  # It would open the summary.
 
 
+def test_the_first_words_of_a_summary_kept_as_a_file_are_not_shown(chats):
+    _begin(chats, HERE, "old")
+    chats.say("old", _build_externalized_placeholder(dict(kind="raw_payload", role="user", content_chars=130000, ref="x.json"), content=(
+        "[Recent Summary (d0, node 99)]\nPRIVATE summary" + " and more" * 15000)), "good", **HERE)
+    chats.start(**HERE)
+    _never(chats, "PRIVATE")
+    answer = chats.ask()
+    assert "good" in answer["other_chats"][0]["content"] and LEFT_OUT in answer["other_chats_note"]
+
+
 @pytest.mark.parametrize("reason", ["behind 400 newer messages", "the time was over"])
 def test_no_call_is_named_when_not_everything_was_looked_at(chats, monkeypatch, reason):
     _begin(chats, HERE, "old")
     chats.say("old", "[Recent Summary (d0, node 99)]\nPRIVATE summary\n[Expand for details: node link]\n\nmy words", at=NOON - timedelta(hours=11), **HERE)
     chats.say("old", *["short"] * 410, at=NOON - timedelta(hours=10), **HERE)
     if reason == "the time was over":
-        def over(*args):
+        def over(*args, **more):
             raise recent._RecentQueryDeadline
-        monkeypatch.setattr(recent, "evidence_start", over)
+        monkeypatch.setattr(recent, "words_start", over)
     chats.start(**HERE)
     answer = json.dumps(chats.ask())
     assert "load_rest" not in answer and "PRIVATE" not in answer
