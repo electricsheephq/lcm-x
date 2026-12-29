@@ -35,9 +35,6 @@ STRING = (D, *VALUES[1:])
 
 # Frozen ENV_FIELD_SPECS rows: field, environment key, parser, default.
 CONFIG_ROWS = (
-    ('recall_delivery_unit', 'LCM_RECALL_DELIVERY_UNIT', 'str', 'hits'),
-    ('recall_delivery_order', 'LCM_RECALL_DELIVERY_ORDER', 'str', 'score'),
-    ('recall_hide_copies', 'LCM_RECALL_HIDE_COPIES', 'str', 'off'),
     # config._parse_bool_env -> LCMConfig.from_env (construction time).
     ('fresh_tail_pressure_yield_enabled', 'LCM_FRESH_TAIL_PRESSURE_YIELD_ENABLED', 'bool', True),
     ('dynamic_leaf_chunk_enabled', 'LCM_DYNAMIC_LEAF_CHUNK_ENABLED', 'bool', False),
@@ -68,21 +65,14 @@ CONFIG_ROWS = (
     ('allow_shared_database', 'LCM_ALLOW_SHARED_DATABASE', 'bool', False),
     ('rerank_enabled', 'LCM_RERANK_ENABLED', 'bool', False),
     ('recall_reference_strict', 'LCM_RECALL_REFERENCE_STRICT', 'bool', True),
-    ('recall_adjacent_reply', 'LCM_RECALL_ADJACENT_REPLY', 'bool', False),
-    ('recall_snippet_window_hits', 'LCM_RECALL_SNIPPET_WINDOW_HITS', 'int', 0),
-    ('recall_extra_entries', 'LCM_RECALL_EXTRA_ENTRIES', 'int', 0),
-    ('recall_later_statements', 'LCM_RECALL_LATER_STATEMENTS', 'int', 0),
     ('recall_recency_floor', 'LCM_RECALL_RECENCY_FLOOR', 'float', 0.5),
     ('recall_grep_stemmed', 'LCM_RECALL_GREP_STEMMED', 'bool', False),
     ('recall_fts_anchor', 'LCM_RECALL_FTS_ANCHOR', 'bool', True),
-    ('recall_min_sessions', 'LCM_RECALL_MIN_SESSIONS', 'int', 0),
-    ('recall_session_hints', 'LCM_RECALL_SESSION_HINTS', 'bool', False),
     ('recall_guidance', 'LCM_RECALL_GUIDANCE', 'str', 'v1'),
     ('recall_summary_event_time', 'LCM_RECALL_SUMMARY_EVENT_TIME', 'bool', False),
     ('proactive_recall_enabled', 'LCM_PROACTIVE_RECALL_ENABLED', 'bool', False),
     ('preanswer_evidence_enabled', 'LCM_PREANSWER_EVIDENCE_ENABLED', 'bool', False),
     ('selective_compiler_enabled', 'LCM_SELECTIVE_COMPILER_ENABLED', 'bool', False),
-    ('embedding_binary_prescreen', 'LCM_EMBEDDING_BINARY_PRESCREEN', 'bool', False),
     ('doctor_clean_apply_enabled', 'LCM_DOCTOR_CLEAN_APPLY_ENABLED', 'bool', False),
     ('empty_lifecycle_gc_enabled', 'LCM_EMPTY_LIFECYCLE_GC_ENABLED', 'bool', True),
     ('temporal_rollups_enabled', 'LCM_TEMPORAL_ROLLUPS_ENABLED', 'bool', True),
@@ -92,11 +82,11 @@ CONFIG_ROWS = (
     ('summary_input_stamps', 'LCM_SUMMARY_INPUT_STAMPS', 'bool', False),
     ('summary_coverage_line', 'LCM_SUMMARY_COVERAGE_LINE', 'bool', False),
     ('summary_coverage_line_legacy', 'LCM_SUMMARY_COVERAGE_LINE_LEGACY', 'bool', False),
-    ('recall_exact_rerun_enabled', 'LCM_RECALL_EXACT_RERUN_ENABLED', 'bool', False),
     ('rollup_paged_read_enabled', 'LCM_ROLLUP_PAGED_READ_ENABLED', 'bool', True),
     ('rollup_from_first_level', 'LCM_ROLLUP_FROM_FIRST_LEVEL', 'bool', None),
-    ('local_days', 'LCM_LOCAL_DAYS', 'bool', False),
+    ('local_days', 'LCM_LOCAL_DAYS', 'bool', None),
     ('cover_notes_enabled', 'LCM_COVER_NOTES_ENABLED', 'bool', False),
+    ('recent_other_chats', 'LCM_RECENT_OTHER_CHATS', 'bool', True),
     ('summary_citation_dates', 'LCM_SUMMARY_CITATION_DATES', 'bool', False),
     # config._parse_float_env -> LCMConfig.from_env (construction time).
     ('critical_budget_pressure_ratio', 'LCM_CRITICAL_BUDGET_PRESSURE_RATIO', 'float', 0.0),
@@ -106,7 +96,6 @@ CONFIG_ROWS = (
     ('assertion_extraction_timeout_seconds', 'LCM_ASSERTION_EXTRACTION_TIMEOUT_SECONDS', 'float', 30.0),
     ('survival_reserve', 'LCM_SURVIVAL_RESERVE', 'float', 0.15),
     ('turn_start_defer_ceiling', 'LCM_TURN_START_DEFER_CEILING', 'float', 0.0),
-    ('rerank_margin', 'LCM_RERANK_MARGIN', 'float', 0.0),
     ('recall_scan_budget_s', 'LCM_RECALL_SCAN_BUDGET_S', 'float', 0.0),
     ('proactive_recall_min_score', 'LCM_PROACTIVE_RECALL_MIN_SCORE', 'float', 0.01),
     ('embedding_query_timeout_s', 'LCM_EMBEDDING_QUERY_TIMEOUT_S', 'float', 3.0),
@@ -140,7 +129,6 @@ CONFIG_ROWS = (
     ('summary_circuit_breaker_rejection_threshold', 'LCM_SUMMARY_CIRCUIT_BREAKER_REJECTION_THRESHOLD', 'int', 6),
     ('expansion_context_tokens', 'LCM_EXPANSION_CONTEXT_TOKENS', 'int', 32000),
     ('expansion_timeout_ms', 'LCM_EXPANSION_TIMEOUT_MS', 'int', 120000),
-    ('rerank_window_limit', 'LCM_RERANK_WINDOW_LIMIT', 'int', 0),
     ('recall_scan_rows', 'LCM_RECALL_SCAN_ROWS', 'int', 25000),
     ('recall_scan_max_rows', 'LCM_RECALL_SCAN_MAX_ROWS', 'int', 0),
     ('proactive_recall_budget_tokens', 'LCM_PROACTIVE_RECALL_BUDGET_TOKENS', 'int', 500),
@@ -155,8 +143,6 @@ CONFIG_ROWS = (
     ('rollup_daily_max_tokens', 'LCM_ROLLUP_DAILY_MAX_TOKENS', 'int', 15000),
     ('rollup_aggregate_max_tokens', 'LCM_ROLLUP_AGGREGATE_MAX_TOKENS', 'int', 20000),
     ('rollup_builds_per_pass', 'LCM_ROLLUP_BUILDS_PER_PASS', 'int', 2),
-    ('rollup_builds_per_turn', 'LCM_ROLLUP_BUILDS_PER_TURN', 'int', 0),
-    ('rollup_lookback_days', 'LCM_ROLLUP_LOOKBACK_DAYS', 'int', 90),
     ('rollup_maintenance_budget_ms', 'LCM_ROLLUP_MAINTENANCE_BUDGET_MS', 'int', 5000),
     ('background_leaf_prep_max_calls', 'LCM_BACKGROUND_LEAF_PREP_MAX_CALLS', 'int', 8),
     # config._parse_int_env_with_source -> LCMConfig.from_env (construction time).
@@ -499,7 +485,7 @@ def test_embedding_key_call_time(monkeypatch):
 
 
 def test_key_inventory_is_complete():
-    scalar = {(spec.name, spec.env_key, spec.py_type.__name__) for spec in config.ENV_FIELD_SPECS}
+    scalar = {(spec.name, spec.env_key, spec.py_type.__name__) for spec in config.ENV_FIELD_SPECS if not spec.removed}
     assert scalar == {row[:3] for row in CONFIG_ROWS}
     covered = {row[1] for row in CONFIG_ROWS + EXTRA_CONFIG_ROWS}
     covered.update(row[0] for row in DYNAMIC_ROWS)
@@ -508,7 +494,8 @@ def test_key_inventory_is_complete():
                     "LCM_SENDER_CAPTURE",
                     # Default-off recorder (#2243), read by register() and recorder.py; tests/test_recorder.py.
                     "LCM_RECORDER_ENABLED", "LCM_RECORDER_DIR", "LCM_RECORDER_MAX_BYTES"})
-    assert derive_environment_keys() == covered
+    removed = {spec.env_key for spec in config.ENV_FIELD_SPECS if spec.removed}
+    assert derive_environment_keys() - removed == covered
 
 
 @pytest.mark.parametrize("key,raw,field,expected,warns", (

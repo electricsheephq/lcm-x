@@ -147,10 +147,24 @@ def test_real_page_bytes(recall_engine, monkeypatch):
     assert real_payload(recall_engine, monkeypatch) == json.loads(GOLDEN.read_text())["real"]
 
 
+@pytest.mark.parametrize("detail", ["snippets", "answer_ready"])
+def test_default_page_with_a_later_statement(recall_engine, monkeypatch, detail):
+    engine = recall_engine
+    engine._config.embeddings_enabled = False
+    monkeypatch.setattr(tools.time, "time", lambda: 1700000200)
+    engine._store.append("old", {"role": "user", "content": "orchidpassport My favorite hobby is pottery.",
+                                "timestamp": 1700000000})
+    engine._store.append("new", {"role": "user", "content": "My favorite hobby is now watercolor painting.",
+                                "timestamp": 1700000100})
+    golden = json.loads(GOLDEN.with_name("recall_default_golden.json").read_text())
+    assert tools.lcm_recall({"query": "orchidpassport", "limit": 4, "detail": detail}, engine=engine) == golden[detail]
+
+
 def test_recall_schema_matches_pinned_bytes():
     encoded = json.dumps(schemas.LCM_RECALL, sort_keys=True)
     # Pin the public schema with the explicit time bounds from #3279 and their event-time descriptions.
-    assert hashlib.sha256(encoded.encode()).hexdigest() == "fe260d3327b75c4c20b5ee2214e7b3bbff901d88bb8194f3184f549e6a1bfa4d"
+    assert hashlib.sha256(encoded.encode()).hexdigest() == "d50710f6026558164df462660ee7c8d59bf298282385c51d103649da9aa7d08e"
+    assert all(setting not in encoded for setting in ("extra_entries", "later_statements"))
 
 
 @pytest.mark.parametrize("limit", [20, 25])

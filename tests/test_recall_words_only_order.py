@@ -13,6 +13,7 @@ from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.mcp_reader import StoreReader
 from hermes_lcm.retrieval_core import fuse_candidates
+from hermes_lcm.rollup_periods import RollupCalendar
 from tests.test_adaptive_retrieval import _identity, _requirements
 from tests.test_lcm_recall import (  # noqa: F401 - recall_engine is a fixture
     CURRENT,
@@ -25,6 +26,7 @@ from tests.test_lcm_recall import (  # noqa: F401 - recall_engine is a fixture
 
 QUESTION = "At how many degrees does the kiln fire?"
 FACT = "The kiln has to fire at 1240 degrees."
+OLD = time.time() - 120 * 86400  # one moment for the rows and the date they show: a run can pass midnight
 K = retrieval_core._LCM_RECALL_WORDS_ONLY_RRF_K
 
 
@@ -36,7 +38,7 @@ def engine(tmp_path):
     made._store.append("older", {"role": "user", "content": FACT}, conversation_id="older")
     for number in range(20):
         made._store.append(f"older-{number}", {"role": "user", "content": f"The kiln did not fire on day {number}."})
-    made._store.connection.execute("UPDATE messages SET timestamp = ?", (time.time() - 120 * 86400,))
+    made._store.connection.execute("UPDATE messages SET timestamp = ?", (OLD,))
     made._store.connection.commit()
     for number in range(12):
         made._store.append(f"today-{number}", {"role": "user", "content": f"kiln remark number {number}"})
@@ -100,7 +102,7 @@ def test_the_read_only_mcp_server_counts_as_the_model_asking(engine, constants):
     assert dates(json.loads(text)["hits"][0]) == DAY
 
 
-DAY = {"stored": time.strftime("%Y-%m-%d", time.gmtime(time.time() - 120 * 86400))}
+DAY = {"stored": time.strftime("%Y-%m-%d", time.gmtime(OLD))}
 
 
 def dates(hit):
@@ -137,16 +139,20 @@ def test_the_stored_dates_are_all_that_changes_and_stay_under_the_size_limit(fro
     monkeypatch.setattr(tools, "_LCM_RECALL_RESPONSE_CHAR_CAP", 9_999)  # the answer prints it: keep four digits
     args = {"query": QUESTION, "detail": detail}
     plain = tools.lcm_recall(args, engine=frozen)
-    full = len(frozen.handle_tool_call("lcm_recall", args))
+
+    def counted(answer):  # snippets count a \uXXXX code for a letter that is sent as itself
+        return len(json.dumps(json.loads(answer), ensure_ascii=detail == "snippets"))
+
+    full = counted(frozen.handle_tool_call("lcm_recall", args))
     for cap in (full, full - 1, full - 100, len(plain)):
         monkeypatch.setattr(tools, "_LCM_RECALL_RESPONSE_CHAR_CAP", cap)
         own = frozen.handle_tool_call("lcm_recall", args)
-        assert len(own) <= cap and own.count('"stored"') == 8 - (full - cap + 23) // 24
+        assert len(own) <= counted(own) <= cap and own.count('"stored"') == 8 - (full - cap + 23) // 24
         assert json.loads(bare(own))["hits"] == json.loads(plain)["hits"]
 
 
 def test_a_summary_and_a_failed_look_at_the_event_date_say_when_they_were_stored(recall_engine, monkeypatch):  # noqa: F811
-    node = _add_summary(recall_engine, FACT, session_id="older", created_at=time.time() - 120 * 86400)
+    node = _add_summary(recall_engine, FACT, session_id="older", created_at=OLD)
     _seed_summary_vectors(recall_engine, [(node, [1.0, 0.0])])
     recall_engine._store.append("older", {"role": "user", "content": "The kiln did not fire."})
     monkeypatch.setattr(tools, "resolve_provider", lambda *a, **k: MockProvider())
@@ -161,6 +167,13 @@ def test_a_summary_and_a_failed_look_at_the_event_date_say_when_they_were_stored
 @pytest.mark.parametrize("timestamp", [None, 0, 100, "soon", float("inf"), 1.8e12])
 def test_a_stored_time_that_is_no_date_gives_no_field(timestamp):
     assert tools._lcm_recall_stored_date({"timestamp": timestamp}) == {}
+    assert tools._lcm_recall_stored_date({"timestamp": timestamp}, RollupCalendar("Asia/Bangkok", True)) == {}
+
+
+def test_the_last_moment_of_utc_has_a_date_in_utc_only():
+    last = {"timestamp": 253_402_300_799}
+    assert tools._lcm_recall_stored_date(last) == {"stored": "9999-12-31"}
+    assert tools._lcm_recall_stored_date(last, RollupCalendar("Asia/Bangkok", True)) == {}
 
 
 @pytest.mark.parametrize("room, dated", [(0, 0), (23, 0), (24, 1), (49, 2), (999, 3)])
@@ -279,3 +292,10 @@ def test_settings_a_person_set_still_win(engine):
     here = [next(hit["score"] for hit in own_call(engine, scope_bias=bias)["hits"] if hit["session_id"] == "now")
             for bias in (0.0, 1.0)]
     assert here[1] == pytest.approx(2 * here[0], abs=2e-6)
+
+
+def test_a_hit_that_shows_its_event_date_takes_no_room_from_the_next(monkeypatch):
+    encoded = json.dumps({"hits": [{"timestamp": 1.0e9, "event_time": "2001-09-01T00:00:00Z"}, {"timestamp": 1.0e9}, {"timestamp": 1.0e9}]})
+    monkeypatch.setattr(tools, "_LCM_RECALL_RESPONSE_CHAR_CAP", len(encoded) + 24)
+    hits = json.loads(tools._lcm_recall_with_stored_dates(encoded, ensure_ascii=True))["hits"]
+    assert ["stored" in hit for hit in hits] == [False, True, False]

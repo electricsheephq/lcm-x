@@ -622,7 +622,7 @@ def _effective_embedding_model(provider: str, model: str) -> str:
 
 
 # Settings added after v0.28.1; an older measured tree's config omits them (its behaviour matches the defaults used here).
-_SETTINGS_AFTER_V0281 = frozenset({"embeddings_enabled_explicit", "recall_delivery_unit"})
+_SETTINGS_AFTER_V0281 = frozenset({"embeddings_enabled_explicit"})
 
 
 def _measured_config(**settings):
@@ -2548,7 +2548,7 @@ def production_recall_hits(
             chunk_provider_embedder,
         )
     payload = json.loads(
-        lcm_tools.lcm_recall({"query": question.question, "limit": limit}, engine=engine, delivery_unit="hits")
+        lcm_tools.lcm_recall({"query": question.question, "limit": limit}, engine=engine)
     )
     if recall_health is not None:
         recall_health["degraded"] = bool(payload.get("degraded"))

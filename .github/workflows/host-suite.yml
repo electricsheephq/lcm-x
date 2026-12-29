@@ -131,6 +131,9 @@ jobs:
 
           hosts = json.loads((Path(os.environ["RUNNER_TEMP"]) / "hosts.json").read_text())
           host = hosts["hosts"][os.environ["HOST"]]
+          # The maintainability report invokes Ruff by name, from the same venv as pytest.
+          with open(os.environ["GITHUB_PATH"], "a") as path:
+              print(Path(host["python"]).parent, file=path)
           with open(os.environ["GITHUB_ENV"], "a") as env:
               env.write(f"HERMES_HOME={os.environ['RUNNER_TEMP']}/hermes-home\n")
               env.write(f"FASTEMBED_CACHE_PATH={os.environ['RUNNER_TEMP']}/fastembed-empty\n")

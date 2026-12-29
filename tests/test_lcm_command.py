@@ -1061,6 +1061,7 @@ def test_lcm_doctor_command_payload_warning_drives_action_recommended(engine, mo
     assert "payload_storage: inspect warning-only" in result
 
 
+@pytest.mark.usefixtures("no_native_compaction_setting")
 def test_lcm_doctor_reports_legacy_blank_source_as_observation_without_warning(engine):
     engine._store.append("sess-known", {"role": "user", "content": "cli message"}, source="cli")
     engine._store.append("sess-unknown", {"role": "user", "content": "unknown message"})
@@ -1200,6 +1201,7 @@ def test_lcm_doctor_reports_lifecycle_fragmentation_as_read_only_observation(eng
     assert engine._lifecycle.row_count() == 2
 
 
+@pytest.mark.usefixtures("no_native_compaction_setting")
 def test_lcm_doctor_reports_lcm_sessions_without_lifecycle_references_as_observations(engine):
     engine.on_session_start("current-session", platform="cli", context_length=200000)
     engine._store.append("current-session", {"role": "user", "content": "covered"}, source="cli")
@@ -1227,6 +1229,7 @@ def test_lcm_doctor_reports_lcm_sessions_without_lifecycle_references_as_observa
     assert "triage_guidance:\n- none" in result
 
 
+@pytest.mark.usefixtures("no_native_compaction_setting")
 def test_lcm_doctor_does_not_warn_on_last_finalized_message_session(engine):
     engine.on_session_start(
         "current-session",
@@ -2012,9 +2015,9 @@ def test_register_skips_slash_command_when_host_context_has_no_register_command(
     assert ctx.engine is not None
 
 
-def test_register_skips_lcm_slash_command_by_default(tmp_path, monkeypatch):
+def test_register_skips_lcm_slash_command_when_switched_off(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes_home"))
-    monkeypatch.delenv("LCM_ENABLE_SLASH_COMMAND", raising=False)
+    monkeypatch.setenv("LCM_ENABLE_SLASH_COMMAND", "0")
 
     spec = importlib.util.spec_from_file_location(
         "hermes_lcm_init_runtime_disabled",
@@ -2037,7 +2040,7 @@ def test_register_skips_lcm_slash_command_by_default(tmp_path, monkeypatch):
         def register_tool(self, name, toolset, schema, handler, description="", emoji=""):
             pass
 
-        def register_command(self, name, handler, description=""):
+        def register_command(self, name, handler, description="", args_hint=""):
             self.commands[name] = (handler, description)
 
     ctx = _Ctx()
@@ -2072,7 +2075,7 @@ def test_register_allows_lcm_slash_command_when_explicitly_enabled(tmp_path, mon
         def register_tool(self, name, toolset, schema, handler, description="", emoji=""):
             pass
 
-        def register_command(self, name, handler, description=""):
+        def register_command(self, name, handler, description="", args_hint=""):
             self.commands[name] = (handler, description)
 
     ctx = _Ctx()

@@ -586,6 +586,13 @@ def test_descriptions_hold_for_the_reader_too():
         assert "starts with `incomplete`" not in schema["description"]
 
 
+def test_default_recall_describes_saved_outputs_and_missing_event_time():
+    description = schemas.LCM_RECALL["description"]
+    assert "If it is cut off again, tell the person what was not searched." in description
+    assert "It does not search large tool outputs saved as files; lcm_grep(session_scope='all') does." in description
+    assert "A hit without event_time has stored" in description
+
+
 def complete_answers(engine, recent_engine, monkeypatch):
     """Answers whose searches all finish, on fixed clocks and made-up rows."""
     monkeypatch.setattr(tools.time, "monotonic", lambda: 100.0)

@@ -862,6 +862,17 @@ def hermes_auxiliary_compression_max_concurrency(hermes_home: str = "") -> int |
         return None
 
 
+def hermes_auxiliary_compression_route(hermes_home: str = "") -> tuple[str, ...]:
+    """What the profile's auxiliary.compression says about the model for summaries, "" for what it leaves out."""
+    path = Path(hermes_home) / "config.yaml" if hermes_home else None
+    names = ("provider", "model", "base_url", "reasoning_effort", "extra_body")
+    try:
+        compression = (_load_hermes_config_yaml(path).get("auxiliary") or {}).get("compression") or {}
+        return tuple(str(compression.get(name) or "") for name in names)
+    except Exception:
+        return ("",) * len(names)
+
+
 def _lcm_config_string_with_source(
     env_name: str, yaml_key: str, default: str, *, env: Mapping[str, str] | None = None
 ) -> tuple[str, str]:
@@ -1078,7 +1089,7 @@ _ENV_CHOICES = {
 
 # Deprecation/removal versions shared by the loader and generated reference.
 ENV_FIELD_DEPRECATIONS: dict[str, tuple[str, str]] = {
-    "deferred_maintenance_enabled": ("v0.30.0", "v0.33.0"),
+    "deferred_maintenance_enabled": ("v0.30.0", "v0.36.0"),
 }
 
 
@@ -1272,8 +1283,8 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("rollup_daily_max_tokens", "LCM_ROLLUP_DAILY_MAX_TOKENS", int),
     _EnvFieldSpec("rollup_aggregate_max_tokens", "LCM_ROLLUP_AGGREGATE_MAX_TOKENS", int),
     _EnvFieldSpec("rollup_builds_per_pass", "LCM_ROLLUP_BUILDS_PER_PASS", int),
-    _EnvFieldSpec("rollup_builds_per_turn", "LCM_ROLLUP_BUILDS_PER_TURN", int),
-    _EnvFieldSpec("rollup_lookback_days", "LCM_ROLLUP_LOOKBACK_DAYS", int),
+    _EnvFieldSpec("rollup_builds_per_turn", "LCM_ROLLUP_BUILDS_PER_TURN", int, removed="v0.36.0"),
+    _EnvFieldSpec("rollup_lookback_days", "LCM_ROLLUP_LOOKBACK_DAYS", int, removed="v0.36.0"),
     _EnvFieldSpec("rollup_maintenance_budget_ms", "LCM_ROLLUP_MAINTENANCE_BUDGET_MS", int),
     _EnvFieldSpec("background_leaf_prep_enabled", "LCM_BACKGROUND_LEAF_PREP_ENABLED", bool),
     _EnvFieldSpec("background_leaf_prep_max_calls", "LCM_BACKGROUND_LEAF_PREP_MAX_CALLS", int),
@@ -1284,6 +1295,7 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("rollup_from_first_level", "LCM_ROLLUP_FROM_FIRST_LEVEL", bool),
     _EnvFieldSpec("local_days", "LCM_LOCAL_DAYS", bool),
     _EnvFieldSpec("cover_notes_enabled", "LCM_COVER_NOTES_ENABLED", bool),
+    _EnvFieldSpec("recent_other_chats", "LCM_RECENT_OTHER_CHATS", bool),
 )
 
 _PARSER_BY_TYPE = {
@@ -1296,10 +1308,7 @@ _PARSER_BY_TYPE = {
 # Fields whose env reading needs provenance tracking or a computed default;
 # ``from_env`` handles these explicitly, so the uniform loop skips them.
 _SOURCE_TRACKED_ENV_FIELDS = frozenset({
-    "recall_guidance", "recall_session_hints", "recall_min_sessions",
-    "recall_snippet_window_hits",
-    "recall_extra_entries",
-    "recall_later_statements",
+    "recall_guidance",
     "recall_recency_floor", "recall_grep_stemmed",
     "large_output_active_replay_stub_threshold_tokens",
     "large_output_active_replay_stub_aged_threshold_tokens",
@@ -1809,13 +1818,14 @@ class LCMConfig:
     rollup_paged_read_enabled: bool = True
     # The citation-date switch came after the history switches; appended last for the same reason.
     summary_citation_dates: bool = False
-    rollup_builds_per_turn: int = 0
-    rollup_lookback_days: int = 90
+    rollup_builds_per_turn: int = 0  # Removed in v0.36.0; read and ignored.
+    rollup_lookback_days: int = 90  # Removed in v0.36.0; read and ignored.
     summary_coverage_line_legacy: bool = False  # Appended for positional compatibility.
     rollup_from_first_level: bool | None = None  # None: on only for a store whose rollup tables this release made
-    local_days: bool = False
+    local_days: bool | None = None  # None: the days of the store's own zone, where it keeps one
     cover_notes_enabled: bool = False
     survival_fit_notice: str = "chat"  # #3432: "log" keeps the survival fit's one-time warning out of the chat
+    recent_other_chats: bool = True  # lcm_recent also brings the other local chats, or this conversation's earlier sessions
 
     @staticmethod
     def _checked_summary_sender_platforms(raw: object, warnings: list[str]) -> str:
@@ -1935,17 +1945,27 @@ class LCMConfig:
                 _record(name, source if valid else "default", None if valid else
                         f"invalid {'env ' + key if raw else 'config.yaml lcm.' + name} ignored; expected {expected}")
 
-        for spec in ENV_FIELD_SPECS:  # A removed setting that config.yaml could hold is still read from there.
-            if not spec.removed or spec.name not in _SUPPORTED_LCM_CONFIG_YAML_KEYS:
+        # Parse removed settings without normal diagnostics. The engine reports removal once.
+        invalid_removed = object()
+        for spec in ENV_FIELD_SPECS:
+            if not spec.removed:
                 continue
-            value, source = getattr(c, spec.name), "default"
-            if isinstance(prefix_yaml, dict) and type(prefix_yaml.get(spec.name)) is spec.py_type:
-                value, source = prefix_yaml[spec.name], f"config_yaml:lcm.{spec.name}"
+            default = getattr(c, spec.name)
+            value, source = default, "default"
+            yaml_supported = spec.name in _SUPPORTED_LCM_CONFIG_YAML_KEYS
+            if yaml_supported and isinstance(prefix_yaml, dict) and spec.name in prefix_yaml:
+                value = prefix_yaml[spec.name]
+                if type(value) is not spec.py_type:
+                    value = invalid_removed
+                source = f"config_yaml:lcm.{spec.name}"
             if env.get(spec.env_key, "").strip():
-                value, source = _PARSER_BY_TYPE[spec.py_type](spec.env_key, value), f"env:{spec.env_key}"
-            setattr(c, spec.name, value)
-            if source != "default" or spec.py_type is int:  # The numbers always had an entry in the status.
-                _record(spec.name, source)
+                value = _PARSER_BY_TYPE[spec.py_type](spec.env_key, invalid_removed)
+                source = f"env:{spec.env_key}"
+            setattr(c, spec.name, default if value is invalid_removed else value)
+            if value is invalid_removed:
+                config_sources[spec.name] = "invalid_removed"
+            elif yaml_supported and (source != "default" or spec.py_type is int):
+                config_sources[spec.name] = source
 
         c.ignored_config_yaml_lcm_keys = _ignored_lcm_config_yaml_keys(cfg_yaml, env=env)
 
@@ -2115,7 +2135,7 @@ class LCMConfig:
 
         # Every other scalar LCM_* override is applied uniformly from the spec.
         for spec in ENV_FIELD_SPECS:
-            if spec.name in _SOURCE_TRACKED_ENV_FIELDS:
+            if spec.removed or spec.name in _SOURCE_TRACKED_ENV_FIELDS:
                 continue
             parser = _PARSER_BY_TYPE[spec.py_type]
             default = getattr(c, spec.name)
@@ -2243,9 +2263,13 @@ _REMOVED_SETTINGS_WARNED: set[str] = set()
 
 
 def warn_removed_settings(config: LCMConfig) -> None:
-    """One log line per process for each removed setting that is not at its default; the value is ignored."""
+    """Log each removed setting with a non-default or invalid value once per process."""
     for spec in ENV_FIELD_SPECS:
-        default = getattr(LCMConfig, spec.name, None)
-        if spec.removed and spec.env_key not in _REMOVED_SETTINGS_WARNED and getattr(config, spec.name, default) != default:
+        if not spec.removed or spec.env_key in _REMOVED_SETTINGS_WARNED:
+            continue
+        value = getattr(config, spec.name)
+        if isinstance(value, str):
+            value = value.strip().lower()
+        if value != getattr(LCMConfig, spec.name) or config.config_sources.get(spec.name) == "invalid_removed":
             _REMOVED_SETTINGS_WARNED.add(spec.env_key)
             logger.warning("%s was removed in %s and has no effect", spec.env_key, spec.removed)

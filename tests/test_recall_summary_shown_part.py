@@ -105,6 +105,28 @@ def test_words_near_the_start_of_a_long_line_show_the_line_from_its_start():
     assert part(text) == text[420:720]
 
 
+def test_words_on_both_sides_of_the_300th_character_of_a_long_line_are_shown_together():
+    text = "and on it went " * 16 + "the garden needs work, " + "so it went on " * 4 + "fence budget 4711 euros " + "and on it went " * 40
+    assert "garden" in text[:300] and "fence" not in text[:300]
+    shown = part(text, "garden fence")
+    assert "garden" in shown and "fence budget 4711 euros" in shown and len(shown) == 300
+    later = FILL * 6 + text
+    assert part(later, "garden fence") == later[420:][text.index(shown):][:300]
+
+
+def test_two_words_in_passing_do_not_hide_the_later_line_that_answers():
+    """Both places hold both words: what was shown before the places around a word came, stays."""
+    text = ("and on it went " * 20)[:280] + "garden, and then some of the fence " + "so it went on " * 25 + (
+        "\nGarden fence: approved budget €500.\n") + FILL * 5
+    assert text.index("garden") == 280 and text.index("fence") > 300
+    assert "approved budget €500" in part(text, "garden fence")
+
+
+def test_a_line_that_fits_is_never_cut_at_its_start_for_a_word_of_the_next_line():
+    text = FILL * 6 + "- " + "x" * 240 + " in the garden.\n" + "- The fence comes later, when the ground is dry again.\n" + FILL * 5
+    assert part(text, "garden fence") == text[420:720] and "fence comes later, when the ground is dry" not in text[420:720]
+
+
 def test_the_last_line_is_shown_with_300_characters():
     text = FILL * 6 + ANSWER.strip()
     assert part(text) == text[-300:] and part(text).endswith(ANSWER.strip())

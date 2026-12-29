@@ -377,5 +377,5 @@ def test_proactive_and_baseline_disable_guidance(orchard, monkeypatch):
     e.handle_tool_call = lambda *a, **kw: LCMEngine.handle_tool_call(e, *a, **kw)
     plugin._answer_ready_baseline(e, 'orchard', {})
     assert len(captured) == 2
-    assert all(kw.get('min_sessions') == 0 and kw.get('recall_guidance') == 'v1'
+    assert all('min_sessions' not in kw and kw.get('recall_guidance') == 'v1'
                for kw in captured)

@@ -2606,7 +2606,7 @@ class TestMessageFiltering:
         assert "LCM active replay placeholder: message ignored" in captured["text"]
         assert "visible backlog objective" in captured["text"]
 
-    def test_ignored_only_backlog_does_not_leave_assistant_first_context(self, tmp_path):
+    def test_ignored_only_backlog_keeps_the_only_reply_without_the_ignored_text(self, tmp_path):
         engine = self._make_engine(
             tmp_path,
             "lcm_msg_ignore_assistant_first.db",
@@ -2623,7 +2623,7 @@ class TestMessageFiltering:
         result_text = "\n".join(str(msg.get("content", "")) for msg in result)
 
         assert "SECRET" not in result_text
-        assert not result or result[0].get("role") != "assistant"
+        assert result == messages[1:]  # #4009: dropping the reply would empty the chat.
 
     def test_ignored_fresh_tail_does_not_feed_auto_focus(self, tmp_path, monkeypatch):
         engine = self._make_engine(

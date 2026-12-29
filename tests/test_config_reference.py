@@ -55,7 +55,7 @@ def test_reference_diagnostic_choices():
 
 
 @pytest.mark.parametrize("key,removal", (
-    ("LCM_DEFERRED_MAINTENANCE_ENABLED", "v0.33.0"),
+    ("LCM_DEFERRED_MAINTENANCE_ENABLED", "v0.36.0"),
 ))
 def test_reference_deprecation_warning_bytes(monkeypatch, key, removal):
     for name in tuple(config.os.environ):
@@ -87,15 +87,15 @@ def test_generator_uses_metadata_and_constructor_defaults(monkeypatch, reference
     from types import SimpleNamespace
 
     specs = (
-        SimpleNamespace(name="limit", env_key="LCM_LIMIT", py_type=float, removed=""),
-        SimpleNamespace(name="mode", env_key="LCM_MODE", py_type=str, removed=""),
-        SimpleNamespace(name="privacy", env_key="LCM_PRIVACY", py_type=bool, removed=""),
-        SimpleNamespace(name="enabled", env_key="LCM_ENABLED", py_type=bool, removed=""),
-        SimpleNamespace(name="gone", env_key="LCM_GONE", py_type=int, removed="v3"),
+        config._EnvFieldSpec("limit", "LCM_LIMIT", float),
+        config._EnvFieldSpec("mode", "LCM_MODE", str),
+        config._EnvFieldSpec("privacy", "LCM_PRIVACY", bool),
+        config._EnvFieldSpec("enabled", "LCM_ENABLED", bool),
+        config._EnvFieldSpec("old", "LCM_OLD", int, removed="v0.36.0"),
     )
     monkeypatch.setattr(reference, "ENV_FIELD_SPECS", specs)
     monkeypatch.setattr(reference, "LCMConfig", lambda: SimpleNamespace(
-        limit=0.5, mode="", privacy=None, enabled=False, gone=0,
+        limit=0.5, mode="", privacy=None, enabled=False, old=0,
     ))
     monkeypatch.setattr(reference, "_ENV_RANGES", {"limit": (0, 1, False)})
     monkeypatch.setattr(reference, "_ENV_CHOICES", {"mode": (("a", "b"), str.lower, "fallback")})
@@ -105,7 +105,7 @@ def test_generator_uses_metadata_and_constructor_defaults(monkeypatch, reference
         '| `LCM_MODE` | `str` | `""` | `"a"`, `"b"` | — |',
         "| `LCM_PRIVACY` | `bool` | `null` | — | — |",
         "| `LCM_ENABLED` | `bool` | `false` | — | Deprecated v1; removed v2 |",
-        "| `LCM_GONE` | `int` | `0` | — | Removed v3; ignored |",
+        "| `LCM_OLD` | `int` | `0` | — | Removed v0.36.0; ignored |",
     ]
 
 

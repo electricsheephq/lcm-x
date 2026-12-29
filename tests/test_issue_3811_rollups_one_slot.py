@@ -22,6 +22,7 @@ from hermes_lcm.config import LCMConfig, hermes_auxiliary_compression_max_concur
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.escalation import SummaryCircuitBreaker, SummarySpendGuard
+from hermes_lcm.rollup_periods import LOCAL_DAY_ZONE_KEY
 from hermes_lcm.rollup_store import RollupStore
 
 SCOPE = "S"
@@ -184,15 +185,6 @@ def test_a_pass_that_runs_out_of_time_asks_for_no_follow_up(make, home, model, m
     assert len(follow_ups) == asked
 
 
-def test_no_turn_allowance_is_used(make, home, model):
-    engine = make(rollup_builds_per_turn=3)
-    _leaf(engine, MONDAY, "monday fact" + PAD)
-    key = engine._rollup_maintenance_key(SCOPE)
-    rollup_builder._set_turn_allowance(key, 3)
-    assert _pass(engine, home) == 0
-    assert rollup_builder._remaining_turn_allowance(key) == 3 and model.calls == []
-
-
 # -- the setting changes while a build is under way -------------------------------------------------------------
 
 def _set_attempt(engine, **columns) -> None:
@@ -320,12 +312,10 @@ def test_change_to_one_between_two_requests_of_one_build(make, home, model):
     assert row[0] == "stale" and row[2] is None and row[4] is None and row[8] is None
 
 
-def test_change_to_one_after_the_claim_uses_no_turn_allowance(make, home, model, monkeypatch):
+def test_change_to_one_after_the_claim_gives_it_back(make, home, model, monkeypatch):
     _slots(home, 2)
-    engine = make(rollup_builds_per_turn=3)
+    engine = make()
     _leaf(engine, MONDAY, "monday fact" + PAD)
-    key = engine._rollup_maintenance_key(SCOPE)
-    rollup_builder._set_turn_allowance(key, 3)
     claim = RollupStore.upsert_building
 
     def claim_then_edit(store, *args, **kwargs):
@@ -335,7 +325,7 @@ def test_change_to_one_after_the_claim_uses_no_turn_allowance(make, home, model,
 
     monkeypatch.setattr(RollupStore, "upsert_building", claim_then_edit)
     assert _pass(engine, home) == 0
-    assert rollup_builder._remaining_turn_allowance(key) == 3 and model.calls == []
+    assert model.calls == []
     row = _rows(engine)["day", MONDAY.isoformat()]
     assert row[0] == "stale" and row[2] is None
 
@@ -415,6 +405,15 @@ def test_status_promises_no_rebuild_after_a_change_of_zone(make, home):
     assert "the configured zone is Asia/Tokyo; the next maintenance pass rebuilds them" in text
 
 
+def test_status_promises_no_build_in_a_zone_this_machine_does_not_know(make, home):
+    engine = make()
+    with engine._dag.connection as conn:
+        conn.execute("INSERT OR REPLACE INTO metadata(key, value) VALUES (?, 'Mars/Base')", (LOCAL_DAY_ZONE_KEY,))
+    text = handle_lcm_command("rollups", engine)
+    assert "does not know Mars/Base" in text and "No rollup is built here" in text and "automatic_builds: off" in text
+    assert "builds rollups again" not in text and "still works" not in text
+
+
 @pytest.mark.parametrize("apply", ["apply", "--apply"])
 def test_rebuild_command_warns_first_and_builds_with_apply(make, home, model, apply):
     engine = make()
@@ -426,7 +425,8 @@ def test_rebuild_command_warns_first_and_builds_with_apply(make, home, model, ap
     assert f"`/lcm {command}`" in text
     assert model.calls == [] and _rows(engine) == before
     assert "requires <day|week|month|all>" in handle_lcm_command("rollups rebuild apply", engine)  # still checked first
-    assert f"rebuild week {TODAY.isoformat()} apply`" in handle_lcm_command("rollups rebuild week", engine)
+    today = datetime.now(timezone.utc).date()  # not TODAY: a run can pass midnight after this file was loaded
+    assert f"rebuild week {today.isoformat()} apply`" in handle_lcm_command("rollups rebuild week", engine)
 
     text = handle_lcm_command(command.replace("apply", apply), engine)
     assert "status: complete" in text and f"- day {MONDAY.isoformat()}: ready" in text and model.calls

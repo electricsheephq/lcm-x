@@ -2372,12 +2372,8 @@ class TestEngineTools:
         assert result["raw_matches"][0]["store_id"] == gamma_store_id
 
     def test_handle_expand_query_evidence_budget_counts_emitted_encoding(self, engine):
-        # `lcm_expand_query` emits every payload as json.dumps(payload) with the
-        # default ensure_ascii=True, so non-ASCII evidence goes out as \uXXXX
-        # escapes (a surrogate pair per astral emoji). Budgeting an
-        # ensure_ascii=False serialization under-counts CJK/emoji evidence by a
-        # multiple: the emitted payload overruns context_max_tokens while
-        # context_tokens claims it is inside budget.
+        # Dispatch sends every printable character as itself (#2376), so the budget
+        # counts that form, not the longer one with a \uXXXX escape per character.
         engine._store.append(
             "cjk-session",
             {
@@ -2402,21 +2398,20 @@ class TestEngineTools:
 
         probe = _evidence(100_000)
         assert probe["evidence"], "probe must admit the non-ASCII evidence block"
-        emitted_tokens = count_tokens(json.dumps(probe["evidence"]))
-        unescaped_tokens = count_tokens(
-            json.dumps(probe["evidence"], ensure_ascii=False)
-        )
-        assert emitted_tokens > unescaped_tokens, "fixture must carry non-ASCII"
+        emitted_tokens = count_tokens(json.dumps(probe["evidence"], ensure_ascii=False))
+        escaped_tokens = count_tokens(json.dumps(probe["evidence"]))
+        assert escaped_tokens > emitted_tokens, "fixture must carry non-ASCII"
 
         # context_tokens describes what the caller actually receives.
         assert probe["context_tokens"] == emitted_tokens
 
-        # A budget the unescaped serialization fits under but the emitted one
-        # does not must be enforced against the emitted encoding.
-        budget = (emitted_tokens + unescaped_tokens) // 2
-        assert unescaped_tokens <= budget < emitted_tokens
+        # A budget the emitted serialization fits is enough; one below it is enforced.
+        result = _evidence((emitted_tokens + escaped_tokens) // 2)
+        assert result["evidence"] == probe["evidence"]
+        assert not result.get("context_truncated")
+        budget = emitted_tokens - 20
         result = _evidence(budget)
-        assert count_tokens(json.dumps(result["evidence"])) <= budget
+        assert count_tokens(json.dumps(result["evidence"], ensure_ascii=False)) <= budget
         assert result["context_tokens"] <= budget
         assert result["context_truncated"] is True
 

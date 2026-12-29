@@ -396,6 +396,9 @@ def test_registered_diagnostics_report_refusal_after_command_authorization(tmp_p
     monkeypatch.setattr(hermes_lcm, "_session_context_value", lambda name: context.get(name, ""))
     registration.connects.clear()  # Exclude fixture setup from the dispatch trace.
     engine, registered = registration.register()
+    # The tool descriptions name the store's own day (#3280): one read-only look, before any owner is checked.
+    read_only = path.resolve().as_uri() + "?mode=ro"
+    assert registration.connects == [read_only + "&immutable=1"]
     assert not engine._config.embeddings_enabled
     for command in ("status", "doctor"):
         assert "refused database" in registered.commands["lcm"](command)
@@ -405,4 +408,4 @@ def test_registered_diagnostics_report_refusal_after_command_authorization(tmp_p
     context["HERMES_SESSION_PROFILE"] = "different"
     for command in ("status", "doctor"):
         assert "run it from a process launched for this profile" in registered.commands["lcm"](command)
-    assert len(registration.connects) == 1 and registration.connects[0].endswith("?mode=ro")
+    assert registration.connects == [read_only + "&immutable=1", read_only]
