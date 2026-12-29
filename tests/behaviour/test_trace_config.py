@@ -45,7 +45,6 @@ def test_scenario_override_is_visible(canonical):
         "__trace_config__": 1, "fresh_tail_count": 2,
         "local_days": None,
         "ollama_base_url": "http://127.0.0.1:11434",
-        "recall_guidance": "look",
         "rollup_from_first_level": None,
         "rollup_paged_read_enabled": True,
     }
@@ -62,8 +61,8 @@ def test_baseline_lists_every_config_field():
     That changes no golden (a field at its baseline default is omitted), and a later change to
     that default then moves the fingerprint instead of tracking the live default silently.
     """
-    from tests.behaviour.trace_config import BASELINE
-    fields = {field.name for field in dataclasses.fields(LCMConfig)}
+    from tests.behaviour.trace_config import BASELINE, REMOVED_FIELDS
+    fields = {field.name for field in dataclasses.fields(LCMConfig)} - REMOVED_FIELDS
     missing, stale = sorted(fields - set(BASELINE["defaults"])), sorted(set(BASELINE["defaults"]) - fields)
     assert not missing and not stale, (
         f"update tests/fixtures/trace_config_baseline.json: add {missing} at their defaults, remove {stale}")

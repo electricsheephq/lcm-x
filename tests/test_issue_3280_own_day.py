@@ -328,12 +328,11 @@ def test_every_surface_counts_in_the_stores_days(host, opened, tmp_path, zone):
     assert stored_rollup_zone(engine._dag.connection) == zone
 
 
-@pytest.mark.parametrize("unit", ["hits", "session"])
 @pytest.mark.parametrize("zone", [BKK, NYC])
-def test_a_search_for_the_stored_day_of_a_hit_finds_the_hit(host, opened, zone, unit):
+def test_a_search_for_the_stored_day_of_a_hit_finds_the_hit(host, opened, zone):
     """The last minute of a day and the first of the next: one of the two has another date in UTC."""
     host.process(hermes=zone)
-    engine = opened(recall_delivery_unit=unit)
+    engine = opened()
     midnight = datetime(2026, 6, 1, tzinfo=ZoneInfo(zone))
     for text, stamp in (("kiln before", midnight - timedelta(minutes=1)), ("kiln after", midnight)):
         _say(engine, text, stamp.timestamp())

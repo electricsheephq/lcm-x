@@ -64,7 +64,7 @@ def test_a_merge_that_comes_back_too_long_is_not_asked_again(make_engine, worker
 def test_calls_that_merges_may_take(first, limit, merges):
     guard = SummarySpendGuard(max_calls=limit)
     made = 0
-    while leaf_prep._merge_call_available(guard, first) and guard.try_record_call():
+    while guard.remaining() > leaf_prep._calls_kept_for_leaves(guard, first) and guard.try_record_call():
         made += 1
     assert made == merges
 

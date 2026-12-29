@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hermes_lcm import evidence_compiler, evidence_pack, recall_session, retrieval_core, tools
+from hermes_lcm import evidence_compiler, evidence_pack, retrieval_core, tools
 from hermes_lcm.__init__ import _make_wrapped_handler, _preanswer_recall
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
@@ -26,6 +26,7 @@ from tests.test_lcm_recall import (  # noqa: F401 - recall_engine is a fixture
 
 QUESTION = "At how many degrees does the kiln fire?"
 FACT = "The kiln has to fire at 1240 degrees."
+OLD = time.time() - 120 * 86400  # one moment for the rows and the date they show: a run can pass midnight
 K = retrieval_core._LCM_RECALL_WORDS_ONLY_RRF_K
 
 
@@ -37,7 +38,7 @@ def engine(tmp_path):
     made._store.append("older", {"role": "user", "content": FACT}, conversation_id="older")
     for number in range(20):
         made._store.append(f"older-{number}", {"role": "user", "content": f"The kiln did not fire on day {number}."})
-    made._store.connection.execute("UPDATE messages SET timestamp = ?", (time.time() - 120 * 86400,))
+    made._store.connection.execute("UPDATE messages SET timestamp = ?", (OLD,))
     made._store.connection.commit()
     for number in range(12):
         made._store.append(f"today-{number}", {"role": "user", "content": f"kiln remark number {number}"})
@@ -101,7 +102,7 @@ def test_the_read_only_mcp_server_counts_as_the_model_asking(engine, constants):
     assert dates(json.loads(text)["hits"][0]) == DAY
 
 
-DAY = {"stored": time.strftime("%Y-%m-%d", time.gmtime(time.time() - 120 * 86400))}
+DAY = {"stored": time.strftime("%Y-%m-%d", time.gmtime(OLD))}
 
 
 def dates(hit):
@@ -133,10 +134,8 @@ def frozen(engine, monkeypatch):
     return engine
 
 
-@pytest.mark.parametrize("hide_copies", ["off", "all"])
 @pytest.mark.parametrize("detail", ["snippets", "answer_ready"])
-def test_the_stored_dates_are_all_that_changes_and_stay_under_the_size_limit(frozen, monkeypatch, detail, hide_copies):
-    frozen._config.recall_hide_copies = hide_copies
+def test_the_stored_dates_are_all_that_changes_and_stay_under_the_size_limit(frozen, monkeypatch, detail):
     monkeypatch.setattr(tools, "_LCM_RECALL_RESPONSE_CHAR_CAP", 9_999)  # the answer prints it: keep four digits
     args = {"query": QUESTION, "detail": detail}
     plain = tools.lcm_recall(args, engine=frozen)
@@ -152,27 +151,8 @@ def test_the_stored_dates_are_all_that_changes_and_stay_under_the_size_limit(fro
         assert json.loads(bare(own))["hits"] == json.loads(plain)["hits"]
 
 
-def test_a_session_delivered_whole_says_when_its_rows_were_stored_while_there_is_room(frozen, monkeypatch):
-    frozen._config.recall_delivery_unit = "session"
-    args = {"query": QUESTION}
-    plain, full = tools.lcm_recall(args, engine=frozen), frozen.handle_tool_call("lcm_recall", args)
-    assert all(dates(hit).keys() == {"stored"} for hit in json.loads(full)["hits"])
-    for budget, some in ((len(full), 8), (len(full) - 1, 1), (len(plain), 0)):
-        monkeypatch.setattr(recall_session, "CHAR_BUDGET", budget)
-        own = json.loads(frozen.handle_tool_call("lcm_recall", args))
-        raw = json.dumps(own, ensure_ascii=False)
-        assert len(raw) <= budget and own["provenance"]["delivery"]["response_chars"] == len(raw)
-        assert own["provenance"]["delivery"]["truncated"] is False
-        assert some <= sum("stored" in hit for hit in own["hits"]) <= some * 8
-        assert json.loads(bare(raw))["hits"] == json.loads(plain)["hits"]
-
-    frozen._store.connection.execute("UPDATE messages SET observed_at = 1782000000")
-    frozen._store.connection.commit()
-    assert all(dates(hit).keys() == {"event_time"} for hit in own_call(frozen)["hits"])
-
-
 def test_a_summary_and_a_failed_look_at_the_event_date_say_when_they_were_stored(recall_engine, monkeypatch):  # noqa: F811
-    node = _add_summary(recall_engine, FACT, session_id="older", created_at=time.time() - 120 * 86400)
+    node = _add_summary(recall_engine, FACT, session_id="older", created_at=OLD)
     _seed_summary_vectors(recall_engine, [(node, [1.0, 0.0])])
     recall_engine._store.append("older", {"role": "user", "content": "The kiln did not fire."})
     monkeypatch.setattr(tools, "resolve_provider", lambda *a, **k: MockProvider())

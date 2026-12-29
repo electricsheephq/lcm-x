@@ -34,7 +34,9 @@ from .db_bootstrap import (
     configure_connection,
     ensure_external_content_fts,
     ensure_message_stem_fts,
+    existing_sqlite_target,
     held_checkpoint,
+    require_existing_db,
     mark_migration_step_complete,
     hold_store_locks,
     put_store_on_host_list,
@@ -83,6 +85,7 @@ from .head_copy import (
     _head_copy_candidate,
     _head_copy_shape_sql,
     exclude_head_copies,
+    head_copies_in_list,
     is_known_head_copy,
     known_head_copy_ids,
 )
@@ -130,7 +133,8 @@ def ledger_digest(salt: bytes, *parts) -> bytes:
 
 
 _MESSAGE_ROLE_BIAS_SQL = "CASE m.role WHEN 'user' THEN 0 WHEN 'assistant' THEN 1 WHEN 'tool' THEN 2 ELSE 1 END"
-_OWN_TOOL_NAMES = frozenset(spec.name for spec in TOOL_REGISTRY)
+# Stored answers from tools removed in v0.36.0 still rank as copies of their source rows.
+_OWN_TOOL_NAMES = frozenset({*(spec.name for spec in TOOL_REGISTRY), "lcm_memory", "lcm_query_state"})
 _OPENED_OUTPUT = "externalized_ref"  # stands in the first 40 characters of an answer that opens a saved output
 _MESSAGE_TIME_COLUMNS = ("ingested_at", "observed_at", "observed_at_source")
 _MESSAGE_SELECT_COLUMNS = (
@@ -850,6 +854,13 @@ def register_session_purge(name: str, purge: Callable[[sqlite3.Connection, str, 
     _SESSION_PURGES[name] = purge  # keyed by name: a reloaded module replaces its purge
 
 
+def session_purges_committed(conn: sqlite3.Connection) -> None:
+    """Both delete paths call this once the deletion is stored: only now does no other process see the rows any more.
+    A purge with something left to do then has it as its ``after_commit``."""
+    for purge in tuple(_SESSION_PURGES.values()):
+        getattr(purge, "after_commit", lambda _conn: None)(conn)
+
+
 def run_session_purges(
     conn: sqlite3.Connection, sessions_sql: str, args: tuple = (), *, preserve_summary_nodes: bool = False,
 ) -> None:
@@ -1240,7 +1251,8 @@ class MessageStore:
             register_store_check_name(self.db_identity)  # the owner probe opens the resolved path
         if store_guard is not None:
             store_guard(self.db_identity)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        if not require_existing_db():
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._ingest_protection_config = ingest_protection_config or LCMConfig(database_path=str(self.db_path))
         if event_time_dates is None:
             event_time_dates = (
@@ -1278,22 +1290,37 @@ class MessageStore:
 
     def hold_locks(self) -> None:
         """For a process in which other code may open the store's files: see ``hold_store_locks``. ``close`` ends it."""
+        self._held_locks_enabled = True
         if not self._file_locks:
             self._file_locks = {}
             hold_store_locks(self._conn, self.db_identity, self._file_locks)
 
-    def _init_db(self):
+    def _open_store_connection(self, *, require_existing: bool = False) -> None:
+        target_path = self.db_path if str(self.db_path) == ":memory:" else Path(self.db_identity)
+        if require_existing or require_existing_db():
+            database, use_uri = existing_sqlite_target(target_path)
+        else:
+            database, use_uri = str(target_path), False
+        connect_kwargs: tuple[tuple[str, object], ...] = (
+            ("timeout", 5.0), ("check_same_thread", False), ("isolation_level", "IMMEDIATE"),
+        )
+        if use_uri:
+            connect_kwargs = (*connect_kwargs, ("uri", True))
         # #1159: reserve the write lock before FTS5 can read during re-prepare.
         open_connection(ConnectionPolicy(
-            database=str(self.db_path),
-            connect_kwargs=(
-                ("timeout", 5.0), ("check_same_thread", False), ("isolation_level", "IMMEDIATE"),
-            ),
+            database=database,
+            connect_kwargs=connect_kwargs,
             before_row_factory=(refuse_schema_version_too_new, configure_connection),
             row_factory=None,
             on_open=lambda conn: setattr(self, "_conn", conn),
             on_setup_error=None,
         ))
+
+    def _init_db(self):
+        self._open_store_connection(require_existing=False)
+        self._init_schema()
+
+    def _init_schema(self):
         self._conn.executescript("""
             CREATE TABLE IF NOT EXISTS messages (
                 store_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1711,7 +1738,8 @@ class MessageStore:
                 (session_id,),
             )
             deleted = cur.rowcount if cur.rowcount is not None else 0
-            return deleted
+        session_purges_committed(self._conn)
+        return deleted
 
     def gc_externalized_tool_result(
         self,
@@ -1951,16 +1979,7 @@ class MessageStore:
             time_to=time_to,
         )
         with self._read_snapshot():
-            exclude_head_copies(where, args, self._session_load_copy_ids(session_id, roles, where, args))
-            return self._count_session_rows(where, args)
-
-    def _session_load_copy_ids(self, session_id, roles, where, args):
-        if roles and "user" not in roles:
-            return set()
-        has_candidate = self._conn.execute(
-            f"SELECT 1 FROM messages WHERE {' AND '.join(where)} AND {_head_copy_shape_sql()} LIMIT 1", args
-        ).fetchone()
-        return known_head_copy_ids(self._conn, session_id) if has_candidate else set()
+            return self._count_session_rows(where, args) - len(head_copies_in_list(self._conn, where, args)[0])
 
     def _count_session_rows(self, where, args):
         return int(
@@ -1971,12 +1990,15 @@ class MessageStore:
         )
 
     def load_recall_session_page(self, session_id, *, after_store_id, limit, roles, time_from, time_to):
-        """Return the recallable row count and page from one read snapshot."""
+        """Return the recallable row count, the page and where the words begin behind a stored summary head,
+        by row id, from one read snapshot."""
         where, args = self._session_load_where(session_id, roles=roles, time_from=time_from, time_to=time_to)
         with self._read_snapshot():
-            exclude_head_copies(where, args, self._session_load_copy_ids(session_id, roles, where, args))
-            total = self._count_session_rows(where, args)
-            return total, self._load_session_page(where, args, after_store_id, limit)
+            copies, starts = head_copies_in_list(self._conn, where, args)
+            total = self._count_session_rows(where, args) - len(copies)
+            exclude_head_copies(where, args, copies)
+            rows = self._load_session_page(where, args, after_store_id, limit)
+            return total, rows, starts
 
     def load_session_page(
         self,
@@ -2168,8 +2190,12 @@ class MessageStore:
     def write_generation(self) -> tuple:
         """A token that changes whenever a committed write may have changed rows this connection reads:
         this connection's own writes (``total_changes``) and another connection's commits
-        (``PRAGMA data_version``)."""
-        return self._conn.total_changes, self._conn.execute("PRAGMA data_version").fetchone()[0]
+        (``PRAGMA data_version``), scoped by reopen epoch after connection release."""
+        data_version = self._conn.execute("PRAGMA data_version").fetchone()[0]
+        epoch = getattr(self, "_connection_epoch", 0)
+        if epoch:
+            return self._conn.total_changes, (epoch, data_version)
+        return self._conn.total_changes, data_version
 
     # -- #436 identity anchor: host-time lookup and message relations ---------
 
@@ -2561,6 +2587,31 @@ class MessageStore:
                     canonical_stamps[int(store_id)] = row.get("observed_at")
                     found[(int(store_id), float(stamp))] = {**row, "observed_at": float(stamp)}
         return _ObservedAtRows([found[key] for key in sorted(found)], canonical_stamps)
+
+    def find_user_texts_at(self, conversation_id: str, session_id: str, observed_ats: List[float]) -> Dict[float, List[str]]:
+        """``{observed_at: [text, ...]}`` of the session's user rows whose own host clock is one of ``observed_ats``, in
+        store order. Waits for an open ingest of another thread: a row it takes back was never there. Goes by the clock when
+        the index for it is there (made for the identity anchor, on first use, maybe by an earlier process), else by the
+        session."""
+        found: Dict[float, List[str]] = {}
+        values = sorted(set(observed_ats))
+        with self._write_lock:
+            for start in range(0, len(values), 500):
+                chunk = values[start:start + 500]
+                params = [_normalize_conversation_id_value(conversation_id), session_id, *chunk]
+                sql = (
+                    "SELECT observed_at, content FROM messages INDEXED BY {} WHERE conversation_id IN (?, '') "
+                    f"AND session_id = ? AND role = 'user' AND observed_at IN ({','.join('?' * len(chunk))}) ORDER BY store_id"
+                )
+                try:
+                    rows = self._conn.execute(sql.format("idx_msg_conversation_observed"), params)
+                except sqlite3.OperationalError as exc:  # not made yet: a statement that names it is not prepared
+                    if "no such index" not in str(exc):
+                        raise
+                    rows = self._conn.execute(sql.format("idx_msg_session"), params)
+                for observed_at, text in rows:
+                    found.setdefault(observed_at, []).append(text or "")
+        return found
 
     def add_message_relations(self, groups: List[List[tuple]]) -> int:
         """Append relation GROUPS; each group is ``[(store_id, kind, related_store_id, ordinal,
@@ -4169,20 +4220,63 @@ class MessageStore:
 
     # -- Lifecycle ----------------------------------------------------------
 
-    def close(self) -> None:
+    def _reopen_connection(self, *, require_existing: bool = True) -> None:
+        """Reopen the underlying SQLite handle in place while keeping this store's identity and state.
+
+        Callers hold ``LCMEngine._storage_lock`` (never ``_write_lock`` inside
+        ``_storage_lock``, preserving the codebase's ``_write_lock -> _storage_lock`` order).
+        """
+        if self._conn is not None:
+            return
+        was_released = bool(getattr(self, "_released_by_unload", False))
+        try:
+            self._open_store_connection(require_existing=require_existing)
+            has_messages = self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages'"
+            ).fetchone()
+            if has_messages is None:
+                self._init_schema()
+            if getattr(self, "_held_locks_enabled", False):
+                self.hold_locks()
+            self._connection_epoch = getattr(self, "_connection_epoch", 0) + 1
+            self.__dict__.pop("_released_by_unload", None)
+        except BaseException:
+            self._close_connection(checkpoint_wait=0.0)
+            if was_released:
+                self._released_by_unload = True
+            raise
+
+    def _close_connection(self, *, checkpoint_wait: float | None = None) -> None:
+        self.__dict__.pop("_released_by_unload", None)
         conn = getattr(self, "_conn", None)
         if conn:
             # Graceful shutdown hygiene: checkpoint committed WAL frames before
             # releasing the connection.  This does not run on crash/kill, and
             # PASSIVE can leave frames behind when another reader is active.
-            try:
-                held_checkpoint(conn)
-            except sqlite3.Error:
-                pass  # best-effort only; don't let this mask the real close()
+            if checkpoint_wait is None or checkpoint_wait > 0:
+                try:
+                    if checkpoint_wait is None:
+                        held_checkpoint(conn)
+                    else:
+                        held_checkpoint(conn, wait=min(0.2, checkpoint_wait))
+                except sqlite3.Error:
+                    pass  # best-effort only; don't let this mask the real close()
             if self._file_locks:
                 release_store_locks(self._file_locks)
             conn.close()
             self._conn = None
+            carried = getattr(self, "_carried_relation_connections", None)
+            if carried is not None:
+                carried.discard(conn)
+            mem_conns = self.__dict__.get("_memory_relation_connections")
+            if isinstance(mem_conns, dict):
+                mem_conns.pop(conn, None)
+            mem_gens = self.__dict__.get("_memory_relation_generations")
+            if isinstance(mem_gens, dict):
+                mem_gens.pop(conn, None)
+
+    def close(self) -> None:
+        self._close_connection()
 
     def __del__(self) -> None:  # pragma: no cover - defensive resource cleanup
         try:

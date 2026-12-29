@@ -40,7 +40,7 @@ _HOST_FIXED_TEXTS = (
 _EXPIRED_MARK = " (expired: ask again)"
 _HOST_MEMORY_TAG = "memory-context"
 _HOST_TRIGGER_RE = re.compile(
-    "|".join([*map(re.escape, _HOST_FIXED_TEXTS), rf"<\s*/?\s*{_HOST_MEMORY_TAG}\s*>"]), re.IGNORECASE)
+    "|".join([*map(re.escape, _HOST_FIXED_TEXTS), rf"<\s*(?:/\s*)?{_HOST_MEMORY_TAG}\s*>"]), re.IGNORECASE)
 
 
 def _without_host_triggers(text: str) -> str:
@@ -150,11 +150,11 @@ def verify_summary_prefix(content, get_node, owns_session, header_re=_LCM_SUMMAR
         if header is None:
             break
         try:
-            node = get_node(int(header.group(2)))
+            depth, node = int(header.group(1)), get_node(int(header.group(2)))
         except Exception:
             return None, []
         # A quoted part of an unrelated session's summary is user content (#484 item 11j).
-        if node is None or not owns_session(node.session_id) or int(node.depth) != int(header.group(1)):
+        if node is None or not owns_session(node.session_id) or int(node.depth) != depth:
             return None, []
         part = next((form for form in summary_part_renderings(node) if content.startswith(form, pos)), None)
         if part is None:

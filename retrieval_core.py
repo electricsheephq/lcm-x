@@ -24,7 +24,6 @@ import threading
 import time
 from collections import OrderedDict
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterator, TYPE_CHECKING
 
@@ -47,17 +46,62 @@ if TYPE_CHECKING:
 _POOL_MAX_PATHS = 2
 _pool_lock = threading.Lock()
 # Entries track reservations under _pool_lock, including callers awaiting "lock".
+# Unowned engines keep (db_path, scan_rows) keys in _vector_store_pool; engines
+# owned by a live EngineUnloadGroup pool in _owned_vector_store_pool keyed by
+# (owner_key, db_path, scan_rows) so concurrent registrations never collide and
+# plugin unload closes only its own pooled stores.
 _vector_store_pool: "OrderedDict[tuple[str, int], dict[str, Any]]" = OrderedDict()
+_owned_vector_store_pool: "OrderedDict[tuple[int, str, int], dict[str, Any]]" = OrderedDict()
+_retired_vector_map: dict[int, dict[str, Any]] = {}
 
 
-def _retire_vector_store(entry: dict[str, Any]) -> None:
-    """Called under _pool_lock; the last borrower closes a retired entry."""
+def _store_resolved_db_path(store: Any) -> Path:
+    """Return the fixed open-time database path for ``store`` so ``os.chdir`` cannot redirect reads."""
+    raw = getattr(store, "db_path", "")
+    if str(raw) == ":memory:":
+        return Path(":memory:")
+    db_identity = getattr(store, "db_identity", None)
+    if db_identity and not str(db_identity).startswith(":memory:"):
+        return Path(db_identity)
+    try:
+        return Path(raw).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return Path(raw)
+
+
+def _close_retired_vector_store(entry: dict[str, Any], *, checkpoint_wait: float | None = None) -> None:
+    """Close a retired VectorStore outside ``_pool_lock`` and signal completion."""
+    from .vector_store import _bounded_vector_close
+
+    store = entry["store"]
+    try:
+        with _bounded_vector_close(checkpoint_wait):
+            store.close()
+    except Exception:  # pragma: no cover - defensive
+        pass
+    finally:
+        with _pool_lock:
+            _retired_vector_map.pop(id(entry), None)
+        closed_event = entry.get("closed_event")
+        if closed_event is not None:
+            closed_event.set()
+
+
+def _retire_vector_store(entry: dict[str, Any], *, close_deadline: float | None = None) -> dict[str, Any] | None:
+    """Called under _pool_lock; return ``entry`` when caller must close it outside the lock."""
     entry["retired"] = True
-    if entry["users"] == 0:
-        try:
-            entry["store"].close()
-        except Exception:  # pragma: no cover - defensive
-            pass
+    if close_deadline is not None:
+        existing_deadline = entry.get("close_deadline")
+        entry["close_deadline"] = (
+            close_deadline
+            if existing_deadline is None
+            else min(existing_deadline, close_deadline)
+        )
+    _retired_vector_map[id(entry)] = entry
+    if entry["users"] == 0 and not entry.get("closing_started"):
+        entry["closing_started"] = True
+        return entry
+    return None
 
 
 @contextmanager
@@ -67,18 +111,73 @@ def _vector_store_lease(entry: dict[str, Any]) -> Iterator[None]:
         with entry["lock"]:
             yield
     finally:
+        to_close: dict[str, Any] | None = None
         with _pool_lock:
             entry["users"] -= 1
             if entry["retired"]:
-                _retire_vector_store(entry)
+                to_close = _retire_vector_store(entry)
+        if to_close is not None:
+            close_deadline = to_close.get("close_deadline")
+            wait = None if close_deadline is None else max(0.0, close_deadline - time.monotonic())
+            _close_retired_vector_store(to_close, checkpoint_wait=wait)
 
 
 def _reset_vector_store_pool() -> None:
     """Drop all pooled stores, deferring borrowed stores' close until release."""
+    to_close: list[dict[str, Any]] = []
     with _pool_lock:
         while _vector_store_pool:
             _, entry = _vector_store_pool.popitem()
-            _retire_vector_store(entry)
+            ready = _retire_vector_store(entry)
+            if ready is not None:
+                to_close.append(ready)
+        while _owned_vector_store_pool:
+            _, entry = _owned_vector_store_pool.popitem()
+            ready = _retire_vector_store(entry)
+            if ready is not None:
+                to_close.append(ready)
+    for entry in to_close:
+        _close_retired_vector_store(entry)
+
+
+def retire_vector_stores_for_owner(owner: object, *, timeout: float = 0.0) -> bool:
+    """Close pooled VectorStores owned by ``owner`` and wait up to ``timeout`` for active/mid-close entries."""
+    owner_key = id(owner)
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    to_close: list[dict[str, Any]] = []
+    # _pool_lock only guards in-memory map mutations (construction and close run outside),
+    # so always acquire it to guarantee no owned entry is stranded on a zero/tight budget.
+    with _pool_lock:
+        matching_keys = [
+            key for key in _owned_vector_store_pool
+            if key[0] == owner_key
+        ]
+        for key in matching_keys:
+            entry = _owned_vector_store_pool.pop(key)
+            ready = _retire_vector_store(entry, close_deadline=deadline)
+            if ready is not None:
+                to_close.append(ready)
+        closing_ids = {id(entry) for entry in to_close}
+        wait_events = []
+        for entry in _retired_vector_map.values():
+            if entry.get("owner_key") == owner_key and id(entry) not in closing_ids:
+                existing_deadline = entry.get("close_deadline")
+                entry["close_deadline"] = (
+                    deadline
+                    if existing_deadline is None
+                    else min(existing_deadline, deadline)
+                )
+                if entry.get("closed_event") is not None:
+                    wait_events.append(entry["closed_event"])
+    for entry in to_close:
+        _close_retired_vector_store(entry, checkpoint_wait=max(0.0, deadline - time.monotonic()))
+    for event in wait_events:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return all(wait_event.is_set() for wait_event in wait_events)
+        if not event.wait(remaining):
+            return False
+    return True
 
 
 def _acquire_vector_store(
@@ -89,35 +188,104 @@ def _acquire_vector_store(
     Only the genuine pooling-capable store (``_supports_pooling``) is pooled so
     its matrix caches survive across calls; injected test doubles are constructed
     transiently and the caller closes them. The pool is an LRU bounded to
-    ``_POOL_MAX_PATHS`` (db_path, scan_rows) keys. Evicted stores close once all
+    ``_POOL_MAX_PATHS`` keys. Evicted stores close once all
     reservations are released. The returned guard MUST be entered once around
     the query: it holds the per-store lock and releases the reservation on exit.
     Reservations protect callers even before they enter the guard.
     """
+    from .engine_registry import EngineUnloadGroup
+
     resolved_scan = int(scan_rows) if scan_rows is not None else -1
-    key = (str(engine._store.db_path), resolved_scan)
+    owner = EngineUnloadGroup.for_engine(engine)
+    owner_key = id(owner) if owner is not None else None
+    ephemeral = bool(getattr(engine, "_ephemeral_connections", False)) or (
+        owner is not None and owner.closing.is_set()
+    )
+    resolved_db_path = _store_resolved_db_path(engine._store)
+    pool: Any = _owned_vector_store_pool if owner_key is not None else _vector_store_pool
+    key: Any = (
+        (owner_key, str(resolved_db_path), resolved_scan)
+        if owner_key is not None
+        else (str(resolved_db_path), resolved_scan)
+    )
     event_time_dates = engine._config.event_time_dates
+    if not ephemeral:
+        with _pool_lock:
+            entry = pool.get(key)
+            if entry is not None and entry["event_time_dates"] == event_time_dates:
+                pool.move_to_end(key)
+                entry["users"] += 1
+                return entry["store"], _vector_store_lease(entry), False
+
+    # Construct outside _pool_lock so SQLite contention during open/init never blocks unload retirement.
+    store = vector_store_cls(
+        resolved_db_path, config=engine._config, bounded_scan_rows=scan_rows
+    )
+    if (
+        ephemeral
+        or not getattr(vector_store_cls, "_supports_pooling", False)
+        or (owner is not None and owner.closing.is_set())
+    ):
+        return store, None, True  # transient: caller closes it
+
+    to_close: list[dict[str, Any]] = []
+    redundant_store: Any = None
     with _pool_lock:
-        entry = _vector_store_pool.get(key)
+        if owner is not None and owner.closing.is_set():
+            return store, None, True
+        entry = pool.get(key)
         if entry is not None and entry["event_time_dates"] == event_time_dates:
-            _vector_store_pool.move_to_end(key)
+            pool.move_to_end(key)
             entry["users"] += 1
-            return entry["store"], _vector_store_lease(entry), False
-        store = vector_store_cls(
-            engine._store.db_path, config=engine._config, bounded_scan_rows=scan_rows
-        )
-        if not getattr(vector_store_cls, "_supports_pooling", False):
-            return store, None, True  # transient: caller closes it
-        if entry is not None:
-            _vector_store_pool.pop(key)
-            _retire_vector_store(entry)
-        entry = {"store": store, "lock": threading.RLock(), "users": 1, "retired": False,
-                 "event_time_dates": event_time_dates}
-        _vector_store_pool[key] = entry
-        while len(_vector_store_pool) > _POOL_MAX_PATHS:
-            _, evicted = _vector_store_pool.popitem(last=False)
-            _retire_vector_store(evicted)
-        return store, _vector_store_lease(entry), False
+            winning_store = entry["store"]
+            lease = _vector_store_lease(entry)
+            redundant_store = store
+        else:
+            if entry is not None:
+                pool.pop(key)
+                ready = _retire_vector_store(entry)
+                if ready is not None:
+                    to_close.append(ready)
+            entry = {
+                "store": store,
+                "lock": threading.RLock(),
+                "users": 1,
+                "retired": False,
+                "closing_started": False,
+                "event_time_dates": event_time_dates,
+                "owner_key": owner_key,
+                "closed_event": threading.Event(),
+            }
+            pool[key] = entry
+            if owner_key is None:
+                while len(_vector_store_pool) > _POOL_MAX_PATHS:
+                    _, evicted = _vector_store_pool.popitem(last=False)
+                    ready = _retire_vector_store(evicted)
+                    if ready is not None:
+                        to_close.append(ready)
+            else:
+                owner_keys = [k for k in _owned_vector_store_pool if k[0] == owner_key]
+                while len(owner_keys) > _POOL_MAX_PATHS:
+                    evict_key = owner_keys.pop(0)
+                    evicted = _owned_vector_store_pool.pop(evict_key)
+                    ready = _retire_vector_store(evicted)
+                    if ready is not None:
+                        to_close.append(ready)
+                while len(_owned_vector_store_pool) > max(_POOL_MAX_PATHS * 4, 16):
+                    _, evicted = _owned_vector_store_pool.popitem(last=False)
+                    ready = _retire_vector_store(evicted)
+                    if ready is not None:
+                        to_close.append(ready)
+            winning_store = store
+            lease = _vector_store_lease(entry)
+    if redundant_store is not None:
+        try:
+            redundant_store.close()
+        except Exception:
+            pass
+    for retired in to_close:
+        _close_retired_vector_store(retired)
+    return winning_store, lease, False
 
 
 def _run_pooled_knn(
@@ -202,6 +370,11 @@ def incomplete_sentence(finished: list[str], cut: list[str]) -> str | None:
 def lead_with_incomplete(payload: dict[str, Any], sentence: str | None) -> dict[str, Any]:
     """Put ``incomplete`` first; an answer without a cut search stays as it is."""
     return {"incomplete": sentence, **payload} if sentence else payload
+
+
+def indexed_sentence(reached: int, total: int) -> str:
+    """Say how far the search by meaning reaches while the local index is still being built."""
+    return f"search by meaning covers {reached:,} of {total:,} messages so far"
 
 
 def _shape_message_hit(
@@ -411,7 +584,7 @@ def hydrate_chunk_hits(
 
     try:
         require_remaining("database path resolution")
-        db_path = Path(engine._store.db_path).resolve()
+        db_path = _store_resolved_db_path(engine._store)
         uri = f"{db_path.as_uri()}?mode=ro"
         require_remaining("database connection")
         conn = sqlite3.connect(
@@ -517,7 +690,7 @@ def hydrate_semantic_nodes(
 
     try:
         require_remaining("database path resolution")
-        db_path = Path(engine._store.db_path).resolve()
+        db_path = _store_resolved_db_path(engine._store).resolve()
         require_remaining("database path resolution")
         uri = f"{db_path.as_uri()}?mode=ro"
         require_remaining("database URI construction")
@@ -568,77 +741,24 @@ def _hit_identity(hit: dict[str, Any]) -> tuple[str, Any]:
     return ("message", hit.get("store_id"))
 
 
-@dataclass
-class RecallCopyFamilies:
-    # None means the lookup was unavailable. An empty mapping is a successful read.
-    canonical: dict[int, int] | None = None
-    occurrences: dict[int, tuple[int, int, float | None]] = field(default_factory=dict)
-    grouped: int = 0
-
-
-def _union_recall_copy_groups(
-    entries: list[dict[str, Any]], rows: dict[int, dict[str, Any]],
-    groups: dict[tuple, list[dict[str, Any]]], positions: dict[int, int],
-    marked: dict[int, int],
-) -> list[list[dict[str, Any]]]:
-    """Connect ordinary replay groups and marked families by fused position."""
-    parents = list(range(len(entries)))
-
-    def root(index: int) -> int:
-        while parents[index] != index:
-            parents[index] = parents[parents[index]]
-            index = parents[index]
-        return index
-
-    def union(first: int, second: int) -> None:
-        parents[root(second)] = root(first)
-
-    first_by_family: dict[int, int] = {}
-    for index, family_id in marked.items():
-        union(first_by_family.setdefault(family_id, index), index)
-
-    for members in groups.values():
-        if len(members) < 2:
-            continue
-        # As in off mode, the entire content group must share one host time.
-        first, *rest = members
-        observed_at = rows[first["hit"]["store_id"]]["observed_at"]
-        if all(rows[member["hit"]["store_id"]]["observed_at"] == observed_at for member in rest):
-            for member in rest:
-                union(positions[id(first)], positions[id(member)])
-
-    combined: dict[int, list[dict[str, Any]]] = {}
-    for index, entry in enumerate(entries):
-        combined.setdefault(root(index), []).append(entry)
-    return list(combined.values())
-
-
 def collapse_duplicate_candidates(
     entries: list[dict[str, Any]], rows: dict[int, dict[str, Any]],
-    *, copy_families: RecallCopyFamilies | None = None,
 ) -> list[dict[str, Any]]:
     """Group exact message copies before delivery quotas, without changing rows.
 
     Keep the group's first ranked position and best-ranked representation,
     maximum fused score and union of best arm ranks. Missing source identity
-    degrades to ungrouped delivery. A lone member still carries its marked
-    family's occurrence metadata.
+    degrades to ungrouped delivery. Singleton entries remain untouched.
     """
-    canonical = (copy_families.canonical or {}) if copy_families is not None else {}
-    family_ids = copy_families.occurrences if copy_families is not None else ()
     groups: dict[tuple, list[dict[str, Any]]] = {}
-    marked: dict[int, int] = {}
     for index, entry in enumerate(entries):
         hit = entry["hit"]
-        store_id = hit.get("store_id")
-        row = rows.get(store_id)
+        row = rows.get(hit.get("store_id"))
         key: tuple = ("ungrouped", index)
-        is_message = hit.get("kind", hit.get("type")) != "summary" and hit.get("node_id") is None
-        family_id = canonical.get(store_id, store_id)
-        if is_message and family_id in family_ids:
-            marked[index] = family_id
         if (
-            is_message and row is not None
+            hit.get("kind", hit.get("type")) != "summary"
+            and hit.get("node_id") is None
+            and row is not None
             and row.get("session_id")
             and row.get("role")
             and isinstance(row.get("content"), str)
@@ -655,53 +775,20 @@ def collapse_duplicate_candidates(
             )
         groups.setdefault(key, []).append(entry)
     positions = {id(entry): index for index, entry in enumerate(entries)}
-    grouped_members = (
-        _union_recall_copy_groups(entries, rows, groups, positions, marked)
-        if marked else groups.values()
-    )
     output = []
-    for members in grouped_members:
+    for members in groups.values():
         representative = members[0]
-        member_families = {
-            marked[positions[id(member)]] for member in members if positions[id(member)] in marked
-        } if marked else None
-        if not member_families:
-            observed_ats = {
-                rows.get(member["hit"].get("store_id"), {}).get("observed_at")
-                for member in members
-            } - {None}
-            if len(observed_ats) > 1:
-                output.extend((positions[id(member)], member) for member in members)
-                continue
-            if len(members) == 1:
-                output.append((positions[id(representative)], representative))
-                continue
-
+        observed_ats = {
+            rows.get(member["hit"].get("store_id"), {}).get("observed_at")
+            for member in members
+        } - {None}
+        if len(observed_ats) > 1:
+            output.extend((positions[id(member)], member) for member in members)
+            continue
+        if len(members) == 1:
+            output.append((positions[id(representative)], representative))
+            continue
         entry = {**representative, "hit": dict(representative["hit"]), "ranks": {}}
-        if member_families and copy_families is not None:
-            copy_families.grouped += len(members) - 1
-            occurrences = [copy_families.occurrences[family_id] for family_id in member_families]
-            ranking_occurrences = [(timestamp, store_id) for _, store_id, timestamp in occurrences]
-            ranking_occurrences.extend(
-                (member["hit"].get("timestamp"), member["hit"]["store_id"])
-                for member in members
-            )
-            ranked = max(
-                (pair for pair in ranking_occurrences if isinstance(pair[0], (int, float))),
-                default=None,
-            )
-            if ranked is None:
-                # With no usable time, keep the existing marked-copy receipt and prior.
-                _, latest_id, latest_timestamp = max(occurrences, key=lambda occurrence: occurrence[1])
-                entry["_prior_timestamp"] = 0
-            else:
-                latest_timestamp, latest_id = ranked
-                entry["_prior_timestamp"] = latest_timestamp
-            entry["hit"]["copy_occurrences"] = {
-                "count": sum(count for count, _, _ in occurrences),
-                "latest_store_id": latest_id,
-                "latest_timestamp": latest_timestamp,
-            }
         entry["_rank_hit"] = members[0]["hit"]
         # Full content is identical, so another copy's verified excerpt can
         # cite the representative row too, including past the hydration cap.
@@ -736,30 +823,22 @@ def collapse_duplicate_hits(hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def duplicate_identity_rows(
     engine: "LCMEngine", entries: list[dict[str, Any]], *, deadline: float,
-    copy_families: RecallCopyFamilies | None = None,
-    time_from: float | None = None, time_to: float | None = None,
 ) -> dict[int, dict[str, Any]]:
-    """Read full identity and optional marker metadata in bounded batches."""
+    """One bounded read of full identity, never a SELECT per candidate."""
     ids = list(dict.fromkeys(
         entry["hit"]["store_id"] for entry in entries
         if entry["hit"].get("kind") != "summary"
         and entry["hit"].get("store_id") is not None
     ))
-    if not ids:
-        if (copy_families is not None and engine._store.connection is not None
-                and time.monotonic() < deadline):
-            copy_families.canonical = {}
-        return {}
-    if time.monotonic() >= deadline:
+    if not ids or time.monotonic() >= deadline:
         return {}
     conn = None
     try:
-        uri = f"{Path(engine._store.db_path).resolve().as_uri()}?mode=ro"
+        uri = f"{_store_resolved_db_path(engine._store).as_uri()}?mode=ro"
         conn = sqlite3.connect(uri, uri=True, timeout=max(0.001, deadline - time.monotonic()))
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA query_only=ON")
-        read_deadline = deadline
-        conn.set_progress_handler(lambda: int(time.monotonic() >= read_deadline), 1000)
+        conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
         placeholders = ",".join("?" for _ in ids)
         rows = conn.execute(
             "SELECT store_id, session_id, conversation_id, role, tool_call_id, tool_name, source, tool_calls, content, observed_at "
@@ -767,105 +846,13 @@ def duplicate_identity_rows(
         ).fetchall()
         if time.monotonic() >= deadline:
             return {}
-        identities = {int(row["store_id"]): dict(row) for row in rows}
-        if copy_families is not None and engine._store.connection is not None:
-            message_ids = [entry["hit"]["store_id"] for entry in entries
-                           if entry["hit"].get("kind", entry["hit"].get("type")) != "summary"
-                           and entry["hit"].get("node_id") is None
-                           and entry["hit"].get("store_id") in identities]
-            # Give the optional lookup half the remaining budget and leave
-            # the rest for normal delivery.
-            started = time.monotonic()
-            busy_ms = int((deadline - started) * 500)
-            if busy_ms > 0:
-                read_deadline = started + busy_ms / 1000
-                _read_recall_copy_families(
-                    conn, message_ids, copy_families, deadline=read_deadline, busy_ms=busy_ms,
-                    time_from=time_from, time_to=time_to,
-                    event_time_dates=engine._config.event_time_dates,
-                )
-        return identities
+        return {int(row["store_id"]): dict(row) for row in rows}
     except (sqlite3.Error, OSError):
         # A failed identity read must never hide a potentially distinct row.
         return {}
     finally:
         if conn is not None:
             conn.close()
-
-
-def _read_recall_copy_families(
-    conn: sqlite3.Connection, ids: list[int], families: RecallCopyFamilies,
-    *, deadline: float, busy_ms: int, event_time_dates: bool,
-    time_from: float | None = None, time_to: float | None = None,
-) -> None:
-    from . import message_copy
-    from .store import message_copy_table_exists
-
-    try:
-        if time.monotonic() >= deadline:
-            return
-        # Keep the canonical and occurrence reads on one snapshot.
-        conn.execute(f"PRAGMA busy_timeout={busy_ms}")
-        conn.execute("BEGIN")
-        canonical = message_copy.canonical_of(conn, ids)
-        if time.monotonic() >= deadline:
-            return
-        # An empty mapping also represents a missing table.
-        if not canonical and not message_copy_table_exists(conn):
-            return
-        kept_ids = set(canonical.values())
-        # A kept row can be the only candidate from its family.
-        lookup_ids = kept_ids | (set(ids) - canonical.keys())
-        if not lookup_ids:
-            occurrences = {}
-        elif time_from is None and time_to is None:
-            occurrences = message_copy.copy_occurrences(conn, lookup_ids)
-        else:
-            occurrences = _bounded_copy_occurrences(
-                conn, lookup_ids, time_from, time_to, event_time_dates=event_time_dates,
-            )
-        if time.monotonic() < deadline and kept_ids <= occurrences.keys():
-            families.canonical = canonical
-            families.occurrences = occurrences
-    except (sqlite3.Error, OSError):
-        # The ordinary duplicate stage still has its identity rows.
-        return
-
-
-def _bounded_copy_occurrences(
-    conn: sqlite3.Connection, kept_ids: set[int], time_from: float | None, time_to: float | None,
-    *, event_time_dates: bool,
-) -> dict[int, tuple[int, int, float]]:
-    from .store import MESSAGE_COPY_TABLE, _message_event_time_sql, same_message_copy_sql
-
-    time_filters = []
-    args = [json.dumps(sorted(kept_ids))]
-    has_observed_at = event_time_dates and any(
-        row[1] == "observed_at" for row in conn.execute("PRAGMA table_info(messages)")
-    )
-    event_time = _message_event_time_sql("m.", enabled=event_time_dates, has_observed_at=has_observed_at)
-    if time_from is not None:
-        time_filters.append(f"{event_time} >= ?")
-        args.append(time_from)
-    if time_to is not None:
-        time_filters.append(f"{event_time} <= ?")
-        args.append(time_to)
-    # As in message_copy.copy_occurrences, SQLite takes the timestamp from
-    # the row supplying the single MAX(store_id).
-    rows = conn.execute(
-        f"""
-        SELECT c.copy_of, COUNT(*), MAX(m.store_id), m.timestamp
-        FROM json_each(?) wanted
-        JOIN {MESSAGE_COPY_TABLE} c ON c.copy_of = wanted.value
-        JOIN messages k ON k.store_id = c.copy_of
-        JOIN messages m ON m.store_id = c.store_id
-        WHERE m.store_id > k.store_id AND {same_message_copy_sql('k', 'm')}
-          AND {' AND '.join(time_filters)}
-        GROUP BY c.copy_of
-        """,
-        args,
-    )
-    return {int(kept): (int(count), int(latest), timestamp) for kept, count, latest, timestamp in rows}
 
 
 def rrf_fuse(
@@ -1072,16 +1059,15 @@ def apply_prior(
     """
     # -- Scope-prior + recency rescoring. Applied BEFORE the rerank window is
     #    selected so an item the prior lifts into the true top-N is the one
-    #    actually reranked (RERANK-1). Boost eligibility spans the whole
-    #    conversation-scope session set, not a single session-id equality, so a
-    #    mid-conversation session rotation keeps the boost (SCOPE-1). --
+    #    actually reranked (RERANK-1). The caller includes the running chat's
+    #    compression predecessors so a session rotation keeps the boost (SCOPE-1). --
     ordered = [dict(entry) for entry in entries]
     for entry in ordered:
         hit = entry["hit"]
         rank_score = float(entry.get("rrf_score", 0.0))
         is_current = 1.0 if hit.get("session_id") in scope_ids else 0.0
         recency = _lcm_recall_recency_boost(
-            entry.get("_prior_timestamp", hit.get("timestamp")), now=now, floor=recency_floor,
+            hit.get("timestamp"), now=now, floor=recency_floor,
         )
         entry["_final_score"] = rank_score * (1.0 + bias * is_current) * recency
     ordered.sort(
@@ -1112,6 +1098,38 @@ def rows_in_window(
 def window_rows_last(ordered: list[dict[str, Any]], window: set[int]) -> list[dict[str, Any]]:
     """Put the messages of ``window`` behind every other hit; both groups keep their order, every hit its score."""
     return sorted(ordered, key=lambda entry: entry["hit"].get("node_id") is None and entry["hit"].get("store_id") in window)
+
+
+def words_then_meaning(
+    words: list[dict[str, Any]], nearest: list[dict[str, Any]], usual: list[dict[str, Any]], limit: int,
+) -> list[dict[str, Any]]:
+    """The order while most of the history has no vector yet: the page of the word search, its last places by meaning.
+
+    A message without a vector can be found by its words only. In the ``usual`` order the messages that both
+    searches found push it off the page, so that half an index finds less than none. ``nearest`` holds the
+    messages in the order of the search by meaning.
+    """
+    kept = limit - limit // 4
+    page = {_hit_identity(entry["hit"]) for entry in words[:kept]}
+    extra = [entry for entry in nearest if _hit_identity(entry["hit"]) not in page][:limit - kept]
+    ordered: dict[Any, dict[str, Any]] = {}
+    for entry in words[:kept] + extra + words[kept:] + nearest + usual:
+        ordered.setdefault(_hit_identity(entry["hit"]), entry)
+    return list(ordered.values())
+
+
+def keep_word_hits(
+    ordered: list[dict[str, Any]], words: list[dict[str, Any]], limit: int, *, anchor: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Put those of ``words`` that the page leaves out on its lowest other places; ``anchor`` stays."""
+    kept = {_hit_identity(entry["hit"]) for entry in words}
+    late = [entry for entry in ordered[limit:] if _hit_identity(entry["hit"]) in kept]
+    if not late:
+        return ordered
+    out = [e for e in ordered[:limit] if e is not anchor and _hit_identity(e["hit"]) not in kept][-len(late):]
+    moved = {id(entry) for entry in late + out}
+    rest = [[e for e in part if id(e) not in moved] for part in (ordered[:limit], ordered[limit:])]
+    return rest[0] + late + out + rest[1]
 
 
 def swap_in_best_summary(ordered, arm_hits, limit):

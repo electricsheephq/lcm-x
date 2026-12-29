@@ -77,6 +77,8 @@ No longer in this table: [#1085](https://github.com/electricsheephq/lcm-x/issues
 
 These have an order but no dates. Each gets its date when the release before it ships.
 
+How the memory features are made to work together in v0.35.0 and v0.36.0, change by change and with the number that decides each: [docs/memory-roadmap.md](docs/memory-roadmap.md).
+
 1. **History by day, week, month and year, finished.** You choose the model that writes rollups and the size of each level. A day that is too large for one call is built in parts. Each level gets its own prompt. The reading tool returns a whole day's page. Then one rollup is built after each turn by default, and a year level follows. Each step ships when it is good enough to be on for everybody.
 2. **Recall that brings the evidence.** The agent gets what it needs before it has to search ([#1188](https://github.com/electricsheephq/lcm-x/issues/1188), [#1607](https://github.com/electricsheephq/lcm-x/issues/1607)). A fact that changed shows its newest value and says that it changed ([#1590](https://github.com/electricsheephq/lcm-x/issues/1590), [#1191](https://github.com/electricsheephq/lcm-x/issues/1191)). Exact text hits are no longer outvoted by similar ones ([#950](https://github.com/electricsheephq/lcm-x/issues/950)), and a slow exact search gets a second try ([#2951](https://github.com/electricsheephq/lcm-x/issues/2951)). The memory test below decides which of these comes first.
 3. **Less waiting.** Summaries are prepared in the background between your turns, on by default. It is built and still off. It becomes the default only after its own comparison runs pass and its open conditions are met ([#1409](https://github.com/electricsheephq/lcm-x/issues/1409)).

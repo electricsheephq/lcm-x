@@ -1,4 +1,4 @@
-- Changed: By default, LCM-X's section of the system prompt has one more paragraph, which tells the agent when to search the store
+- Changed: From v0.36.0, LCM-X's section of the system prompt by default has one more paragraph, which tells the agent when to search the store
   before it writes something. On a made-up chat of about 3,600 messages, right answers rose from 91 to 121 of 160, on another from
   146 to 193 of 220; on a third, where the agent already searched often, there was no clear gain (65 and 69 of 80). Real chats
   haven't been measured. The price: about 347 more tokens in each prompt and more searches. A search

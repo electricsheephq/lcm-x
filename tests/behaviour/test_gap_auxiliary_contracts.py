@@ -3,17 +3,13 @@
 from __future__ import annotations
 
 import importlib
-import json
-from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
 
-extraction = importlib.import_module("hermes_lcm.assertion_extraction")
 selective = importlib.import_module("hermes_lcm.selective_compiler")
-assertions = importlib.import_module("hermes_lcm.assertion_store")
 messages = importlib.import_module("hermes_lcm.store")
 compiler = importlib.import_module("hermes_lcm.evidence_compiler")
 harness = importlib.import_module("tests.harness")
@@ -33,59 +29,6 @@ def install_auxiliary(monkeypatch: pytest.MonkeyPatch, content: Any, usage: Any)
     module.call_llm = call_llm  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "agent.auxiliary_client", module)
     return calls
-
-
-@pytest.mark.parametrize("usage, expected", [
-    ({"prompt_tokens": "17", "completion_tokens": 9}, (17, 9)),
-    (SimpleNamespace(input_tokens=4, output_tokens=3), (4, 3)),
-    ({"input_tokens": "bad", "output_tokens": None}, (0, 0)),
-    (None, (0, 0)),
-])
-def test_assertion_extractor_uses_auxiliary_reply_and_usage(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, usage: Any, expected: tuple[int, int],
-) -> None:
-    store = messages.MessageStore(tmp_path / "assertions.db")
-    derived = assertions.AssertionStore(store.db_path)
-    try:
-        store_id = store.append("s", {"role": "user", "content": "Tea is available."})
-        snapshot = derived.snapshot_source(store_id)
-        payload = json.dumps({
-            "schema_version": 1, "source_store_id": store_id,
-            "source_content_sha256": snapshot.content_sha256,
-            "assertions": [], "relations": [],
-        })
-        calls = install_auxiliary(monkeypatch, "<think>private</think>" + payload, usage)
-        extractor = extraction.ModelAssertionExtractor(derived, timeout_seconds=2)
-        result = extractor(snapshot)
-        assert result.assertions == result.relations == ()
-        assert (extractor.total_input_tokens, extractor.total_output_tokens) == expected
-        assert len(calls) == 1
-        assert calls[0]["task"] == "assertion_extraction"
-        assert calls[0]["timeout"] == 2
-        assert "EXACT_SOURCE:" in calls[0]["messages"][0]["content"]
-        assert store.get(store_id)["content"] == "Tea is available."
-    finally:
-        derived.close()
-        store.close()
-
-
-@pytest.mark.parametrize("reply", [None, 42, "<think>only reasoning</think>"])
-def test_assertion_extractor_rejects_invalid_auxiliary_payload(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reply: Any,
-) -> None:
-    store = messages.MessageStore(tmp_path / "assertions.db")
-    derived = assertions.AssertionStore(store.db_path)
-    try:
-        sid = store.append("s", {"role": "user", "content": "Keep this source."})
-        install_auxiliary(monkeypatch, reply, None)
-        extractor = extraction.ModelAssertionExtractor(derived)
-        with pytest.raises(ValueError):
-            extractor(derived.snapshot_source(sid))
-        assert not derived.has_current_receipt(derived.snapshot_source(sid))
-        assert store.get(sid)["content"] == "Keep this source."
-    finally:
-        derived.close()
-        store.close()
 
 
 @pytest.mark.parametrize("usage, expected", [
@@ -127,20 +70,3 @@ def test_selective_selector_rejects_array_reply(monkeypatch: pytest.MonkeyPatch)
 def test_explicit_question_cardinality_survives_request_derivation(number: str, expected: int) -> None:
     request = compiler.derive_evidence_request(f"What is the total cost of the {number} invoices?")
     assert request["expected_cardinality"] == expected
-
-
-def test_rebuild_plan_reports_remaining_sources(tmp_path: Path) -> None:
-    store = messages.MessageStore(tmp_path / "assertions.db")
-    derived = assertions.AssertionStore(store.db_path)
-    try:
-        store.append_batch("s", [{"role": "user", "content": "first"}, {"role": "assistant", "content": "second"}])
-        plan = derived.plan_rebuild(limit=1)
-        assert plan.pending_count == 2
-        assert len(plan.selected_sources) == plan.remaining_count == 1
-        derived.publish_source(plan.selected_sources[0], [])
-        next_plan = derived.plan_rebuild(limit=1)
-        assert next_plan.pending_count == 1
-        assert next_plan.remaining_count == 0
-    finally:
-        derived.close()
-        store.close()

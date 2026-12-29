@@ -86,7 +86,7 @@ export LCM_LARGE_OUTPUT_ACTIVE_REPLAY_STUBBING_ENABLED=true
 # export LCM_LARGE_OUTPUT_ACTIVE_REPLAY_STUB_AGED_THRESHOLD_TOKENS=2000
 # An automatic compaction that these stubs alone bring under its target returns
 # with no summary call (#671); a share of the threshold lowers that target
-# (0 = the built-in min(threshold - leaf chunk, 0.95 x threshold))
+# (0 = the built-in min(threshold - min(LCM_LEAF_CHUNK_TOKENS, 24,000), 0.95 x threshold))
 # export LCM_STUB_FIRST_EXIT_TARGET_RATIO=0.2
 
 # Default 24000: caps the protected fresh tail by tokens. Prevents one giant
@@ -105,11 +105,6 @@ refs, and `lcm_grep(content_scope='both')` searches externalized payloads when
 the agent needs "which run printed that error?".
 
 ## Profile: long-horizon personal / companion agent
-
-Optional session-pack recall: `export LCM_RECALL_DELIVERY_UNIT=session` returns
-source neighborhoods within a fixed 16,000 estimated-token / 64,000-character
-JSON budget. The default `hits` retains the existing response; session mode can
-return partial sessions and more messages than the ranked-seed `limit`.
 
 For agents that live for weeks and get asked "what did we do last Tuesday?"
 and "have we talked about this before?".

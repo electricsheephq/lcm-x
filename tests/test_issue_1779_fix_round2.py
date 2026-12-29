@@ -102,7 +102,7 @@ def test_recall_does_not_retain_private_connections(tmp_path):
         plant(engine, ABS, True, 's')
         initial = len(engine._store._carried_relation_connections)
         for _ in range(1000):
-            obj = json.loads(tools.lcm_recall({'query': 'PlankChallenge', 'scope': 'all', 'limit': 2}, engine=engine, delivery_unit='hits'))
+            obj = json.loads(tools.lcm_recall({'query': 'PlankChallenge', 'scope': 'all', 'limit': 2}, engine=engine))
             assert obj['hits']
         assert len(engine._store._carried_relation_connections) == initial
 

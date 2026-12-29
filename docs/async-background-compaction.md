@@ -64,7 +64,7 @@ leaves right after the turn is rejected for five reasons:
   only when the live prompt meets a normal compression trigger (the threshold or the full sweep): `should_compress`
   then reports true despite the hold. Below a trigger nothing is promoted early, so the active prompt and its cache
   prefix change only at the boundaries they change at today. If the estimate is then below the #671 target,
-  `min(T − leaf_chunk, 0.95·T)`, the pass makes no foreground summariser call at all:
+  `min(T − min(leaf_chunk, 24,000), 0.95·T)`, the pass makes no foreground summariser call at all:
   no remainder leaf, no pre-leaf or post-drain condensation. Otherwise today's path runs for the gap.
 - Each batch is checked inside the transaction. Any failure marks it `rejected` with a reason and the fallback
   continues. The checks are those listed under "Atomic promotion" below, plus a host-row check: the host rows from
@@ -86,8 +86,7 @@ leaves right after the turn is rejected for five reasons:
   when needed and list their names on the closing line. It has been measured only on synthetic conversations with a
   stand-in model.
 - No previous-summary continuity context, because the foreground leaf passes none. This replaces preparation step 4.
-  The worker records the `focus_topic` it used on the batch; a mismatch with the live list is not a rejection reason.
-  Track S at the v0.28.0 rc1 judges any quality effect.
+  The worker prepares leaves and merges without a topic. A typed `/compress <topic>` bypasses prepared work.
 - The producing model and escalation level, stored on the prepared node (`summary_model`, `escalation_level` in
   `pending_summary_nodes` below). Promotion copies both into `summary_node_provenance`, so a restart or a hygiene clone
   promotes with the model that wrote the summary. The worker never writes a shared engine field that the foreground
@@ -153,9 +152,7 @@ Hygiene's bounded hold then covers promotion plus assembly.
 2. S0b: a reliability cell with a fake summariser that holds 20 s per call. It records visible wait per compaction
    with prepare off and on, and prompt-prefix breaks per cycle from the fake provider's request log. It must include a
    due condensation and a remainder.
-3. S1: the background-job helper that captures context per job (#987); rollups, assertion extraction and the
-   pre-compaction extraction (`_run_pre_compaction_extraction`, today tied to the foreground leaf) move onto it, so a
-   promoted leaf's source rows still get their configured extraction.
+3. S1: the background-job helper that captures context per job (#987); rollups move onto it.
 4. S2: the condensation fence (#988).
 5. S3: the two tables through a named `lcm_migration_state` step (no `SCHEMA_VERSION` bump, no `summary_nodes` column),
    with reader filters and status/doctor counts; the flag stays off.
@@ -205,8 +202,6 @@ Suggested columns:
 - `session_id TEXT NOT NULL`
 - `state TEXT NOT NULL` — `pending`, `preparing`, `ready`, `promoting`, `promoted`, `rejected`, `failed`, `superseded`
 - `claim_token TEXT` — written with the move to `preparing`; every later state change compares it
-- `focus_topic TEXT` — the focus topic the worker summarised with (recorded for the rc1 quality read; not a rejection
-  reason)
 - `frontier_start_store_id INTEGER NOT NULL`
 - `frontier_end_store_id INTEGER NOT NULL`
 - `fresh_tail_count INTEGER NOT NULL`

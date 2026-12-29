@@ -105,7 +105,7 @@ def test_uniform_warning_table(monkeypatch, key, field, raw, value):
 @pytest.mark.usefixtures("isolated_env")
 @pytest.mark.parametrize("spec", [
     spec for spec in config.ENV_FIELD_SPECS
-    if spec.name not in config._SOURCE_TRACKED_ENV_FIELDS and spec.py_type in (int, float, bool)
+    if not spec.removed and spec.name not in config._SOURCE_TRACKED_ENV_FIELDS and spec.py_type in (int, float, bool)
 ], ids=lambda spec: spec.env_key)
 def test_every_uniform_typed_field_warns(monkeypatch, spec):
     monkeypatch.setenv(spec.env_key, "invalid")

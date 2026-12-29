@@ -7,6 +7,7 @@ import hashlib
 import fnmatch
 import os
 import sys
+import threading
 import time
 import importlib.util
 from datetime import datetime, timezone
@@ -135,6 +136,17 @@ def fixed_sqlite(monkeypatch):
 
 
 @pytest.fixture
+def no_look_past_late_messages(monkeypatch):
+    """#1162: a pass takes the summarised part out of the list, though a message in it was stored late. Without that look the
+    chat needs the ways behind it, and the tests that ask for this fixture are about those."""
+    from functools import partialmethod
+
+    from hermes_lcm.engine import LCMEngine
+
+    monkeypatch.setattr(LCMEngine, "_committed_replay_drops", partialmethod(LCMEngine._committed_replay_drops, tries=0))
+
+
+@pytest.fixture
 def rollup_clock(monkeypatch):
     from hermes_lcm import rollup_builder, rollup_store
 
@@ -149,6 +161,23 @@ def rollup_clock(monkeypatch):
     monkeypatch.setattr(rollup_builder, "datetime", FrozenDateTime)
     monkeypatch.setattr(rollup_store, "datetime", FrozenDateTime)
     return clock
+
+
+@pytest.fixture
+def no_native_compaction_setting(monkeypatch):
+    """These doctor checks describe a host without the optional OpenAI setting, even after a plugin registration."""
+    from hermes_lcm import native_compaction
+
+    monkeypatch.setattr(native_compaction, "_host_setting", lambda: "")
+
+
+@pytest.fixture
+def local_token_estimate(monkeypatch):
+    """The input was sized with LCM-X's counter. Keep the host's rough count from moving the cut."""
+    from hermes_lcm import engine, survival_fit
+
+    monkeypatch.setattr(survival_fit, "_host_estimate", lambda messages: None)
+    monkeypatch.setattr(engine, "_host_estimate", survival_fit._host_estimate)
 
 
 @pytest.fixture(autouse=True)
@@ -233,6 +262,28 @@ def _no_pace_of_earlier_tests():
     escalation = sys.modules.get("hermes_lcm.escalation")
     if escalation is not None:
         escalation._kept_estimates.clear()
+
+
+@pytest.fixture(autouse=True)
+def _no_preparation_worker_outlives_its_test():
+    """A test's own ``_LeafPrep`` starts a worker that would sleep until the process ends: hundreds of threads per run."""
+    def end():
+        if threading.current_thread().name == "lcm-leaf-prep":
+            raise SystemExit
+        return []
+
+    ours = getattr(sys.modules.get("hermes_lcm.leaf_prep"), "_LEAF_PREP", None)
+    yield
+    report = threading.excepthook  # pytest's own also reports a thread that was asked to end
+    for thread in threading.enumerate():
+        prep = getattr(getattr(thread, "_target", None), "__self__", None) if thread.name == "lcm-leaf-prep" else None
+        if prep is not None and ours is not None and prep is not ours:
+            with pytest.MonkeyPatch.context() as patch:  # taken back: a plugin copy under another name serves several tests
+                patch.setattr(threading, "excepthook", lambda args: args.exc_type is SystemExit or report(args))
+                patch.setattr(prep, "_jobs_due", end)
+                with prep._condition:
+                    prep._condition.notify_all()
+                thread.join(5)
 
 
 _MAINTENANCE_SCHEDULERS = ("_ROLLUP_MAINTENANCE_SCHEDULER", "_EMBEDDING_MAINTENANCE_SCHEDULER")

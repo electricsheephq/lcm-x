@@ -33,13 +33,14 @@ def reader(tmp_path, monkeypatch):
 
     monkeypatch.setattr(recent, "datetime", FrozenDateTime)
     monkeypatch.setattr(recent, "monotonic", lambda: 0.0)
+    monkeypatch.setattr(recent, "_recent_read_messages", lambda *_: None)  # As before the words of #3280.
     path = tmp_path / "recent.db"
     with ExitStack() as stack:
         engine = SimpleNamespace(
             _store=stack.enter_context(closing(MessageStore(path))),
             _dag=stack.enter_context(closing(SummaryDAG(path))),
             _lifecycle=stack.enter_context(closing(LifecycleStateStore(path))),
-            _config=LCMConfig(database_path=str(path), temporal_rollups_enabled=True),
+            _config=LCMConfig(database_path=str(path), temporal_rollups_enabled=True, recent_other_chats=False),
             current_session_id=CURRENT, current_conversation_id=CONVERSATION,
         )
         engine._store._ensure_identity_anchor_schema()

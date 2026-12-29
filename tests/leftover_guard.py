@@ -35,18 +35,21 @@ def _replaced():
 
 def _engines():
     with engine_registry._ACTIVE_ENGINE_REGISTRY_LOCK:
-        return [(registry, key, engine) for registry in (engine_registry._ACTIVE_ENGINES_BY_SESSION_ID,
-                                                         engine_registry._ACTIVE_ENGINES_BY_CONVERSATION_ID)
-                for key, engine in list(registry.items())]
+        # A session id can be reused in another home. Both engines still count as resident.
+        registries = (
+            engine_registry._ACTIVE_ENGINES_BY_SESSION_ID, engine_registry._ACTIVE_ENGINES_BY_CONVERSATION_ID,
+            engine_registry._ACTIVE_ENGINES_BY_HOME_SESSION_ID, engine_registry._ACTIVE_ENGINES_BY_HOME_CONVERSATION_ID,
+        )
+        return {id(engine): engine for registry in registries for engine in list(registry.values())}.values()
 
 
 @contextmanager
 def nothing_left_behind(file):
-    before, engines = _replaced(), [weakref.ref(engine) for _, _, engine in _engines()]
+    before, engines = _replaced(), [weakref.ref(engine) for engine in _engines()]
     yield
-    for registry, key, engine in _engines():
+    for engine in _engines():
         if not any(known() is engine for known in engines):
-            registry.pop(key, None)
+            engine_registry.unregister_engine_binding(engine)
     left = []
     for i, value in _replaced().items():
         if i not in before or before[i] is not value:  # None is a replacement as well

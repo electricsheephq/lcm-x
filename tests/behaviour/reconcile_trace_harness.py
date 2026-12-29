@@ -77,7 +77,8 @@ CACHE_ATTRIBUTES = frozenset({
 })
 # Attempt-local receipt state is covered by the #1250 replay invariants. It
 # is reset at transaction entry and is not a durable or published observation.
-ATTEMPT_ATTRIBUTES = frozenset({"_reowned_receipt_ids", "_reowned_receipt_pairs"})
+# So is the reading in which a walk proved an older version's commit proof (#2989): every walk sets it anew.
+ATTEMPT_ATTRIBUTES = frozenset({"_reowned_receipt_ids", "_reowned_receipt_pairs", "_proof_read_with_marks_as_files"})
 Trace = list[str]
 Message = dict[str, Any]
 NOTE: Message = {"role": "system", "content": (
@@ -396,6 +397,11 @@ def install_clock(patch: pytest.MonkeyPatch) -> None:
             patch.setattr(module, "time", clock)
 
 
+def without_send_times(patch: pytest.MonkeyPatch) -> None:
+    # The recorded host never prefixes user rows with a time. A capable host reads those times before ingest.
+    patch.setattr(importlib.import_module("hermes_lcm.message_content"), "_host_time", (), raising=False)
+
+
 def observe(case: Scenario, root: Path) -> Trace:
     root = root.resolve()
     root.mkdir(parents=True, exist_ok=True)
@@ -414,6 +420,7 @@ def observe(case: Scenario, root: Path) -> Trace:
 
         patch.setattr(token_module, "_count_tokens_cached", count)
         install_clock(patch)
+        without_send_times(patch)
         patch.setenv("HERMES_HOME", str(root / "home"))
         protection = importlib.import_module("hermes_lcm.ingest_protection")
         patch.setattr(protection.tempfile, "gettempdir", lambda: str(root))

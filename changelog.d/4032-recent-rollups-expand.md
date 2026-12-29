@@ -1,0 +1,6 @@
+- Fix: Check copies of unknown origin in every part of the last finished session, including parts before compaction.
+- Fix: Skip inherited messages after two branches with no turn in between.
+- Fix: Bound the recent summary span read and fall back to per-day queries when it overflows.
+- Fix: Preserve a waiting session-origin note when another agent finishes writing an earlier note.
+- Fix: Trim a single oversized message to the day rollup request budget.
+- Fix: Shorten oversized tool names in `lcm_expand` and report `name_truncated`.

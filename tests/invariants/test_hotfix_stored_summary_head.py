@@ -24,6 +24,7 @@ from tests.test_issue_671_stub_first_exit import (
 pytestmark = pytest.mark.usefixtures("head_copy_subset")
 
 RELATION = "generated_unproven"
+TAKEN_OFF = "[summary taken off] "
 NEW_TURN = [
     {"role": "user", "content": "Please compare the two accounts."},
     {"role": "assistant", "content": "Both accounts reconcile."},
@@ -185,15 +186,19 @@ def test_compaction_matches_twin(twins, summaries, caplog, position):  # noqa: F
 
 
 def test_search_preserves_original_hits_and_summary(twins):
-    _, (engine, _, copy_id) = twins
+    _, (engine, head, copy_id) = twins
     hits = json.loads(tools.lcm_grep({"query": "Earlier turns", "limit": 20}, engine=engine))["results"]
     assert all(hit.get("store_id") != copy_id for hit in hits)
     assert any(hit.get("store_id") for hit in hits)
     assert any(hit.get("node_id") for hit in hits)
     expanded = json.loads(tools.lcm_expand({"store_id": copy_id}, engine=engine))
-    assert "error" in expanded
+    words = TAKEN_OFF + engine._generated_context_carrier_remainder(head)
+    assert expanded["content"] == words
     loaded = json.loads(tools.lcm_load_session({"session_id": engine._session_id, "limit": 100}, engine=engine))
-    assert all(row["store_id"] != copy_id for row in loaded["messages"])
+    # Without a host time nothing in the list shows that it is a copy: it stays, without the summary.
+    assert engine._store.get(copy_id)["observed_at"] is None
+    shown, = [row for row in loaded["messages"] if row["store_id"] == copy_id]
+    assert shown["content"] == words[:len(TAKEN_OFF) + shown["content_returned_chars"]]
 
 
 @pytest.mark.usefixtures("uid_mode")
@@ -246,10 +251,10 @@ def test_budget_trimmed_tail_carrier_copy_is_excluded(make_engine, summaries, ca
     visibility = {
         "assembly": prompt_visible,
         "compaction": copy_id in sources,
-        "expand": "error" not in expanded,
         "session recall": copy_id in recall_ids,
     }
     assert not any(visibility.values()), visibility
+    assert expanded["content"] == TAKEN_OFF + carried["content"]
 
 
 class _QuotedTurnHidden(AssertionError):
@@ -330,7 +335,7 @@ def test_separately_stamped_summary_quote(open_engine, summaries, caplog, monkey
     )
     expanded = json.loads(tools.lcm_expand({"store_id": quote_id}, engine=engine))
     loaded = json.loads(tools.lcm_load_session({"session_id": engine._session_id, "limit": 100}, engine=engine))
-    recall_visible = ("error" not in expanded, any(row["store_id"] == quote_id for row in loaded["messages"]))
+    recall_visible = (expanded["content"] != TAKEN_OFF, any(row["store_id"] == quote_id for row in loaded["messages"]))
 
     followers = flush([
         {"role": "assistant", "content": "I read the quote."},

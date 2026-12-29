@@ -93,9 +93,10 @@ def _spy_resumes(monkeypatch):
     found = []
     real = getattr(LCMEngine, RESUME_HELPER)
 
-    def spy(self, working, start):
-        result = real(self, working, start)
-        found.append(len(result[0]))
+    def spy(self, working, start, **options):
+        result = real(self, working, start, **options)
+        if "tries" not in options:  # the check asks itself again without a message that was stored late (#1162)
+            found.append(len(result[0]))
         return result
 
     monkeypatch.setattr(LCMEngine, RESUME_HELPER, spy)
