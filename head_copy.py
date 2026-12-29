@@ -98,7 +98,7 @@ def _verify_marked_head_copy(conn, row, *, load_coverage=None, find_original=Tru
         # Rotation can move the node ahead of its raw row. This proves whose words are shown,
         # never that an earlier copy exists or that the row may be dropped from compaction.
         return owner == session_id or owner in predecessors() or (
-            moved and session_id in rotation_predecessor_session_ids(conn, owner)
+            moved and session_id in rotation_predecessor_session_ids(conn, owner, 256)  # as far as lcm_recent reads
         )
 
     end, node_ids = verify_summary_prefix(content, get_node, owns_node)

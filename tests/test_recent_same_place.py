@@ -1209,7 +1209,9 @@ def test_the_first_words_of_a_summary_kept_as_a_file_are_not_shown(tmp_path, las
     if last:
         chats.start("old", **HERE)
     chats.say("old", _build_externalized_placeholder(dict(kind="raw_payload", role="user", content_chars=130000, ref="x.json"), content=(
-        "[Recent Summary (d0, node 99)]\nPRIVATE summary" + " and more" * 15000)), "good", "who wrote Recent Summary (d0, node 1)?", **HERE)
+        "[Recent Summary (d0, node 99)]\nPRIVATE summary" + " and more" * 15000)), "good", "who wrote Recent Summary (d0, node 1)?", "yes",
+              _build_externalized_placeholder(dict(kind="raw_payload", role="user", content_chars=130000, ref="mine.json"), content=(
+                  "and who wrote Durable Summary (d2, node 3)?" + " my log" * 20000)), **HERE)
     if last:
         chats.engine.on_session_end("old", [])
     chats.start(**HERE)
@@ -1217,6 +1219,7 @@ def test_the_first_words_of_a_summary_kept_as_a_file_are_not_shown(tmp_path, las
     answer = chats.ask()
     assert LEFT_OUT in answer["other_chats_note"]
     assert "good" in answer["other_chats"][0]["content"] and "who wrote Recent Summary" in answer["other_chats"][0]["content"]
+    assert "and who wrote Durable" in answer["other_chats"][0]["content"] and "ref=mine.json" in answer["other_chats"][0]["content"]
 
 
 @pytest.mark.parametrize("reason", ["behind 400 newer messages", "the time was over"])

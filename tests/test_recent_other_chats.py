@@ -952,16 +952,18 @@ def _moved_summary(chats, owner, *said):
 
 
 @pytest.mark.parametrize("last", ["new", "after"], ids=["the running chat", "another chat"])
-@pytest.mark.parametrize("copy", ["moved on", "two in one message", "a number without end", "a list of the person's own in front", "kept as a file"])
+@pytest.mark.parametrize("copy", ["moved on", "moved on forty times", "two in one message", "a number without end", "a list of the person's own in front", "kept as a file"])
 def test_a_stored_copy_is_taken_off_wherever_its_summary_lies_now(tmp_path, last, copy):
     """Without in-place compaction the summary goes on to the new session, and its copy stays in the old one."""
     chats, place = Chats(tmp_path, temporal_rollups_enabled=False), {**WINDOW, "key": f"agent:main:local:dm:{last}"}
     chats.start("before", **place)
     chats.engine._store._ensure_identity_anchor_schema()
-    chats.engine._store.write_metadata_json([f"rotation_predecessor_session:{last}"], json.dumps("before"))
+    chain = ["before", *(f"part{n}" for n in range(39 if "forty" in copy else 0)), last]
+    for earlier, later in zip(chain, chain[1:]):
+        chats.engine._store.write_metadata_json([f"rotation_predecessor_session:{later}"], json.dumps(earlier))
     node = _moved_summary(chats, last, *chats.say("before", "rawone", "rawtwo", at=NOON - timedelta(hours=5), **place))
     head = f"[Recent Summary (d0, node {node})]\nThe heron pump was repaired.\n[Expand for details: node link]"
-    text = {"moved on": head + "\n\nwords of mine", "two in one message": f"{head}\n\n{head}\n\nwords of mine",
+    text = {"moved on": head + "\n\nwords of mine", "moved on forty times": head + "\n\nwords of mine", "two in one message": f"{head}\n\n{head}\n\nwords of mine",
             "a number without end": f"{head}\n\n---\n\n[Recent Summary (d{'9' * 5000}, node 1)]\nwords of mine",
             "a list of the person's own in front": f"{_PRESERVED_OBJECTIVE_CONTEXT_PREFIX}\nwords of mine\n\n---\n\n{head}\n\nmore",
             "kept as a file": _build_externalized_placeholder(dict(kind="raw_payload", role="user", content_chars=130000, ref="x.json"),
@@ -975,7 +977,7 @@ def test_a_stored_copy_is_taken_off_wherever_its_summary_lies_now(tmp_path, last
     answer = json.dumps(chats.ask())
     assert answer.count("the next turn") == 1
     assert answer.count("words of mine") == 1 or copy == "a number without end" and '"content_truncated": true' in answer
-    if copy in ("moved on", "two in one message"):
+    if copy.startswith("moved on") or copy == "two in one message":
         assert "Recent Summary" not in answer and answer.count("The heron pump was repaired.") == 1
     elif copy == "kept as a file":  # The way to all of it stays.
         assert "ref=x.json" in answer

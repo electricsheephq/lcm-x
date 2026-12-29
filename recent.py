@@ -2294,8 +2294,8 @@ _FILE = "[Externalized payload: kind="
 
 
 def _file_shows_a_summary(text):
-    """Whether the first words of a message kept as a file, which stand there without their brackets, name a summary."""
-    return text.startswith(_FILE) and re.search(r"(?:Recent|Session Arc|Durable|Depth-\d+) Summary \(d\d+, node \d+\)", text) is not None
+    """Whether the first words of a message kept as a file hold a summary's first line. Its square brackets are round there."""
+    return text.startswith(_FILE) and re.search(r"\((?:Recent|Session Arc|Durable|Depth-\d+) Summary \(d\d+, node \d+\)\)", text) is not None
 
 
 def _texts_from_here(conn, engine, said_here, session, window, now, source_times, timed, conversation):
