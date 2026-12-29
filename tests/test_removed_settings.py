@@ -30,6 +30,15 @@ ONCE = {
     "recall_snippet_window_hits": "3",
     "rollup_builds_per_turn": "3",
     "rollup_lookback_days": "1",
+    "extraction_enabled": "true",
+    "extraction_model": "test-model",
+    "extraction_output_path": "test-notes",
+    "entities_enabled": "true",
+    "assertions_enabled": "true",
+    "assertion_extraction_enabled": "true",
+    "assertion_extraction_model": "test-model",
+    "assertion_extraction_max_sources_per_pass": "7",
+    "assertion_extraction_timeout_seconds": "7.5",
 }
 
 
