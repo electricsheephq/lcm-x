@@ -459,13 +459,14 @@ def engine_calendar(engine) -> RollupCalendar:
 def unopened_calendar(path, config, *, opens: bool = True) -> RollupCalendar:
     """The days a store will have once it is open, from a read-only look; without ``opens``, those it has now."""
     if getattr(config, "local_days", None) is None:
-        from .readonly_store import wal_sidecars_missing
         with suppress(Exception):  # Then the text without local days, as ever.
             noted, new = None, str(path) != ":memory:" and not Path(path).exists()
             if not new:
-                # A stopped store has no -wal and -shm files, and a look must not make them.
-                still = "&immutable=1" if wal_sidecars_missing(path) else ""
-                with closing(sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro{still}", uri=True)) as conn:
+                # The header probe retains a descriptor for life (#2232). This look must leave none on unload.
+                target = Path(path).resolve()
+                live = Path(f"{target}-wal").exists() and Path(f"{target}-shm").exists()
+                still = "" if live or Path(f"{target}-journal").exists() else "&immutable=1"
+                with closing(sqlite3.connect(f"{target.as_uri()}?mode=ro{still}", uri=True)) as conn:
                     noted = stored_day_zone(conn)
                     tables = {name for name, in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                     new = not tables or "lcm_rollups" not in tables and not conn.execute(
