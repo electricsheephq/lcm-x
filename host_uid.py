@@ -525,6 +525,10 @@ class HostUidShadowMixin:
         text, joined = message.get("content"), message.get("_absorbed_message_uids") or ()
         if message.get("role") != "user" or not isinstance(text, str):
             return False
+        from .identity_anchor import _host_media_cut, _host_media_forms, _without_send_time
+        from .reconcile import _clock
+
+        text = _without_send_time(text, _clock(message))
         if text.startswith(front := _PRESERVED_OBJECTIVE_CONTEXT_PREFIX + "\n"):  # the preserved task, then our summary
             for header in self._LCM_SUMMARY_PART_HEADER_RE.finditer(text, len(front) + 7):
                 task = {"role": "user", "content": text[len(front):header.start() - 7]}
@@ -543,7 +547,19 @@ class HostUidShadowMixin:
                 str(row.get("conversation_id") or "").strip() in conversation or row["store_id"] in reowned)), None)
             if row is None or len({(one["content"] or "").rstrip() for one in rows}) > 1:  # edited: which text is meant?
                 return False
-            said = [said for said in (row["content"] or "", (row["content"] or "").rstrip())  # Hermes cuts blanks off the end
+            raw_row = row["content"] or ""
+            variants = [raw_row, raw_row.rstrip()]
+            media_sources = [raw_row]
+            if callable(getattr(self, "_stored_row_forms", None)):
+                for stored in self._stored_row_forms(row):
+                    if isinstance(stored[1], str) and stored[1] not in media_sources:
+                        media_sources.append(stored[1])
+            for source_text in media_sources:
+                for media_form in _host_media_forms(source_text, row.get("observed_at")):
+                    for form in (media_form, _host_media_cut(media_form)):
+                        if isinstance(form, str):
+                            variants.extend((form, form.rstrip()))
+            said = [said for said in variants  # Hermes cuts blanks off the end
                     if text.startswith(f"\n\n{said}", end) and text[end + 2 + len(said):][:2] in ("", "\n\n")]
             if not said:
                 return False
