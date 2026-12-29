@@ -348,7 +348,7 @@ Outside the computer a session counts only if all of this is certain:
 - LCM-X has no record that messages in it were taken over from another conversation.
 
 Sessions from before this version have no such note. They are left out, except the last finished session of a direct chat
-(Telegram, Discord, WhatsApp, Signal, Mattermost, iMessage, SMS) or of a client of the API server.
+(Telegram, Discord, WhatsApp, Signal, Mattermost, iMessage over BlueBubbles, SMS) or of a client of the API server.
 
 The summaries of a day count only if that holds for all messages behind them; otherwise the day's own messages stand there,
 and there is no `load_rest`, which would open what is left out. There is none either if not everything of the period was
