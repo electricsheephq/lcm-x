@@ -2312,18 +2312,22 @@ def _made_from_here(conn, said_here, sources):
 def _first_own_message(conn, engine, session, parent):
     """Where a branch goes on by itself: at its person's first message that is no copy of one in the first chat.
 
-    The same time and text together are a sure copy. Not each copy is like its original (a picture gets another mark, a long text
-    another file), so with the time of an original it is one, too, if a sure copy follows. If none does, it is new: Hermes joins a new
-    message to one without an answer, under its time. What stands before the first copy is a compaction's summary."""
+    A sure copy has its original's text and time; Hermes hands a copied answer over without a time, and a new one with it. Not each copy
+    is like its original (a picture gets another mark, a long text another file, Hermes joins two messages), so what the first chat lacks
+    is a copy, too, if a sure one follows. With one exception, because both chats can get the same answer later: behind the person's last
+    sure copy, a time that the first chat doesn't know makes a message new. The time alone proves no copy: Hermes joins a new message to
+    one without an answer, under its time."""
     said = "SELECT store_id, role, observed_at, content FROM messages WHERE session_id = ? AND role IN ('user', 'assistant') ORDER BY store_id"
     held = {tuple(row[1:]) for part in _snapshot_raw_sessions(conn, [parent], engine)[0] for row in conn.rows(said, (part,))}
+    times, answers = {at for role, at, _ in held if role == "user"}, {text for role, _, text in held if role == "assistant"}
     rows = [(row[0], tuple(row[1:])) for row in conn.rows(said, (session,))]
-    last = max((store_id for store_id, message in rows if message[1] is not None and message in held), default=0)
-    times = {at for role, at, _ in held if role == "user"}
+    sure = [(store_id, message[0]) for store_id, message in rows
+            if (message in held if message[1] is not None else message[0] == "assistant" and message[2] in answers)]
+    last, person = (max((store_id for store_id, role in sure if role in roles), default=0) for roles in (("user", "assistant"), ("user",)))
     copied = False
     for store_id, message in rows:
         if message[0] == "user":
-            if message not in held and (store_id > last or copied and message[1] not in times):  # Both can get an answer later.
+            if message not in held and (store_id > last or copied and store_id > person and message[1] not in times):
                 return store_id if copied else 0
             copied = True
     return float("inf") if copied else 0

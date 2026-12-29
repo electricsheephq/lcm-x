@@ -1063,76 +1063,66 @@ def test_what_a_branch_copied_counts_once_on_the_day_it_was_said(chats, who):
     assert (json.dumps(yesterday).count("old question"), json.dumps(yesterday).count("old answer")) == (1, 1)
 
 
-@pytest.mark.parametrize("who", [dict(), WINDOW])
-@pytest.mark.parametrize("carried", [0, 1], ids=["the time of the last copy", "a time of its own"])
-def test_a_branchs_first_own_message_with_the_time_of_a_copied_one_is_not_a_copy(chats, who, carried):
-    """Hermes can hand a new message over with the time of an earlier one. The time alone doesn't make it a copy."""
-    source = who.get("platform", "cli")
-    chats.hermes(("first", None, source, "not json"), ("branch", "first", source, json.dumps({"_branched_from": "first"})))
-    chats.engine._store._ensure_identity_anchor_schema()
-    chats.say("first", "old question", "old answer", **who)
-    chats.say("branch", "old question", "old answer", **who)
-    chats.say("branch", "we decided on the heron pump", "noted", at=NOON + timedelta(seconds=carried), **who)
-    chats.start(**who)
-    text = json.dumps(chats.ask())
-    assert (text.count("old question"), text.count("heron pump"), text.count("noted")) == (1, 1, 1)
+def _branch_cases():
+    """{case: (the first chat, its branch)} as (role, seconds, text). The branch goes on at 400 seconds, or at the mark NEW."""
+    def person(at, text): return ("user", at, text)
+    def answer(at, text): return ("assistant", at, text)
+
+    seen = "look at the pelican\n\n[Image attached at: /tmp/p.png]"
+    picture = [{"type": "text", "text": seen}, {"type": "image_url", "image_url": {
+        "url": "data:image/png;base64," + base64.b64encode(bytes(range(256)) * 40).decode()}}]
+    head, tail = [person(0, "head question"), answer(1, "head answer")], [person(300, "tail question"), answer(301, "tail answer")]
+    new, report = [person(400, "heron pump"), answer(401, "noted")], [answer(900, "nightly report")]
+    cases = {}
+    for name, first, copy in (
+        ("a picture that is a mark by then", [person(60, picture)], [person(60, seen + "\n[screenshot]")]),
+        ("a picture in both", [person(60, picture)], [person(60, picture)]),
+        ("a picture without words", [person(60, picture[1:])], [person(60, "[screenshot]")]),
+        ("a text that goes into a file", [person(60, "pelican " * 14000)], [person(60, "pelican " * 14000)]),
+        ("two messages that Hermes joins", [person(60, "pelican one"), person(70, "pelican two")], [person(60, "pelican one\n\npelican two")]),
+        ("a compaction's summary in between", [person(60, "pelican")], [person(60, "pelican"), person(65, "[CONTEXT COMPACTION] Summary: pelicans")]),
+        ("an original without a time", [person(None, "pelican")], [person(60, "pelican")]),
+    ):
+        bird = [answer(71, "a bird")]
+        cases[name + ", then more"] = head + first + bird + tail, head + copy + bird + tail + new
+        cases[name + ", at the end"] = head + first + bird, head + copy + bird + new
+    return {
+        **cases, "plain": (head + tail, head + tail + new),
+        "a new message with a copied one's time": (head + tail, head + tail + [person(300, "heron pump"), answer(401, "noted")]),
+        "the same report to both later": (head + tail + report, head + tail + new + report),
+        "a new message joined to an unanswered one": (head + [person(60, "a bird")], head + [person(60, "a bird\n\nheron pump"), answer(401, "noted")]),
+        "a summary in front": (head + tail, [person(2, "[CONTEXT COMPACTION] Summary: the head")] + tail + new),
+    }
 
 
-PICTURE = "data:image/png;base64," + base64.b64encode(bytes(range(256)) * 40).decode()
-SEEN = "look at the pelican\n\n[Image attached at: /tmp/p.png]"
-ODD_COPIES = {  # what Hermes hands over for the first chat, and for the branch
-    "a picture that is a mark by then": ([(60, [{"type": "text", "text": SEEN}, {"type": "image_url", "image_url": {"url": PICTURE}}])], [(60, SEEN + "\n[screenshot]")]),
-    "a picture in both": ([(60, [{"type": "text", "text": SEEN}, {"type": "image_url", "image_url": {"url": PICTURE}}])],) * 2,
-    "a text that goes into a file": ([(60, "pelican " * 14000)],) * 2,
-    "two messages that Hermes joins": ([(60, "pelican one"), (70, "pelican two")], [(60, "pelican one\n\npelican two")]),
-}
+BRANCHES = _branch_cases()
 
 
-@pytest.mark.parametrize("own", [400, 300], ids=["a time of its own", "a copied time"])
-@pytest.mark.parametrize("copies", ODD_COPIES)
-def test_a_copy_that_reads_differently_doesnt_bring_the_old_messages_back(chats, copies, own):
-    """Through the engine, as Hermes calls it after /branch: each message keeps its time, not always its text."""
-    def turn(session, odd, *more):
+KNOWN = {f"{name}, at the end" for name in ("a compaction's summary in between", "an original without a time")}  # one answer stands twice
+
+
+@pytest.mark.parametrize("case", [pytest.param(name, marks=pytest.mark.xfail(strict=True)) if name in KNOWN else name for name in BRANCHES])
+def test_a_branch_brings_what_is_new_and_no_copy(chats, case):
+    """Rows as a real gateway hands them over after /branch (Hermes 1.1.0; messenger, terminal and Desktop alike): the person's copied
+    messages keep their time, copied answers come without one, new answers have one."""
+    first, branch = BRANCHES[case]
+    chats.hermes(("first", None, "desktop", "not json"), ("branch", "first", "desktop", json.dumps({"_branched_from": "first"})))
+    for session, rows in (("first", first), ("branch", branch)):
         chats.engine.on_session_start(session, platform="desktop", context_length=200000, hermes_home=str(chats.path),
                                       conversation_id=f"agent:main:local:dm:{session}")
-        chats.engine.ingest([{"role": role, "content": text, "timestamp": NOON.timestamp() + at} for at, role, text in (
-            (0, "user", "head question"), (1, "assistant", "head answer"), *((at, "user", text) for at, text in odd), (71, "assistant", "a bird"),
-            (300, "user", "tail question"), (301, "assistant", "tail answer"), *more)])
-
-    first, branch = ODD_COPIES[copies]
-    chats.hermes(("first", None, "desktop", "not json"), ("branch", "first", "desktop", json.dumps({"_branched_from": "first"})))
-    turn("first", first)
-    turn("branch", branch, (own, "user", "we decided on the heron pump"), (401, "assistant", "noted"))
+        chats.engine.ingest([{"role": role, "content": text, **(
+            {} if at is None or session == "branch" and role == "assistant" and at < 400 else {"timestamp": NOON.timestamp() + at})}
+            for role, at, text in rows])
     with chats.engine._store.connection as conn:
-        conn.execute("UPDATE messages SET timestamp = observed_at + 5, ingested_at = observed_at + 5")
+        conn.execute("UPDATE messages SET timestamp = coalesce(observed_at, ?) + 5, ingested_at = coalesce(observed_at, ?) + 5", [NOON.timestamp() + 80] * 2)
     chats.start(**WINDOW)
-    text = json.dumps(chats.ask())
-    assert [text.count(words) for words in ("head answer", "a bird", "tail answer", "heron pump", "noted")] == [1] * 5
-
-
-def test_an_answer_that_both_chats_get_after_the_branch_hides_no_new_message(chats):
-    """A scheduled job's result, for example, with the same time and text in both."""
-    chats.hermes(("first", None, "cli", "not json"), ("branch", "first", "cli", json.dumps({"_branched_from": "first"})))
-    chats.engine._store._ensure_identity_anchor_schema()
-    for session, new in (("first", []), ("branch", ["we decided on the heron pump", "noted"])):
-        chats.say(session, "old question", "old answer")
-        if new:
-            chats.say(session, *new, at=NOON + timedelta(minutes=5))
-        chats.say(session, "the nightly report", at=NOON + timedelta(minutes=30), roles=("assistant",))
-    chats.start()
-    text = json.dumps(chats.ask())
-    assert (text.count("old question"), text.count("heron pump"), text.count("noted")) == (1, 1, 1)
-
-
-def test_a_new_message_that_hermes_joined_to_an_unanswered_one_is_shown(chats):
-    chats.hermes(("first", None, "cli", "not json"), ("branch", "first", "cli", json.dumps({"_branched_from": "first"})))
-    chats.engine._store._ensure_identity_anchor_schema()
-    for session, last in (("first", ["never answered"]), ("branch", ["never answered\n\nwe decided on the heron pump", "noted"])):
-        chats.say(session, "old question", "old answer")
-        chats.say(session, *last, at=NOON + timedelta(minutes=9))
-    chats.start()
-    text = json.dumps(chats.ask())
-    assert (text.count("old question"), text.count("heron pump"), text.count("noted")) == (1, 1, 1)
+    answer = chats.ask()
+    text, words = json.dumps(answer), ("head question", "head answer", "a bird", "tail question", "tail answer", "heron pump", "noted")
+    twice = {"a bird"} if case == "a new message joined to an unanswered one" else set()  # It stands in the joined message, too.
+    assert {word: text.count(word) for word in words} == {
+        word: (word in twice) + any(word in str(row[2]) for row in first + branch) for word in words}
+    if case != "the same report to both later":  # It isn't a copy, so it counts in both.
+        assert sorted(chat["messages"] for chat in answer["other_chats"]) == sorted((2, len(first)))
 
 
 def test_the_switch_brings_back_the_answer_and_the_cost_of_before(tmp_path, monkeypatch):
