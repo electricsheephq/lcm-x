@@ -11,6 +11,7 @@ import sqlite3
 from functools import cache
 from types import SimpleNamespace
 
+from .db_bootstrap import rotation_predecessor_session_ids
 from .summary_prefix import (
     _LCM_SUMMARY_PART_HEADER_RE, complete_summary_coverage, load_legacy_coverage_line, verify_summary_prefix,
 )
@@ -61,7 +62,8 @@ def _head_copy_candidate(row) -> bool:
     )
 
 
-def _verify_marked_head_copy(conn, row, *, load_coverage=None, find_original=True) -> tuple[int, int | None, list[int]] | None:
+def _verify_marked_head_copy(conn, row, *, load_coverage=None, find_original=True,
+                             evidence=False) -> tuple[int, int | None, list[int]] | None:
     content = row["content"]
     session_id = row["session_id"]
 
@@ -91,8 +93,13 @@ def _verify_marked_head_copy(conn, row, *, load_coverage=None, find_original=Tru
             found.append(predecessor)
         return found
 
+    @cache
     def owns_node(owner):
-        return owner == session_id or owner in predecessors()
+        # Rotation can move the node ahead of its raw row. This proves whose words are shown,
+        # never that an earlier copy exists or that the row may be dropped from compaction.
+        return owner == session_id or owner in predecessors() or (
+            evidence and session_id in rotation_predecessor_session_ids(conn, owner)
+        )
 
     end, node_ids = verify_summary_prefix(content, get_node, owns_node)
     if end is None:
@@ -178,11 +185,13 @@ def _is_marked(conn, row) -> bool:
     return relation is not None and relation.fetchone() is not None
 
 
-def known_head_copy_parts(conn, row, *, load_coverage=None, find_original=True) -> tuple[int, int | None, list[int]] | None:
+def known_head_copy_parts(conn, row, *, load_coverage=None, find_original=True,
+                          evidence=False) -> tuple[int, int | None, list[int]] | None:
     """Prove a stored copy and return its prefix end, optional original row id and node ids."""
     if conn is None or not _head_copy_candidate(row) or not _is_marked(conn, row):
         return None
-    return _verify_marked_head_copy(conn, row, load_coverage=load_coverage, find_original=find_original)
+    return _verify_marked_head_copy(conn, row, load_coverage=load_coverage,
+                                    find_original=find_original, evidence=evidence)
 
 
 def is_known_head_copy(conn, row, *, load_coverage=None) -> bool:
@@ -226,13 +235,27 @@ def known_head_copy_ids(conn, session_id=None, *, store_ids=None) -> set[int]:
             and _verify_marked_head_copy(conn, row)}
 
 
-def text_behind_head(conn, row) -> str | None:
+def text_behind_head(conn, row, *, evidence=False) -> str | None:
     """Return what stands behind the verified summary head of a marked row, "" for a head alone, else None.
 
     Only the nodes the head names are read. Unlike ``known_head_copy_parts`` it neither searches the
     session for the original message nor claims that there is one.
     """
-    parts = known_head_copy_parts(conn, row, find_original=False)
+    # Hermes can join a new message behind the preserved objective and summary. Only the marked,
+    # node-verified block is scaffolding. Keep the original objective rows and the new message.
+    content = row.get("content") or ""
+    if evidence and has_head_copy_shape(content) and not _LCM_SUMMARY_PART_HEADER_RE.match(content):
+        from .reconcile import _PRESERVED_OBJECTIVE_CONTEXT_PREFIX
+
+        if content.startswith(_PRESERVED_OBJECTIVE_CONTEXT_PREFIX + "\n"):
+            at = content.find("\n\n---\n\n")
+            while at >= 0:
+                if _LCM_SUMMARY_PART_HEADER_RE.match(content, at + 7):
+                    rest = text_behind_head(conn, {**row, "content": content[at + 7:]}, evidence=True)
+                    if rest is not None:
+                        return rest
+                at = content.find("\n\n---\n\n", at + 7)
+    parts = known_head_copy_parts(conn, row, find_original=False, evidence=evidence)
     if parts is None:
         return None
     suffix = row["content"][parts[0]:]
@@ -246,12 +269,12 @@ def exclude_head_copies(where, args, copies, column="store_id"):
         args.append(json.dumps(sorted(copies)))
 
 
-def words_start(conn, row) -> int | None:
+def words_start(conn, row, *, evidence=False) -> int | None:
     """Return where the words begin behind every summary head of a marked row (its length if none do), else None."""
-    start, rest = None, text_behind_head(conn, row)
+    start, rest = None, text_behind_head(conn, row, evidence=evidence)
     while rest is not None:
         start = len(row["content"]) - len(rest)
-        rest = text_behind_head(conn, {**row, "content": rest}) if rest else None
+        rest = text_behind_head(conn, {**row, "content": rest}, evidence=evidence) if rest else None
     return start
 
 
@@ -259,7 +282,7 @@ def evidence_start(conn, row) -> int:
     """Like ``words_start``, or 0; a marked row kept as a file has no words: its stub's preview can show the summary."""
     if conn is not None and (row.get("content") or "").startswith("[Externalized payload: kind=") and _is_marked(conn, row):
         return len(row["content"])
-    return words_start(conn, row) or 0
+    return words_start(conn, row, evidence=True) or 0
 
 
 def without_mark(quote, content, begins) -> str:

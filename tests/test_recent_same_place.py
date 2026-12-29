@@ -1602,3 +1602,23 @@ def test_a_second_summary_behind_the_first_in_one_message_is_not_shown(tmp_path,
     _begin(chats, HERE, "current", parent="last", model_config='{"_reset_from":"last"}')
     answer = json.dumps(chats.ask(period))
     assert "unknown summary words" not in answer and LEFT_OUT in answer
+
+
+def test_a_task_before_a_summary_does_not_prove_where_the_copy_came_from(tmp_path):
+    from tests.test_issue_1286_joined_summary import TASK
+
+    chats = Chats(tmp_path, temporal_rollups_enabled=False)
+    chats.engine._store._ensure_identity_anchor_schema()
+    _begin(chats, HERE, "first")
+    said = chats.say("first", "a word from this room", "raw answer", at=NOON - timedelta(hours=2), **HERE)
+    chats.summary("first", "The heron pump was repaired.", said, at=NOON - timedelta(hours=2))
+    node, = chats.engine._dag.get_session_nodes("first")
+    text = f"{TASK}\nfirst\n\n---\n\n{next(summary_part_renderings(node))}"
+    copy, = chats.say("first", text, at=NOON, **HERE)
+    chats.engine._store.add_message_relations([[(copy, "generated_unproven", None, None, None)]])
+    chats.engine.on_session_end("first", [])
+    _begin(chats, HERE, "current", parent="first", model_config='{"_reset_from":"first"}')
+
+    answer = chats.ask("yesterday")
+    assert "The heron pump was repaired." not in json.dumps(answer["sections"])
+    assert "The heron pump was repaired." in answer["other_chats"][0]["content"]

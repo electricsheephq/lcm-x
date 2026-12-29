@@ -17,6 +17,10 @@ import re
 import time
 from typing import Any, Callable, Mapping, Sequence
 
+from .externalize import (
+    _RAW_PAYLOAD_PREVIEW_JOINER, _media_payload_preview_content, _raw_payload_preview_text,
+    extract_externalized_ref, get_large_output_storage_dir, is_externalized_placeholder,
+)
 from .head_copy import QUOTE_FROM_SUMMARY, evidence_start, known_head_copies_in_rows, without_mark
 from .store import get_recall_message
 from .answer_contract import (
@@ -1849,6 +1853,38 @@ def _source_event_clause(
     )
 
 
+def _picture_caption(engine, row, content):
+    from .tools import _payload_storage_contained, _reader_payload_search
+
+    ref = extract_externalized_ref(content)
+    home = getattr(engine, "_hermes_home", "")
+    if not ref or not home or not row.get("session_id"):
+        return None
+    try:
+        directory = get_large_output_storage_dir(engine._config, hermes_home=home, create=False)
+        if _payload_storage_contained(engine, directory, ref):
+            payload = _reader_payload_search(directory / ref, 1 << 20, lambda owner: owner == row["session_id"],
+                                             content_bytes=1 << 20)
+            if payload["status"] == "ok" and payload.get("kind") == "media_payload" and payload.get("role") == "user":
+                text = payload["content"]
+                if payload["scan_truncated"]:
+                    # The image can run past the read limit. Keep only complete parts of the stored JSON list.
+                    if not text.startswith("["):
+                        return None
+                    decoder, end = json.JSONDecoder(), 1
+                    try:
+                        _, end = decoder.raw_decode(text, end)
+                        while text.startswith(", ", end):
+                            _, end = decoder.raw_decode(text, end + 2)
+                    except json.JSONDecodeError:
+                        pass
+                    text = text[:end] + "]"
+                return _media_payload_preview_content(text)
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return None
+
+
 def _finite_enumeration(
     question: str,
     contract: AnswerContract,
@@ -1886,9 +1922,38 @@ def _finite_enumeration(
     time_bases: set[str] = set()
     carried = engine._store.get_carried_stamp_ids([int(r["store_id"]) for r in scan.get("rows") or []])
     copies = known_head_copies_in_rows(getattr(engine._store, "connection", None), scan.get("rows") or [])
+    files_left = 8  # Only cut pictures without a saved host view. Each read includes metadata in its 1 MiB budget.
     for row in scan.get("rows") or []:
         content = str(row.get("content") or "")
         begins = evidence_start(getattr(engine._store, "connection", None), row)
+        # A saved picture may match its original without adding a row. Its full caption can disprove coverage,
+        # but only the preview has exact row offsets, so never use the saved text as an operand.
+        if (not begins and row.get("role") == "user" and content.startswith("[Externalized payload: kind=media_payload;")
+                and _RAW_PAYLOAD_PREVIEW_JOINER in content and is_externalized_placeholder(content)):
+            read_saved = getattr(engine, "_host_rewrite_override_content", None)
+            saved = read_saved(row) if read_saved else None
+            if (not saved or is_externalized_placeholder(saved)) and files_left:
+                files_left -= 1
+                saved = _picture_caption(engine, row, content)
+            if not saved or is_externalized_placeholder(saved):
+                saved = ""  # No evidence against the preview. Still count its visible events below.
+            for _, _, clause in _material_clauses(saved, contract.requested_unit):
+                if _raw_payload_preview_text(clause) in content or not _source_event_clause(
+                        clause, role="user", unit=contract.requested_unit, question=question):
+                    continue
+                session_date, source = _source_session_date(engine, row)
+                occurrence = resolve_occurrence_time(clause, observed_at=row.get("observed_at"),
+                                                     session_date=session_date)
+                event = {"quote": clause, "occurrence_time": occurrence, "session_date": session_date,
+                         "session_date_source": source}
+                if row["store_id"] in carried:
+                    event["time_uncertain"] = "carried"
+                    if not _carried_known_day(event):
+                        return None, [], certificate, "uncertain_source_observation_time"
+                day, _ = _candidate_event_day(event)
+                if day is None or contract.temporal_window.start <= day < contract.temporal_window.end:
+                    certificate["truncated"] = True
+                    return None, [], certificate, "finite_scan_truncated"
         for start, end, clause in _material_clauses(content, contract.requested_unit):
             if start < begins or row["store_id"] in copies or not _source_event_clause(
                 clause,
