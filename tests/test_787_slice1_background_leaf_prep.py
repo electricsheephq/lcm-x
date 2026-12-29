@@ -916,7 +916,7 @@ def test_stamps_add_no_queries_or_history_walk_at_enqueue(engine, monkeypatch, _
     legacy = capture(False)
     stamped = capture(True)
     assert stamped == legacy
-    assert legacy[0] == 1
+    assert legacy[0] == 0  # Preparing a leaf no longer scans recent turns for a topic.
     assert enqueue.call_count == 2
     mapping.assert_not_called()
     bases.assert_not_called()
@@ -1559,15 +1559,17 @@ def test_explicit_topic_matches_both_preparation_switches_off(
     assert arms[0][:4] == arms[1][:4]
 
 
-def test_explicit_worker_topic_still_calls_the_foreground(engine, provider, _isolated, monkeypatch):
+def test_typed_topic_bypasses_the_prepared_leaf(engine, provider, _isolated):
     topic = "orchard-budget"
-    monkeypatch.setattr(engine, "_derive_auto_focus_topic", lambda _view: topic)
-    provider.result = lambda prompt: SUMMARY if f"Primary focus: {topic}" in prompt else ""
+    prompts = []
+    provider.result = lambda prompt: prompts.append(prompt) or SUMMARY
     view = _crossing_view(engine)
     chain = _prepared(engine, _isolated, view)
     assert chain[0].summary == SUMMARY
+    assert "Primary focus:" not in prompts[0]
 
     engine.compress(view, current_tokens=engine.threshold_tokens + CHUNK, focus_topic=topic)
+    assert any(f"Primary focus: {topic}" in prompt for prompt in prompts)
 
     assert _isolated.counters["promoted"] == 0
     assert provider.on("MainThread") > 0
@@ -1683,7 +1685,8 @@ def test_worker_rescues_merge_append_as_one_unit(tmp_path, monkeypatch, capsys):
 def test_worker_small_leaf_retry_prepares_both_merge_rows(tmp_path, monkeypatch, capsys):
     from tests.test_summary_input_stamps import _capture_leaf_requests
 
-    requests = _capture_leaf_requests(monkeypatch, limit=2_500)
+    # The automatic focus brief no longer fills part of this synthetic provider window.
+    requests = _capture_leaf_requests(monkeypatch, limit=2_100)
     instance = _engine(tmp_path, summary_input_stamps=True)
     original = " evidence" * 500
     view = [
@@ -1699,9 +1702,9 @@ def test_worker_small_leaf_retry_prepares_both_merge_rows(tmp_path, monkeypatch,
         covered = [leaf.covered_store_ids for leaf in chain]
         request_sizes = list(map(tokens.count_messages_tokens, requests))
         with capsys.disabled():
-            print(f"worker 2500-token refusal: requests={request_sizes}, prepared={covered}")
+            print(f"worker 2100-token refusal: requests={request_sizes}, prepared={covered}")
         assert covered[:2] == [(1,), (2,)]
-        assert request_sizes[0] > 2_500
-        assert all(size <= 2_500 for size in request_sizes[-2:])
+        assert request_sizes[0] > 2_100
+        assert all(size <= 2_100 for size in request_sizes[-2:])
     finally:
         instance.shutdown()

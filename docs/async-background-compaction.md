@@ -86,8 +86,7 @@ leaves right after the turn is rejected for five reasons:
   when needed and list their names on the closing line. It has been measured only on synthetic conversations with a
   stand-in model.
 - No previous-summary continuity context, because the foreground leaf passes none. This replaces preparation step 4.
-  The worker records the `focus_topic` it used on the batch; a mismatch with the live list is not a rejection reason.
-  Track S at the v0.28.0 rc1 judges any quality effect.
+  The worker prepares leaves and merges without a topic. A typed `/compress <topic>` bypasses prepared work.
 - The producing model and escalation level, stored on the prepared node (`summary_model`, `escalation_level` in
   `pending_summary_nodes` below). Promotion copies both into `summary_node_provenance`, so a restart or a hygiene clone
   promotes with the model that wrote the summary. The worker never writes a shared engine field that the foreground
@@ -205,8 +204,6 @@ Suggested columns:
 - `session_id TEXT NOT NULL`
 - `state TEXT NOT NULL` — `pending`, `preparing`, `ready`, `promoting`, `promoted`, `rejected`, `failed`, `superseded`
 - `claim_token TEXT` — written with the move to `preparing`; every later state change compares it
-- `focus_topic TEXT` — the focus topic the worker summarised with (recorded for the rc1 quality read; not a rejection
-  reason)
 - `frontier_start_store_id INTEGER NOT NULL`
 - `frontier_end_store_id INTEGER NOT NULL`
 - `fresh_tail_count INTEGER NOT NULL`

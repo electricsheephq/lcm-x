@@ -207,7 +207,7 @@ def test_a_time_stop_keeps_its_own_reason(ready, monkeypatch, clock):
 
 
 @pytest.mark.parametrize(("change", "expected"), [
-    ({}, True), ({"forced": True}, False), ({"forced": True, "typed_on_prepared": True}, True), ({"explicit_focus_topic": True}, False), ({"promoted_leaves": 0}, False),
+    ({}, True), ({"forced": True}, False), ({"forced": True, "typed_on_prepared": True}, True), ({"focus_topic": "plan"}, False), ({"promoted_leaves": 0}, False),
     ({"prep_enabled": False}, False), ({"depth_target_tokens": 0}, False),
 ])
 def test_which_passes_the_rule_is_for(ready, change, expected):

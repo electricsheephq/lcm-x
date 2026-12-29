@@ -335,7 +335,6 @@ class _CompressionState:
     unattributed_leaf_refused: bool = False
 
     focus_topic: Optional[str] = None
-    explicit_focus_topic: bool = False
     prep_enabled: bool = False
     preparing_promotion: bool = False
 
@@ -3867,7 +3866,7 @@ class CompactionMixin:
                            focus_topic: Optional[str] = None,
                            force: bool = False) -> tuple[Literal["next", "return"], Optional[List[Dict[str, Any]]]]:
         """Consume the invocation request and handle empty or bypassed inputs."""
-        state.host_messages, state.forced, state.explicit_focus_topic = messages, force, focus_topic is not None
+        state.host_messages, state.forced, state.focus_topic = messages, force, focus_topic
         if self._compaction_is_closing():
             return "return", messages
         self._objective_only_noop = False
@@ -4199,13 +4198,13 @@ class CompactionMixin:
         merges prepared between turns and a depth target."""
         return bool(state.promoted_leaves and state.depth_target_tokens and state.prep_enabled
                     and self._config.background_merge_prep_enabled and (not state.forced or state.typed_on_prepared)
-                    and not state.explicit_focus_topic)
+                    and state.focus_topic is None)
 
     def _typed_compress_uses_prepared(self, state: _CompressionState, recovery_attempt: bool) -> bool:
         """A typed /compress without a topic takes the prepared leaves down to the depth target, as an automatic pass does."""
         config = self._config
         state.typed_with_prep = bool(
-            state.forced and not state.explicit_focus_topic and not state.force_overflow and not recovery_attempt
+            state.forced and state.focus_topic is None and not state.force_overflow and not recovery_attempt
             and not config.extraction_enabled and 0 < config.depth_target_ratio < 1
             and config.threshold_full_sweep_enabled and config.background_leaf_prep_enabled
             and config.background_merge_prep_enabled and self._session_id and self._conversation_id)
@@ -4503,8 +4502,8 @@ class CompactionMixin:
             return "return", state.host_messages
         state.pre_leaf_condensation_passes, state.pre_leaf_condensation_reason = 0, ""
         cached_passes = 0
-        leaf_prep_enabled = not state.explicit_focus_topic and self._config.background_leaf_prep_enabled
-        merge_prep_enabled = not state.explicit_focus_topic and self._config.background_merge_prep_enabled
+        leaf_prep_enabled = state.focus_topic is None and self._config.background_leaf_prep_enabled
+        merge_prep_enabled = state.focus_topic is None and self._config.background_merge_prep_enabled
         prepared_first = leaf_prep_enabled and merge_prep_enabled and state.threshold_full_sweep_active
         legacy_admitted = (
             not prepared_first and state.threshold_full_sweep_active
@@ -4562,7 +4561,7 @@ class CompactionMixin:
                             pass_budget=_THRESHOLD_FULL_SWEEP_MAX_PASSES - 1,
                             deadline=state.sweep_deadline,
                             focus_topic=focus_topic,
-                            allow_prepared=not state.explicit_focus_topic,
+                            allow_prepared=state.focus_topic is None,
                             on_cached_merge=record_cached_merge,
                             **({"on_stored": record_frontier} if state.depth_target_tokens else {}),
                         )
@@ -5371,7 +5370,7 @@ class CompactionMixin:
                         0,
                         _THRESHOLD_FULL_SWEEP_MAX_PASSES - state.leaf_passes + state.cover_notes_written - foreground_pre_leaf_passes,
                     )
-                    if (not state.explicit_focus_topic and self._config.background_leaf_prep_enabled
+                    if (state.focus_topic is None and self._config.background_leaf_prep_enabled
                             and self._config.background_merge_prep_enabled
                             and not state.started_oversized and cached_passes and not state.budget.progress):
                         state.budget.progress = "condensation"
@@ -5393,7 +5392,7 @@ class CompactionMixin:
                             pass_budget=remaining_passes,
                             deadline=state.budget.step_deadline,
                             focus_topic=focus_topic,
-                            allow_prepared=not state.explicit_focus_topic,
+                            allow_prepared=state.focus_topic is None,
                             on_cached_merge=record_cached_merge,
                             **({"cached_only": True, "any_depth": True} if cached_only else {}),
                             **({"on_stored": credit_group} if state.depth_target_tokens else {}),
@@ -5423,7 +5422,7 @@ class CompactionMixin:
                 state.condensation_passes = self._maybe_condense(
                     focus_topic=focus_topic,
                     force_overflow=state.force_overflow,
-                    allow_prepared=not state.explicit_focus_topic,
+                    allow_prepared=state.focus_topic is None,
                 )
         except Exception as exc:
             if self._compress_binding_changed():
@@ -6263,9 +6262,6 @@ class CompactionMixin:
         dependent_reply_message_ids: set[int],
     ) -> tuple[Literal["next", "break", "continue", "return"], Optional[List[Dict[str, Any]]]]:
         """Select the next raw chunk and match an eligible prepared leaf."""
-        if not state.explicit_focus_topic:
-            state.focus_topic = self._derive_auto_focus_topic(state.working_messages)
-
         candidate_raw = state.working_messages[leaf.leading_anchor_count:leaf.fresh_tail_start]
         # #922: when assembly can repeat the current objective verbatim, a leaf
         # containing only that prompt cannot reduce the active context.
@@ -6315,8 +6311,6 @@ class CompactionMixin:
         pressure_candidate_raw = state.pressure_messages[leaf.leading_anchor_count:leaf.fresh_tail_start]
         raw_tokens_outside_tail = count_messages_tokens(pressure_candidate_raw)
         stamped = self._stamp_budget_enabled()
-        if stamped and (cache := self._active_leaf_budget_cache()) is not None:
-            cache.focus_topic = state.focus_topic
         select = self._select_oldest_leaf_chunk
         cost = self._stamped_selection_cost(candidate_raw) if stamped and not leaf.hidden_backlog else None
         stamped = stamped and (leaf.hidden_backlog or cost is not None)
@@ -6865,12 +6859,11 @@ class CompactionMixin:
                     )
 
         # #3240: with both switches on, finish the prepared leaf chain before trying prepared merges.
-        leaf_prep_enabled = not state.explicit_focus_topic and self._config.background_leaf_prep_enabled
+        leaf_prep_enabled = state.focus_topic is None and self._config.background_leaf_prep_enabled
         state.prep_enabled = leaf_prep_enabled and not (
             reset is not None and reset.masked
         )
         prepared_first = leaf_prep_enabled and self._config.background_merge_prep_enabled
-        condensation_topic = focus_topic
         promotion_frontier = None
         prepared_key = None
         if (state.prep_enabled and not self._config.extraction_enabled
@@ -6932,7 +6925,7 @@ class CompactionMixin:
                 return "return", state.host_messages
             started = time.monotonic()
             action, result = self._condense_before_leaves(
-                state, condensation_topic, pre_promotion_messages=pre_promotion_messages,
+                state, focus_topic, pre_promotion_messages=pre_promotion_messages,
             )
             self._pre_leaf_span("pre_loop", started)
             estimated_active_tokens = state.estimated_active_tokens
@@ -6965,7 +6958,7 @@ class CompactionMixin:
         def restore_first_promotion():
             nonlocal working_messages, pressure_messages, dropped_replayed_scaffold_messages
             nonlocal resumed_prefix, resumed_ahead, noop_reason, sweep_stop_reason
-            nonlocal no_call_only, refused_input, sweep_raw_drained, focus_topic
+            nonlocal no_call_only, refused_input, sweep_raw_drained
             working_messages, pressure_messages, dropped_replayed_scaffold_messages = promotion_view
             budget.selected = selected_before_promotion
             self._compress_dropped_ignored_rows = ignored_before_promotion
@@ -6974,7 +6967,6 @@ class CompactionMixin:
             resumed_prefix, resumed_ahead = False, 0
             noop_reason, sweep_stop_reason = "no eligible raw backlog outside fresh tail", ""
             no_call_only, refused_input, sweep_raw_drained = False, None, False
-            focus_topic = condensation_topic
 
         # #787 (amendment M-1): a leaf pass whose chunk matches a prepared leaf publishes it without the call
         promoted_leaves = prep_freed = prep_low_water = 0
@@ -7060,15 +7052,9 @@ class CompactionMixin:
                 if action == "return":
                     return result
 
-                # Auto-derive focus topic from the post-filter compaction view when
-                # not explicitly provided.  The derived focus is summarizer-visible,
-                # so it must follow the same ignored-message filtering as the leaf
-                # chunk itself.
-                state.focus_topic = focus_topic
                 state.prep_low_water = prep_low_water
                 state.sweep_raw_drained = sweep_raw_drained
                 action, result = self._select_leaf_candidate(state, leaf, dependent_reply_message_ids)
-                focus_topic = state.focus_topic
                 noop_reason = state.noop_reason
                 sweep_stop_reason = state.sweep_stop_reason
                 sweep_raw_drained = state.sweep_raw_drained
@@ -7109,7 +7095,6 @@ class CompactionMixin:
                 summary_input_chunk = leaf.summary_input_chunk
                 sources = leaf.sources
                 anchor_claims = leaf.anchor_claims
-                state.focus_topic = focus_topic
                 state.leaf_compacted_this_turn = leaf_compacted_this_turn
                 state.leaf_passes = leaf_passes
                 state.noop_reason = noop_reason

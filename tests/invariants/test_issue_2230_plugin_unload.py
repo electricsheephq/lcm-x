@@ -1116,11 +1116,11 @@ def test_atomic_first_open_owner_scoped_leaf_prep_and_deleted_db_status_rotate(u
         gen = lp._generations.get(str(db), 0)
         lp._jobs[(str(db), "ca")] = leaf_prep._Job(
             str(db), str(unload_lab.home), "sa", "ca", 0, gen, ea._config, "fp",
-            100, 100, 1000, 50, None, None, None, contextvars.copy_context(), owner=ea._unload_group,
+            100, 100, 1000, 50, None, None, contextvars.copy_context(), owner=ea._unload_group,
         )
         lp._jobs[(str(db), "cb")] = leaf_prep._Job(
             str(db), str(unload_lab.home), "sb", "cb", 0, gen, eb._config, "fp",
-            100, 100, 1000, 50, None, None, None, contextvars.copy_context(), owner=eb._unload_group,
+            100, 100, 1000, 50, None, None, contextvars.copy_context(), owner=eb._unload_group,
         )
     ca.unload_callbacks[0]()
     with lp._condition:
@@ -1568,7 +1568,7 @@ def test_round3_late_worker_fences_and_exit_hook_unregistration(unload_lab, tmp_
     enq_called: list[int] = []
     job = leaf_prep._Job(
         str(tmp_path / "lp.db"), str(tmp_path), "s11", "c11", 1, 0, LCMConfig(), "fp",
-        100, 1000, 10000, 1000, None, None, None, contextvars.copy_context(), owner=g_closed,
+        100, 1000, 10000, 1000, None, None, contextvars.copy_context(), owner=g_closed,
     )
     assert not leaf_prep._LEAF_PREP.enqueue(job)
     assert not maintenance_scheduler._ROLLUP_MAINTENANCE_SCHEDULER.schedule(
