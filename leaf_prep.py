@@ -1530,15 +1530,19 @@ class _LeafPrep:
                 if self.generation(job.db_path) != job.generation:
                     return
                 end = chunk_end(measure)
-                for index in range(position, end):
-                    restore(index)
                 if extended_budget is not None:
                     self._extended[start_key] = None
                     if len(self._extended) > _LEAVES_PER_PROCESS:
                         self._extended.popitem(last=False)
-                    if end > unavailable:
+                    if end > unavailable:  # known to be gone: open only what the ordinary piece needs
                         end, extended_budget = fallback, None
                 if end == position or end > unavailable:
+                    return
+                for index in range(position, end):
+                    restore(index)
+                if end > unavailable and extended_budget is not None:
+                    end, extended_budget = fallback, None
+                if end > unavailable:
                     return
                 chunk = messages[position:end]
                 has_annotations = not config.summary_input_stamps or bool(budget_stamps)
