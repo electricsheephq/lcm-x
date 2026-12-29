@@ -733,7 +733,7 @@ def test_prepared_leaf_uses_base_calls_when_stamps_off_or_unavailable(tmp_path, 
             chunk, = rescue_call.args
             assert rescue_call.kwargs.keys() == {
                 "config", "focus_topic", "circuit_breaker", "spend_guard", "serialize", "leaf_target_tokens",
-                "next_rescue_chunk", "primary_route", "retry_worthy", "route_key_prefix",
+                "next_rescue_chunk", "primary_route", "retry_worthy", "route_key_prefix", "leaf_paces",
             }
             assert serialized_call.args == (chunk,)
             assert serialized_call.kwargs == {
