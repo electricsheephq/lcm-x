@@ -60,7 +60,9 @@ of the input list. The scale is clamped to 1–4 and defaults to 1 when the host
 figure or list count is missing. Increases use the unscaled token count.
 
 With both background preparations on, the sweep uses ready summaries toward
-the target without extending the foreground budget. Otherwise, with an
+the target without extending the foreground budget. One exception: while a
+pass has only summarized messages that are already out of view, the catch-up
+below stays open until a summary covers visible ones. Otherwise, with an
 active depth target and the resolved foreground defaults (60 s soft,
 120 s hard), a sweep that has stored a leaf or condensed node can admit
 additional calls while its estimate stays above the depth target. A call the
