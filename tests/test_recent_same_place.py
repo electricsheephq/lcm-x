@@ -1525,3 +1525,62 @@ def test_a_summary_of_one_day_is_proven_for_the_last_hours_too(tmp_path, here, p
     chats.engine.on_session_end("last", [])
     _begin(chats, HERE, "current", parent="last", model_config='{"_reset_from":"last"}')
     assert ("The heron pump was repaired." in json.dumps(chats.ask(period))) is here
+
+
+@pytest.mark.parametrize("switch", [True, False], ids=["defaults", "switched off"])
+@pytest.mark.parametrize("period", [f"date:{(NOON - timedelta(days=3)).date()}", "7d"])
+@pytest.mark.parametrize("here", [True, False], ids=["all said here", "summary from elsewhere"])
+def test_a_summary_that_a_message_is_a_copy_of_is_proven_too(tmp_path, here, period, switch):
+    """The summary itself is older than the time asked for, and a compaction has moved it on to the next session."""
+    chats = Chats(tmp_path, temporal_rollups_enabled=False, recent_other_chats=switch)
+    chats.engine._store._ensure_identity_anchor_schema()
+    first, long_ago, sent = HERE if here else dict(key="agent:main:local:dm:first", platform="cli"), NOON - timedelta(days=20), NOON - timedelta(days=3)
+    _begin(chats, first, "first")
+    ids = chats.say("first", "one", "two", at=long_ago, **first)
+    chats.engine.on_session_end("first", [])
+    _begin(chats, HERE, "before")
+    _node(chats, "before", "The heron pump was repaired.", ids, at=long_ago)
+    node, = chats.engine._dag.get_session_nodes("before")
+    copy, = chats.say("before", list(summary_part_renderings(node))[0] + "\n\nplease go on", at=sent, stored=sent + timedelta(days=2), **HERE)
+    with chats.engine._store.connection as conn:
+        conn.execute("INSERT INTO message_relations(store_id, kind) VALUES (?, 'generated_unproven')", (copy,))
+    _hermes(chats, "compacted", parent="before", model_config=None)
+    _bind(chats, "compacted", **HERE, boundary_reason="compression", old_session_id="before")
+    chats.say("compacted", "after compaction", "fine", **HERE)
+    chats.engine.on_session_end("compacted", [])
+    _begin(chats, HERE, "current", parent="compacted", model_config='{"_reset_from":"compacted"}')
+    answer = json.dumps(chats.ask(period))
+    assert ("please go on" in answer or LEFT_OUT in answer) and ("heron pump" not in answer or here)
+
+
+@pytest.mark.parametrize("sources, kind", [("[]", "messages"), ("{}", "messages"), ("", "nodes"), ("7", "messages"), ("[null]", "messages"), ("{", "nodes"), ("[1, 2]", "")])
+def test_a_summary_of_unknown_sources_is_not_shown_and_the_rest_stays(tmp_path, sources, kind):
+    chats = Chats(tmp_path, temporal_rollups_enabled=False)
+    _begin(chats, HERE, "last")
+    node = _node(chats, "last", "The heron pump was repaired.", chats.say("last", "the first word", "good", **HERE))
+    with chats.engine._dag.connection as conn:
+        conn.execute("UPDATE summary_nodes SET source_ids = ?, source_type = ? WHERE node_id = ?", (sources, kind, node))
+    chats.engine.on_session_end("last", [])
+    _begin(chats, HERE, "current", parent="last", model_config='{"_reset_from":"last"}')
+    answer = json.dumps(chats.ask())
+    assert "heron pump" not in answer and "the first word" in answer
+
+
+@pytest.mark.parametrize("switch", [True, False], ids=["defaults", "switched off"])
+def test_a_day_that_only_a_left_out_summary_knows_is_not_empty(tmp_path, switch):
+    """It is made of the day before and the day after, and one of these parts is from elsewhere."""
+    chats = Chats(tmp_path, temporal_rollups_enabled=False, recent_other_chats=switch)
+    first, before, after = dict(key="agent:main:local:dm:first", platform="cli"), NOON - timedelta(days=4), NOON - timedelta(days=2)
+    _begin(chats, first, "first")
+    old = _node(chats, "last", "early", chats.say("first", "one", "two", at=before, **first), at=before)
+    chats.engine.on_session_end("first", [])
+    _begin(chats, HERE, "last")
+    young = _node(chats, "last", "late", chats.say("last", "three", "four", at=after, **HERE), at=after)
+    both = _node(chats, "last", "The heron pump was repaired.", [old, young], kind="nodes", at=after)
+    with chats.engine._dag.connection as conn:
+        conn.execute("UPDATE summary_nodes SET earliest_at = ? WHERE node_id = ?", (before.timestamp(), both))
+    chats.engine.on_session_end("last", [])
+    _begin(chats, HERE, "current", parent="last", model_config='{"_reset_from":"last"}')
+    answer = chats.ask(f"date:{(NOON - timedelta(days=3)).date()}")
+    assert "heron pump" not in json.dumps(answer) and answer["other_chats_note"].startswith(LEFT_OUT)
+    assert answer["coverage"] == "incomplete" and not answer.get("empty_ranges")

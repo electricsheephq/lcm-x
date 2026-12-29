@@ -36,7 +36,7 @@ from .day_sources import (
     summary_spans,
 )
 from .db_bootstrap import SESSION_BEGAN_SINCE_KEY, rotation_predecessor_metadata_key, session_began_key, session_route_names_key
-from .head_copy import text_behind_head
+from .head_copy import known_head_copy_parts, text_behind_head
 from .lifecycle_state import LifecycleStateStore, reowned_session_rows_key
 from .message_copy import content_hash
 from .rollup_periods import (
@@ -1200,7 +1200,7 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                     legacy_sections = legacy["sections"]
                     failure = "deadline"
                 others = _read_other_chats(queries, engine, said_here, window, now, family, enabled, timed,
-                                           source_times, sections and sections[:limit], None if adds else refused)
+                                           source_times, sections and sections[:limit], refused, adds)
             finally:
                 if owns_transaction and conn.in_transaction:
                     conn.rollback()
@@ -2292,7 +2292,7 @@ def _branch_parents(conn, engine, sessions):
 def _texts_from_here(conn, engine, said_here, session, window, now, source_times, timed, conversation):
     """Whether everything that the last finished session has for the window was said here, and no stored copy of a summary hides
     where it is from. If not, the session is read like the earlier ones, without its summaries."""
-    lo, hi = window.start.timestamp(), min(window.end, now).timestamp()
+    lo, hi, copied = window.start.timestamp(), min(window.end, now).timestamp(), set()
     try:
         parts = _snapshot_raw_sessions(conn, [session], engine)[0]
         if not all(said_here(part, True) for part in parts):  # Every part before a compaction, too.
@@ -2300,35 +2300,40 @@ def _texts_from_here(conn, engine, said_here, session, window, now, source_times
         own = own_times(conn, window.calendar, conversation, parts, carried=source_times.carried) if timed else None
         sent = own.sent if own else "NULL"
         late = " OR observed_at >= ? AND observed_at < ?" if own else ""
-        return _summaries_from_here(conn, said_here, session, lo, window.end.timestamp()) and all(
-            # A compaction takes a session's summaries along, but not its messages: look for them where they are now.
-            text_behind_head(conn, {**dict(zip(("store_id", "session_id", "role", "content"), row)), "session_id": session}) is not None
-            for *row, stored, sent_at in conn.rows(
-                f"SELECT store_id, session_id, role, content, timestamp, {sent} FROM json_each(?) "
+        for store_id, role, content, stored, sent_at in conn.rows(
+                f"SELECT store_id, role, content, timestamp, {sent} FROM json_each(?) "
                 "CROSS JOIN messages INDEXED BY idx_msg_session_ts ON session_id = value "
                 f"WHERE timestamp >= ? AND (timestamp < ?{late}) AND instr(content, '[Expand for details:')",
-                (json.dumps(parts), lo, hi, *((lo, hi) if own else ())))
-            if lo <= message_moment(stored, sent_at, window.calendar) < hi)
-    except (_RecentQueryDeadline, TypeError, ValueError):  # The time is over, or a list of sources can't be read.
+                (json.dumps(parts), lo, hi, *((lo, hi) if own else ()))):
+            # A compaction takes a session's summaries along, but not its messages: look for them where they are now.
+            while "[Expand for details:" in content and lo <= message_moment(stored, sent_at, window.calendar) < hi:
+                row = {"store_id": store_id, "session_id": session, "role": role, "content": content}
+                if (content := text_behind_head(conn, row)) is None:
+                    return False
+                copied.update(known_head_copy_parts(conn, row, find_original=False)[2])
+        return _summaries_from_here(conn, said_here, session, lo, window.end.timestamp(), copied)
+    except (_RecentQueryDeadline, sqlite3.OperationalError, TypeError, ValueError):  # The time is over, or nobody can read what it is made of.
         return False
 
 
-def _summaries_from_here(conn, said_here, session, lo, hi):
-    """Whether each summary of the session that reaches into the time, of whatever level, is made only of messages said here. A reader
-    can show any of these, the finest or the coarsest, for the day or for the last hour, so the proof doesn't ask which it takes."""
+def _summaries_from_here(conn, said_here, session, lo, hi, copied):
+    """Whether each summary of the session that reaches into the time, of whatever level, and each that a message there is a copy of,
+    is made only of messages said here. A reader can show any of these, the finest or the coarsest, for the day or for the last hour,
+    so the proof doesn't ask which it takes."""
     columns = "SELECT node_id, source_type, source_ids FROM"
-    rows = list(conn.rows(f"{columns} summary_nodes WHERE session_id = ? AND coalesce(earliest_at, created_at) < ? "
-                          "AND coalesce(latest_at, created_at) >= ?", (session, hi, lo)))
-    known, messages = {row[0] for row in rows}, set()
-    while rows:
-        below = set()
-        for _, kind, sources in rows:
-            (below if kind == "nodes" else messages).update(json.loads(sources or "[]"))
-        below -= known
+    known, messages, below = set(), set(), {*copied, *(row[0] for row in conn.rows(
+        "SELECT node_id FROM summary_nodes WHERE session_id = ? AND coalesce(earliest_at, created_at) < ? "
+        "AND coalesce(latest_at, created_at) >= ?", (session, hi, lo)))}
+    while below:
         rows = list(conn.rows(f"{columns} json_each(?) CROSS JOIN summary_nodes ON node_id = value", (json.dumps([*below]),)))
         if len(rows) < len(below):
             return False  # One is gone, so nobody knows what it was made of.
-        known |= below
+        known, below = known | below, set()
+        for _, kind, sources in rows:
+            if kind not in ("messages", "nodes") or not isinstance(sources := json.loads(sources or "[]"), list) or not sources:
+                return False
+            (below if kind == "nodes" else messages).update(sources)
+        below -= known
     sessions = conn.execute("SELECT session_id, count(*) FROM json_each(?) CROSS JOIN messages ON store_id = value GROUP BY session_id",
                             (json.dumps([*messages]),)).fetchall()
     return sum(count for _, count in sessions) == len(messages) and all(said_here(one, True) for one, _ in sessions)
@@ -2364,27 +2369,32 @@ def _first_own_message(conn, session, origins):
     return float("inf") if copied else 0
 
 
-def _read_other_chats(conn, engine, said_here, window, now, family, enabled, timed, source_times, sections, only=None):
+def _read_other_chats(conn, engine, said_here, window, now, family, enabled, timed, source_times, sections, refused=(), adds=True):
     """The other chats at this computer with messages in the window, for a chat at the computer. For any other chat (`said_here`)
     the earlier sessions of its own conversation. None for a helper run, a turn at the computer that isn't the person's own, a
-    chat without a key of Hermes elsewhere. It uses what the running chat's part (`sections`) left of the half second. When switched
-    off, it adds nothing: `only` names the finished sessions that part had to leave out, and the answer says so for their days."""
+    chat without a key of Hermes elsewhere. It uses what the running chat's part (`sections`) left of the half second. That part had
+    to leave out the finished sessions `refused`: the answer says so, also when switched off, so that nothing else is added (`adds`)."""
     scope, conversation = str(engine.current_session_id or ""), str(getattr(engine, "current_conversation_id", None) or "")
-    if (only is not None and not only or scope.startswith(_HELPER_IDS)
+    if (not adds and not refused or scope.startswith(_HELPER_IDS)
             or not said_here and not (_is_local(conversation, getattr(engine, "current_session_platform", "")) and _person_asks(scope))):
         return None
-    others = _OtherChats(_THIS_ONLY if said_here and only is None else "", " If the person agrees, search them with lcm_grep: query=words to look for, session_scope='all', "
+    others = _OtherChats(_THIS_ONLY if said_here and adds else "", " If the person agrees, search them with lcm_grep: query=words to look for, session_scope='all', "
                          f"time_from='{_recent_iso(window.start)}', time_to='{_recent_iso(window.end)}'.")
     lo, hi = window.start.timestamp(), min(window.end, now).timestamp()
     # Every time zone starts its days on a quarter hour.
     day = lru_cache(None)(lambda quarter: window.calendar.day(quarter * 900))
     try:
         indexed = timed and has_event_time_index(conn)
-        if only is not None:
-            for session in _snapshot_raw_sessions(conn, sorted(only), engine)[0]:
+        spans = {window.calendar.day(at) for session in refused for first, last in conn.rows(
+            "SELECT coalesce(earliest_at, created_at), coalesce(latest_at, created_at) FROM summary_nodes WHERE session_id = ? "
+            "AND coalesce(earliest_at, created_at) < ? AND coalesce(latest_at, created_at) >= ?", (session, hi, lo))
+            for at in (*range(int(max(first, lo)), int(min(last, hi - 1)), 86400), min(last, hi - 1))}
+        if not adds:
+            for session in _snapshot_raw_sessions(conn, sorted(refused), engine)[0]:
                 times = own_times(conn, window.calendar, conversation, (session,), carried=source_times.carried) if timed else None
                 others.hidden |= {row[7] for row in _session_rows(conn, session, conversation, True, lo, hi, times, indexed, day)
                                   if row[2] == conversation}
+            others.hidden |= spans
             return others
         found = _window_sessions(conn, others, lo, hi, timed, conversation if said_here else None) if lo < hi else {}
         chats, heads = {}, {}  # Sessions of one conversation are one chat, and so are those a compaction split.
@@ -2460,6 +2470,7 @@ def _read_other_chats(conn, engine, said_here, window, now, family, enabled, tim
                 if len(others.chats) <= _TEXT_CHATS:
                     _read_chat_text(conn, others, said_here, parts.values(), window, now, family, enabled, engine._config,
                                     timed, source_times, sections)
+        others.hidden |= spans - others.days  # A day that only such a summary knows is not empty.
     except Exception:  # Whatever goes wrong here, the running chat keeps its answer.
         logger.debug("LCM recent read of the other chats was cut off", exc_info=True)
         others.cut = True
