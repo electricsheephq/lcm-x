@@ -1062,6 +1062,21 @@ def test_what_a_branch_copied_counts_once_on_the_day_it_was_said(chats, who):
     assert (json.dumps(yesterday).count("old question"), json.dumps(yesterday).count("old answer")) == (1, 1)
 
 
+@pytest.mark.parametrize("who", [dict(), WINDOW])
+@pytest.mark.parametrize("carried", [0, 1], ids=["the time of the last copy", "a time of its own"])
+def test_a_branchs_first_own_message_with_the_time_of_a_copied_one_is_not_a_copy(chats, who, carried):
+    """Hermes can hand a new message over with the time of an earlier one. The time alone doesn't make it a copy."""
+    source = who.get("platform", "cli")
+    chats.hermes(("first", None, source, "not json"), ("branch", "first", source, json.dumps({"_branched_from": "first"})))
+    chats.engine._store._ensure_identity_anchor_schema()
+    chats.say("first", "old question", "old answer", **who)
+    chats.say("branch", "old question", "old answer", **who)
+    chats.say("branch", "we decided on the heron pump", "noted", at=NOON + timedelta(seconds=carried), **who)
+    chats.start(**who)
+    text = json.dumps(chats.ask())
+    assert (text.count("old question"), text.count("heron pump"), text.count("noted")) == (1, 1, 1)
+
+
 def test_the_switch_brings_back_the_answer_and_the_cost_of_before(tmp_path, monkeypatch):
     monkeypatch.setenv("LCM_RECENT_OTHER_CHATS", "false")
     chats = Chats(tmp_path, recent_other_chats=LCMConfig.from_env().recent_other_chats)

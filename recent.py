@@ -2311,10 +2311,11 @@ def _made_from_here(conn, said_here, sources):
 
 def _first_own_message(conn, engine, session, parent):
     """Where a branch goes on by itself: what stands before its person's first message that the first chat lacks is a copy."""
-    said = "SELECT store_id, ifnull(observed_at, content) FROM messages WHERE session_id = ? AND role = 'user' ORDER BY store_id"
-    held = {row[1] for part in _snapshot_raw_sessions(conn, [parent], engine)[0] for row in conn.rows(said, (part,))}
+    said = "SELECT store_id, observed_at, content FROM messages WHERE session_id = ? AND role = 'user' ORDER BY store_id"
+    held = {tuple(row[1:]) for part in _snapshot_raw_sessions(conn, [parent], engine)[0] for row in conn.rows(said, (part,))}
     copied = False
-    for store_id, message in conn.rows(said, (session,)):
+    for store_id, *message in conn.rows(said, (session,)):
+        message = tuple(message)  # Hermes can hand a new message over with the time of an earlier one.
         if message not in held:
             return store_id if copied else 0
         copied = True
