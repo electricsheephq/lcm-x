@@ -995,19 +995,18 @@ Outside the computer a session counts only if all of this is certain:
   so a turn that was stopped, failed or ran for an hour costs nothing. A session that a compaction or `/branch` made from
   another one takes over what is noted for that one. LCM-X also records when a session is held in another conversation or
   came with messages it doesn't have, as with an old, imported or moved chat.
-- **The dashboard and `hermes serve`.** By default (`dashboard.sessions: gateway`) Hermes runs their chats in the gateway.
-  What you type there into the messenger's running session then counts as said here, as Hermes itself treats it; the
-  messenger gets the answer, but not your message. Reading a session there changes nothing, and an older one that goes on
+- **The terminal, the dashboard and `hermes serve`.** Hermes runs the terminal's chats in the gateway, and the others' by default,
+  too (`dashboard.sessions: gateway`). What you type there into the messenger's running session (in the terminal after
+  `hermes --resume ID`) then counts as said here, as Hermes itself treats it; the messenger gets the answer, but not your
+  message, and `lcm_recent` can show it there later. Reading a session there changes nothing, and an older one that goes on
   there is left out.
   Where the dashboard runs chats itself (`dashboard.sessions: legacy`, agents that Hermes Cloud hosts, an old Desktop's own
   backend, or a machine on which no gateway runs and Hermes may not start one), opening a messenger's session marks it as from elsewhere, even if you only read it. From then on `lcm_recent`
   leaves out the whole session after `/new`; the sessions before and after it are judged on their own. If that mark can't be
   written, LCM-X also checks the stored messages for a local platform, and the next agent in the same process tries again.
-- **The terminal.** `hermes --resume ID` finds a messenger's session, too, and Hermes always runs the terminal's chats in the
-  gateway. So **what you type in the terminal into a group's running session counts as said in the group**, and `lcm_recent` can
-  show it there later. An older session that goes on in the terminal is left out.
 - **A program of your own** that makes a Hermes agent for a messenger's session, without the conversation, marks that session
-  as from elsewhere, even as `cli`. Hermes' own clean-up of a long chat changes nothing.
+  as from elsewhere if the agent names its platform, even as `cli`. If it names none, what it stores keeps the session out.
+  Hermes' own clean-up of a long chat changes nothing.
 - Every message LCM-X stored of it was said in this conversation.
 - LCM-X has no record that messages in it were taken over from another conversation.
 
