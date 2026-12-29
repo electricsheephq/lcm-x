@@ -118,6 +118,28 @@ def test_summary_cuts_each_call_at_400_characters(engine):
     assert follow(engine, message["session_hint"])["tool_calls"][1]["function"]["arguments"] == arguments
 
 
+@pytest.mark.parametrize("opening, boundary", [("store_id", 200), ("node_id", 400)])
+@pytest.mark.parametrize("inline", [False, True])
+def test_long_tool_name_keeps_the_whole_mark_and_charges_only_its_preview(engine, opening, boundary, inline):
+    head = "- " * (boundary // 2 - 5)
+    mark = f"[inline data, {len(PAYLOAD)} characters]" if inline else "[Externalized LCM ingest payload: ref=example]"
+    name = head + (PAYLOAD if inline else mark) + " " + "- " * 1_200
+    arguments = "x" * 2_000 if opening == "store_id" else "x"
+    first = store(engine, raw=json.dumps([call(arguments, name)]))
+    second = store(engine, content="The next message.")
+    target = first if opening == "store_id" else summary(engine, [first, second])
+    answer = expand(engine, **{opening: target}, max_tokens=300)
+    message = answer if opening == "store_id" else answer["expanded"][0]
+    shown, = message["tool_calls"]
+    assert shown["name"] == head + mark and shown["name_truncated"] is True
+    assert "session_hint" in message
+    if opening == "store_id":
+        assert 295 <= tokens([shown]) <= 300
+    else:
+        assert shown["arguments"] == "x" and "arguments_truncated" not in shown
+        assert [row["store_id"] for row in answer["expanded"]] == [first, second]
+
+
 def test_summary_of_forty_messages_pages_to_the_end_with_every_message_once(engine):
     texts = [f"step {n}: " + "now I look at the next part " * 3 for n in range(40)]
     ids = [store(engine, call(json.dumps({"command": f"make part-{n} " + "v" * (n * 20)})), content=text)

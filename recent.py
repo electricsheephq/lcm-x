@@ -1080,7 +1080,7 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                 source_times = own_times(conn, calendar, None, ()) if event_time_dates or said_here else None
                 timed = event_time_dates and source_times is not None
                 from_here = said_here and (lambda session: session == scope or said_here(session, True) and _texts_from_here(
-                    _RecentDayQueries(conn, deadline), said_here, session, window, now, source_times, timed, conversation_id))
+                    _RecentDayQueries(conn, deadline), engine, said_here, session, window, now, source_times, timed, conversation_id))
                 family, rollup_family_error = _snapshot_family(store, engine, scope, from_here) if enabled else ([scope], None)
                 # Read the zone note in the rollups' snapshot. Rollups of another
                 # zone are missing for every path below, the legacy one included.
@@ -1141,7 +1141,8 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                         [conn], int(max(0, deadline - monotonic()) * 1000),
                     ) if owns_transaction else nullcontext()
                     with timeout, day_coverage_budget():
-                        spans = summary_spans(queries, family, window.start.timestamp(), window.end.timestamp())
+                        spans = summary_spans(queries, family, window.start.timestamp(), window.end.timestamp(),
+                                              cap=_tools._LCM_RECENT_FRONTIER_WORK_LIMIT * visits)
                         for offset in range(visits):
                             queries.check_deadline()
                             start, end = calendar.bounds("day", newest - offset * _DAY)
@@ -2279,7 +2280,7 @@ def _branch_parents(conn, engine, sessions):
     return branches, known
 
 
-def _texts_from_here(conn, said_here, session, window, now, source_times, timed, conversation):
+def _texts_from_here(conn, engine, said_here, session, window, now, source_times, timed, conversation):
     """Whether the summaries that the last finished session has for the window are made of what was said here, and no stored copy of
     a summary hides where it is from. If not, the session is read like the earlier ones, without them."""
     lo, hi = window.start.timestamp(), min(window.end, now).timestamp()
@@ -2287,17 +2288,22 @@ def _texts_from_here(conn, said_here, session, window, now, source_times, timed,
         last = conn.execute(
             "SELECT max(coalesce(latest_at, created_at)) FROM summary_nodes WHERE session_id = ? AND coalesce(earliest_at, created_at) < ?",
             (session, hi)).fetchone()[0]
-        own = own_times(conn, window.calendar, conversation, (session,), carried=source_times.carried) if timed else None
+        parts = _snapshot_raw_sessions(conn, [session], engine)[0]
+        if not all(said_here(part, True) for part in parts):  # Every part before a compaction, too.
+            return False
+        own = own_times(conn, window.calendar, conversation, parts, carried=source_times.carried) if timed else None
         sent = own.sent if own else "NULL"
         late = " OR observed_at >= ? AND observed_at < ?" if own else ""
         return _made_from_here(conn, lambda one: said_here(one, True), day_sources(
             conn, [session], lo, max(hi, (last or 0) + 1), cap=_tools._LCM_RECENT_FRONTIER_WORK_LIMIT,
             own=source_times, span=(float("-inf"), float("inf")), wide=True)) and all(
-            text_behind_head(conn, dict(zip(("store_id", "session_id", "role", "content"), row))) is not None
+            # A compaction takes a session's summaries along, but not its messages: look for them where they are now.
+            text_behind_head(conn, {**dict(zip(("store_id", "session_id", "role", "content"), row)), "session_id": session}) is not None
             for *row, stored, sent_at in conn.rows(
-                f"SELECT store_id, session_id, role, content, timestamp, {sent} FROM messages INDEXED BY idx_msg_session_ts "
-                f"WHERE session_id = ? AND timestamp >= ? AND (timestamp < ?{late}) AND instr(content, '[Expand for details:')",
-                (session, lo, hi, *((lo, hi) if own else ())))
+                f"SELECT store_id, session_id, role, content, timestamp, {sent} FROM json_each(?) "
+                "CROSS JOIN messages INDEXED BY idx_msg_session_ts ON session_id = value "
+                f"WHERE timestamp >= ? AND (timestamp < ?{late}) AND instr(content, '[Expand for details:')",
+                (json.dumps(parts), lo, hi, *((lo, hi) if own else ())))
             if lo <= message_moment(stored, sent_at, window.calendar) < hi)
     except _RecentQueryDeadline:
         return False
@@ -2309,7 +2315,7 @@ def _made_from_here(conn, said_here, sources):
         (json.dumps([*sources.covered_ids, *sources.other_source_ids]),)).fetchall())
 
 
-def _first_own_message(conn, engine, session, parent):
+def _first_own_message(conn, session, origins):
     """Where a branch goes on by itself: at its person's first message that is no copy of one in the first chat.
 
     A sure copy has its original's text and time; Hermes hands a copied answer over without a time, and a new one with it. Not each copy
@@ -2318,7 +2324,7 @@ def _first_own_message(conn, engine, session, parent):
     sure copy, a time that the first chat doesn't know makes a message new. The time alone proves no copy: Hermes joins a new message to
     one without an answer, under its time."""
     said = "SELECT store_id, role, observed_at, content FROM messages WHERE session_id = ? AND role IN ('user', 'assistant') ORDER BY store_id"
-    held = {tuple(row[1:]) for part in _snapshot_raw_sessions(conn, [parent], engine)[0] for row in conn.rows(said, (part,))}
+    held = {tuple(row[1:]) for part in origins for row in conn.rows(said, (part,))}
     times, answers = {at for role, at, _ in held if role == "user" and at is not None}, {text for role, _, text in held if role == "assistant"}
     rows = [(row[0], tuple(row[1:])) for row in conn.rows(said, (session,))]
     sure = [(store_id, message[0]) for store_id, message in rows
@@ -2383,7 +2389,7 @@ def _read_other_chats(conn, engine, said_here, window, now, family, enabled, tim
                     others.hidden |= {row[7] for row in rows if row[2] == conversation}
                     continue
                 if session in branches:
-                    own = _first_own_message(conn, engine, session, branches[session][0])
+                    own = _first_own_message(conn, session, branches[session][1])
                     rows = [row for row in rows if row[1] >= own]
                 if rows and not said_here:
                     unclear |= heads[session] in elsewhere or not all(_is_local(*name) for name in names)

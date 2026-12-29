@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from hermes_lcm import recent, tools
+from hermes_lcm import day_sources, recent, tools
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.engine import LCMEngine
@@ -1130,6 +1130,62 @@ def test_a_branch_brings_what_is_new_and_no_copy(chats, case):
         assert text.count("nightly report") == 2
     else:
         assert sorted(chat["messages"] for chat in answer["other_chats"]) == sorted((3 if "again" in case or "August" in case else 2, len(first)))
+
+
+def test_two_branches_without_a_turn_between_show_only_new_messages(chats):
+    first, branch = BRANCHES["plain"]
+    chats.hermes(("first", None, "desktop", "{}"),
+                 ("empty", "first", "desktop", '{"_branched_from":"first"}'),
+                 ("branch", "empty", "desktop", '{"_branched_from":"empty"}'))
+    for session, rows in (("first", first), ("branch", branch)):
+        chats.engine.on_session_start(session, platform="desktop", context_length=200000, hermes_home=str(chats.path),
+                                      conversation_id=f"agent:main:local:dm:{session}")
+        chats.engine.ingest([{"role": role, "content": text, **(
+            {} if session == "branch" and role == "assistant" and at < 400 else {"timestamp": NOON.timestamp() + at})}
+            for role, at, text in rows])
+    with chats.engine._store.connection as conn:
+        conn.execute("UPDATE messages SET timestamp = coalesce(observed_at, ?) + 5, ingested_at = coalesce(observed_at, ?) + 5",
+                     [NOON.timestamp() + 80] * 2)
+    chats.start(**WINDOW)
+    answer = chats.ask()
+    assert sorted(chat["messages"] for chat in answer["other_chats"]) == [2, len(first)]
+    assert all(json.dumps(answer).count(word) == 1 for _, _, word in branch)
+
+
+@pytest.mark.parametrize("period, days", [("yesterday", 1), ("7d", 7)])
+def test_summary_span_overflow_reads_one_extra_row_and_keeps_the_answer(tmp_path, monkeypatch, period, days):
+    chats = Chats(tmp_path, temporal_rollups_enabled=False)
+    chats.start()
+    cap = 3
+    for n in range(cap * days + 3):
+        when = NOON - timedelta(days=n % max(1, days - 1), minutes=n)
+        ids = chats.say("new", f"original {n}", at=when)
+        chats.summary("new", f"Summary {n}.", ids, at=when)
+    monkeypatch.setattr(tools, "_LCM_RECENT_FRONTIER_WORK_LIMIT", cap)
+    candidate_rows, spans = day_sources._candidate_rows, recent.summary_spans
+    sizes, results = [], []
+
+    def counted(*args, **kwargs):
+        rows = candidate_rows(*args, **kwargs)
+        if "columns" in kwargs:
+            sizes.append(len(rows))
+        return rows
+
+    def observe(*args, **kwargs):
+        result = spans(*args, **kwargs)
+        results.append(result)
+        return result
+
+    monkeypatch.setattr(day_sources, "_candidate_rows", counted)
+    monkeypatch.setattr(recent, "summary_spans", observe)
+    overflow = chats.ask(period)
+    assert sizes == [cap * days + 1]
+    assert results == [None]
+
+    monkeypatch.setattr(recent, "summary_spans", lambda *args, **kwargs: observe(*args, cap=cap * days + 3))
+    assert chats.ask(period) == overflow
+    assert sizes[-1] == cap * days + 3 and results[-1] is not None
+    assert "Summary 0." in json.dumps(overflow)
 
 
 def test_the_switch_brings_back_the_answer_and_the_cost_of_before(tmp_path, monkeypatch):

@@ -9,12 +9,13 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Event, Lock, get_ident
 
 import pytest
 
 from hermes_lcm import engine, recent
 from hermes_lcm.dag import SummaryNode
+from hermes_lcm.summary_prefix import summary_part_renderings
 from tests.test_recent_other_chats import (  # noqa: F401
     DM, DM_TWO, GROUP, NOON, ONE, TWO, WINDOW, Chats, _never, _place, _sessions, _statements, chats, hermes, slow_clock,
     KINDS, PLATFORMS,
@@ -757,6 +758,37 @@ def test_a_session_from_before_the_notes_that_was_moved_since_is_not_shown(tmp_p
     _after_new(chats, HERE, "oldword", "PRIVATE")
 
 
+@pytest.mark.parametrize("event_time_dates", [True, False])
+@pytest.mark.parametrize("copy", [False, True], ids=["words alone", "and a copy of their summary"])
+@pytest.mark.parametrize("period", [f"date:{(NOON - timedelta(days=3)).date()}", f"date:{(NOON - timedelta(days=2)).date()}", "7d"])
+def test_a_session_is_shown_only_if_every_part_of_it_was_said_here(tmp_path, period, copy, event_time_dates):
+    chats = Chats(tmp_path, temporal_rollups_enabled=False, event_time_dates=event_time_dates)
+    chats.engine._store._ensure_identity_anchor_schema()
+    computer, day = dict(key="agent:main:local:dm:moved", platform="cli"), NOON - timedelta(days=20)
+    _begin(chats, computer, "moved")
+    chats.summary("moved", "PRIVATE summary", chats.say("moved", "PRIVATE words", "PRIVATE answer", at=day, **computer), at=day)
+    node, = chats.engine._dag.get_session_nodes("moved")
+    chats.say("moved", "PRIVATE draft", "PRIVATE reply", at=NOON - timedelta(days=3), **computer)
+    _bind(chats, "moved", **HERE)
+    if copy:
+        row, = chats.say("moved", list(summary_part_renderings(node))[0] + "\n\nplease go on", at=NOON - timedelta(days=2), **HERE)
+        with chats.engine._store.connection as conn:
+            conn.execute("INSERT INTO message_relations(store_id, kind) VALUES (?, 'generated_unproven')", (row,))
+    _hermes(chats, "moved2", parent="moved", model_config=None)
+    _bind(chats, "moved2", **HERE, boundary_reason="compression", old_session_id="moved")
+    chats.say("moved2", "now in the group", at=NOON, **HERE)
+    chats.engine.on_session_end("moved2", [])
+    _begin(chats, HERE, "current", parent="moved2", model_config='{"_reset_from":"moved2"}')
+    with chats.engine._store.connection as conn:
+        conn.execute("DELETE FROM metadata WHERE key IN ('session_began:moved', 'session_began:moved2')")
+        conn.execute("UPDATE metadata SET value = ? WHERE key = 'session_began_since'", (str(NOON.timestamp() + 3600),))
+
+    answer = chats.ask(period)
+    assert "PRIVATE" not in json.dumps(answer)
+    if period == "7d":
+        assert LEFT_OUT in answer["other_chats_note"]
+
+
 def test_a_compaction_of_a_session_from_before_the_notes_keeps_the_last_one(tmp_path):
     chats = Chats(tmp_path, temporal_rollups_enabled=False)
     _hermes(chats, "old")
@@ -999,6 +1031,56 @@ def test_a_no_is_never_overwritten(chats):
     engine._UNWRITTEN_BEGINNINGS[str(chats.engine._db_path)]["session_began:own"] = GROUP
     _begin(chats, HERE, "last")
     assert _began(chats)["own"] == ""
+
+
+def test_a_failed_no_survives_another_agents_pending_note_removal(chats, monkeypatch):
+    _begin(chats, HERE, "own")
+    other = Chats(chats.path)
+    _bind(other, "own", **HERE)
+    key, path = "session_began:own", str(chats.engine._db_path)
+    main = get_ident()
+    attempted, failed = Event(), Event()
+    connect = engine.writer_connection
+
+    class ObservedLock:
+        def __init__(self):
+            self.lock = Lock()
+
+        def __enter__(self):
+            if not self.lock.acquire(blocking=False):
+                attempted.set()
+                self.lock.acquire()
+
+        def __exit__(self, *exc):
+            self.lock.release()
+
+    def writer(*args, **kwargs):
+        if get_ident() != main:
+            failed.set()
+            attempted.set()
+            raise sqlite3.OperationalError("database is locked")
+        return connect(*args, **kwargs)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        writes = []
+
+        class Pending(dict):
+            def pop(self, name, default=None):
+                if name == key and not writes:
+                    writes.append(pool.submit(other.engine._record_where_it_began, "own", DM, named=True))
+                    assert attempted.wait(timeout=5)
+                return super().pop(name, default)
+
+        monkeypatch.setattr(engine, "_UNWRITTEN_BEGINNINGS", {path: Pending({key: GROUP})})
+        monkeypatch.setitem(getattr(engine, "_BEGINNING_LOCKS", {}), path, ObservedLock())
+        monkeypatch.setattr(engine, "writer_connection", writer)
+        chats.engine._record_where_it_began("own", GROUP, named=True)
+        assert len(writes) == 1
+        writes[0].result(timeout=5)
+        assert failed.is_set() and _began(chats) == {"own": GROUP}
+
+    chats.engine._record_where_it_began("own", GROUP, named=True)
+    assert _began(chats) == {"own": ""}
 
 
 # A text is shown only if every message behind it was said in this conversation.
@@ -1249,6 +1331,56 @@ def test_the_last_finished_session_checks_a_copy_written_after_the_window(tmp_pa
     answer = json.dumps(chats.ask(period))
     assert "words from another room" not in answer
     assert "a Saturday word from this room" in answer
+
+
+@pytest.mark.parametrize("period", [f"date:{(NOON - timedelta(days=4)).date()}", "7d"])
+def test_the_last_finished_session_checks_a_late_copy_before_compaction(tmp_path, period):
+    chats = Chats(tmp_path, temporal_rollups_enabled=False)
+    _begin(chats, HERE, "before")
+    sent = NOON - timedelta(days=4)
+    copy = "[Recent Summary (d0, node 99)]\nunknown summary words\n[Expand for details: node link]\n\nmy words"
+    copied = chats.say("before", copy, at=sent, stored=sent + timedelta(days=2), **HERE)
+    chats.summary("before", copy, copied, at=sent)
+    chats.say("before", "a word from this room", at=sent, **HERE)
+    _hermes(chats, "compacted", parent="before", model_config=None)
+    _bind(chats, "compacted", **HERE, boundary_reason="compression", old_session_id="before")
+    chats.say("compacted", "after compaction", **HERE)
+    chats.engine._store._ensure_identity_anchor_schema()
+    chats.engine.on_session_end("compacted", [])
+    _begin(chats, HERE, "current", parent="compacted", model_config='{"_reset_from":"compacted"}')
+
+    answer = json.dumps(chats.ask(period))
+    assert "unknown summary words" not in answer
+    assert "a word from this room" in answer
+
+
+@pytest.mark.parametrize("event_time_dates", [True, False])
+@pytest.mark.parametrize("noted", [True, False])
+@pytest.mark.parametrize("period", ["yesterday", "7d"])
+def test_the_last_finished_session_keeps_its_summaries_with_an_own_copy_before_compaction(tmp_path, period, noted, event_time_dates):
+    """The copy stays in the part before the compaction, and the summary it was made of moves on."""
+    chats = Chats(tmp_path, temporal_rollups_enabled=False, event_time_dates=event_time_dates)
+    chats.engine._store._ensure_identity_anchor_schema()
+    _begin(chats, HERE, "before")
+    said = chats.say("before", "raw question", "raw answer", at=NOON - timedelta(hours=2), **HERE)
+    chats.summary("before", "The heron pump was repaired.", said, at=NOON - timedelta(hours=2))
+    node, = chats.engine._dag.get_session_nodes("before")
+    copy, = chats.say("before", list(summary_part_renderings(node))[0] + "\n\nplease go on", at=NOON - timedelta(hours=1), **HERE)
+    with chats.engine._store.connection as conn:
+        conn.execute("INSERT INTO message_relations(store_id, kind) VALUES (?, 'generated_unproven')", (copy,))
+    _hermes(chats, "compacted", parent="before", model_config=None)
+    _bind(chats, "compacted", **HERE, boundary_reason="compression", old_session_id="before")
+    more = chats.say("compacted", "after compaction", "fine", at=NOON, **HERE)
+    chats.summary("compacted", "The otter bridge was painted.", more, at=NOON)
+    chats.engine.on_session_end("compacted", [])
+    _begin(chats, HERE, "current", parent="compacted", model_config='{"_reset_from":"compacted"}')
+    if not noted:  # A session from before the notes: only its summaries can show it.
+        with chats.engine._store.connection as conn:
+            conn.execute("DELETE FROM metadata WHERE key IN ('session_began:before', 'session_began:compacted')")
+            conn.execute("UPDATE metadata SET value = ? WHERE key = 'session_began_since'", (str(NOON.timestamp() + 3600),))
+
+    sections = json.dumps(chats.ask(period)["sections"])
+    assert "The heron pump was repaired." in sections and "The otter bridge was painted." in sections
 
 
 def test_the_last_finished_session_shows_no_such_text_on_an_empty_day_either(tmp_path):
