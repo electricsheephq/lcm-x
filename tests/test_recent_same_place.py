@@ -15,6 +15,7 @@ import pytest
 
 from hermes_lcm import engine, recent
 from hermes_lcm.dag import SummaryNode
+from hermes_lcm.summary_prefix import summary_part_renderings
 from tests.test_recent_other_chats import (  # noqa: F401
     DM, DM_TWO, GROUP, NOON, ONE, TWO, WINDOW, Chats, _never, _place, _sessions, _statements, chats, hermes, slow_clock,
     KINDS, PLATFORMS,
@@ -1320,6 +1321,35 @@ def test_the_last_finished_session_checks_a_late_copy_before_compaction(tmp_path
     answer = json.dumps(chats.ask(period))
     assert "unknown summary words" not in answer
     assert "a word from this room" in answer
+
+
+@pytest.mark.parametrize("event_time_dates", [True, False])
+@pytest.mark.parametrize("noted", [True, False])
+@pytest.mark.parametrize("period", ["yesterday", "7d"])
+def test_the_last_finished_session_keeps_its_summaries_with_an_own_copy_before_compaction(tmp_path, period, noted, event_time_dates):
+    """The copy stays in the part before the compaction, and the summary it was made of moves on."""
+    chats = Chats(tmp_path, temporal_rollups_enabled=False, event_time_dates=event_time_dates)
+    chats.engine._store._ensure_identity_anchor_schema()
+    _begin(chats, HERE, "before")
+    said = chats.say("before", "raw question", "raw answer", at=NOON - timedelta(hours=2), **HERE)
+    chats.summary("before", "The heron pump was repaired.", said, at=NOON - timedelta(hours=2))
+    node, = chats.engine._dag.get_session_nodes("before")
+    copy, = chats.say("before", list(summary_part_renderings(node))[0] + "\n\nplease go on", at=NOON - timedelta(hours=1), **HERE)
+    with chats.engine._store.connection as conn:
+        conn.execute("INSERT INTO message_relations(store_id, kind) VALUES (?, 'generated_unproven')", (copy,))
+    _hermes(chats, "compacted", parent="before", model_config=None)
+    _bind(chats, "compacted", **HERE, boundary_reason="compression", old_session_id="before")
+    more = chats.say("compacted", "after compaction", "fine", at=NOON, **HERE)
+    chats.summary("compacted", "The otter bridge was painted.", more, at=NOON)
+    chats.engine.on_session_end("compacted", [])
+    _begin(chats, HERE, "current", parent="compacted", model_config='{"_reset_from":"compacted"}')
+    if not noted:  # A session from before the notes: only its summaries can show it.
+        with chats.engine._store.connection as conn:
+            conn.execute("DELETE FROM metadata WHERE key IN ('session_began:before', 'session_began:compacted')")
+            conn.execute("UPDATE metadata SET value = ? WHERE key = 'session_began_since'", (str(NOON.timestamp() + 3600),))
+
+    sections = json.dumps(chats.ask(period)["sections"])
+    assert "The heron pump was repaired." in sections and "The otter bridge was painted." in sections
 
 
 def test_the_last_finished_session_shows_no_such_text_on_an_empty_day_either(tmp_path):

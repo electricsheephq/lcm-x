@@ -701,9 +701,11 @@ def test_a_day_may_be_twice_as_long_as_a_first_level_summary(world):
     assert not any("answer to" in "".join(part.get("messages", [])) for part in world.parts(TUESDAY))
 
 
-def test_a_day_trims_its_only_message_to_the_request_budget(world):
+@pytest.mark.parametrize("more", [0, 1, 4])
+def test_a_day_trims_its_last_message_to_the_request_budget(world, more):
     world.engine._config.leaf_chunk_tokens = 120
     world.leaf(world.say(TUESDAY + NINE, "A long message " + "word " * 2_000),
+               *(world.say(TUESDAY + NINE + timedelta(minutes=n), "Another one " + "word " * 2_000) for n in range(1, more + 1)),
                world.say(WEDNESDAY, "from another day"), text="Both days.")
 
     world.build(TUESDAY)

@@ -822,12 +822,6 @@ def _own_day_text(dag, config, scope, sources, hermes_home, limit, short=False):
             size = count_tokens(body) + heading
             if not config.event_time_dates and (clipped or size > room):
                 return "", set(), None
-            if not parts and len(messages) == 1 and count_tokens(top + body) > limit:
-                body = _deterministic_truncate(body, limit - count_tokens(top))
-                size, clipped = count_tokens(top + body), True
-                if not body or size > limit:
-                    whole = False
-                    continue
             budget = limit
             while not parts and size > limit and len(messages) > 1:
                 if budget > limit // 2:  # The cut leaves 3,000 characters of each message.
@@ -836,6 +830,12 @@ def _own_day_text(dag, config, scope, sources, hermes_home, limit, short=False):
                     messages = [m for n, m in enumerate(messages) if n % 4 < 2] if len(messages) > 2 else messages[:1]
                 clipped = True
                 size = count_tokens(body := serialize(messages, budget_tokens=budget)[0]) + heading
+            if not parts and size > limit:  # One message is left, and it alone is too long for a very small limit.
+                body, clipped = _deterministic_truncate(body, limit - count_tokens(top)), True
+                size = count_tokens(top + body)
+                if not body or size > limit:
+                    whole = False
+                    continue
             if parts and (clipped or size > room):
                 whole = False
                 continue

@@ -2295,7 +2295,8 @@ def _texts_from_here(conn, engine, said_here, session, window, now, source_times
         return _made_from_here(conn, lambda one: said_here(one, True), day_sources(
             conn, [session], lo, max(hi, (last or 0) + 1), cap=_tools._LCM_RECENT_FRONTIER_WORK_LIMIT,
             own=source_times, span=(float("-inf"), float("inf")), wide=True)) and all(
-            text_behind_head(conn, dict(zip(("store_id", "session_id", "role", "content"), row))) is not None
+            # A compaction takes a session's summaries along, but not its messages: look for them where they are now.
+            text_behind_head(conn, {**dict(zip(("store_id", "session_id", "role", "content"), row)), "session_id": session}) is not None
             for *row, stored, sent_at in conn.rows(
                 f"SELECT store_id, session_id, role, content, timestamp, {sent} FROM json_each(?) "
                 "CROSS JOIN messages INDEXED BY idx_msg_session_ts ON session_id = value "
