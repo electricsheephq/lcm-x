@@ -171,6 +171,7 @@ class _Job:
     breaker: Any
     foreground_guard: Any
     context: contextvars.Context = field(repr=False)
+    leaf_paces: dict[str, list[float]] = field(default_factory=dict)
     dependent_records: tuple = ()  # the session's marked ignored-dependent replies, read at enqueue
     hidden_end: int = 0
     publisher: Any = None
@@ -180,6 +181,7 @@ class _Job:
     interrupted: bool = False  # by a turn, or an early job by a chat near its trigger; it goes on afterwards
     again_at: float = 0.0  # it found no background call left; it goes on at this time
     tries: Counter = field(default_factory=Counter)  # how often a leaf or merge was begun, unless a turn stopped it before its first call
+    owner: object | None = None
 
     @property
     def key(self) -> tuple:
@@ -475,6 +477,9 @@ class _LeafPrep:
         self._open: "weakref.WeakKeyDictionary[Any, str]" = weakref.WeakKeyDictionary()  # engines and their database
         self._worker: Optional[threading.Thread] = None
         self._running = False
+        self._active_db_path: Optional[str] = None
+        self._active_owner: object | None = None
+        self._stop_worker_when_idle = False
         self._call_slot = threading.BoundedSemaphore(1)
         self._turns: dict[tuple[str, str], float] = {}
         self._compressing = 0
@@ -500,6 +505,7 @@ class _LeafPrep:
         # where a chunk ends, never what a summary says: the chosen chunk's files are read again.
         self._saved_sizes: dict[tuple, int] = {}
         self._preview_sizes: dict[tuple, int] = {}
+        self._extended: OrderedDict[tuple, None] = OrderedDict()  # starts tried even if the job had to yield
         self.counters: Counter = Counter()
 
     # -- turn thread ---------------------------------------------------------------------------------------
@@ -534,11 +540,13 @@ class _LeafPrep:
         now = time.monotonic()
         return [job for job in self._jobs.values() if job.again_at <= now]
 
-    def _next_job(self) -> _Job:
+    def _next_job(self) -> Optional[_Job]:
         """The worker sleeps while no job can run: during a turn or a compaction, and while every job waits for a background
         call. The end of the turn, of a mark that nobody took back, or of that wait wakes it. A chat near its trigger goes first,
         then the one whose last call is longest ago, or one chat would take the calls of every window."""
         while True:
+            if self._stop_worker_when_idle and not self._jobs:
+                return None
             jobs, busy = self._jobs_due(), self._foreground_active()
             if jobs and not busy:
                 job = self._jobs.pop(min(jobs, key=lambda job: (job.early, self._called.get(job.key, 0.0))).key)
@@ -577,6 +585,10 @@ class _LeafPrep:
 
     def enqueue(self, job: _Job) -> bool:
         with self._condition:
+            if job.owner is not None:
+                closing = getattr(job.owner, "closing", None)
+                if closing is not None and closing.is_set():
+                    return False
             if job.generation != self._generations.get(job.db_path, 0):
                 return False
             remembered = self._merge_plans.get(job.key)
@@ -587,6 +599,7 @@ class _LeafPrep:
                 self.counters["jobs_superseded"] += 1
             self._jobs[job.key] = job
             self.counters["jobs_enqueued"] += 1
+            self._stop_worker_when_idle = False
             if len(self._jobs) > _PER_PROCESS:  # the longest waiting chat; its next turn enqueues a new job
                 self._jobs.popitem(last=False)
                 self.counters["jobs_dropped"] += 1
@@ -930,13 +943,74 @@ class _LeafPrep:
                 lambda: not self._running and (not self._jobs_due() or self._foreground_active()), timeout
             )
 
+    def discard_for_owner(self, owner: object) -> None:
+        """Plugin unload: drop only queued jobs owned by ``owner`` without disturbing other registrations."""
+        if owner is None:
+            return
+        with self._condition:
+            for key in [key for key, job in self._jobs.items() if job.owner is owner]:
+                del self._jobs[key]
+            self._condition.notify_all()
+
+    def wait_idle_for_owner(self, owner: object, timeout: float) -> bool:
+        """True once no job owned by ``owner`` is queued or running."""
+        if owner is None:
+            return True
+        with self._condition:
+            return self._condition.wait_for(
+                lambda: (
+                    self._active_owner is not owner
+                    and not any(job.owner is owner for job in self._jobs.values())
+                ),
+                max(0.0, float(timeout)),
+            )
+
+    def wait_idle_for_paths(self, db_paths, timeout: float) -> bool:
+        """The profile's last unload: True once no job for any path in ``db_paths`` is queued or running."""
+        targets = {str(p) for p in db_paths if p and str(p) != ":memory:"}
+        if not targets:
+            return True
+        with self._condition:
+            # A surviving chat's job that waits for a background call, for up to ten minutes, must not outlive the plugin.
+            for key in [key for key, job in self._jobs.items()
+                        if key[0] in targets and job.owner is None and job.again_at > time.monotonic()]:
+                del self._jobs[key]
+            return self._condition.wait_for(
+                lambda: (
+                    self._active_db_path not in targets
+                    and not any(key[0] in targets for key in self._jobs)
+                ),
+                max(0.0, float(timeout)),
+            )
+
+    def stop_if_idle(self, timeout: float = 0.0) -> bool:
+        """Request worker exit once idle so evicted module copies never leak daemon threads."""
+        with self._condition:
+            worker = self._worker
+            if worker is None or not worker.is_alive():
+                self._worker = None
+                self._stop_worker_when_idle = False
+                return True
+            self._stop_worker_when_idle = True
+            self._condition.notify_all()
+        if worker is not threading.current_thread():
+            worker.join(max(0.0, float(timeout)))
+        return not worker.is_alive()
+
     def _run(self) -> None:
         while True:
+            job = None
             with self._condition:
                 self._running, self._job = False, None
+                self._active_db_path = self._active_owner = None
                 self._condition.notify_all()
                 job = self._next_job()
+                if job is None:
+                    self._worker = None
+                    self._stop_worker_when_idle = False
+                    return
                 self._running, self._job = True, job
+                self._active_db_path, self._active_owner = job.db_path, job.owner
             try:
                 job.context.run(
                     self._prepare, job
@@ -952,13 +1026,26 @@ class _LeafPrep:
             if job.interrupted or job.again_at:
                 job.interrupted = False
                 with self._condition:  # it goes on after that, unless its own next turn has asked meanwhile
-                    if self._generations.get(job.db_path, 0) == job.generation:
+                    if (self._generations.get(job.db_path, 0) == job.generation
+                            and (job.owner is None or not job.owner.closing.is_set())):
                         self._jobs.setdefault(job.key, job)
+            if job.owner is None:
+                try:
+                    from .engine_registry import has_completed_unload_and_no_live_groups
+                except ImportError:
+                    pass
+                else:
+                    if has_completed_unload_and_no_live_groups():
+                        self.stop_if_idle(timeout=0.0)
 
     def _frontier_now(self, job: _Job, conn: sqlite3.Connection) -> Optional[int]:
         """The chat's frontier; None once the job's binding is gone or a shutdown/rebind intervened."""
         if self.generation(job.db_path) != job.generation:
             return None
+        if job.owner is not None:
+            closing = getattr(job.owner, "closing", None)
+            if closing is not None and closing.is_set():
+                return None
         row = conn.execute(
             "SELECT current_session_id, current_frontier_store_id FROM lcm_lifecycle_state WHERE conversation_id = ?",
             (job.conversation_id,),
@@ -1089,6 +1176,8 @@ class _LeafPrep:
             hermes_auxiliary_compression_max_concurrency(job.hermes_home) == 1
         ):  # D-7: the host's single aux slot
             return
+        if job.db_path != ":memory:" and not Path(job.db_path).is_file():
+            return
         uri = Path(job.db_path).resolve().as_uri() + "?mode=ro"
         conn = sqlite3.connect(uri, uri=True, timeout=5.0, check_same_thread=False)
         try:
@@ -1192,7 +1281,7 @@ class _LeafPrep:
                 self.save_changed()
 
     def _prepare_on(self, job: _Job, conn: sqlite3.Connection) -> None:
-        from .compaction import select_oldest_leaf_chunk
+        from .compaction import _HIDDEN_LEAF_MAX_TOKENS, select_oldest_leaf_chunk
         from .engine import (
             LeafPrepUnavailable,
             _is_retry_worthy_leaf_summary_error,
@@ -1204,7 +1293,7 @@ class _LeafPrep:
             stamped_rescue_budget,
             summarize_leaf_chunk_with_rescue,
         )
-        from .escalation import summary_route_available
+        from .escalation import larger_input_paused_until, summary_route_available
         from .head_copy import is_known_head_copy
         from .summary_stamps import (
             best_row_time,
@@ -1260,6 +1349,15 @@ class _LeafPrep:
             sent = after != "user" and (sent or row["role"] == after == "assistant")
             if sent or following[row["store_id"]] and row["role"] == after == "user":
                 joined_behind.add(row["store_id"])
+        # Hermes puts a late result back at its call and joins the answers on either side.
+        # With joined questions next, neither host row maps singly to mark the cut between them.
+        for left, result, right in zip(rows, rows[1:], rows[2:]):
+            if (left["role"] == right["role"] == "assistant" and not left.get("tool_calls")
+                    and result["role"] == "tool"):
+                joined_behind.add(result["store_id"])
+                question = following[right["store_id"]]
+                if question and question["role"] == "user" and question["store_id"] in joined_behind:
+                    joined_behind.add(right["store_id"])
         open_until = 0
         for row in rows:
             open_until = max(open_until, answered.get(row["store_id"], 0))
@@ -1425,6 +1523,8 @@ class _LeafPrep:
             return unit_end(end) and rows[end - 1]["store_id"] not in joined_behind
 
         def chunk_end(measure) -> int:
+            nonlocal extended_budget, least, fallback, route
+            extended_budget = None
             minimum = limit = chunk_tokens
             if stored_charges is not None:
                 minimum = limit = working_leaf_chunk_tokens(
@@ -1458,8 +1558,40 @@ class _LeafPrep:
             whole = next((at for at in range(safe_end, position, -1) if boundary(at)), position)
             if 2 * sums[min(whole - position, len(sums) - 1)] >= minimum:  # not a call for a few words
                 return whole
-            return leaf_host_unit_end(position, safe_end, len(rows), unit_end) or position
 
+            # #3405: only reconsider the fallback. A shorter safe prefix can still support the summary.
+            if sums[whole - position] >= least:
+                return whole
+
+            # Look through the first row that didn't fit (already in sums), up to #3081's
+            # larger input limit. Beyond it keep the old cut so the next piece can still start.
+            fallback = leaf_host_unit_end(position, safe_end, len(rows), unit_end) or position
+            route = _primary_summary_route_for(config, job.breaker)
+            if (not (rates := job.leaf_paces.get(route)) or start_key in self._extended or guard.remaining() <= kept + 1
+                    or larger_input_paused_until.get(route, 0) > time.monotonic()):
+                return fallback
+            # Split off a viable prefix only if the following group alone overfills the preview share.
+            # Previews already in the prefix are no reason to stop before a long stretch of text.
+            if over > 0 and fallback == whole and sums[whole - position] >= least // 2:
+                if over > sum(preview_size(i) for i in range(position, whole)):
+                    return fallback
+            cap = int(job.context_length * 0.4)
+            if stored_charges is not None:
+                cap = stamped_leaf_transcript_cap(config, cap, focus_topic=job.focus_topic)
+            cap = min(cap, _HIDDEN_LEAF_MAX_TOKENS, config.leaf_chunk_tokens * 10 // 3)
+            at = position + len(sums) - 1
+            while used <= cap and used * max(rates) <= 0.8 * config.summary_timeout_ms / 1000:
+                if used >= least and boundary(at):
+                    if at != fallback:
+                        extended_budget = used
+                    return at
+                if at == len(messages):
+                    break
+                used += measure(at)
+                at += 1
+            return fallback
+
+        least, extended_budget, fallback, route = 0, None, 0, None
         starts_early = bounds[0] < job.threshold_tokens - 0.15 * job.context_length
         while position < hidden or (freed < need and position < len(rows)
                                     and len(chain) < self._leaf_limit(job.key, starts_early)):
@@ -1479,6 +1611,7 @@ class _LeafPrep:
                 self._goes_on_with_calls(job, job.foreground_guard, _MIN_FOREGROUND_SLOTS)
                 return
             kept = self._calls_kept_for_others(guard, job.key) if job.early else 0
+            start_key = (job.key, job.generation, rows[position]["store_id"])
             if guard.remaining() <= kept:  # what is kept is for the chats that come close to their trigger
                 if chunk_end(lambda index: measure(index, cached=True)) > position:  # opens no file
                     if not guard.allows():
@@ -1495,13 +1628,24 @@ class _LeafPrep:
                 if self.generation(job.db_path) != job.generation:
                     return
                 end = chunk_end(measure)
-                if position < hidden and (end == position or end >= hidden):
-                    # A cut can split a host turn. Pay only for the last complete prefix before it.
-                    end = next((i for i in range(hidden, position, -1) if boundary(i)), position)
+                if position < hidden:
+                    if extended_budget is not None and end > hidden:
+                        end, extended_budget = fallback, None  # a longer piece never crosses the cut
+                    if end == position or end >= hidden:
+                        # A cut can split a host turn. Pay only for the last complete prefix before it.
+                        end = next((i for i in range(hidden, position, -1) if boundary(i)), position)
+                if extended_budget is not None:
+                    self._extended[start_key] = None
+                    if len(self._extended) > _LEAVES_PER_PROCESS:
+                        self._extended.popitem(last=False)
+                    if end > unavailable:  # known to be gone: open only what the ordinary piece needs
+                        end, extended_budget = fallback, None
                 if end == position or end > unavailable:
                     return
                 for index in range(position, end):
                     restore(index)
+                if end > unavailable and extended_budget is not None:
+                    end, extended_budget = fallback, None
                 if end > unavailable:
                     return
                 chunk = messages[position:end]
@@ -1532,6 +1676,18 @@ class _LeafPrep:
                 )
                 rescue_cost = (lambda row: charges[id(row)]) if charges is not None else None
 
+                def next_rescue_chunk(batch, tokens, final=False):
+                    smaller = _next_leaf_rescue_chunk_for(
+                        config, select_oldest_leaf_chunk, batch, tokens, final=final,
+                        **({"boundary": lambda _batch, end: unit_end(position + end)} if rescue_cost is not None else {}),
+                    )
+                    if start_key in self._extended:
+                        return smaller  # after an extension, keep the ordinary rescue cuts too
+                    # The smaller budget is fixed. Keep the original retry if no usable prefix fits.
+                    stop = next((i for i in range(len(smaller), 0, -1) if boundary(position + i)), 0)
+                    prefix = smaller[:stop]
+                    return prefix if sum(map(rescue_cost or count_message_tokens, prefix)) >= least else smaller
+
                 def serialize(batch, budget_tokens=None, previews=True):
                     saved, budget = {}, budget_tokens or config.leaf_chunk_tokens
                     if saved_tools:
@@ -1560,15 +1716,14 @@ class _LeafPrep:
                         spend_guard=_PrepCall(self, guard, job.conversation_id, len(chain) + 1, (job.hermes_home, job.db_path),
                                               job, kept=kept),
                         serialize=serialize,
+                        leaf_paces=job.leaf_paces,
+                        **({"hidden_summary_budget": max(config.leaf_chunk_tokens, extended_budget),
+                            "hidden_summary_route": route, "prepared_fallback": fallback - position}
+                           if extended_budget is not None else {}),
                         leaf_target_tokens=lambda tokens: _leaf_target_tokens_for(
                             config, tokens
                         ),
-                        next_rescue_chunk=lambda batch, tokens, final=False: (
-                            _next_leaf_rescue_chunk_for(
-                                config, select_oldest_leaf_chunk, batch, tokens, final=final,
-                                **({"boundary": lambda _batch, end: unit_end(position + end)} if rescue_cost is not None else {}),
-                            )
-                        ),
+                        next_rescue_chunk=next_rescue_chunk,
                         primary_route=lambda: _primary_summary_route_for(
                             config, job.breaker
                         ),
@@ -1580,6 +1735,8 @@ class _LeafPrep:
                            if rescue_cost is not None and position + 1 < end else {}),
                     )
             except LeafPrepUnavailable:
+                if extended_budget is not None and not job.again_at:  # set by a quota stop: ask nothing more now
+                    continue  # the longer piece holds something unusable: the ordinary one at once
                 return
             except Exception:
                 self._count("failed")
@@ -1932,8 +2089,18 @@ def _enqueue(engine, history, tokens: int, threshold: int, window: int) -> bool:
     ):
         return False
     db_path = str(engine._store.db_path)
+    if db_path != ":memory:" and not Path(db_path).is_file():
+        return False
     config = copy.copy(engine._config)
     recent = engine._redact_active_replay_messages(canonical_value(list(history or [])[-64:]))
+    raw_owner = getattr(engine, "_unload_group", None)
+    owner = raw_owner if getattr(raw_owner, "_is_lcm_unload_group", False) is True else None
+    if owner is not None and owner.closing.is_set():
+        from .engine_registry import has_live_plugin_registration
+        if (
+            getattr(engine, "_built_during_unload", False) or owner.unloaded.is_set()
+        ) and has_live_plugin_registration(str(engine._hermes_home or "")):
+            owner = None
     job = _Job(
         db_path=db_path,
         hermes_home=str(engine._hermes_home or ""),
@@ -1951,10 +2118,13 @@ def _enqueue(engine, history, tokens: int, threshold: int, window: int) -> bool:
         focus_topic=engine._derive_auto_focus_topic(recent),
         breaker=engine._summary_circuit_breaker,
         foreground_guard=engine._summary_spend_guard,
+        # A chat that never waits learns only from preparation. Share just the leaf rates, never the turn budget.
+        leaf_paces=engine._estimates_of_this_route().leaf_seconds_per_token,
         context=contextvars.copy_context(),
         dependent_records=tuple(
             engine._load_generated_ignored_dependent_reply_records()
         ),
+        owner=owner,
     )
     job.early = tokens < threshold - 0.15 * window
     cut = getattr(engine, "_prep_cut", None)
@@ -2107,6 +2277,22 @@ def restore(engine) -> bool:
 
 def discard(db_path) -> None:
     _LEAF_PREP.discard(str(db_path))
+
+
+def discard_for_owner(owner: object) -> None:
+    _LEAF_PREP.discard_for_owner(owner)
+
+
+def wait_idle_for_owner(owner: object, timeout: float) -> bool:
+    return _LEAF_PREP.wait_idle_for_owner(owner, timeout)
+
+
+def wait_idle_for_paths(db_paths, timeout: float) -> bool:
+    return _LEAF_PREP.wait_idle_for_paths(db_paths, timeout)
+
+
+def stop_if_idle(timeout: float = 0.0) -> bool:
+    return _LEAF_PREP.stop_if_idle(timeout)
 
 
 def engine_opened(engine, db_path) -> None:

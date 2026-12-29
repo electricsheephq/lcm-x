@@ -20,10 +20,12 @@ from tests.test_787_slice1_background_leaf_prep import (
     _turn_end,
     _view,
 )
+from tests.invariants import test_prepared_piece_ends as end_cases
 from tests.test_issue_581_582_store_complete_survival import _conflicted, _rows
 
 
 _isolated, provider = prep_cases._isolated, prep_cases.provider
+prepare = end_cases.prepare
 
 
 def _emergency_fit(engine, history):
@@ -205,6 +207,20 @@ def test_three_turns_pay_only_for_the_complete_prefix(tmp_path, provider, next_r
         assert _leaf_sources(engine) == [hidden[:2]]
     finally:
         engine.shutdown()
+
+
+@pytest.mark.parametrize(("cut", "pieces"), [
+    (3, [(0, 2)]),  # inside the long question's turn: only the turn before it
+    (4, [(0, 4)]),  # right behind it: one longer piece
+    (6, [(0, 4), (4, 6)]),  # further back: the longer piece, then the short rest
+])
+def test_a_longer_piece_never_crosses_the_cut(prepare, cut, pieces):
+    engine = prepare("cut")
+    rows = [end_cases._long("user", 1_000, "one"), end_cases._long("assistant", 150, "first"),
+            end_cases._long("user", 19_500, "two"), end_cases._long("assistant", 150, "second")]
+    hidden, view = _hidden(engine, end_cases._number([*rows, *end_cases._turns(40)]), cut)
+    _prepare(engine, view, tokens=end_cases.NOW)
+    assert _leaf_sources(engine) == [hidden[start:end] for start, end in pieces]
 
 
 def test_joined_question_keeps_both_sender_sources(tmp_path, provider):
