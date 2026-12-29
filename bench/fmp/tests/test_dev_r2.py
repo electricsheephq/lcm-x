@@ -78,7 +78,7 @@ def test_identical_delivered_evidence_is_incomplete():
     assert result["verdict"] == "INCOMPLETE" and result["reason"] == "no-op-arm"
 
 
-@pytest.mark.parametrize("key", ["leaf_chunk_tokens", "extraction_enabled", "assertion_extraction_enabled", "unknown_key"])
+@pytest.mark.parametrize("key", ["leaf_chunk_tokens", "unknown_key"])
 def test_ingestion_or_unknown_override_refused(key):
     with pytest.raises(ValueError, match=f"unsupported recall-time override.*{key}"):
         dev.validate_overrides({key: 1})

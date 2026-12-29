@@ -678,36 +678,26 @@ def test_fresh_import_reload_leaks_zero_threads_and_zero_clones(unload_lab, monk
 
 def test_optional_stores_public_methods_and_permanent_shutdown(unload_lab, monkeypatch):
     """Council Neon #5/#12/#14: optional stores & public methods work after unload; shutdown stays closed."""
-    monkeypatch.setenv("LCM_ASSERTIONS_ENABLED", "1")
-    monkeypatch.setenv("LCM_ENTITIES_ENABLED", "1")
     monkeypatch.setenv("LCM_QUERY_VIEWS_ENABLED", "1")
     proto, ctx = unload_lab.register()
     clone = proto.clone_for_agent()
     clone.on_session_start("opt-s", platform="cli")
     clone.ingest([{"role": "user", "content": "optional store check"}])
-    assert clone._assertions is not None
-    assert clone._entities is not None
     assert clone._query_views is not None
 
     ctx.unload_callbacks[0]()
-    assert clone.__dict__["_assertions"]._conn is None
-    assert clone.__dict__["_entities"]._conn is None
     assert clone.__dict__["_query_views"]._conn is None
 
     status = clone.get_status()
     identity = clone.get_runtime_identity()
     rotate_preview = clone.rotate_active_session(apply=False)
-    query_state = json.loads(clone.handle_tool_call("lcm_query_state", {"subject": "optional"}))
     clone.rollover_session("opt-s", "opt-s-2", [], carry_over_context=False)
 
     assert status["runtime_identity"]["session_id"] == "opt-s"
     assert identity["session_id"] == "opt-s"
     assert isinstance(rotate_preview, dict)
-    assert isinstance(query_state, dict)
     assert clone._session_id == "opt-s-2"
     assert clone.__dict__["_store"]._conn is None
-    assert clone.__dict__["_assertions"]._conn is None
-    assert clone.__dict__["_entities"]._conn is None
     assert clone.__dict__["_query_views"]._conn is None
 
     # Explicit shutdown is permanent and never resurrects.
@@ -1013,27 +1003,28 @@ def test_scheduler_exits_after_busy_stop_if_idle_and_unload_drains_late_workers(
     engine.on_session_start("phase", platform="cli")
     engine.ingest([{"role": "user", "content": "hi"}])
     in_lease, allow_spawn, worker_done = threading.Event(), threading.Event(), threading.Event()
+    group = EngineUnloadGroup.for_engine(engine)
+    assert group is not None
 
     def active_op():
         with engine._storage_lease():
             in_lease.set()
             assert allow_spawn.wait(5)
-            engine._assertion_extraction_idle.clear()
 
             def bg_worker():
                 with closing(sqlite3.connect(unload_lab.home / "lcm.db")) as conn:
-                    time.sleep(0.08)
                     conn.execute("SELECT 1").fetchone()
-                engine._assertion_extraction_idle.set()
                 worker_done.set()
 
-            threading.Thread(target=bg_worker, daemon=True).start()
+            assert group.schedule_host_recovery(
+                ms._HOST_ROW_RECOVERY_SCHEDULER, (str(unload_lab.home / "lcm.db"), "phase"), bg_worker,
+            )
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         f_op = pool.submit(active_op)
         assert in_lease.wait(5)
         f_unload = pool.submit(ctx.unload_callbacks[0])
-        time.sleep(0.03)
+        assert group.closing.wait(5)
         allow_spawn.set()
         f_op.result(timeout=5)
         f_unload.result(timeout=5)
@@ -1423,45 +1414,17 @@ def test_round3_retrieval_fixed_db_identity_across_chdir_and_manager_isolation(
     (h_m / "a.db").unlink()
 
 
-def test_round3_optional_store_cleanup_vector_mid_close_and_tail_release(
+def test_round3_vector_mid_close_and_tail_release(
     unload_lab, tmp_path, monkeypatch,
 ):
-    """Optional stores close failed setup handles, vector retirement waits mid-close, and tails release cleanly."""
-    from hermes_lcm import assertion_store, entity_store, retrieval_core
+    """Vector retirement waits mid-close, and tails release cleanly."""
+    from hermes_lcm import retrieval_core
     from hermes_lcm.config import LCMConfig
-    from hermes_lcm.store import MessageStore
 
     # 1. VectorStore keeps its exact close() surface without adding _close_connection.
     assert not hasattr(VectorStore, "_close_connection")
 
-    # 2. AssertionStore & EntityStore close opened handle when setup raises inside open_connection.
-    db_ae = tmp_path / "ae.db"
-    MessageStore(db_ae).close()
-    ast_store = assertion_store.AssertionStore(db_ae)
-    ast_store.close()
-    monkeypatch.setattr(
-        assertion_store,
-        "configure_connection",
-        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("boom")),
-    )
-    with pytest.raises(RuntimeError):
-        ast_store._reopen_connection()
-    assert ast_store._conn is None
-
-    ent_store = entity_store.EntityStore(db_ae, profile_key="r3")
-    ent_store.close()
-    monkeypatch.setattr(
-        entity_store,
-        "configure_connection",
-        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("boom")),
-    )
-    with pytest.raises(RuntimeError):
-        ent_store._reopen_connection()
-    assert ent_store._conn is None
-    db_bootstrap.join_background_db_workers_for_paths([db_ae], 2.0)
-    db_ae.unlink()
-
-    # 3. retire_vector_stores_for_owner waits until a concurrent mid-close finishes.
+    # retire_vector_stores_for_owner waits until a concurrent mid-close finishes.
     h_v = tmp_path / "vec_wait"
     h_v.mkdir()
     e_v = LCMEngine(config=LCMConfig(), hermes_home=str(h_v))
@@ -2158,8 +2121,8 @@ def test_round5_non_profile_scoped_reload_lazy_chdir_repair_and_failed_first_ope
         db_f.unlink()
 
 
-def test_round5_rotated_embedding_owner_and_assertion_worker_atomic_unload(unload_lab, tmp_path, monkeypatch):
-    """Rotated retired embedding owners drain on unload (Astra B5 / Neon #4) and assertion workers admit atomically (Astra B6)."""
+def test_round5_rotated_embedding_owner_drains_on_unload(unload_lab, tmp_path, monkeypatch):
+    """Rotated retired embedding owners drain on unload (Astra B5 / Neon #4)."""
     from hermes_lcm import maintenance_scheduler
     from hermes_lcm.config import LCMConfig
 
@@ -2192,34 +2155,6 @@ def test_round5_rotated_embedding_owner_and_assertion_worker_atomic_unload(unloa
     assert done_job.is_set()
     (h_e / "lcm.db").unlink()
 
-    # 2. Assertion extraction worker is rejected atomically once group.closing is set (Astra B6).
-    h_a = tmp_path / "r5_assert"
-    h_a.mkdir()
-    ga = EngineUnloadGroup()
-    ea = LCMEngine(
-        config=LCMConfig(
-            embeddings_enabled=False,
-            temporal_rollups_enabled=False,
-            assertions_enabled=True,
-            assertion_extraction_enabled=True,
-        ),
-        hermes_home=str(h_a),
-    )
-    ga.register_engine(ea)
-    ea.on_session_start("sa1", platform="cli")
-    ea.ingest([{"role": "user", "content": "assertion content"}])
-    orig_snap = ea._assertions.snapshot_source
-
-    def closing_snap(store_id):
-        ga.closing.set()
-        return orig_snap(store_id)
-
-    monkeypatch.setattr(ea._assertions, "snapshot_source", closing_snap)
-    started = ea._schedule_pre_compaction_assertions([{"role": "user", "content": "assertion content"}])
-    assert started is False
-    assert ea._assertion_extraction_idle.is_set()
-    ga.unload()
-    (h_a / "lcm.db").unlink()
 
 
 def test_round6_profile_switch_within_registration_and_managed_852_refusal(unload_lab, tmp_path, monkeypatch):
@@ -2334,45 +2269,12 @@ def test_round6_profile_switch_within_registration_and_managed_852_refusal(unloa
             p.unlink()
 
 
-def test_round6_gc_assertion_entity_handles_lazy_chdir_same_home_backup_dest_and_cold_default_lock(
+def test_round6_lazy_chdir_same_home_backup_dest_and_cold_default_lock(
     unload_lab, tmp_path, monkeypatch,
 ):
-    """Covers Astra #2 (GC'd assertion/entity clone handle leak), #4 (lazy chdir same-home rebind), #5 (backup dest chdir), #6 (cold default lock)."""
+    """Covers Astra #4 (lazy chdir same-home rebind), #5 (backup dest chdir), #6 (cold default lock)."""
     from hermes_lcm import engine_registry, maintenance
     from hermes_lcm.config import LCMConfig
-
-    # 1. Dropped assertion-enabled clone (no EntityStore cycle) releases Windows handle via __del__ without gc.collect() (Astra #2).
-    h_as = tmp_path / "r6_assert_gc"
-    h_as.mkdir()
-    g_as = EngineUnloadGroup()
-    proto_as = LCMEngine(
-        config=LCMConfig(
-            assertions_enabled=True,
-            entities_enabled=False,
-            embeddings_enabled=False,
-            temporal_rollups_enabled=False,
-            background_leaf_prep_enabled=False,
-        ),
-        hermes_home=str(h_as),
-    )
-    g_as.register_engine(proto_as)
-    def _create_and_drop_clone():
-        clone_as = proto_as.clone_for_agent()
-        clone_as.on_session_start("as-gc", platform="cli")
-        clone_as.ingest([{"role": "user", "content": "gc test"}])
-        return weakref.ref(clone_as), weakref.ref(clone_as._assertions)
-
-    gc_was_enabled = gc.isenabled()
-    gc.disable()
-    try:
-        w_clone, w_assert = _create_and_drop_clone()
-        assert w_clone() is None and w_assert() is None
-        g_as.unload()
-        db_bootstrap.join_background_db_workers_for_paths([h_as / "lcm.db"], 2.0)
-        (h_as / "lcm.db").unlink()
-    finally:
-        if gc_was_enabled:
-            gc.enable()
 
     # 2. Lazy unloaded clone with relative database_path accepts same hermes_home after chdir, rejects foreign home (Astra #4).
     la = tmp_path / "r6_lazy_a"

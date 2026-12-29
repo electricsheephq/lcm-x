@@ -393,7 +393,7 @@ def _open_engine_connections(env: _Env) -> list[str]:
         if id(engine) in seen_ids:
             continue
         seen_ids.add(id(engine))
-        for attr in ("_store", "_dag", "_lifecycle", "_assertions", "_entities", "_query_views"):
+        for attr in ("_store", "_dag", "_lifecycle", "_query_views"):
             helper = engine.__dict__.get(attr)
             if helper is not None and getattr(helper, "_conn", None) is not None:
                 opened.append(f"{type(engine).__name__}.{attr}")
@@ -2479,34 +2479,17 @@ def _unload_with_queued_embedding(env, enabled, clone):
     ],
 )
 def test_r13_item1_surviving_and_drain_built_clones_schedule_background_work(diff_trees, monkeypatch, mode):
-    """After reload, surviving and drain-built clones schedule embeddings, rollups, leaf prep, and assertions."""
+    """After reload, surviving and drain-built clones schedule embeddings, rollups, and leaf prep."""
     import json as _json
 
     def scenario(env: _Env):
         _enable_local_embeddings(env)
         env.monkeypatch.setenv("LCM_TEMPORAL_ROLLUPS_ENABLED", "1")
-        env.monkeypatch.setenv("LCM_ASSERTIONS_ENABLED", "1")
-        env.monkeypatch.setenv("LCM_ASSERTION_EXTRACTION_ENABLED", "1")
         env.monkeypatch.setenv("LCM_BACKGROUND_LEAF_PREP_ENABLED", "1")
         env.monkeypatch.setenv("LCM_SHUTDOWN_COMPACTION_WAIT_S", "2.0")
 
         sched_mod = importlib.import_module(env.pkg.__name__ + ".maintenance_scheduler")
         lp_mod = importlib.import_module(env.pkg.__name__ + ".leaf_prep")
-        eng_mod = importlib.import_module(env.pkg.__name__ + ".engine")
-        env.monkeypatch.setattr(
-            eng_mod,
-            "ModelAssertionExtractor",
-            lambda _writer, **_k: type(
-                "_FakeExt",
-                (),
-                {
-                    "call_count": 1,
-                    "total_input_tokens": 1,
-                    "total_output_tokens": 1,
-                    "__call__": lambda self, _snap: SimpleNamespace(assertions=(), relations=()),
-                },
-            )(),
-        )
 
         proto1, ctx1 = env.register()
         if mode.startswith("surviving-"):
@@ -2633,12 +2616,6 @@ def test_r13_item1_surviving_and_drain_built_clones_schedule_background_work(dif
         env.monkeypatch.setattr(lp_mod._LEAF_PREP, "enqueue", orig_lp_enqueue)
         assert leaf_enqueued == 1
 
-        # 4. Pre-compaction assertion extraction schedules and finishes cleanly.
-        with clone._storage_lease() if hasattr(clone, "_storage_lease") else nullcontext():
-            assert_started = clone._schedule_pre_compaction_assertions(deepcopy(msgs[:2]))
-        assert assert_started is True
-        assert clone._assertion_extraction_idle.wait(5.0)
-
         env.unload(ctx2)
         if env.is_branch:
             assert _open_engine_connections(env) == []
@@ -2649,7 +2626,6 @@ def test_r13_item1_surviving_and_drain_built_clones_schedule_background_work(dif
             "rollup_scheduled": rollup_scheduled,
             "emb_scheduled": emb_scheduled,
             "leaf_enqueued": leaf_enqueued,
-            "assert_started": assert_started,
         }
 
     _run_differential(diff_trees, monkeypatch, f"r13-item1-bg-work-{mode}", scenario, exact=True)
