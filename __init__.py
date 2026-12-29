@@ -1320,13 +1320,6 @@ def _finish_register_plugin(
                 prepare = getattr(active_engine, "_prepare_leaves_after_turn", None)
                 if callable(prepare) and not kwargs.get("interrupted"):
                     prepare(history)
-                if not kwargs.get("interrupted"):
-                    try:
-                        schedule_rollups = getattr(active_engine, "_schedule_rollups_after_turn", None)
-                        if callable(schedule_rollups):
-                            schedule_rollups()
-                    except Exception:
-                        logger.debug("LCM could not schedule rollup maintenance after turn", exc_info=True)
                 return ingested
 
             def _store_delegate_child(active_engine, **flags):

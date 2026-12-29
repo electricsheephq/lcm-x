@@ -38,6 +38,7 @@ from .compaction_policy import (
 from .config import (
     LCMConfig, _disabled_tool_names, _parse_float_env, containment_base_dir, hermes_auxiliary_compression_route,
     host_message_uid_mode, identity_anchor_enabled, ingest_ledger_mode, lcm_env_get, profile_bound, uid_recognition_enabled,
+    warn_removed_settings,
 )
 from .dag import CondensationPublicationRejected, SummaryDAG, SummaryNode
 from . import ingest_ledger, sender_capture, survival_codec
@@ -1208,6 +1209,7 @@ class LCMEngine(
                 "LCM_LARGE_OUTPUT_TRANSCRIPT_GC_ENABLED is no longer supported (removed in v0.30.0) and is ignored; "
                 "summarized tool rows are no longer rewritten"
             )
+        warn_removed_settings(self._config)
         self._hermes_home = hermes_home
         self._stable_use_lock = threading.Lock()
         self._compaction_gate = threading.Condition()
@@ -17013,28 +17015,3 @@ class LCMEngine(
     def _bound_store_unopened(self):
         """The bound store object, read without a lazy open (#2152): a failed rebind stays failed."""
         return self.__dict__.get("_store")
-
-    def _schedule_rollups_after_turn(self) -> None:
-        """Replace this session's build allowance and request a background pass."""
-        count = getattr(self._config, "rollup_builds_per_turn", 0)
-        if (
-            type(count) is not int or count <= 0
-            or not self._config.temporal_rollups_enabled
-            or not self._session_id
-            or self._bypasses_lcm_context_management()
-            or str(self._dag.db_path) == ":memory:"
-        ):
-            return
-
-        from .rollup_builder import _set_turn_allowance
-
-        scope = self._session_id
-        key = self._rollup_maintenance_key(scope)
-        threshold = int(self.threshold_tokens or 0)
-        prompt_tokens = int(self.last_prompt_tokens or 0)
-        # Zero is the fallback when the provider did not report a prompt size.
-        if threshold > 0 and prompt_tokens >= threshold:
-            _set_turn_allowance(key, 0)
-            return
-        _set_turn_allowance(key, count)
-        self._schedule_rollup_maintenance(scope)

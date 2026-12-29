@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from hermes_lcm import compaction, survival_fit
-from hermes_lcm.config import LCMConfig
+from hermes_lcm.config import ENV_FIELD_SPECS, LCMConfig
 from hermes_lcm.engine import LCMEngine
 
 from tests import test_issue_2863_host_contract as model
@@ -501,13 +501,13 @@ def test_ceiling_field_is_appended_last_for_positional_construction():
     names = [f.name for f in dataclasses.fields(LCMConfig)]
     # #3239 appended the prepared-merge switch after the earlier fields; the summary
     # fields, the two history switches and then the citation-date switch came later still.
+    removed_rollup_fields = [spec.name for spec in ENV_FIELD_SPECS if spec.removed and spec.name.startswith("rollup_")]
     assert names[-20:] == [
         "turn_start_defer_ceiling", "embedding_auto_catchup_enabled", "event_time_dates",
         "hermes_context_timeout_seconds", "background_merge_prep_enabled",
         "summary_input_stamps", "summary_coverage_line", "summary_time_zone", "summary_sender_platforms",
         "recall_exact_rerun_enabled", "rollup_paged_read_enabled", "summary_citation_dates",
-        "rollup_builds_per_turn",
-        "rollup_lookback_days",
+        *removed_rollup_fields,
         "summary_coverage_line_legacy",
         "rollup_from_first_level",
         "local_days",

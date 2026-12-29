@@ -1141,11 +1141,13 @@ def _warn_env_choice(name: str, raw: str, warnings: list[str]) -> None:
 @dataclass(frozen=True)
 class _EnvFieldSpec:
     """One scalar ``LCM_*`` environment override: which config field it sets,
-    its environment variable, and the Python type used to parse it."""
+    its environment variable, and the Python type used to parse it. ``removed``
+    names the release that took the setting out: still parsed, and ignored."""
 
     name: str
     env_key: str
     py_type: type
+    removed: str = ""
 
 
 # Single source of truth for the scalar LCM_* env overrides. ``from_env`` applies
@@ -1317,8 +1319,8 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("rollup_daily_max_tokens", "LCM_ROLLUP_DAILY_MAX_TOKENS", int),
     _EnvFieldSpec("rollup_aggregate_max_tokens", "LCM_ROLLUP_AGGREGATE_MAX_TOKENS", int),
     _EnvFieldSpec("rollup_builds_per_pass", "LCM_ROLLUP_BUILDS_PER_PASS", int),
-    _EnvFieldSpec("rollup_builds_per_turn", "LCM_ROLLUP_BUILDS_PER_TURN", int),
-    _EnvFieldSpec("rollup_lookback_days", "LCM_ROLLUP_LOOKBACK_DAYS", int),
+    _EnvFieldSpec("rollup_builds_per_turn", "LCM_ROLLUP_BUILDS_PER_TURN", int, removed="v0.36.0"),
+    _EnvFieldSpec("rollup_lookback_days", "LCM_ROLLUP_LOOKBACK_DAYS", int, removed="v0.36.0"),
     _EnvFieldSpec("rollup_maintenance_budget_ms", "LCM_ROLLUP_MAINTENANCE_BUDGET_MS", int),
     _EnvFieldSpec("background_leaf_prep_enabled", "LCM_BACKGROUND_LEAF_PREP_ENABLED", bool),
     _EnvFieldSpec("background_leaf_prep_max_calls", "LCM_BACKGROUND_LEAF_PREP_MAX_CALLS", int),
@@ -1865,8 +1867,8 @@ class LCMConfig:
     rollup_paged_read_enabled: bool = True
     # The citation-date switch came after the history switches; appended last for the same reason.
     summary_citation_dates: bool = False
-    rollup_builds_per_turn: int = 0
-    rollup_lookback_days: int = 90
+    rollup_builds_per_turn: int = 0  # Removed in v0.36.0; read and ignored.
+    rollup_lookback_days: int = 90  # Removed in v0.36.0; read and ignored.
     summary_coverage_line_legacy: bool = False  # Appended for positional compatibility.
     rollup_from_first_level: bool | None = None  # None: on only for a store whose rollup tables this release made
     local_days: bool | None = None  # None: the days of the store's own zone, where it keeps one
@@ -2066,6 +2068,18 @@ class LCMConfig:
             _record("recall_min_sessions", "default", "invalid recall_min_sessions ignored; expected int")
         else:
             _record("recall_min_sessions", floor_source)
+
+        for spec in ENV_FIELD_SPECS:  # A removed setting that config.yaml could hold is still read from there.
+            if not spec.removed or spec.name not in _SUPPORTED_LCM_CONFIG_YAML_KEYS:
+                continue
+            value, source = getattr(c, spec.name), "default"
+            if isinstance(prefix_yaml, dict) and type(prefix_yaml.get(spec.name)) is spec.py_type:
+                value, source = prefix_yaml[spec.name], f"config_yaml:lcm.{spec.name}"
+            if env.get(spec.env_key, "").strip():
+                value, source = _PARSER_BY_TYPE[spec.py_type](spec.env_key, value), f"env:{spec.env_key}"
+            setattr(c, spec.name, value)
+            if source != "default" or spec.py_type is int:  # The numbers always had an entry in the status.
+                _record(spec.name, source)
 
         c.ignored_config_yaml_lcm_keys = _ignored_lcm_config_yaml_keys(cfg_yaml, env=env)
 
@@ -2366,3 +2380,15 @@ class LCMConfig:
         c.config_sources = config_sources
         c.config_source_warnings = config_source_warnings
         return c
+
+
+_REMOVED_SETTINGS_WARNED: set[str] = set()
+
+
+def warn_removed_settings(config: LCMConfig) -> None:
+    """One log line per process for each removed setting that is not at its default; the value is ignored."""
+    for spec in ENV_FIELD_SPECS:
+        default = getattr(LCMConfig, spec.name, None)
+        if spec.removed and spec.env_key not in _REMOVED_SETTINGS_WARNED and getattr(config, spec.name, default) != default:
+            _REMOVED_SETTINGS_WARNED.add(spec.env_key)
+            logger.warning("%s was removed in %s and has no effect", spec.env_key, spec.removed)
