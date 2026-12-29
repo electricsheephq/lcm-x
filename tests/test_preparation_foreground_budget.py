@@ -36,18 +36,22 @@ def _check(engine, before, view, result):
 
 @pytest.mark.parametrize("system", [True, False])
 @pytest.mark.parametrize("seconds", [37, 25])
-def test_empty_preparation_keeps_ordinary_admission(make_engine, monkeypatch, install_provider, system, seconds):
+def test_only_both_preparations_limit_a_fitting_pass_to_one_leaf(
+        make_engine, monkeypatch, install_provider, system, seconds):
     view = _view(8, with_tools=True)[0 if system else 1:]
     calls = []
-    for settings in ({}, PREP):
-        engine, _ = _case(make_engine, monkeypatch, "depth" if settings else None, view=view, **settings)
+    for leaf, merge in [(False, False), (True, False), (False, True), (True, True)]:
+        engine, _ = _case(make_engine, monkeypatch, "depth" if leaf and merge else None, view=view,
+                          background_leaf_prep_enabled=leaf, background_merge_prep_enabled=merge)
         before = _stored_row_hashes(engine)
         provider = install_provider(engine, *((seconds, SUMMARY),) * 8)
         result = _compress(engine, view)
         _check(engine, before, view, result)
         assert _leaves(engine)
         calls.append((provider.calls, _sweep(engine)["stop_reason"]))
-    assert calls[1] == calls[0]
+    assert calls[0] == calls[1] == calls[2]
+    assert len(calls[0][0]) == (2 if seconds == 25 else 1)
+    assert calls[3][0] == calls[0][0][:1]
 
 
 @pytest.mark.parametrize("system", [True, False])
@@ -227,13 +231,16 @@ def test_refused_larger_try_cuts_and_clips_at_the_ordinary_limit(make_engine, cl
 
 @pytest.mark.parametrize("system", [True, False])
 # After one promotion the pass must go on. After three it could already stop.
-@pytest.mark.parametrize(("index", "restart"), [(1, False), (3, False), (3, True)])
+@pytest.mark.parametrize(("index", "restart"), [(1, False), (3, False), (3, True), (2, True)])
 def test_refused_piece_rejoins_the_ready_chain_after_one_ordinary_call(
         tmp_path, monkeypatch, clock, provider, system, index, restart):
     settings = dict(window=800_000, **PREP, depth_target_ratio=.60, leaf_chunk_tokens=40_000,
-                    proactive_recall_enabled=False, background_leaf_prep_max_calls=6)
+                    proactive_recall_enabled=False, background_leaf_prep_max_calls=9 if index == 2 else 6)
     engine = _engine(tmp_path, **settings)
     try:
+        if index == 2:
+            # At this pace a 24k foreground call leaves less than the usual 4k minimum.
+            engine._estimates_of_this_route().leaf_seconds_per_token[engine._primary_summary_route()] = [96 / 26_000]
         view = _view(395)[0 if system else 1:]
         _turn_end(engine, view, tokens_now=710_000)
         chain = leaf_prep.ready_chain(engine._store.db_path, "conv", _frontier(engine))
@@ -259,6 +266,9 @@ def test_refused_piece_rejoins_the_ready_chain_after_one_ordinary_call(
         _check(engine, before, view, result)
         frontier = _frontier(engine)
         assert 23_000 < count_messages_tokens(view[start:list(before).index(frontier) + 1]) <= 24_000
+
+        if index == 2:
+            assert 0 < count_messages_tokens(view[list(before).index(frontier) + 1:list(before).index(end) + 1]) < 4000
 
         # Only the gap needs a new summary. The next compaction can promote the original pieces behind it.
         engine.note_turn_complete()
@@ -343,7 +353,17 @@ def test_hidden_leaves_do_not_spend_the_visible_leaf(make_engine, clock, provide
 
     result = _compress(engine, view)
 
-    assert len(provider.calls) <= main_calls
+    assert len(provider.calls) <= min(3, main_calls)
+    if hidden >= 130:
+        # The old extended clock could buy a fourth call. The hard bound leaves
+        # the list intact until the next turn, which resumes from the stored prefix.
+        assert len(provider.calls) == 3 and result == view
+        assert _leaves(engine) and engine.get_status()["no_progress_hold"]["reason"] == "hidden_only"
+        engine.note_turn_complete()
+        engine.note_turn_started()
+        provider.calls.clear()
+        result = _compress(engine, view)
+        assert len(provider.calls) <= 3
     assert engine._compress_host_rows_consumed > 0
     assert not engine._no_progress_hold
     assert count_messages_tokens(result) < count_messages_tokens(view)
@@ -363,3 +383,47 @@ def test_hidden_leaf_below_threshold_keeps_the_list(make_engine, clock, provider
     assert _compress(engine, view) == view
     assert len(provider.calls) == 1
     assert engine.get_status()["no_progress_hold"]["reason"] == "hidden_only"
+
+
+@pytest.mark.parametrize("system", [False, True])
+@pytest.mark.parametrize("window, turns, expected", [
+    (200_000, 110, 1), (200_000, 130, 2), (200_000, 145, 3),
+    (1_000_000, 525, 1), (1_000_000, 560, 2), (1_000_000, 575, 3),
+])
+@pytest.mark.parametrize("seconds", [1, 37])
+def test_another_leaf_only_to_keep_unsummarized_rows_visible(
+        make_engine, install_provider, system, window, turns, expected, seconds):
+    view = _view(turns)[int(not system):]
+    engine = make_engine(**PREP, leaf_chunk_tokens=40_000, depth_target_ratio=.60, temporal_rollups_enabled=False)
+    engine.context_length, engine.threshold_tokens = window, window * 3 // 4
+    engine.ingest(view)
+    before = _stored_row_hashes(engine)
+    provider = install_provider(engine, *((seconds, SUMMARY),) * 12)
+    result = _compress(engine, view)
+    assert len(provider.calls) == expected
+    assert max(deadline for _, _, deadline, _ in provider.calls) <= 120
+    _check(engine, before, view, result)
+    covered = [source for node in _leaves(engine) for source in node.source_ids]
+    assert covered == list(before)[int(system):int(system) + len(covered)]
+    # A shorter tag can occur inside another row. Check the entire unsummarized suffix in order.
+    remaining = view[int(system) + len(covered):]
+    assert all(row["role"] == shown["role"] and shown["content"].endswith(row["content"])
+               for row, shown in zip(remaining, result[-len(remaining):], strict=True))
+
+
+@pytest.mark.parametrize("system", [False, True])
+@pytest.mark.parametrize("seconds, turns, limit", [(37, 170, 3), (1, 216, 6)])
+def test_a_cut_cannot_extend_the_deadline_or_exceed_the_uncapped_sweep(
+        make_engine, install_provider, system, seconds, turns, limit):
+    # At 216 turns the same input on main needs six full-size leaves to reach 60%.
+    view = _view(turns)[int(not system):]
+    engine = make_engine(**PREP, leaf_chunk_tokens=40_000, depth_target_ratio=.60, temporal_rollups_enabled=False)
+    engine.threshold_tokens = 150_000
+    engine.ingest(view)
+    provider = install_provider(engine, *((seconds, SUMMARY),) * 12)
+    result = _compress(engine, view)
+    assert len(provider.calls) == limit
+    assert max(deadline for _, _, deadline, _ in provider.calls) <= 120
+    assert result and result[-2:] == view[-2:]
+    assert all(f"node {node.node_id})]" in str(result) for node in _leaves(engine))
+    assert engine._prep_cut

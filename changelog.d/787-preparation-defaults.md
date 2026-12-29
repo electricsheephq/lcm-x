@@ -1,4 +1,3 @@
-- Change: LCM-X prepares summaries between turns so compaction can take seconds instead of a minute.
-  This can send about two and a half times as much text to the summary model. Set
-  `LCM_BACKGROUND_LEAF_PREP_ENABLED=false` to turn it off. Preparation stays off for local or
-  unknown summary routes and one-slot models unless you explicitly turn it on (#787).
+- Changed: Long chats can pause for less time because LCM-X prepares summaries between turns
+  on hosted models with spare capacity. This can send more text to the summary model.
+  Set `LCM_BACKGROUND_LEAF_PREP_ENABLED=false` and restart Hermes to turn it off (#787, #4026).

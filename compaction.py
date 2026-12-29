@@ -280,6 +280,7 @@ class _CompressionState:
     started_oversized: bool = False
     depth_target_tokens: int = 0
     prepared_depth_only: bool = False
+    uncapped_leaf_savings: int = 0
     depth_load_addend: int = 0
     depth_token_scale: float = 1.0
     stub_first_fallback: Callable[[], Optional[List[Dict[str, Any]]]] | None = None
@@ -4311,13 +4312,9 @@ class CompactionMixin:
                 or budget.catchup_ended):
             return
         if state.prepared_depth_only:
-            # A hidden prefix advances the store but leaves the prompt unchanged (#904). Allow the
-            # usual catch-up only between that first publication and the first visible saving.
-            if self._compress_host_rows_consumed:
-                budget.end_catchup()
-                return
-            if not self._compress_hidden_rows_consumed:
-                return
+            # Even a cut that would hide raw rows cannot extend the hard deadline.
+            budget.end_catchup()
+            return
         strike = self._hung_summary_strike
         if strike is not None and strike[0] == self._hold_conversation_key():
             budget.end_catchup()
@@ -4668,8 +4665,47 @@ class CompactionMixin:
             )
         return "next", None
 
+    def _cut_would_hide_raw_rows(self, state: _CompressionState) -> bool:
+        """Only an at-risk cut can remove unsummarized turns. Mere exit headroom cannot (#738)."""
+        messages, observed = state.host_messages, state.observed_prompt_tokens
+        ceiling = self._survival_fit_budget(messages, observed)
+        if ceiling is None:
+            return False
+        trial = self._assemble_committed_compaction_context(
+            state.working_messages, state.anchor_source_messages, state.recovery_assembly_cap, persist=False,
+        )
+        size = self._survival_measure(trial)
+        if size <= ceiling:
+            return False
+        # The exit first tries whole turns down to the headroom line, then a plain window fit.
+        cap = int(self.threshold_tokens * _RECOVERY_THRESHOLD_SHARE)
+        budget = self._survival_fit_budget(messages, observed, request_cap=cap)
+        carrier = getattr(self, "_survival_cut_carrier", None)
+        read = getattr(self, "_survival_view_read", None)
+        try:
+            plan, _ = self._plan_survival_fit(
+                messages, trial, observed, size, budget, "compressed", exit_fit=True, request_cap=cap, log_skip=False,
+            )
+            if plan is None:
+                plan, _ = self._plan_survival_fit(
+                    messages, trial, observed, size, ceiling, "compressed", exit_fit=False, log_skip=False,
+                )
+            return bool(plan and set(plan.ids) - self._store_complete_node_covered(plan.ids))
+        finally:
+            self._survival_cut_carrier, self._survival_view_read = carrier, read
+
     def _admit_foreground_leaf_call(self, state: _CompressionState, leaf_passes: int) -> bool:
         if state.budget.progress:
+            if state.prepared_depth_only and leaf_passes > state.promoted_leaves + state.cover_notes_written:
+                # A hidden prefix still owes the first visible leaf (#904). After that, only a cut
+                # through unsummarized rows justifies another call, even on a fast route.
+                if self._compress_host_rows_consumed:
+                    if (self._depth_target_reached(state, state.estimated_active_tokens - state.uncapped_leaf_savings)
+                            or not self._cut_would_hide_raw_rows(state)):
+                        state.sweep_stop_reason = "soft_target_reached"
+                        return False
+                if (state.budget.soft, state.budget.hard) == (60.0, 120.0):
+                    state.budget.first_leaf_owed = True
             if leaf_passes == 0 and not self._config.extraction_enabled:
                 # #2955: only a leaf takes messages out of the prompt. After merges alone the next turn would compact
                 # again, so the soft target does not stop the first leaf; the hard bound does. An extraction call
@@ -6069,7 +6105,13 @@ class CompactionMixin:
         for row in leaf.source_lookup_chunk:
             remainder = self._generated_context_carrier_remainder(row)
             credited_rows.append(row if remainder is None else {**row, "content": remainder})
-        freed = count_messages_tokens(credited_rows) - leaf.summary_tokens
+        credited = count_messages_tokens(credited_rows)
+        freed = credited - leaf.summary_tokens
+        if state.prepared_depth_only and leaf.ordinary_budget and leaf.prepared is None and credited:
+            # The 24k cap must not buy more calls than the same sweep with full-sized chunks.
+            # Credit even unused room, so the comparison can stop early at a group boundary.
+            full = self._working_leaf_chunk_tokens(state.estimated_active_tokens)
+            state.uncapped_leaf_savings += round(max(0, full - credited) * state.depth_token_scale)
         if leaf.prepared is not None:  # #787: a promoted pass spends no summariser pass
             leaf_prep.promoted(str(self._store.db_path), self._conversation_id, leaf.prepared)
             state.promoted_leaves, state.max_leaf_passes = state.promoted_leaves + 1, state.max_leaf_passes + 1

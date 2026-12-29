@@ -1556,10 +1556,11 @@ class _LeafPrep:
                 used += measure(end)
                 over += preview_size(end)
                 full = over > 0 and used + over > min(chunk_tokens, config.leaf_chunk_tokens)
+                # Even a short gap is worth closing when it unlocks the saved pieces behind it.
+                if rows[end]["store_id"] == resume and used <= limit and boundary(end + 1):
+                    return end + 1
                 if least <= used <= limit and not (full and good > position) and boundary(end + 1):
                     good = end + 1
-                    if rows[end]["store_id"] == resume:
-                        return good
                 if full and good > position:
                     return good
                 sums.append(used)

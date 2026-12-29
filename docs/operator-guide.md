@@ -749,8 +749,8 @@ Useful environment variables:
 | `LCM_LARGE_OUTPUT_ACTIVE_REPLAY_STUBBING_ENABLED` | `true` | Replace token-heavy textual tool results with recoverable externalized refs in active replay; current-turn ingest is immediate and historical assembly respects the protected fresh tail; requires large-output externalization |
 | `LCM_LARGE_OUTPUT_ACTIVE_REPLAY_STUB_THRESHOLD_TOKENS` | `10000` | First-sight threshold: a new tool result over this many tokens is stubbed at ingest |
 | `LCM_LARGE_OUTPUT_ACTIVE_REPLAY_STUB_AGED_THRESHOLD_TOKENS` | `2000` | Aged tier: at a compaction, a tool result outside the fresh tail is stubbed from this many tokens (`0` = the first-sight threshold; never above it) |
-| `LCM_STUB_FIRST_EXIT_TARGET_RATIO` | `0` | Lowers the stub-first exit's target (#671) to min(built-in, int(ratio x threshold)); `0` keeps the built-in min(threshold - `LCM_LEAF_CHUNK_TOKENS`, 0.95 x threshold); `>= 0` and `<= 1`, else the built-in target with a config warning |
-| `LCM_DEPTH_TARGET_RATIO` | `0.60` | Whole-prompt target as a share of the model window for automatic threshold sweeps. Defaults to `0` without preparation. Env only, off at `0`, and active only below the compaction trigger. While active (with the foreground settings at their defaults), it also enables a bounded catch-up: once the pass has stored progress, it may keep admitting summary calls up to about 210 s from `compress()` entry, minus the finalization reserve (at least 20 s); an enabled Hermes idle limit caps that window, and turns catch-up off when it leaves less than the 120 s hard bound; forced, overflow and recovery passes are not lengthened. Known issue with a target set: a pass can make more leaf calls, so each pass has more chances to meet [#2869](https://github.com/electricsheephq/lcm-x/issues/2869) (see the v0.31.0 release notes). |
+| `LCM_STUB_FIRST_EXIT_TARGET_RATIO` | `0` | Lowers the stub-first exit's target (#671) to min(built-in, int(ratio x threshold)); `0` keeps the built-in min(threshold - min(`LCM_LEAF_CHUNK_TOKENS`, 24,000), 0.95 x threshold); `>= 0` and `<= 1`, else the built-in target with a config warning |
+| `LCM_DEPTH_TARGET_RATIO` | `0.60` | Whole-prompt target as a share of the model window for automatic threshold sweeps. Defaults to `0` without preparation. Env only, off at `0`, and active only below the compaction trigger. With both background preparations on, the sweep uses ready summaries toward the target without extending the foreground budget. Otherwise, with the foreground settings at their defaults, an active target enables bounded catch-up: once the pass has stored progress, it may keep admitting summary calls up to about 210 s from `compress()` entry, minus the finalization reserve (at least 20 s); an enabled Hermes idle limit caps that window, and turns catch-up off when it leaves less than the 120 s hard bound; forced, overflow and recovery passes are not lengthened. Known issue with catch-up: a pass can make more leaf calls, so each pass has more chances to meet [#2869](https://github.com/electricsheephq/lcm-x/issues/2869) (see the v0.31.0 release notes). |
 | `LCM_LARGE_OUTPUT_TRANSCRIPT_GC_ENABLED` | `false` | Removed in v0.30.0; parsed and ignored (#1246). Setting it true logs one warning per process; summarized tool rows are no longer rewritten |
 | `LCM_CRITICAL_BUDGET_PRESSURE_RATIO` | `0.0` | Disabled at `0.0`; when set, permits critical-pressure bypasses for bounded deferred catch-up only |
 | `LCM_SURVIVAL_FIT` | `true` | When compaction cannot bring the returned list under the model window (a publication failure, a sweep deadline, a lock), drop the oldest whole user turns from live context until it fits; an oversized newest turn gets a bounded projection. After the provider has rejected a request, finished tool steps of the newest turn can leave it too, oldest first. They also leave from the second compaction of one turn on that stored no summary while the request is over the threshold, because Hermes allows a turn three compactions and can close the chat after that (#3448). Nothing is deleted: the rows stay stored and reachable with `lcm_grep` / `lcm_load_session`. Logs `LCM survival fit applied`, warns the user once, and `/lcm doctor` reports `survival_fit` |
@@ -1847,10 +1847,9 @@ starts compaction at `750000` prompt tokens, so pick a row above, or set
 `LCM_MODEL_THRESHOLDS` / `LCM_ABSOLUTE_THRESHOLD_TOKENS`, if that is later than
 you want.
 
-LCM-X prepares summaries and merges between turns. When they are ready, compaction
-can take seconds instead of a minute. If they are missing or no longer fit, the
-chat can still wait for a summary. Expect about two and a half times as much text
-to go to the summary model, including work a short chat may never use.
+By default, LCM-X prepares summaries and merges between turns on known hosted
+routes. Ready summaries shorten the wait when a long chat fills up. This sends
+more text to the summary model, including work a short chat may never use.
 Set `LCM_BACKGROUND_LEAF_PREP_ENABLED=false` and restart Hermes to turn both steps off.
 
 Preparation stays off when Hermes allows only one compression request at a time,
@@ -1861,6 +1860,14 @@ separate model server or spare capacity, set `LCM_BACKGROUND_LEAF_PREP_ENABLED=t
 to opt in. With preparation off, the usual leaf size stays at 24,000 tokens and
 the depth target stays off. Explicit settings still win.
 
+With both steps on, the worker aims for 40,000 tokens per piece and reduces
+that size for slower or smaller models. Automatic compaction uses ready pieces
+toward 60% of the window. An ordinary foreground leaf takes up to 24,000 tokens.
+After one visible leaf, another call is allowed only if the final cut would
+hide messages that have no summary. This can take the pass past the 60-second
+soft target. The 120-second hard limit still applies, so some messages may
+stay in storage outside the prompt until a later turn.
+
 What the main knobs do:
 
 - `LCM_CONTEXT_THRESHOLD` decides when compaction starts. Lower values build the
@@ -1868,7 +1875,7 @@ What the main knobs do:
 - `LCM_FRESH_TAIL_COUNT` protects recent messages from compaction. Raise it if
   your agent often needs the last few tool calls or planning turns verbatim.
 - `LCM_LEAF_CHUNK_TOKENS` is the raw-backlog floor before a leaf compaction pass
-  starts. With the default `LCM_DYNAMIC_LEAF_CHUNK_ENABLED=false`, one leaf takes
+  starts. Outside a full sweep, with `LCM_DYNAMIC_LEAF_CHUNK_ENABLED=false`, one leaf takes
   the oldest non-tail raw backlog up to max(`LCM_LEAF_CHUNK_TOKENS`,
   `LCM_DYNAMIC_LEAF_CHUNK_MAX`), capped at 40% of a known window (see below).
   When old messages are still stored but no longer shown in the chat, a recovery
@@ -2046,7 +2053,7 @@ after the first short answer, `Last real prompt` is about the size of Hermes' ow
 the next answer, a negative `Headroom to trigger` means that the prompt is still above the 75%.
 
 **If summaries take too long.** A compaction stops a summary call after at most 115 seconds. A summary can read
-about 40,000 tokens with preparation or 24,000 without it and aims at 2,000. If the next question queues
+about 40,000 tokens in the background or 24,000 for an ordinary foreground leaf and aims at 2,000. If the next question queues
 behind a summary, turn preparation off. For a slow model, try a smaller input such as
 `LCM_LEAF_CHUNK_TOKENS=12000` before extending the timeout. Smaller inputs can mean more calls.
 A model too slow to finish even one summary leaves older messages out of the
