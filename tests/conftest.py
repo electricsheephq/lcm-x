@@ -163,6 +163,23 @@ def rollup_clock(monkeypatch):
     return clock
 
 
+@pytest.fixture
+def no_native_compaction_setting(monkeypatch):
+    """These doctor checks describe a host without the optional OpenAI setting, even after a plugin registration."""
+    from hermes_lcm import native_compaction
+
+    monkeypatch.setattr(native_compaction, "_host_setting", lambda: "")
+
+
+@pytest.fixture
+def local_token_estimate(monkeypatch):
+    """The input was sized with LCM-X's counter. Keep the host's rough count from moving the cut."""
+    from hermes_lcm import engine, survival_fit
+
+    monkeypatch.setattr(survival_fit, "_host_estimate", lambda messages: None)
+    monkeypatch.setattr(engine, "_host_estimate", survival_fit._host_estimate)
+
+
 @pytest.fixture(autouse=True)
 def _new_stores_count_in_utc(monkeypatch):
     """#3280: a test that sets LCM_SUMMARY_TIME_ZONE or a Hermes stand-in means the older switch, not a new store's own

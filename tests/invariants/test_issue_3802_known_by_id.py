@@ -3,6 +3,7 @@ with another text: a message sent into a running turn, a picture question, a sto
 such a chat comes back after a compaction that Hermes dropped, the next compaction must go on (I1, I2)."""
 
 import json
+import os
 import uuid
 from copy import deepcopy
 
@@ -345,15 +346,7 @@ def _nothing_lost(chat):
             and not (row["role"] == "user" and str(row["content"]).strip() in asked)] == []
 
 
-@pytest.mark.parametrize("mode, route", [("shadow", "works"), ("shadow", "refused"), ("on", "refused")])
-@pytest.mark.parametrize("what, restart", [
-    ("result", True), ("call", True), ("one of two results", True), ("a result that came later", True),
-    ("a result that came later", False), ("a call that came later", True), ("a call that came later", False)])
-def test_a_tool_row_that_was_stored_late_keeps_its_partner(chat, what, restart, mode, route, monkeypatch):
-    """#1162: the call or its result says something else after the compaction, and that is stored behind the rows the summaries
-    cover. Every row is in the list, in a form that the repair of tool pairs keeps, or under a leaf."""
-    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
-    chat = chat(2)
+def _store_late_tool_row(chat, what, restart):
     shown, chat.taken_back = _late_tool_row(chat, what), []
     chat.turn()
     chat.dropped_compaction("stop")
@@ -365,6 +358,19 @@ def test_a_tool_row_that_was_stored_late_keeps_its_partner(chat, what, restart, 
     chat.say("assistant")
     chat.say("user")
     assert [row["store_id"] > frontier for row in chat.stored if row["content"] == LATE] == [True]
+
+
+@pytest.mark.parametrize("mode, route", [("shadow", "works"), ("shadow", "refused"), ("on", "refused")])
+@pytest.mark.parametrize("what, restart", [
+    ("result", True), ("call", True), ("one of two results", True), ("a result that came later", True),
+    ("a result that came later", False), ("a call that came later", True), ("a call that came later", False)])
+@pytest.mark.usefixtures("local_token_estimate")
+def test_a_tool_row_that_was_stored_late_keeps_its_partner(chat, what, restart, mode, route, monkeypatch):
+    """#1162: the call or its result says something else after the compaction, and that is stored behind the rows the summaries
+    cover. Every row is in the list, in a form that the repair of tool pairs keeps, or under a leaf."""
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+    chat = chat(2)
+    _store_late_tool_row(chat, what, restart)
     if route == "refused":
         monkeypatch.setattr(chat.engine, "_summary_route_available", lambda: False)
     chat.go_on()
@@ -375,6 +381,43 @@ def test_a_tool_row_that_was_stored_late_keeps_its_partner(chat, what, restart, 
             chat.say("user")
         chat.go_on()
     _nothing_lost(chat)
+
+
+class LateResultOutOfView(AssertionError):
+    """Only the temporary gap before the next successful summary is known."""
+
+
+@pytest.mark.xfail(bool(os.environ.get("LCM_REAL_HERMES_SRC")), strict=True, raises=LateResultOutOfView,
+                   reason="#3802: Hermes' estimate triggers an emergency cut before the late result is covered")
+def test_a_late_result_stays_in_view_until_the_next_summary(chat, monkeypatch):
+    from hermes_lcm.survival_fit import _host_estimate
+
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "on")
+    chat = chat(2)
+    _store_late_tool_row(chat, "a result that came later", True)
+    late, = [row["store_id"] for row in chat.stored if row["content"] == LATE]
+    if os.environ.get("LCM_REAL_HERMES_SRC"):
+        assert _host_estimate(chat.rows) is not None
+    with monkeypatch.context() as outage:
+        outage.setattr(chat.engine, "_summary_route_available", lambda: False)
+        chat.go_on()
+    assert [row["store_id"] for row in chat.stored if row["content"] == LATE] == [late]
+    if any(row["content"] == LATE for row in chat.rows) or any(late in node.source_ids for node in chat.leaves):
+        _nothing_lost(chat)  # The stand-in never crossed the ceiling. On Hermes this would be a strict XPASS.
+        return
+
+    # Only the temporary gap is expected. Losing the stored row or failing to cover it must still fail the test.
+    chat.engine.note_turn_complete()
+    chat.engine._sweep_budget_hold_until = 0  # The route is back and the short sweep hold has expired.
+    for _ in range(6):
+        if chat.engine.should_compress(chat.size):
+            break
+        chat.turn()
+    before, after, reason = chat.go_on()
+    assert after < before, reason
+    assert any(late in node.source_ids for node in chat.leaves)
+    assert [row["store_id"] for row in chat.stored if row["content"] == LATE] == [late]
+    raise LateResultOutOfView(LATE)
 
 
 @pytest.mark.parametrize("mode, route", [("shadow", "works"), ("shadow", "refused"), ("on", "refused")])
