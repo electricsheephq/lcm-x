@@ -181,7 +181,7 @@ def _recent_window_rollups(store, window, scope):
     return (rollups, None) if rollups else ([], "rollups_unavailable")
 
 
-def _recent_conversation_scope_session_ids(engine: "LCMEngine") -> list[str]:
+def _recent_conversation_scope_session_ids(engine: "LCMEngine", deadline: float = float("inf")) -> list[str]:
     """Session ids that make up the current conversation family for fallback.
 
     Rotation reassigns retained higher-depth/carry-forward summaries into the
@@ -196,9 +196,9 @@ def _recent_conversation_scope_session_ids(engine: "LCMEngine") -> list[str]:
         ids.append(current)
     lifecycle = getattr(engine, "_lifecycle", None)
     conversation_id = getattr(engine, "current_conversation_id", None)
-    if lifecycle is not None and conversation_id:
+    if lifecycle is not None and conversation_id and monotonic() < deadline:
         try:
-            deadline = monotonic() + _READ_SECONDS
+            deadline = min(deadline, monotonic() + _READ_SECONDS)
             state = lifecycle.get_by_conversation(conversation_id)
             others = _recent_other_sessions(engine, lifecycle, conversation_id, state, deadline) if state else ()
         except Exception:  # pragma: no cover - defensive read-only degradation
@@ -395,6 +395,10 @@ def _recent_rollup_sections(rollups: list[dict[str, Any]]) -> list[dict[str, Any
 
 
 def _bounded_recent_json(response: dict[str, Any], sections: list[dict[str, Any]]) -> str:
+    if response.get("fallback_reason") == _OMITTED:
+        response["coverage"] = "incomplete"
+        for section in sections:
+            section["coverage_proof"] = "uncertain"
     response["sections"] = []
     response["total_sections"] = len(sections)
     response["returned_sections"] = 0
@@ -1149,7 +1153,7 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                 family_errors = [err for err in (rollup_family_error, leaf_family_error) if err is not None]
                 if rollups is None or any(not _missing_recent_schema(err) for err in family_errors):
                     return legacy_bytes
-                family_known = not family_errors
+                family_known = not family_errors and not store.omitted
                 legacy = json.loads(legacy_bytes)
                 legacy_sections = legacy["sections"]
                 queries = _RecentDayQueries(conn, deadline)
@@ -1166,7 +1170,7 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                             if start == end:
                                 # A date the zone skipped is empty without a query.
                                 day = _DayRead(start, end, DaySources((), frozenset()),
-                                               DayCoverage(frozenset(), (), "exact"))
+                                               DayCoverage(frozenset(), (), "uncertain" if store.omitted else "exact"))
                             else:
                                 day = _probe_recent_day(
                                     queries, family, max(window.start, start), min(now, end),

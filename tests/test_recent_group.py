@@ -3,6 +3,7 @@
 import json
 import sqlite3
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pytest
 
@@ -432,3 +433,83 @@ def test_recent_scope_budget(history, monkeypatch, tool, late):
     finally:
         conn.set_trace_callback(None)
     assert "error" not in json.loads(answer) and decisions == [None if late else "a"]
+
+
+@pytest.mark.parametrize("period", ["yesterday", "7d", "today"])
+def test_omitted_session_leaves_every_day_uncertain(history, period):
+    # Yesterday's group messages share a session with an older terminal conversation.
+    engine = history(first=LOCAL)
+    answer = tools.lcm_recent({"period": period}, engine=engine)
+    result = json.loads(answer)
+    assert answer.count(NOTE) == 1 and "second overview" not in answer
+    assert result.get("empty_ranges") == []
+    assert result["coverage"] == "incomplete"
+    if period != "today":
+        assert result["unknown_ranges"] == [{
+            "start": (NOON.date() - timedelta(days=5 if period == "7d" else 0)).isoformat(),
+            "end": NOON.date().isoformat(), "days": 6 if period == "7d" else 1, "reason": "uncertain",
+        }]
+    if period != "yesterday":
+        section, = result["sections"]
+        assert section["uncovered"]["store_ids"] == [engine._store.get_session_messages("now")[0]["store_id"]]
+        assert section["coverage_proof"] == "uncertain" and "count" not in section["uncovered"]
+
+
+def test_ordinary_group_keeps_verified_empty_days(history):
+    result = json.loads(tools.lcm_recent({"period": "7d"}, engine=history()))
+    empty = (NOON.date() - timedelta(days=1)).isoformat()
+    assert any(span["start"] <= empty <= span["end"] for span in result["empty_ranges"])
+
+
+def test_legacy_answer_marks_omitted_session_incomplete(history, monkeypatch):
+    engine = history(first=LOCAL)
+    row, = engine._store.get_session_messages("now")
+    engine._dag.add_node(SummaryNode(
+        session_id="now", summary="current overview", source_ids=[row["store_id"]], source_type="messages",
+        depth=0, token_count=4, source_token_count=9, created_at=row["timestamp"],
+        earliest_at=row["timestamp"], latest_at=row["timestamp"],
+    ))
+
+    def fail(*args):
+        raise sqlite3.OperationalError("day read failed")
+
+    monkeypatch.setattr(recent, "_probe_recent_day", fail)
+    result = json.loads(tools.lcm_recent({"period": "today"}, engine=engine))
+    assert result["fallback_reason"] == NOTE and result["sections"][0]["content"] == "current overview"
+    assert result.get("coverage") == "incomplete"
+    assert result["sections"][0]["coverage_proof"] == "uncertain"
+
+
+@pytest.mark.parametrize("tool", [tools.lcm_grep, tools.lcm_recall])
+@pytest.mark.parametrize("spent", [0.875, 1.0], ids=["nearly_spent", "spent"])
+def test_scope_check_shares_search_deadline(history, monkeypatch, tool, spent):
+    engine = history()
+    engine._config.embedding_query_timeout_s = engine._config.recall_query_timeout_s = 1.0
+    start = tools.time.monotonic()
+    clock, checks = [start], []
+    monkeypatch.setattr(tools, "time", SimpleNamespace(monotonic=lambda: clock[0], time=tools.time.time))
+    monkeypatch.setattr(recent, "monotonic", lambda: clock[0])
+    scope, seen = recent._recent_conversation_scope_session_ids, []
+
+    def after_search(*args, **kwargs):
+        clock[0] = start + spent
+        seen.append(scope(*args, **kwargs))
+        return seen[-1]
+
+    def tick(sql):
+        if "WITH RECURSIVE history" in sql:
+            checks.append(clock[0])
+            clock[0] = start + 1.0
+
+    monkeypatch.setattr(recent, "_recent_conversation_scope_session_ids", after_search)
+    conn = engine._lifecycle.connection
+    conn.set_trace_callback(tick)
+    try:
+        answer = tool({"query": "second", "session_scope": "all", "content_scope": "history"}, engine=engine,
+                      live_messages=[{"role": "user", "content": "second question"}])
+    finally:
+        conn.set_trace_callback(None)
+    hits = json.loads(answer)["results" if tool is tools.lcm_grep else "hits"]
+    assert any(hit.get("session_id") == "a" for hit in hits)
+    assert seen == [["now"]]
+    assert checks == ([start + spent] if spent < 1.0 else [])

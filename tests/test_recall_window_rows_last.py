@@ -132,7 +132,8 @@ def test_window_messages_found_by_meaning_make_room_for_older_ones(recall_engine
 
 
 def test_a_window_message_stored_before_a_rotation_goes_last_too(recall_engine, monkeypatch):  # noqa: F811
-    monkeypatch.setattr(tools._recent, "_recent_conversation_scope_session_ids", lambda engine: {CURRENT, "before"})
+    monkeypatch.setattr(tools._recent, "_recent_conversation_scope_session_ids",
+                        lambda engine, deadline: {CURRENT, "before"})
     kept = recall_engine._store.append("before", {"role": "user", "content": "kiln, said before the rotation"})
     old = recall_engine._store.append("older", {"role": "user", "content": "kiln, said in an older chat"})
     live = [{"role": "user", "content": "kiln, said before the rotation"}]
