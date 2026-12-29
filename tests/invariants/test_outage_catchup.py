@@ -1,7 +1,10 @@
 """#4025: an emergency cut leaves a stored prefix that a background leaf can cover (I2, I14)."""
 
 import json
+import subprocess
+import sys
 import threading
+import time
 from copy import deepcopy
 
 import pytest
@@ -23,15 +26,19 @@ from tests.test_issue_581_582_store_complete_survival import _conflicted, _rows
 _isolated, provider = prep_cases._isolated, prep_cases.provider
 
 
-def _cut(engine, system=True):
-    history = _view(72)[0 if system else 1:]
+def _emergency_fit(engine, history):
     engine.ingest(history)
     publish = engine._lifecycle.stage_compaction_publication
     _conflicted(engine)
     try:
-        fitted = engine.compress(history, current_tokens=engine._survival_measure(history))
+        return engine.compress(history, current_tokens=engine._survival_measure(history))
     finally:
         engine._lifecycle.stage_compaction_publication = publish
+
+
+def _cut(engine, system=True):
+    history = _view(72)[0 if system else 1:]
+    fitted = _emergency_fit(engine, history)
     assert fitted and fitted[-2:] == history[-2:] and len(fitted) < len(history)
     hidden = [row["store_id"] for row in _rows(engine) if row["role"] != "system"
               and row["content"] not in {m["content"] for m in fitted}]
@@ -162,5 +169,133 @@ def test_new_after_publication_preserves_rows_and_respects_reset_retention(tmp_p
         assert [r["content"] for r in _rows(engine)] == [m["content"] for m in new]
         assert engine._store.get_session_messages("S", limit=100_000) == stored
         assert not _leaf_sources(engine)  # /new keeps depth two and above by default
+    finally:
+        engine.shutdown()
+
+
+def _prepare(engine, view, tokens=49000):
+    engine.last_prompt_tokens = tokens
+    engine._prepare_leaves_after_turn(view)
+    assert leaf_prep._LEAF_PREP.wait_idle(10)
+
+
+def _hidden(engine, history, count):
+    engine.ingest(history)
+    ids = [row["store_id"] for row in _rows(engine)]
+    assert len(ids) == len(history)
+    # Pin the cut between specific rows, with the same empty copy proof a plain compaction leaves.
+    engine._store_complete_copy_exclusion_proofs = {}
+    engine._prep_cut = engine._emission_binding(), ids[count - 1]
+    return ids[:count], history[count:]
+
+
+@pytest.mark.parametrize("next_role", ["user", "assistant"])
+def test_three_turns_pay_only_for_the_complete_prefix(tmp_path, provider, next_role):
+    engine = _engine(tmp_path, leaf_chunk_tokens=6000 if next_role == "user" else 2000)
+    try:
+        history = _view(12)[1:]
+        if next_role == "user":
+            history.insert(3, {"role": "user", "content": "Another question"})
+        hidden, view = _hidden(engine, history, 3)
+        for turn in range(3):
+            view = [*view, {"role": "user", "content": f"more {turn}"}, {"role": "assistant", "content": f"ok {turn}"}]
+            engine.ingest(history[:3] + view)
+            _prepare(engine, view)
+        assert len(provider.calls) == 1
+        assert _leaf_sources(engine) == [hidden[:2]]
+    finally:
+        engine.shutdown()
+
+
+def test_joined_question_keeps_both_sender_sources(tmp_path, provider):
+    engine = _engine(tmp_path, summary_input_stamps=True, summary_prompt_version=5)
+    try:
+        history = _view(12)[1:]
+        history.insert(1, {"role": "user", "content": history[0]["content"] + "\n\nOne more detail"})
+        hidden, view = _hidden(engine, history, 3)
+        with engine._store.connection as conn:
+            conn.execute("UPDATE messages SET sender_source='gateway_principal', sender_id='local:synthetic' "
+                         "WHERE store_id=?", (hidden[0],))
+        _prepare(engine, view)
+        assert _leaf_sources(engine) == [hidden]
+    finally:
+        engine.shutdown()
+
+
+def test_busy_writer_yields_to_turn_and_reuses_leaf(tmp_path, provider, caplog):
+    engine = _engine(tmp_path)
+    try:
+        hidden, view = _hidden(engine, _view(12)[1:], 2)
+        conn = engine._dag.connection
+        timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+        attempt = threading.Event()
+        conn.set_trace_callback(lambda sql: attempt.set() if sql == "BEGIN IMMEDIATE" else None)
+        writer = ("import sqlite3, sys, time; db = sqlite3.connect(sys.argv[1]); "
+                  "db.execute('BEGIN IMMEDIATE'); print('locked', flush=True); time.sleep(10)")
+        with subprocess.Popen([sys.executable, "-c", writer, str(engine._store.db_path)],
+                              stdout=subprocess.PIPE, text=True) as process:
+            assert process.stdout.readline().strip() == "locked"
+            caplog.clear()
+            engine.last_prompt_tokens = 49000
+            engine._prepare_leaves_after_turn(view)
+            assert attempt.wait(3)
+            start = time.monotonic()
+            engine._run_stably(lambda e: e.note_turn_started())
+            engine._run_stably(lambda e: e.note_turn_complete(), timeout=None)
+            elapsed = time.monotonic() - start
+            print(f"turn waited {elapsed:.6f}s")
+            assert elapsed < 0.05
+            assert leaf_prep._LEAF_PREP.wait_idle(1) and not _leaf_sources(engine)
+            assert not [r.message for r in caplog.records
+                        if r.levelno >= 30 and r.name.endswith(("leaf_prep", "sqlite_util"))]
+            assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == timeout
+            assert process.wait(timeout=12) == 0
+        conn.set_trace_callback(None)
+        paid = leaf_prep.ready_chain(engine._store.db_path, "conv", 0)[0]
+        assert list(paid.covered_store_ids) == hidden
+        provider.calls.clear()
+        _prepare(engine, view, tokens=36000)
+        assert _leaf_sources(engine) == [hidden] and not provider.calls
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_second_cut_covers_each_hidden_row_once(tmp_path, provider, published):
+    engine = _engine(tmp_path)
+    try:
+        _, view, first = _cut(engine, system=False)
+        if published:
+            _prepare(engine, view, tokens=36000)
+            assert _frontier(engine) == first[-1]
+            assert _leaf_sources(engine)
+        history = [*view, *_view(110)[145:]]
+        fitted = _emergency_fit(engine, history)
+        assert fitted and fitted[-2:] == history[-2:]
+        end = engine._prep_cut[1]
+        assert end > first[-1], (len(history), len(fitted), engine._last_survival_fit)
+        if published:
+            assert "node " in str(engine._assemble_context(None, fitted))
+        before = _rows(engine)
+        _prepare(engine, fitted)
+        assert _frontier(engine) == end
+        covered = [i for ids in _leaf_sources(engine) for i in ids]
+        assert sorted(covered) == [r["store_id"] for r in before if r["store_id"] <= end]
+        assert _rows(engine) == before
+    finally:
+        engine.shutdown()
+
+
+def test_projected_cut_does_not_authorize_publication(tmp_path, provider):
+    engine = _engine(tmp_path)
+    try:
+        history = _view(12)[1:]
+        history[-2]["content"] = "Newest question " + "word " * 70000
+        fitted = _emergency_fit(engine, history)
+        assert fitted and fitted[-1] == history[-1] and "LCM survival fit" in str(fitted[-2])
+        assert not getattr(engine, "_prep_cut", None)
+        _turn_end(engine, fitted, tokens_now=49000)
+        assert not _leaf_sources(engine)
+        assert [r["content"] for r in _rows(engine)] == [m["content"] for m in history]
     finally:
         engine.shutdown()

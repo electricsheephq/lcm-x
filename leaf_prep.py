@@ -1495,8 +1495,9 @@ class _LeafPrep:
                 if self.generation(job.db_path) != job.generation:
                     return
                 end = chunk_end(measure)
-                if position < hidden and (end == position or end > hidden) and boundary(hidden):
-                    end = hidden  # even a short final piece must not take the first visible turn with it
+                if position < hidden and (end == position or end >= hidden):
+                    # A cut can split a host turn. Pay only for the last complete prefix before it.
+                    end = next((i for i in range(hidden, position, -1) if boundary(i)), position)
                 if end == position or end > unavailable:
                     return
                 for index in range(position, end):
@@ -1973,6 +1974,7 @@ def _enqueue(engine, history, tokens: int, threshold: int, window: int) -> bool:
 
 
 def _cut_publisher(engine, job, cut):
+    from .sqlite_util import _is_ingest_busy_error, _temporary_sqlite_busy_timeout
     from .summary_stamps import citation_dates_enabled, with_coverage_line
 
     owner, call, turn = weakref.ref(engine), engine._compress_calls, _LEAF_PREP._turn_ends.get(job.key)
@@ -1986,7 +1988,8 @@ def _cut_publisher(engine, job, cut):
             return False
         cached = leaf
         if origin_tags_enabled(job.config):
-            leaf = replace(leaf, promotion_user_groups={r["store_id"]: (r["store_id"],)
+            bases = _stored_merge_append_bases(rows)
+            leaf = replace(leaf, promotion_user_groups={r["store_id"]: merge_append_source_ids(r["store_id"], bases)
                                                        for r in rows if r["role"] == "user"})
         def verify(conn):
             engine._prepared_leaf_revalidation(leaf)(conn)
@@ -2009,10 +2012,25 @@ def _cut_publisher(engine, job, cut):
             node = SummaryNode(session_id=job.session_id, summary=text, source_ids=ids, token_count=count_tokens(text),
                                source_token_count=leaf.source_tokens, earliest_at=first, latest_at=last,
                                created_at=time.time(), expand_hint=e._extract_expand_hint(leaf.summary))
-            e._publish_leaf_node(node, level=leaf.level, model=leaf.model, expected_frontier=leaf.start_frontier,
-                                 consumed_store_ids=ids, publication_excluded_store_ids=list(leaf.excluded_store_ids),
-                                 filter_exclusion_proofs={}, carried_ranges=e._load_compression_carry_ranges(),
-                                 store_complete=True, before_publication=verify)
+            if not (dag := e._dag)._db_lock.acquire(blocking=False):
+                return False
+            try:
+                # Reserve the writer before add_node's normal lock warning. A busy leaf stays cached.
+                if (conn := dag.connection).in_transaction:
+                    return False
+                with _temporary_sqlite_busy_timeout([conn], 0), conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    e._publish_leaf_node(node, level=leaf.level, model=leaf.model,
+                                         expected_frontier=leaf.start_frontier, consumed_store_ids=ids,
+                                         publication_excluded_store_ids=list(leaf.excluded_store_ids),
+                                         filter_exclusion_proofs={}, carried_ranges=e._load_compression_carry_ranges(),
+                                         store_complete=True, before_publication=verify)
+            except sqlite3.OperationalError as exc:
+                if _is_ingest_busy_error(exc):
+                    return False
+                raise
+            finally:
+                dag._db_lock.release()
             e._last_compacted_store_id = job.frontier = leaf.covered_end
             _LEAF_PREP.promoted(*job.key, cached)
             e._invalidate_rollups_for_published_node(node)
