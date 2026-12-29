@@ -295,10 +295,8 @@ def test_skipped_date_does_not_hide_the_next_days_replays(h):
             (SCOPE, stamp + 3 * 86_400, stamp),
         )
     intervals = [(start.timestamp(), end.timestamp()) for start, end in (last, skipped, before)]
-    rows = day_sources.observed_rows_by_day(
-        h.dag.connection, (SCOPE,), intervals, sample=4, conversation_id=None, check_deadline=lambda: None,
-        mixed_starts={intervals[0][0]}, calendar=calendar,
-    )
+    own = day_sources.own_times(h.dag.connection, calendar, "", [SCOPE])
+    rows = day_sources.late_rows_by_day(h.dag.connection, (SCOPE,), intervals, own, lambda: None)
     assert list(rows) == [intervals[0][0]]
 
 
@@ -744,12 +742,10 @@ def test_a_local_day_counts_replays_from_its_own_end(h):
                 (SCOPE, name, stored.timestamp(), (start + timedelta(hours=10)).timestamp()),
             ).lastrowid
     lo, hi = start.timestamp(), end.timestamp()
-    indexed = day_sources._indexed_replays(h.dag.connection, (SCOPE,), lo, hi, 8, None, lambda: None, calendar)
+    own = day_sources.own_times(h.dag.connection, calendar, "", [SCOPE])
+    indexed = day_sources.late_rows(h.dag.connection, (SCOPE,), lo, hi, "", own, lambda: None)
     assert [store_id for store_id, _ in indexed[SCOPE]] == [rows["replayed"]]
-    scanned = day_sources.observed_rows_by_day(
-        h.dag.connection, (SCOPE,), [(lo, hi)], sample=8, conversation_id=None, check_deadline=lambda: None,
-        mixed_starts={lo}, calendar=calendar,
-    )
+    scanned = day_sources.late_rows_by_day(h.dag.connection, (SCOPE,), [(lo, hi)], own, lambda: None)
     assert [store_id for store_id, _ in scanned[lo][SCOPE]] == [rows["replayed"]]
 
 
@@ -952,8 +948,8 @@ def test_a_replay_after_a_skipped_date_is_read_once(h):
             "INSERT INTO messages(session_id, role, content, timestamp, observed_at, conversation_id) "
             "VALUES (?, 'user', 'Late.', ?, ?, '')", (SCOPE, observed + 2 * 86_400, observed))
     week = h.recent("7d")
-    # Read on its stored day and once on its observed day; the skipped date stays empty.
-    assert [section["period"] for section in week["sections"]] == ["date:2012-01-02", "date:2011-12-31"]
+    # Read once, on the day it was sent (#3333); the skipped date stays empty.
+    assert [section["period"] for section in week["sections"]] == ["date:2011-12-31"]
     assert any(empty["start"] <= "2011-12-30" <= empty["end"] for empty in week["empty_ranges"])
 
 

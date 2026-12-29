@@ -496,6 +496,37 @@ prepends the policy. The canonical file and digest source is
 
 ## Troubleshooting
 
+### Unloading LCM-X in a running Hermes process
+
+When Hermes exposes `PluginContext.on_unload`, LCM-X drains background workers
+and pooled vector stores owned by that registration and releases all physical
+SQLite handles held by the registered prototype and its per-agent clones within
+the shared `LCM_SHUTDOWN_COMPACTION_WAIT_S` budget. An idle `lcm.db` can be
+moved or removed after unload, including on Windows. If an engine operation is
+still running when the unload deadline expires, its handles are released as
+soon as the last active lease on that engine exits.
+
+Plugin unload releases physical handles rather than calling permanent
+`LCMEngine.shutdown()`: surviving cached agent clones keep their logical
+session binding, cursor, compaction refusal state, and store helper identities,
+reopen the existing database transiently under a reference-counted storage
+lease for any late host call (without recreating a deleted database or
+re-entering a different profile), and release all SQLite and vector handles
+again when idle. New cloning from the unloaded prototype is refused. When no
+live registration remains in a loaded module, idle maintenance worker threads
+and exit hooks are stopped so repeated fresh-import reloads do not leak
+threads or clones. If the host lacks `on_unload` or rejects registration, stop
+Hermes to release the files.
+
+While the last registration for a profile is disabled, a cached clone can
+still store messages and recall them by text. New messages may not appear
+in semantic search yet: queued embedding work can be dropped at unload,
+and background embeddings and rollups pause. After you re-enable LCM-X
+for that profile, the next session start schedules catch-up for enabled
+embeddings and rollups, including on surviving clones. Pre-compaction
+assertion extraction is different: a compaction that ran while disabled
+does not trigger retroactive extraction when you re-enable the plugin.
+
 ### SQLite connection and descriptor counts
 
 Storage opens lazily on first real use. Once bound, an engine holds three core
@@ -749,6 +780,7 @@ Useful environment variables:
 | `LCM_ROLLUP_BUILDS_PER_TURN` | `0` | A positive value enables turn-end requests and sets the session's build-start allowance. Zero and negative values keep the default behavior. |
 | `LCM_ROLLUP_FROM_FIRST_LEVEL` | by store | Unset or invalid: on for a store whose rollup tables this release made, off for every store that already had them. `true` or `false` wins on every store. See [Which stores build from first-level summaries](#first-level-stores). When on, build day rollups from dated first-level summaries, weeks from ready days, and months from ready whole weeks and edge days. Existing rows stay readable. To replace older rows for a month, rebuild its content days first, its whole weeks second, and the month last. Each `/lcm rollups rebuild` command takes one date, in the days of the store. |
 | `LCM_LOCAL_DAYS` | by store | Unset or invalid: a store that Hermes opens empty and with rollups on counts in its own time zone, every other store in UTC days. `true`: the days of `LCM_SUMMARY_TIME_ZONE` on every store. `false`: UTC days on every store. See [Local days](#local-days). |
+| `LCM_RECENT_OTHER_CHATS` | `true` | `lcm_recent` also brings the text of the other local chats at the computer, and of the earlier sessions of the same conversation elsewhere. `false`: it reads the running chat only, as before. See [whose chats count](retrieval-tools.md#other-chats). |
 | `LCM_COVER_NOTES_ENABLED` | `false` | If hidden stored messages exceed the threshold (80,000 tokens at defaults), write cover notes so compaction can reach the visible chat sooner. A note records the date range and message count. Each pass writes up to eight notes. |
 | `LCM_ROLLUP_LOOKBACK_DAYS` | `90` | With per-turn builds on, bounds how far back automatic catch-up looks, measured from today's date in the store's days. Zero or negative removes the limit. |
 | `LCM_EXPANSION_TIMEOUT_MS` | `120000` | Timeout for one `lcm_expand_query` synthesis call |
@@ -778,7 +810,7 @@ Useful environment variables:
 | `LCM_RECALL_MIN_SESSIONS` | `0` | Int `recall_min_sessions` (YAML `lcm.recall_min_sessions`; environment wins), clamped 0..10. Opt-in session breadth for model-called recall; per-call `min_sessions` overrides it in either guidance mode. See [retrieval tools](retrieval-tools.md). |
 | `LCM_RECALL_SESSION_HINTS` | `false` | Bool `recall_session_hints` (YAML `lcm.recall_session_hints`; environment wins). Adds a callable `session_hint` to answer-ready hits and summary leads, using the anchor row's own session ID so it survives summary rollover. Independent of guidance version; internal recall is unchanged. See [retrieval tools](retrieval-tools.md). |
 | `LCM_RECALL_SUMMARY_EVENT_TIME` | `false` | Config field `recall_summary_event_time` (also `lcm.recall_summary_event_time` in config.yaml; the environment wins). `true` gives model-called `lcm_recall` summary hits and session-delivery summary leads `event_time_start`/`event_time_end`: the earliest and latest host `observed_at` over all their source messages, never LCM's write time, omitted when no source has one. A late or failed read omits them for every summary and sets `provenance.summary_event_time_unavailable` (`deadline` or `read_error`). Internal recall keeps its existing output. |
-| `LCM_EVENT_TIME_DATES` | `true` | Config field `event_time_dates`. On: the raw-message date filters of `lcm_grep`, `lcm_recall` and `lcm_load_session`, and `lcm_recent`'s by-day event-time checks (the empty-day check, and the replay check on days that already have content), use a message's host time when it is on or after January 1, 2000 UTC and at most five minutes after storage, else its stored time; before verifying an empty day, `lcm_recent` also checks the family's recorded predecessor sessions; in this check a row's host time counts only if its conversation ID is the current one or blank. `false` returns all of these to stored time, and by-day coverage checks only the current conversation family. With the switch off, the opt-in summary event-time display (`LCM_RECALL_SUMMARY_EVENT_TIME`) still shows event times read from host observed times, while a time-bounded search uses stored time. So a summary can show a day that a search bounded to that day does not return. |
+| `LCM_EVENT_TIME_DATES` | `true` | Config field `event_time_dates`. On: the raw-message date filters of `lcm_grep`, `lcm_recall` and `lcm_load_session`, and `lcm_recent`'s by-day event-time checks (which day a message counts for, and the empty-day check), use a message's host time when it is on or after January 1, 2000 UTC and at most five minutes after storage, else its stored time; before verifying an empty day, `lcm_recent` also checks the family's recorded predecessor sessions; in this check a row's host time counts only if its conversation ID is the current one or blank. `false` returns all of these to stored time, and by-day coverage checks only the current conversation family. With the switch off, the opt-in summary event-time display (`LCM_RECALL_SUMMARY_EVENT_TIME`) still shows event times read from host observed times, while a time-bounded search uses stored time. So a summary can show a day that a search bounded to that day does not return. |
 | `LCM_RECALL_ADJACENT_REPLY` | `false` | Bool config field `recall_adjacent_reply` (also `lcm.recall_adjacent_reply` in YAML; environment overrides YAML). In hits delivery, place the next stored same-session, same-conversation reply from the other role (user ↔ assistant, not older than its source) after the rank-1 raw message and any question among the top three. At most three single-row reads, under the recall deadline; tool/empty/subagent replies are skipped without walking further. Keeps the candidate pool and hit limit; existing citation, session-density and character caps still apply. Session delivery and internal recall skip it. Not a tool argument. |
 | `LCM_RECALL_SNIPPET_WINDOW_HITS` | `0` | `recall_snippet_window_hits` (env `LCM_RECALL_SNIPPET_WINDOW_HITS`, YAML `lcm.recall_snippet_window_hits`) is off by default (`0`). Set N (clamped to 25) to give the first N selected message-excerpt hits in `detail="snippets"`, from chunk (vector) or keyword search, windows of up to 2,400 characters centred on the matched chunk, else the keyword match, else the query match; shorter messages come back whole. Each window carries `snippet_window` offsets, lengths and truncation metadata. Summary hits, adjacent replies and hits without hydrated content keep their existing snippets. Ranking and selection are unchanged. Larger snippets can mean fewer hits fit under `response_char_cap`; the response then sets `response_cap_truncated: true`. A skipped window read keeps the original snippets and reports `snippet_window_skipped` (`deadline` or `read_error`). Proactive recall ignores this setting. `answer_ready` and `delivery_unit="session"` are unchanged. Invalid values (including bools and negatives) warn and use `0`; environment overrides YAML. |
 | `LCM_RECALL_LATER_STATEMENTS` | `0` | Integer `recall_later_statements` (YAML `lcm.recall_later_statements`; environment overrides YAML), clamped to 5; invalid/negative values warn and use 0. After final selection, place one later lexical match after each of the first N eligible message hits (chronological with time ordering), within scope and deadline, never after the call’s wall clock. Children need an exact ref unseen by the caller in delta mode and a citable ref in reference-strict mode. They bypass the per-session limit; a full window loses its last plain hit to the undelivered tail, never a linked source, another child, or the FTS-anchored hit. Children hydrate around their own match with their own allowance; expanded counts can exceed the expanded-hit limit. `response_char_cap` still applies. Read-only; source/child store-ID links and requested/searched/found/delivered/displaced/ms provenance, plus deadline/read errors. Internal recall and session delivery skip it. Default output and schemas stay unchanged. See [retrieval tools](retrieval-tools.md). |
@@ -1157,7 +1189,7 @@ leave those slots available. A closed day is eligible once a check proves that
 summaries cover all of its messages, or once it has been closed for 24 hours. The check covers at most 2,000
 messages per session, so a larger day waits the 24 hours. Until a ready daily summary can answer for a closed day,
 `lcm_recent` answers for it from the day's stored summaries instead, within the same length limit; the
-[retrieval tools](retrieval-tools.md) page describes those responses and their uncovered-message handles.
+[retrieval tools](retrieval-tools.md) page describes those responses and how they give messages that no summary covers.
 Automatic attempts use the
 rollup spend guard and a 60-minute cooldown per row. With the default
 `LCM_ROLLUP_BUILDS_PER_TURN=0`, after compaction,
@@ -1322,24 +1354,39 @@ setting decided it; `lcm_inspect` has the same field.
 **How exact a day is.** By default LCM-X writes one first-level summary for about
 24,000 tokens of conversation (`LCM_LEAF_CHUNK_TOKENS`). In a chat with less than that
 a day, one summary covers two or more days, and up to about twice that, many still cross
-midnight. In place of such a summary, a day built from first-level summaries reads its
-own messages. They are prepared as for a first-level summary: long tool results are
+midnight. A summary can also hold messages that Hermes stored again, or stored a day after they were sent. In place
+of such a summary, a day built from first-level summaries reads its own messages, and never the summary itself
+([which day a message counts for](retrieval-tools.md)). They are prepared as for a first-level summary: long tool results are
 shortened, and secrets are redacted if you switched that on.
 
-A day is still written from the whole summaries, and facts of a neighbouring day can
-then stand under it, as they can in the older way, if:
+The request for such a day may be twice as long as `LCM_LEAF_CHUNK_TOKENS`, so about 48,000 tokens by default. If the
+day's own messages do not fit, what tools returned is shortened to its first 200 characters each. A summary whose messages
+still do not fit, or can't be read, is left out, the newest summary first. If the day has nothing else to tell, they
+are cut to that length: long ones first, then every second pair is left out until they fit.
 
-- The day is longer than `LCM_LEAF_CHUNK_TOKENS`, with the messages behind all its
-  summaries. Long tool results behind a summary of this day alone count in full. A day
-  whose size is not recorded, or whose messages would have to be cut, counts as longer.
-- The request with its own messages brings no usable answer. LCM-X makes one such
-  request, to the first available model only, and then asks from the summaries in the
-  same build. So a fallback model normally gets the summaries. While the first model is
-  paused after failures, the next one gets that one request with the messages.
-- A long tool result has lost its saved file. Then only that summary keeps its text.
+If the first available model brings no usable answer, for example because its window is smaller, LCM-X asks again in the
+same build. After a request that was longer than `LCM_LEAF_CHUNK_TOKENS`, the day's messages in each such summary get a
+request of their own, no longer than that, and the day is then made of these answers and its whole summaries. If that
+fails, too, or if there are more than six such summaries, LCM-X asks from the day's whole summaries alone, or, if it has none, from so many of its messages as have at
+most 4,000 tokens with their headings; only this last request goes to the fallback models as well. While the first model
+is paused after failures, the next one gets the requests with the messages.
 
-A day written from its summaries stays so until something makes it stale or you rebuild
-it.
+`lcm_recent` names the messages that a text lacks beside it, also those that were cut, but not a tool result shortened to
+200 characters; search finds the whole one. The texts of its week and month are
+made of the texts of days, so they lack them, too.
+
+A message that was stored after its day stands beside the text as well; it makes no text stale. A text that holds a
+message of another day, because an older release wrote it or a sending time was filled in later, is written anew with
+its week and month once `lcm_recent` is asked for that day. This takes one to three requests for the day, with a
+small window one more for each night, and one or two each for the week and the month. An older release marks no text that shares a summary with another day, so such a text
+is written anew once, too. A chat whose summaries cross every midnight loses the texts of its months for a while that way:
+30 such days took 15 passes of the background worker and 30 requests, and until then the answer for the month held 10 of
+the 30 days and named the others in `more_days`.
+
+With `LCM_EVENT_TIME_DATES=false` a message counts for the day it was stored. A day's own messages still stand in for
+a shared summary, but only if all of them fit; else its text is made of all its summaries whole, and can hold another
+day's news. A text made with the setting on that takes a summary apart or leaves one out is written anew once, when its
+day is asked for.
 
 A day that shares a first-level summary with another day and has at most 512 tokens with
 its own messages is stored in its own words, without a model call, unless a tool result,
@@ -1362,8 +1409,7 @@ until one of its days or your settings change. In our tests with made-up chats a
 together, it is not. If the texts take longer than the week's time limit, the week is tried
 again at growing intervals, at last once a day. Its month waits with it.
 
-Days that were built before this change stay as they are until something makes them
-stale or you rebuild them. A day gets no rollup before a compaction has summarised it.
+A day gets no rollup before a compaction has summarised it.
 
 Do not switch a new store to `false` and later back to unset. The days that were
 built the older way then hold up their week and month until you rebuild those days,

@@ -510,8 +510,10 @@ def test_the_worker_wakes_when_a_mark_runs_out(monkeypatch):
     monkeypatch.setattr(prep._condition, "wait", wait)
     monkeypatch.setattr(prep, "_prepare", lambda _job: ran.set())
     prep._turns["other", "t"] = now[0] + 30
-    assert prep.enqueue(SimpleNamespace(db_path="db", key=("db", "chat"), generation=0, merge_plan=(), early=False,
-                                        interrupted=False, again_at=0.0, context=contextvars.copy_context()))
+    assert prep.enqueue(SimpleNamespace(
+        db_path="db", key=("db", "chat"), generation=0, merge_plan=(), early=False, owner=None,
+        interrupted=False, again_at=0.0, context=contextvars.copy_context(),
+    ))
     assert ran.wait(60) and waits == [30]
 
 

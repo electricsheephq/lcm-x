@@ -79,7 +79,9 @@ def flush_engine_connections(engine) -> None:
 
 
 def backup_database(engine) -> dict[str, Any]:
-    db_path = Path(engine._store.db_path)
+    from .retrieval_core import _store_resolved_db_path
+
+    db_path = _store_resolved_db_path(engine._store)
     if not db_path.exists():
         return {
             "ok": False,
@@ -119,7 +121,9 @@ def rotate_backup_database(engine) -> dict[str, Any]:
     ``backup_database`` which produces timestamped files, this overwrites a
     single rolling slot so disk usage stays bounded across repeated rotates.
     """
-    db_path = Path(engine._store.db_path)
+    from .retrieval_core import _store_resolved_db_path
+
+    db_path = _store_resolved_db_path(engine._store)
     if not db_path.exists():
         return {
             "ok": False,

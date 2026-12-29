@@ -20,6 +20,7 @@ import uuid
 from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
@@ -3706,10 +3707,15 @@ class VectorStore:
             return
         conn = getattr(self, "_conn", None)
         if conn is not None:
-            try:
-                held_checkpoint(conn)
-            except sqlite3.Error:
-                pass
+            checkpoint_wait = _VECTOR_CLOSE_CHECKPOINT_WAIT.get()
+            if checkpoint_wait is None or checkpoint_wait > 0:
+                try:
+                    if checkpoint_wait is None:
+                        held_checkpoint(conn)
+                    else:
+                        held_checkpoint(conn, wait=min(0.2, checkpoint_wait))
+                except sqlite3.Error:
+                    pass
             conn.close()
             self._conn = None
         with self._cache_lock:
@@ -3723,3 +3729,21 @@ class VectorStore:
             self.close()
         except Exception:
             pass
+
+
+_VECTOR_CLOSE_CHECKPOINT_WAIT: ContextVar[float | None] = ContextVar(
+    "lcm_vector_close_checkpoint_wait", default=None,
+)
+
+
+@contextmanager
+def _bounded_vector_close(checkpoint_wait: float | None):
+    """Bound ``VectorStore.close()`` checkpoint wait without changing the store's public method surface."""
+    if checkpoint_wait is None:
+        yield
+        return
+    token = _VECTOR_CLOSE_CHECKPOINT_WAIT.set(max(0.0, float(checkpoint_wait)))
+    try:
+        yield
+    finally:
+        _VECTOR_CLOSE_CHECKPOINT_WAIT.reset(token)
