@@ -1,5 +1,6 @@
 """lcm_recent and the other chats of the same person (issue 3280): made-up stores, the real engine."""
 
+import base64
 import json
 import re
 import sqlite3
@@ -1073,6 +1074,49 @@ def test_a_branchs_first_own_message_with_the_time_of_a_copied_one_is_not_a_copy
     chats.say("branch", "old question", "old answer", **who)
     chats.say("branch", "we decided on the heron pump", "noted", at=NOON + timedelta(seconds=carried), **who)
     chats.start(**who)
+    text = json.dumps(chats.ask())
+    assert (text.count("old question"), text.count("heron pump"), text.count("noted")) == (1, 1, 1)
+
+
+PICTURE = "data:image/png;base64," + base64.b64encode(bytes(range(256)) * 40).decode()
+SEEN = "look at the pelican\n\n[Image attached at: /tmp/p.png]"
+ODD_COPIES = {  # what Hermes hands over for the first chat, and for the branch
+    "a picture that is a mark by then": ([(60, [{"type": "text", "text": SEEN}, {"type": "image_url", "image_url": {"url": PICTURE}}])], [(60, SEEN + "\n[screenshot]")]),
+    "a picture in both": ([(60, [{"type": "text", "text": SEEN}, {"type": "image_url", "image_url": {"url": PICTURE}}])],) * 2,
+    "a text that goes into a file": ([(60, "pelican " * 14000)],) * 2,
+    "two messages that Hermes joins": ([(60, "pelican one"), (70, "pelican two")], [(60, "pelican one\n\npelican two")]),
+}
+
+
+@pytest.mark.parametrize("own", [400, 300], ids=["a time of its own", "a copied time"])
+@pytest.mark.parametrize("copies", ODD_COPIES)
+def test_a_copy_that_reads_differently_doesnt_bring_the_old_messages_back(chats, copies, own):
+    """Through the engine, as Hermes calls it after /branch: each message keeps its time, not always its text."""
+    def turn(session, odd, *more):
+        chats.engine.on_session_start(session, platform="desktop", context_length=200000, hermes_home=str(chats.path),
+                                      conversation_id=f"agent:main:local:dm:{session}")
+        chats.engine.ingest([{"role": role, "content": text, "timestamp": NOON.timestamp() + at} for at, role, text in (
+            (0, "user", "head question"), (1, "assistant", "head answer"), *((at, "user", text) for at, text in odd), (71, "assistant", "a bird"),
+            (300, "user", "tail question"), (301, "assistant", "tail answer"), *more)])
+
+    first, branch = ODD_COPIES[copies]
+    chats.hermes(("first", None, "desktop", "not json"), ("branch", "first", "desktop", json.dumps({"_branched_from": "first"})))
+    turn("first", first)
+    turn("branch", branch, (own, "user", "we decided on the heron pump"), (401, "assistant", "noted"))
+    with chats.engine._store.connection as conn:
+        conn.execute("UPDATE messages SET timestamp = observed_at + 5, ingested_at = observed_at + 5")
+    chats.start(**WINDOW)
+    text = json.dumps(chats.ask())
+    assert [text.count(words) for words in ("head answer", "a bird", "tail answer", "heron pump", "noted")] == [1] * 5
+
+
+def test_a_new_message_that_hermes_joined_to_an_unanswered_one_is_shown(chats):
+    chats.hermes(("first", None, "cli", "not json"), ("branch", "first", "cli", json.dumps({"_branched_from": "first"})))
+    chats.engine._store._ensure_identity_anchor_schema()
+    for session, last in (("first", ["never answered"]), ("branch", ["never answered\n\nwe decided on the heron pump", "noted"])):
+        chats.say(session, "old question", "old answer")
+        chats.say(session, *last, at=NOON + timedelta(minutes=9))
+    chats.start()
     text = json.dumps(chats.ask())
     assert (text.count("old question"), text.count("heron pump"), text.count("noted")) == (1, 1, 1)
 
