@@ -90,7 +90,13 @@ def test_the_engine_says_it_once_and_every_answer_stays_the_same(monkeypatch, tm
     assert said(caplog) == sorted(map(line, ONCE))
 
 
-def test_removed_rollup_setting_keeps_turn_and_maintenance_behavior(tmp_path, monkeypatch, caplog, rollup_clock):
+@pytest.mark.parametrize(("setting", "default", "changed"), [
+    ("rollup_builds_per_turn", 0, 3),
+    ("rollup_lookback_days", 90, 1),
+])
+def test_removed_rollup_setting_keeps_turn_and_maintenance_behavior(
+    tmp_path, monkeypatch, caplog, rollup_clock, setting, default, changed,
+):
     plugin = _load_plugin("hermes_lcm_removed_rollup_test")
     builder = importlib.import_module(f"{plugin.__name__}.rollup_builder")
     dag = importlib.import_module(f"{plugin.__name__}.dag")
@@ -104,16 +110,16 @@ def test_removed_rollup_setting_keeps_turn_and_maintenance_behavior(tmp_path, mo
     stamp = (rollup_clock[0] - timedelta(days=2)).timestamp()
     day = (rollup_clock[0].date() - timedelta(days=2)).isoformat()
 
-    for index, value in enumerate((0, 3, 3)):
+    for index, value in enumerate((default, changed, changed)):
         home = tmp_path / str(index)
         home.mkdir()
         _install_host(monkeypatch, home)
-        monkeypatch.setenv("LCM_ROLLUP_BUILDS_PER_TURN", str(value))
+        monkeypatch.setenv(f"LCM_{setting.upper()}", str(value))
         ctx = _Ctx(_Manager())
         plugin.register(ctx)
         engine = ctx.offered
         try:
-            assert engine._config.rollup_builds_per_turn == value
+            assert getattr(engine._config, setting) == value
             engine.on_session_start(scope, platform="telegram", conversation_id=scope, context_length=32_768)
             assert engine.drain_rollup_maintenance(10)
             with monkeypatch.context() as patch:
@@ -138,11 +144,11 @@ def test_removed_rollup_setting_keeps_turn_and_maintenance_behavior(tmp_path, mo
                 engine._dag, engine._config, scope, seed=(("day", day),), after_compaction=True, usage=usage,
             ) == 1
             assert [(build["period"], build["built"]) for build in usage] == [(day, "yes")]
-            if value == 0:
+            if value == default:
                 expected = usage
                 assert said(caplog) == []
             else:
                 assert usage == expected
-                assert said(caplog) == [line("rollup_builds_per_turn")]
+                assert said(caplog) == [line(setting)]
         finally:
             engine.shutdown()
