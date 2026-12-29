@@ -198,10 +198,11 @@ def _recent_conversation_scope_session_ids(engine: "LCMEngine") -> list[str]:
     if lifecycle is not None and conversation_id:
         try:
             state = lifecycle.get_by_conversation(conversation_id)
+            last = state and _recent_finalized(engine, lifecycle, conversation_id, state.last_finalized_session_id)
         except Exception:  # pragma: no cover - defensive read-only degradation
             state = None
         if state is not None:
-            for sid in (state.current_session_id, state.last_finalized_session_id):
+            for sid in (state.current_session_id, last):
                 if sid and str(sid) not in ids:
                     ids.append(str(sid))
     return ids or [current]
@@ -545,6 +546,8 @@ def _legacy_response(engine, window, requested_limit, limit, rollups, fallback_r
 
 
 MAX_DAY_PROBES = 400
+_OMITTED = "The previous session was left out because its conversation could not be verified."
+_ONE_PERSON_DMS = {"telegram", "discord", "whatsapp", "whatsapp_cloud", "signal", "mattermost", "bluebubbles", "sms"}
 _DAY_SAMPLE = 16
 _RAW_HANDLES = 3
 _MAX_SEEDS = 16
@@ -611,6 +614,44 @@ class _SnapshotStoreReads:
     def __init__(self, conn):
         self.connection = conn
         self._conn = _NamedRowQueries(conn)
+        self.omitted = False
+
+
+def _recent_finalized(engine, store, conversation, last):
+    parts = conversation.split(":", 4)[2 if conversation.startswith("agent:") else 0:]
+    if not last or len(parts) < 2 or parts[1] not in {"dm", "group", "channel", "supergroup", "thread", "topic"}:
+        return last
+    app, kind = parts[:2]
+    if kind == "dm" and app in _ONE_PERSON_DMS | {"api_server", "local", "desktop", "cli", "tui", "acp", "gui"}:
+        return last
+    conn = store.connection
+    sessions, complete = _snapshot_raw_sessions(conn, [last], engine)
+    # Before v0.19 only the platform was stored. Keep that history on its own messenger.
+    other = ("CASE WHEN coalesce(trim(conversation_id), '') = '' THEN source IS NOT :app "
+             "ELSE trim(conversation_id) != :conversation END")
+    # Check every level, including summaries outside the window. A later message can repeat one.
+    sql = f"""
+        WITH RECURSIVE history(id) AS (
+            SELECT node_id FROM summary_nodes WHERE session_id IN (SELECT value FROM json_each(:sessions))
+            UNION
+            SELECT j.value FROM history h JOIN summary_nodes n ON n.node_id=h.id, json_each(n.source_ids) j
+            WHERE n.source_type='nodes' AND j.value < h.id
+        )
+        SELECT 1 FROM messages WHERE session_id IN (SELECT value FROM json_each(:sessions)) AND {other}
+        UNION ALL
+        SELECT 1 FROM history h LEFT JOIN summary_nodes n ON n.node_id=h.id
+        LEFT JOIN json_each(n.source_ids) j
+        LEFT JOIN messages m ON n.source_type='messages' AND m.store_id=j.value
+        WHERE json_type(n.source_ids) IS NOT 'array' OR j.type IS NOT 'integer'
+           OR CASE n.source_type WHEN 'nodes' THEN j.value >= h.id
+                  WHEN 'messages' THEN m.store_id IS NULL OR {other} ELSE 1 END
+        LIMIT 1"""
+    try:
+        args = {"sessions": json.dumps(sessions), "app": app, "conversation": conversation}
+        if complete and not conn.execute(sql, args).fetchone():
+            return last
+    except sqlite3.Error:
+        return None
 
 
 def _snapshot_family(store, engine, scope):
@@ -622,9 +663,10 @@ def _snapshot_family(store, engine, scope):
             logger.debug("LCM recent family read failed", exc_info=True)
             return [scope], exc
         if state is not None:
+            last = _recent_finalized(engine, store, conversation, state.last_finalized_session_id)
+            store.omitted = last != state.last_finalized_session_id
             return list(dict.fromkeys(
-                str(session) for session in (scope, state.current_session_id,
-                                             state.last_finalized_session_id) if session
+                str(session) for session in (scope, state.current_session_id, last) if session
             )) or [scope], None
     return [scope], None
 
@@ -1087,7 +1129,7 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                 # Main's bounded read keeps its own SQLite waits and frontier
                 # semantics even when acquiring the lock spent the deadline.
                 legacy_bytes, frontier_count = _legacy_response(
-                    engine, window, requested_limit, limit, rollups, reason, family,
+                    engine, window, requested_limit, limit, rollups, _OMITTED if store.omitted else reason, family,
                 )
                 family_errors = [err for err in (rollup_family_error, leaf_family_error) if err is not None]
                 if rollups is None or any(not _missing_recent_schema(err) for err in family_errors):
@@ -1157,6 +1199,9 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
             payload = legacy_bytes
         else:
             result = _composed_response(window, now, days, newest, count, requested_limit, limit, failure)
+            if store.omitted:
+                result["coverage"] = "incomplete"
+                result["incomplete_reasons"].append(_OMITTED)
             if mismatch:
                 result["fallback_reason"] = "time_zone"
             if sections is None:
