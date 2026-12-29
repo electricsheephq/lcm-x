@@ -488,8 +488,12 @@ def test_item1_transient_readonly_pending_tail_not_dropped(diff_trees, monkeypat
             finally:
                 ro_active.clear()
             assert _open_engine_connections(env) == []
-            assert env.open_fds_for() == []
             assert e._connections_released
+            # A rollup worker can outlive the 50 ms unload budget and close its private DAG in finally.
+            deadline = time.monotonic() + 3
+            while (handles := env.open_fds_for()) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert handles == []
         elif reload_mode == "fresh-import":
             # In baseline main, simulate process shutdown flushing pending tails before fresh import.
             e.on_session_end("s1", [deepcopy(q0), deepcopy(a0)])
