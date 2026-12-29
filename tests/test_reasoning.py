@@ -9,11 +9,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from hermes_lcm.assertion_store import (
-    AssertionCandidate,
-    AssertionRelationCandidate,
-    AssertionStore,
-)
 from hermes_lcm.reasoning import (
     compile_evidence_plan,
     execute_plan,
@@ -35,11 +30,9 @@ def _epoch(day: str) -> float:
 def evidence_db(tmp_path):
     db_path = tmp_path / "lcm.db"
     messages = MessageStore(db_path)
-    assertions = AssertionStore(db_path)
     try:
-        yield messages, assertions
+        yield messages
     finally:
-        assertions.close()
         messages.close()
 
 
@@ -61,11 +54,10 @@ def _raw(store_id: int, content: str, quote: str, **extra):
     }
 
 
-def _ground(messages, assertions, operands, *, question_date="2024-12-31"):
+def _ground(messages, operands, *, question_date="2024-12-31"):
     decision = ground_evidence(
         operands,
         messages=messages,
-        assertions=assertions,
         as_of=question_date_as_of_epoch(question_date),
     )
     assert decision.status == "grounded", decision.reason
@@ -125,7 +117,7 @@ def test_temporal_windows_clamp_and_reanchor(question_date, question, start, end
 
 
 def test_grounding_rejects_unproven_values_labels_keys_and_refs(evidence_db):
-    messages, assertions = evidence_db
+    messages = evidence_db
     content = "Alice read 120 pages of Dune on 2024-03-15."
     store_id = _message(messages, content, "2024-03-15")
     base = _raw(
@@ -139,7 +131,7 @@ def test_grounding_rejects_unproven_values_labels_keys_and_refs(evidence_db):
         date="2024-03-15",
     )
     assert ground_evidence(
-        [base], messages=messages, assertions=assertions
+        [base], messages=messages
     ).status == "grounded"
 
     for mutation, reason in [
@@ -150,14 +142,14 @@ def test_grounding_rejects_unproven_values_labels_keys_and_refs(evidence_db):
         ({"span_start": 1}, "quote does not match"),
     ]:
         decision = ground_evidence(
-            [{**base, **mutation}], messages=messages, assertions=assertions
+            [{**base, **mutation}], messages=messages
         )
         assert decision.status == "fallback"
         assert reason in decision.reason
 
 
 def test_relative_occurrence_time_grounds_without_aliasing_late_observation(evidence_db):
-    messages, assertions = evidence_db
+    messages = evidence_db
     content = "I completed the plank challenge 5 days ago."
     store_id = _message(messages, content, "2023-03-20")
     occurrence = {
@@ -172,7 +164,6 @@ def test_relative_occurrence_time_grounds_without_aliasing_late_observation(evid
     decision = ground_evidence(
         [_raw(store_id, content, content, date="2023-03-15", occurrence_time=occurrence)],
         messages=messages,
-        assertions=assertions,
         as_of=question_date_as_of_epoch("2023-03-20"),
     )
     assert decision.status == "grounded", decision.reason
@@ -180,7 +171,7 @@ def test_relative_occurrence_time_grounds_without_aliasing_late_observation(evid
 
 
 def test_session_sidecar_cannot_override_real_host_observation_after_as_of(evidence_db):
-    messages, assertions = evidence_db
+    messages = evidence_db
     content = "I completed the plank challenge 5 days ago."
     store_id = _message(messages, content, "2026-07-19")
     occurrence = {
@@ -195,7 +186,6 @@ def test_session_sidecar_cannot_override_real_host_observation_after_as_of(evide
     decision = ground_evidence(
         [_raw(store_id, content, content, date="2023-03-15", occurrence_time=occurrence)],
         messages=messages,
-        assertions=assertions,
         as_of=question_date_as_of_epoch("2023-03-20"),
     )
     assert decision.status == "fallback"
@@ -203,7 +193,7 @@ def test_session_sidecar_cannot_override_real_host_observation_after_as_of(evide
 
 
 def test_relative_occurrence_uses_stored_observation_not_caller_session_date(evidence_db):
-    messages, assertions = evidence_db
+    messages = evidence_db
     content = "I completed the plank challenge 5 days ago."
     store_id = _message(messages, content, "2026-07-19")
     occurrence = {
@@ -218,7 +208,6 @@ def test_relative_occurrence_uses_stored_observation_not_caller_session_date(evi
     decision = ground_evidence(
         [_raw(store_id, content, content, date="2023-03-15", occurrence_time=occurrence)],
         messages=messages,
-        assertions=assertions,
         as_of=question_date_as_of_epoch("2026-07-19"),
     )
 
@@ -226,43 +215,14 @@ def test_relative_occurrence_uses_stored_observation_not_caller_session_date(evi
     assert "occurrence_time date is not supported" in decision.reason
 
 
-def test_assertion_observation_time_is_not_silently_used_as_event_time(evidence_db):
-    messages, assertions = evidence_db
-    content = "The status is green."
-    store_id = _message(messages, content, "2024-03-01")
-    snapshot = assertions.snapshot_source(store_id)
-    start = content.index("green")
-    result = assertions.publish_source(
-        snapshot,
-        [AssertionCandidate(
-            source_span_start=start,
-            source_span_end=start + len("green"),
-            subject_key="project:test",
-            predicate_key="status.color",
-            object_value="green",
-            value_text="green",
-            kind="status",
-            event_at=None,
-        )],
-    )
-    decision = ground_evidence(
-        [{"assertion_id": result.assertion_ids[0], "value": "green"}],
-        messages=messages,
-        assertions=assertions,
-    )
-    assert decision.status == "grounded", decision.reason
-    assert decision.operands[0].evidence_date is None
-
-
 def test_sum_difference_count_and_mixed_unit_fallback(evidence_db):
-    messages, assertions = evidence_db
+    messages = evidence_db
     first = "Alice spent $30 on Dune."
     second = "Bob spent $18 on Foundation."
     first_id = _message(messages, first, "2024-02-01")
     second_id = _message(messages, second, "2024-02-02")
     operands = _ground(
         messages,
-        assertions,
         [
             _raw(first_id, first, "$30", value=30, unit="usd", label="$30"),
             _raw(second_id, second, "$18", value=18, unit="usd", label="$18"),
@@ -297,12 +257,12 @@ def test_sum_difference_count_and_mixed_unit_fallback(evidence_db):
 
 
 def test_sum_preserves_large_integers_and_bounds_decimal_overflow(evidence_db):
-    messages, assertions = evidence_db
+    messages = evidence_db
     first = "The first total is 9007199254740993 items."
     second = "The second total is 1 item."
     first_id = _message(messages, first, "2024-02-01")
     second_id = _message(messages, second, "2024-02-02")
-    engine = SimpleNamespace(_store=messages, _assertions=assertions)
+    engine = SimpleNamespace(_store=messages)
 
     exact = json.loads(lcm_compute(
         {
@@ -352,7 +312,6 @@ def test_sum_preserves_large_integers_and_bounds_decimal_overflow(evidence_db):
 
     operands = _ground(
         messages,
-        assertions,
         [
             _raw(first_id, first, first, value=9007199254740993, unit="item"),
             _raw(second_id, second, second, value=1, unit="item"),
@@ -370,12 +329,12 @@ def test_sum_preserves_large_integers_and_bounds_decimal_overflow(evidence_db):
 
 
 def test_planner_populates_requested_result_unit_for_time_arithmetic(evidence_db):
-    messages, assertions = evidence_db
+    messages = evidence_db
     first = "Jogging took 1 hour."
     second = "Yoga took 30 minutes."
     first_id = _message(messages, first, "2024-02-01")
     second_id = _message(messages, second, "2024-02-02")
-    engine = SimpleNamespace(_store=messages, _assertions=assertions)
+    engine = SimpleNamespace(_store=messages)
     operands = [
         _raw(first_id, first, first, value=1, unit="hour", label="jogging"),
         _raw(second_id, second, second, value=30, unit="minute", label="yoga"),
@@ -421,7 +380,7 @@ def test_planner_populates_requested_result_unit_for_time_arithmetic(evidence_db
 
 
 def test_explicit_time_result_unit_wins_over_incidental_currency(evidence_db):
-    messages, assertions = evidence_db
+    messages = evidence_db
     first = "The $10 premium service took 2 hours."
     second = "The $5 basic service took 1 hour."
     first_id = _message(messages, first, "2024-02-01")
@@ -430,7 +389,7 @@ def test_explicit_time_result_unit_wins_over_incidental_currency(evidence_db):
         "What is the difference in hours between the $10 premium service "
         "and the $5 basic service?"
     )
-    engine = SimpleNamespace(_store=messages, _assertions=assertions)
+    engine = SimpleNamespace(_store=messages)
 
     plan = compile_evidence_plan(question).plan
     assert plan.result_unit == "hour"
@@ -451,14 +410,13 @@ def test_explicit_time_result_unit_wins_over_incidental_currency(evidence_db):
 
 
 def test_directed_difference_validates_question_order(evidence_db):
-    messages, assertions = evidence_db
+    messages = evidence_db
     first = "Alice spent $30."
     second = "Bob spent $18."
     first_id = _message(messages, first, "2024-02-01")
     second_id = _message(messages, second, "2024-02-02")
     operands = _ground(
         messages,
-        assertions,
         [
             _raw(first_id, first, first, value=30, unit="usd", label="Alice"),
             _raw(second_id, second, second, value=18, unit="usd", label="Bob"),
@@ -477,14 +435,13 @@ def test_directed_difference_validates_question_order(evidence_db):
 
 
 def test_date_filter_interval_order_and_cardinality(evidence_db):
-    messages, assertions = evidence_db
+    messages = evidence_db
     first = "The PlankChallenge happened on 2023-03-15."
     second = "The launch happened on 2023-03-18."
     first_id = _message(messages, first, "2023-03-15")
     second_id = _message(messages, second, "2023-03-18")
     operands = _ground(
         messages,
-        assertions,
         [
             _raw(
                 first_id,
@@ -528,7 +485,7 @@ def test_date_filter_interval_order_and_cardinality(evidence_db):
 
 
 def test_temporal_filter_revalidates_exact_cardinality(evidence_db):
-    messages, assertions = evidence_db
+    messages = evidence_db
     rows = [
         ("Alpha happened on 2023-03-15.", "Alpha", "2023-03-15"),
         ("Beta happened on 2023-03-15.", "Beta", "2023-03-15"),
@@ -538,7 +495,7 @@ def test_temporal_filter_revalidates_exact_cardinality(evidence_db):
     for content, label, day in rows:
         store_id = _message(messages, content, day)
         raw.append(_raw(store_id, content, content, label=label, date=day))
-    engine = SimpleNamespace(_store=messages, _assertions=assertions)
+    engine = SimpleNamespace(_store=messages)
     args = {
         "question": "Which three events happened 5 days ago?",
         "question_date": "2023-03-20",
@@ -552,7 +509,6 @@ def test_temporal_filter_revalidates_exact_cardinality(evidence_db):
     # A direct executor control proves a complete in-window population remains valid.
     grounded = _ground(
         messages,
-        assertions,
         raw[:2] + [
             _raw(
                 _message(messages, "Gamma happened on 2023-03-15.", "2023-03-15"),
@@ -573,7 +529,7 @@ def test_temporal_filter_revalidates_exact_cardinality(evidence_db):
 
 
 def test_order_projects_requested_ordinal_and_preserves_full_order(evidence_db):
-    messages, assertions = evidence_db
+    messages = evidence_db
     rows = [
         ("Alpha happened on 2023-03-10.", "Alpha", "2023-03-10"),
         ("Beta happened on 2023-03-11.", "Beta", "2023-03-11"),
@@ -583,7 +539,7 @@ def test_order_projects_requested_ordinal_and_preserves_full_order(evidence_db):
     for content, label, day in rows:
         store_id = _message(messages, content, day)
         operands.append(_raw(store_id, content, content, label=label, date=day))
-    engine = SimpleNamespace(_store=messages, _assertions=assertions)
+    engine = SimpleNamespace(_store=messages)
 
     for question, expected in (
         ("Which event was first?", "Alpha"),
@@ -619,12 +575,11 @@ def test_order_projects_requested_ordinal_and_preserves_full_order(evidence_db):
 
 
 def test_how_long_ago_uses_one_anchored_operand(evidence_db):
-    messages, assertions = evidence_db
+    messages = evidence_db
     content = "I visited Paris on 2023-03-18."
     store_id = _message(messages, content, "2023-03-18")
     operands = _ground(
         messages,
-        assertions,
         [_raw(store_id, content, content, date="2023-03-18")],
         question_date="2023-03-20",
     )
@@ -640,98 +595,27 @@ def test_how_long_ago_uses_one_anchored_operand(evidence_db):
     assert execute_plan(plan, operands).trace.result == "2 days"
 
 
-def test_latest_fact_requires_complete_nonconflicting_assertion_state(evidence_db):
-    messages, assertions = evidence_db
-    first = "My current city is Paris."
-    second = "My current city is Berlin."
-    first_id = _message(messages, first, "2024-01-01")
-    second_id = _message(messages, second, "2024-02-01")
-    snapshots = [assertions.snapshot_source(first_id), assertions.snapshot_source(second_id)]
-    assertion_ids = []
-    for snapshot, city, day in zip(snapshots, ("Paris", "Berlin"), ("2024-01-01", "2024-02-01")):
-        start = snapshot.content.index(city)
-        result = assertions.publish_source(
-            snapshot,
-            [AssertionCandidate(
-                source_span_start=start,
-                source_span_end=start + len(city),
-                subject_key="user:self",
-                predicate_key="location.city",
-                object_value=city,
-                value_text=city,
-                kind="status",
-                event_at=_epoch(day),
-            )],
-        )
-        assertion_ids.append(result.assertion_ids[0])
-
-    grounded = _ground(
-        messages,
-        assertions,
-        [
-            {"assertion_id": assertion_ids[0], "value": "Paris", "label": "Paris"},
-            {"assertion_id": assertion_ids[1], "value": "Berlin", "label": "Berlin"},
-        ],
-    )
-    plan = compile_evidence_plan("What is my current city?").plan
-    decision = execute_plan(plan, grounded)
-    assert decision.status == "fallback"
-    assert "unresolved conflicting" in decision.reason
-
-    third = "My current city is now Rome, replacing Paris and Berlin."
-    third_id = _message(messages, third, "2024-03-01")
-    third_snapshot = assertions.snapshot_source(third_id)
-    start = third.index("Rome")
-    third_candidate = AssertionCandidate(
-        source_span_start=start,
-        source_span_end=start + len("Rome"),
-        subject_key="user:self",
-        predicate_key="location.city",
-        object_value="Rome",
-        value_text="Rome",
-        kind="status",
-        event_at=_epoch("2024-03-01"),
-    )
-    third_assertion_id = assertions.assertion_id_for(third_snapshot, third_candidate)
-    relation_start = third.index("replacing")
-    relations = [
-        AssertionRelationCandidate(
-            source_span_start=relation_start,
-            source_span_end=len(third),
-            from_assertion_id=third_assertion_id,
-            relation_type="supersedes",
-            to_assertion_id=old_id,
-        )
-        for old_id in assertion_ids
-    ]
-    assertions.publish_source(
-        third_snapshot,
-        [third_candidate],
-        relations=relations,
-    )
-    resolved = _ground(
-        messages,
-        assertions,
-        [
-            {"assertion_id": assertion_ids[0], "value": "Paris", "label": "Paris"},
-            {"assertion_id": assertion_ids[1], "value": "Berlin", "label": "Berlin"},
-            {"assertion_id": third_assertion_id, "value": "Rome", "label": "Rome"},
-        ],
-    )
-    latest = execute_plan(plan, resolved)
-    assert latest.status == "computed"
-    assert latest.trace.result == "Rome"
+def test_latest_fact_and_stored_fact_ids_fall_back(evidence_db):
+    """The stored facts went in v0.36.0 (#1246); both answers are the ones a default install always gave."""
+    messages = evidence_db
+    text = "My current city is Paris."
+    store_id = _message(messages, text, "2024-01-01")
+    grounded = _ground(messages, [_raw(store_id, text, text, value="Paris", label="Paris")])
+    decision = execute_plan(compile_evidence_plan("What is my current city?").plan, grounded)
+    assert (decision.status, decision.reason) == ("fallback", "latest_fact requires typed assertion operands")
+    refused = ground_evidence([{"assertion_id": "a" * 64, "value": "Paris"}], messages=messages)
+    assert (refused.status, refused.reason) == (
+        "fallback", "operands[0]: assertion_id requires the V4 assertion store")
 
 
 def test_verifier_preserves_result_entities_units_and_exact_citations(evidence_db):
-    messages, assertions = evidence_db
+    messages = evidence_db
     first = "Alice spent $30."
     second = "Bob spent $18."
     first_id = _message(messages, first, "2024-02-01")
     second_id = _message(messages, second, "2024-02-02")
     operands = _ground(
         messages,
-        assertions,
         [
             _raw(first_id, first, first, value=30, unit="usd", label="Alice"),
             _raw(second_id, second, second, value=18, unit="usd", label="Bob"),
@@ -762,21 +646,21 @@ def test_question_date_boundary_is_utc_end_of_day():
 
 
 def test_public_compute_rejects_terminal_question_date_without_overflow(evidence_db):
-    messages, assertions = evidence_db
+    messages = evidence_db
     result = json.loads(lcm_compute(
         {
             "question": "What happened 1 day ago?",
             "question_date": "9999-12-31",
             "operands": [],
         },
-        engine=SimpleNamespace(_store=messages, _assertions=assertions),
+        engine=SimpleNamespace(_store=messages),
     ))
     assert result["status"] == "fallback"
     assert result["reason"] == "question_date must be a valid timezone-unambiguous ISO date"
 
 
 def test_public_compute_tool_reports_stages_and_discards_mutated_candidate(evidence_db):
-    messages, assertions = evidence_db
+    messages = evidence_db
     first = "Alice spent $30."
     second = "Bob spent $18."
     first_id = _message(messages, first, "2024-02-01")
@@ -789,7 +673,7 @@ def test_public_compute_tool_reports_stages_and_discards_mutated_candidate(evide
             _raw(second_id, second, second, value=18, unit="usd", label="Bob"),
         ],
     }
-    engine = SimpleNamespace(_store=messages, _assertions=assertions)
+    engine = SimpleNamespace(_store=messages)
     computed = json.loads(lcm_compute(args, engine=engine))
     assert computed["status"] == "computed"
     assert computed["answer"].startswith("$12 ")
@@ -816,7 +700,7 @@ def test_public_compute_tool_reports_stages_and_discards_mutated_candidate(evide
 
 
 def test_public_compute_tool_requires_closed_cardinality(evidence_db):
-    messages, assertions = evidence_db
+    messages = evidence_db
     content = "I visited Paris."
     store_id = _message(messages, content, "2024-02-01")
     response = json.loads(lcm_compute(
@@ -826,14 +710,14 @@ def test_public_compute_tool_requires_closed_cardinality(evidence_db):
                 _raw(store_id, content, content, key="Paris", label="Paris")
             ],
         },
-        engine=SimpleNamespace(_store=messages, _assertions=assertions),
+        engine=SimpleNamespace(_store=messages),
     ))
     assert response["status"] == "fallback"
     assert response["reason"] == "operation requires explicit evidence_complete=true"
 
 
 def test_count_distinct_rejects_question_subject_as_canonical_key(evidence_db):
-    messages, assertions = evidence_db
+    messages = evidence_db
     paris = "Alice visited Paris."
     rome = "Alice visited Rome."
     paris_id = _message(messages, paris, "2024-02-01")
@@ -846,7 +730,7 @@ def test_count_distinct_rejects_question_subject_as_canonical_key(evidence_db):
             _raw(rome_id, rome, rome, key="alice", unit="item"),
         ],
     }
-    engine = SimpleNamespace(_store=messages, _assertions=assertions)
+    engine = SimpleNamespace(_store=messages)
 
     rejected = json.loads(lcm_compute(args, engine=engine))
     accepted = json.loads(lcm_compute(
@@ -870,13 +754,13 @@ def test_count_distinct_rejects_question_subject_as_canonical_key(evidence_db):
 
 
 def test_named_sum_binds_each_value_to_its_requested_summand(evidence_db):
-    messages, assertions = evidence_db
+    messages = evidence_db
     taxi = "Taxi $20, dinner $50."
     hotel = "Hotel $100, flight $500."
     taxi_id = _message(messages, taxi, "2024-02-01")
     hotel_id = _message(messages, hotel, "2024-02-02")
     question = "What was the total of the taxi and hotel?"
-    engine = SimpleNamespace(_store=messages, _assertions=assertions)
+    engine = SimpleNamespace(_store=messages)
 
     wrong_values = json.loads(lcm_compute(
         {

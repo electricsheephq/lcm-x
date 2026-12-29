@@ -14,7 +14,6 @@ import time
 import pytest
 
 from hermes_lcm import dag, db_bootstrap, lifecycle_state, store, vector_store
-from hermes_lcm.assertion_store import AssertionStore
 from hermes_lcm.dag import SummaryDAG, SummaryNode
 from hermes_lcm.lifecycle_state import LifecycleStateStore
 from hermes_lcm.query_view_store import QueryViewStore
@@ -27,8 +26,8 @@ pytestmark = pytest.mark.usefixtures("fixed_sqlite")  # the golden holds the sta
 
 
 CORE_CASES = ("store", "dag")
-WRITABLE_CASES = ("trajectory", "assertion", "rollup", "query_view", "lifecycle", "vector", *CORE_CASES)
-CASES = ("trajectory", "trajectory_ro", "assertion", "assertion_ro", "rollup", "query_view", "lifecycle", "vector", *CORE_CASES)
+WRITABLE_CASES = ("trajectory", "rollup", "query_view", "lifecycle", "vector", *CORE_CASES)
+CASES = ("trajectory", "trajectory_ro", "rollup", "query_view", "lifecycle", "vector", *CORE_CASES)
 GOLDEN = Path(__file__).with_name("fixtures") / "connection_recipes.json"
 
 
@@ -100,8 +99,6 @@ def construct(kind, path):
             ),
             asset_root=path.parent, read_only=kind.endswith("_ro"),
         )
-    if kind.startswith("assertion"):
-        return AssertionStore(path, read_only=kind.endswith("_ro"))
     return {
         "rollup": RollupStore, "query_view": QueryViewStore,
         "lifecycle": LifecycleStateStore, "vector": VectorStore,
@@ -206,7 +203,7 @@ def test_future_core_version_refused_before_writable_setup(kind, tmp_path, monke
             conn.close()
 
 
-@pytest.mark.parametrize("kind", ("trajectory_ro", "assertion_ro"))
+@pytest.mark.parametrize("kind", ("trajectory_ro",))
 def test_read_only_open_preserves_database_bytes(kind, tmp_path):
     path = tmp_path / "read only #?.db"
     prepare(kind, path)

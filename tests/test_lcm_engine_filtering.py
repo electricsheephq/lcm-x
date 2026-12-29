@@ -286,42 +286,6 @@ class TestMessageFiltering:
         assert "sk-ignore" not in str(appended_replay[0].get("content", ""))
         assert appended_replay[1]["content"] == "visible appended turn"
 
-    def test_extraction_uses_same_ignored_dependency_filtered_view_as_summary(self, tmp_path, monkeypatch):
-        engine = self._make_engine(
-            tmp_path,
-            "lcm_msg_ignore_extraction_filtered_view.db",
-            fresh_tail_count=1,
-            leaf_chunk_tokens=10,
-            ignore_message_patterns=["SECRET"],
-            extraction_enabled=True,
-        )
-        captured: dict[str, str] = {}
-
-        def capture_extraction(**kwargs):
-            captured["serialized"] = kwargs["serialized_messages"]
-
-        def capture_summary(**kwargs):
-            captured["summary_text"] = kwargs["text"]
-            return "visible summary\n[Expand for details: visible]", 1
-
-        monkeypatch.setattr(lcm_engine, "extract_before_compaction", capture_extraction)
-        monkeypatch.setattr(lcm_engine, "summarize_with_escalation", capture_summary)
-        messages = [
-            {"role": "user", "content": "SECRET ignored backlog must not extract " + "x" * 200},
-            {"role": "assistant", "content": "dependent assistant reply must not extract"},
-            {"role": "user", "content": "visible backlog should extract " + "y" * 200},
-            {"role": "assistant", "content": "fresh tail"},
-        ]
-
-        engine.compress(messages, current_tokens=count_messages_tokens(messages))
-
-        assert "visible backlog should extract" in captured["serialized"]
-        assert "visible backlog should extract" in captured["summary_text"]
-        assert "SECRET" not in captured["serialized"]
-        assert "dependent assistant reply" not in captured["serialized"]
-        assert "SECRET" not in captured["summary_text"]
-        assert "dependent assistant reply" not in captured["summary_text"]
-
     def test_source_ids_exclude_historical_rows_ignored_by_current_filter(self, tmp_path, monkeypatch):
         db_path = tmp_path / "lcm_msg_ignore_source_ids_exclude_historical.db"
         first = LCMEngine(

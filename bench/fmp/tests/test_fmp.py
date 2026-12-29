@@ -357,9 +357,7 @@ def test_toolset_is_production_registration_under_effective_config(stores, quest
     with stores.engine(question) as (engine, _):
         names = [s["function"]["name"] for s in delivery.schemas(engine)]
         assert "lcm_expand_query" not in names and not {"lcm_status", "lcm_inspect", "lcm_doctor"} & set(names)
-        assert "lcm_query_state" not in names and "lcm_compile_evidence" in names
-        engine._config.assertions_enabled = True
-        assert "lcm_query_state" in [s["function"]["name"] for s in delivery.schemas(engine)]
+        assert "lcm_compile_evidence" in names
     production = [s["name"] for s in LCMEngine.get_tool_schemas(SimpleNamespace(_omitted_tool_names=set))]
     assert set(names) < set(production)
     assert delivery.dispatch("lcm_expand_query", {}, None, delivery.schemas(engine)).startswith('{"error"')

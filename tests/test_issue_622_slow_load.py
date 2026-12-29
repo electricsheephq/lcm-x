@@ -739,7 +739,6 @@ def test_n3_null_ingested_at_falls_back_to_timestamp_in_reasoning(tmp_path):
         grounded, error = _ground_one(
             {"store_id": store_id, "span_start": 0, "span_end": len(quote), "quote": quote},
             messages=store,
-            assertions=None,
             as_of=time.time() + 3600,
             session_dates=None,
         )
@@ -767,7 +766,6 @@ def test_n3_non_null_ingested_at_zero_is_kept_in_reasoning(tmp_path):
         grounded, error = _ground_one(
             {"store_id": store_id, "span_start": 0, "span_end": len(quote), "quote": quote},
             messages=store,
-            assertions=None,
             as_of=75.0,
             session_dates=None,
         )

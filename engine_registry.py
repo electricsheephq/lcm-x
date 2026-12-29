@@ -191,9 +191,6 @@ class _ModuleDrainHook:
                 maintenance_scheduler._ROLLUP_MAINTENANCE_SCHEDULER.retire_owner(
                     rollup_owner, timeout=remaining(),
                 )
-            assertion_idle = getattr(engine, "_assertion_extraction_idle", None)
-            if assertion_idle is not None and not assertion_idle.is_set():
-                assertion_idle.wait(remaining())
 
         if drain_paths:
             leaf_prep.wait_idle_for_paths(drain_paths, remaining())
@@ -586,9 +583,6 @@ class EngineUnloadGroup:
                     maintenance_scheduler._ROLLUP_MAINTENANCE_SCHEDULER.retire_owner(
                         rollup_owner, timeout=remaining(),
                     )
-                assertion_idle = getattr(engine, "_assertion_extraction_idle", None)
-                if assertion_idle is not None and not assertion_idle.is_set():
-                    assertion_idle.wait(remaining())
 
             leaf_prep.discard_for_owner(self)
             leaf_prep.wait_idle_for_owner(self, remaining())

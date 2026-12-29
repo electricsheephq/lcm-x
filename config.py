@@ -965,7 +965,7 @@ def _warn_env_range(name: str, value: Any, warnings: list[str]) -> None:
     elif name == "leaf_chunk_tokens":
         effect += f"; treated as {minimum} for leaf sizing"
     elif name == "summary_timeout_ms":
-        effect += "; summary calls receive a timeout of <=0 s; only pre-compaction extraction is floored at 0.001 s"
+        effect += "; summary calls receive a timeout of <=0 s"
     elif name == "retention_archive_days":
         effect += "; retention archive eligibility gets no age floor below 1 day"
     warnings.append(f"out-of-range env {key}={repr(raw)[:40]} (must be {bounds}); {effect}")
@@ -1157,28 +1157,30 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("summary_citation_dates", "LCM_SUMMARY_CITATION_DATES", bool),
     _EnvFieldSpec("summary_time_zone", "LCM_SUMMARY_TIME_ZONE", str),
     _EnvFieldSpec("summary_sender_platforms", "LCM_SUMMARY_SENDER_PLATFORMS", str),
-    _EnvFieldSpec("extraction_enabled", "LCM_EXTRACTION_ENABLED", bool),
-    _EnvFieldSpec("extraction_model", "LCM_EXTRACTION_MODEL", str),
-    _EnvFieldSpec("extraction_output_path", "LCM_EXTRACTION_OUTPUT_PATH", str),
-    _EnvFieldSpec("entities_enabled", "LCM_ENTITIES_ENABLED", bool),
-    _EnvFieldSpec("assertions_enabled", "LCM_ASSERTIONS_ENABLED", bool),
+    _EnvFieldSpec("extraction_enabled", "LCM_EXTRACTION_ENABLED", bool, removed="v0.36.0"),
+    _EnvFieldSpec("extraction_model", "LCM_EXTRACTION_MODEL", str, removed="v0.36.0"),
+    _EnvFieldSpec("extraction_output_path", "LCM_EXTRACTION_OUTPUT_PATH", str, removed="v0.36.0"),
+    _EnvFieldSpec("entities_enabled", "LCM_ENTITIES_ENABLED", bool, removed="v0.36.0"),
+    _EnvFieldSpec("assertions_enabled", "LCM_ASSERTIONS_ENABLED", bool, removed="v0.36.0"),
     _EnvFieldSpec("query_views_enabled", "LCM_QUERY_VIEWS_ENABLED", bool),
     _EnvFieldSpec(
         "adaptive_retrieval_enabled", "LCM_ADAPTIVE_RETRIEVAL_ENABLED", bool
     ),
     _EnvFieldSpec(
-        "assertion_extraction_enabled", "LCM_ASSERTION_EXTRACTION_ENABLED", bool
+        "assertion_extraction_enabled", "LCM_ASSERTION_EXTRACTION_ENABLED", bool, removed="v0.36.0"
     ),
-    _EnvFieldSpec("assertion_extraction_model", "LCM_ASSERTION_EXTRACTION_MODEL", str),
+    _EnvFieldSpec("assertion_extraction_model", "LCM_ASSERTION_EXTRACTION_MODEL", str, removed="v0.36.0"),
     _EnvFieldSpec(
         "assertion_extraction_max_sources_per_pass",
         "LCM_ASSERTION_EXTRACTION_MAX_SOURCES_PER_PASS",
         int,
+        removed="v0.36.0",
     ),
     _EnvFieldSpec(
         "assertion_extraction_timeout_seconds",
         "LCM_ASSERTION_EXTRACTION_TIMEOUT_SECONDS",
         float,
+        removed="v0.36.0",
     ),
     _EnvFieldSpec("sensitive_patterns_enabled", "LCM_SENSITIVE_PATTERNS_ENABLED", bool),
     _EnvFieldSpec("embedding_privacy_enabled", "LCM_EMBEDDING_PRIVACY_ENABLED", bool),
@@ -1443,21 +1445,15 @@ class LCMConfig:
     # Custom instructions injected into all summarization prompts
     custom_instructions: str = ""
 
-    # -- Pre-compaction extraction ---
-    # Extract decisions/commitments to files before compaction
+    # Removed in v0.36.0; parsed and ignored (#1246)
     extraction_enabled: bool = False
-    # Model for extraction (empty = fall back to summary_model)
     extraction_model: str = ""
-    # Directory for daily extraction files (empty = auto: ~/.hermes/lcm-extractions/)
     extraction_output_path: str = ""
 
-    # First flag-on open creates entity_memory_v1 (six tables); flag-off preserves them.
-    # Rollback/forget boundary: docs/entities-adr.md D11 (forget is not purge).
+    # Removed in v0.36.0; parsed and ignored (#1246). Its six tables stay in stores that have them.
     entities_enabled: bool = False
 
-    # -- V4 assertion sidecar --
-    # Materializes the rebuildable assertion tables in the same profile lcm.db.
-    # This does not enable extraction or backfill; it only binds schema/read APIs.
+    # Removed in v0.36.0; parsed and ignored (#1246). Its three tables stay in stores that have them.
     assertions_enabled: bool = False
     # Materializes demand-shaped query evidence views in the same profile DB.
     # Default off; enabling this store does not invoke a model or retrieval provider.
@@ -1466,14 +1462,10 @@ class LCMConfig:
     # binds the same-database query-view store needed for warm evidence reuse.
     # The controller itself never invokes a model or provider.
     adaptive_retrieval_enabled: bool = False
-    # Enables the separate structured exact-row extractor. Default off: merely
-    # enabling the assertion store never performs a model/provider call.
+    # Removed in v0.36.0; parsed and ignored (#1246)
     assertion_extraction_enabled: bool = False
-    # Empty falls back to extraction_model, then summary_model.
     assertion_extraction_model: str = ""
-    # Per pre-compaction batch. Runtime clamps to [1, 8].
     assertion_extraction_max_sources_per_pass: int = 4
-    # Per exact source provider call. Runtime clamps to [0.1, 120] seconds.
     assertion_extraction_timeout_seconds: float = 30.0
 
     # -- Sensitive-pattern handling ---
