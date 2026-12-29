@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Event, Lock, get_ident
 
 import pytest
 
@@ -1001,6 +1001,56 @@ def test_a_no_is_never_overwritten(chats):
     assert _began(chats)["own"] == ""
 
 
+def test_a_failed_no_survives_another_agents_pending_note_removal(chats, monkeypatch):
+    _begin(chats, HERE, "own")
+    other = Chats(chats.path)
+    _bind(other, "own", **HERE)
+    key, path = "session_began:own", str(chats.engine._db_path)
+    main = get_ident()
+    attempted, failed = Event(), Event()
+    connect = engine.writer_connection
+
+    class ObservedLock:
+        def __init__(self):
+            self.lock = Lock()
+
+        def __enter__(self):
+            if not self.lock.acquire(blocking=False):
+                attempted.set()
+                self.lock.acquire()
+
+        def __exit__(self, *exc):
+            self.lock.release()
+
+    def writer(*args, **kwargs):
+        if get_ident() != main:
+            failed.set()
+            attempted.set()
+            raise sqlite3.OperationalError("database is locked")
+        return connect(*args, **kwargs)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        writes = []
+
+        class Pending(dict):
+            def pop(self, name, default=None):
+                if name == key and not writes:
+                    writes.append(pool.submit(other.engine._record_where_it_began, "own", DM, named=True))
+                    assert attempted.wait(timeout=5)
+                return super().pop(name, default)
+
+        monkeypatch.setattr(engine, "_UNWRITTEN_BEGINNINGS", {path: Pending({key: GROUP})})
+        monkeypatch.setitem(getattr(engine, "_BEGINNING_LOCKS", {}), path, ObservedLock())
+        monkeypatch.setattr(engine, "writer_connection", writer)
+        chats.engine._record_where_it_began("own", GROUP, named=True)
+        assert len(writes) == 1
+        writes[0].result(timeout=5)
+        assert failed.is_set() and _began(chats) == {"own": GROUP}
+
+    chats.engine._record_where_it_began("own", GROUP, named=True)
+    assert _began(chats) == {"own": ""}
+
+
 # A text is shown only if every message behind it was said in this conversation.
 
 @pytest.mark.parametrize("before, viewer", [
@@ -1249,6 +1299,27 @@ def test_the_last_finished_session_checks_a_copy_written_after_the_window(tmp_pa
     answer = json.dumps(chats.ask(period))
     assert "words from another room" not in answer
     assert "a Saturday word from this room" in answer
+
+
+@pytest.mark.parametrize("period", [f"date:{(NOON - timedelta(days=4)).date()}", "7d"])
+def test_the_last_finished_session_checks_a_late_copy_before_compaction(tmp_path, period):
+    chats = Chats(tmp_path, temporal_rollups_enabled=False)
+    _begin(chats, HERE, "before")
+    sent = NOON - timedelta(days=4)
+    copy = "[Recent Summary (d0, node 99)]\nunknown summary words\n[Expand for details: node link]\n\nmy words"
+    copied = chats.say("before", copy, at=sent, stored=sent + timedelta(days=2), **HERE)
+    chats.summary("before", copy, copied, at=sent)
+    chats.say("before", "a word from this room", at=sent, **HERE)
+    _hermes(chats, "compacted", parent="before", model_config=None)
+    _bind(chats, "compacted", **HERE, boundary_reason="compression", old_session_id="before")
+    chats.say("compacted", "after compaction", **HERE)
+    chats.engine._store._ensure_identity_anchor_schema()
+    chats.engine.on_session_end("compacted", [])
+    _begin(chats, HERE, "current", parent="compacted", model_config='{"_reset_from":"compacted"}')
+
+    answer = json.dumps(chats.ask(period))
+    assert "unknown summary words" not in answer
+    assert "a word from this room" in answer
 
 
 def test_the_last_finished_session_shows_no_such_text_on_an_empty_day_either(tmp_path):

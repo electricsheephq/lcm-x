@@ -375,6 +375,7 @@ _ASSERTION_EXTRACTION_PROCESS_SLOT = threading.BoundedSemaphore(1)
 _EMBEDDING_SCHEMA_READY: set[tuple[Path, bool]] = set()
 # Where sessions began, by store and metadata key, until it can be written: the next agent of this process does it.
 _UNWRITTEN_BEGINNINGS: dict[str, dict[str, Any]] = {}
+_BEGINNING_LOCKS: dict[str, threading.Lock] = {}
 _EMBEDDING_SCHEMA_LOCK = threading.Lock()
 
 _EMBEDDING_RETIRE_TIMEOUT_S = 2.0
@@ -7977,9 +7978,13 @@ class LCMEngine(
         try:
             key, store = session_began_key(session_id), str(self._db_path)
             unwritten = _UNWRITTEN_BEGINNINGS.setdefault(store, {})
+            lock = _BEGINNING_LOCKS.setdefault(store, threading.Lock())
 
             def note(key):
-                return unwritten[key] if key in unwritten else self._store.read_metadata_json(key)
+                with lock:
+                    if key in unwritten:
+                        return unwritten[key]
+                return self._store.read_metadata_json(key)
             began = note(key)
             # Agents that come without a conversation id: the one that only compacts before a turn; the chats that the dashboard or
             # `hermes serve` runs in its own process; one that a program makes, also as "cli". Only the first adds nothing from
@@ -7988,10 +7993,12 @@ class LCMEngine(
             away = not named and app not in (_CLEANUP_HELPER_PLATFORM, *place.split(":")[2:3]) and (app != "cli" or place.startswith(
                 "agent:") and getattr(self._delegate_child_agent(session_id), "platform", app) not in (None, "", _CLEANUP_HELPER_PLATFORM))
             if began != "" and (away and (began or conversation_id).startswith("agent:") or began and named and began != conversation_id):
-                unwritten[key] = ""
+                with lock:
+                    unwritten[key] = ""
             elif began is None and (away or conversation_id.startswith("agent:")):
                 if note(SESSION_BEGAN_SINCE_KEY) is None:
-                    unwritten[SESSION_BEGAN_SINCE_KEY] = time.time()
+                    with lock:
+                        unwritten.setdefault(SESSION_BEGAN_SINCE_KEY, time.time())
                 with closing(sqlite3.connect(self._state_db_path().resolve().as_uri() + "?mode=ro", uri=True, timeout=0.4)) as host:
                     parent, config, said = host.execute(
                         "SELECT parent_session_id, model_config, EXISTS (SELECT 1 FROM messages WHERE session_id = sessions.id) "
@@ -8002,14 +8009,21 @@ class LCMEngine(
                     parent, began = session_id, None if said else conversation_id
                 if began is not None or not self._store.connection.execute(
                         "SELECT 1 FROM messages WHERE session_id = ? AND conversation_id = ?", (parent, conversation_id)).fetchone():
-                    unwritten[key] = began if began == conversation_id else ""
-            if notes := dict(unwritten):
+                    with lock:
+                        if began == conversation_id:
+                            unwritten.setdefault(key, began)
+                        else:
+                            unwritten[key] = ""
+            with lock:
+                notes = dict(unwritten)
+            if notes:
                 with closing(writer_connection(store, timeout=0.5)) as conn, conn:
                     conn.executemany("INSERT INTO metadata(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value "
                                      "WHERE value <> '\"\"'", [(name, json.dumps(value)) for name, value in notes.items()])
-                for name, value in notes.items():
-                    if unwritten.get(name) == value:  # Another agent of this process may have said no meanwhile.
-                        unwritten.pop(name, None)
+                with lock:
+                    for name, value in notes.items():
+                        if unwritten.get(name) == value:  # Another agent of this process may have said no meanwhile.
+                            unwritten.pop(name, None)
         except Exception:
             logger.debug("LCM could not note where session %s began", session_id, exc_info=True)
 

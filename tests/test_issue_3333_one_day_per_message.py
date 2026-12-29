@@ -701,6 +701,17 @@ def test_a_day_may_be_twice_as_long_as_a_first_level_summary(world):
     assert not any("answer to" in "".join(part.get("messages", [])) for part in world.parts(TUESDAY))
 
 
+def test_a_day_trims_its_only_message_to_the_request_budget(world):
+    world.engine._config.leaf_chunk_tokens = 120
+    world.leaf(world.say(TUESDAY + NINE, "A long message " + "word " * 2_000),
+               world.say(WEDNESDAY, "from another day"), text="Both days.")
+
+    world.build(TUESDAY)
+    request, = world.requests
+    assert 0 < rollup_builder.count_tokens(request) <= 2 * world.engine._config.leaf_chunk_tokens
+    assert "A long message" in request and "from another day" not in request
+
+
 def test_what_tools_returned_gives_way_first(world):
     call = {"id": "call", "type": "function", "function": {"name": "terminal", "arguments": "{}"}}
     night = [{"content": "", "role": "assistant", "tool_calls": [call]},

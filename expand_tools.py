@@ -207,7 +207,7 @@ def _shown_tool_calls(stored: dict[str, Any], max_tokens: int | None = None, con
     With ``max_tokens``, the calls share what ``content`` leaves of it, in their order, but each gets at least 200
     characters of its arguments; without it, each gets 400. No fields for a message without calls. A form that is not
     the usual one is shown as text, inline data as a mark. No cut splits a mark or a placeholder. The hint stands
-    beside the list: the cloud reader rewrites ids only there."""
+    beside the list: the cloud reader rewrites ids only there. Names are capped at the same 200 or 400 characters."""
     calls = stored.get("tool_calls")
     if not calls:
         return {}, 0
@@ -220,17 +220,19 @@ def _shown_tool_calls(stored: dict[str, Any], max_tokens: int | None = None, con
         marks = _UNCUT.finditer(arguments)
         return arguments[:next((m.end() for m in marks if m.start() < size < m.end()), size)]
 
-    wanted: list[tuple[str, str, int]] = []
+    least = 400 if max_tokens is None else 200
+    wanted: list[tuple[str, bool, str, int]] = []
     for call in calls if isinstance(calls, list) else [calls]:
         fields = call if isinstance(call, dict) else {}
         fields = fields["function"] if isinstance(fields.get("function"), dict) else fields
         name = fields.get("name")
+        name = "" if name is None else _without_inline_data(text(name))
+        shown_name = cut(name, least)
         arguments = text(fields.get("arguments", call))
-        wanted.append(("" if name is None else _without_inline_data(text(name)), _without_inline_data(arguments), len(arguments)))
-    least = 400 if max_tokens is None else 200
-    used = count_tokens(content) + sum(count_tokens(name) + count_tokens(cut(arguments, least)) for name, arguments, _ in wanted)
+        wanted.append((shown_name, len(shown_name) < len(name), _without_inline_data(arguments), len(arguments)))
+    used = count_tokens(content) + sum(count_tokens(name) + count_tokens(cut(arguments, least)) for name, _, arguments, _ in wanted)
     shown: list[dict[str, Any]] = []
-    for name, arguments, stored_chars in wanted:
+    for name, name_truncated, arguments, stored_chars in wanted:
         part = cut(arguments, least)
         if max_tokens is not None and used < max_tokens and len(part) < len(arguments):
             before = count_tokens(part)
@@ -238,9 +240,10 @@ def _shown_tool_calls(stored: dict[str, Any], max_tokens: int | None = None, con
             part = max(part, cut(arguments, len(fits)), key=len)
             used += count_tokens(part) - before
         shown.append({"name": name, "arguments": part, "arguments_chars": stored_chars,
+                      **({"name_truncated": True} if name_truncated else {}),
                       **({"arguments_truncated": True} if len(part) < len(arguments) else {})})
     result: dict[str, Any] = {"tool_calls": shown}
-    if stored.get("session_id") and any("arguments_truncated" in call for call in shown):
+    if stored.get("session_id") and any("name_truncated" in call or "arguments_truncated" in call for call in shown):
         result["session_hint"] = (f"lcm_load_session(session_id={stored['session_id']!r}, "
                                   f"after_store_id={stored['store_id'] - 1}, limit=1)")
     return result, used
