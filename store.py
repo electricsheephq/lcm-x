@@ -133,7 +133,8 @@ def ledger_digest(salt: bytes, *parts) -> bytes:
 
 
 _MESSAGE_ROLE_BIAS_SQL = "CASE m.role WHEN 'user' THEN 0 WHEN 'assistant' THEN 1 WHEN 'tool' THEN 2 ELSE 1 END"
-_OWN_TOOL_NAMES = frozenset(spec.name for spec in TOOL_REGISTRY)
+# Stored answers from tools removed in v0.36.0 still rank as copies of their source rows.
+_OWN_TOOL_NAMES = frozenset({*(spec.name for spec in TOOL_REGISTRY), "lcm_memory", "lcm_query_state"})
 _OPENED_OUTPUT = "externalized_ref"  # stands in the first 40 characters of an answer that opens a saved output
 _MESSAGE_TIME_COLUMNS = ("ingested_at", "observed_at", "observed_at_source")
 _MESSAGE_SELECT_COLUMNS = (

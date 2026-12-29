@@ -37,8 +37,6 @@ When the last registration for a profile unloads, surviving clones can
 still ingest and use text recall. Queued embedding jobs may be discarded;
 messages stored while disabled can lack vectors. After re-enable, the next
 session start schedules catch-up for enabled embeddings and rollups.
-Pre-compaction assertion extraction for a compaction during the disabled
-window is not rerun retroactively.
 
 ## Interrupted delegated children
 

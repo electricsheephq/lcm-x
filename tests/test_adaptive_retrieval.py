@@ -678,7 +678,7 @@ def test_candidate_and_context_caps_apply_before_return(monkeypatch, tmp_path):
         content = "x" * 2_400
         store_ids = [_append(engine, content) for _ in range(25)]
 
-        def many_exact_refs(args, *, engine):
+        def many_exact_refs(args, *, engine, **_kwargs):
             return json.dumps({
                 "results": [
                     {"store_id": store_id, "content": content, "content_offset": 0}
@@ -686,22 +686,22 @@ def test_candidate_and_context_caps_apply_before_return(monkeypatch, tmp_path):
                 ]
             })
 
-        monkeypatch.setattr(lcm_tools, "lcm_query_state", many_exact_refs)
+        monkeypatch.setattr(lcm_tools, "lcm_recall", many_exact_refs)
         started = _start(engine, minimum_refs=25)
         result = _call(
             engine,
             action="search",
             retrieval_id=started["retrieval_id"],
             missing_slot="visits",
-            tool="lcm_query_state",
-            tool_args={"subject_key": "user:self", "limit": 500},
+            tool="lcm_recall",
+            tool_args={"query": "visits", "limit": 500},
         )
         assert result["budgets"]["candidate_refs"] <= MAX_CANDIDATE_REFS
         assert result["budgets"]["context_tokens"] <= MAX_CONTEXT_TOKENS
         assert result["budgets"]["context_chars"] <= MAX_CONTEXT_CHARS
         assert result["budgets"]["exhausted"] is True
         assert result["rounds"][0]["result_truncated"] is True
-        assert result["rounds"][0]["tool_args"]["limit"] == 20
+        assert result["rounds"][0]["tool_args"]["limit"] == 8
     finally:
         engine.shutdown()
 

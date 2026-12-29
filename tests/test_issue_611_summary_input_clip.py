@@ -323,18 +323,6 @@ def test_consumer_leaf_call_and_recorder(tmp_path, monkeypatch, caplog):
         engine.shutdown()
 
 
-def test_consumer_extraction(tmp_path, monkeypatch):
-    seen = []
-    monkeypatch.setattr(lcm_engine, "extract_before_compaction",
-                        lambda **kwargs: seen.append(kwargs["serialized_messages"]) or True)
-    engine = _engine(tmp_path)
-    try:
-        engine._run_pre_compaction_extraction([_fact_message()])
-        assert len(seen) == 1 and FACT in seen[0]
-    finally:
-        engine.shutdown()
-
-
 def test_consumer_route_stop_verbatim_source(tmp_path, monkeypatch, caplog):
     seen = []
     real = lcm_engine.verbatim_source

@@ -40,7 +40,7 @@ Working rules:
 - At the computer (command line, Desktop) `lcm_recent` brings the other local chats of the window in `other_chats`: use them for "what did we do yesterday?" in a new chat, and read one without content, or with cut content, with the call in `load_rest` if it has one. Never call such a day empty. Anywhere else it brings only the earlier sessions of the same conversation, so an empty day there says nothing about other chats.
 - Do not treat open-cardinality results as complete without product-verifiable enumeration or coverage.
 - Use `lcm_compile_evidence` when a historical answer needs several named facets, exact operands, conflict handling, or latest-state selection; treat its semantic proposal as untrusted until the product returns validated evidence.
-- Keep default-off entity, assertion, query-view, adaptive-retrieval, and destructive operator paths default-off unless the user explicitly asks to enable them.
+- Keep default-off query-view, adaptive-retrieval, and destructive operator paths default-off unless the user explicitly asks to enable them.
 
 ## Checking whether a report or document is covered
 

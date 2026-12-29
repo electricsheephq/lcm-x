@@ -294,73 +294,6 @@ LCM_RECALL = {
     },
 }
 
-LCM_QUERY_STATE = {
-    "name": "lcm_query_state",
-    "description": (
-        "Query the opt-in V4 assertion sidecar for bounded, typed, source-cited state. "
-        "Use this when a question needs attributable current or historical facts, preferences, "
-        "recommendations, commitments, actions, or status. Every returned assertion includes an "
-        "exact message store_id, character span, and quote. Conflicting state is preserved rather "
-        "than resolved by recency. Returns status=disabled when assertions are not enabled."
-    ),
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "subject_key": {
-                "type": "string",
-                "description": (
-                    "Required canonical assertion subject, for example user:self, "
-                    "assistant:self, person:alex, or project:apollo."
-                ),
-            },
-            "predicate_key": {
-                "type": "string",
-                "description": "Optional canonical lowercase dotted predicate filter.",
-            },
-            "kinds": {
-                "type": "array",
-                "items": {
-                    "type": "string",
-                    "enum": [
-                        "fact",
-                        "event",
-                        "preference",
-                        "recommendation",
-                        "commitment",
-                        "action",
-                        "status",
-                        "quotation",
-                    ],
-                },
-                "maxItems": 8,
-                "description": "Optional assertion-kind filter.",
-            },
-            "scope_key": {
-                "type": "string",
-                "description": "Optional exact canonical scope filter; empty means unscoped.",
-            },
-            "speaker_role": {
-                "type": "string",
-                "enum": ["system", "user", "assistant", "tool", "unknown"],
-                "description": "Optional exact source-message role filter.",
-            },
-            "as_of": {
-                "anyOf": [{"type": "number"}, {"type": "string"}],
-                "description": (
-                    "Optional historical knowledge/validity boundary as Unix seconds or a "
-                    "timezone-aware ISO 8601 timestamp."
-                ),
-            },
-            "limit": {
-                "type": "integer",
-                "description": "Maximum assertion rows (default 25, hard upper bound 50).",
-                "default": 25,
-            },
-        },
-        "required": ["subject_key"],
-    },
-}
-
 LCM_COMPUTE = {
     "name": "lcm_compute",
     "description": (
@@ -870,7 +803,6 @@ LCM_RETRIEVE = {
                 "enum": [
                     "lcm_recall",
                     "lcm_recent",
-                    "lcm_query_state",
                     "lcm_load_session",
                     "lcm_expand",
                 ],
@@ -1333,23 +1265,6 @@ LCM_EXPAND_QUERY = {
     },
 }
 
-LCM_MEMORY = {
-    "name": "lcm_memory",
-    "description": "Read cited entity mentions across this profile's sessions; lookup a name and aliases, optionally rank mentions for a question, or list assertion subjects. Default off; no writes or model calls. Counts and first/last times cover all matching rows; carried times include time_uncertain: carried; snippets and facts are capped. Namespace ambiguity is shown, never resolved automatically.",
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "action": {"type": "string", "enum": ["lookup", "list"]},
-            "name": {"type": "string", "maxLength": 256, "description": "Required for lookup."},
-            "aliases": {"type": "array", "items": {"type": "string", "maxLength": 256}, "maxItems": 8},
-            "question": {"type": "string"},
-            "limit": {"type": "integer", "minimum": 1, "maximum": 200,
-                      "description": "Lookup: default 20, cap 50. List: default 50, cap 200."},
-        },
-        "required": ["action"],
-    },
-}
-
 
 def recall_guidance_schemas(schemas, variant):
     """Select read-path guidance without imports or changing the input schemas."""
@@ -1362,17 +1277,15 @@ def recall_guidance_schemas(schemas, variant):
             schema = {**schema, "description": schema["description"] + " " + (
                 "For questions that combine or compare facts from several conversations, read across "
                 "sessions to support totals, lists, changes over time, 'how many' or 'which ... first'. "
-                + ('With detail="answer_ready", check `provenance.answer_ready.sessions_delivered` '
-                   "against `provenance.answer_ready.sessions_in_pool`. "
-                   "If fewer sessions were delivered than are in the pool, call again with "
-                   if "Session delivery" not in schema["description"] else "To look for more sessions, call again with ") +
+                'With detail="answer_ready", check `provenance.answer_ready.sessions_delivered` '
+                "against `provenance.answer_ready.sessions_in_pool`. "
+                "If fewer sessions were delivered than are in the pool, call again with "
                 "`exclude_session_ids` set to the sessions you have read or raise `min_sessions`. "
-                "When a hit carries a session_hint, read around it using that hint. "
                 "Stop when cited spans support every part of the question or a call finds no new sessions; say what you could not find.")}
             params = schema["parameters"]
             schema = {**schema, "parameters": {**params, "properties": {**params["properties"],
                 "min_sessions": {"type": "integer", "minimum": 0, "maximum": 10,
-                    "description": "minimum distinct sessions in the window; 0 disables; when omitted uses LCM_RECALL_MIN_SESSIONS"}}}}
+                    "description": "minimum distinct sessions in the window; 0 or omitted disables"}}}}
         elif name == "lcm_load_session":
             params = schema["parameters"]
             schema = {**schema, "description": schema["description"].replace(
