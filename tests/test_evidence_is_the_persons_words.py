@@ -176,7 +176,9 @@ def test_the_stub_of_a_large_message_shows_no_evidence_from_the_summary(other_ch
 
     assert (evidence == [], refused, counted) == ((True, [SUMMARY_REFUSED], 0) if ours else (False, [], 1))
     assert (SUMMARY_REFUSED in str(result.get("reason"))) is ours
-    assert "lcm_expand(externalized_ref=" in ask("lcm_expand", store_id=row)["content"]  # the way to the file stays
+    opened = ask("lcm_expand", store_id=row, include_exact_ref=True)
+    assert "lcm_expand(externalized_ref=" in opened["content"]  # the way to the file stays
+    assert ("exact_ref" in opened) is not ours
 
 
 def test_a_row_that_no_tool_shows_is_missing_for_all_of_them(other_chat):  # noqa: F811
