@@ -35,7 +35,8 @@ SYSTEM_CUTS = tuple((re.compile(pattern), text) for pattern, text in (
 # The product's own fields that may say how to call a tool again (the tests take the names from the product). A name that
 # only ends like one of them is no field of the product: a message may be JSON itself.
 OWN = ("expand_hint", "externalized_expand_hint", "session_hint", "load_rest", "externalized_note", "scope_note",
-       "search_terms_note", "shortened_sections_note", "proactive_recall_note", "sweep_note")
+       "search_terms_note", "shortened_sections_note", "proactive_recall_note", "sweep_note",
+       "other_chats_note")
 FIELD = re.compile(rf'"({"|".join(OWN)})"\s*:\s*')
 # What a harness puts around a whole answer, up to the text that is the answer. No other text inside an answer is
 # opened: it quotes a stored message, whose words stay.

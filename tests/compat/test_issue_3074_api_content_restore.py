@@ -75,7 +75,14 @@ def _commit_pass(db, engine, history, original_sidecars, *, phase, plain_user):
     assert engine.last_compression_status == "compacted", (phase, engine._last_compression_noop_reason)
     assert compacted != history, phase
 
-    inserted = db.archive_and_compact(SESSION, compacted)
+    if hasattr(db, "archive_and_compact"):
+        inserted = db.archive_and_compact(SESSION, compacted)
+    else:
+        from agent.agent_init_session import stand_in_interface
+        from agent.conversation_compression_archive import commit_compaction
+
+        commit_compaction(db, stand_in_interface(db), SESSION, compacted)
+        inserted = len({row["_row_id"] for row in compacted})
     active = db.get_messages(SESSION)
     assert inserted == len(active) == len(compacted), phase
     assert {row["id"] for row in before}.isdisjoint(row["id"] for row in active), phase
@@ -131,6 +138,11 @@ def test_re_stored_user_sidecars_survive_compaction_and_restart(tmp_path, monkey
         assert "api_content" not in engine._last_active_replay_messages[-1]
 
         agent = SimpleNamespace(session_id=SESSION, _session_db=db)
+        if not hasattr(db, "set_message_api_content"):
+            # Like AIAgent, borrow the writer behind the plugin facade for the lifetime of this session.
+            from agent.agent_init_session import stand_in_interface
+
+            agent.persistence = stand_in_interface(db)
         _stamp_api_content_sidecar(agent, history, len(history) - 1, "", CONTEXT, preflight_compressed=False)
         assert CONTEXT in current["api_content"]
         reply_id = db.append_message(SESSION, "assistant", "Reply after the sidecar stamp.")

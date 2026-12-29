@@ -364,6 +364,7 @@ def test_environment_read_inventory():
         ("embedding_provider.py", "_switch_off_ort_reports"):
             "ORT_DISABLE_TELEMETRY: ONNX Runtime's own process-wide switch, not profile configuration (#3769)",
         ("inactive_record.py", "_process_start"): "LC_ALL=C subprocess for ps process identity, not profile configuration",
+        ("recent.py", "_person_asks"): "HERMES_KANBAN_TASK: Hermes marks the process of a kanban worker, not profile configuration",
         ("runtime_identity.py", "_git"):
             "GIT_OPTIONAL_LOCKS=0 subprocess for the git status probe: the process environment is passed through "
             "to git, not profile configuration (#2884)",

@@ -156,6 +156,8 @@ class HostModules:
         session_context.get_session_env = lambda name, default="": self.context.get(name, default)
         gateway.session_context = session_context
         constants = types.ModuleType("hermes_constants")
+        # In a fresh process ContextEngine imports the home layout while the doubles are installed.
+        constants.get_default_hermes_root = lambda: self.home
         constants.profile_name_for_home = lambda home: self.profiles.get(str(Path(home)), "")
         for name, module in (("hermes_constants", constants), ("hermes_cli", hermes_cli),
                              ("hermes_cli.config", config), ("gateway", gateway),
