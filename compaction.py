@@ -4307,6 +4307,14 @@ class CompactionMixin:
         if (state.depth_target_tokens <= 0 or (budget.soft, budget.hard) != (60.0, 120.0)
                 or budget.catchup_ended):
             return
+        if state.prepared_depth_only:
+            # A hidden prefix advances the store but leaves the prompt unchanged (#904). Allow the
+            # usual catch-up only between that first publication and the first visible saving.
+            if self._compress_host_rows_consumed:
+                budget.end_catchup()
+                return
+            if not self._compress_hidden_rows_consumed:
+                return
         strike = self._hung_summary_strike
         if strike is not None and strike[0] == self._hold_conversation_key():
             budget.end_catchup()
@@ -4360,9 +4368,6 @@ class CompactionMixin:
         state.prepared_depth_only = bool(state.depth_target_tokens and not force
                                          and self._config.background_leaf_prep_enabled
                                          and self._config.background_merge_prep_enabled)
-        if state.prepared_depth_only:
-            # #3439: keep the target for promotion, but never extend the ordinary call budget to reach it.
-            state.budget.end_catchup()
         depth_status = {}
         if state.depth_target_tokens:
             fixed_load = self._survival_host_overhead(state.host_messages, state.observed_prompt_tokens)
@@ -6560,12 +6565,16 @@ class CompactionMixin:
         if (not (samples := run.estimates.leaf_seconds_per_token.get(route))
                 or larger_input_paused_until.get(route, 0.0) > time.monotonic()):
             return 0
-        left = min(run.configured_timeout, run.usable_deadline - time.monotonic())
+        # Size the hidden-only try against the same extended clock that admitted it. The ordinary
+        # leaf and the retry after a refusal still have their original cap.
+        leaf = _hidden_leaf_sizing.get()
+        deadline = run.step_deadline if run.catchup_open and leaf and leaf.ordinary_budget else run.usable_deadline
+        left = min(run.configured_timeout, deadline - time.monotonic())
         if left <= 0:
             return 0
         cap = min(_HIDDEN_LEAF_MAX_TOKENS, budget * 10 // 3)
         pace = max(samples)
-        if (leaf := _hidden_leaf_sizing.get()) is not None:
+        if leaf is not None:
             leaf.hidden_summary_route = route
         return int(min(cap, 0.8 * left / pace)) if pace else cap
 

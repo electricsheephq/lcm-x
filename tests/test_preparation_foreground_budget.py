@@ -328,3 +328,38 @@ def test_hidden_gap_publishes_in_the_job_that_closes_it_only_if_current(
         assert leaf_prep.ready_chain(*key, _frontier(engine)) == ([first] if late else []) + saved
     finally:
         engine.shutdown()
+
+
+@pytest.mark.parametrize("system", [True, False])
+@pytest.mark.parametrize("hidden, main_calls", [(32, 2), (60, 3), (62, 3), (92, 3), (130, 3), (150, 4)])
+def test_hidden_leaves_do_not_spend_the_visible_leaf(make_engine, clock, provider, system, hidden, main_calls):
+    history = _view(100 + hidden // 2)[0 if system else 1:]
+    view = history[:int(system)] + history[int(system) + hidden:]
+    engine = make_engine(**PREP, leaf_chunk_tokens=40_000, depth_target_ratio=.60, temporal_rollups_enabled=False)
+    engine.threshold_tokens = 150_000
+    engine.ingest(history)
+    before = _stored_row_hashes(engine)
+    provider.hook = lambda: setattr(clock, "offset", clock.offset + 37)
+
+    result = _compress(engine, view)
+
+    assert len(provider.calls) <= main_calls
+    assert engine._compress_host_rows_consumed > 0
+    assert not engine._no_progress_hold
+    assert count_messages_tokens(result) < count_messages_tokens(view)
+    assert all(f"node {node.node_id})]" in str(result) for node in _leaves(engine))
+    _check(engine, before, history, result)
+
+
+@pytest.mark.parametrize("system", [True, False])
+def test_hidden_leaf_below_threshold_keeps_the_list(make_engine, clock, provider, system):
+    history = _view(130)[0 if system else 1:]
+    view = history[:int(system)] + history[int(system) + 94:]
+    engine = make_engine(**PREP, leaf_chunk_tokens=40_000, depth_target_ratio=.60, temporal_rollups_enabled=False)
+    engine.threshold_tokens = 150_000
+    engine.ingest(history)
+    provider.hook = lambda: setattr(clock, "offset", clock.offset + 37)
+
+    assert _compress(engine, view) == view
+    assert len(provider.calls) == 1
+    assert engine.get_status()["no_progress_hold"]["reason"] == "hidden_only"

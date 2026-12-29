@@ -8,3 +8,5 @@
   summary retries at the ordinary limit. After a prepared piece is refused, the next preparation can
   finish that piece and reuse those behind it without making you wait for a larger call (#4026).
   This also works when the pass continues above low water or you restart after the gap is filled.
+- Fixed: If an earlier cut hid messages, automatic compaction could spend its turn summarizing only those messages
+  and delay the next attempt. Above the threshold it can now keep going until a summary reaches the visible chat (#4026).
