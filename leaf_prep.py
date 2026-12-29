@@ -1279,7 +1279,7 @@ class _LeafPrep:
                 self.save_changed()
 
     def _prepare_on(self, job: _Job, conn: sqlite3.Connection) -> None:
-        from .compaction import _HIDDEN_LEAF_MAX_TOKENS, select_oldest_leaf_chunk
+        from .compaction import _FREE_EXIT_CHUNK_TOKENS, _HIDDEN_LEAF_MAX_TOKENS, select_oldest_leaf_chunk
         from .engine import (
             LeafPrepUnavailable,
             _is_retry_worthy_leaf_summary_error,
@@ -1415,7 +1415,12 @@ class _LeafPrep:
         )  # D-10: down to L, plus one chunk of lookahead
 
         position, freed = 0, 0
-        chain = self.ready_chain(job.db_path, job.conversation_id, job.frontier)
+        # A capped foreground leaf can end inside a refused piece. Prepare just the gap to the saved suffix.
+        resume = job.frontier
+        if config.background_merge_prep_enabled and config.leaf_chunk_tokens > _FREE_EXIT_CHUNK_TOKENS:
+            with self._condition:
+                resume = min((leaf.start_frontier for leaf in self._cache.get(job.key, ())), default=job.frontier)
+        chain = [] if resume > job.frontier else self.ready_chain(job.db_path, job.conversation_id, job.frontier)
         for index, leaf in enumerate(chain):
             covered = [
                 int(row["store_id"])
@@ -1534,6 +1539,8 @@ class _LeafPrep:
                 full = over > 0 and used + over > min(chunk_tokens, config.leaf_chunk_tokens)
                 if least <= used <= limit and not (full and good > position) and boundary(end + 1):
                     good = end + 1
+                    if rows[end]["store_id"] == resume:
+                        return good
                 if full and good > position:
                     return good
                 sums.append(used)
@@ -1778,6 +1785,8 @@ class _LeafPrep:
             if not self._cache_leaf(job, leaf):
                 return
             self.save_changed()
+            if leaf.covered_end == resume:
+                return  # The following pieces are already prepared. Promotion still validates each of them.
             if late:
                 return  # this job's picture of the chat is old; the next turn's job goes on behind the leaf
             for message in result.chunk:

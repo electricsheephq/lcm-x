@@ -314,7 +314,7 @@ class _CompressionState:
 
     level3_leaves: int = 0
     promoted_leaves: int = 0
-    refused_piece_end: int | None = None  # the pass makes one leaf up to this row, although it could stop
+    refused_piece_end: int | None = None  # the pass makes one leaf here, although it could stop
     slow_leaf: float = 0.0  # #3450: the usual time of one call, when two do not fit into this pass
     merge_waits: bool = False  # #3450: the merge left this pass to a leaf
     slow_merge_asked: bool = False  # #3450: a merge used time of this pass
@@ -2530,7 +2530,7 @@ class CompactionMixin:
     def _match_prepared_leaf(self, candidate_raw, working_messages, accounted_ids, dependent_reply_message_ids,
                              estimated_active_tokens: int, raw_tokens_outside_tail: int, *,
                              depth_target_tokens: int = 0, depth_load_addend: int = 0,
-                             depth_recall_reserve: int = 0, fresh_tail_start: int | None = None):
+                             depth_recall_reserve: int = 0, fresh_tail_start: int | None = None, keep_suffix=False):
         """#787 (amendment M-1): the prepared leaf at the durable frontier and the host range ``candidate_raw[:k]``
         whose consumption, derived exactly as the leaf loop derives it (claims included), equals the leaf's covered
         rows at a tool-group-safe end: (leaf, chunk, L). None when nothing is ready, the conversation is at or
@@ -2576,7 +2576,7 @@ class CompactionMixin:
             # A new leaf here helps if the list goes on in order behind it. A message whose row was stored later would stay in
             # front of the list, whatever that leaf covers; the messages behind it have no row here.
             behind = mapped[k_high:k_high + 2]
-            self._reject_prepared_chain(leaf, "host_unit_split", new_leaf_helps=(
+            self._reject_prepared_chain(leaf, "host_unit_split", keep_suffix=keep_suffix, new_leaf_helps=(
                 len(behind) == 2 and behind[1] is not None and behind[1] > behind[0]))
             with detail.guard(report_failure=True) as emit:
                 if emit and logger.isEnabledFor(logging.INFO):
@@ -2913,10 +2913,12 @@ class CompactionMixin:
             logger.info("LCM prepared leaf refusal unmapped rows omitted: site=%s slice=%s omitted=%d",
                         site, slice_span, unmapped_count - emitted)
 
-    def _reject_prepared_chain(self, leaf, reason: str, new_leaf_helps: bool = False) -> None:
-        """#787: the first rejection ends the chain from ``leaf`` on, each leaf counted under ``reason``."""
+    def _reject_prepared_chain(self, leaf, reason: str, new_leaf_helps: bool = False, *, keep_suffix=False) -> None:
+        """#787: reject the chain unless a shorter foreground leaf can leave the suffix for preparation."""
         db_path, conversation_id = str(self._store.db_path), str(self._conversation_id or "")
         chain = leaf_prep.ready_chain(db_path, conversation_id, leaf.start_frontier) or [leaf]
+        if new_leaf_helps and keep_suffix:
+            chain = chain[:1]
         leaf_prep.reject(db_path, conversation_id, chain, reason)
         leaf_prep.note_refused_piece(leaf, new_leaf_helps)
         if (budget := self._foreground_budget) is not None:
@@ -4283,9 +4285,8 @@ class CompactionMixin:
         return True
 
     def _refused_piece_ahead(self, state: _CompressionState) -> Optional[int]:
-        """#3439: the pass used ready leaves, and the one behind them was refused. It makes one leaf there itself, up to this
-        row: the background would prepare the same leaf again, and the next pass, starting with it, would lose everything
-        behind it."""
+        """#3439: the pass used ready leaves, and the one behind them was refused. It makes one leaf there itself.
+        A capped leaf can leave the end of the piece to be prepared again from the new frontier."""
         if state.forced:
             return None  # a typed /compress answers at once
         if state.prepared_depth_only and state.stub_first_fallback:
@@ -5758,7 +5759,7 @@ class CompactionMixin:
                 if leaf.hidden_summary_budget is not None:
                     summary_kwargs["hidden_summary_budget"] = leaf.hidden_summary_budget
                     summary_kwargs["hidden_summary_route"] = leaf.hidden_summary_route
-                elif leaf.ordinary_budget and leaf.prepared is None:
+                if leaf.ordinary_budget and leaf.prepared is None:
                     summary_kwargs["ordinary_budget"] = leaf.ordinary_budget
                 if state.threshold_full_sweep_active:
                     summary_kwargs["deadline"] = state.sweep_deadline
@@ -6413,7 +6414,7 @@ class CompactionMixin:
         elif state.threshold_full_sweep_active:
             chunk = self._working_leaf_chunk_tokens(leaf_tokens)
             leaf.to_compact = select(candidate_raw, min(chunk, leaf.ordinary_budget or chunk))
-            if state.refused_piece_end is not None:  # that leaf counted a large tool result as its preview, so it can be longer
+            if state.refused_piece_end is not None and not leaf.ordinary_budget:
                 full_map = self._compress_run.store_ids_by_message_id or {}
                 end, _ = self._prepared_leaf_prefix_bounds(
                     [full_map.get(id(message)) for message in candidate_raw], state.refused_piece_end)
@@ -6451,17 +6452,21 @@ class CompactionMixin:
         if (note := self._probe_cover_note(state, leaf)) is not None:
             leaf.cover_note, leaf.to_compact = note, []
             return "next", None
+        if state.refused_piece_end is not None and leaf.ordinary_budget:
+            return "next", None  # Looking up the refused piece again would prune the ones behind it.
         if state.prep_enabled and leaf.to_compact and not (leaf.hidden_backlog or state.force_overflow or state.no_call_only):
             recall_reserve = (
                 int(self._config.proactive_recall_budget_tokens)
                 if state.depth_target_tokens and self._config.proactive_recall_enabled else 0
             )
+            keep_suffix = state.prepared_depth_only and state.promoted_leaves and (
+                self._config.leaf_chunk_tokens > _FREE_EXIT_CHUNK_TOKENS)
             match = self._match_prepared_leaf(candidate_raw, state.working_messages, leaf.publication_excluded_store_ids,
                                               dependent_reply_message_ids, state.estimated_active_tokens,
                                               leaf_tokens, depth_target_tokens=(
                                                   1 if self._covers_less_than_its_calls(state) else state.depth_target_tokens),
                                               depth_load_addend=state.depth_load_addend, depth_recall_reserve=recall_reserve,
-                                              fresh_tail_start=leaf.fresh_tail_start)
+                                              fresh_tail_start=leaf.fresh_tail_start, keep_suffix=bool(keep_suffix))
             if match is not None:
                 leaf.prepared, leaf.to_compact, state.prep_low_water = match
                 if state.typed_low_water:

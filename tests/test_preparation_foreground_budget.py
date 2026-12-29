@@ -187,3 +187,92 @@ def test_stored_prefix_and_previews_share_the_ordinary_leaf_limit(make_engine, c
     size = count_messages_tokens([row for key, row in zip(before, history, strict=True) if key in first])
     assert 23_000 < size <= 24_000
     assert 24_000 in limits
+
+
+@pytest.mark.parametrize("system", [True, False])
+def test_refused_larger_try_cuts_and_clips_at_the_ordinary_limit(make_engine, clock, provider, monkeypatch, system):
+    history = _view(160)[0 if system else 1:]
+    view = history[:int(system)] + history[100 + int(system):]
+    engine = make_engine(**PREP, leaf_chunk_tokens=40_000, depth_target_ratio=.60, temporal_rollups_enabled=False)
+    engine.threshold_tokens = 150_000
+    engine.ingest(history)
+    route = engine._primary_summary_route()
+    engine._foreground_estimates.record_call(route, 10)
+    engine._foreground_estimates.leaf_seconds_per_token[route] = [10 / 24_000]
+    serialize = engine._serialize_messages_with_clip
+    attempts = []
+
+    def record(rows, **kwargs):
+        attempts.append((count_messages_tokens(rows), kwargs.get("budget_tokens")))
+        return serialize(rows, **kwargs)
+
+    def answer(prompt):
+        if len(provider.calls) == 1:
+            raise RuntimeError("context_length_exceeded")
+        clock.offset += 37
+        return SUMMARY
+
+    monkeypatch.setattr(engine, "_serialize_messages_with_clip", record)
+    provider.result = answer
+    result = _compress(engine, view)
+    assert result and result[-2:] == view[-2:]
+    assert attempts[0][0] > 40_000
+    size, clip = attempts[1]
+    assert 23_000 < size <= 24_000 and clip == 24_000
+    first = _leaves(engine)[0].source_ids
+    assert first == list(_stored_row_hashes(engine))[int(system):int(system) + 30]
+    assert all(f"node {node.node_id})]" in str(result) for node in engine._summary_frontier_nodes())
+
+
+@pytest.mark.parametrize("system", [True, False])
+def test_refused_piece_rejoins_the_ready_chain_after_one_ordinary_call(tmp_path, monkeypatch, clock, provider, system):
+    engine = _engine(tmp_path, window=800_000, **PREP, depth_target_ratio=.60, leaf_chunk_tokens=40_000,
+                     proactive_recall_enabled=False, background_leaf_prep_max_calls=6)
+    try:
+        view = _view(395)[0 if system else 1:]
+        _turn_end(engine, view, tokens_now=710_000)
+        chain = leaf_prep.ready_chain(engine._store.db_path, "conv", _frontier(engine))
+        end = chain[3].covered_end
+        before = _stored_row_hashes(engine)
+        # The host dropped a turn inside the fourth piece. The visible rows alone no longer pay for its end.
+        start = list(before).index(chain[3].covered_store_ids[0])
+        shown = view[:start + 2] + view[start + 4:]
+        match = engine._prepared_chunk_consumption
+
+        def consumption(*args, **kwargs):
+            if kwargs["prepared_end"] == end and _frontier(engine) == chain[3].start_frontier:
+                return [], []
+            return match(*args, **kwargs)
+
+        monkeypatch.setattr(engine, "_prepared_chunk_consumption", consumption)
+        provider.calls.clear()
+        provider.hook = lambda: setattr(clock, "offset", clock.offset + 37)
+        result = _compress(engine, shown)
+        assert result and result[-2:] == view[-2:]
+        assert len(provider.calls) == 1
+        assert _leaves(engine)[-1].source_ids[0] == chain[3].covered_store_ids[0]
+        _check(engine, before, view, result)
+        frontier = _frontier(engine)
+        assert 23_000 < count_messages_tokens(view[start:list(before).index(frontier) + 1]) <= 24_000
+
+        # Only the gap needs a new summary. The next compaction can promote the original pieces behind it.
+        engine.note_turn_complete()
+        engine.note_turn_started()
+        clock.offset += engine._config.background_leaf_prep_window_s + 1
+        provider.calls.clear()
+        extra = _view(475)[len(view) + int(not system):]
+        refill = result + extra
+        assert count_messages_tokens(refill) >= engine.threshold_tokens
+        _turn_end(engine, refill)
+        ready = leaf_prep.ready_chain(engine._store.db_path, "conv", frontier)
+        assert len(provider.calls) == 1
+        assert ready[0].start_frontier == frontier and ready[0].covered_end == end
+        assert ready[1:] == chain[4:] and ready[1] is chain[4]
+        provider.calls.clear()
+        before = _stored_row_hashes(engine)
+        second = _compress(engine, refill)
+        _check(engine, before, view + extra, second)
+        assert _frontier(engine) >= chain[4].covered_end
+        assert not provider.calls
+    finally:
+        engine.shutdown()
