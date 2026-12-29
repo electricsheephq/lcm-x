@@ -10,7 +10,6 @@ from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
-from threading import Lock
 from time import monotonic
 from typing import Callable, Sequence
 
@@ -1638,18 +1637,13 @@ def _day_due(connection, config, scope, day, end, now, calendar) -> bool:
     return coverage.proof == "exact" and not coverage.uncovered
 
 
-def _first_candidates(dag, config, scope, now, cap, window, per_turn, coverage, within_budget, build_count,
-                      calendar):
+def _first_candidates(dag, config, scope, now, cap, window, within_budget, build_count, calendar):
     policy = _rollup_retry_policy(config)
     cutoff = (now - _ATTEMPT_COOLDOWN).isoformat()
     for retry in (False, True):
         fresh_builds = build_count()
         for kind in ("day", "week", "month"):
             lower, upper = ("", calendar.day(now).isoformat())
-            if per_turn and kind != "day":
-                if coverage is None:
-                    continue
-                lower, upper = coverage
             while within_budget():
                 rows = dag.connection.execute(
                     """SELECT period_start, error, COALESCE(built_at, '') FROM lcm_rollups
@@ -1730,10 +1724,6 @@ def run_rollup_maintenance(
         connection = dag.connection
         if limit <= 0 or budget_ms <= 0 or connection is None:
             return 0
-        turn_key = None
-        count = getattr(config, "rollup_builds_per_turn", 0)
-        if type(count) is int and count > 0:
-            turn_key = (str(Path(dag.db_path).resolve()), str(scope))
         remaining_at_start = spend_guard.remaining() if spend_guard is not None else float("inf")
         made_progress = noted = rebuilding = unanswered = False
 
@@ -1751,7 +1741,7 @@ def run_rollup_maintenance(
 
         def rebuild_left() -> bool:
             # In a store with a zone note, closed rows never built (since a change of zone) ask
-            # for follow-up passes, also outside compaction. Per-turn passes wait for turns.
+            # for follow-up passes, also outside compaction.
             return noted and connection.execute(
                 "SELECT 1 FROM lcm_rollups WHERE scope = ? AND status = 'stale' AND built_at IS NULL AND CASE "
                 "period_kind WHEN 'day' THEN period_start WHEN 'week' THEN date(period_start, '+6 days') "
@@ -1759,7 +1749,7 @@ def run_rollup_maintenance(
             ).fetchone() is not None
 
         def request_follow_up() -> None:
-            if turn_key is not None or not (after_compaction or rebuilding) or on_catchup_remaining is None or store.zone_lost:
+            if not (after_compaction or rebuilding) or on_catchup_remaining is None or store.zone_lost:
                 return
             # No model answered the newest build, so the next compaction asks again. The pause of a route does not
             # end these passes: with several models one pause is over before the last model gives up.
@@ -1818,17 +1808,6 @@ def run_rollup_maintenance(
         _seed_closed_periods(connection, store, scope, seed, now, within_budget, **options, wrong=(
             lambda row: day_text_messages(connection, config, scope, row["period_start"], row["rollup_id"],
                                           row["source_fingerprint"], calendar) is None) if first else None)
-        coverage = None
-        if turn_key is not None and within_budget():
-            lookback = getattr(config, "rollup_lookback_days", 90)
-            if type(lookback) is not int:
-                lookback = 90
-            try:
-                coverage = _discover_closed_periods(
-                    connection, store, turn_key, calendar.day(now), lookback, within_budget, **options,
-                )
-            except Exception:
-                logger.debug("LCM rollup discovery failed", exc_info=True)
         if one_slot():
             log_one_slot()
             return 0
@@ -1847,21 +1826,16 @@ def run_rollup_maintenance(
             (_FAILED_ROLLUPS_SQL, (scope, retry_before, *bounds)),
             (_FAILED_AGGREGATES_SQL, (scope, retry_before, *bounds)),
         ):
-            # A zone change leaves stale weeks and months outside the look-back
-            # window. Where the store has a zone note, build them too.
-            if turn_key is not None and not noted and query in (_PENDING_AGGREGATES_SQL, _FAILED_AGGREGATES_SQL):
-                continue
             if time_budget_reached():
                 return 0
             rows.extend((kind, start, False) for kind, start in connection.execute(query, params))
         catchup_remaining = store.published_parents if first else set()
-        if not first and (after_compaction or turn_key is not None):
+        if not first and after_compaction:
             # Check one extra row per query for work beyond this pass's candidate
             # window. Determine eligibility before building so a slow summary
             # cannot leave us doing coverage reads after the deadline.
             params = (scope, today, attempt_cutoff, CATCHUP_FINGERPRINT_GLOB, candidates_per_query + 1)
-            queries = (_CATCHUP_DAYS_SQL, _CATCHUP_AGGREGATES_SQL) if turn_key is None else (_CATCHUP_DAYS_SQL,)
-            for query in queries:
+            for query in (_CATCHUP_DAYS_SQL, _CATCHUP_AGGREGATES_SQL):
                 if time_budget_reached():
                     return 0
                 for index, (kind, start) in enumerate(connection.execute(query, params)):
@@ -1873,27 +1847,14 @@ def run_rollup_maintenance(
                     catchup_remaining.add((kind, start))
                     if index < candidates_per_query:
                         rows.append((kind, start, True))
-        if not first and turn_key is not None and coverage is not None:
-            if time_budget_reached():
-                return 0
-            aggregates = connection.execute(
-                _COVERED_AGGREGATES_SQL,
-                dict(scope=scope, lower=coverage[0], upper=coverage[1], cutoff=attempt_cutoff,
-                     retry_before=retry_before, catchup=CATCHUP_FINGERPRINT_GLOB, limit=candidates_per_query),
-            ).fetchall()
-            # With a zone note the pending and failed queries above already list the rest.
-            rows.extend((kind, start, bool(early)) for kind, start, early in aggregates if early or not noted)
-            catchup_remaining.update((kind, start) for kind, start, early in aggregates if early)
         # Materialize before claiming. An open SQLite cursor on the DAG
         # connection could pin an older source snapshot across the claim.
         builds_started = 0
         if first:
             rows = _first_candidates(dag, config, scope, now, cap, candidates_per_query,
-                                     turn_key is not None and not noted, coverage, within_budget, lambda: builds_started, calendar)
-        elif turn_key is None:
-            rows.sort(key=lambda row: (row[0] == "day", row[1]), reverse=True)
+                                     within_budget, lambda: builds_started, calendar)
         else:
-            rows.sort(key=lambda row: _nearest_rollup_first(row, calendar), reverse=True)
+            rows.sort(key=lambda row: (row[0] == "day", row[1]), reverse=True)
         if time_budget_reached():
             return 0
         builders: dict[str, Callable[..., dict[str, object] | None]] = {
@@ -1909,12 +1870,6 @@ def run_rollup_maintenance(
             if one_slot():
                 stepped_aside = True
                 raise _OneSlot
-            if turn_key is not None and not summarization_started and not _charge_turn_allowance(turn_key):
-                source_tokens = kwargs.get("source_tokens")
-                raise RollupLevel3NotStored(
-                    source_tokens if isinstance(source_tokens, int) else 1,
-                    reason="turn allowance withdrawn",
-                )
             summarization_started = True
             passes += 1
             outcomes = None
@@ -1967,8 +1922,6 @@ def run_rollup_maintenance(
                 if made_progress:
                     request_follow_up()
                 return builds_started
-            if turn_key is not None and not _remaining_turn_allowance(turn_key):
-                break
             if time_budget_reached():
                 return builds_started
             if not catchup:
@@ -2054,186 +2007,3 @@ def run_rollup_maintenance(
     finally:
         if store is not None:
             store.close()
-
-
-_TURN_ALLOWANCE_LIMIT = 256
-_TURN_ALLOWANCE_LOCK = Lock()
-_TURN_ALLOWANCES: dict[tuple[str, str], int] = {}
-
-
-def _set_turn_allowance(key: tuple[str, str], count: int) -> None:
-    with _TURN_ALLOWANCE_LOCK:
-        # A new turn makes this entry the newest, even when replacing a balance.
-        _TURN_ALLOWANCES.pop(key, None)
-        if count > 0:
-            _TURN_ALLOWANCES[key] = count
-            if len(_TURN_ALLOWANCES) > _TURN_ALLOWANCE_LIMIT:
-                del _TURN_ALLOWANCES[next(iter(_TURN_ALLOWANCES))]
-
-
-def _remaining_turn_allowance(key: tuple[str, str]) -> int:
-    with _TURN_ALLOWANCE_LOCK:
-        return _TURN_ALLOWANCES.get(key, 0)
-
-
-def _charge_turn_allowance(key: tuple[str, str]) -> bool:
-    with _TURN_ALLOWANCE_LOCK:
-        remaining = _TURN_ALLOWANCES.get(key, 0)
-        if remaining == 1:
-            del _TURN_ALLOWANCES[key]
-        elif remaining > 1:
-            _TURN_ALLOWANCES[key] = remaining - 1
-        return remaining > 0
-
-
-_LOOKBACK_LOCK = Lock()
-# Inclusive lower and upper bounds, followed by the session's earliest summary day.
-_LOOKBACK_COVERAGE: dict[tuple[str, str], tuple[date, date, date]] = {}
-_DISCOVERY_DAYS = 31
-_DISCOVERY_ROWS = 16
-_ONE_DAY = timedelta(days=1)
-
-_AGGREGATE_LAST_DAY_SQL = """
-    CASE period_kind
-        WHEN 'week' THEN date(period_start, '+6 days')
-        ELSE date(period_start, '+1 month', '-1 day')
-    END
-"""
-
-_MISSING_AGGREGATES_QUERY = f"""
-    WITH periods AS (
-        SELECT DISTINCT k.kind AS period_kind,
-            CASE k.kind
-                WHEN 'week' THEN date(d.period_start, 'weekday 0', '-6 days')
-                ELSE date(d.period_start, 'start of month')
-            END AS period_start
-        FROM lcm_rollups d
-        CROSS JOIN (SELECT 'week' AS kind UNION ALL SELECT 'month') k
-        WHERE d.period_kind = 'day' AND d.scope = :scope
-            AND d.period_start BETWEEN :lower AND :upper
-            {{day_filter}}
-    ), spans AS (
-        SELECT *, {_AGGREGATE_LAST_DAY_SQL} AS last_day FROM periods
-    )
-    SELECT p.period_kind, p.period_start, :scope
-    FROM spans p
-    WHERE p.period_start >= :lower AND p.last_day <= :upper
-        AND NOT EXISTS (
-            SELECT 1 FROM lcm_rollups r
-            WHERE r.scope = :scope AND r.period_kind = p.period_kind AND r.period_start = p.period_start
-        )
-    ORDER BY p.last_day DESC, p.period_kind DESC
-    LIMIT :limit
-"""
-_MISSING_AGGREGATES_SQL = _MISSING_AGGREGATES_QUERY.format(day_filter="")
-_FIRST_MISSING_AGGREGATES_SQL = _MISSING_AGGREGATES_QUERY.format(day_filter=(
-    "AND d.status = 'ready' AND (d.source_fingerprint GLOB 'first:*' "
-    "OR d.source_fingerprint GLOB 'catchup:first:*')"
-))
-
-_AGGREGATE_CANDIDATES_SQL = f"""
-    WITH spans AS (
-        SELECT period_kind, period_start, scope, built_at, {_AGGREGATE_LAST_DAY_SQL} AS last_day
-        FROM lcm_rollups
-        WHERE period_kind IN ('week', 'month') AND scope = :scope
-            AND period_start BETWEEN :lower AND :upper
-            AND (
-                (status = 'stale' AND (built_at IS NULL OR built_at <= :cutoff
-                    OR (failed_at IS NULL AND source_fingerprint GLOB :catchup)))
-                OR (status = 'failed' AND (failed_at IS NULL OR failed_at <= :retry_before)
-                    AND (built_at IS NULL OR built_at <= :cutoff))
-            )
-    )
-    SELECT a.period_kind, a.period_start, COALESCE(a.built_at > :cutoff, 0)
-    FROM spans a
-    WHERE a.last_day <= :upper
-"""
-_AGGREGATE_ORDER_SQL = """
-    ORDER BY a.last_day DESC, a.period_kind DESC
-    LIMIT :limit
-"""
-_COVERED_AGGREGATES_SQL = _AGGREGATE_CANDIDATES_SQL + """
-        AND EXISTS (
-            SELECT 1 FROM lcm_rollups d
-            WHERE d.scope = a.scope AND d.period_kind = 'day'
-                AND d.period_start BETWEEN a.period_start AND a.last_day AND d.status = 'ready'
-        )
-        AND NOT EXISTS (
-            SELECT 1 FROM lcm_rollups d
-            WHERE d.scope = a.scope AND d.period_kind = 'day'
-                AND d.period_start BETWEEN a.period_start AND a.last_day AND d.status <> 'ready'
-        )
-""" + _AGGREGATE_ORDER_SQL
-
-
-def _discover_closed_periods(connection, store, key, today, lookback, within_budget,
-                             *, day_candidate=None) -> tuple[str, str] | None:
-    scope = key[1]
-    yesterday = today - _ONE_DAY
-    edge = date.fromordinal(max(1, today.toordinal() - lookback)) if lookback > 0 else date.min
-    with _LOOKBACK_LOCK:
-        entry = _LOOKBACK_COVERAGE.get(key)
-    if entry is None:
-        (timestamp,) = connection.execute(
-            "SELECT MIN(COALESCE(earliest_at, created_at)) FROM summary_nodes WHERE session_id = ?",
-            (scope,),
-        ).fetchall()[0]
-        if timestamp is None:
-            return None
-        earliest = store.calendar.day(timestamp)
-        lower, upper = today, yesterday
-    else:
-        lower, upper, earliest = entry
-        if (yesterday - upper).days > _DISCOVERY_DAYS or (edge - upper).days > 1 or lower > today:
-            # Resume near the present after a gap, keeping the cached summary bound.
-            lower, upper = today, yesterday
-
-    floor = max(edge, earliest)
-    forward = min(_DISCOVERY_DAYS, max(0, (yesterday - upper).days))
-    backward = min(_DISCOVERY_DAYS - forward, max(0, (lower - floor).days))
-    days = [upper + n * _ONE_DAY for n in range(1, forward + 1)]
-    days.extend(lower - n * _ONE_DAY for n in range(1, backward + 1))
-    targets = []
-    if days and within_budget():
-        existing = {row[0] for row in connection.execute(
-            "SELECT period_start FROM lcm_rollups WHERE scope = ? AND period_kind = 'day' "
-            "AND (period_start BETWEEN ? AND ? OR period_start BETWEEN ? AND ?)",
-            (scope, (lower - backward * _ONE_DAY).isoformat(), lower.isoformat(), upper.isoformat(),
-             (upper + forward * _ONE_DAY).isoformat()),
-        )}
-        for day in days:
-            if not within_budget() or len(targets) >= _DISCOVERY_ROWS:
-                break
-            start = day.isoformat()
-            if start not in existing:
-                lo, hi = _day_window(store.calendar, day)
-                if day_candidate(day) if day_candidate is not None else day_sources(
-                    connection, (scope,), lo, hi, cap=_FRONTIER_WORK_LIMIT,
-                ).nodes:
-                    targets.append(("day", start, scope))
-            if day > upper:
-                upper = day
-            else:
-                lower = day
-        store.seed_missing(targets)
-    if lower <= floor:
-        lower = edge  # No summary can have content on the skipped older days.
-    bounds = max(edge, lower).isoformat(), min(yesterday, upper).isoformat()
-    if len(targets) < _DISCOVERY_ROWS and within_budget():
-        missing = connection.execute(
-            _FIRST_MISSING_AGGREGATES_SQL if day_candidate is not None else _MISSING_AGGREGATES_SQL,
-            dict(scope=scope, lower=bounds[0], upper=bounds[1], limit=_DISCOVERY_ROWS - len(targets)),
-        ).fetchall()
-        if within_budget():
-            store.seed_missing(missing)
-    with _LOOKBACK_LOCK:
-        _LOOKBACK_COVERAGE.pop(key, None)
-        _LOOKBACK_COVERAGE[key] = (lower, upper, earliest)
-        if len(_LOOKBACK_COVERAGE) > _TURN_ALLOWANCE_LIMIT:
-            del _LOOKBACK_COVERAGE[next(iter(_LOOKBACK_COVERAGE))]
-    return bounds
-
-
-def _nearest_rollup_first(row, calendar) -> tuple[datetime, int]:
-    kind, start, _ = row
-    return _period_end(kind, start, calendar), ("month", "week", "day").index(kind)

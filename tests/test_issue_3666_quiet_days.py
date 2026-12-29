@@ -688,16 +688,6 @@ def test_the_profile_goes_to_one_call_at_a_time_during_the_extra_try(world, monk
     assert row["status"] == "stale" and row["error"] is None and row["built_at"] is None
 
 
-def test_a_turn_allowance_withdrawn_before_the_extra_try(world, monkeypatch):
-    world.long_days(valves(1200))
-    world.host_model(monkeypatch, "usable")
-    world.config.rollup_builds_per_turn = 1
-    rollup_builder._set_turn_allowance((str(Path(world.path).resolve()), SCOPE), 1)
-    monkeypatch.setattr(rollup_builder, "_charge_turn_allowance", lambda key: False)
-    assert world.maintain(TUESDAY) == 0 and world.prompts == []
-    assert "turn allowance withdrawn" in world.row(TUESDAY)["error"]
-
-
 @pytest.mark.parametrize("answer", ["over the maximum", "only a coverage line", "copy under a coverage line"])
 def test_a_reply_that_cannot_be_stored_leads_to_the_summaries(world, answer):
     busy(world)

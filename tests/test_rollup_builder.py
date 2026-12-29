@@ -393,6 +393,29 @@ def test_week_defers_when_inflight_merge_adds_a_content_day(rollup_parts, rollup
     assert week["source_node_ids"] == parents
 
 
+def test_plain_pass_preserves_base_candidate_queries(tmp_path, monkeypatch, rollup_clock):
+    monkeypatch.setattr(builder_module, "monotonic", lambda: 0.0)
+    queries = []
+    with closing(SummaryDAG(tmp_path / "rollup.db")) as dag:
+        dag.connection.set_trace_callback(queries.append)
+        try:
+            assert run_rollup_maintenance(dag, LCMConfig(), "rollup-turns") == 0
+        finally:
+            dag.connection.set_trace_callback(None)
+
+    pending = ("'rollup-turns'", "'2026-07-17'", "'2026-07-17T11:00:00+00:00'", "64")
+    failed = (pending[0], "'2026-07-17T11:59:30+00:00'", *pending[1:])
+    assert [query.strip() for query in queries] == [
+        query.replace("?", "{}").format(*params).strip()
+        for query, params in (
+            (builder_module._PENDING_ROLLUPS_SQL, pending),
+            (builder_module._PENDING_AGGREGATES_SQL, pending),
+            (builder_module._FAILED_ROLLUPS_SQL, failed),
+            (builder_module._FAILED_AGGREGATES_SQL, failed),
+        )
+    ]
+
+
 def test_maintenance_builds_missing_day_spanned_by_merge(rollup_parts, monkeypatch, rollup_clock):
     store, dag, config = rollup_parts
     scope = "merge-gap"
