@@ -1209,7 +1209,7 @@ def test_no_call_is_named_when_not_everything_was_looked_at(chats, monkeypatch, 
     if reason == "the time was over":
         def over(*args):
             raise recent._RecentQueryDeadline
-        monkeypatch.setattr(recent, "text_behind_head", over)
+        monkeypatch.setattr(recent, "evidence_start", over)
     chats.start(**HERE)
     answer = json.dumps(chats.ask())
     assert "load_rest" not in answer and "PRIVATE" not in answer
@@ -1301,6 +1301,22 @@ def test_the_last_finished_session_shows_no_text_from_elsewhere(tmp_path, text):
     _never(chats, "PRIVATE")
     answer = chats.ask()
     assert "ownword" in json.dumps(answer) and LEFT_OUT in answer["other_chats_note"]
+
+
+@pytest.mark.parametrize("damage", ["'[' || (3 - node_id) || ']'", "replace(hex(zeroblob(200000)), '00', '[')||replace(hex(zeroblob(200000)), '00', ']')"],
+                         ids=["two name each other", "nested without end"])
+def test_the_last_finished_session_is_not_proven_by_a_damaged_list_of_sources(tmp_path, damage):
+    chats = Chats(tmp_path, temporal_rollups_enabled=False)
+    _begin(chats, HERE, "first", "second")
+    chats.start("first", **HERE)
+    one = _node(chats, "first", "a summary of nobody knows what", chats.say("first", "a word from this room", **HERE))
+    _node(chats, "first", "and one above it: nobody knows what", [one], "nodes")
+    with chats.engine._store.connection as conn:
+        assert conn.execute(f"UPDATE summary_nodes SET source_type = 'nodes', source_ids = {damage}").rowcount == 2
+    chats.engine.on_session_end("first", [])
+    chats.start("second", **HERE)
+    answer = json.dumps(chats.ask())
+    assert "nobody knows what" not in answer and "a word from this room" in answer
 
 
 def test_the_last_finished_session_checks_all_summary_sources_with_sending_times_off(tmp_path):

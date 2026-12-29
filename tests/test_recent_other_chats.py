@@ -941,6 +941,38 @@ def test_no_stored_copy_of_a_summary_stands_in_the_answer(chats):
     assert [line.split(" user: ")[1] for line in lines[1:]] == ["words that stand nowhere else", "the next turn"]
 
 
+def _moved_summary(chats, owner, *said):
+    """A summary of `said` that a compaction took along to its new session."""
+    first = (NOON - timedelta(hours=5)).timestamp()
+    return chats.engine._dag.add_node(SummaryNode(
+        session_id=owner, summary="The heron pump was repaired.", source_ids=[*said], source_type="messages", depth=0, token_count=9,
+        source_token_count=90, created_at=first, earliest_at=first, latest_at=first + 60, expand_hint="node link"))
+
+
+@pytest.mark.parametrize("last", ["new", "after"], ids=["the running chat", "another chat"])
+@pytest.mark.parametrize("copy", ["moved on", "two in one message", "kept as a file"])
+def test_a_stored_copy_is_taken_off_wherever_its_summary_lies_now(tmp_path, last, copy):
+    """Without in-place compaction the summary goes on to the new session, and its copy stays in the old one."""
+    chats, place = Chats(tmp_path, temporal_rollups_enabled=False), {**WINDOW, "key": f"agent:main:local:dm:{last}"}
+    chats.start("before", **place)
+    chats.engine._store._ensure_identity_anchor_schema()
+    chats.engine._store.write_metadata_json([f"rotation_predecessor_session:{last}"], json.dumps("before"))
+    node = _moved_summary(chats, last, *chats.say("before", "rawone", "rawtwo", at=NOON - timedelta(hours=5), **place))
+    head = f"[Recent Summary (d0, node {node})]\nThe heron pump was repaired.\n[Expand for details: node link]"
+    text = {"moved on": head + "\n\nwords of mine", "two in one message": f"{head}\n\n{head}\n\nwords of mine",
+            "kept as a file": f"[Externalized payload: kind=raw_payload; role=user; chars=90000; bytes=90000; ref=x.json]\n{head[:60]}"}[copy]
+    (row,) = chats.say("before", text, **place)
+    with chats.engine._store.connection as conn:
+        conn.execute("INSERT INTO message_relations(store_id, kind) VALUES (?, 'generated_unproven')", (row,))
+    chats.engine.on_session_end("before", [])
+    chats.say(last, "the next turn", at=NOON + timedelta(minutes=2), **place)
+    chats.start(**{**WINDOW, "key": "agent:main:local:dm:new"})
+    answer = json.dumps(chats.ask())
+    assert "Recent Summary" not in answer and "Externalized" not in answer
+    assert answer.count("The heron pump was repaired.") == 1 and answer.count("the next turn") == 1
+    assert answer.count("words of mine") == (copy != "kept as a file")
+
+
 # The room and the time, together with the running chat's own words of the day.
 
 def _shares(answer):
@@ -1095,6 +1127,8 @@ def _branch_cases():
             person(None, "head question"), answer(None, ""), answer(None, "head answer"), person(None, "heron pump"), answer(None, ""), answer(None, "noted")]),
         "the same report to both later": (head + tail + report, head + tail + new + report),
         "a new message joined to an unanswered one": (head + [person(60, "a bird")], head + [person(60, "a bird\n\nheron pump"), answer(401, "noted")]),
+        "a joined message, then the same report to both": (head + [person(60, "a bird")] + report, head + [
+            person(60, "a bird\n\nheron pump"), answer(401, "noted")] + report),
         "a summary in front": (head + tail, [person(2, "[CONTEXT COMPACTION] Summary: the head")] + tail + new),
     }
 
@@ -1123,10 +1157,11 @@ def test_a_branch_brings_what_is_new_and_no_copy(chats, case):
     answer = chats.ask()
     text, words = json.dumps(answer), ("head question", "head answer", "a bird", "tail question", "tail answer", "heron pump", "noted")
     twice = {"a new message joined to an unanswered one": {"a bird"},  # It stands in the joined message, too.
+             "a joined message, then the same report to both": {"a bird"},
              "a copied time, and an old answer's words again": {"head answer"}}.get(case, set())
     assert {word: text.count(word) for word in words} == {
         word: (word in twice) + any(word in str(row[2]) for row in first + branch) for word in words}
-    if case == "the same report to both later":  # It isn't a copy, so it stands in both.
+    if "report" in case:  # It isn't a copy, so it stands in both.
         assert text.count("nightly report") == 2
     else:
         assert sorted(chat["messages"] for chat in answer["other_chats"]) == sorted((3 if "again" in case or "August" in case else 2, len(first)))
