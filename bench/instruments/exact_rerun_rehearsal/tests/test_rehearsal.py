@@ -6,7 +6,6 @@ import sqlite3
 import subprocess
 import sys
 from contextlib import closing
-from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 from threading import BoundedSemaphore
@@ -34,13 +33,12 @@ def tiny(tmp_path_factory):
     return home, source
 
 
-@pytest.mark.parametrize("cut, enabled, busy, expected", [
-    (True, False, False, ["capped"]),
-    (True, True, False, ["capped", "ok"]),
-    (False, True, False, ["ok"]),
-    (True, True, True, ["capped", "ok"]),
+@pytest.mark.parametrize("cut, busy, expected", [
+    (True, False, ["capped"]),
+    (True, True, ["capped", "ok"]),  # no hit from the vector arms: the word search runs again, as by default
+    (False, False, ["ok"]),
 ])
-def test_host_trigger_and_delivered_target(tiny, tmp_path, monkeypatch, cut, enabled, busy, expected):
+def test_host_trigger_and_delivered_target(tiny, tmp_path, monkeypatch, cut, busy, expected):
     from bench.instruments.exact_rerun_rehearsal import recall
     from hermes_lcm import tools, vector_store
     from hermes_lcm.dag import SummaryDAG
@@ -55,7 +53,7 @@ def test_host_trigger_and_delivered_target(tiny, tmp_path, monkeypatch, cut, ena
     with closing(MessageStore(db, hermes_home=str(home))) as store, closing(SummaryDAG(db)) as dag:
         target = store._conn.execute("SELECT store_id FROM messages WHERE content LIKE ?", ("%tag0aaa_42.%",)).fetchone()[0]
         config, stubs = recall.active_stubs(store._conn)
-        engine = recall.host_engine(store, dag, replace(config, recall_exact_rerun_enabled=enabled), home)
+        engine = recall.host_engine(store, dag, config, home)
         clock = 100.0
         attempts = 0
         real_fts = tools._lcm_recall_fts_arm
@@ -78,10 +76,10 @@ def test_host_trigger_and_delivered_target(tiny, tmp_path, monkeypatch, cut, ena
                 patch.setattr(tools, "_lcm_semantic_worker_slots", slots)
             with recall.observe(stubs):
                 row = recall.call(engine, {"index": 1, "query": target_query, "targets": {target}},
-                                  "on" if enabled else "off", 1)
+                                  "off", 1)
         assert row["cut"] == cut
         assert row["fts_runs"] == expected
-        assert bool(row["target_ranks"]) == (not cut or enabled)
+        assert bool(row["target_ranks"]) == (not cut or busy)
         assert (read.SEMANTIC_BUSY in row["reasons"]) == busy
         if not busy:
             assert row["coverage"]["summary"] == "full"
@@ -271,42 +269,6 @@ def test_reader_rejects_unlisted_public_data(tmp_path, monkeypatch, capsys, file
         assert text not in captured.err
 
 
-@pytest.mark.parametrize("query", ["0.25", "8.0", '"index"'])
-def test_past_query_can_match_fixed_public_output(tiny, tmp_path, monkeypatch, query):
-    from bench.instruments.exact_rerun_rehearsal import draw, recall
-    from hermes_lcm.store import MessageStore
-
-    home, source = tiny
-    db = tmp_path / "past.sqlite3"
-    with source_store(source) as (_, file):
-        digest = source_digest(file)
-    backup(source, db, digest)
-    with closing(MessageStore(db, hermes_home=str(home))) as store:
-        store.append("synthetic", {"role": "assistant", "tool_calls": [{
-            "id": "past", "type": "function",
-            "function": {"name": "lcm_recall", "arguments": json.dumps({"query": query})},
-        }]})
-    draw_queries = draw.draw_queries
-
-    def select(conn, excluded):
-        index, private, key = draw_queries(conn, excluded)
-        i = next(i for i, row in enumerate(private) if query == row["query"])
-        return [index[i]], [private[i]], key
-
-    def exercise(_engines, queries, _guard):
-        _, modes = records()
-        return [(mode, [dict(row, index=queries[0]["index"], seconds=0.25) for row in rows[:6]])
-                for mode, rows in modes.items()]
-
-    monkeypatch.setattr(draw, "draw_queries", select)
-    monkeypatch.setattr(recall, "exercise", exercise)
-    out = tmp_path / "past"
-    run.draw(db, out)
-    guard = type("Guard", (), {"check": lambda _: None})()
-    run.rehearse(db, out, home, guard, read.RULE_HASH)
-    assert (out / "DONE").is_file()
-
-
 def test_rule_hash_accepts_crlf(tmp_path):
     source = Path(read.__file__).with_name("RULE.md")
     rule = tmp_path / source.name
@@ -351,52 +313,17 @@ conn.close()
             assert writer.wait(timeout=3) == 0
 
 
-@pytest.mark.parametrize("invalid", [False, True])
-def test_draw_and_run_leaves_original_bytes_unchanged(tiny, tmp_path, monkeypatch, invalid):
-    from bench.instruments.exact_rerun_rehearsal import draw, recall
-
-    class Offline:
-        def check(self):
-            pass
-
-    home, source = tiny
+def test_draw_leaves_original_bytes_unchanged(tiny, tmp_path):
+    _, source = tiny
     before = sha256(source.read_bytes()).hexdigest()
-    with source_store(source) as (conn, _):
-        index, private, key = draw.draw_queries(conn)
-    assert len(index) == len(private)
-    assert all(row["target_count"] >= 1 for row in index)
-    assert all(row["kind"] in {"identifier", "quoted"} for row in index)
-    monkeypatch.setattr(draw, "draw_queries", lambda _conn, _excluded: (index[:1], private[:1], key))
     out = tmp_path / "run"
     run.draw(source, out)
     assert os.stat(out / run.PRIVATE).st_mode & 0o777 == 0o600
-    if invalid:
-        exercise = recall.exercise
-        private_text = str(RuntimeError("synthetic exception details"))
-
-        def inject_exception(*args):
-            for mode, rows in exercise(*args):
-                rows[0]["reasons"] = [private_text]
-                yield mode, rows
-
-        monkeypatch.setattr(recall, "exercise", inject_exception)
-        with pytest.raises(RehearsalError, match=r"serial\.jsonl field .*reasons") as error:
-            run.rehearse(source, out, home, Offline(), read.RULE_HASH)
-        assert private_text not in str(error.value)
-        assert all(not (out / name).exists() for name in ("meta.json", "serial.jsonl", "four.jsonl", "table.txt", "DONE"))
-        assert before == sha256(source.read_bytes()).hexdigest()
-        return
-    run.rehearse(source, out, home, Offline(), read.RULE_HASH)
+    index = read.load_public(out / "index.json", read.INDEX)
+    assert index
+    assert all(row["target_count"] >= 1 for row in index)
+    assert all(row["kind"] in {"identifier", "quoted"} for row in index)
     assert before == sha256(source.read_bytes()).hexdigest()
-    assert (out / "DONE").is_file()
-    for mode in read.MODES:
-        rows = [json.loads(line) for line in (out / f"{mode}.jsonl").read_text().splitlines()]
-        assert len(rows) == 6
-        assert [row["arm"] for row in rows] == ["off", "on", "on", "off", "off", "on"]
-        assert all(row["target_ranks"] for row in rows)
-    table = (out / "table.txt").read_text()
-    assert "NOT READABLE" in table
-    assert "Unnamed, unmatched tool results: 1" in table
 
 
 @pytest.mark.parametrize("name_key", ["tool_name", "name", None])
@@ -499,47 +426,7 @@ def test_search_equivalence_and_keyed_index(tiny):
         )
 
 
-def test_nonready_index_stops_before_open(tiny, tmp_path):
-    home, source = tiny
-    db = tmp_path / "nonready.sqlite3"
-    with source_store(source) as (conn, _), closing(sqlite3.connect(db)) as copied:
-        conn.backup(copied)
-        copied.execute("UPDATE metadata SET value='backfilling' WHERE key='fts_stem_state'")
-        copied.commit()
-    out = tmp_path / "nonready-run"
-    run.draw(db, out)
-    with pytest.raises(RehearsalError, match="NOT READABLE.*sqlite3.*fts_stem_state"):
-        run.rehearse(db, out, home, None, read.RULE_HASH)
-    assert not (out / "DONE").exists()
-
-
-def test_index_rechecked_after_open(tiny, tmp_path, monkeypatch):
-    from bench.instruments.exact_rerun_rehearsal import recall
-
-    home, source = tiny
-    db = tmp_path / "missing-trigger.sqlite3"
-    state_sql = "SELECT value FROM metadata WHERE key='fts_stem_state'"
-    with source_store(source) as (conn, _), closing(sqlite3.connect(db)) as copied:
-        conn.backup(copied)
-        copied.execute("DROP TRIGGER msg_fts_stem_insert")
-        assert copied.execute(state_sql).fetchone() == ("ready",)
-    out = tmp_path / "run"
-    run.draw(db, out)
-
-    def reached_setup(conn):
-        assert conn.execute(state_sql).fetchone() == ("backfilling",)
-        pytest.fail("recall setup reached with a backfilling index")
-
-    monkeypatch.setattr(recall, "active_stubs", reached_setup)
-    with pytest.raises(RehearsalError, match="NOT READABLE.*sqlite3.*fts_stem_state"):
-        run.rehearse(db, out, home, None, read.RULE_HASH)
-    assert not (out / "DONE").exists()
-
-
-def test_lowered_limit_run_and_read_label_ready_as_test(tiny, tmp_path, monkeypatch, capsys):
-    from bench.instruments.exact_rerun_rehearsal import draw, recall
-
-    home, source = tiny
+def test_read_labels_lowered_limit_runs_as_test(tmp_path, monkeypatch, capsys):
     index, modes = records()
     index = index[:31]
     for i, row in enumerate(index):
@@ -548,12 +435,14 @@ def test_lowered_limit_run_and_read_label_ready_as_test(tiny, tmp_path, monkeypa
         modes[mode] = [dict(row, seconds=0.1) for row in rows if row["index"] < len(index)]
     first = modes["serial"][0]
     first["busy_attempt"] = dict(first, reasons=[read.SEMANTIC_BUSY])
-    monkeypatch.setattr(draw, "draw_queries", lambda _conn, _excluded: (index, [], ""))
-    monkeypatch.setattr(recall, "exercise", lambda *_args: modes.items())
-    guard = type("Guard", (), {"check": lambda _: None})()
-    out = tmp_path / "run"
-    run.draw(source, out)
-    run.rehearse(source, out, home, guard, read.RULE_HASH, test_limit=0.35)
+    out = tmp_path
+    meta = {"recall_limit": 0.35, "test_run": True, "unresolved_tools": 1}
+    (out / "index.json").write_text(run.encode(index))
+    (out / "meta.json").write_text(run.encode(meta))
+    for mode, rows in modes.items():
+        (out / f"{mode}.jsonl").write_text("".join(map(run.encode, rows)))
+    (out / "table.txt").write_text(read.render(index, modes, digest=read.RULE_HASH, **meta))
+    (out / "DONE").touch()
     monkeypatch.setattr(read, "rule_hash", lambda _path: read.RULE_HASH)
     monkeypatch.setattr(sys, "argv", ["rehearsal", "read", "--out", str(out), "--rule", "unused"])
     assert run.main() == 0
@@ -576,28 +465,6 @@ def test_lowered_limit_run_and_read_label_ready_as_test(tiny, tmp_path, monkeypa
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "meta.json field root has unexpected or missing keys" in captured.err
-
-
-def test_exercise_drains_blocks_discards_warmup_and_retries_busy(monkeypatch):
-    load_cells()
-    from bench.instruments.exact_rerun_rehearsal import recall
-
-    events = []
-    busy = iter([True, False])
-
-    def invoke(engine, query, arm, round_no):
-        events.append((arm, round_no))
-        reasons = [read.SEMANTIC_BUSY] if arm == "off" and round_no == 1 and next(busy, False) else []
-        return {"reasons": reasons}
-
-    monkeypatch.setattr(recall, "call", invoke)
-    monkeypatch.setattr(recall, "wait_idle", lambda: events.append("drain"))
-    guard = type("Guard", (), {"check": lambda _: None})()
-    runs = dict(recall.exercise(dict.fromkeys(read.ARMS), [1], guard))
-    assert events[:7] == ["drain", ("off", 0), "drain", ("off", 1), "drain", ("off", 1), "drain"]
-    assert events.count("drain") == 14
-    assert all(len(runs[mode]) == 6 for mode in read.MODES)
-    assert runs["serial"][0]["busy_attempt"]["reasons"] == [read.SEMANTIC_BUSY]
 
 
 @pytest.mark.parametrize("damaged", ["", "not json", "null", "{}", "7", '["text"]'])

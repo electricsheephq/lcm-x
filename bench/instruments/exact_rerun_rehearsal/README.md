@@ -1,5 +1,12 @@
 # Exact-search rerun rehearsal
 
+LCM-X v0.36.0 removed `recall_exact_rerun_enabled` and the paired run and
+calibration commands. This checkout can still read completed reports, draw
+queries, and build fixtures. To exercise the original two arms, use v0.35.0
+and its instructions.
+
+## Historical measurement on v0.35.0
+
 Measure what `recall_exact_rerun_enabled` changes on one LCM-X store using the
 reading rule in [RULE.md](RULE.md), fixed before any real store was read. The runner calls the host's `lcm_recall` dispatch
 with shipped time limits and changes only the rerun switch between arms. The

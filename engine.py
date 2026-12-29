@@ -8173,9 +8173,6 @@ class LCMEngine(
     def get_tool_schemas(self) -> List[Dict[str, Any]]:
         disabled = self._omitted_tool_names()
         schemas = [spec.schema for spec in TOOL_REGISTRY]
-        if getattr(getattr(self, "_config", None), "recall_delivery_unit", "hits") == "session":
-            from .recall_session import session_schema
-            schemas = [session_schema(s) for s in schemas]
         from .schemas import local_day_schemas, recall_guidance_schemas
         schemas = recall_guidance_schemas(schemas, getattr(getattr(self, "_config", None), "recall_guidance", "v1"))
         schemas = local_day_schemas(schemas, LCMEngine.tool_calendar(self))
@@ -8236,10 +8233,8 @@ class LCMEngine(
             if handler:
                 tool_args = canonical_value(args)
                 tool_kwargs = {k: v for k, v in kwargs.items() if k in {
-                    "delivery_unit", "delivery_order", "adjacent_reply", "summary_event_time",
-                    "snippet_window_hits", "extra_entries",
-                    "later_statements", "min_sessions", "session_hints", "recall_guidance", "recency_floor",
-                    "require_summary_leads", "exact_rerun",
+                    "summary_event_time", "min_sessions", "recall_guidance", "recency_floor",
+                    "require_summary_leads",
                 }}
                 if name in {"lcm_recall", "lcm_grep"} and (live_messages := native_compaction.behind_last_item(messages)):
                     tool_kwargs["live_messages"] = live_messages
@@ -14110,10 +14105,7 @@ class LCMEngine(
                 # relevance floor below filters the 6 hits without refill, so an
                 # FTS-only anchor under the floor would displace an eligible hit.
                 fts_anchor=False,
-                exact_rerun=False,
-                delivery_unit="hits",
-                delivery_order="score", adjacent_reply=False, later_statements=0, min_sessions=0, session_hints=False, recall_guidance="v1", recency_floor=0.5,
-                snippet_window_hits=0, extra_entries=0,
+                recall_guidance="v1", recency_floor=0.5,
                 # The block has a fixed budget: a filled piece (#2224) would leave room for fewer memories.
                 fill_snippets=False,
                 summary_event_time=False,
