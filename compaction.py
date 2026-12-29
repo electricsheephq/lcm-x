@@ -278,6 +278,7 @@ class _CompressionState:
     sweep_summary_prefix_before: int = 0
     started_oversized: bool = False
     depth_target_tokens: int = 0
+    prepared_depth_only: bool = False
     depth_load_addend: int = 0
     depth_token_scale: float = 1.0
     stub_first_fallback: Callable[[], Optional[List[Dict[str, Any]]]] | None = None
@@ -341,6 +342,7 @@ class _CompressionState:
 
 # #3439: a merge that is due but not prepared waits for the background until the summaries are this many times their target.
 _DUE_MERGE_WAITS_BELOW = 2
+_FREE_EXIT_CHUNK_TOKENS = 24_000  # the free exit's room beside prepared pieces of any size (#3439)
 
 
 def _should_condense_before_foreground(
@@ -3267,7 +3269,11 @@ class CompactionMixin:
                 and self._config.large_output_externalization_enabled):
             return None
         threshold = int(self.threshold_tokens or 0)
-        target = min(threshold - int(self._config.leaf_chunk_tokens), int(threshold * _RECOVERY_THRESHOLD_SHARE))
+        chunk = int(self._config.leaf_chunk_tokens)
+        if fallback_state is not None and fallback_state.prepared_depth_only:
+            # A larger preparation piece must not turn a free exit into a paid leaf.
+            chunk = min(chunk, _FREE_EXIT_CHUNK_TOKENS)
+        target = min(threshold - chunk, int(threshold * _RECOVERY_THRESHOLD_SHARE))
         ratio = getattr(self._config, "stub_first_exit_target_ratio", 0.0)
         if 0 < ratio <= 1:  # 0 (unset) keeps the built-in target; a ratio only ever lowers it
             target = min(target, int(threshold * ratio))
@@ -4240,6 +4246,10 @@ class CompactionMixin:
         the target, if higher). ``saved``: summary tokens that prepared merges saved and the estimate does not have yet."""
         if not self._runs_on_prepared_work(state):
             return False
+        if state.prepared_depth_only and state.stub_first_fallback:
+            # Free cuts alone would have sufficed. Keep the promoted prefix and leave the rest raw.
+            state.prep_stop_line = self.threshold_tokens
+            return True
         if state.typed_on_prepared:  # enough once it got as far as it gets without this rule
             state.prep_stop_line = state.depth_target_tokens
             if state.typed_low_water:
@@ -4268,6 +4278,7 @@ class CompactionMixin:
 
     def _due_merge_waits(self, state: _CompressionState) -> bool:
         return (state.typed_on_prepared
+                or (state.prepared_depth_only and state.stub_first_fallback is not None)
                 or self._summary_frontier_tokens() <= _DUE_MERGE_WAITS_BELOW * state.sweep_target_tokens)
 
     def _update_depth_catchup(self, state: _CompressionState) -> None:
@@ -4325,6 +4336,12 @@ class CompactionMixin:
             and (state.estimated_active_tokens >= self.threshold_tokens or state.typed_on_prepared)
         )
         state.depth_target_tokens = self._resolve_depth_target(state, force=force, recovery_attempt=recovery_attempt)
+        state.prepared_depth_only = bool(state.depth_target_tokens and not force
+                                         and self._config.background_leaf_prep_enabled
+                                         and self._config.background_merge_prep_enabled)
+        if state.prepared_depth_only:
+            # #3439: keep the target for promotion, but never extend the ordinary call budget to reach it.
+            state.budget.end_catchup()
         depth_status = {}
         if state.depth_target_tokens:
             fixed_load = self._survival_host_overhead(state.host_messages, state.observed_prompt_tokens)
@@ -4482,6 +4499,11 @@ class CompactionMixin:
         """Publish prepared merges and decide whether to reserve time for prefix repair."""
         if self._compaction_is_closing():
             return "return", state.host_messages
+        if state.prepared_depth_only and not state.leaf_passes and state.stub_first_fallback:
+            # Nothing ready survived validation. Take the ordinary free exit before a merge or leaf can spend.
+            exited = self._use_stub_first_fallback(state)
+            if exited is not None:
+                return "return", exited
         state.pre_leaf_condensation_passes, state.pre_leaf_condensation_reason = 0, ""
         cached_passes = 0
         leaf_prep_enabled = not state.explicit_focus_topic and self._config.background_leaf_prep_enabled
