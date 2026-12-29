@@ -381,6 +381,7 @@ class _LeafState:
     candidate_start: int = 0
     premapped_store_ids: Optional[Dict[int, int]] = None
     stamped_budget: int | None = None
+    ordinary_budget: int | None = None
 
     summary_input_chunk: List[Dict[str, Any]] = field(default_factory=list)
     hidden_summary_budget: int | None = None
@@ -3269,10 +3270,8 @@ class CompactionMixin:
                 and self._config.large_output_externalization_enabled):
             return None
         threshold = int(self.threshold_tokens or 0)
-        chunk = int(self._config.leaf_chunk_tokens)
-        if fallback_state is not None and fallback_state.prepared_depth_only:
-            # A larger preparation piece must not turn a free exit into a paid leaf.
-            chunk = min(chunk, _FREE_EXIT_CHUNK_TOKENS)
+        # Larger pieces must not turn a free exit into a paid leaf, even when the depth target is inactive.
+        chunk = min(int(self._config.leaf_chunk_tokens), _FREE_EXIT_CHUNK_TOKENS)
         target = min(threshold - chunk, int(threshold * _RECOVERY_THRESHOLD_SHARE))
         ratio = getattr(self._config, "stub_first_exit_target_ratio", 0.0)
         if 0 < ratio <= 1:  # 0 (unset) keeps the built-in target; a ratio only ever lowers it
@@ -4270,6 +4269,8 @@ class CompactionMixin:
         behind it."""
         if state.forced:
             return None  # a typed /compress answers at once
+        if state.prepared_depth_only and state.stub_first_fallback:
+            return None  # Free cuts suffice even if the piece after a promotion was refused.
         try:
             binding = self._lifecycle.get_by_conversation(self._conversation_id)
         except sqlite3.Error:
@@ -5738,6 +5739,8 @@ class CompactionMixin:
                 if leaf.hidden_summary_budget is not None:
                     summary_kwargs["hidden_summary_budget"] = leaf.hidden_summary_budget
                     summary_kwargs["hidden_summary_route"] = leaf.hidden_summary_route
+                elif leaf.ordinary_budget and leaf.prepared is None:
+                    summary_kwargs["ordinary_budget"] = leaf.ordinary_budget
                 if state.threshold_full_sweep_active:
                     summary_kwargs["deadline"] = state.sweep_deadline
                 date_audits: list[DateAudit] = []
@@ -6381,10 +6384,16 @@ class CompactionMixin:
                 rest = rest[len(state.typed_calls[-1]):]
                 waiting = waiting_tokens(len(candidate_raw) - len(rest))
 
+        # Ready pieces keep their own boundaries. Cap the call, including stored rows and saved previews.
+        if (state.threshold_full_sweep_active and not state.forced and not state.preparing_promotion
+                and self._config.background_leaf_prep_enabled and self._config.background_merge_prep_enabled
+                and self._config.leaf_chunk_tokens > _FREE_EXIT_CHUNK_TOKENS):
+            leaf.ordinary_budget = _FREE_EXIT_CHUNK_TOKENS
         if leaf.hidden_backlog:
             leaf.to_compact = []
         elif state.threshold_full_sweep_active:
-            leaf.to_compact = select(candidate_raw, self._working_leaf_chunk_tokens(leaf_tokens))
+            chunk = self._working_leaf_chunk_tokens(leaf_tokens)
+            leaf.to_compact = select(candidate_raw, min(chunk, leaf.ordinary_budget or chunk))
             if state.refused_piece_end is not None:  # that leaf counted a large tool result as its preview, so it can be longer
                 full_map = self._compress_run.store_ids_by_message_id or {}
                 end, _ = self._prepared_leaf_prefix_bounds(
@@ -6629,6 +6638,8 @@ class CompactionMixin:
             if target > budget and leaf.hidden_summary_route is not None and self._summary_route_available():
                 hidden_budget = target
 
+        if leaf.ordinary_budget and leaf.prepared is None:
+            budget = min(budget, leaf.ordinary_budget)
         larger = False
         for limit in (hidden_budget, None):
             self._store_complete_excluded, self._store_complete_cut, self._store_complete_blocked = [], False, None

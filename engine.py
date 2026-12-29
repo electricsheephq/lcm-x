@@ -3864,6 +3864,7 @@ class LCMEngine(
         focus_topic: Optional[str] = None,
         deadline: Optional[float] = None,
         *,
+        ordinary_budget: int | None = None,
         hidden_summary_budget: int | None = None,
         hidden_summary_route: str | None = None,
         stamps: dict[int, Stamp] | None = None,
@@ -3879,6 +3880,8 @@ class LCMEngine(
                 batch = sorted(batch, key=lambda m: order[id(m)])
             if stamps:
                 budget["stamps"] = [stamps.get(id(message)) for message in batch]
+            if ordinary_budget:
+                budget.setdefault("budget_tokens", ordinary_budget)
             return self._serialize_messages_with_clip(batch, **budget)
 
         cache = self._active_leaf_budget_cache() if stamps else None
