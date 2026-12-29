@@ -1256,7 +1256,7 @@ then still built in the background. Write the number itself.
 finishes the periods the rebuild deferred or did not attempt.
 
 An idle week spanned only by a merged summary has no day row and gets no rollup.
-Discovery checks the day's sources and a builder checks the summary frontier.
+A builder checks the summary frontier.
 If the builder finds an additional content day, it defers and seeds the missing row as before.
 
 <a id="first-level-stores"></a>

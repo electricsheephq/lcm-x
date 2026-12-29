@@ -1,2 +1,1 @@
-- Changed: The settings that controlled how many rollups could build after each completed turn and how far back those passes searched for closed days were removed in v0.36.0. LCM-X still reads both, ignores their values and logs a warning once for each setting given a non-default value.
-- Changed: Day, week and month summaries are built after compactions and in other background passes, as with the previous defaults.
+- Changed: `LCM_ROLLUP_BUILDS_PER_TURN` (0 by default: more day, week and month texts after each turn) and `LCM_ROLLUP_LOOKBACK_DAYS` (how far back those builds looked) are gone. Both are still read, change nothing, and give one line in the log if they hold another value. The texts are built after compactions and in the background, as before.
