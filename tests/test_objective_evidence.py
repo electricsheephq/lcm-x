@@ -75,3 +75,46 @@ def test_a_changed_summary_after_a_task_stays_quotable(tmp_path):
         text = f"{TASK}\nfirst\n\n---\n\n{quoted}\n\n{LAUNCH}"
         row = marked(engine, 2, text, session="S", name="conv")
         assert pack(SimpleNamespace(engine=engine), 0, len(text), "2024-10-05", row)[0]
+
+
+def test_load_session_keeps_the_task_in_front_of_a_summary(tmp_path):
+    from tests.test_issue_1286_joined_summary import TASK
+    from tests.test_old_chat_opens_fast import head, load, marked, shown
+
+    with opened(tmp_path) as engine:
+        old = say(engine, 1, "first")
+        text = f"{TASK}\nfirst\n\n---\n\n{head(engine, [old])}"
+        row = marked(engine, 2, text)
+        assert shown(load(engine)).get(row) == text
+
+
+def test_expand_does_not_call_the_task_our_summary(tmp_path):
+    from tests.test_issue_1286_joined_summary import TASK
+    from tests.test_old_chat_opens_fast import head, marked
+
+    with opened(tmp_path) as engine:
+        old = say(engine, 1, "first")
+        text = f"{TASK}\nfirst\n\n---\n\n{head(engine, [old])}"
+        row = marked(engine, 2, text)
+        result = expand(engine, row, include_exact_ref=True)
+        assert "summary_in_front" not in result and result["content"] == text
+        assert "exact_ref" not in result
+
+
+@pytest.mark.parametrize("quoted_kind", ["changed", "foreign", "behind-head"])
+def test_a_quoted_header_in_the_task_does_not_hide_our_summary(tmp_path, quoted_kind):
+    from tests.test_issue_1286_joined_summary import TASK
+    from tests.test_old_chat_opens_fast import head, marked
+
+    with opened(tmp_path) as engine:
+        old = say(engine, 1, "first")
+        ours = head(engine, [old], CHALLENGE)
+        quoted = (head(engine, [old], "another", session="elsewhere") if quoted_kind == "foreign"
+                  else ours.replace("2023", "2024"))
+        text = f"{TASK}\nfirst\n\n---\n\n{quoted}\n\n---\n\n{ours}\n\n{LAUNCH}"
+        if quoted_kind == "behind-head":
+            text = head(engine, [old], "earlier") + "\n\n" + text
+        row = marked(engine, 2, text)
+        assert pack(SimpleNamespace(engine=engine), 0, len(text), CHALLENGE, row) == ([], [SUMMARY_REFUSED])
+        ref = f"lcm:{row}:{len(text) - len(LAUNCH)}-{len(text)}"
+        assert expand(engine, row, include_exact_ref=True)["exact_ref"] == ref

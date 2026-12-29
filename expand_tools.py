@@ -518,8 +518,8 @@ def lcm_expand(args: Dict[str, Any], **kwargs: Any) -> str:
             )
         exact_start = max(sliced["content_offset"], start)  # A reference stands for the row's role, so for its own words only.
         exact_end = sliced["content_offset"] + sliced["content_returned_chars"]
-        if include_exact_ref and not start:
-            # Leave a file stub readable even when its preview cannot be cited.
+        if include_exact_ref:
+            # The displayed task or file preview can include text that cannot be cited.
             exact_start = max(exact_start, evidence_start(getattr(engine._store, "connection", None), stored))
         if include_exact_ref and exact_end > exact_start:
             result["exact_ref"] = f"lcm:{store_id}:{exact_start}-{exact_end}"
