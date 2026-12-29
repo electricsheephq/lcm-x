@@ -482,9 +482,7 @@ def _preanswer_recall(active_engine, recall_args):
         SIDECAR_SESSION_PREFIX = _SIDECAR_SESSION_PREFIX
 
     raw = active_engine.handle_tool_call(
-        "lcm_recall", recall_args, delivery_unit="hits", delivery_order="score", adjacent_reply=False,
-        later_statements=0, min_sessions=0, session_hints=False, recall_guidance="v1", recency_floor=0.5,
-        summary_event_time=False, exact_rerun=False,
+        "lcm_recall", recall_args, recall_guidance="v1", recency_floor=0.5, summary_event_time=False,
     )
     payload = json.loads(raw) if isinstance(raw, str) else raw
     hits = payload.get("hits") if isinstance(payload, dict) else None
@@ -1189,9 +1187,6 @@ def _finish_register_plugin(
     # shadow Path B and lose current-turn ingest, so the Path B fallback is the
     # expected healthy behavior there.
     _TOOLS = [(spec.name, spec.schema, spec.emoji) for spec in TOOL_REGISTRY]
-    if getattr(engine._config, "recall_delivery_unit", "hits") == "session":
-        from .recall_session import session_schema
-        _TOOLS = [(name, session_schema(schema), emoji) for name, schema, emoji in _TOOLS]
     from .schemas import local_day_schemas, recall_guidance_schemas
     selected = recall_guidance_schemas([s for _, s, _ in _TOOLS], getattr(engine._config, "recall_guidance", "v1"))
     selected = local_day_schemas(selected, engine.tool_calendar())

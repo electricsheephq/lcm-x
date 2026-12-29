@@ -199,18 +199,17 @@ class Bridge:
         from hermes_lcm.config import LCMConfig
 
         settings = dict(
-            recall_delivery_unit="hits",  # Historical QA/AML hydration and slicing contract.
             database_path=str(db_path),
             embeddings_enabled=self.embeddings_enabled,
             embedding_provider=self.provider_name,
             embedding_model=self.model,
             embeddings_enabled_explicit=self.embedding_settings_explicit,
         )
-        # A pinned bridge can measure an older tree whose config predates the two newer settings.
+        # A pinned bridge can measure an older tree whose config predates the explicit embedding setting.
         if dataclasses.is_dataclass(LCMConfig):
             known = {field.name for field in dataclasses.fields(LCMConfig)}
-            newer = {"recall_delivery_unit", "embeddings_enabled_explicit"}
-            settings = {name: value for name, value in settings.items() if name in known or name not in newer}
+            if "embeddings_enabled_explicit" not in known:
+                settings.pop("embeddings_enabled_explicit")
         return LCMConfig(**settings)
 
     # -- ingest ---------------------------------------------------------------
@@ -349,7 +348,7 @@ class Bridge:
                 engine._lcm_embedding_provider_cache = (cache_key, self.embedder)
 
             payload = json.loads(
-                lcm_tools.lcm_recall({"query": query, "limit": limit}, engine=engine, delivery_order="score", adjacent_reply=False, later_statements=0,
+                lcm_tools.lcm_recall({"query": query, "limit": limit}, engine=engine,
                                      summary_event_time=False)
             )
         finally:

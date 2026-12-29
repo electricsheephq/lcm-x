@@ -35,9 +35,6 @@ STRING = (D, *VALUES[1:])
 
 # Frozen ENV_FIELD_SPECS rows: field, environment key, parser, default.
 CONFIG_ROWS = (
-    ('recall_delivery_unit', 'LCM_RECALL_DELIVERY_UNIT', 'str', 'hits'),
-    ('recall_delivery_order', 'LCM_RECALL_DELIVERY_ORDER', 'str', 'score'),
-    ('recall_hide_copies', 'LCM_RECALL_HIDE_COPIES', 'str', 'off'),
     # config._parse_bool_env -> LCMConfig.from_env (construction time).
     ('fresh_tail_pressure_yield_enabled', 'LCM_FRESH_TAIL_PRESSURE_YIELD_ENABLED', 'bool', True),
     ('dynamic_leaf_chunk_enabled', 'LCM_DYNAMIC_LEAF_CHUNK_ENABLED', 'bool', False),
@@ -68,21 +65,14 @@ CONFIG_ROWS = (
     ('allow_shared_database', 'LCM_ALLOW_SHARED_DATABASE', 'bool', False),
     ('rerank_enabled', 'LCM_RERANK_ENABLED', 'bool', False),
     ('recall_reference_strict', 'LCM_RECALL_REFERENCE_STRICT', 'bool', True),
-    ('recall_adjacent_reply', 'LCM_RECALL_ADJACENT_REPLY', 'bool', False),
-    ('recall_snippet_window_hits', 'LCM_RECALL_SNIPPET_WINDOW_HITS', 'int', 0),
-    ('recall_extra_entries', 'LCM_RECALL_EXTRA_ENTRIES', 'int', 0),
-    ('recall_later_statements', 'LCM_RECALL_LATER_STATEMENTS', 'int', 0),
     ('recall_recency_floor', 'LCM_RECALL_RECENCY_FLOOR', 'float', 0.5),
     ('recall_grep_stemmed', 'LCM_RECALL_GREP_STEMMED', 'bool', False),
     ('recall_fts_anchor', 'LCM_RECALL_FTS_ANCHOR', 'bool', True),
-    ('recall_min_sessions', 'LCM_RECALL_MIN_SESSIONS', 'int', 0),
-    ('recall_session_hints', 'LCM_RECALL_SESSION_HINTS', 'bool', False),
     ('recall_guidance', 'LCM_RECALL_GUIDANCE', 'str', 'v1'),
     ('recall_summary_event_time', 'LCM_RECALL_SUMMARY_EVENT_TIME', 'bool', False),
     ('proactive_recall_enabled', 'LCM_PROACTIVE_RECALL_ENABLED', 'bool', False),
     ('preanswer_evidence_enabled', 'LCM_PREANSWER_EVIDENCE_ENABLED', 'bool', False),
     ('selective_compiler_enabled', 'LCM_SELECTIVE_COMPILER_ENABLED', 'bool', False),
-    ('embedding_binary_prescreen', 'LCM_EMBEDDING_BINARY_PRESCREEN', 'bool', False),
     ('doctor_clean_apply_enabled', 'LCM_DOCTOR_CLEAN_APPLY_ENABLED', 'bool', False),
     ('empty_lifecycle_gc_enabled', 'LCM_EMPTY_LIFECYCLE_GC_ENABLED', 'bool', True),
     ('temporal_rollups_enabled', 'LCM_TEMPORAL_ROLLUPS_ENABLED', 'bool', True),
@@ -92,7 +82,6 @@ CONFIG_ROWS = (
     ('summary_input_stamps', 'LCM_SUMMARY_INPUT_STAMPS', 'bool', False),
     ('summary_coverage_line', 'LCM_SUMMARY_COVERAGE_LINE', 'bool', False),
     ('summary_coverage_line_legacy', 'LCM_SUMMARY_COVERAGE_LINE_LEGACY', 'bool', False),
-    ('recall_exact_rerun_enabled', 'LCM_RECALL_EXACT_RERUN_ENABLED', 'bool', False),
     ('rollup_paged_read_enabled', 'LCM_ROLLUP_PAGED_READ_ENABLED', 'bool', True),
     ('rollup_from_first_level', 'LCM_ROLLUP_FROM_FIRST_LEVEL', 'bool', None),
     ('local_days', 'LCM_LOCAL_DAYS', 'bool', None),
@@ -107,7 +96,6 @@ CONFIG_ROWS = (
     ('assertion_extraction_timeout_seconds', 'LCM_ASSERTION_EXTRACTION_TIMEOUT_SECONDS', 'float', 30.0),
     ('survival_reserve', 'LCM_SURVIVAL_RESERVE', 'float', 0.15),
     ('turn_start_defer_ceiling', 'LCM_TURN_START_DEFER_CEILING', 'float', 0.0),
-    ('rerank_margin', 'LCM_RERANK_MARGIN', 'float', 0.0),
     ('recall_scan_budget_s', 'LCM_RECALL_SCAN_BUDGET_S', 'float', 0.0),
     ('proactive_recall_min_score', 'LCM_PROACTIVE_RECALL_MIN_SCORE', 'float', 0.01),
     ('embedding_query_timeout_s', 'LCM_EMBEDDING_QUERY_TIMEOUT_S', 'float', 3.0),
@@ -141,7 +129,6 @@ CONFIG_ROWS = (
     ('summary_circuit_breaker_rejection_threshold', 'LCM_SUMMARY_CIRCUIT_BREAKER_REJECTION_THRESHOLD', 'int', 6),
     ('expansion_context_tokens', 'LCM_EXPANSION_CONTEXT_TOKENS', 'int', 32000),
     ('expansion_timeout_ms', 'LCM_EXPANSION_TIMEOUT_MS', 'int', 120000),
-    ('rerank_window_limit', 'LCM_RERANK_WINDOW_LIMIT', 'int', 0),
     ('recall_scan_rows', 'LCM_RECALL_SCAN_ROWS', 'int', 25000),
     ('recall_scan_max_rows', 'LCM_RECALL_SCAN_MAX_ROWS', 'int', 0),
     ('proactive_recall_budget_tokens', 'LCM_PROACTIVE_RECALL_BUDGET_TOKENS', 'int', 500),
@@ -212,16 +199,9 @@ EXTRA_CONFIG_ROWS = (
 # from_env has validation after the primitive reader for these fields.
 SPECIAL = {
     "embedding_request_fill": (D, D, D, D, 1.0, 0.0, D, D, D, D, D, D, D, D, 0.5, D),
-    "recall_min_sessions": (D, D, D, D, 1, 0, D, D, D, D, D, D, D, 0, D, 10),
-    "recall_snippet_window_hits": (D, D, D, D, 1, 0, D, D, D, D, D, D, D, D, D, 25),
-    "recall_extra_entries": (D, D, D, D, 1, 0, D, D, D, D, D, D, D, D, D, 25),
-    "recall_later_statements": (D, D, D, D, 1, 0, D, D, D, D, D, D, D, D, D, 5),
     "recall_recency_floor": (D, D, D, D, 1.0, 0.0, D, D, D, D, D, D, D, D, 0.5, D),
     "embeddings_enabled": FLAG,  # R3: unset local ON; invalid/blank stays OFF.
     "embedding_provider": (D, D, *VALUES[2:]),  # R4: blank provider follows unset local default.
-    "recall_delivery_unit": ("hits",) * 16,
-    "recall_delivery_order": ("score",) * 16,
-    "recall_hide_copies": ("off",) * 16,
     "survival_fit_notice": ("chat",) * 16,
     "recall_guidance": ("v1",) * 16,
     "fresh_tail_max_tokens": (D, D, D, D, 1, 0, D, D, D, D, D, D, D, 0, D, HUGE),
@@ -282,31 +262,26 @@ def isolated_environment(monkeypatch):
 
 
 @pytest.mark.parametrize("env", [False, True])
-def test_recall_guidance_and_hints_yaml(monkeypatch, tmp_path, env):
+def test_recall_guidance_yaml(monkeypatch, tmp_path, env):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(config, "_load_hermes_config_yaml", lambda *a: {
-        "lcm": {"recall_guidance": "v2", "recall_session_hints": True}})
+        "lcm": {"recall_guidance": "v2"}})
     if env:
         monkeypatch.setenv("LCM_RECALL_GUIDANCE", "v1")
-        monkeypatch.setenv("LCM_RECALL_SESSION_HINTS", "false")
     cfg = config.LCMConfig.from_env()
     assert cfg.recall_guidance == ("v1" if env else "v2")
-    assert cfg.recall_session_hints is (not env)
-    assert not {"recall_guidance", "recall_session_hints"} & set(cfg.ignored_config_yaml_lcm_keys)
-    for name in ("recall_guidance", "recall_session_hints"):
-        assert cfg.config_sources[name] == (f"env:LCM_{name.upper()}" if env else f"config_yaml:lcm.{name}")
+    assert "recall_guidance" not in cfg.ignored_config_yaml_lcm_keys
+    assert cfg.config_sources["recall_guidance"] == ("env:LCM_RECALL_GUIDANCE" if env else "config_yaml:lcm.recall_guidance")
 
 
-@pytest.mark.parametrize("guidance,hints", [(2, "true"), ("unknown", 1), (None, None)])
-def test_invalid_recall_guidance_and_hints_yaml(monkeypatch, guidance, hints):
-    monkeypatch.setattr(config, "_load_hermes_config_yaml", lambda *a: {
-        "lcm": {"recall_guidance": guidance, "recall_session_hints": hints}})
+@pytest.mark.parametrize("guidance", [2, "unknown", None])
+def test_invalid_recall_guidance_yaml(monkeypatch, guidance):
+    monkeypatch.setattr(config, "_load_hermes_config_yaml", lambda *a: {"lcm": {"recall_guidance": guidance}})
     cfg = config.LCMConfig.from_env()
-    assert cfg.recall_guidance == "v1" and cfg.recall_session_hints is False
-    for name in ("recall_guidance", "recall_session_hints"):
-        assert any(f"invalid config.yaml lcm.{name}" in w for w in cfg.config_source_warnings)
-        assert cfg.config_sources[name] == "default"
-        assert name not in cfg.ignored_config_yaml_lcm_keys
+    assert cfg.recall_guidance == "v1"
+    assert any("invalid config.yaml lcm.recall_guidance" in w for w in cfg.config_source_warnings)
+    assert cfg.config_sources["recall_guidance"] == "default"
+    assert "recall_guidance" not in cfg.ignored_config_yaml_lcm_keys
 
 
 @pytest.mark.parametrize("raw", ["V2", " v2 ", "look", " LOOK "])
@@ -320,11 +295,11 @@ def test_recall_guidance_normalizes_case_and_spaces(monkeypatch, raw, yaml):
 
 
 @pytest.mark.parametrize("name,yaml_value,default", [
-    ("recall_guidance", "v2", "v1"), ("recall_session_hints", True, False),
+    ("recall_guidance", "v2", "v1"),
 ])
 @pytest.mark.parametrize("raw", ["", " \t", "invalid"])
 @pytest.mark.parametrize("yaml", [False, True])
-def test_recall_guidance_and_hints_empty_invalid_env(monkeypatch, name, yaml_value, default, raw, yaml):
+def test_recall_guidance_empty_invalid_env(monkeypatch, name, yaml_value, default, raw, yaml):
     monkeypatch.setattr(config, "_load_hermes_config_yaml", lambda *a: {
         "lcm": {name: yaml_value} if yaml else {}})
     key = "LCM_" + name.upper()
@@ -337,7 +312,7 @@ def test_recall_guidance_and_hints_empty_invalid_env(monkeypatch, name, yaml_val
     assert bool(warnings) is invalid
     if invalid:
         assert "invalid env " + key in warnings[0]
-        assert warnings[0].endswith("expected v1, v2 or look" if name == "recall_guidance" else "expected bool")
+        assert warnings[0].endswith("expected v1, v2 or look")
 
 
 @pytest.fixture(scope="module")
