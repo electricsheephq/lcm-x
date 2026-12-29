@@ -200,12 +200,11 @@ def _recent_conversation_scope_session_ids(engine: "LCMEngine") -> list[str]:
         try:
             deadline = monotonic() + _READ_SECONDS
             state = lifecycle.get_by_conversation(conversation_id)
-            last = _recent_finalized(engine, lifecycle, conversation_id, state and state.last_finalized_session_id,
-                                     deadline)
+            others = _recent_other_sessions(engine, lifecycle, conversation_id, state, deadline) if state else ()
         except Exception:  # pragma: no cover - defensive read-only degradation
             state = None
         if state is not None:
-            for sid in (state.current_session_id, last):
+            for sid in others:
                 if sid and str(sid) not in ids:
                     ids.append(str(sid))
     return ids or [current]
@@ -668,6 +667,11 @@ def _recent_finalized(engine, store, conversation, last, deadline):
         return None
 
 
+def _recent_other_sessions(engine, store, key, state, deadline):
+    ids = dict.fromkeys(filter(None, (state.current_session_id, state.last_finalized_session_id)))
+    return [_recent_finalized(engine, store, key, sid, deadline) for sid in ids if sid != engine.current_session_id]
+
+
 def _snapshot_family(store, engine, scope, deadline):
     conversation = getattr(engine, "current_conversation_id", None)
     if getattr(engine, "_lifecycle", None) is not None and conversation:
@@ -677,11 +681,9 @@ def _snapshot_family(store, engine, scope, deadline):
             logger.debug("LCM recent family read failed", exc_info=True)
             return [scope], exc
         if state is not None:
-            last = _recent_finalized(engine, store, conversation, state.last_finalized_session_id, deadline)
-            store.omitted = last != state.last_finalized_session_id
-            return list(dict.fromkeys(
-                str(session) for session in (scope, state.current_session_id, last) if session
-            )) or [scope], None
+            others = _recent_other_sessions(engine, store, conversation, state, deadline)
+            store.omitted = None in others
+            return [str(session) for session in (scope, *others) if session] or [scope], None
     return [scope], None
 
 

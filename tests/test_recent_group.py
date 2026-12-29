@@ -182,6 +182,15 @@ def test_recent_keeps_direct_history(history, app):
     assert "early revision" in answer and NOTE not in answer
 
 
+@pytest.mark.parametrize("mixed", [False, True])
+def test_recent_terminal_in_direct_chat(history, mixed):
+    key = "agent:main:telegram:dm:one"
+    engine = history(key=key, platform="cli", first=LOCAL if mixed else key)
+    answer = tools.lcm_recent({"period": "7d"}, engine=engine)
+    assert (NOTE in answer) == mixed
+    assert ("early revision" in answer) != mixed and ("second overview" in answer) != mixed
+
+
 @pytest.mark.parametrize("period", ["yesterday", "last 1h", "last 3h"])
 @pytest.mark.parametrize("same", [False, True])
 @pytest.mark.parametrize("leads", [False, True])
@@ -348,6 +357,55 @@ def test_recent_uses_stored_sources(open_engine):
     HostAgent(current, "now", platform="telegram", key=GROUP, toolsets=("terminal", "file"))
     answer = tools.lcm_recent({"period": "today"}, engine=current)
     assert NOTE in answer and "Cobalt" not in answer
+
+
+@pytest.fixture
+def session_checks(monkeypatch):
+    check, reads = recent._recent_finalized, []
+
+    def observe(engine, store, conversation, session, deadline):
+        reads.append((session, deadline))
+        return check(engine, store, conversation, session, deadline)
+
+    def expect(*sessions):
+        assert [session for session, _ in reads] == list(sessions)
+        assert len({deadline for _, deadline in reads}) == 1
+        reads.clear()
+
+    monkeypatch.setattr(recent, "_recent_finalized", observe)
+    return expect
+
+
+@pytest.mark.parametrize("draft", ["earlier", "later", None], ids=["earlier", "later", "same"])
+def test_recent_checks_reopened_session(history, open_engine, session_checks, draft):
+    engine = history(first=LOCAL if draft == "earlier" else GROUP, rotate=True)
+    own = engine._lifecycle.get_by_conversation(GROUP).last_finalized_session_id
+    assert own == "b" and engine.current_session_id == "now"
+    terminal = HostAgent(open_engine(), own, platform="cli", toolsets=("terminal", "file"))
+    if draft == "later":
+        terminal.turn([{"role": "user", "content": "another draft"}])
+        assert engine._store.get_session_messages(own)[-1]["source"] == "cli"
+    state = engine._lifecycle.get_by_conversation(GROUP)
+    assert state.current_session_id == state.last_finalized_session_id == own
+    answer = tools.lcm_recent({"period": "7d"}, engine=engine)
+    keep = draft is None
+    assert ("second overview" in answer) == keep
+    assert ("early revision" in answer) == keep
+    assert (NOTE in answer) != keep
+    session_checks(own)
+    assert recent._recent_conversation_scope_session_ids(engine) == (["now", own] if keep else ["now"])
+    session_checks(own)
+
+
+def test_recent_checks_both_sessions_together(history, open_engine, session_checks):
+    engine = history()
+    other = HostAgent(open_engine(), "other", platform="cli", key=GROUP, toolsets=("terminal", "file"))
+    other.turn([{"role": "user", "content": "another draft"}])
+    answer = tools.lcm_recent({"period": "7d"}, engine=engine)
+    assert NOTE in answer and "second overview" in answer
+    session_checks("other", "a")
+    assert recent._recent_conversation_scope_session_ids(engine) == ["now", "a"]
+    session_checks("other", "a")
 
 
 @pytest.mark.parametrize("tool", [tools.lcm_grep, tools.lcm_recall])
