@@ -1265,14 +1265,78 @@ class IdentityAnchorMixin:
                 k = end
             else:
                 k += 1
-        new = set()
+        from .config import host_message_uid_mode
+        from .host_uid import _valid_uid
+
+        new, distinct_reused = set(), set()
+        needs_uid_check = {}
         for idx, wanted in candidates.items():
             if wanted is None:
                 continue  # unsure: accounted, as on main
             ids = set(wanted[1]) if wanted[0] == "call" else {wanted[1]}
-            if idx in blocked or ids & reused or ids & (stored_calls if wanted[0] == "call" else stored_results):
-                continue  # reused (main's result), or stored: accounted (a partly stored call row keeps main's result)
-            new.add(idx)
+            if idx in blocked:
+                continue
+            if not (ids & reused or ids & (stored_calls if wanted[0] == "call" else stored_results)):
+                new.add(idx)
+                continue
+            if any(len(callers.get(cid, ())) > 1 or len(results_of.get(cid, ())) > 1 for cid in ids):
+                continue  # repeated inside the live view itself: keep main's result
+            uid = messages[idx].get("message_uid")
+            if _valid_uid(uid):
+                needs_uid_check[idx] = (wanted, ids, uid)
+        if needs_uid_check and host_message_uid_mode() != "off":
+            try:
+                lineage, _problem = (
+                    self._host_uid_lineage_key() if self._store._host_uid_table_exists() else (None, None)
+                )
+                if lineage is not None:
+                    bound = self._store.host_uid_bindings_for(
+                        lineage,
+                        [uid for _, _, uid in needs_uid_check.values()],
+                        ("canonical", "version", "alias_candidate", "constituent", "engine"),
+                    )
+                    stored_by_role: dict = {"call": defaultdict(set), "tool": defaultdict(set)}
+                    for sid, srow in rows.items():
+                        s_ids = calls(srow, stored=True)
+                        if s_ids and s_ids is not _UNREADABLE_CALLS:
+                            for cid in s_ids:
+                                stored_by_role["call"][cid].add(int(sid))
+                        elif srow.get("role") == "tool" and srow.get("tool_call_id"):
+                            stored_by_role["tool"][str(srow["tool_call_id"])].add(int(sid))
+                    check_sids = sorted({
+                        sid for wanted, ids, uid in needs_uid_check.values() if uid not in bound
+                        for cid in ids for sid in stored_by_role[wanted[0]].get(cid, ())})
+                    canonical_uids: dict[int, set[str]] = defaultdict(set)
+                    tainted_sids: set[int] = set()
+                    for pos in range(0, len(check_sids), 500):
+                        chunk = check_sids[pos:pos + 500]
+                        for sid, stored_uid, kind, proof_kind, disagree in self._store._conn.execute(
+                            f"SELECT store_id, uid, kind, proof_kind, disagree_seen "
+                            f"FROM host_uid_bindings INDEXED BY idx_host_uid_store "
+                            f"WHERE store_id IN ({','.join('?' * len(chunk))}) AND lineage_key = ?",
+                            [*chunk, lineage],
+                        ):
+                            sid = int(sid)
+                            if kind == "canonical" and proof_kind == "stored_new" and not disagree:
+                                canonical_uids[sid].add(str(stored_uid))
+                            else:
+                                tainted_sids.add(sid)
+                    for idx, (wanted, ids, uid) in needs_uid_check.items():
+                        if uid in bound:
+                            continue
+                        sids = {sid for cid in ids for sid in stored_by_role[wanted[0]].get(cid, ())}
+                        if sids and all(
+                            sid not in tainted_sids and canonical_uids.get(sid) and uid not in canonical_uids[sid]
+                            for sid in sids
+                        ):
+                            # #3965: every stored row for this id/role has only clean canonical stored_new
+                            # binding(s) for different uid(s) and this host message_uid is unbound.
+                            new.add(idx)
+                            distinct_reused.add(idx)
+            except Exception as exc:
+                self._raise_ingest_busy(exc)
+                logger.warning("LCM identity-anchor reused-id uid check unavailable (%s); keeping main's plan",
+                               type(exc).__name__)
 
         # Groups stay whole (#2466 review). A new call is stored only if each result of its ids in the view is stored
         # now, or sits at or past the cursor and is not replayed (the view's own later rows). A new result is stored
@@ -1291,16 +1355,19 @@ class IdentityAnchorMixin:
             changed = False
             for idx in sorted(new):
                 wanted = candidates[idx]
+                reused_distinct = idx in distinct_reused
                 if wanted[0] == "call":
-                    ok = all(j in stored_now or j < cursor and call_id in stored_results
-                             or j >= cursor and j not in plan["replayed"] and call_id not in stored_results
-                             and not dropped(j)
+                    ok = all(j in stored_now
+                             or (not reused_distinct and j < cursor and call_id in stored_results)
+                             or (j >= cursor and j not in plan["replayed"]
+                                 and call_id not in stored_results and not dropped(j))
                              for call_id in wanted[1] for j in results_of.get(call_id, ()))
                 else:
-                    ok = wanted[1] in stored_calls or any(k in stored_now and not dropped(k)
-                                                          for k in callers.get(wanted[1], ()))
+                    ok = ((not reused_distinct and wanted[1] in stored_calls)
+                          or any(k in stored_now and not dropped(k) for k in callers.get(wanted[1], ())))
                 if not ok:
                     new.discard(idx)
+                    distinct_reused.discard(idx)
                     stored_now.discard(idx)
                     changed = True
         return sorted(new)
