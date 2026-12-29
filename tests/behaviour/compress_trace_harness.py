@@ -611,7 +611,9 @@ class Canonical:
                     for f in dataclasses.fields(value)}
         if isinstance(value, escalation.ForegroundEstimates):
             # #3081: the larger-leaf pace has its own regressions. Keep the legacy budget counters in the trace.
-            return self.value({k: v for k, v in vars(value).items() if k != "leaf_seconds_per_token"}, path)
+            # Their route holds the store's path; test_slow_model_an_hour_apart.py covers it.
+            return self.value({k: v for k, v in vars(value).items()
+                               if k not in ("leaf_seconds_per_token", "route")}, path)
         if isinstance(value, escalation.ForegroundBudget):
             return self.value(vars(value), path)
         if isinstance(value, dict):
@@ -1018,6 +1020,9 @@ def observe(case: Scenario, root: Path) -> Trace:
         # The goldens are traces of a host without message uids; a uid-capable host (agent.message_metadata)
         # adds _absorbed_message_uids to merged rows (#2027 item 45). Pin the probe so every host replays them.
         patch.setattr(host_uid_emit, "_host_uid_capability", False)
+        # Keep the missing-host branches in the recording, including when replayed outside pytest.
+        if case.shape == "child":
+            patch.setitem(sys.modules, "agent.context_compressor", None)
         patch.setenv("HERMES_HOME", str(root / "home"))
         if case.setup == "no-identity":
             patch.setenv("LCM_IDENTITY_ANCHOR", "false")

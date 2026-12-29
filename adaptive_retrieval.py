@@ -21,6 +21,7 @@ import time
 from typing import Any, Callable, Iterable, Literal, Mapping, Sequence
 import uuid
 
+from .head_copy import evidence_start, without_mark
 from .store import get_recall_message
 from .query_view_store import (
     CorpusSnapshot,
@@ -67,7 +68,6 @@ _FORBIDDEN_ARGUMENT_KEYS = frozenset({
 _ALLOWED_RETRIEVAL_TOOLS = frozenset({
     "lcm_recall",
     "lcm_recent",
-    "lcm_query_state",
     "lcm_load_session",
     "lcm_expand",
 })
@@ -76,10 +76,6 @@ _TOOL_ARGUMENT_KEYS: dict[str, frozenset[str]] = {
         "query", "limit", "scope_bias", "include", "detail", "time_from", "time_to",
     }),
     "lcm_recent": frozenset({"period", "scope", "limit"}),
-    "lcm_query_state": frozenset({
-        "subject_key", "predicate_key", "kinds", "scope_key", "speaker_role",
-        "as_of", "limit",
-    }),
     "lcm_load_session": frozenset({
         "session_id", "limit", "max_content_chars", "after_store_id", "roles",
         "time_from", "time_to",
@@ -429,8 +425,6 @@ def _bounded_tool_args(tool: str, raw: Any) -> dict[str, Any]:
         args["limit"] = bounded_int("limit", 8, 8)
     elif tool == "lcm_recent":
         args["limit"] = bounded_int("limit", 8, 8)
-    elif tool == "lcm_query_state":
-        args["limit"] = bounded_int("limit", 20, 20)
     elif tool == "lcm_load_session":
         args["limit"] = bounded_int("limit", 8, 8)
         args["max_content_chars"] = bounded_int(
@@ -462,11 +456,10 @@ def _candidate_from_item(
     content = str(row.get("content") or "")
     explicit_span = "span_start" in ref or "span_end" in ref
     quote_value = ref.get("quote") if explicit_span else item.get("content")
-    quote = str(quote_value or "")
+    begins = evidence_start(getattr(engine._store, "connection", None), row)
+    quote = without_mark(str(quote_value or ""), content, begins)
     if not quote:
         return None
-    if len(quote) > MAX_EVIDENCE_CHARS:
-        quote = quote[:MAX_EVIDENCE_CHARS]
     try:
         start = int(ref.get("span_start")) if explicit_span else int(item.get("content_offset", 0))
     except (TypeError, ValueError, OverflowError):
@@ -488,6 +481,10 @@ def _candidate_from_item(
             return None
         start = first
         end = first + len(quote)
+    start = max(start, begins)
+    if not (quote := content[start:end][:MAX_EVIDENCE_CHARS]):
+        return None  # LCM-X's own summary in front of the words is not what the person said.
+    end = start + len(quote)
     assertion_id = str(item.get("assertion_id") or "").strip().casefold()
     if assertion_id and not _SHA256_RE.fullmatch(assertion_id):
         return None

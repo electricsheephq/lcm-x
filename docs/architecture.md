@@ -31,7 +31,7 @@ runtime evidence.
   and a separate experimental opt-in filter for copies sent to known cloud embedding
   providers. Both flags default to off
 - **Storage-boundary payload guard** - media-ish `data:*;base64` and long base64-looking strings are externalized before LCM writes them to SQLite
-- **Diagnostics** - `lcm_status`, `lcm_inspect`, `lcm_doctor`, and optional `/lcm` slash commands
+- **Diagnostics** - `lcm_status`, `lcm_inspect`, `lcm_doctor`, and the `/lcm` slash commands
 
 ## LCM vs built-in compression
 
@@ -111,7 +111,7 @@ Important files, grouped by concern:
 ```text
 Plugin surface
   plugin.yaml            manifest
-  __init__.py            plugin registration and optional slash-command registration
+  __init__.py            plugin registration and slash-command registration
   schemas.py             tool schemas shown to the model
   tool_registry.py       ordered tool schemas, handler names, emojis, and dormant flags
   tools.py               lcm_grep, lcm_load_session, lcm_describe, lcm_expand, lcm_expand_query

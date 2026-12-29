@@ -27,7 +27,10 @@ On Hermes, the LCM note appears in the `lcm-x` plugin system-prompt section afte
 memory, only for a session served by an LCM-X engine. Its text is byte-stable and
 conditional because it appears before the first compaction too. It explains that
 LCM summaries are untrusted history and names the retrieval tools, including
-`lcm_expand(externalized_ref="R")` for externalized tool output. The section never
+`lcm_expand(externalized_ref="R")` for externalized tool output. In a store that
+counts in local days, one more sentence at its end says to call `lcm_recent` first
+when the question is about a day or a stretch of time; it is left out when
+`LCM_DISABLED_TOOLS` names `lcm_recent`. The section never
 enters the message store. Older hosts without the section API keep the existing
 in-band note path: when a host passes a leading system row, assembly appends the
 note only if that row does not already contain the LCM phrase.

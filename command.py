@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from enum import Enum
@@ -14,6 +15,7 @@ import logging
 import math
 import re
 import sqlite3
+import threading
 import time
 from typing import Any
 import uuid
@@ -86,13 +88,13 @@ from .presets import (
 from .maintenance import backup_database, externalized_payload_inventory, rotate_backup_database
 from .level3_repair import repair_level3_fragments, scan_level3_fragments
 from . import rollup_builder
-from .rollup_periods import RollupCalendar, resolve_first_level, stored_rollup_zone
+from .rollup_periods import SET_ZONE_SOURCES, engine_calendar, host_zone, resolve_first_level, stored_rollup_zone
 from .rollup_store import RollupStore
 from .sqlite_util import _sqlite_savepoint
 from .sidecar_ingest import SIDECAR_SESSION_PREFIX
 from .session_patterns import build_session_match_keys, matches_session_pattern
 from .store import build_message_fts_spec, build_message_stem_fts_spec, delete_chunk_inflight, delete_host_uid_bindings, delete_ingest_ledger_rows, delete_message_copy_marks, delete_message_relations, delete_session_lineage, \
-    run_session_purges, RecordsFormatError
+    run_session_purges, session_purges_committed, RecordsFormatError
 from .store import ensure_event_time_index
 from .survival_fit import SURVIVAL_FIT_COUNTER_KEY as SURVIVAL_FIT_COUNTER_KEY, survival_counter_store_key as survival_counter_store_key
 from .host_uid import host_uid_doctor_lines as host_uid_doctor_lines
@@ -519,7 +521,7 @@ def _fmt_size(num_bytes: int) -> str:
 
 
 def _lcm_help_text(_tokens, engine) -> str:
-    calendar = RollupCalendar.from_config(getattr(engine, "_config", None))
+    calendar = engine.tool_calendar() if hasattr(engine, "tool_calendar") else engine_calendar(engine)
     if not calendar.enabled:
         return _help_text()
     return _help_text().replace("a bounded UTC target set", f"a bounded {calendar.name} target set")
@@ -1164,7 +1166,9 @@ def _schema_stamp_drop_lines(plan: dict[str, Any], *, applied: bool) -> list[str
 
 
 def _doctor_repair_schema_stamp_text(engine) -> str:
-    db_path = Path(engine._store.db_path)
+    from .retrieval_core import _store_resolved_db_path
+
+    db_path = _store_resolved_db_path(engine._store)
     lines = ["LCM doctor repair schema-stamp"]
     if not db_path.exists():
         return "\n".join([
@@ -1197,7 +1201,9 @@ def _doctor_repair_schema_stamp_text(engine) -> str:
 
 
 def _doctor_repair_schema_stamp_apply_text(engine) -> str:
-    db_path = Path(engine._store.db_path)
+    from .retrieval_core import _store_resolved_db_path
+
+    db_path = _store_resolved_db_path(engine._store)
     lines = ["LCM doctor repair schema-stamp apply"]
     if not db_path.exists():
         return "\n".join([
@@ -1683,6 +1689,7 @@ def _delete_clean_candidates_atomically(engine, session_ids: set[str]) -> dict[s
             )
             lifecycle_deleted += cur.rowcount if cur.rowcount is not None else 0
         lifecycle_skipped = scoped_count - lifecycle_deleted
+    session_purges_committed(conn)
 
     return {
         "messages_deleted": msg_cur.rowcount if msg_cur.rowcount is not None else 0,
@@ -1764,7 +1771,9 @@ def _doctor_clean_apply_text(engine) -> str:
 def _doctor_clean_lifecycle_text(engine) -> str:
     count = engine._lifecycle.row_count()
     # #753: rows bound by any live engine in this process are protected, as in apply.
-    protected = {str(getattr(engine, "_session_id", "") or "")} | live_bound_session_ids()
+    protected = {str(getattr(engine, "_session_id", "") or "")} | live_bound_session_ids(
+        registry=getattr(engine, "_manager_registry", None),
+    )
     protected = {s for s in protected if s}
 
     conn = engine._lifecycle.connection
@@ -1840,7 +1849,9 @@ def _doctor_clean_lifecycle_apply_text(engine) -> str:
 
     before = engine._lifecycle.row_count()
     # #753: never delete a row another live engine in this process still has bound.
-    protected = {str(getattr(engine, "_session_id", "") or "")} | live_bound_session_ids()
+    protected = {str(getattr(engine, "_session_id", "") or "")} | live_bound_session_ids(
+        registry=getattr(engine, "_manager_registry", None),
+    )
     protected = {s for s in protected if s}
 
     try:
@@ -2064,6 +2075,18 @@ def _preset_text(tokens: list[str], engine) -> str:
     return _help_text("`/lcm preset` supports `show`, `suggest`, and `apply`.")
 
 
+def _own_days_line(engine) -> str:
+    calendar, (zone, source) = engine_calendar(engine), host_zone(engine._config)
+    noted = calendar.noted
+    if calendar.unknown:
+        return f"note: {calendar.unknown} No rollup is built here."
+    if noted and (noted != "UTC" or source in SET_ZONE_SOURCES):
+        return f"days: {noted} (from {source if zone == noted else 'an earlier start of Hermes'})"
+    return "note: Days are UTC days. To use your own: set " + (
+        "`timezone` in Hermes' config.yaml (for example Asia/Bangkok) and restart Hermes" if noted else
+        "LCM_LOCAL_DAYS=true and LCM_SUMMARY_TIME_ZONE (for example Asia/Bangkok) in the profile's .env and restart Hermes")
+
+
 def _rollups_status_text(engine) -> str:
     # Import lazily to avoid making the slash-command module part of the tool
     # module's import path while still guaranteeing both surfaces use one shape.
@@ -2083,11 +2106,14 @@ def _rollups_status_text(engine) -> str:
         lines.append(
             f"note: these rollups are days of {status['time_zone']}; the configured zone is "
             f"{status['time_zone_configured']}"
-            + ("" if "automatic_builds" in status else "; the next maintenance pass rebuilds them")
+            + ("" if "automatic_builds" in status or engine_calendar(engine).unknown else "; the next maintenance pass rebuilds them")
         )
+    if status["enabled"] and getattr(engine._config, "local_days", False) is None:
+        lines.append(_own_days_line(engine))
     if "automatic_builds" in status:
+        lines.append(f"automatic_builds: {status['automatic_builds']}")
+    if "automatic_builds" in status and not engine_calendar(engine).unknown:  # There even a rebuild writes nothing.
         lines.extend([
-            f"automatic_builds: {status['automatic_builds']}",
             "note: Hermes allows one compression call at a time here, so a background rollup build would make a "
             "compaction wait; no rollup is built by itself",
             "note: if the model can serve two requests at once, set auxiliary.compression.max_concurrency to 2 or more "
@@ -2178,7 +2204,7 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
     kind = tokens[0].lower()
     if kind not in {"day", "week", "month", "all"}:
         return _help_text("`/lcm rollups rebuild` period must be one of: day, week, month, all.")
-    calendar = RollupCalendar.from_config(engine._config)
+    calendar = engine_calendar(engine)
     if len(tokens) == 2:
         try:
             target_date = date.fromisoformat(tokens[1])
@@ -2563,7 +2589,11 @@ def _embedding_register_profiles(config, db_path, *, allow_download: bool) -> st
 def _embedding_warmup_text(engine) -> str:
     """Warm and dimension-lock both summary and chunk vector profiles."""
     try:
-        result = _embedding_register_profiles(engine._config, engine._store.db_path, allow_download=True)
+        from .retrieval_core import _store_resolved_db_path
+
+        result = _embedding_register_profiles(
+            engine._config, _store_resolved_db_path(engine._store), allow_download=True,
+        )
         if isinstance(result, dict):
             from .embedding_maintenance import note_local_model_present
 
@@ -3697,8 +3727,11 @@ def _embedding_backfill_summary_text(
     engine, *, apply: bool, limit: int, retry_uncertain: bool,
     include_next_hint: bool = True, expected_dtype: str | None = None,
 ) -> str:
+    from .retrieval_core import _store_resolved_db_path
+
+    resolved_db = _store_resolved_db_path(engine._store)
     result = _embedding_backfill_summary_run(
-        engine._config, engine._store.db_path, apply=apply, limit=limit,
+        engine._config, resolved_db, apply=apply, limit=limit,
         retry_uncertain=retry_uncertain, include_next_hint=include_next_hint,
         expected_dtype=expected_dtype,
     )
@@ -3706,7 +3739,7 @@ def _embedding_backfill_summary_text(
         return result
     if apply and not result["error"] and (result["embedded"] or result["status"] == "complete"):
         # Operator progress supersedes an older automatic-pass failure in /lcm doctor (#1959).
-        clear_incremental_embedding_failures(engine._store.db_path)
+        clear_incremental_embedding_failures(resolved_db)
     return _embedding_backfill_report(**result)
 
 
@@ -3752,6 +3785,8 @@ def _record_embedding_catchup(db_path, task: str, identity: str, remaining: int 
                 if task == "chunk":
                     record["scan_max_store_id"] = state.get("max_store_id")
                     record["pending_at_scan"] = state.get("pending_at_scan")
+                    # Oldest and newest message of the finished part: recall uses it while the rest is missing.
+                    record["indexed_from"], record["indexed_through"] = state.get("bounds") or (None, None)
                 value = json.dumps(record)
                 conn.execute(
                     "INSERT INTO metadata(key, value) SELECT ?, CASE WHEN ? IS NOT NULL AND "
@@ -4812,6 +4847,19 @@ def _chunk_coverage(conn, identity_hash, low):
     return None
 
 
+def _proven_chunk_range(conn, identity_hash) -> tuple[int, int] | None:
+    """Oldest and newest message of the finished part, as the last pass noted them.
+
+    ``None`` too once their proof is gone: a deleted vector deletes the proof, not the note.
+    """
+    row = conn.execute(
+        "SELECT json_extract(value, '$.indexed_from'), json_extract(value, '$.indexed_through') FROM metadata "
+        "WHERE key = ? AND EXISTS (SELECT 1 FROM metadata WHERE key = ?)",
+        (f"embedding_catchup:chunk:{identity_hash}", f"chunk_policy_revision_through:{identity_hash}"),
+    ).fetchone()
+    return (int(row[0]), int(row[1])) if row and row[0] is not None and row[1] is not None else None
+
+
 def _chunk_coverage_value(conn, identity_hash, low, through, policy):
     previous = _chunk_coverage(conn, identity_hash, low)
     if previous and previous[2] == policy:
@@ -5413,6 +5461,9 @@ def _chunk_backfill_remaining(
                 include_boundaries=include_boundaries, include_partials=False, chunk_cache=chunk_cache,
                 gap_scan_state=gap_scan_state,
             )
+            # Only a range proven to have no gap under this policy; the "full" policy has no such proof.
+            coverage = _chunk_coverage(check_conn, identity_hash, 0)
+            scan_state["bounds"] = coverage[:2] if coverage and coverage[2] == normalize_content_policy(policy) else None
             if incremental and gap_scan_state.get("unproven"):
                 remaining = max(remaining, 1)
             # Even held/uncertain chunks leave their recorded message incomplete.
@@ -5500,8 +5551,10 @@ def _chunk_backfill_text(
     confirm_raw_text: bool = False, include_next_hint: bool = True,
     expected_dtype: str | None = None,
 ) -> str:
+    from .retrieval_core import _store_resolved_db_path
+
     result = _chunk_backfill_run(
-        engine._config, engine._store.db_path, apply=apply, limit=limit,
+        engine._config, _store_resolved_db_path(engine._store), apply=apply, limit=limit,
         retry_uncertain=retry_uncertain, policy=policy,
         confirm_raw_text=confirm_raw_text, include_next_hint=include_next_hint,
         expected_dtype=expected_dtype,
@@ -6521,7 +6574,8 @@ def handle_lcm_command(
         decision = authorize(invocation)
     if decision is Decision.CHECK_RESIDENT:
         invocation = dataclasses.replace(
-            invocation, resident_engine_present=has_resident_lcm_engine(),
+            invocation,
+            resident_engine_present=has_resident_lcm_engine(),
         )
         decision = authorize(invocation)
     if decision in (Decision.PROFILE_MISMATCH, Decision.OWNERSHIP_UNPROVEN):
@@ -6531,23 +6585,50 @@ def handle_lcm_command(
                 or (context_session_id and context_session_id != engine._session_id)
                 or (context_conversation_id and context_conversation_id != engine._conversation_id)):
             return Decision.OWNERSHIP_UNPROVEN.value
+    def _is_store_owner_refused(exc: BaseException) -> bool:
+        return (
+            isinstance(exc, StoreOwnerRefused)
+            or bool(getattr(exc, "_lcm_store_owner_refused", False))
+            or any(cls.__name__ == "StoreOwnerRefused" for cls in type(exc).__mro__)
+        )
+
     if tuple(part.lower() for part in tokens) == ("doctor", "repair", "stuck-window", "apply"):
         binding = engine._compaction_refusal_binding()
-        result = engine._run_stably(
-            lambda active: route(tokens[0], tokens[1:], active, globals()),
-            validate=lambda active: (active._compaction_refusal_binding() == binding
-                                     and (not context_session_id or context_session_id == active._session_id)
-                                     and (not context_conversation_id or context_conversation_id == active._conversation_id)),
-        )
-        return result.value if result.used else Decision.OWNERSHIP_UNPROVEN.value
+
+        def _validate_stuck(active):
+            return (
+                active._compaction_refusal_binding() == binding
+                and (not context_session_id or context_session_id == active._session_id)
+                and (not context_conversation_id or context_conversation_id == active._conversation_id)
+            )
+
+        try:
+            if getattr(engine, "_stable_use_owner_thread", None) == threading.get_ident():
+                if not _validate_stuck(engine):
+                    return Decision.OWNERSHIP_UNPROVEN.value
+                return route(tokens[0], tokens[1:], engine, globals())
+            result = engine._run_stably(
+                lambda active: route(tokens[0], tokens[1:], active, globals()),
+                validate=_validate_stuck,
+            )
+            return result.value if result.used else Decision.OWNERSHIP_UNPROVEN.value
+        except Exception as exc:
+            if _is_store_owner_refused(exc):
+                return str(exc)
+            raise
+    lease_method = getattr(type(engine), "_storage_lease", None)
+    lease = lease_method(engine) if callable(lease_method) else nullcontext()
     try:
-        if not session_engine_resolved:
-            result = handle_lcm_command(raw_args, engine)
-            if decision is Decision.ALLOW_WITH_STORE and tuple(part.lower() for part in tokens) != ("map", "json"):
-                return result + f"\nstore: {engine._store.db_path}"
-            return result
-        if not tokens:
-            return _status_text(engine)
-        return route(tokens[0], tokens[1:], engine, globals())
-    except StoreOwnerRefused as exc:
-        return str(exc)
+        with lease:
+            if not session_engine_resolved:
+                result = handle_lcm_command(raw_args, engine)
+                if decision is Decision.ALLOW_WITH_STORE and tuple(part.lower() for part in tokens) != ("map", "json"):
+                    return result + f"\nstore: {engine._store.db_path}"
+                return result
+            if not tokens:
+                return _status_text(engine)
+            return route(tokens[0], tokens[1:], engine, globals())
+    except Exception as exc:
+        if _is_store_owner_refused(exc):
+            return str(exc)
+        raise

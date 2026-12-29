@@ -138,7 +138,7 @@
 "attr _pending_emission_candidates=[]",
 "attr _store=sha12/len=f8618c558404/25548",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=10202cabb42fc97a32957a7ad4ce1eb50caac4f4e8f4767cc5996e56e1e23208"
+"attrs count=153 sha256=9e303cce9a90c880f9c796b7149ab01962ff2c7e215b1b52af26e868ed265786"
 ],
 "below-threshold-cleanup-only": [
 "compress attempt=1",
@@ -274,7 +274,7 @@
 "attr _pending_emission_candidates=[]",
 "attr _store=sha12/len=f8618c558404/25548",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=139d695380b3cb85ea2798adc9221951fea361a5dae18198e56cf8ac103314c8"
+"attrs count=153 sha256=9edf67f5b645120c07294394a3326a02ad71402f923016384a97de9e3109b197"
 ],
 "boundary-cleanup-only": [
 "compress attempt=1",
@@ -410,7 +410,7 @@
 "attr _pending_emission_candidates=[]",
 "attr _store=sha12/len=f8618c558404/25548",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=769399d521bf4ff0fb9fb6a15f7a6cea83089232584876228e80fa930f8efe7a"
+"attrs count=153 sha256=8184b8c675c864aa13b33fd2d510314f82f15f46e92f31d11d75df3f6619ac55"
 ],
 "budget-exhausted-before-leaf": [
 "compress attempt=1",
@@ -570,7 +570,7 @@
 "attr _survival_pass_observed=true",
 "attr _sweep_budget_hold_turn_paced=true",
 "attr _sweep_budget_hold_until=1715.0",
-"attrs count=153 sha256=50fb62639bd91dba206428a42788b9c951659f21e6ca753a5954881749353afc"
+"attrs count=153 sha256=34760065f2e91d36cd7cd153f1210ec9f8819d612808390215d992ddd5b0370a"
 ],
 "budget-partial-pass": [
 "compress attempt=1",
@@ -751,7 +751,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=f7768b6dd58b01144b6b90266c9b7daff6350d021aa84cb204880c417a1e4c95"
+"attrs count=153 sha256=0e0c229747664fd62957de5622d4b260dfedab5245f2b521e5189204619db13e"
 ],
 "child-session-bypass": [
 "compress attempt=1",
@@ -774,7 +774,7 @@
 "attr _last_compression_status=\"running\"",
 "attr _pending_emission_candidates=[]",
 "attr compression_count=1",
-"attrs count=153 sha256=41fe089743652b7daa65f0b1c9f1d2e2e0a08ceacbf8cf97d14fadefc3d00b9e"
+"attrs count=153 sha256=0cc1c8bf403822f60d698c8f7f7615949dff7f00adb7ab98ed1d0160ae4d117d"
 ],
 "child-session-forced": [
 "compress attempt=1",
@@ -797,7 +797,7 @@
 "attr _last_compression_status=\"running\"",
 "attr _pending_emission_candidates=[]",
 "attr compression_count=1",
-"attrs count=153 sha256=41fe089743652b7daa65f0b1c9f1d2e2e0a08ceacbf8cf97d14fadefc3d00b9e"
+"attrs count=153 sha256=0cc1c8bf403822f60d698c8f7f7615949dff7f00adb7ab98ed1d0160ae4d117d"
 ],
 "child-with-cached-usage": [
 "compress attempt=1",
@@ -820,7 +820,7 @@
 "attr _last_compression_status=\"running\"",
 "attr _pending_emission_candidates=[]",
 "attr compression_count=1",
-"attrs count=153 sha256=41fe089743652b7daa65f0b1c9f1d2e2e0a08ceacbf8cf97d14fadefc3d00b9e"
+"attrs count=153 sha256=0cc1c8bf403822f60d698c8f7f7615949dff7f00adb7ab98ed1d0160ae4d117d"
 ],
 "child-without-usage": [
 "compress attempt=1",
@@ -843,7 +843,7 @@
 "attr _last_compression_status=\"running\"",
 "attr _pending_emission_candidates=[]",
 "attr compression_count=1",
-"attrs count=153 sha256=41fe089743652b7daa65f0b1c9f1d2e2e0a08ceacbf8cf97d14fadefc3d00b9e"
+"attrs count=153 sha256=0cc1c8bf403822f60d698c8f7f7615949dff7f00adb7ab98ed1d0160ae4d117d"
 ],
 "condensation-levels": [
 "compress attempt=1",
@@ -958,7 +958,7 @@
 "sql BEGIN IMMEDIATE",
 "sql #11 sha12/len=ad3627d1ef18/237",
 "sql COMMIT",
-"call 2 model=trace-model level=1 budget=2000 timeout=115.0 in=ccd5afd93402/3956",
+"call 2 model=trace-model level=1 budget=2000 timeout=115.0 in=d3bbf695b37f/4052",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql shape=22 conn=_dag INSERT INTO summary_nodes (session_id, depth, summary, token_count, source_token_count, source_ids, source_type, created_at, earliest_at, latest_at, expand_hint, event_earliest_at, event_latest_at, event_span_state) VALUES (?, ?,?, ?, ?,?,?, ?, ?, ?,?, NULL, NULL, NULL)",
@@ -966,7 +966,7 @@
 "sql #20 sha12/len=4954a2da89c3/135",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM condensation: d%d \u00d7 %d \u2192 d%d (L%d, %d\u2192%d tokens)\"",
-"call 3 model=trace-model level=1 budget=2000 timeout=115.0 in=b51a73109ae5/2761",
+"call 3 model=trace-model level=1 budget=2000 timeout=115.0 in=68a7d2d94bdc/2857",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #22 sha12/len=e58e784fe63e/368 x3",
@@ -1032,7 +1032,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=5f87cc6822154bb96f514c214582e863c5267176e2b7943c467a39616e2088cd"
+"attrs count=153 sha256=8b182d2e19a4f9fef8c138f786f76a4c69690e4b86ebbee1e73725446cfd25a9"
 ],
 "condensation-publication-locked": [
 "compress attempt=1",
@@ -1147,7 +1147,7 @@
 "sql BEGIN IMMEDIATE",
 "sql #11 sha12/len=ad3627d1ef18/237",
 "sql COMMIT",
-"call 2 model=trace-model level=1 budget=2000 timeout=115.0 in=ccd5afd93402/3956",
+"call 2 model=trace-model level=1 budget=2000 timeout=115.0 in=d3bbf695b37f/4052",
 "sql shape=22 conn=_dag CREATE TEMP TRIGGER lock_summary BEFORE INSERT ON summary_nodes BEGIN SELECT RAISE(ABORT,?); END",
 "sql #22 sha12/len=88b7d3f53176/115",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
@@ -1209,7 +1209,7 @@
 "attr _store_complete_order={}",
 "attr _survival_fit_reason=\"sqlite_publication_locked\"",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=0081ba614e1d242905c8fa2a7252906c9a47ea37388448896610fe827d2a8d61"
+"attrs count=153 sha256=fbe093c26642c8c789f67cede340b85870fa35c5cff43ff57ff9fdd669d48e48"
 ],
 "condensation-spends-soft-budget": [
 "compress attempt=1",
@@ -1307,7 +1307,7 @@
 "sql BEGIN IMMEDIATE",
 "sql #11 sha12/len=52614d71143e/151",
 "sql COMMIT",
-"call 1 model=trace-model level=1 budget=2000 timeout=85.0 in=494d634d7cd2/4052",
+"call 1 model=trace-model level=1 budget=2000 timeout=85.0 in=bb493f861030/4148",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql shape=19 conn=_dag INSERT INTO summary_nodes (session_id, depth, summary, token_count, source_token_count, source_ids, source_type, created_at, earliest_at, latest_at, expand_hint, event_earliest_at, event_latest_at, event_span_state) VALUES (?, ?,?, ?, ?,?,?, ?, ?, ?,?, NULL, NULL, NULL)",
@@ -1363,7 +1363,7 @@
 "attr _pending_emission_candidates=sha12/len=fc146730afef/464",
 "attr _store=sha12/len=f8618c558404/25548",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=480043da74911c637d3ebe26b8b5436228e6e00029c506727c9652cecc83e4e1"
+"attrs count=153 sha256=20a58f16a68971df94f2111d532e17ea799c3b48f084ff20f3352a991161779b"
 ],
 "context-length-rescue": [
 "compress attempt=1",
@@ -1542,7 +1542,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=f97466803bc8b518855504a1984725f60e83920d45689ca0884b0303cab7890c"
+"attrs count=153 sha256=25d676bd495cea77af216cf67cae315f09bce7a878bc01e61b9f9939d8d56111"
 ],
 "cover-note-hidden-backlog": [
 "compress attempt=1",
@@ -1609,7 +1609,7 @@
 "attr _store_complete_cut=false",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=b6dd9d7c2db5a9ad0c0bf87991631addbc34d15df15405bdd114dd54ae44d051"
+"attrs count=153 sha256=3cd485a802c09259fa9575f4d23f2c674cd2327bf9ed1eaa290341dd11de6b53"
 ],
 "deadline-checkpoint-10": [
 "compress attempt=1",
@@ -1761,7 +1761,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr _sweep_budget_hold_until=1721.0",
-"attrs count=153 sha256=c1487e74c441442add0287283bc7f4e65641fc6a72fbda7e20fd5ff50a0cbfb1"
+"attrs count=153 sha256=10a31e0d6a2011cda5843088dfd3cb95499cdcee58229777e46c4fd67617603b"
 ],
 "deadline-checkpoint-4": [
 "compress attempt=1",
@@ -1904,7 +1904,7 @@
 "attr _store=sha12/len=f8618c558404/25548",
 "attr _survival_pass_observed=true",
 "attr _sweep_budget_hold_until=1721.0",
-"attrs count=153 sha256=327526170b0a910172d28e7419351bc7ca095f981fa870d2a44684c537c8595b"
+"attrs count=153 sha256=dfd81183edaa1e7a7d66c369313abc8a22d80ac72208830478e1aa5bba83ee13"
 ],
 "deadline-checkpoint-6": [
 "compress attempt=1",
@@ -2047,7 +2047,7 @@
 "attr _store=sha12/len=f8618c558404/25548",
 "attr _survival_pass_observed=true",
 "attr _sweep_budget_hold_until=1721.0",
-"attrs count=153 sha256=327526170b0a910172d28e7419351bc7ca095f981fa870d2a44684c537c8595b"
+"attrs count=153 sha256=dfd81183edaa1e7a7d66c369313abc8a22d80ac72208830478e1aa5bba83ee13"
 ],
 "deadline-checkpoint-8": [
 "compress attempt=1",
@@ -2191,7 +2191,7 @@
 "attr _store=sha12/len=f8618c558404/25548",
 "attr _survival_pass_observed=true",
 "attr _sweep_budget_hold_until=1721.0",
-"attrs count=153 sha256=971dce11e7f2f32b49592363a2523032b75401c041602085ec1118295db399ca"
+"attrs count=153 sha256=fb2acc1f6ed41e6f2fa6bdd913c34914774b052acfd9e9e443bdffb1c84d5c05"
 ],
 "deadline-hidden-backlog-read": [
 "compress attempt=1",
@@ -2244,7 +2244,7 @@
 "attr _pending_emission_candidates=[]",
 "attr _survival_pass_observed=true",
 "attr _sweep_budget_hold_until=1721.0",
-"attrs count=153 sha256=633adeaebd05755cbba4b27b3ccab5cdc499dbe19eef1633e7bf27b9463eb76d"
+"attrs count=153 sha256=b942e0369f830243295bdf5b779b22d8caaf58e7186a9c2caefd2229fceefd9a"
 ],
 "default-sweep-target": [
 "compress attempt=1",
@@ -2407,13 +2407,13 @@
 "sql BEGIN IMMEDIATE",
 "sql #11 sha12/len=e7116424b171/237",
 "sql COMMIT",
-"call 8 model=trace-model level=1 budget=2000 timeout=115.0 in=a8e6dbbecd7b/1690",
+"call 8 model=trace-model level=1 budget=2000 timeout=115.0 in=c166bb3ab55e/1786",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=bd8ded133ca7/405 x3",
 "sql #20 sha12/len=5fce598004f9/135",
 "sql COMMIT",
-"call 9 model=trace-model level=1 budget=2000 timeout=115.0 in=4b482367b564/1629",
+"call 9 model=trace-model level=1 budget=2000 timeout=115.0 in=792b37169a76/1725",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=854a57d192c9/402 x3",
@@ -2470,7 +2470,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=aeec3680098a85035996a8d3628cc4fac06afcfa3648194192020103b7a63a67"
+"attrs count=153 sha256=f021c628974ff4eebc0875b61292d90364fe40cf096a3338a3855bd8b4bf79e2"
 ],
 "deferred-critical-small-backlog": [
 "compress attempt=1",
@@ -2635,7 +2635,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=76a9e29a29772cba4ac6cb347b289e234c0d1a66a6042403bc91f88ad828f228"
+"attrs count=153 sha256=fb39321c1ad9997e738673531ec54fcae72b6d253e6779a2b1d05f324d434e72"
 ],
 "deferred-maintenance": [
 "compress attempt=1",
@@ -2810,7 +2810,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=6ec6ae8fa37b0d89fb8343d8e71c8d63d4a9b110619a1feeb4afaa7569d7e230"
+"attrs count=153 sha256=15eb08079400f13cda49c8862ca337b4926eb854ed25493c7961274e6ee73f51"
 ],
 "dependent-nonreply-barrier": [
 "non-reply role: both fingerprints absent despite persisted ledger; generated=False",
@@ -2892,7 +2892,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=7766e0e2645ac76a1da3c42af30c5bff06883aee1a47a8df49199d3e0ba67e7b"
+"attrs count=153 sha256=211c938d2dda273c04b7cbeffdea6a084ecfb01b90fa5b4790c65b0d0b2df8ac"
 ],
 "dependent-only-leaf": [
 "compress attempt=1",
@@ -2969,7 +2969,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=529994cb52c19773b411284faea25772ffed45a3a52b285bc3d5edd4ffc6da01"
+"attrs count=153 sha256=b16b9872e5b2f924b0adbb22ec470925839a5d8f3c05c51cf518e0ada15afd2f"
 ],
 "dynamic-below-minimum": [
 "compress attempt=1",
@@ -3110,7 +3110,7 @@
 "attr _pending_emission_candidates=[]",
 "attr _store=sha12/len=f8618c558404/25548",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=3c60ffce4680395ae811909c17b6adf0580e383a5479ceccf6a31d1e9ef9d308"
+"attrs count=153 sha256=44d5e47f42456c8a2b85bf9fa04417141d86d4467da3be7c1337a4164f4f9185"
 ],
 "dynamic-below-minimum-no-fit": [
 "compress attempt=1",
@@ -3252,7 +3252,7 @@
 "attr _pending_emission_candidates=[]",
 "attr _store=sha12/len=f8618c558404/25548",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=ec7959d6bd18a850c74d946f4f03821ab84d16c19106c71131639e9e96a00727"
+"attrs count=153 sha256=10fb5ff172fd6df4173802bd07b314b530ec8d41098379c8791edc97ecd777f0"
 ],
 "dynamic-forced-overflow": [
 "compress attempt=1",
@@ -3415,7 +3415,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=1c893fbc2364b8f2e0e9ead0b306c9a5ccd31e4c05ca7248630fffb73ffb99ab"
+"attrs count=153 sha256=8a466c4f70f47bd0f06b4730765a73c83ff5515a2a01e3a647cd900acf21e142"
 ],
 "dynamic-fresh-tail-yield": [
 "compress attempt=1",
@@ -3597,7 +3597,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=856e68fd6a1abc56e9d4c415b17108afd4990902f1da0dc7377b77d2a3b97fb6"
+"attrs count=153 sha256=6730ebf2d6444b4e6bd95dd22536b590b96f0cbbb90ffff5db52f37588407168"
 ],
 "dynamic-leaf-passes": [
 "compress attempt=1",
@@ -3736,7 +3736,7 @@
 "sql BEGIN IMMEDIATE",
 "sql #11 sha12/len=9c3a9b9d1d98/237",
 "sql COMMIT",
-"call 5 model=trace-model level=1 budget=2000 timeout=115.0 in=a8e6dbbecd7b/1690",
+"call 5 model=trace-model level=1 budget=2000 timeout=115.0 in=c166bb3ab55e/1786",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=e6c09974906e/405 x3",
@@ -3798,7 +3798,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=76e1b427816b58f2047d525192d1fa73ad6692c6515fbf30d33c3072b82938a6"
+"attrs count=153 sha256=832f8b5847a332d6d66520f8c277db226191adae2d0910451fb2da34f12c6bc5"
 ],
 "dynamic-raw-drained": [
 "compress attempt=1",
@@ -3941,7 +3941,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=e31bfc1ab7072deca23976b3bbef2d82490d9a7a157d807f253364440ef034e0"
+"attrs count=153 sha256=750630a82bab50249e252941c72402dbc3585163643f06f1a8200d769475f8ae"
 ],
 "dynamic-small-backlog-yields": [
 "compress attempt=1",
@@ -4102,7 +4102,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=bc3fb02dad7318d66f6b74bcbbda9169b21340d01c23209460843d3086b6d356"
+"attrs count=153 sha256=4ab1ab20bbe5d3a8ed5ee9f456e22860dfc54cabab003b6249675a5823dd7ee8"
 ],
 "dynamic-threshold-reached": [
 "compress attempt=1",
@@ -4273,7 +4273,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=482de92e7de0ad92c73f497734ee88bf4911e6f3f9ce595b4323af4c40eb1f98"
+"attrs count=153 sha256=aa6ea618bbf4152fb2d63ca35f5b9e9b886973748972f0f058389a35a59b4350"
 ],
 "empty": [
 "compress attempt=1",
@@ -4292,7 +4292,7 @@
 "attr _last_compression_noop_reason=\"empty message list\"",
 "attr _last_compression_status=\"noop\"",
 "attr _pending_emission_candidates=[]",
-"attrs count=153 sha256=12d22d2bea2a2872bd3679c78df39c95d48f642d494615e67e3942d6c62f9108"
+"attrs count=153 sha256=6ef84fa1741f1e77dc864796131f1320e71866ffffe89d963fa750b40a8d5be5"
 ],
 "escalation-level-three": [
 "compress attempt=1",
@@ -4465,7 +4465,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=66daa372a6b29aaf38180b179f77d43b9b9db35661c587d7bc452c4d420a9ab0"
+"attrs count=153 sha256=8d1e01697ea920513396e05172fbdfdc8bf5dee0169ca8b5df5fcc2f2d4612be"
 ],
 "escalation-level-two": [
 "compress attempt=1",
@@ -4638,7 +4638,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=ff79b48bb661ec3b8f9fef44d5df1dd74b12f1dcb8172d2ac61e6034486c40be"
+"attrs count=153 sha256=5ea66bdc56b54fb76e6a8c3cc49d1ffa3f761213e4522f87ba815cde41b82971"
 ],
 "escalation-rejected-keeps-backlog": [
 "compress attempt=1",
@@ -4795,7 +4795,7 @@
 "attr _store_complete_hole=null",
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=c1c7c0bb637834143eb0b76db78dbbf8f10f5fd39f574515397aabe6335e3aa5"
+"attrs count=153 sha256=9b063895ed8d8c3db1e8f7ad0a151fdaae2af954e6a5f9cf4e4aeb3e0f9edaf1"
 ],
 "explicit-focus": [
 "compress attempt=1",
@@ -4966,7 +4966,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=7766e0e2645ac76a1da3c42af30c5bff06883aee1a47a8df49199d3e0ba67e7b"
+"attrs count=153 sha256=211c938d2dda273c04b7cbeffdea6a084ecfb01b90fa5b4790c65b0d0b2df8ac"
 ],
 "externalized-payloads": [
 "compress attempt=1",
@@ -5162,7 +5162,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=fc9d339c8abfb0a6a9ff967ea65ccc5d192d8c28cf1460d848f2772f463d94b2"
+"attrs count=153 sha256=b1f2eca54b02ad9dfbcd025591678f88fd2e0999e6102ed2d732db9eb5392063"
 ],
 "finish-callable-telemetry": [
 "compress attempt=1",
@@ -5376,7 +5376,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=d4ccbb5578c57fbe2ef48ad9706eef501a955aad9886891754cb7ddaeab15859"
+"attrs count=153 sha256=57197240bdca8025d61874a63fff7183af90ecb03488483ec4dced2630acc84e"
 ],
 "finish-condensation-lock": [
 "compress attempt=1",
@@ -5491,7 +5491,7 @@
 "sql BEGIN IMMEDIATE",
 "sql #11 sha12/len=ad3627d1ef18/237",
 "sql COMMIT",
-"call 2 model=trace-model level=1 budget=2000 timeout=115.0 in=ccd5afd93402/3956",
+"call 2 model=trace-model level=1 budget=2000 timeout=115.0 in=d3bbf695b37f/4052",
 "sql shape=22 conn=_dag CREATE TEMP TRIGGER lock_summary BEFORE INSERT ON summary_nodes BEGIN SELECT RAISE(ABORT,?); END",
 "sql #22 sha12/len=88b7d3f53176/115",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
@@ -5555,7 +5555,7 @@
 "attr _store_complete_order={}",
 "attr _survival_fit_reason=\"sqlite_publication_locked\"",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=0081ba614e1d242905c8fa2a7252906c9a47ea37388448896610fe827d2a8d61"
+"attrs count=153 sha256=fbe093c26642c8c789f67cede340b85870fa35c5cff43ff57ff9fdd669d48e48"
 ],
 "finish-condensation-nonlock-error": [
 "compress attempt=1",
@@ -5670,7 +5670,7 @@
 "sql BEGIN IMMEDIATE",
 "sql #11 sha12/len=ad3627d1ef18/237",
 "sql COMMIT",
-"call 2 model=trace-model level=1 budget=2000 timeout=115.0 in=ccd5afd93402/3956",
+"call 2 model=trace-model level=1 budget=2000 timeout=115.0 in=d3bbf695b37f/4052",
 "sql shape=22 conn=_dag CREATE TEMP TRIGGER error_summary BEFORE INSERT ON summary_nodes BEGIN SELECT RAISE(ABORT,?); END",
 "sql #22 sha12/len=c735532ea29f/126",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
@@ -5733,7 +5733,7 @@
 "attr _store_complete_hole=null",
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=d16d751c81f61a800d72b0062779f7fafa0831657659099ddfd2b66cb330a80b"
+"attrs count=153 sha256=6977bca9e43cb79c9674a55f771884a8d2253b3529c61844c5baf25767752b0e"
 ],
 "finish-post-drain-read-error": [
 "compress attempt=1",
@@ -5896,7 +5896,7 @@
 "sql BEGIN IMMEDIATE",
 "sql #11 sha12/len=e7116424b171/237",
 "sql COMMIT",
-"call 8 model=trace-model level=1 budget=2000 timeout=115.0 in=a8e6dbbecd7b/1690",
+"call 8 model=trace-model level=1 budget=2000 timeout=115.0 in=c166bb3ab55e/1786",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=bd8ded133ca7/405 x3",
@@ -5960,7 +5960,7 @@
 "attr _store_complete_hole=null",
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=bcbe45598c3c03cb5941080fad9fb5efb8bf5e59ea645f18dd4f219790e22995"
+"attrs count=153 sha256=dc545faf8fe25004a6c81e1d8521a092db82410ae317dfebd5cad7717a9b9208"
 ],
 "finish-promoted-keys": [
 "compress attempt=1",
@@ -6067,7 +6067,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=1a38ad66b1ce6a59a206de511f50d1459d8f242f9ceca951533918ceb1a6e5f2"
+"attrs count=153 sha256=b80819c74ef267c4e9dafbe92dbe065a59029ea495d7bab0bb9ff6708cfa3e9f"
 ],
 "finish-repeat-condensation-skipped": [
 "compress attempt=1",
@@ -6165,9 +6165,9 @@
 "sql BEGIN IMMEDIATE",
 "sql #11 sha12/len=52614d71143e/151",
 "sql COMMIT",
-"call 1 model=trace-model level=1 budget=2000 timeout=85.0 in=494d634d7cd2/4052",
+"call 1 model=trace-model level=1 budget=2000 timeout=85.0 in=bb493f861030/4148",
 "log hermes_lcm.escalation WARNING \"LCM summary result rejected (reason=%s, source_tokens=%s, result_tokens=%d, model=%s)\"",
-"call 2 model=trace-model level=2 budget=1000 timeout=85.0 in=92e6259fba3f/4017",
+"call 2 model=trace-model level=2 budget=1000 timeout=85.0 in=8c44a0abfe08/4113",
 "log hermes_lcm.escalation WARNING \"LCM summary result rejected (reason=%s, source_tokens=%s, result_tokens=%d, model=%s)\"",
 "log hermes_lcm.escalation DEBUG \"L3 deterministic truncation (%d tokens)\"",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
@@ -6286,7 +6286,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=97d7fcec869aa1ddc34ac2f30603080d02215e4d381c5779fcdd8c937a6e37d5"
+"attrs count=153 sha256=452cfc10c51eac44b006075d47b52d7946ca9da60e3d1485c9459eae9eada72a"
 ],
 "forced-overflow": [
 "compress attempt=1",
@@ -6447,7 +6447,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=cd194989f8984a2209135a91dcef00d822ec33f121be52babad504a557250edd"
+"attrs count=153 sha256=bd0fa27676b27407402e4cd9429bf9ad14c311dcf0c1afb15826862c50d2285a"
 ],
 "fresh-tail-protected": [
 "compress attempt=1",
@@ -6547,7 +6547,7 @@
 "attr _pending_emission_candidates=[]",
 "attr _store=sha12/len=ea1402633a11/3476",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=90001418c9dc26bee29ac7dd0a2558fd9083139e88f9fc72a7a4bb7afab076f3"
+"attrs count=153 sha256=adbdc7baa4b0ee7b3c02cf4be46f9afec614bd4e49922ce333bd0e7c3d4727e0"
 ],
 "fresh-tail-yield": [
 "compress attempt=1",
@@ -6721,7 +6721,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=a80faeae609bb8545b479286764855c4bce51c53968487feb4b5d23daa251d9a"
+"attrs count=153 sha256=43e26613941065ae303ce83cd158aabcb6169ce106542313f6991d620c8fd029"
 ],
 "generated-dependent-replies": [
 "compress attempt=1",
@@ -6823,7 +6823,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=2bb8c396b9e4ec15ddff1ce91922d49e0b747c45745445ab063c2aa3d369cd89"
+"attrs count=153 sha256=e8e80e3f7846001de874647fc100abce75db017efb5ae1aa785493b0123b4d6a"
 ],
 "hidden-owned-backlog": [
 "compress attempt=1",
@@ -6902,7 +6902,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=cca9f51b99506186cc28c66d8fc1ebb03990fc6b431dc7c2aa01d8f92b2131a0"
+"attrs count=153 sha256=70922c00de37ffda53b3919fd2ac14638f4529a5ca01e8869f27a2de8aea24ed"
 ],
 "hold-fit-only": [
 "compress attempt=1",
@@ -7040,7 +7040,7 @@
 "attr _pending_emission_candidates=[]",
 "attr _store=sha12/len=f8618c558404/25548",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=b68bc2c6c1d44135bcc1a38707ebe8c0620f807408401646e674bb36cd30744f"
+"attrs count=153 sha256=1b2baf9ff5d22155e6f23cdc4b7fa82e288bf1366377aedfa98bb0c24e73bb7d"
 ],
 "hung-primary-leaves-fallback": [
 "compress attempt=1",
@@ -7198,7 +7198,7 @@
 "attr _store_complete_hole=null",
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=bb7fd2ac8b6a71e256e12428118fce03b5a7f7448a34856f129a9920c1cd92c8"
+"attrs count=153 sha256=950c5157e499c9e8efed3e48a8b2afce24c52443fd2a1a016e28315664d97fb0"
 ],
 "identity-anchor": [
 "compress attempt=1",
@@ -7369,7 +7369,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=9da41782bf63adc024e5cd776fb11cae5d75296b2c106d514d4108d13723e473"
+"attrs count=153 sha256=c80ecb0e446f8bf936319950f44192d0e43be5cde7b3589bc47c6103c300714c"
 ],
 "identity-anchor-disabled": [
 "compress attempt=1",
@@ -7520,7 +7520,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=7766e0e2645ac76a1da3c42af30c5bff06883aee1a47a8df49199d3e0ba67e7b"
+"attrs count=153 sha256=211c938d2dda273c04b7cbeffdea6a084ecfb01b90fa5b4790c65b0d0b2df8ac"
 ],
 "ignored-bypass-missing": [
 "compress attempt=1",
@@ -7583,7 +7583,7 @@
 "attr _last_compression_noop_reason=\"LCM bypassed below threshold: ignored session\"",
 "attr _last_compression_status=\"noop\"",
 "attr _pending_emission_candidates=[]",
-"attrs count=153 sha256=46dfd3ae0631b80a5cb749f7d22a0beb70d6216946f6b3f6c24f39719d9785fc"
+"attrs count=153 sha256=cd76df936dcc32a76eb25462143e22f5ffcf69216fb021e93febdb74ff5f7573"
 ],
 "ignored-bypass-negative": [
 "compress attempt=1",
@@ -7646,7 +7646,7 @@
 "attr _last_compression_noop_reason=\"LCM bypassed below threshold: ignored session\"",
 "attr _last_compression_status=\"noop\"",
 "attr _pending_emission_candidates=[]",
-"attrs count=153 sha256=46dfd3ae0631b80a5cb749f7d22a0beb70d6216946f6b3f6c24f39719d9785fc"
+"attrs count=153 sha256=cd76df936dcc32a76eb25462143e22f5ffcf69216fb021e93febdb74ff5f7573"
 ],
 "ignored-bypass-zero": [
 "compress attempt=1",
@@ -7709,7 +7709,7 @@
 "attr _last_compression_noop_reason=\"LCM bypassed below threshold: ignored session\"",
 "attr _last_compression_status=\"noop\"",
 "attr _pending_emission_candidates=[]",
-"attrs count=153 sha256=46dfd3ae0631b80a5cb749f7d22a0beb70d6216946f6b3f6c24f39719d9785fc"
+"attrs count=153 sha256=cd76df936dcc32a76eb25462143e22f5ffcf69216fb021e93febdb74ff5f7573"
 ],
 "ignored-dependent-tail-eof": [
 "compress attempt=1",
@@ -7779,7 +7779,7 @@
 "attr _no_progress_public_rows=sha12/len=a1311241116e/3987",
 "attr _pending_emission_candidates=[]",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=06776f20c1f786eff10a7a69ecfcea03a26d8c24a6b3c18d689c0331d6fea9a9"
+"attrs count=153 sha256=c89651514a639b6a39b922903a53c4b671a304701ec0f98db50b0e407e5e16c0"
 ],
 "ignored-message-dependents": [
 "compress attempt=1",
@@ -7959,7 +7959,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=3cd8ce9621d619ce45acf6b5169594302287f01914376f5fa117af424e490562"
+"attrs count=153 sha256=9c3429541e1a38285374ca7324162bff0c926440ac02274b456bedfd64a9a037"
 ],
 "ignored-tail-nondict-barrier": [
 "compress attempt=1",
@@ -7974,7 +7974,7 @@
 "attr _foreground_budget=sha12/len=bb85d5253ff6/372",
 "attr _last_compression_status=\"running\"",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=39b47625aabdc3f9065dba333ffa8fe48d4f071fccdddd8d566f7581924ade14"
+"attrs count=153 sha256=4a8b3e5351645058f6a24befa821d1dd2d8e249d2ae3bf4a38ef46b59fc7093a"
 ],
 "ignored-tail-unanchored-eof": [
 "compress attempt=1",
@@ -8022,9 +8022,10 @@
 "sql BEGIN IMMEDIATE",
 "sql #1 sha12/len=4702b2b116a4/157",
 "sql COMMIT",
-"return []",
+"return sha12/len=b791113516c5/2558",
 "leaf_prep after {\"chain\":[],\"counters\":{}}",
 "assemble",
+"message assistant ca513cb8653a/2522",
 "attr _compress_dropped_ignored_rows=true",
 "attr _compress_escaped=[]",
 "attr _compress_forced_overflow=false",
@@ -8033,7 +8034,7 @@
 "attr _compress_occurrences=null",
 "attr _compress_run={\"store_ids_by_message_id\":{\"<message-1>\":1,\"<message-2>\":2,\"<message-3>\":3}}",
 "attr _foreground_budget=sha12/len=72e6f5d3e6ac/386",
-"attr _ingest_cursor=0",
+"attr _ingest_cursor=1",
 "attr _last_compression_status=\"sanitized\"",
 "attr _no_progress_ingest_generation=0",
 "attr _no_progress_observed_tokens=3000",
@@ -8042,7 +8043,7 @@
 "attr _no_progress_public_rows=sha12/len=919971a2eae2/3917",
 "attr _pending_emission_candidates=[]",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=c9b3429e3327077440dc59a2e7a0b2e7d96e360fc4171fd3c7b4ee0124c66ac6"
+"attrs count=153 sha256=0fc2b3732305f59b9fef1376990db13e295f53e152443105a417b5cd9c6fe713"
 ],
 "ignored-tail-unknown-role": [
 "compress attempt=1",
@@ -8172,7 +8173,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=6664234df28a208da8319d2760b701cd82e91003cadb681a18fd004f85e49351"
+"attrs count=153 sha256=d613de873821efff52c5bdebff307767943f802909356569b4d44c409a00e011"
 ],
 "ignored-unknown-role": [
 "compress attempt=1",
@@ -8297,7 +8298,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=970323d6e67d575a60e24895ccfdbbdb5f3966694bee679cfb259acb4589f0e6"
+"attrs count=153 sha256=f3af146a4b4f0a3717dccbc6dcba445b08610c961ef6355498f21e2190ff1884"
 ],
 "leaf-automatic-no-sweep": [
 "compress attempt=1",
@@ -8468,7 +8469,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=d1b31c4cf0481d2353aadc5c5523bb3482c9b923cac682d5293429a17d811416"
+"attrs count=153 sha256=383934c86f9410d7b5de88fe1d18749497c0d55a7faf79b46d990503486c17d8"
 ],
 "leaf-no-host-token-count": [
 "compress attempt=1",
@@ -8638,7 +8639,7 @@
 "attr _store_complete_hole=null",
 "attr _store_complete_order={}",
 "attr compression_count=1",
-"attrs count=153 sha256=b4da8e64c113acaf5fb689b85a1c52c6083f6d2b30b78557f0f6c58750a5ed76"
+"attrs count=153 sha256=c134465d26a6e2a7a5b6862652d7a44c1416609ce4df4ad6f3424bead995945a"
 ],
 "leaf-pass": [
 "compress attempt=1",
@@ -8809,7 +8810,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=7766e0e2645ac76a1da3c42af30c5bff06883aee1a47a8df49199d3e0ba67e7b"
+"attrs count=153 sha256=211c938d2dda273c04b7cbeffdea6a084ecfb01b90fa5b4790c65b0d0b2df8ac"
 ],
 "leaf-phase-budget-after-leaf": [
 "compress attempt=1",
@@ -8993,7 +8994,7 @@
 "attr _sweep_budget_hold_turn_paced=true",
 "attr _sweep_budget_hold_until=1715.0",
 "attr compression_count=1",
-"attrs count=153 sha256=828daa1be2cf95bb57a14d2da41d0eb5b144c8de351ad1fa5cd19cae3abb2351"
+"attrs count=153 sha256=6cc08e6f847d9b0696e3a47c4878ba1054e0e41d501d169300e7618a299e3ea3"
 ],
 "leaf-phase-data-error-after": [
 "compress attempt=1",
@@ -9175,7 +9176,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=01777fb1f2270430547f787eb14051b5abc8e8e2386902c8a18ac62d7abe7002"
+"attrs count=153 sha256=9a91a4e720b35ad1a2a4ddc3219655d156e920308a66d142d6e56905b2cbff5c"
 ],
 "leaf-phase-data-error-before": [
 "compress attempt=1",
@@ -9328,7 +9329,7 @@
 "attr _store_complete_hole=null",
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=d5cce3735b84da15a4805f2dcfef99b7473f5ce7be1d0c235b43450df2e87482"
+"attrs count=153 sha256=32c62348725f4a8a8ad7a56ba0db6607812a72e7d7f48708dbdfadf5a8634ff8"
 ],
 "leaf-phase-dependent": [
 "compress attempt=1",
@@ -9412,7 +9413,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=dc18e7f178d1827488a0640eb13ef0af764805bce7865d82ad136902749209cd"
+"attrs count=153 sha256=ac09e7cd62f1067516d0b99a922a4e9b787ab8c110c8f0bc7418b3f703940fa0"
 ],
 "leaf-phase-lineage-moved": [
 "compress attempt=1",
@@ -9577,7 +9578,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr _unattributed_leaf_warned=[[\"trace-conversation\",0]]",
-"attrs count=153 sha256=1fade1d1a0adee6571728912ebafe384a18e957011be9671890ed9c2585033f5"
+"attrs count=153 sha256=3c271520d2b4316ed70b38ededb69e37ac3280c342f758f35b208194857bb002"
 ],
 "leaf-phase-no-call-stop": [
 "compress attempt=1",
@@ -9728,7 +9729,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr _sweep_budget_hold_until=1300.0",
-"attrs count=153 sha256=170e14f114f07e678cd4374086be0d7f4a7bf1d65ddb0fcc56d9728dc923db3b"
+"attrs count=153 sha256=ef08fc03c50ffe266211010b95819ba8d207b9467fb2d9a1cee9864f3665d13a"
 ],
 "leaf-phase-raise-cleanup": [
 "compress attempt=1",
@@ -9877,7 +9878,7 @@
 "attr _store_complete_hole=null",
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=698acb254f920b78088647ab351f62531160461f73ea4f4bb21af21d95afe7ef"
+"attrs count=153 sha256=bf529db342381f0c0e5dcaef629708b450d4e3f28131da90ab5eae6206a725c8"
 ],
 "leaf-phase-rescue-keeps": [
 "compress attempt=1",
@@ -9980,7 +9981,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=54528b314aa506c64670729bd0bc02570293652f1c56e203369f8e8102639b22"
+"attrs count=153 sha256=0661c95c0cb99f8595173c5b64e24383fddd547c8629961382cdade0a54635a4"
 ],
 "leaf-phase-rescue-loses": [
 "compress attempt=1",
@@ -10107,7 +10108,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr _unattributed_leaf_warned=[[\"trace-conversation\",52]]",
-"attrs count=153 sha256=ac829f7ea9d4b7900e3987d05620bd8f6358a94b3e317e77a38c81f773650610"
+"attrs count=153 sha256=6197576f5d2778aead69abd435f03c65de35299a33732bfe26d38c644aa53c1c"
 ],
 "legacy-filtered-backlog": [
 "compress attempt=1",
@@ -10236,7 +10237,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=cd5ca256a1a97e0b8d360b51dbb8e7a0da9d552c4694be7e6bc076de052cf7c1"
+"attrs count=153 sha256=3fef037c793264d2464839f7837eae3b3306b93173b84e1546d4f0ee44a2e082"
 ],
 "legacy-filtered-eof-dependents": [
 "compress attempt=1",
@@ -10362,7 +10363,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=1b0ca1ce165e9032b45b8d83c8d0d5c13e19d854059f97dcd4a1afcb309bd1a3"
+"attrs count=153 sha256=75582989f31304cd4d4376fd48eda4a3d644108f445092d6f94d03841d102f43"
 ],
 "legacy-filtered-tail-dependents": [
 "compress attempt=1",
@@ -10488,7 +10489,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=5b47c38b96014372eedd639bfd4a25d952b75997f01f31a7559bc9ca44e24e44"
+"attrs count=153 sha256=5ebad948248e5fd7432129591877a4373fe3fb2bb2fc0558fec1b1d3878b898e"
 ],
 "lifecycle-publication-conflict": [
 "compress attempt=1",
@@ -10651,7 +10652,7 @@
 "attr _store_complete_order={}",
 "attr _survival_fit_reason=\"publication_invariant_conflict\"",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=087f1b62a8f8737272a815e7ca445d4f99368ccc78a4c649308667b9dfcff45f"
+"attrs count=153 sha256=b1e4756cfa393bffbed551caf55bed1631fd84f5ba3ad7bf910a354f12bc20a5"
 ],
 "no-system-prompt": [
 "compress attempt=1",
@@ -10811,7 +10812,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=1fab28b4523b9ff66e90c326e3e73864152ffd335c8c8d00e5b23bfd1bea4c20"
+"attrs count=153 sha256=f088f948cf86636445df002359b14a603f94a326a23809cce596e5a87b798f06"
 ],
 "objective-anchor": [
 "compress attempt=1",
@@ -10914,7 +10915,7 @@
 "attr _pending_emission_candidates=[]",
 "attr _store=sha12/len=25ee3a20c4e0/15841",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=08750ddd1380ddfe999334c3ef0fac44d6724c086cc54056693fcc965ee8ad98"
+"attrs count=153 sha256=60886ceb48ae4ae66ce6b450a2aa6b791433d78df106a6a9dff0a11e4320270a"
 ],
 "objective-cap-too-small": [
 "compress attempt=1",
@@ -11043,7 +11044,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=154 sha256=e31465b899281889a78b99dde0b5c47e17daaa6810ddf827d1fbcca5ed94e757"
+"attrs count=154 sha256=8dfed9edc8c5e793e8dc84ac0fd573e6cceea611e29b4f28544cfc2ad4549a40"
 ],
 "objective-without-cap": [
 "compress attempt=1",
@@ -11146,7 +11147,7 @@
 "attr _pending_emission_candidates=[]",
 "attr _store=sha12/len=25ee3a20c4e0/15841",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=58308fcfbcfd907e2c5dfb34062788903af12de6627134a7a9d06a7a6b13ddd4"
+"attrs count=153 sha256=bbb7a146b2a150e26a81e7a297130d38d670364f46503a796159b38d3b2236ae"
 ],
 "persisted-volatile-no-pattern": [
 "compress attempt=1",
@@ -11272,7 +11273,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=046d07097c2ff370ff10e15f771d36d78d2ccca1f1b95fa3f52e66f5dcbcc0dd"
+"attrs count=153 sha256=a940c8136433092f9ee0522e5acb4611d01f93582e4dd1198f7f35a14d6b02c4"
 ],
 "post-leaf-condensation-rejected": [
 "compress attempt=1",
@@ -11435,8 +11436,8 @@
 "sql BEGIN IMMEDIATE",
 "sql #11 sha12/len=e7116424b171/237",
 "sql COMMIT",
-"call 8 model=trace-model level=1 budget=2000 timeout=115.0 in=a8e6dbbecd7b/1690",
-"call 9 model=trace-model level=2 budget=1000 timeout=115.0 in=9b56845147bb/1514",
+"call 8 model=trace-model level=1 budget=2000 timeout=115.0 in=c166bb3ab55e/1786",
+"call 9 model=trace-model level=2 budget=1000 timeout=115.0 in=8c1f6798b48c/1610",
 "log hermes_lcm.escalation WARNING \"LCM summary route circuit opened for %s after %d failure(s); cooldown=%ss\"",
 "log hermes_lcm.escalation DEBUG \"L3 deterministic truncation (%d tokens)\"",
 "log hermes_lcm.compaction WARNING \"LCM compaction stopped: summary result rejected at level 3; %d leaves written, backlog kept\"",
@@ -11488,7 +11489,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=22c2edb556718c92e550fc5037892398680c902880778c7c8b922c078a73ead8"
+"attrs count=153 sha256=cde6658b18c09feb3d519c02e27dc10e96d4d00ada0e427fb2069fa31a14eb85"
 ],
 "post-leaf-publication-conflict": [
 "compress attempt=1",
@@ -11676,7 +11677,7 @@
 "attr _store_complete_order={}",
 "attr _survival_fit_reason=\"publication_invariant_conflict\"",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=84a978f04422add7705b41177b6d0ca411c348557dae4313f0bc769c6d34350a"
+"attrs count=153 sha256=7d3d7e597985f25b17d0a397f52f0491465ae082d74b842020b3c8ddad8dbdf3"
 ],
 "pre-leaf-condensation-rejected": [
 "compress attempt=1",
@@ -11774,8 +11775,8 @@
 "sql BEGIN IMMEDIATE",
 "sql #11 sha12/len=52614d71143e/151",
 "sql COMMIT",
-"call 1 model=trace-model level=1 budget=2000 timeout=85.0 in=494d634d7cd2/4052",
-"call 2 model=trace-model level=2 budget=1000 timeout=85.0 in=92e6259fba3f/4017",
+"call 1 model=trace-model level=1 budget=2000 timeout=85.0 in=bb493f861030/4148",
+"call 2 model=trace-model level=2 budget=1000 timeout=85.0 in=8c44a0abfe08/4113",
 "log hermes_lcm.escalation WARNING \"LCM summary route circuit opened for %s after %d failure(s); cooldown=%ss\"",
 "log hermes_lcm.escalation DEBUG \"L3 deterministic truncation (%d tokens)\"",
 "log hermes_lcm.compaction WARNING \"LCM compaction stopped: summary route unavailable (circuit open, %ds left); %d leaves written, backlog kept\"",
@@ -11836,7 +11837,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr _sweep_budget_hold_until=1300.0",
-"attrs count=153 sha256=a2f2a9af76f1d48005cdef1a1ce1b3ebc608d60308311ecf907b7d3c4b111114"
+"attrs count=153 sha256=9b31c18abb822bfa995ba52427c7d0b9f7274b6ab3a74d41466f421b449322fb"
 ],
 "pre-leaf-frontier-read-error": [
 "compress attempt=1",
@@ -11934,7 +11935,7 @@
 "sql BEGIN IMMEDIATE",
 "sql #11 sha12/len=52614d71143e/151",
 "sql COMMIT",
-"call 1 model=trace-model level=1 budget=2000 timeout=85.0 in=494d634d7cd2/4052",
+"call 1 model=trace-model level=1 budget=2000 timeout=85.0 in=bb493f861030/4148",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql shape=19 conn=_dag INSERT INTO summary_nodes (session_id, depth, summary, token_count, source_token_count, source_ids, source_type, created_at, earliest_at, latest_at, expand_hint, event_earliest_at, event_latest_at, event_span_state) VALUES (?, ?,?, ?, ?,?,?, ?, ?, ?,?, NULL, NULL, NULL)",
@@ -11987,7 +11988,7 @@
 "attr _pending_emission_candidates=sha12/len=fc146730afef/464",
 "attr _store=sha12/len=f8618c558404/25548",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=1d58c5c69e00fafecfd51f1df17e8a2fa3e1d0cf8638c8235f8cbec1827c5298"
+"attrs count=153 sha256=782a476d68f999081b9c94aec69f278bc5c1acdd6ee27430f351983fd1b0d479"
 ],
 "pre-leaf-publication-locked": [
 "compress attempt=1",
@@ -12085,7 +12086,7 @@
 "sql BEGIN IMMEDIATE",
 "sql #11 sha12/len=52614d71143e/151",
 "sql COMMIT",
-"call 1 model=trace-model level=1 budget=2000 timeout=85.0 in=494d634d7cd2/4052",
+"call 1 model=trace-model level=1 budget=2000 timeout=85.0 in=bb493f861030/4148",
 "sql shape=19 conn=_dag CREATE TEMP TRIGGER lock_summary BEFORE INSERT ON summary_nodes BEGIN SELECT RAISE(ABORT,?); END",
 "sql #19 sha12/len=88b7d3f53176/115",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
@@ -12139,7 +12140,7 @@
 "attr _store=sha12/len=f8618c558404/25548",
 "attr _survival_fit_reason=\"sqlite_publication_locked\"",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=d74c4d4507004764efb55d2a11f6662b04b30f03cb51fe80800bd0c6716a0094"
+"attrs count=153 sha256=d0dcc06ac94db6d4ee75c5d7def40a6c61cc826a64d4b656a31911db3093e75e"
 ],
 "prepared-leaf-promotion": [
 "compress attempt=1",
@@ -12243,7 +12244,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=1a38ad66b1ce6a59a206de511f50d1459d8f242f9ceca951533918ceb1a6e5f2"
+"attrs count=153 sha256=b80819c74ef267c4e9dafbe92dbe065a59029ea495d7bab0bb9ff6708cfa3e9f"
 ],
 "prepared-leaf-route-rejected": [
 "compress attempt=1",
@@ -12325,7 +12326,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=147898c5224b67d184c2bcd1e6efdf687748ee9d97a434d0cfd38d0a0b654264"
+"attrs count=153 sha256=f0305b571d832a0aafcfd4ec61d970f46e97e91d265893673f58a169621904c5"
 ],
 "provider-aborted": [
 "compress attempt=1",
@@ -12473,7 +12474,7 @@
 "attr _store_complete_hole=null",
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=698acb254f920b78088647ab351f62531160461f73ea4f4bb21af21d95afe7ef"
+"attrs count=153 sha256=bf529db342381f0c0e5dcaef629708b450d4e3f28131da90ab5eae6206a725c8"
 ],
 "publish-advance-deferred-short": [
 "compress attempt=1",
@@ -12558,7 +12559,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=b4845b57741a225b439a7a490e244ec6697d4bc2f239844c35e2185527bdc666"
+"attrs count=153 sha256=ddc879a5f1b5ba731edd6a012a1896130ad10eb50db07452e517d5a17ebbe1b6"
 ],
 "publish-advance-dynamic-empty": [
 "compress attempt=1",
@@ -12705,7 +12706,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=7f13d3848ffaf54fe39ad37ae742c03b83675d92cb350a403e075a01f0458f3f"
+"attrs count=153 sha256=bd17aff23c1704e0ba902ee535e4bf3166e5bbbf8a40e6d9a7cfb739afe5fef1"
 ],
 "publish-advance-hidden-drain": [
 "compress attempt=1",
@@ -12807,7 +12808,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=f4bbd0623649564f43f4398edd194e02c571c19029642ea1c4b0932d5ad0db2a"
+"attrs count=153 sha256=17579f398b47b3baae71fc2dd58f48e0fed59d891cf1de5e5b193d4236178cd9"
 ],
 "publish-advance-nonlock": [
 "compress attempt=1",
@@ -12965,7 +12966,7 @@
 "attr _store_complete_hole=null",
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=663f31e17146ab3b778c79994bd304188e5e9b1057644b2aa76ba12ea4d938a6"
+"attrs count=153 sha256=bcbd5bf0ceb3c2823b071347c3b16e46768dbf73cb4a1ee560e79200588d5f16"
 ],
 "publish-advance-promote-continue": [
 "compress attempt=1",
@@ -13024,7 +13025,7 @@
 "sql BEGIN IMMEDIATE",
 "sql #1 sha12/len=ec63b9b6c33c/237",
 "sql COMMIT",
-"call 2 model=trace-model level=1 budget=2000 timeout=115.0 in=a8e6dbbecd7b/1690",
+"call 2 model=trace-model level=1 budget=2000 timeout=115.0 in=c166bb3ab55e/1786",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #2 sha12/len=cba00898255b/405 x3",
@@ -13079,7 +13080,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=cb3799838fa6ff7116770bfc23662cea77e77fb92f3d1e2294e63d06fb34a689"
+"attrs count=153 sha256=035d2b61e4184a91a02e6863378f0860eee689998692075f467859ef439076ff"
 ],
 "publish-advance-promote-low": [
 "compress attempt=1",
@@ -13162,7 +13163,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=7f9e47d744b34af6641df7792fb1eb9bf9281165236854581690af470872af46"
+"attrs count=153 sha256=81580a0712303a911b333c6934b55b5e8bae18111b6be87e6ace476d0406337d"
 ],
 "publish-advance-publish-binding": [
 "compress attempt=1",
@@ -13231,7 +13232,7 @@
 "attr _store_complete_order={}",
 "attr _survival_fit_reason=\"lifecycle_binding_changed\"",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=97fba6e8ec0e26acddce3b44aec72a425a164d63397a4832fe132484948340f5"
+"attrs count=153 sha256=beef0455f1bfd9298ace331bb02bf19f979aef5fbe4164cb9d65f731a0fba938"
 ],
 "publish-advance-publish-coverage": [
 "compress attempt=1",
@@ -13319,7 +13320,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=241c5f701962913f11f95c084112f0ee3b77c3f1c0975b795b622aae54d9e136"
+"attrs count=153 sha256=cbf979e48118bd42842bc75d5f4f7b1c96be638222fae66311ab63ac4ce530cf"
 ],
 "publish-advance-publish-fence": [
 "compress attempt=1",
@@ -13388,7 +13389,7 @@
 "attr _store_complete_order={}",
 "attr _survival_fit_reason=\"publication_invariant_conflict\"",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=c919186b478948c9fbae258ee2b7ecddac117f001aed5cc0c553da42d1854b9c"
+"attrs count=153 sha256=35b987cbdc4ce979e5463099e96c7ca949576d300fe48255656aa39c87b2067d"
 ],
 "publish-advance-publish-frontier": [
 "compress attempt=1",
@@ -13457,7 +13458,7 @@
 "attr _store_complete_order={}",
 "attr _survival_fit_reason=\"publication_invariant_conflict\"",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=c919186b478948c9fbae258ee2b7ecddac117f001aed5cc0c553da42d1854b9c"
+"attrs count=153 sha256=35b987cbdc4ce979e5463099e96c7ca949576d300fe48255656aa39c87b2067d"
 ],
 "publish-advance-publish-retry": [
 "compress attempt=1",
@@ -13523,7 +13524,7 @@
 "sql BEGIN IMMEDIATE",
 "sql #1 sha12/len=ec63b9b6c33c/237",
 "sql COMMIT",
-"call 2 model=trace-model level=1 budget=2000 timeout=115.0 in=a8e6dbbecd7b/1690",
+"call 2 model=trace-model level=1 budget=2000 timeout=115.0 in=c166bb3ab55e/1786",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #3 sha12/len=cba00898255b/405 x3",
@@ -13578,7 +13579,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=cb3799838fa6ff7116770bfc23662cea77e77fb92f3d1e2294e63d06fb34a689"
+"attrs count=153 sha256=035d2b61e4184a91a02e6863378f0860eee689998692075f467859ef439076ff"
 ],
 "publish-advance-publish-route": [
 "compress attempt=1",
@@ -13645,7 +13646,7 @@
 "attr _compress_host_rows_consumed=4",
 "attr _compress_occurrences=null",
 "attr _compress_run=sha12/len=a24b4be2c166/300",
-"attr _config=sha12/len=fcef8125a6df/657",
+"attr _config=sha12/len=00017160308b/675",
 "attr _dag=sha12/len=e9089ed1d2e5/344",
 "attr _foreground_budget=sha12/len=d869c2b4e5d7/444",
 "attr _ingest_cursor=14",
@@ -13667,7 +13668,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=147898c5224b67d184c2bcd1e6efdf687748ee9d97a434d0cfd38d0a0b654264"
+"attrs count=153 sha256=f0305b571d832a0aafcfd4ec61d970f46e97e91d265893673f58a169621904c5"
 ],
 "replayed-summary-scaffold": [
 "compress attempt=1",
@@ -13882,7 +13883,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=2",
-"attrs count=153 sha256=a0e0da3eb2ca5d206322a5e3f5734a5ca25f43efa611de37864ae7502d4ad6e3"
+"attrs count=153 sha256=1a9fa1cc1dfd8698015483ff7fc27bede3235ef2db8bc11ba853f983abb8e5d3"
 ],
 "resume-after-interruption": [
 "compress attempt=1",
@@ -14123,7 +14124,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=5be867f68f251c70cff632d3279b820f4b5096faee270d183e2fc9ca7bfccbf0"
+"attrs count=153 sha256=7b7318c2094b1832478abae2e66b2ea379de1954a5906bc9e419d3775d2937c9"
 ],
 "resume-commit-wide-tail": [
 "compress attempt=1",
@@ -14170,7 +14171,7 @@
 "attr _no_progress_proof_fingerprint=null",
 "attr _pending_emission_candidates=sha12/len=5e3b75194375/2995",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=8e811d6ee581290ccc94b7d32329c12d5733f578c7d54f6c753fa224548b7ee0"
+"attrs count=153 sha256=f278d91f9717b41be7b19a0386069a7ea3e17fc90804a8e78eb50c66afba9cfe"
 ],
 "resume-unadopted-commit": [
 "compress attempt=1",
@@ -14401,7 +14402,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=2",
-"attrs count=153 sha256=951a165cc4ffec1cd4c3cb09a2393ef8caef251c8c9cca9b8bdd359302c9cfeb"
+"attrs count=153 sha256=4d45d835920a43e2d47d465d2009ff8748c9580a0c621482306756ca34011a54"
 ],
 "retained-tail-occurrence": [
 "compress attempt=1",
@@ -14494,7 +14495,7 @@
 "attr _store_complete_hole=null",
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=6efbed676e6b607144bbb0723848577a3414fdb2d5123abac63b891e2fedd4ee"
+"attrs count=153 sha256=f837a9c0cf862f52b5f8d96a6ff534c0987b55f9fd31d0bdc914b83a44df656f"
 ],
 "retained-tail-occurrence-escape": [
 "compress attempt=1",
@@ -14649,7 +14650,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=2",
-"attrs count=153 sha256=eb7196c715eb07191173f88271446374eb712c3c52f7cf908de84de29ad771fe"
+"attrs count=153 sha256=dc761a600073b388be040f45c774508f0661cb5dbf785abe5a99d6c8fae03f30"
 ],
 "route-unavailable": [
 "compress attempt=1",
@@ -14799,7 +14800,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr _sweep_budget_hold_until=1300.0",
-"attrs count=153 sha256=170e14f114f07e678cd4374086be0d7f4a7bf1d65ddb0fcc56d9728dc923db3b"
+"attrs count=153 sha256=ef08fc03c50ffe266211010b95819ba8d207b9467fb2d9a1cee9864f3665d13a"
 ],
 "route-unavailable-adopt-commit": [
 "compress attempt=1",
@@ -15027,7 +15028,7 @@
 "attr _survival_pass_observed=true",
 "attr _sweep_budget_hold_until=1300.0",
 "attr compression_count=1",
-"attrs count=153 sha256=c1ab99c4c3e2af77b3614c4f105b02da30d160f7ed88ee3a1a163263f2f318d4"
+"attrs count=153 sha256=7f4ef61333c9b0ac67db96b79503d87ede8262021534737c6a3a637bc1c40a72"
 ],
 "route-unavailable-full-tail": [
 "compress attempt=1",
@@ -15126,7 +15127,7 @@
 "attr _store=sha12/len=ea1402633a11/3476",
 "attr _survival_pass_observed=true",
 "attr _sweep_budget_hold_until=1300.0",
-"attrs count=153 sha256=50e68bd9c2a6d202227775d561071bb9f93a03d5d94b2f43865e26fe81a5617f"
+"attrs count=153 sha256=bf47369b6a4606fe8d32cde47da6c89560498146c248cddd9598678575839ddd"
 ],
 "selection-deferred-critical-False": [
 "compress attempt=1",
@@ -15292,7 +15293,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=40922aa77e0d7e99c2ea2c75d8d7be320eb55bda930dc83635e6206653ff7ee1"
+"attrs count=153 sha256=f677d08794fba28983465e427eee24f186372fa825480357b5fbb249359f5f26"
 ],
 "selection-deferred-critical-True": [
 "compress attempt=1",
@@ -15458,7 +15459,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=bce45c891c5e83cbf6f02d374b6ae03b02b21a84e9077fd676b47d2dc91a1e00"
+"attrs count=153 sha256=366f8a86d1450a301a96e08bb023da45a483d300d9f4d38b6addd3c40bc3fe96"
 ],
 "selection-empty-filtered": [
 "compress attempt=1",
@@ -15525,7 +15526,7 @@
 "attr _no_progress_public_rows=sha12/len=d6453683c669/1491",
 "attr _pending_emission_candidates=[]",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=4a70fb13a62fb9baa2c7fb1e884821f847b31022b41866722e0c896afdf6e241"
+"attrs count=153 sha256=913a49153e3154b9cac2cd20b0af1a11fe0fed93a2b12bcc8c6dbbfeba18c540"
 ],
 "selection-objective-sweep": [
 "compress attempt=1",
@@ -15631,7 +15632,7 @@
 "attr _pending_emission_candidates=[]",
 "attr _store=sha12/len=25ee3a20c4e0/15841",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=c76a5262fd4f30fc450fd2ee2e8cfa83df489743b0f8056385ebd1a662b53d3b"
+"attrs count=153 sha256=2f0b441506086fc6e7480d618dad6ecff78cb9c1de1353f4a568455349c683dd"
 ],
 "selection-prepared-hidden": [
 "compress attempt=1",
@@ -15657,15 +15658,15 @@
 "log hermes_lcm.engine INFO \"LCM fresh tail blocked under pressure (observation %d/%d): observed=%d >= threshold=%d with only %d eligible raw tokens outside a %d-message/%d-token tail; yielding once pressure is sustained\"",
 "log hermes_lcm.store_complete INFO \"LCM store-complete leaf: frontier=%d last=%d rows=%d host_rows=%d/%d hidden=%d excluded=%d copies=%d cut=%s\"",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=5b4e82d48c7d/4007",
+"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=c60c4d8336e2/11681",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql shape=7 conn=_dag INSERT INTO summary_nodes (session_id, depth, summary, token_count, source_token_count, source_ids, source_type, created_at, earliest_at, latest_at, expand_hint, event_earliest_at, event_latest_at, event_span_state) VALUES (?, ?,?, ?, ?,?,?, ?, ?, ?,?, ?, ?,?)",
-"sql #7 sha12/len=0b1dc7301274/401 x3",
+"sql #7 sha12/len=47d369b0ebb4/419 x3",
 "sql shape=8 conn=_dag INSERT OR REPLACE INTO summary_node_provenance (node_id, escalation_level, model, created_at) VALUES (?, ?,?, ?)",
 "sql #8 sha12/len=bd12465197ec/135",
 "sql shape=9 conn=_dag UPDATE lcm_lifecycle_state SET current_frontier_store_id = MAX(current_frontier_store_id, ?), updated_at = ? WHERE conversation_id =?AND current_session_id =?",
-"sql #9 sha12/len=1bd774943723/190",
+"sql #9 sha12/len=50a74eeea386/190",
 "sql COMMIT",
 "sql BEGIN IMMEDIATE",
 "sql #6 sha12/len=4702b2b116a4/157",
@@ -15684,20 +15685,20 @@
 "message assistant 5af94fa49bf3/1266",
 "attr _compress_escaped=[]",
 "attr _compress_forced_overflow=false",
-"attr _compress_hidden_rows_consumed=2",
+"attr _compress_hidden_rows_consumed=8",
 "attr _compress_host_rows_consumed=0",
 "attr _compress_occurrences=null",
 "attr _compress_run={\"store_ids_by_message_id\":{\"<message-1>\":16,\"<message-2>\":17}}",
-"attr _dag=sha12/len=7e693d7f9e98/337",
-"attr _foreground_budget=sha12/len=0b1b347ac692/436",
+"attr _dag=sha12/len=e483fa1d96b3/349",
+"attr _foreground_budget=sha12/len=3d6e2ac054bb/417",
 "attr _ingest_cursor=3",
-"attr _last_compacted_store_id=3",
+"attr _last_compacted_store_id=9",
 "attr _last_compression_status=\"compacted\"",
 "attr _last_hidden_backlog=[14,false]",
 "attr _last_leaf_content_filter_error=false",
 "attr _last_leaf_level_3_verbatim=false",
 "attr _last_leaf_summary_model=\"\"",
-"attr _lifecycle=sha12/len=c01fdcd2bfec/391",
+"attr _lifecycle=sha12/len=712ba77c793f/391",
 "attr _no_progress_observed_tokens=150000",
 "attr _no_progress_public_rows=sha12/len=fea0bda0dcc3/2625",
 "attr _pending_emission_candidates=sha12/len=53ae41726c1e/714",
@@ -15711,7 +15712,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=59b3aa80f9dc98401e1b83f072f012018342eb6f1f1210bb59a695c0d0b0dbcc"
+"attrs count=153 sha256=72dfe27d1a4c771719a61845bfeb180f119c9331870ea353b9e976478a4af0a6"
 ],
 "selection-prepared-input-price-change": [
 "compress attempt=1",
@@ -15792,7 +15793,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=6be54fadfb21ec4410ee496ba130f2a7d25f93a5c987d088568500e15164265a"
+"attrs count=153 sha256=2d3e264fbdf60882ecda66a95dc979b3442973114f5959c3ba833bb77239fa44"
 ],
 "selection-prepared-match": [
 "compress attempt=1",
@@ -15851,7 +15852,7 @@
 "sql BEGIN IMMEDIATE",
 "sql #1 sha12/len=ec63b9b6c33c/237",
 "sql COMMIT",
-"call 2 model=trace-model level=1 budget=2000 timeout=115.0 in=a8e6dbbecd7b/1690",
+"call 2 model=trace-model level=1 budget=2000 timeout=115.0 in=c166bb3ab55e/1786",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #2 sha12/len=cba00898255b/405 x3",
@@ -15905,7 +15906,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=cb3799838fa6ff7116770bfc23662cea77e77fb92f3d1e2294e63d06fb34a689"
+"attrs count=153 sha256=035d2b61e4184a91a02e6863378f0860eee689998692075f467859ef439076ff"
 ],
 "selection-prepared-no-call": [
 "compress attempt=1",
@@ -15966,7 +15967,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr _sweep_budget_hold_until=1300.0",
-"attrs count=153 sha256=c8f76bf4a84da251ae5aa97845ae27b5b1a9b67085ace169e7216a02a849fa79"
+"attrs count=153 sha256=d09290d83ebf18779816f398dba7f24dfedf1e9ff9839787d163f9da305e44e7"
 ],
 "selection-prepared-overflow": [
 "compress attempt=1",
@@ -16038,7 +16039,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=da6c0a33eca12f88ff604d222c832be485814a9b1b3d9d46e86e235a6ff0fa17"
+"attrs count=153 sha256=9672febd74b9b1c26723808954f13fe1565d5070a8586389e4531ca05f732f5d"
 ],
 "selection-prepared-split": [
 "compress attempt=1",
@@ -16125,7 +16126,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=6fb8c855e15eb1083087a2eb77f0f6025093050482312093214bb563bfed63ef"
+"attrs count=153 sha256=d0b5d5d9d7a909249f3b676f948b9d87de48b79389e4ac28ac1341c7c176c9b3"
 ],
 "selection-pressure-sweep": [
 "compress attempt=1",
@@ -16332,7 +16333,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=a2683455ffb8b4a5a4549ac69052a3720b8a3d4b17118766c1acffe742e5775f"
+"attrs count=153 sha256=c808c9830f8b5618f4fbd99aea9d3e80975da637a25a93673b8135872d8bece5"
 ],
 "selection-unattributed": [
 "compress attempt=1",
@@ -16488,7 +16489,7 @@
 "attr _survival_pass_observed=true",
 "attr _unattributed_leaf_warned=[[\"trace-conversation\",15]]",
 "attr compression_count=1",
-"attrs count=153 sha256=16f2b926c207a273d0d7fa5bfe7367672d4f78ceb644bc8958059ca84d23d5fe"
+"attrs count=153 sha256=16c49fa027534ab234791600b9660edbff26483c18a1f697760b1f0b636ee357"
 ],
 "single-below-minimum-no-fit": [
 "compress attempt=1",
@@ -16630,7 +16631,7 @@
 "attr _pending_emission_candidates=[]",
 "attr _store=sha12/len=f8618c558404/25548",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=528e6115b5466650bb7455c16d105630414e0e278237d1f0ff62c1a1ac5b5fbd"
+"attrs count=153 sha256=2f98fd43ff26c6e74104557ead8bddaf6f1b3792ac9cb6da07eed73b5b2ee2f0"
 ],
 "single-small-backlog-yields": [
 "compress attempt=1",
@@ -16791,7 +16792,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=413a61f35061c766ad76aa1ac2ed9923be2ee3a333d850986c62c369b6313e3b"
+"attrs count=153 sha256=3282fb8f9b8fc26a694e0922f28a485aacdaf02a354a8234d34da84b7c57054b"
 ],
 "stateless-bypass-missing": [
 "compress attempt=1",
@@ -16854,7 +16855,7 @@
 "attr _last_compression_noop_reason=\"LCM bypassed below threshold: stateless session\"",
 "attr _last_compression_status=\"noop\"",
 "attr _pending_emission_candidates=[]",
-"attrs count=153 sha256=fa0b68a9c70b65488b5f70ab2252ac3b647f7f67b7e0db7164b9fc21e219ae7e"
+"attrs count=153 sha256=773a459973832ae9290b8f83ed861ac32106ea5e09f3256b59308fb33abd6ab7"
 ],
 "stateless-bypass-negative": [
 "compress attempt=1",
@@ -16917,7 +16918,7 @@
 "attr _last_compression_noop_reason=\"LCM bypassed below threshold: stateless session\"",
 "attr _last_compression_status=\"noop\"",
 "attr _pending_emission_candidates=[]",
-"attrs count=153 sha256=fa0b68a9c70b65488b5f70ab2252ac3b647f7f67b7e0db7164b9fc21e219ae7e"
+"attrs count=153 sha256=773a459973832ae9290b8f83ed861ac32106ea5e09f3256b59308fb33abd6ab7"
 ],
 "stateless-bypass-zero": [
 "compress attempt=1",
@@ -16980,7 +16981,7 @@
 "attr _last_compression_noop_reason=\"LCM bypassed below threshold: stateless session\"",
 "attr _last_compression_status=\"noop\"",
 "attr _pending_emission_candidates=[]",
-"attrs count=153 sha256=fa0b68a9c70b65488b5f70ab2252ac3b647f7f67b7e0db7164b9fc21e219ae7e"
+"attrs count=153 sha256=773a459973832ae9290b8f83ed861ac32106ea5e09f3256b59308fb33abd6ab7"
 ],
 "stop-hang-False-False-False": [
 "compress attempt=1",
@@ -17141,7 +17142,7 @@
 "attr _survival_pass_observed=true",
 "attr _sweep_budget_hold_turn_paced=true",
 "attr _sweep_budget_hold_until=1715.0",
-"attrs count=153 sha256=50fb62639bd91dba206428a42788b9c951659f21e6ca753a5954881749353afc"
+"attrs count=153 sha256=34760065f2e91d36cd7cd153f1210ec9f8819d612808390215d992ddd5b0370a"
 ],
 "stop-hang-False-False-True": [
 "compress attempt=1",
@@ -17300,7 +17301,7 @@
 "attr _store_complete_hole=null",
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=bb7fd2ac8b6a71e256e12428118fce03b5a7f7448a34856f129a9920c1cd92c8"
+"attrs count=153 sha256=950c5157e499c9e8efed3e48a8b2afce24c52443fd2a1a016e28315664d97fb0"
 ],
 "stop-hang-False-True-False": [
 "compress attempt=1",
@@ -17453,7 +17454,7 @@
 "attr _store_complete_hole=null",
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=996ee79ece62930463bd558d53c0e8827673ce7dde00343818b77ec1104936e8"
+"attrs count=153 sha256=fa41914abec69329b28a2b2b33064b7c2373717cc7e2652916ff7d12c857436d"
 ],
 "stop-hang-False-True-True": [
 "compress attempt=1",
@@ -17606,7 +17607,7 @@
 "attr _store_complete_hole=null",
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=5e7a3c3a7bf5d71c5751ff8daad25790138bef68895fd34ca29e7f468b0d0d53"
+"attrs count=153 sha256=255d0ed4fd6d3f714b924deaa89a5c81731c2ac6bc7ace88f641f9fe60478e96"
 ],
 "stop-hang-True-False-False": [
 "compress attempt=1",
@@ -17649,7 +17650,7 @@
 "attr _pending_emission_candidates=[]",
 "attr _sweep_budget_hold_turn_paced=false",
 "attr _sweep_budget_hold_until=2131.0",
-"attrs count=153 sha256=07b7dd85773932ed0c975a57f9c1c4d0ce0698d2c13559f28a78624513c220d0"
+"attrs count=153 sha256=fd775853fe45fccb504cda2d0626c3ceace675d6e3ea57c166b3b49e32fba2f9"
 ],
 "stop-hang-True-False-True": [
 "compress attempt=1",
@@ -17690,7 +17691,7 @@
 "message assistant 5af94fa49bf3/1266",
 "attr _foreground_budget=sha12/len=3abffe589c3a/478",
 "attr _pending_emission_candidates=[]",
-"attrs count=153 sha256=95b34ac381919ee2a355004404d0bf2e11b72f2320ac12ab1a9c51d13d7f3dd0"
+"attrs count=153 sha256=8a95f21f65b8605ad95bfa73c0002751ba26f28ec2fc55e1fd5ee936bd3888ac"
 ],
 "stop-hang-True-True-False": [
 "compress attempt=1",
@@ -17733,7 +17734,7 @@
 "attr _no_progress_observed_tokens=250000",
 "attr _pending_emission_candidates=[]",
 "attr _sweep_budget_hold_turn_paced=false",
-"attrs count=153 sha256=8030e5cd35b633d95000e603a7447b7ccf2b7f5bb13287e3ca8ec7745d78a903"
+"attrs count=153 sha256=ea613c5b73d78e75c2e65c9eddf6e1b2c2b13dc3b8d1a6f5639234ceae559ff7"
 ],
 "stop-hang-True-True-True": [
 "compress attempt=1",
@@ -17775,7 +17776,7 @@
 "attr _last_compression_noop_reason=\"forced overflow recovery found no droppable active-context messages\"",
 "attr _no_progress_observed_tokens=250000",
 "attr _pending_emission_candidates=[]",
-"attrs count=153 sha256=cd65fd65483319f2df207a1ba91a4405425816e15b5c826a975bd1be3c0dbefc"
+"attrs count=153 sha256=59dab11435c02ae020e57f984934f4a36411e7cc561dca6998e527b2e6e59e1c"
 ],
 "stop-overflow-no-leaf": [
 "compress attempt=1",
@@ -17870,7 +17871,7 @@
 "attr _pending_emission_candidates=[]",
 "attr _store=sha12/len=ea1402633a11/3476",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=91b7ac733adaface96f78d78f063ff811b3bcacc7b4888f9717514ddacdad70d"
+"attrs count=153 sha256=0c1953c7fc0736f51f4f91d3917b33506a6d048f5ae91ea790370f7982230217"
 ],
 "stop-overflow-no-leaf-trim": [
 "compress attempt=1",
@@ -17964,7 +17965,7 @@
 "attr _pending_emission_candidates=[]",
 "attr _store=sha12/len=ea1402633a11/3476",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=eaf86f1b2766a5700b3c5120e4ec68bff153f62a93b989f90ec75f1290b9c460"
+"attrs count=153 sha256=2adc6d319a30211ace972ad16e0f5e709e021ec43d964261464b352fc14708db"
 ],
 "stop-reason-cleared": [
 "compress attempt=1",
@@ -18061,7 +18062,7 @@
 "attr _no_progress_public_rows=sha12/len=3dace5636f07/21060",
 "attr _pending_emission_candidates=[]",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=fff7441532d4b236ea86e21268f6449b43ff229e5f56dbdb77ca926dd3d5ea30"
+"attrs count=153 sha256=8e89de87f7c36951604e4ee9c776d9754057823f43601a9c86995d14fff92d5f"
 ],
 "stop-reason-retained": [
 "compress attempt=1",
@@ -18210,7 +18211,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr _walk_seconds=0.0",
-"attrs count=153 sha256=769acc7df6a43c40dbddb8a29d0ed3d10e68c281ef162532e0c7f1ff8f09b779"
+"attrs count=153 sha256=5f76692383dd4588d096eb0ec8a24b0f3f7bccdb0275f4d5174cba2d8e88170d"
 ],
 "stop-reason-retained-escape": [
 "compress attempt=1",
@@ -18258,7 +18259,7 @@
 "sql #6 sha12/len=1ddc1221da37/482",
 "sql COMMIT",
 "sql BEGIN IMMEDIATE",
-"sql #6 sha12/len=809ec308f545/2962",
+"sql #6 sha12/len=db5db11147ad/2985",
 "sql #6 sha12/len=5ea2f6627130/2148",
 "sql COMMIT",
 "log hermes_lcm.host_uid INFO \"LCM host-uid shadow: events agree=%d disagree=%d counts=%s\"",
@@ -18345,10 +18346,10 @@
 "log hermes_lcm.engine DEBUG \"LCM ingest route: session=%s route=%s cursor=%d reason=%s stored=%d-%d rows=%d replay_pairs=%d stripped=%d\"",
 "log hermes_lcm.store_complete INFO \"LCM store-complete leaf: frontier=%d last=%d rows=%d host_rows=%d/%d hidden=%d excluded=%d copies=%d cut=%s\"",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 2 model=trace-model level=1 budget=4000 timeout=115.0 in=1e3e69e4552d/20637",
+"call 2 model=trace-model level=1 budget=4000 timeout=115.0 in=e14786f831d3/19360",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
-"sql #7 sha12/len=998aa67f6191/453 x3",
+"sql #7 sha12/len=c0b0556949e0/453 x3",
 "sql #8 sha12/len=aecd9e0c6b0b/135",
 "sql #9 sha12/len=3e44fa50e49e/191",
 "sql COMMIT",
@@ -18364,7 +18365,7 @@
 "sql #6 sha12/len=4097279ac758/482",
 "sql COMMIT",
 "sql BEGIN IMMEDIATE",
-"sql #6 sha12/len=ec5bb3eb5259/2541",
+"sql #6 sha12/len=4000eabf2575/2564",
 "sql #6 sha12/len=6d77a6a00f1c/1808",
 "sql COMMIT",
 "log hermes_lcm.host_uid INFO \"LCM host-uid shadow: events agree=%d disagree=%d counts=%s\"",
@@ -18396,9 +18397,9 @@
 "attr _compress_escaped=[[9,\"user\",\"shown\"],[11,\"user\",\"shown\"],[13,\"user\",\"shown\"],[15,\"user\",\"shown\"]]",
 "attr _compress_forced_overflow=false",
 "attr _compress_hidden_rows_consumed=10",
-"attr _compress_host_rows_consumed=6",
+"attr _compress_host_rows_consumed=5",
 "attr _compress_occurrences=null",
-"attr _dag=sha12/len=fe2f87b5c075/718",
+"attr _dag=sha12/len=6f3ab55d63c4/718",
 "attr _ingest_cursor=12",
 "attr _last_compacted_store_id=19",
 "attr _last_compression_status=\"compacted\"",
@@ -18411,18 +18412,18 @@
 "attr _no_progress_public_rows=sha12/len=1ceddb0c481c/21519",
 "attr _pending_emission_candidates=sha12/len=cb49fb500828/1344",
 "attr _store=sha12/len=8408194ced13/38077",
-"attr _store_complete_blocked=[9,\"user\",\"shown\",0]",
+"attr _store_complete_blocked=[9,\"user\",\"shown\",17]",
 "attr _store_complete_copy_exclusion_proofs={}",
 "attr _store_complete_cut=false",
 "attr _store_complete_empty_reason=\"\"",
 "attr _store_complete_escaped=[[9,\"user\",\"shown\"],[11,\"user\",\"shown\"],[13,\"user\",\"shown\"],[15,\"user\",\"shown\"]]",
 "attr _store_complete_excluded=[]",
 "attr _store_complete_hole=null",
-"attr _store_complete_order=sha12/len=e06ac0c2afb7/270",
+"attr _store_complete_order=sha12/len=c0f7eec8861e/252",
 "attr _survival_pass_observed=true",
 "attr _walk_seconds=0.0",
 "attr compression_count=2",
-"attrs count=153 sha256=5f44ea5d3948e1e3a5c00bab5f2ab484c9e5aa794b0a5e429a1fa6c33fc3eef3"
+"attrs count=153 sha256=6fd1c2b190f97b7606afe57559536149166fa0ef46a324136bc36b5ab2be4575"
 ],
 "stop-reason-unattributed": [
 "compress attempt=1",
@@ -18581,7 +18582,7 @@
 "attr _survival_pass_observed=true",
 "attr _unattributed_leaf_warned=[[\"trace-conversation\",15]]",
 "attr compression_count=1",
-"attrs count=153 sha256=02707acdf5514c4ebbef6d75b5e902ea699c5d70076fa857964e0ca3c4bcc632"
+"attrs count=153 sha256=311dccc45620ab7405ec4433b3e34934de6dceb9daef77847299c711d7d22607"
 ],
 "stop-refused-restore": [
 "compress attempt=1",
@@ -18690,7 +18691,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr _sweep_budget_hold_until=1300.0",
-"attrs count=153 sha256=3791fee46554126e307b15015293aa983be54b6ae504fa0e29f6b22bc7d7d1fa"
+"attrs count=153 sha256=4229fcb7da154722994c312ca0c4626aa85a69c44e41ba4ce11a39c3596a1866"
 ],
 "stop-rejection-after-leaf": [
 "compress attempt=1",
@@ -18872,7 +18873,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=658a6426233f22c0318f621bb190f4049342eee15391097234bf98b53f53729b"
+"attrs count=153 sha256=cd06f00490b088a2fc1e88dbd53fefc3cde0539fa3a242b07fb2888dff9e4059"
 ],
 "stop-resumed-anchor": [
 "compress attempt=1",
@@ -18929,7 +18930,7 @@
 "attr _no_progress_proof_fingerprint=null",
 "attr _pending_emission_candidates=sha12/len=7d75449c34c6/416",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=fc81d3a3d465bdf33ac523da6f852c17522c01eed0f5e6a10d92d37a5faf215a"
+"attrs count=153 sha256=00f57c9d39e0aa8537b0e7a9a6440af1d1e958bba088312daa884b7077db7c4a"
 ],
 "stop-route-after-leaf": [
 "compress attempt=1",
@@ -19107,7 +19108,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=d1db56790cb275378dc3692cf2a81b323d8464a4a4640f8e9d62db329eec9c41"
+"attrs count=153 sha256=fb47186f63eaccd7ee61608a5c228b50d03b6de21b64c34ea2910d7093bc1745"
 ],
 "stop-scaffold-equal": [
 "compress attempt=1",
@@ -19202,7 +19203,7 @@
 "attr _no_progress_public_rows=sha12/len=cfd1777acbed/20979",
 "attr _pending_emission_candidates=[]",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=6024cf1e848711d57b44c9415b69c671b681f99ed973b91cabec49e6ed1798ad"
+"attrs count=153 sha256=f68e489f269260e99c1196cac1efceb50d6fde049b879a0b5f8917f3c72738f1"
 ],
 "stub-first-exit": [
 "compress attempt=1",
@@ -19365,7 +19366,7 @@
 "attr _store=sha12/len=acd66f87830b/35604",
 "attr _stub_first_exit_now=sha12/len=7733f420c79b/84",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=c001c473e9a50bb09c8bd6ef25a4ff340277e54518fe259d95bbc8b59d28d211"
+"attrs count=153 sha256=bb6c2f531db471bd345e889e8223aafa52873f883b99b69b66b54937decca0df"
 ],
 "sweep-budget-entry": [
 "compress attempt=1",
@@ -19508,7 +19509,7 @@
 "attr _store=sha12/len=78abcdec3f42/25548",
 "attr _survival_pass_observed=true",
 "attr _sweep_budget_hold_until=1721.0",
-"attrs count=153 sha256=4df3b30b760bf816115b9dd7c865b61c77020196f16fcec85adbb72e6d731f73"
+"attrs count=153 sha256=775555589b17c2c847e3935563da8a2b54a525864308b2d5d064ec36a736b3dd"
 ],
 "sweep-drain-condense": [
 "compress attempt=1",
@@ -19719,7 +19720,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=06fd95c2042c042a8f93e58978764bdb69597af2f0260c705df46e6278017100"
+"attrs count=153 sha256=0a42e8ca1b0556a4159830572e323d522bad4a69a241ad74c242aa9a799bee76"
 ],
 "sweep-fresh-tail-yield": [
 "compress attempt=1",
@@ -19925,7 +19926,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=a2683455ffb8b4a5a4549ac69052a3720b8a3d4b17118766c1acffe742e5775f"
+"attrs count=153 sha256=c808c9830f8b5618f4fbd99aea9d3e80975da637a25a93673b8135872d8bece5"
 ],
 "sweep-pass-budget": [
 "compress attempt=1",
@@ -20369,7 +20370,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=87ebb33cf25891b75395006ae2b0aadbb8d6163f422ee0d43deda8b3fd412161"
+"attrs count=153 sha256=10175872fb9f2d4882682a28aad95504e3a4fcf14ee5a94adaef461f42193ace"
 ],
 "sweep-pre-leaf-condensation": [
 "compress attempt=1",
@@ -20467,7 +20468,7 @@
 "sql BEGIN IMMEDIATE",
 "sql #11 sha12/len=52614d71143e/151",
 "sql COMMIT",
-"call 1 model=trace-model level=1 budget=2000 timeout=85.0 in=494d634d7cd2/4052",
+"call 1 model=trace-model level=1 budget=2000 timeout=85.0 in=bb493f861030/4148",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql shape=19 conn=_dag INSERT INTO summary_nodes (session_id, depth, summary, token_count, source_token_count, source_ids, source_type, created_at, earliest_at, latest_at, expand_hint, event_earliest_at, event_latest_at, event_span_state) VALUES (?, ?,?, ?, ?,?,?, ?, ?, ?,?, NULL, NULL, NULL)",
@@ -20539,7 +20540,7 @@
 "sql BEGIN IMMEDIATE",
 "sql #11 sha12/len=b352fb9eee89/237",
 "sql COMMIT",
-"call 9 model=trace-model level=1 budget=2000 timeout=115.0 in=9c7deba3fec2/1690",
+"call 9 model=trace-model level=1 budget=2000 timeout=115.0 in=7b631f41cc5c/1786",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #21 sha12/len=3a82cd4e5bd5/405 x3",
@@ -20596,7 +20597,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=0e91d414ca9400f681ab7cebabb4380b5bf5eea451bbdd2cd488b82dd5a687c6"
+"attrs count=153 sha256=46404b5f36e70ba45fd7ccba092485ede9ed431ef901560a32535c855235a0d2"
 ],
 "sweep-stub-first-exit": [
 "compress attempt=1",
@@ -20760,7 +20761,7 @@
 "attr _store=sha12/len=acd66f87830b/35604",
 "attr _stub_first_exit_now=sha12/len=7733f420c79b/84",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=1b2ca7fe20c0dfdfe383a30a2214282b8d17239cd48293ce4a72b98ad8ef9863"
+"attrs count=153 sha256=9efd76711f315cf1d42db9c452a7fc22ffe8f61d07899241c48958afd4ff5f5c"
 ],
 "sweep-tail-drained": [
 "compress attempt=1",
@@ -20861,7 +20862,7 @@
 "attr _pending_emission_candidates=[]",
 "attr _store=sha12/len=ea1402633a11/3476",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=e0745a69c1543d6a1223d7b729f15acc239c100c0c61c32e5edb112dbbb105a4"
+"attrs count=153 sha256=a8580251fd0317526354ec433488738430c963edace265602325ce6818d0b5c8"
 ],
 "tool-pair-groups": [
 "compress attempt=1",
@@ -21057,7 +21058,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=ffd35144719e710a6e926d376fc31c11adf98f65523d9e4be9a838826957823d"
+"attrs count=153 sha256=98ead32d212234433a18c52bc10d5b48d313ba5619a5181b84ff5b627d6ba383"
 ],
 "unattributed-rotated-history": [
 "compress attempt=1",
@@ -21211,7 +21212,7 @@
 "attr _survival_pass_observed=true",
 "attr _unattributed_leaf_warned=[[\"trace-conversation\",15]]",
 "attr compression_count=1",
-"attrs count=153 sha256=16f2b926c207a273d0d7fa5bfe7367672d4f78ceb644bc8958059ca84d23d5fe"
+"attrs count=153 sha256=16c49fa027534ab234791600b9660edbff26483c18a1f697760b1f0b636ee357"
 ],
 "unknown-window-default-target": [
 "compress attempt=1",
@@ -21383,7 +21384,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=b1e55d5d988453b0fc8e4fcb938d40a32e92862cddfd7b2bee9312d5b57382dc"
+"attrs count=153 sha256=b326132448a64514dfe5775dc256c0d76783ff1d5b85f38f3591df89246902d8"
 ],
 "unthresholded-default-target": [
 "compress attempt=1",
@@ -21554,6 +21555,6 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=c9f24178eb1e9334c9873d41163d00c4cf0e31e29722fa62da018c1f70674c95"
+"attrs count=153 sha256=2fab7aa0b4a56da72252386efb691a659dbe41cefbc747a923cffbcfbc895fac"
 ]
 }

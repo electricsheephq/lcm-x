@@ -29,7 +29,7 @@ def test_recent_facade_response_bytes(
     timestamp = day.timestamp()
     messages, dag, rollups = MessageStore(path), SummaryDAG(path), RollupStore(path)
     engine = SimpleNamespace(current_session_id="current", _dag=dag,
-                             _config=SimpleNamespace(temporal_rollups_enabled=True))
+                             _config=SimpleNamespace(temporal_rollups_enabled=True, recent_other_chats=False))
     with messages.connection:
         source = messages.connection.execute(
             "INSERT INTO messages(session_id, role, timestamp) VALUES ('current', 'user', ?)",
@@ -145,7 +145,8 @@ def test_tools_facade_does_not_reexport_recent_private_helpers(
     assert {
         name for name, value in vars(expand_tools).items()
         if inspect.isfunction(value) and value.__module__ == expand_tools.__name__ and not name.startswith("_branch")
-    } == {"lcm_describe", "lcm_expand", "_copied_rows", "_last_stored", "_origin_rows"}  # and #3809's look at a branch
+    } == {"lcm_describe", "lcm_expand", "_copied_rows", "_last_stored", "_origin_rows",  # and #3809's look at a branch
+          "_shown_tool_calls", "_without_inline_data"}  # #2519
     assert callable(tools.lcm_recent)
 
     # Keep this existing guard's ID while characterizing the next facade family.

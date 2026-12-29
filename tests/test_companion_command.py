@@ -195,6 +195,23 @@ def test_no_hint_for_a_question_the_english_model_cannot_read(query, hint, home,
     assert ("setup_hint" in _recall(engine)) is not hint, "a question left out must not use the hint up"
 
 
+@pytest.mark.parametrize("query", ["harbour", "Где стоит лодка?"])
+def test_the_hint_fits_the_model_that_the_person_chose(query, home, no_package, open_chat):
+    chosen = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+    engine = open_chat(embeddings_enabled=True, embedding_provider="fastembed", embedding_model=chosen)
+    _turn(engine)
+    hint = _recall(engine, query)["setup_hint"]
+    assert "English" not in hint and "120 MB" not in hint
+    assert chosen in hint and f"`hermes {INSTALL}`" in hint and "Do not run it yourself" in hint
+
+
+def test_naming_the_shipped_model_changes_nothing_in_the_hint(home, no_package, open_chat):
+    engine = open_chat(embeddings_enabled=True, embedding_provider="fastembed", embedding_model="BAAI/bge-small-en-v1.5")
+    _turn(engine)
+    assert "setup_hint" not in _recall(engine, "Где стоит лодка?")
+    assert "English only" in _recall(engine)["setup_hint"]
+
+
 @pytest.mark.parametrize("platform", ["cron", "subagent"])
 def test_no_hint_where_nobody_listens(platform, home, no_package, open_chat):
     engine = open_chat(platform)

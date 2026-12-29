@@ -300,16 +300,17 @@ def lcm_evidence_pack(args: Dict[str, Any], **kwargs: Any) -> str:
     return build_evidence_pack(
         args,
         engine=engine,
-        retrieve=lambda recall_args: _tools.lcm_recall(recall_args, engine=engine, delivery_unit="hits", delivery_order="score", adjacent_reply=False, later_statements=0, min_sessions=0, session_hints=False, recall_guidance="v1", recency_floor=0.5, summary_event_time=False, extra_entries=0),
+        retrieve=lambda recall_args: _tools.lcm_recall(recall_args, engine=engine, recall_guidance="v1", recency_floor=0.5, summary_event_time=False),
     )
 
 
 def _noting_cuts(search: Any, cuts: list[str]) -> Any:
-    """Run a search for another tool and keep its ``incomplete`` sentence."""
+    """Run a search for another tool and keep its sentences on what is missing: ``incomplete``, or that sessions are left out."""
     def run(*args: Any) -> Any:
         raw = search(*args)
-        if raw.startswith('{"incomplete": '):
-            cuts.append(json.loads(raw)["incomplete"])
+        if raw.startswith(('{"incomplete": ', '{"other_chats_note": ')):
+            answer = json.loads(raw)
+            cuts.append(" ".join(answer[key] for key in ("incomplete", "other_chats_note") if key in answer))
         return raw
     return run
 
@@ -333,7 +334,7 @@ def lcm_compile_evidence(args: Dict[str, Any], **kwargs: Any) -> str:
                 engine=engine,
                 baseline_refs=args.get("baseline_refs") or (),
                 question_as_of=args.get("question_date"),
-                retrieve=_noting_cuts(lambda recall_args: _tools.lcm_recall(recall_args, engine=engine, delivery_unit="hits", delivery_order="score", adjacent_reply=False, later_statements=0, min_sessions=0, session_hints=False, recall_guidance="v1", recency_floor=0.5, summary_event_time=False, extra_entries=0), cuts),
+                retrieve=_noting_cuts(lambda recall_args: _tools.lcm_recall(recall_args, engine=engine, recall_guidance="v1", recency_floor=0.5, summary_event_time=False), cuts),
                 enabled=True,
                 budgets=args.get("budgets"),
             )
@@ -353,7 +354,7 @@ def lcm_compile_evidence(args: Dict[str, Any], **kwargs: Any) -> str:
             baseline_refs=args.get("baseline_refs") or (),
             question_date=args.get("question_date"),
             selector=lambda _request: proposal,
-            retrieve=_noting_cuts(lambda recall_args: _tools.lcm_recall(recall_args, engine=engine, delivery_unit="hits", delivery_order="score", adjacent_reply=False, later_statements=0, min_sessions=0, session_hints=False, recall_guidance="v1", recency_floor=0.5, summary_event_time=False, extra_entries=0), cuts),
+            retrieve=_noting_cuts(lambda recall_args: _tools.lcm_recall(recall_args, engine=engine, recall_guidance="v1", recency_floor=0.5, summary_event_time=False), cuts),
             enabled=True,
             persist_view=args.get("persist_view") is True,
             budgets=args.get("budgets"),
@@ -403,7 +404,7 @@ def lcm_retrieve(args: Dict[str, Any], **kwargs: Any) -> str:
         if name == "lcm_recent":
             return engine.handle_tool_call(name, payload, require_summary_leads=True)
         return engine.handle_tool_call(name, payload,
-            **({"delivery_unit": "hits", "delivery_order": "score", "adjacent_reply": False, "later_statements": 0, "min_sessions": 0, "session_hints": False, "recall_guidance": "v1", "summary_event_time": False} if name == "lcm_recall" else {}))
+            **({"recall_guidance": "v1", "summary_event_time": False} if name == "lcm_recall" else {}))
     try:
         if action == "start":
             result = controller.start(

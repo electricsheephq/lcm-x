@@ -18,7 +18,6 @@ def _isolate_host_capability_storage(tmp_path, monkeypatch):
         "HERMES_PROFILE",
         "LCM_HERMES_BASE_DIR",
         "LCM_LARGE_OUTPUT_EXTERNALIZATION_PATH",
-        "LCM_ASSERTIONS_ENABLED",
         "LCM_ADAPTIVE_RETRIEVAL_ENABLED",
         "LCM_DISABLED_TOOLS",
     ):

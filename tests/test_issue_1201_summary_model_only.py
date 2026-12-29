@@ -503,6 +503,7 @@ def _r2_survival_fit_standalone_summary(engine, monkeypatch, key, path):
 @pytest.mark.usefixtures("old_joined_rows")
 @pytest.mark.parametrize("key", ["model_only"])
 @pytest.mark.parametrize("path", ["direct", "normal-compress", "exception-compress"])
+@pytest.mark.usefixtures("local_token_estimate")
 def test_r2_survival_fit_stamps_standalone_summary(engine, monkeypatch, key, path):
     _r2_survival_fit_standalone_summary(engine, monkeypatch, key, path)
 
@@ -510,6 +511,7 @@ def test_r2_survival_fit_stamps_standalone_summary(engine, monkeypatch, key, pat
 @pytest.mark.skipif(not os.environ.get("LCM_REAL_HERMES_SRC"), reason="no real Hermes source supplied")
 @pytest.mark.parametrize("key", ["model_only"])
 @pytest.mark.parametrize("path", ["direct", "normal-compress", "exception-compress"])
+@pytest.mark.usefixtures("local_token_estimate")
 def test_r2_survival_fit_standalone_summary_real_host(engine, monkeypatch, tmp_path, key, path):
     fitted = _r2_survival_fit_standalone_summary(engine, monkeypatch, key, path)
     merged = _real_merge(fitted, tmp_path)

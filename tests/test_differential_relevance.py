@@ -33,7 +33,7 @@ COMPUTED_IMPORTS = {
 ENGINE_REACHED_EXCLUSIONS = frozenset({
     "adaptive_retrieval.py", "answer_contract.py", "chunking.py",
     "command.py", "command_auth.py", "command_doctor.py", "command_router.py", "command_status.py",
-    "command_map.py",
+    "command_map.py", "command_public.py",
     "day_sources.py", "doctor_dedupe.py", "message_copy.py",
     "cpu_capacity.py", "embedding_maintenance.py", "embedding_provider.py",
     "evidence_compiler.py", "evidence_pack.py", "evidence_tools.py", "expand_query_tools.py",
@@ -41,7 +41,6 @@ ENGINE_REACHED_EXCLUSIONS = frozenset({
     "level3_repair.py", "maintenance.py", "occurrence_time.py", "presets.py",
     "message_key.py", "readonly_store.py",  # The host-callable lookup is outside the differential turn.
     "query_view_store.py", "reasoning.py", "recall_delivery.py", "recent.py",
-    "recall_session.py",  # Static import only; the contract never selects session delivery.
     "recorder.py", "requirements_compiler.py",
     "retention.py",  # Static import from command.py for /lcm doctor only; the recorded contract never runs the operator preview.
     "retrieval_context.py",

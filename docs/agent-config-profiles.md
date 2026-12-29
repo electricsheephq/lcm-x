@@ -42,8 +42,8 @@ each feature does and why, see [Feature overview](features-overview.md).
    `LCM_EMBEDDING_API_KEY_ENV` (default `LCM_EMBEDDING_API_KEY`) with
    `SILICONFLOW_API_KEY` as a fallback for OpenAI-compatible embeddings.
 
-Check what actually took effect at runtime with `/lcm status` (reports config
-sources) and `/lcm doctor` (flags ignored YAML keys and misconfiguration).
+Check what actually took effect at runtime in Hermes' terminal or desktop app
+with `/lcm status` (reports config sources) and `/lcm doctor` (flags ignored YAML keys and misconfiguration).
 
 ## Profile: default chat assistant
 
@@ -106,11 +106,6 @@ the agent needs "which run printed that error?".
 
 ## Profile: long-horizon personal / companion agent
 
-Optional session-pack recall: `export LCM_RECALL_DELIVERY_UNIT=session` returns
-source neighborhoods within a fixed 16,000 estimated-token / 64,000-character
-JSON budget. The default `hits` retains the existing response; session mode can
-return partial sessions and more messages than the ranked-seed `limit`.
-
 For agents that live for weeks and get asked "what did we do last Tuesday?"
 and "have we talked about this before?".
 
@@ -125,7 +120,7 @@ export LCM_EMBEDDING_PROVIDER=voyage          # or: fastembed / ollama (below)
 export LCM_EMBEDDING_MODEL=voyage-4-lite
 export VOYAGE_API_KEY=...                     # free key from dash.voyageai.com
 
-# The /lcm operator commands used below are an opt-in surface
+# The /lcm embed commands used below are locked without this
 export LCM_ENABLE_SLASH_COMMAND=1
 ```
 
@@ -230,14 +225,14 @@ even if the configured endpoint happens to be local.
 hermes plugins list   # plugin + engine loaded
 ```
 
-The `/lcm` operator commands below require the opt-in command surface:
+`/lcm status`, `/lcm map` and `/lcm doctor` need no setting. `/lcm rollups` and
+`/lcm embed` below are locked without this one:
 
 ```bash
 export LCM_ENABLE_SLASH_COMMAND=1
 ```
 
-(Without it, the `lcm_status` / `lcm_doctor` *agent tools* still cover the
-read-only checks — ask the agent to call them.) Then in a session:
+Then in a session:
 
 ```
 /lcm status           # effective config + sources, context pressure

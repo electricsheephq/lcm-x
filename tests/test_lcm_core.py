@@ -1081,9 +1081,6 @@ class TestConfig:
         assert c.cache_friendly_condensation_enabled is False
         assert c.cache_friendly_min_debt_groups == 2
         assert c.custom_instructions == ""
-        assert c.extraction_enabled is False
-        assert c.extraction_model == ""
-        assert c.extraction_output_path == ""
         assert c.sensitive_patterns_enabled is False
         assert c.embedding_privacy_enabled is None
         assert c.sensitive_patterns == ["api_key", "bearer_token", "password_assignment", "private_key"]
@@ -1140,9 +1137,6 @@ class TestConfig:
         monkeypatch.setenv("LCM_THRESHOLD_FULL_SWEEP_ENABLED", "true")
         monkeypatch.setenv("LCM_SUMMARY_PREFIX_TARGET_TOKENS", "18000")
         monkeypatch.setenv("LCM_CUSTOM_INSTRUCTIONS", "Write as a neutral documenter.")
-        monkeypatch.setenv("LCM_EXTRACTION_ENABLED", "true")
-        monkeypatch.setenv("LCM_EXTRACTION_MODEL", "openai/gpt-5.4-mini")
-        monkeypatch.setenv("LCM_EXTRACTION_OUTPUT_PATH", "/tmp/extractions")
         monkeypatch.setenv("LCM_SENSITIVE_PATTERNS_ENABLED", "true")
         monkeypatch.setenv("LCM_EMBEDDING_PRIVACY_ENABLED", "false")
         monkeypatch.setenv("LCM_SENSITIVE_PATTERNS", "api_key,bearer_token")
@@ -1180,9 +1174,6 @@ class TestConfig:
         assert c.threshold_full_sweep_enabled is True
         assert c.summary_prefix_target_tokens == 18_000
         assert c.custom_instructions == "Write as a neutral documenter."
-        assert c.extraction_enabled is True
-        assert c.extraction_model == "openai/gpt-5.4-mini"
-        assert c.extraction_output_path == "/tmp/extractions"
         assert c.sensitive_patterns_enabled is True
         assert c.embedding_privacy_enabled is False
         assert c.sensitive_patterns == ["api_key", "bearer_token"]
