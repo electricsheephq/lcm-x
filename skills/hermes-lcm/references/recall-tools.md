@@ -316,6 +316,10 @@ last characters says nothing about them. `limit` counts only the running chat's 
 With `LCM_RECENT_OTHER_CHATS=false` nothing is added: `lcm_recent` reads the running chat with its last finished session only
 and says nothing about others. Elsewhere than at the computer that session still has to have been said there, as below.
 
+This is about `lcm_recent` only. An agent has one memory: with `lcm_recall`, or `lcm_grep` with `session_scope='all'`, it can
+search every chat that LCM-X has stored, from any chat. Whoever talks to an agent in a group talks to an agent that knows its
+other chats, too.
+
 Whose chats count:
 
 - Asked at the computer (command line, Desktop): all other local chats of the store. Of the chats from messengers and
