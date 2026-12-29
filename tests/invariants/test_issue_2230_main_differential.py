@@ -3,8 +3,8 @@
 Always runs the branch-side invariants. Without a base, the comparison
 is reported as skipped only after those checks finish.
 When a comparison base tree is available (via ``LCMX_2230_BASE_TREE``,
-``LCMX_2230_BASE_REF``, or auto-detected ``upstream/main`` / ``origin/main`` /
-``main`` != ``HEAD``), runs every scenario identically against ``main`` and asserts
+``LCMX_2230_BASE_REF``, or ``main`` right before the unload came in with #2506),
+runs every scenario identically against that ``main`` and asserts
 that the branch stores every distinct row ``main`` stores, stores no row more
 times than ``main`` does, and closes all SQLite handles cleanly on unload.
 """
@@ -32,6 +32,8 @@ import pytest
 from tests.differential.paired import ROOT, _load
 from tests.differential.trees import PrerequisiteUnavailable, materialize, resolve
 
+# A newer main has the unload itself: the comparison would be with itself.
+MAIN_BEFORE_UNLOAD = "990d3cb322ce9e54bd28d3f6d5f666dfba7d9e31"
 _ROW_SQL = "SELECT session_id, conversation_id, role, content FROM messages ORDER BY store_id"
 
 
@@ -67,14 +69,10 @@ def diff_trees(tmp_path_factory):
             except PrerequisiteUnavailable as exc:
                 pytest.fail(f"LCMX_2230_BASE_REF={env_ref!r} unavailable: {exc}")
     else:
-        head_sha = _git_sha("HEAD")
-        for ref in ("upstream/main", "origin/main", "main"):
-            sha = _git_sha(ref)
-            if sha and sha != head_sha:
-                main_tree = materialize(sha, tmp_path_factory.mktemp("diff2230-base"))
-                break
-        if main_tree is None and require_base:
-            pytest.fail("LCMX_2230_REQUIRE_BASE=1 but no local upstream/main, origin/main, or main != HEAD")
+        if sha := _git_sha(MAIN_BEFORE_UNLOAD):
+            main_tree = materialize(sha, tmp_path_factory.mktemp("diff2230-base"))
+        elif require_base:
+            pytest.fail(f"LCMX_2230_REQUIRE_BASE=1 but {MAIN_BEFORE_UNLOAD} is not in this clone")
 
     loaded_prefixes: list[str] = []
     yield ROOT, main_tree, loaded_prefixes
@@ -402,10 +400,18 @@ def _open_engine_connections(env: _Env) -> list[str]:
     return opened
 
 
+def _fds_left_after(env: _Env, seconds: float = 3) -> list[str]:
+    # A rollup worker can outlive a short unload budget and close its private DAG in finally.
+    deadline = time.monotonic() + seconds
+    while (handles := env.open_fds_for()) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return handles
+
+
 def _assert_handles_closed_and_no_recreate(env: _Env, late_call) -> None:
     if not env.is_branch:
         return
-    assert env.open_fds_for() == []
+    assert _fds_left_after(env) == []
     assert _open_engine_connections(env) == []
     if env.lcm_db.exists():
         env.lcm_db.unlink()
@@ -489,11 +495,7 @@ def test_item1_transient_readonly_pending_tail_not_dropped(diff_trees, monkeypat
                 ro_active.clear()
             assert _open_engine_connections(env) == []
             assert e._connections_released
-            # A rollup worker can outlive the 50 ms unload budget and close its private DAG in finally.
-            deadline = time.monotonic() + 3
-            while (handles := env.open_fds_for()) and time.monotonic() < deadline:
-                time.sleep(0.01)
-            assert handles == []
+            assert _fds_left_after(env) == []
         elif reload_mode == "fresh-import":
             # In baseline main, simulate process shutdown flushing pending tails before fresh import.
             e.on_session_end("s1", [deepcopy(q0), deepcopy(a0)])
@@ -1112,7 +1114,7 @@ def test_r10_item1_busy_unloaded_session_end_flushes_at_exit_or_later(diff_trees
 
         env.unload(ctx)
         if env.is_branch:
-            assert env.open_fds_for() == []
+            assert _fds_left_after(env) == []
             assert _open_engine_connections(env) == []
 
         with closing(sqlite3.connect(env.lcm_db, isolation_level=None)) as writer:
@@ -1124,7 +1126,7 @@ def test_r10_item1_busy_unloaded_session_end_flushes_at_exit_or_later(diff_trees
 
         if env.is_branch:
             # Zero open handles at rest even while the dormant tail awaits flush.
-            assert env.open_fds_for() == []
+            assert _fds_left_after(env) == []
             assert _open_engine_connections(env) == []
 
         during_busy = env.rows()

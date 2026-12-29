@@ -30,7 +30,7 @@ def recent_parts(tmp_path):
     lifecycle = LifecycleStateStore(db_path)
     try:
         engine = SimpleNamespace(
-            _config=LCMConfig(database_path=str(db_path), temporal_rollups_enabled=True),
+            _config=LCMConfig(database_path=str(db_path), temporal_rollups_enabled=True, recent_other_chats=False),
             _dag=dag,
             _store=store,
             _lifecycle=lifecycle,

@@ -193,7 +193,7 @@ from .message_analysis import (
 from .fresh_tail import FreshTailBoundary, resolve_fresh_tail_boundary, tool_group_safe_end
 from .message_patterns import compile_message_patterns, matches_message_pattern
 from . import aux_session as _aux_session
-from .aux_session import _DELEGATE_SOURCE, AuxiliarySessionMixin, DelegateChildMixin, drain_live_child_stores
+from .aux_session import _CLEANUP_HELPER_PLATFORM, _DELEGATE_SOURCE, AuxiliarySessionMixin, DelegateChildMixin, drain_live_child_stores
 from .placeholder_ledger import PlaceholderLedgerMixin
 from .reconcile import _COMPACTION_COMMIT_PROOF_METADATA_PREFIX, ReconcileMixin, _PRESERVED_OBJECTIVE_CONTEXT_PREFIX
 from .reconcile import _HERMES_PRUNED_TOOL_PLACEHOLDER, _QUOTED_MARKS_AS_FILES, _emission_identity, _strip_volatile_host_scaffolding
@@ -226,9 +226,12 @@ from .db_bootstrap import (
     existing_db_only,
     refresh_legacy_conversation_ids,
     rotation_predecessor_metadata_key,
+    SESSION_BEGAN_SINCE_KEY,
+    session_began_key,
     session_route_names_key,
     suppress_background_db_workers,
     walk_rotation_predecessors,
+    writer_connection,
 )
 from .reset_state import ResetStateMixin
 from .bypass import BypassMixin
@@ -370,6 +373,9 @@ def _stamp_generated_model_only(messages, generated_rows, *, copy_rows: bool = F
 
 _ASSERTION_EXTRACTION_PROCESS_SLOT = threading.BoundedSemaphore(1)
 _EMBEDDING_SCHEMA_READY: set[tuple[Path, bool]] = set()
+# Where sessions began, by store and metadata key, until it can be written: the next agent of this process does it.
+_UNWRITTEN_BEGINNINGS: dict[str, dict[str, Any]] = {}
+_BEGINNING_LOCKS: dict[str, threading.Lock] = {}
 _EMBEDDING_SCHEMA_LOCK = threading.Lock()
 
 _EMBEDDING_RETIRE_TIMEOUT_S = 2.0
@@ -889,6 +895,8 @@ def summarize_leaf_chunk_with_rescue(
     admit_rescue: Optional[Callable[[list], bool]] = None,
     hidden_summary_budget: int | None = None,
     hidden_summary_route: str | None = None,
+    prepared_fallback: int | None = None,
+    leaf_paces: dict[str, list[float]] | None = None,
     policy_context: LeafPolicyContext = "",
     date_audit_out: list[DateAudit] | None = None,
     starts_with_merge_pair: Callable[[list], bool] | None = None,
@@ -932,7 +940,9 @@ def summarize_leaf_chunk_with_rescue(
         rescue_budget = clip_budget
         # #1132: an indivisible chunk, or an oversized final shrink, can still use #611's floor clip.
         if large_attempt:
-            if cost is None:
+            if prepared_fallback is not None:
+                rescue_chunk = attempt_chunk[:prepared_fallback]
+            elif cost is None:
                 rescue_chunk = select_oldest_leaf_chunk(attempt_chunk, normal_budget)
             else:
                 rescue_chunk = select_leaf_by_cost(attempt_chunk, normal_budget, cost)
@@ -960,7 +970,7 @@ def summarize_leaf_chunk_with_rescue(
             )
             can_rescue = bool(rescue_chunk) and len(rescue_chunk) < len(attempt_chunk)
         reserved_until = None
-        if large_attempt:
+        if large_attempt and prepared_fallback is None:
             with _LARGER_INPUT_PAUSE_LOCK:
                 if (
                     hidden_summary_route is not None
@@ -986,7 +996,9 @@ def summarize_leaf_chunk_with_rescue(
                     raise SweepBudgetExhausted("threshold full sweep time budget exhausted")
                 timeout_seconds = min(timeout_seconds, remaining_seconds)
             provenance: dict[str, str] = {}
-            sample_pace = budget is not None and source_tokens * 2 >= normal_budget and source_tokens > 0
+            if budget is not None:
+                leaf_paces = budget.estimates.leaf_seconds_per_token
+            sample_pace = leaf_paces is not None and source_tokens * 2 >= normal_budget and source_tokens > 0
             started = time.monotonic() if sample_pace else 0.0
             attempt_context = policy_context(attempt_chunk) if callable(policy_context) else policy_context
             summary_text, level = summarize_with_escalation(
@@ -1028,8 +1040,9 @@ def summarize_leaf_chunk_with_rescue(
                         **({"policy_context": attempt_context} if attempt_context else {}),
                     ))
                     rate = elapsed / max(1, sent_tokens)
-                rates = budget.estimates.leaf_seconds_per_token.setdefault(provenance.get("model", ""), [])
-                rates[:] = [*rates, rate][-8:]
+                with _LARGER_INPUT_PAUSE_LOCK:  # a prepared leaf can finish during a foreground call
+                    rates = leaf_paces.setdefault(provenance.get("model", ""), [])
+                    rates[:] = [*rates, rate][-8:]
             if level == 3 and provenance.get("context_length_error") and summary_text != source_text and can_rescue:
                 if admit_rescue is not None and not admit_rescue(rescue_chunk):  # #1147 r1: refuse before retry.
                     raise UnattributedRescueRefused()
@@ -1071,7 +1084,7 @@ def summarize_leaf_chunk_with_rescue(
             )
             attempt_chunk = rescue_chunk
             clip_budget = rescue_budget
-            previews = False
+            previews = large_attempt and prepared_fallback is not None  # the ordinary prepared piece gets its previews
 
     raise RuntimeError("adaptive leaf rescue exhausted without a valid chunk")
 
@@ -4831,6 +4844,7 @@ class LCMEngine(
             self.__dict__.pop("_hidden_only_streaks", None)
         self._conversation_id = state.conversation_id
         self._record_session_route_names(session_id, state.conversation_id)
+        self._record_where_it_began(session_id, state.conversation_id, named=bool(conversation_id))
         try:
             state = self._lifecycle.resume_behind_own_summary(state, session_id)
         except sqlite3.DatabaseError:  # the row of the conversation then says where the session goes on
@@ -7954,6 +7968,64 @@ class LCMEngine(
                     [key], json.dumps({"conversation": conversation_id, "names": names}), skip_unchanged=True)
         except Exception:
             logger.debug("LCM could not read which routes Hermes gave session %s", session_id, exc_info=True)
+
+    def _record_where_it_began(self, session_id: str, conversation_id: str, *, named: bool) -> None:
+        """#3280: Hermes calls before a session's first turn, so this is when it can be seen that nothing was said in it yet: it
+        begins in this conversation. A session that goes on from another one or copies it (a compaction, ``/branch``) takes that
+        one's note. "" is a session with words from elsewhere: it was held in another conversation, too, or came with messages
+        that LCM-X doesn't have. No note: it is older than these notes, or nobody can tell. Only ids are written, for an ignored
+        chat too: it can go on where it isn't ignored. What can't be written in half a second waits for the next call."""
+        try:
+            key, store = session_began_key(session_id), str(self._db_path)
+            unwritten = _UNWRITTEN_BEGINNINGS.setdefault(store, {})
+            lock = _BEGINNING_LOCKS.setdefault(store, threading.Lock())
+
+            def note(key):
+                with lock:
+                    if key in unwritten:
+                        return unwritten[key]
+                return self._store.read_metadata_json(key)
+            began = note(key)
+            # Agents that come without a conversation id: the one that only compacts before a turn; the chats that the dashboard or
+            # `hermes serve` runs in its own process; one that a program makes, also as "cli". Only the first adds nothing from
+            # elsewhere. Hermes calls it "cli", too, but it names no platform itself, or the clean-up's. None found: a program.
+            place, app = began or conversation_id, self._session_platform
+            away = not named and app not in (_CLEANUP_HELPER_PLATFORM, *place.split(":")[2:3]) and (app != "cli" or place.startswith(
+                "agent:") and getattr(self._delegate_child_agent(session_id), "platform", app) not in (None, "", _CLEANUP_HELPER_PLATFORM))
+            if began != "" and (away and (began or conversation_id).startswith("agent:") or began and named and began != conversation_id):
+                with lock:
+                    unwritten[key] = ""
+            elif began is None and (away or conversation_id.startswith("agent:")):
+                if note(SESSION_BEGAN_SINCE_KEY) is None:
+                    with lock:
+                        unwritten.setdefault(SESSION_BEGAN_SINCE_KEY, time.time())
+                with closing(sqlite3.connect(self._state_db_path().resolve().as_uri() + "?mode=ro", uri=True, timeout=0.4)) as host:
+                    parent, config, said = host.execute(
+                        "SELECT parent_session_id, model_config, EXISTS (SELECT 1 FROM messages WHERE session_id = sessions.id) "
+                        "FROM sessions WHERE id = ?", (session_id,)).fetchone()
+                if parent and json.loads(config or "{}").get("_reset_from") != parent:  # /new names a parent and takes nothing over.
+                    began = note(session_began_key(parent))
+                else:
+                    parent, began = session_id, None if said else conversation_id
+                if began is not None or not self._store.connection.execute(
+                        "SELECT 1 FROM messages WHERE session_id = ? AND conversation_id = ?", (parent, conversation_id)).fetchone():
+                    with lock:
+                        if began == conversation_id:
+                            unwritten.setdefault(key, began)
+                        else:
+                            unwritten[key] = ""
+            with lock:
+                notes = dict(unwritten)
+            if notes:
+                with closing(writer_connection(store, timeout=0.5)) as conn, conn:
+                    conn.executemany("INSERT INTO metadata(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value "
+                                     "WHERE value <> '\"\"'", [(name, json.dumps(value)) for name, value in notes.items()])
+                with lock:
+                    for name, value in notes.items():
+                        if unwritten.get(name) == value:  # Another agent of this process may have said no meanwhile.
+                            unwritten.pop(name, None)
+        except Exception:
+            logger.debug("LCM could not note where session %s began", session_id, exc_info=True)
 
     @staticmethod
     def _host_window_ids(host: sqlite3.Connection, session_id: str) -> list[str]:
