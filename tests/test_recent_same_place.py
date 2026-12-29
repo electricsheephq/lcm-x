@@ -1202,14 +1202,21 @@ def test_a_copy_of_a_summary_that_cannot_be_taken_off_is_not_shown(chats, before
     assert "load_rest" not in json.dumps(answer)  # It would open the summary.
 
 
-def test_the_first_words_of_a_summary_kept_as_a_file_are_not_shown(chats):
-    _begin(chats, HERE, "old")
+@pytest.mark.parametrize("last", [False, True])
+def test_the_first_words_of_a_summary_kept_as_a_file_are_not_shown(tmp_path, last):
+    chats = Chats(tmp_path, temporal_rollups_enabled=False)
+    _begin(chats, HERE, "old", "new")
+    if last:
+        chats.start("old", **HERE)
     chats.say("old", _build_externalized_placeholder(dict(kind="raw_payload", role="user", content_chars=130000, ref="x.json"), content=(
-        "[Recent Summary (d0, node 99)]\nPRIVATE summary" + " and more" * 15000)), "good", **HERE)
+        "[Recent Summary (d0, node 99)]\nPRIVATE summary" + " and more" * 15000)), "good", "who wrote Recent Summary (d0, node 1)?", **HERE)
+    if last:
+        chats.engine.on_session_end("old", [])
     chats.start(**HERE)
     _never(chats, "PRIVATE")
     answer = chats.ask()
-    assert "good" in answer["other_chats"][0]["content"] and LEFT_OUT in answer["other_chats_note"]
+    assert LEFT_OUT in answer["other_chats_note"]
+    assert "good" in answer["other_chats"][0]["content"] and "who wrote Recent Summary" in answer["other_chats"][0]["content"]
 
 
 @pytest.mark.parametrize("reason", ["behind 400 newer messages", "the time was over"])
@@ -1322,8 +1329,9 @@ def test_the_last_finished_session_is_not_proven_by_a_damaged_list_of_sources(tm
     chats.start("first", **HERE)
     one = _node(chats, "first", "a summary of nobody knows what", chats.say("first", "a word from this room", **HERE))
     _node(chats, "first", "and one above it: nobody knows what", [one], "nodes")
+    _node(chats, "first", "a sound summary", chats.say("first", "another word from here", at=NOON + timedelta(hours=1), **HERE))
     with chats.engine._store.connection as conn:
-        assert conn.execute(f"UPDATE summary_nodes SET source_type = 'nodes', source_ids = {damage}").rowcount == 2
+        assert conn.execute(f"UPDATE summary_nodes SET source_type = 'nodes', source_ids = {damage} WHERE node_id < 3").rowcount == 2
     chats.engine.on_session_end("first", [])
     chats.start("second", **HERE)
     answer = json.dumps(chats.ask())

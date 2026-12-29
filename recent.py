@@ -2290,6 +2290,14 @@ def _branch_parents(conn, engine, sessions):
     return branches, known
 
 
+_FILE = "[Externalized payload: kind="
+
+
+def _file_shows_a_summary(text):
+    """Whether the first words of a message kept as a file, which stand there without their brackets, name a summary."""
+    return text.startswith(_FILE) and re.search(r"(?:Recent|Session Arc|Durable|Depth-\d+) Summary \(d\d+, node \d+\)", text) is not None
+
+
 def _texts_from_here(conn, engine, said_here, session, window, now, source_times, timed, conversation):
     """Whether everything that the last finished session has for the window was said here, and no stored copy of a summary hides
     where it is from. If not, the session is read like the earlier ones, without its summaries."""
@@ -2304,8 +2312,10 @@ def _texts_from_here(conn, engine, said_here, session, window, now, source_times
         for store_id, role, content, stored, sent_at in conn.rows(
                 f"SELECT store_id, role, content, timestamp, {sent} FROM json_each(?) "
                 "CROSS JOIN messages INDEXED BY idx_msg_session_ts ON session_id = value "
-                f"WHERE timestamp >= ? AND (timestamp < ?{late}) AND instr(content, '[Expand for details:')",
-                (json.dumps(parts), lo, hi, *((lo, hi) if own else ()))):
+                f"WHERE timestamp >= ? AND (timestamp < ?{late}) AND (instr(content, '[Expand for details:') OR instr(content, ?) = 1)",
+                (json.dumps(parts), lo, hi, *((lo, hi) if own else ()), _FILE)):
+            if _file_shows_a_summary(content) and lo <= message_moment(stored, sent_at, window.calendar) < hi:
+                return False
             # A compaction takes a session's summaries along, but not its messages: look for them where they are now.
             while "[Expand for details:" in content and lo <= message_moment(stored, sent_at, window.calendar) < hi:
                 row = {"store_id": store_id, "session_id": session, "role": role, "content": content}
@@ -2500,10 +2510,6 @@ def _chat_entry(rows):
     return {**entry, "load_rest_more_sessions": len(sessions) - 4} if len(sessions) > 4 else entry
 
 
-# The first words of a message kept as a file stand without their brackets.
-_SUMMARY_SHOWS = re.compile(r"\[Expand for details:|(?:Recent|Session Arc|Durable|Depth-\d+) Summary \(d\d+, node \d+\)")
-
-
 def _read_chat_text(conn, others, said_here, parts, window, now, family, enabled, config, timed, source_times, sections):
     """Day by day: day texts or summaries, then the messages they do not cover. Outside the computer a text stands here only if
     all that is behind it is proven to be said in this chat; day texts are left to the summaries they are made of."""
@@ -2562,8 +2568,8 @@ def _read_chat_text(conn, others, said_here, parts, window, now, family, enabled
     chat.items = list(reversed(summaries.values()))
     for row in fresh:
         words = behind.get(row[1], texts[row[1]])
-        if said_here and _SUMMARY_SHOWS.search(words):
-            others.hidden.add(row[7])  # A summary of LCM-X that can't be taken off, or its first words before a file: nobody knows where it is from.
+        if said_here and ("[Expand for details:" in words or _file_shows_a_summary(words)):
+            others.hidden.add(row[7])  # A summary of LCM-X that can't be taken off: nobody knows where it is from.
             partly = True
             continue
         if row[1] in behind:
