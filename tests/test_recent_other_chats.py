@@ -89,6 +89,7 @@ def _launched(monkeypatch, mark):
 @pytest.fixture(autouse=True)
 def hermes(monkeypatch):
     _launched(monkeypatch, False)
+    monkeypatch.setattr(recent, "monotonic", lambda: 0.0)  # On a slow machine the half second ends an answer early. Tests about time set it.
 
 
 @pytest.fixture
