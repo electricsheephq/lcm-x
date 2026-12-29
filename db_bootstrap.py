@@ -64,6 +64,13 @@ def rotation_predecessor_session_ids(
     return walk_rotation_predecessors(read_metadata, session_id, max_hops)
 
 
+SESSION_BEGAN_SINCE_KEY = "session_began_since"  # when this store wrote its first note of the next kind
+
+
+def session_began_key(session_id: str) -> str:
+    return f"session_began:{session_id}"
+
+
 def session_route_names_key(session_id: str) -> str:
     return f"session_route_names:{session_id}"
 

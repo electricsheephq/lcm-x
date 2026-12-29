@@ -363,6 +363,7 @@
     "rollup_from_first_level": null,
     "local_days": null,
     "cover_notes_enabled": false,
-    "survival_fit_notice": "chat"
+    "survival_fit_notice": "chat",
+    "recent_other_chats": true
   }
 }

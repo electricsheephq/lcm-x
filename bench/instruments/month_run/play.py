@@ -225,6 +225,7 @@ class Month:
         session = f"chat-{len(self.said):05d}"
         with closing(sqlite3.connect(self.folder / "home" / "state.db")) as db:  # the plugin looks its chat up there
             db.execute("CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, source TEXT, created_source TEXT, session_key TEXT, parent_session_id TEXT, end_reason TEXT, model_config TEXT)")
+            db.execute("CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT)")
             db.execute("UPDATE sessions SET end_reason = 'session_reset' WHERE end_reason IS NULL")
             # Both name the messenger the chat began in (insert_session_row_in_transaction). Only for a chat at the computer they differ: "local", and "cli" or "desktop".
             db.execute("INSERT INTO sessions (id, source, created_source, session_key) VALUES (?, 'telegram', 'telegram', ?)", (session, self.conversation))
@@ -325,6 +326,9 @@ class Month:
         else:
             self.load_chat()
         self.say("user", turn.sizes[0], turn.fact)
+        with closing(sqlite3.connect(self.folder / "home" / "state.db")) as db:  # only now: a new chat has no message yet when its first agent is made
+            db.execute("INSERT INTO messages (session_id, role) VALUES (?, 'user')", (self.session,))
+            db.commit()
         self.start_of_turn()
         names = {"session_id": self.session, "turn_id": str(len(self.said)), "platform": "telegram", "user_message": self.said[-1][1]}
         self.hermes.hooks["pre_llm_call"](**names, conversation_history=list(self.view), is_first_turn=len(self.view) == 1)

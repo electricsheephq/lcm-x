@@ -164,6 +164,7 @@ def test_recent_bytes(engine, monkeypatch, live, event_time_dates):
     monkeypatch.setattr(recent, "datetime", FrozenDateTime)
     monkeypatch.setattr(recent, "parse_recent_period", lambda period, **_: parse_period(period, now=NOW))
     monkeypatch.setattr(recent, "monotonic", lambda: 0.0)
+    monkeypatch.setattr(recent, "_recent_read_messages", lambda *_: None)  # As before the words of #3280.
     responses = [tools.lcm_recent({"period": period}, engine=engine) for period in PERIODS]
     assert all("error" not in json.loads(raw) for raw in responses), responses
     expected = {
@@ -172,15 +173,15 @@ def test_recent_bytes(engine, monkeypatch, live, event_time_dates):
     if event_time_dates and not live:
         for period, raw in zip(PERIODS, responses):
             payload = json.loads(raw)
-            assert payload["unknown_ranges"] == []
-            for entry in payload["empty_ranges"]:
+            assert payload.get("unknown_ranges", []) == []  # An empty day alone is answered without the lists.
+            for entry in payload.get("empty_ranges", []):
                 assert all(not entry["start"] <= day.date().isoformat() <= entry["end"] for day in (D1, D2, D3))
             sections = {section["period"]: section for section in payload["sections"]}
             for day in (D1, D2, D3):
                 day_period = f"date:{day.date()}"
                 if period == day_period or period.startswith(("week:", "month:")):
                     assert sections[day_period]["uncovered"]["store_ids"] == [ids[SESSION, day]]
-        expected = "8c4a679e58dede8eb40ec863ff4c2ae02b720951e417933fedd1ab18b6e26da3"
+        expected = "5f33adaae267e3ec088b1cf2f3c715b6a2e0cd06ce87ce7fa3ab34270aca3eb8"
     assert _digest(responses) == expected
 
 
