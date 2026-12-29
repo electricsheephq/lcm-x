@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Dict
 
 from . import tools as _tools
-from .head_copy import words_start
+from .head_copy import evidence_start, words_start
 
 logger = logging.getLogger(__name__)
 
@@ -455,6 +455,9 @@ def lcm_expand(args: Dict[str, Any], **kwargs: Any) -> str:
             )
         exact_start = max(sliced["content_offset"], start)  # A reference stands for the row's role, so for its own words only.
         exact_end = sliced["content_offset"] + sliced["content_returned_chars"]
+        if include_exact_ref and not start:
+            # Leave a file stub readable even when its preview cannot be cited.
+            exact_start = max(exact_start, evidence_start(getattr(engine._store, "connection", None), stored))
         if include_exact_ref and exact_end > exact_start:
             result["exact_ref"] = f"lcm:{store_id}:{exact_start}-{exact_end}"
         # Surface externalized-payload metadata when the row references one. Content

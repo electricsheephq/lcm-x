@@ -11,6 +11,7 @@ import sqlite3
 from functools import cache
 from types import SimpleNamespace
 
+from .db_bootstrap import rotation_predecessor_session_ids
 from .summary_prefix import (
     _LCM_SUMMARY_PART_HEADER_RE, complete_summary_coverage, load_legacy_coverage_line, verify_summary_prefix,
 )
@@ -91,8 +92,13 @@ def _verify_marked_head_copy(conn, row, *, load_coverage=None, find_original=Tru
             found.append(predecessor)
         return found
 
+    @cache
     def owns_node(owner):
-        return owner == session_id or owner in predecessors()
+        # Rotation can move the node ahead of its raw row. This proves whose words are shown,
+        # never that an earlier copy exists or that the row may be dropped from compaction.
+        return owner == session_id or owner in predecessors() or (
+            not find_original and session_id in rotation_predecessor_session_ids(conn, owner)
+        )
 
     end, node_ids = verify_summary_prefix(content, get_node, owns_node)
     if end is None:
@@ -232,6 +238,19 @@ def text_behind_head(conn, row) -> str | None:
     Only the nodes the head names are read. Unlike ``known_head_copy_parts`` it neither searches the
     session for the original message nor claims that there is one.
     """
+    # Hermes can join a new message behind the preserved objective and summary. Only the marked,
+    # node-verified block is scaffolding. Keep the original objective rows and the new message.
+    content = row.get("content") or ""
+    if has_head_copy_shape(content) and not _LCM_SUMMARY_PART_HEADER_RE.match(content):
+        from .reconcile import _PRESERVED_OBJECTIVE_CONTEXT_PREFIX
+
+        if content.startswith(_PRESERVED_OBJECTIVE_CONTEXT_PREFIX + "\n"):
+            at = content.find("\n\n---\n\n")
+            while at >= 0:
+                if _LCM_SUMMARY_PART_HEADER_RE.match(content, at + 7):
+                    row = {**row, "content": content[at + 7:]}
+                    break
+                at = content.find("\n\n---\n\n", at + 7)
     parts = known_head_copy_parts(conn, row, find_original=False)
     if parts is None:
         return None
