@@ -559,6 +559,34 @@ def test_the_stored_words_of_a_day_run_from_early_to_late(world, monkeypatch, as
         assert row["summary"] == f"{early}\n\n{late}" and world.prompts == []
 
 
+@pytest.mark.parametrize("space", ["", " \n"], ids=["as-is", "space-behind-it"])
+def test_a_message_joined_to_the_next_one_stands_once(world, monkeypatch, space):
+    kept = "The visit is at ten."
+    world.leaf([world.message(at(TUESDAY, 8), kept + space), world.message(at(TUESDAY, 9), f"{kept}\n\nBring the ladder."),
+                world.message(at(WEDNESDAY, 8), "Wednesday.")])
+    world.host_model(monkeypatch, "usable")
+    text = world.build(TUESDAY)["summary"]
+    assert text.count(kept) == 1 and text.endswith(f"[USER]: {kept}\n\nBring the ladder.") and world.prompts == []
+
+
+@pytest.mark.parametrize("before, role, then", [
+    ("user", "user", "Ten. Or eleven.\n\nBring the ladder."), ("user", "user", "Not ten.\n\nTen.\n\nBring it."),
+    ("user", "assistant", "Ten.\n\nBring the ladder."), ("assistant", "user", "Ten.\n\nBring the ladder."),
+    ("user", "user", "Ten.")], ids=str)
+def test_other_messages_of_a_day_all_stay(world, monkeypatch, before, role, then):
+    world.leaf([world.message(at(TUESDAY, 8), "Ten.", before), world.message(at(TUESDAY, 9), then, role),
+                world.message(at(WEDNESDAY, 8), "Wednesday.")])
+    world.host_model(monkeypatch, "usable")
+    assert world.build(TUESDAY)["summary"].endswith(f"[{before.upper()}]: Ten.\n\n[{role.upper()}]: {then}")
+
+
+def test_a_repeated_answer_after_a_question_stays(world, monkeypatch):
+    world.leaf([world.message(at(TUESDAY, 8), "Yes."), world.message(at(TUESDAY, 9), "And the ladder?", "assistant"),
+                world.message(at(TUESDAY, 10), "Yes.\n\nBring it."), world.message(at(WEDNESDAY, 8), "Wednesday.")])
+    world.host_model(monkeypatch, "usable")
+    assert world.build(TUESDAY)["summary"].count("[USER]: Yes.") == 2
+
+
 # c. One try with the day's own messages, then exactly what #3818 asks.
 
 FAILED = ["timeout", "usage limit", "login", "too long input", "content refused", "empty", "no closing line", "too short", "error"]

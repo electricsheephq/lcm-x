@@ -18,6 +18,7 @@ from typing import Any, Literal, Mapping, Sequence
 
 from .assertion_state import query_assertion_state
 from .assertion_store import AssertionStore
+from .head_copy import QUOTE_FROM_SUMMARY, evidence_start
 from .store import MessageStore, get_recall_message
 
 
@@ -799,6 +800,8 @@ def _ground_one(
         return None, "operand span is outside the exact source row"
     if content[span_start:span_end] != quote:
         return None, "operand quote does not match the exact source span"
+    if span_start < evidence_start(getattr(messages, "connection", None), stored):
+        return None, QUOTE_FROM_SUMMARY
     if assertion_row is not None:
         supplied_ref = any(field in raw for field in ("store_id", "span_start", "span_end", "quote"))
         if supplied_ref:

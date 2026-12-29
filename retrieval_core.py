@@ -204,6 +204,11 @@ def lead_with_incomplete(payload: dict[str, Any], sentence: str | None) -> dict[
     return {"incomplete": sentence, **payload} if sentence else payload
 
 
+def indexed_sentence(reached: int, total: int) -> str:
+    """Say how far the search by meaning reaches while the local index is still being built."""
+    return f"search by meaning covers {reached:,} of {total:,} messages so far"
+
+
 def _shape_message_hit(
     hit: Dict[str, Any],
     *,
@@ -1072,9 +1077,8 @@ def apply_prior(
     """
     # -- Scope-prior + recency rescoring. Applied BEFORE the rerank window is
     #    selected so an item the prior lifts into the true top-N is the one
-    #    actually reranked (RERANK-1). Boost eligibility spans the whole
-    #    conversation-scope session set, not a single session-id equality, so a
-    #    mid-conversation session rotation keeps the boost (SCOPE-1). --
+    #    actually reranked (RERANK-1). The caller includes the running chat's
+    #    compression predecessors so a session rotation keeps the boost (SCOPE-1). --
     ordered = [dict(entry) for entry in entries]
     for entry in ordered:
         hit = entry["hit"]
@@ -1100,17 +1104,50 @@ def rows_in_window(
 ) -> set[int]:
     """This chat's stored messages that the model still reads, by ``store_id``.
 
-    A message counts as read only when its stored text stands word for word in the list the host sent
-    with the tool call. A row the host dropped or shortened does not count.
+    A message counts as read only when its stored text stands word for word, from the same speaker, in the list
+    the host sent with the tool call. A row the host dropped or shortened does not count.
     """
-    live = {normalize_content_value(message.get("content")) for message in live_messages or () if isinstance(message, dict)}
+    live = {(message.get("role"), normalize_content_value(message.get("content")))
+            for message in live_messages or () if isinstance(message, dict)}
     return {store_id for store_id, row in rows.items()
-            if row.get("content") and row.get("session_id") in scope_ids and row["content"] in live}
+            if row.get("content") and row.get("session_id") in scope_ids and (row.get("role"), row["content"]) in live}
 
 
 def window_rows_last(ordered: list[dict[str, Any]], window: set[int]) -> list[dict[str, Any]]:
     """Put the messages of ``window`` behind every other hit; both groups keep their order, every hit its score."""
     return sorted(ordered, key=lambda entry: entry["hit"].get("node_id") is None and entry["hit"].get("store_id") in window)
+
+
+def words_then_meaning(
+    words: list[dict[str, Any]], nearest: list[dict[str, Any]], usual: list[dict[str, Any]], limit: int,
+) -> list[dict[str, Any]]:
+    """The order while most of the history has no vector yet: the page of the word search, its last places by meaning.
+
+    A message without a vector can be found by its words only. In the ``usual`` order the messages that both
+    searches found push it off the page, so that half an index finds less than none. ``nearest`` holds the
+    messages in the order of the search by meaning.
+    """
+    kept = limit - limit // 4
+    page = {_hit_identity(entry["hit"]) for entry in words[:kept]}
+    extra = [entry for entry in nearest if _hit_identity(entry["hit"]) not in page][:limit - kept]
+    ordered: dict[Any, dict[str, Any]] = {}
+    for entry in words[:kept] + extra + words[kept:] + nearest + usual:
+        ordered.setdefault(_hit_identity(entry["hit"]), entry)
+    return list(ordered.values())
+
+
+def keep_word_hits(
+    ordered: list[dict[str, Any]], words: list[dict[str, Any]], limit: int, *, anchor: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Put those of ``words`` that the page leaves out on its lowest other places; ``anchor`` stays."""
+    kept = {_hit_identity(entry["hit"]) for entry in words}
+    late = [entry for entry in ordered[limit:] if _hit_identity(entry["hit"]) in kept]
+    if not late:
+        return ordered
+    out = [e for e in ordered[:limit] if e is not anchor and _hit_identity(e["hit"]) not in kept][-len(late):]
+    moved = {id(entry) for entry in late + out}
+    rest = [[e for e in part if id(e) not in moved] for part in (ordered[:limit], ordered[limit:])]
+    return rest[0] + late + out + rest[1]
 
 
 def swap_in_best_summary(ordered, arm_hits, limit):

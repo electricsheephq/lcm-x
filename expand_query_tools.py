@@ -546,6 +546,7 @@ def lcm_expand_query(args: Dict[str, Any], **kwargs: Any) -> str:
         )
         if raw_block is not None:
             if output == "evidence":
+                raw_block = expansion_evidence._raw_block_within(context_blocks, raw_block, context_max_tokens)  # type: ignore[arg-type]
                 candidate_blocks = [*context_blocks, raw_block]
                 candidate_tokens = expansion_evidence._serialized_context_token_count(candidate_blocks)
                 if candidate_tokens <= context_max_tokens:  # type: ignore[operator]

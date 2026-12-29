@@ -431,7 +431,7 @@ def test_effective_cap_math(limit, cap, count):
 def test_recall_schema_matches_pinned_bytes():
     encoded = json.dumps(schemas.LCM_RECALL, sort_keys=True)
     # Pin the public schema with the explicit time bounds from #3279 and their event-time descriptions.
-    assert hashlib.sha256(encoded.encode()).hexdigest() == "fe260d3327b75c4c20b5ee2214e7b3bbff901d88bb8194f3184f549e6a1bfa4d"
+    assert hashlib.sha256(encoded.encode()).hexdigest() == "d50710f6026558164df462660ee7c8d59bf298282385c51d103649da9aa7d08e"
     assert '"extra_entries"' not in encoded
     assert '"recall_extra_entries"' not in encoded
 

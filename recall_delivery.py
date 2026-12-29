@@ -78,13 +78,13 @@ def summary_part(text: str, words: frozenset[str], chars: int) -> str:
             for match in _WORD_RE.finditer(text, line, line_end):
                 if match.group().casefold() in words:
                     needed = line_end if len(part) <= chars else match.end()
-                    found.append((match.start(), match.group().casefold(), line, needed))
+                    found.append((match.start(), match.group().casefold(), line, needed, len(part) > chars))
         line = line_end + 1
 
     def held(first: int, start: int) -> tuple[int, int]:
         seen, end = set(), start
         for at in range(first, len(found)):
-            _, word, _, needed = found[at]
+            _, word, _, needed, _ = found[at]
             if needed > start + chars:
                 break
             if word not in seen:
@@ -93,11 +93,14 @@ def summary_part(text: str, words: frozenset[str], chars: int) -> str:
         return len(seen), end
 
     most, offset = held(0, 0)[0], 0
-    for index, (word_start, _, line, _) in enumerate(found):
-        near = word_start - line < chars
-        count, end = held(index, line if near else word_start)
+    places = [(index, line if word_start - line < chars else word_start) for index, (word_start, _, line, _, _) in enumerate(found)]
+    # In a line that never fits, the words may stand on both sides of its first ``chars`` characters. These places come last,
+    # so they are taken only when they hold more than all others.
+    places += [(index, word_start) for index, (word_start, _, line, _, long) in enumerate(found) if long and word_start - line < chars]
+    for index, start in places:
+        count, end = held(index, start)
         if count > most:
-            most, offset = count, line if near else (word_start + end - chars) // 2
+            most, offset = count, start if start == found[index][2] else (start + end - chars) // 2
     offset = min(offset, len(text) - chars)
     return text[offset:offset + chars]
 
@@ -179,6 +182,7 @@ def deliver_recall(
     time_window: dict[str, float | None] | None = None,
     time_zone: str | None = None,
     incomplete: str | None = None,
+    indexed: str | None = None,
     _fit_snippets: bool = True,
 ) -> str:
     """Deliver ranked entries without changing retrieval or host-read policy."""
@@ -516,6 +520,7 @@ def deliver_recall(
     # First key, and in the envelope from the start: the size limit counts it
     # and only ever drops hits, leads or query text.
     response: dict[str, Any] = lead_with_incomplete({
+        **({"indexed": indexed} if indexed else {}),
         "query": query,
         "limit": limit,
         "scope_bias": scope_bias,

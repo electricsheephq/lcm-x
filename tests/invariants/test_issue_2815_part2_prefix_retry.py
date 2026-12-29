@@ -201,7 +201,10 @@ def node_sources(engine):
     return result
 
 
-def test_n5_restart_control(tmp_path, monkeypatch, offline):
+@pytest.mark.parametrize("look", [False, True], ids=["", "look past late messages"])
+def test_n5_restart_control(tmp_path, monkeypatch, offline, look, request):
+    if not look:
+        request.getfixturevalue("no_look_past_late_messages")
     paths = [tmp_path / 'fixed', tmp_path / 'control']
     for p in paths:
         p.mkdir()
@@ -227,7 +230,9 @@ def test_n5_restart_control(tmp_path, monkeypatch, offline):
             start, prompt_start = len(calls), len(offline)
             views[0] = engines[0].compress(views[0], current_tokens=10_000, force=True)
             frontier = engines[0]._store_complete_frontier()
-            assert frontier > previous, f'pass {turn + 1}: frontier did not rise'
+            # With that look the summarised messages leave the list sooner, and the last pass has nothing left to do.
+            done = look and engines[0]._last_compression_noop_reason == "no eligible raw backlog outside fresh tail"
+            assert frontier > previous or done and turn == 5, f'pass {turn + 1}: frontier did not rise'
             sources = node_sources(engines[0])
             assert all(sources[k] == v for k, v in prior_nodes.items()), 'an older node changed'
             fixed_calls = calls[start:]

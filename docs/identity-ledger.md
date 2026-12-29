@@ -309,6 +309,19 @@ them. An undo and resend then made the earlier adjacency rule lose the resent oc
 its time, even though its bytes survived in an older row
 ([#1504 counterexample](https://github.com/electricsheephq/lcm-x/pull/1504#issuecomment-6244237007)).
 
+A picture, sound or video message that Hermes later shows as its saved text is not one of these
+shapes ([#2989](https://github.com/electricsheephq/lcm-x/issues/2989)): it stands for its stored row
+only where Hermes wrote a line with the path or address of each file. Another file has another line,
+so it is stored. The same file sent again with the same words can stand for the row of the first one.
+Without such a line the duplicate is retained, as above.
+
+LCM-X's own mark of a stored file is the file only where it stands alone (or is the only text of a
+message in parts). A message that quotes a mark is itself: read as the file, it would share one
+identity with every other message that quotes the same mark. A compaction's proof from before this
+rule has no `quoted_marks` key. Behind such a proof, and only there, what the new reading cannot
+prove is read once more as that version read it: the output's digests, and the search for the list
+in the store.
+
 Revisit only when an independently verified historical witness separates genuine resends from
 the legacy carried-stamp shape. Strict exactly-once remains unmet for these two shapes
 ([#1501 ruling](https://github.com/electricsheephq/lcm-x/issues/1501#issuecomment-6322150066)).

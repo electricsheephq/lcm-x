@@ -58,7 +58,7 @@ TURN_PATH_FILES = {
     "head_copy.py",  # v0.30.3: a stored copy of the summary head stays out of assembly and compaction input.
     "host_rewrite.py", "host_uid.py", "host_uid_emit.py", "identity_anchor.py", "ingest_protection.py",
     "leaf_prep.py", "lifecycle_state.py", "message_analysis.py", "message_content.py", "placeholder_ledger.py",
-    "prefix_matching.py", "reconcile.py", "sanitize.py", "sender_capture.py", "store_complete.py",
+    "prefix_matching.py", "prep_file.py", "reconcile.py", "sanitize.py", "sender_capture.py", "store_complete.py",
     "summary_attempt.py", "summary_input_clip.py", "summary_outcome.py", "summary_prefix.py",
     "summary_stamps.py", "survival_codec.py",
     "survival_fit.py", "tokens.py", "tool_pairs.py",
@@ -118,6 +118,7 @@ NON_TURN_PATH_FILES = {
     "command_doctor.py",  # Read-only /lcm doctor text diagnostics only.
     "command_router.py",  # Explicit slash-command grammar only.
     "command_status.py",  # Operator status rendering only.
+    "command_public.py",  # What /lcm answers without the operator's yes; reads the finished text only.
     "command_map.py",  # Memory-only operator diagnostics for the explicit /lcm map command.
     "doctor_dedupe.py",  # Explicit /lcm doctor dedupe command only; no ingest, assembly or compaction path.
     "cpu_capacity.py",  # Explicit recall/doctor policy; no ingest or context shaping.

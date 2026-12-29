@@ -527,7 +527,7 @@ def _recent_replay(cells, shape):
 
 def _check_local_day_fields(field_names):
     for name in field_names:
-        # The display zone alone leaves day boundaries at UTC. LCM_LOCAL_DAYS opts in.
+        # With local_days pinned to False (below) the display zone alone leaves day boundaries at UTC. Arm S opts in.
         if name == "summary_time_zone":
             continue
         if re.search(r"(?:^|_)(?:time_?zone|tz)(?:_|$)", name):
@@ -578,6 +578,7 @@ def _offline_report(scratch, seed):
                     summary_prefix_target_tokens=187 if fixture["store"] == "BKK" else 75,
                     l3_truncate_tokens=24,
                     large_output_externalization_enabled=False, temporal_rollups_enabled=True,
+                    local_days=False,  # Unset, a new store would count in summary_time_zone (#3280).
                     summary_time_zone=summary_settings["time_zone"],
                     summary_input_stamps=summary_settings["input_stamps"],
                     summary_coverage_line=summary_settings["coverage_line"],

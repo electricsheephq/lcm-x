@@ -192,11 +192,13 @@ def test_5_grep_prefix_and_exact_semantics(store):
                              _config=LCMConfig(database_path=str(store.db_path), embeddings_enabled=False),
                              _hermes_home=str(store.db_path.parent))
     try:
-        for query, expected in [("deploy*", True), ("organiz*", True), ("general", False)]:
+        # Only the retry of a plain word reads the stems, which also join "general" and "generate".
+        for query, index in [("deploy*", "plain"), ("organiz*", "plain"), ("general", "stem")]:
             result = json.loads(tools.lcm_grep(
                 {"query": query, "session_scope": "all", "_stemmed": True}, engine=engine
             ))
-            assert bool(result["results"]) == expected
+            assert result["results"] and result.get("fts_index", "plain") == index
+            assert result.get("retried") == ("any_term" if index == "stem" else None)
     finally:
         dag.close()
 

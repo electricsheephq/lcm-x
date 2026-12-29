@@ -104,6 +104,7 @@ def test_v2_served_identically_on_every_path(monkeypatch, unit):
     from hermes_lcm import mcp_reader
     from hermes_lcm.config import LCMConfig
     from hermes_lcm.engine import LCMEngine
+    from hermes_lcm.rollup_periods import UTC_CALENDAR
 
     golden = json.loads((REPO_ROOT / 'tests/fixtures/recall_anchor_main_golden.json').read_text())
     guidance = _load_guidance_module()
@@ -111,7 +112,8 @@ def test_v2_served_identically_on_every_path(monkeypatch, unit):
     cfg = LCMConfig()
     cfg.recall_delivery_unit = unit
     shim = SimpleNamespace(_config=cfg, _disabled_tool_names=lambda: set(),
-                           _omitted_tool_names=lambda: set(), apply_identity_migration=lambda notice: None)
+                           _omitted_tool_names=lambda: set(), tool_calendar=lambda: UTC_CALENDAR,
+                           apply_identity_migration=lambda notice: None)
     monkeypatch.setattr(LCMConfig, 'from_env', classmethod(lambda cls: cfg))
     # register() imports within its independently loaded package.
     engine_module = __import__(f'{plugin.__name__}.engine', fromlist=['LCMEngine'])

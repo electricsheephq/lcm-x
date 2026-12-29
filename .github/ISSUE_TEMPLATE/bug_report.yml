@@ -74,7 +74,7 @@ body:
       label: Diagnostics
       description: >-
         Read-only `/lcm status` and `/lcm doctor`, or the `lcm_status` and `lcm_doctor` tools with default arguments
-        (slash commands are disabled by default; do not run repair or apply modes to reproduce). Add short log excerpts,
+        (in Hermes' terminal or desktop app; do not run repair or apply modes to reproduce). Add short log excerpts,
         for example from `hermes logs --since 1h -n 2000 | grep -i lcm`, only the relevant LCM-X or Hermes config, and
         what you already ran or checked. Leave out tokens, keys and private message text.
       render: text
