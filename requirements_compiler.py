@@ -1865,9 +1865,21 @@ def _picture_caption(engine, row, content):
         if _payload_storage_contained(engine, directory, ref):
             payload = _reader_payload_search(directory / ref, 1 << 20, lambda owner: owner == row["session_id"],
                                              content_bytes=1 << 20)
-            if (payload["status"] == "ok" and not payload["scan_truncated"]
-                    and payload.get("kind") == "media_payload" and payload.get("role") == "user"):
-                return _media_payload_preview_content(payload["content"])
+            if payload["status"] == "ok" and payload.get("kind") == "media_payload" and payload.get("role") == "user":
+                text = payload["content"]
+                if payload["scan_truncated"]:
+                    # The image can run past the read limit. Keep only complete parts of the stored JSON list.
+                    if not text.startswith("["):
+                        return None
+                    decoder, end = json.JSONDecoder(), 1
+                    try:
+                        _, end = decoder.raw_decode(text, end)
+                        while text.startswith(", ", end):
+                            _, end = decoder.raw_decode(text, end + 2)
+                    except json.JSONDecodeError:
+                        pass
+                    text = text[:end] + "]"
+                return _media_payload_preview_content(text)
     except (OSError, ValueError, RuntimeError):
         pass
     return None
@@ -1924,8 +1936,7 @@ def _finite_enumeration(
                 files_left -= 1
                 saved = _picture_caption(engine, row, content)
             if not saved or is_externalized_placeholder(saved):
-                certificate["truncated"] = True
-                return None, [], certificate, "finite_scan_truncated"
+                saved = ""  # No evidence against the preview. Still count its visible events below.
             for _, _, clause in _material_clauses(saved, contract.requested_unit):
                 if _raw_payload_preview_text(clause) in content or not _source_event_clause(
                         clause, role="user", unit=contract.requested_unit, question=question):
@@ -1933,8 +1944,13 @@ def _finite_enumeration(
                 session_date, source = _source_session_date(engine, row)
                 occurrence = resolve_occurrence_time(clause, observed_at=row.get("observed_at"),
                                                      session_date=session_date)
-                day, _ = _candidate_event_day({"occurrence_time": occurrence, "session_date": session_date,
-                                               "session_date_source": source})
+                event = {"quote": clause, "occurrence_time": occurrence, "session_date": session_date,
+                         "session_date_source": source}
+                if row["store_id"] in carried:
+                    event["time_uncertain"] = "carried"
+                    if not _carried_known_day(event):
+                        return None, [], certificate, "uncertain_source_observation_time"
+                day, _ = _candidate_event_day(event)
                 if day is None or contract.temporal_window.start <= day < contract.temporal_window.end:
                     certificate["truncated"] = True
                     return None, [], certificate, "finite_scan_truncated"

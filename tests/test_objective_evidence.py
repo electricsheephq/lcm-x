@@ -101,7 +101,7 @@ def test_expand_does_not_call_the_task_our_summary(tmp_path):
         assert "exact_ref" not in result
 
 
-@pytest.mark.parametrize("quoted_kind", ["changed", "foreign", "behind-head"])
+@pytest.mark.parametrize("quoted_kind", ["changed", "foreign", "behind-head", "our-multipart"])
 def test_a_quoted_header_in_the_task_does_not_hide_our_summary(tmp_path, quoted_kind):
     from tests.test_issue_1286_joined_summary import TASK
     from tests.test_old_chat_opens_fast import head, marked
@@ -111,6 +111,8 @@ def test_a_quoted_header_in_the_task_does_not_hide_our_summary(tmp_path, quoted_
         ours = head(engine, [old], CHALLENGE)
         quoted = (head(engine, [old], "another", session="elsewhere") if quoted_kind == "foreign"
                   else ours.replace("2023", "2024"))
+        if quoted_kind == "our-multipart":
+            quoted = head(engine, [old], "one") + "\n\n---\n\n" + head(engine, [old], "two") + "\n\nExplain these."
         text = f"{TASK}\nfirst\n\n---\n\n{quoted}\n\n---\n\n{ours}\n\n{LAUNCH}"
         if quoted_kind == "behind-head":
             text = head(engine, [old], "earlier") + "\n\n" + text

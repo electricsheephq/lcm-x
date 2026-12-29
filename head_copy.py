@@ -248,13 +248,14 @@ def text_behind_head(conn, row, *, evidence=False) -> str | None:
         from .reconcile import _PRESERVED_OBJECTIVE_CONTEXT_PREFIX
 
         if content.startswith(_PRESERVED_OBJECTIVE_CONTEXT_PREFIX + "\n"):
-            at = content.find("\n\n---\n\n")
+            # The task can quote a whole verified block. Look for the last verified end first.
+            at = content.rfind("\n\n---\n\n")
             while at >= 0:
                 if _LCM_SUMMARY_PART_HEADER_RE.match(content, at + 7):
                     rest = text_behind_head(conn, {**row, "content": content[at + 7:]}, evidence=True)
                     if rest is not None:
                         return rest
-                at = content.find("\n\n---\n\n", at + 7)
+                at = content.rfind("\n\n---\n\n", 0, at)
     parts = known_head_copy_parts(conn, row, find_original=False, evidence=evidence)
     if parts is None:
         return None

@@ -1,6 +1,7 @@
 - Fix: When a picture preview cuts out the middle of a caption, `lcm_compile_evidence` checks the saved text or
-  the picture file. It withholds the count if it cannot check the caption or the preview missed a relevant event.
-  An unrelated caption or an event outside the requested period no longer costs you the count.
+  reads up to 1 MiB from each of eight picture files. It withholds the count if it finds a missing event that
+  could fall in the requested period. An unreadable caption no longer costs you the count, but an event hidden
+  in the unread part can still go uncounted.
 - Fix: A repeated request could put a copy of the request before a summary. The evidence and calculation tools now
   recognise the summary even after a quoted header and still use the person's message after it. Opening the
   session or message keeps the task visible.

@@ -89,20 +89,61 @@ def test_a_saved_caption_only_vetoes_missing_events_in_the_window(tmp_path, fron
         assert result["finite_coverage"] and result["computation"]["result_value"] == count
 
 
-@pytest.mark.parametrize("limit", ["foreign", "ninth", "oversize"])
-def test_a_caption_must_be_read_in_full_in_its_own_session(tmp_path, limit):
+@pytest.mark.parametrize("limit", ["foreign", "ninth", "oversize", "missing", "damaged"])
+def test_an_unreadable_caption_keeps_the_preview_count(tmp_path, limit):
+    from hermes_lcm.externalize import extract_externalized_ref
+
     with opened(tmp_path) as engine:
         ask = SimpleNamespace(engine=engine)
         picture = {"role": "user", "content": asked("blue sky " * 50, 1), "timestamp": 1_700_000_000.0}
         engine.ingest([deepcopy(picture), dict(BALI)])
         stub, _ = engine._store.get_session_messages("S")
         assert compile_auto(ask, [], VACATIONS)["finite_coverage"]
-        if limit == "oversize":
+        if limit in {"missing", "damaged"}:
+            engine._config.large_output_externalization_path = str(tmp_path)
+            if limit == "damaged":
+                (tmp_path / extract_externalized_ref(stub["content"])).write_text('{"content":')
+        elif limit == "oversize":
             parts = asked("blue sky " * 50, 2)
             parts[1]["image_url"]["url"] += "2" * (1 << 20)
-            engine.ingest([picture, dict(BALI), dict(picture, content=parts, timestamp=1_700_001_900.0)])
+            engine.ingest([picture, dict(BALI), dict(picture, content=parts[::-1], timestamp=1_700_001_900.0)])
         else:
             for _ in range(8 if limit == "ninth" else 1):
                 engine._store.append("S" if limit == "ninth" else "B", dict(picture, content=stub["content"]))
+        # A read limit alone says nothing about a missing event. Keep the count main could give.
         result = compile_auto(ask, [], VACATIONS)
-        assert not result["finite_coverage"] and result["reason_code"] == "finite_scan_truncated"
+        assert result["finite_coverage"] and result["computation"]["result_value"] == 1
+
+
+@pytest.mark.parametrize("event", ["A sunset.", "I took a vacation to Oslo on 2023-09-03."])
+def test_a_complete_text_part_before_a_large_image_can_veto_the_count(tmp_path, event):
+    pad = "blue sky " * 50
+    parts = asked(pad + event + " " + pad, 1)
+    parts.insert(0, {"type": "text", "text": "My album."})
+    parts[-1]["image_url"]["url"] += "1" * (1 << 20)
+    with opened(tmp_path) as engine:
+        engine.ingest([dict(BALI, content=parts), dict(BALI)])
+        stub, _ = engine._store.get_session_messages("S")
+        assert event not in stub["content"] and not engine._host_rewrite_override_content(stub)
+        result = compile_auto(SimpleNamespace(engine=engine), [], VACATIONS)
+        if "Oslo" in event:
+            assert result["reason_code"] == "finite_scan_truncated" and result["computation"] is None
+        else:
+            assert result["finite_coverage"] and result["computation"]["result_value"] == 1
+
+
+@pytest.mark.parametrize("when", ["yesterday", "on 2022-09-03"])
+def test_a_carried_time_cannot_put_a_hidden_vacation_outside_the_year(tmp_path, when):
+    pad = "blue sky " * 50
+    stamp = 1_660_000_000.0  # In 2022, but carried over from another row.
+    with opened(tmp_path) as engine:
+        parts = asked(pad + f"I took a vacation to Oslo {when}. " + pad, 1)
+        engine.ingest([dict(BALI, content=parts, timestamp=stamp), dict(BALI)])
+        stub, _ = engine._store.get_session_messages("S")
+        assert "Oslo" not in stub["content"]
+        engine._store.add_message_relations([[(stub["store_id"], "carried_stamp", None, 0, stamp)]])
+        result = compile_auto(SimpleNamespace(engine=engine), [], VACATIONS)
+        if when == "yesterday":
+            assert result["reason_code"] == "uncertain_source_observation_time" and result["computation"] is None
+        else:
+            assert result["finite_coverage"] and result["computation"]["result_value"] == 1
