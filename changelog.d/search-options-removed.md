@@ -2,8 +2,9 @@
   questions). It was off by default and no test showed that it helps. `lcm_load_session` with `after_store_id` reads
   what came after a message.
 - Removed: `LCM_EMBEDDING_BINARY_PRESCREEN` (sign bits beside full-size vectors, for a faster but approximate search
-  by meaning). An index that was built with it stays in use and nothing is embedded again; before going back to
-  v0.35.0 or older, set it again. For a small, fast index there is `LCM_EMBEDDING_STORAGE_DTYPE=int8`.
+  by meaning). An index that was built with it stays in use and nothing is embedded again, unless there is an older
+  index of the same model without it and you change the model and come back. Before going back to v0.35.0 or older, set
+  it again. For a small, fast index there is `LCM_EMBEDDING_STORAGE_DTYPE=int8`.
 - Removed: `LCM_RECALL_HIDE_COPIES` (grouping of marked copies in `lcm_recall`). It gave no better answers, and a
   page could lose a message and take up to a second longer. Copies of one message with the same host time are still
   shown as one hit.
