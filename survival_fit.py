@@ -1174,6 +1174,8 @@ class SurvivalFitMixin:
         if after > budget:  # still the best list available: returned, but never reported as within budget
             logger.warning("LCM survival fit could not reach budget (after=%d, budget=%d, reason=%s)", after, budget, reason)
         self._survival_record(reason, count, ids, before, after, budget, projected, notice, warn_user=not exit_fit, **evidence)
+        if ids and not projected and getattr(getattr(self, "_config", None), "background_leaf_prep_enabled", False):
+            self._prep_cut = self._emission_binding(), ids[-1]
         formed = getattr(self, "_survival_cut_carrier", None)
         if formed is not None:  # #1000: the re-formed carrier is LCM's emission, as assembly registers its own;
             merged, span, store_id = formed  # the proof finalizes it apart from the pending candidates (output order)
