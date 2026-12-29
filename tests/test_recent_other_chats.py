@@ -1089,6 +1089,9 @@ def _branch_cases():
     return {
         **cases, "plain": (head + tail, head + tail + new),
         "a new message with a copied one's time": (head + tail, head + tail + [person(300, "heron pump"), answer(401, "noted")]),
+        "a copied time, and an old answer's words again": (head + tail, head + tail + [person(300, "heron pump"), answer(401, "head answer"), answer(402, "noted")]),
+        "no times at all, as before August 2026": ([person(None, "head question"), answer(None, ""), answer(None, "head answer")], [
+            person(None, "head question"), answer(None, ""), answer(None, "head answer"), person(None, "heron pump"), answer(None, ""), answer(None, "noted")]),
         "the same report to both later": (head + tail + report, head + tail + new + report),
         "a new message joined to an unanswered one": (head + [person(60, "a bird")], head + [person(60, "a bird\n\nheron pump"), answer(401, "noted")]),
         "a summary in front": (head + tail, [person(2, "[CONTEXT COMPACTION] Summary: the head")] + tail + new),
@@ -1118,11 +1121,14 @@ def test_a_branch_brings_what_is_new_and_no_copy(chats, case):
     chats.start(**WINDOW)
     answer = chats.ask()
     text, words = json.dumps(answer), ("head question", "head answer", "a bird", "tail question", "tail answer", "heron pump", "noted")
-    twice = {"a bird"} if case == "a new message joined to an unanswered one" else set()  # It stands in the joined message, too.
+    twice = {"a new message joined to an unanswered one": {"a bird"},  # It stands in the joined message, too.
+             "a copied time, and an old answer's words again": {"head answer"}}.get(case, set())
     assert {word: text.count(word) for word in words} == {
         word: (word in twice) + any(word in str(row[2]) for row in first + branch) for word in words}
-    if case != "the same report to both later":  # It isn't a copy, so it counts in both.
-        assert sorted(chat["messages"] for chat in answer["other_chats"]) == sorted((2, len(first)))
+    if case == "the same report to both later":  # It isn't a copy, so it stands in both.
+        assert text.count("nightly report") == 2
+    else:
+        assert sorted(chat["messages"] for chat in answer["other_chats"]) == sorted((3 if "again" in case or "August" in case else 2, len(first)))
 
 
 def test_the_switch_brings_back_the_answer_and_the_cost_of_before(tmp_path, monkeypatch):

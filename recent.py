@@ -2319,7 +2319,7 @@ def _first_own_message(conn, engine, session, parent):
     one without an answer, under its time."""
     said = "SELECT store_id, role, observed_at, content FROM messages WHERE session_id = ? AND role IN ('user', 'assistant') ORDER BY store_id"
     held = {tuple(row[1:]) for part in _snapshot_raw_sessions(conn, [parent], engine)[0] for row in conn.rows(said, (part,))}
-    times, answers = {at for role, at, _ in held if role == "user"}, {text for role, _, text in held if role == "assistant"}
+    times, answers = {at for role, at, _ in held if role == "user" and at is not None}, {text for role, _, text in held if role == "assistant"}
     rows = [(row[0], tuple(row[1:])) for row in conn.rows(said, (session,))]
     sure = [(store_id, message[0]) for store_id, message in rows
             if (message in held if message[1] is not None else message[0] == "assistant" and message[2] in answers)]
