@@ -1028,6 +1028,12 @@ def observe(case: Scenario, root: Path) -> Trace:
         # The goldens are traces of a host without message uids; a uid-capable host (agent.message_metadata)
         # adds _absorbed_message_uids to merged rows (#2027 item 45). Pin the probe so every host replays them.
         patch.setattr(host_uid_emit, "_host_uid_capability", False)
+        # Keep the missing-host branches in the recording, including when replayed outside pytest.
+        if case.shape == "child":
+            patch.setitem(sys.modules, "agent.context_compressor", None)
+        if case.name in {"optional-extraction-host-unavailable", "selection-unattributed"}:
+            patch.setitem(sys.modules, "agent.auxiliary_client", None)
+            patch.delattr(sys.modules["agent"], "auxiliary_client", raising=False)
         patch.setenv("HERMES_HOME", str(root / "home"))
         if case.setup == "no-identity":
             patch.setenv("LCM_IDENTITY_ANCHOR", "false")

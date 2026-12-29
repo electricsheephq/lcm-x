@@ -119,6 +119,8 @@ def fake_host(monkeypatch, tmp_path):
     conn.execute("CREATE TABLE messages(id INTEGER PRIMARY KEY,session_id TEXT,role TEXT,message_uid TEXT,active INT,content TEXT)")
     conn.execute("INSERT INTO messages VALUES(7,'S0','user','fixture-uid',1,'sanitized payload')")
     conn.commit()
+    # This host resolves in agent. The store-path cases below install their own newer resolver.
+    monkeypatch.setitem(sys.modules, "persistence.sqlite.conversation._store.transcript_repair", None)
     repair = types.ModuleType("agent.transcript_repair")
     repair.message_uid_or_none = lambda m: m.get("message_uid")
     repair.transcript_row_snapshot = lambda r: hashlib.sha256(r["content"].encode()).hexdigest()

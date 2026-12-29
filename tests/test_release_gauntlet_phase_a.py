@@ -331,6 +331,7 @@ def test_home_resolver_outside_out_blocks_before_engine_construction(tmp_path):
         "from types import ModuleType\n"
         "host = ModuleType('hermes_constants')\n"
         f"host.get_hermes_home = lambda: Path({str(outside)!r})\n"
+        "host.get_default_hermes_root = host.get_hermes_home\n"
         "sys.modules['hermes_constants'] = host\n"
         "def forbidden_engine(*args, **kwargs):\n"
         "    raise AssertionError('engine must not be constructed')\n"
