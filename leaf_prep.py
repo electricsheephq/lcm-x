@@ -1806,12 +1806,12 @@ class _LeafPrep:
             if not self._cache_leaf(job, leaf):
                 return
             self.save_changed()
-            if leaf.covered_end == resume:
-                return  # The following pieces are already prepared. Promotion still validates each of them.
             if late:
                 return  # this job's picture of the chat is old; the next turn's job goes on behind the leaf
             if position < hidden and (leaf.covered_end > job.hidden_end or not job.publisher(leaf, covered_rows)):
                 return
+            if leaf.covered_end == resume:
+                return  # Publish a hidden gap before stopping at the pieces already prepared.
             for message in result.chunk:
                 saved_tools.pop(id(message), None)
             chain.append(leaf)

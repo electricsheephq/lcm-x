@@ -286,3 +286,45 @@ def test_refused_piece_rejoins_the_ready_chain_after_one_ordinary_call(
         assert not provider.calls
     finally:
         engine.shutdown()
+
+
+@pytest.mark.parametrize("system", [True, False])
+@pytest.mark.parametrize("late", [False, True], ids=["current", "late"])
+def test_hidden_gap_publishes_in_the_job_that_closes_it_only_if_current(
+        tmp_path, monkeypatch, provider, _isolated, system, late):
+    engine = _engine(tmp_path, window=200_000, **PREP, leaf_chunk_tokens=40_000, depth_target_ratio=.60)
+    try:
+        history = _view(110)[0 if system else 1:]
+        _turn_end(engine, history)
+        key = str(engine._store.db_path), "conv"
+        frontier = _frontier(engine)
+        first, *saved = leaf_prep.ready_chain(*key, frontier)
+        assert saved and first.covered_end == saved[0].start_frontier
+        _isolated.reject(*key, [first], "host_unit_split")
+        # A survival cut hid the entire gap. Even a late answer may still fit in the cache.
+        engine._prep_cut = engine._emission_binding(), first.covered_end
+        engine._store_complete_copy_exclusion_proofs = {}
+        publish = leaf_prep._cut_publisher
+        published = []
+
+        def observe(*args):
+            commit = publish(*args)
+
+            def record(leaf, rows):
+                published.append(leaf.covered_store_ids)
+                return commit(leaf, rows)
+
+            return record
+
+        monkeypatch.setattr(leaf_prep, "_cut_publisher", observe)
+        provider.calls.clear()
+        if late:
+            monkeypatch.setattr(_isolated, "_current", lambda *_: not provider.calls)
+        engine._prepare_leaves_after_turn(history[int(system) + len(first.covered_store_ids):])
+        assert _isolated.wait_idle(60)
+        assert provider.calls == ["lcm-leaf-prep"]
+        assert published == ([] if late else [first.covered_store_ids])
+        assert _frontier(engine) == (frontier if late else first.covered_end)
+        assert leaf_prep.ready_chain(*key, _frontier(engine)) == ([first] if late else []) + saved
+    finally:
+        engine.shutdown()
