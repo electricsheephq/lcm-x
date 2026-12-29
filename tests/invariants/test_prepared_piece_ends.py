@@ -1,6 +1,5 @@
 """Prepared pieces across a host join, a delayed result and a size refusal (#3405)."""
 
-import json
 import random
 from collections import Counter
 from functools import lru_cache
@@ -230,13 +229,12 @@ def _grow(engine, view, turns):
 
 # Keep the eight chats that exposed the old assertions, plus a 20k chat for all three sizes.
 # Five passes each on main 4a92bcd0bb93da98fdb32c5c0412fbb45fe24dae, same draw and host count.
-CHATS = (28, 31, 3, 14, 15, 24, 32, 39, 0)
-MAIN_REFUSED = 410
-MAIN_WAITING = 434
+# Summaries refused and calls while waiting, here: 110 and 136 together, on that main 410 and 434.
+CHATS = {28: (10, 10), 31: (29, 58), 3: (24, 23), 14: (10, 12), 15: (15, 9), 24: (0, 0), 32: (13, 12), 39: (9, 12), 0: (0, 0)}
 
 
 @pytest.mark.parametrize("chat", CHATS)
-def test_five_compactions_keep_every_row(prepare, provider, chat, monkeypatch, tmp_path, tmp_path_factory, request):
+def test_five_compactions_keep_every_row(prepare, provider, chat, monkeypatch):
     monkeypatch.setattr(tokens, "count_tokens", lru_cache(maxsize=2048)(tokens.count_tokens))
     chunk = random.Random(chat).choice([8_000, 20_000, 24_000])
     engine = prepare(chat, chunk, summary_prefix_target_tokens=200_000)
@@ -261,20 +259,9 @@ def test_five_compactions_keep_every_row(prepare, provider, chat, monkeypatch, t
             assert any(176 in source for source in _leaf_sources(engine))
         engine.note_turn_complete()
 
-    # A different end can move a refusal to another pass. Publish each pair atomically so
-    # the last chat to finish checks the whole draw, even across pytest-xdist workers.
-    root = tmp_path_factory.getbasetemp()
-    if hasattr(request.config, "workerinput"):
-        root = root.parent
-    files = {i: root / f"prepared-{i}.json" for i in CHATS}
-    counts = tmp_path / "counts.json"
-    counts.write_text(json.dumps([refused, provider.on("MainThread")]))
-    counts.rename(files[chat])
-    if all(path.exists() for path in files.values()):
-        refusals, waiting = zip(*(json.loads(path.read_text()) for path in files.values()))
-        print("refused", sum(refusals), "waiting", sum(waiting))
-        assert 2 * sum(refusals) <= MAIN_REFUSED
-        assert 2 * sum(waiting) <= MAIN_WAITING
+    # Each chat has its own bound, so that it holds on every shard of the CI.
+    most_refused, most_waiting = CHATS[chat]
+    assert refused <= most_refused and provider.on("MainThread") <= most_waiting
 
 
 @pytest.mark.parametrize(("chunk", "window", "size"), [
@@ -299,7 +286,7 @@ def test_a_good_end_under_half_a_chunk_beats_a_later_split(prepare):
     assert first.covered_store_ids == (1, 2) and following.covered_store_ids == (3, 4, 5)
 
 
-@pytest.mark.parametrize("failure", ["size", "timeout", "empty", "slow", "unknown", "file"])
+@pytest.mark.parametrize("failure", ["size", "timeout", "empty", "slow", "unknown", "file", "unusable"])
 def test_a_failed_or_too_slow_extension_goes_back_to_the_original_end(prepare, provider, monkeypatch, failure):
     from hermes_lcm import engine as summary
 
@@ -325,6 +312,15 @@ def test_a_failed_or_too_slow_extension_goes_back_to_the_original_end(prepare, p
 
     if failure == "file":
         monkeypatch.setattr(summary, "load_externalized_payload", load)
+    serialize = summary._serialize_leaf_input
+
+    def unusable(batch, **kwargs):
+        if any("pair-7" in str(row.get("content")) for row in batch):
+            raise summary.LeafPrepUnavailable("a result of the longer piece is not on disk")
+        return serialize(batch, **kwargs)
+
+    if failure == "unusable":
+        monkeypatch.setattr(summary, "_serialize_leaf_input", unusable)
 
     def answer(prompt):
         prompts.append(prompt)

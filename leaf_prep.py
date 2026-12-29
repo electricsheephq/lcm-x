@@ -1631,6 +1631,8 @@ class _LeafPrep:
                            if rescue_cost is not None and position + 1 < end else {}),
                     )
             except LeafPrepUnavailable:
+                if extended_budget is not None:
+                    continue  # the longer piece holds something unusable: the ordinary one at once
                 return
             except Exception:
                 self._count("failed")
