@@ -894,6 +894,8 @@ class _LeafPrep:
                            for key in self._changed]
                 self._changed.clear()
             for key, leaves, merges in changed:
+                # A leaf that closes a gap was prepared last. Restore walks from the frontier.
+                leaves.sort(key=lambda leaf: leaf.start_frontier)
                 newer = key in self._unsaved and prep_file.written_at(*key) != self._unsaved[key]  # by another process
                 saved = newer or prep_file.save(*key, leaves, merges, quiet=bool(self._unsaved))  # one warning for all in a row
                 with self._condition:  # it stays in the memory and is saved again, unless its engine has ended meanwhile

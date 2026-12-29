@@ -154,6 +154,7 @@ def test_free_cuts_suffice_after_one_promotion(tmp_path, monkeypatch, clock, pro
 
         monkeypatch.setattr(engine, "_prepared_chunk_consumption", consumption)
         result = _compress(engine, view)
+        assert count_messages_tokens(result) < engine.threshold_tokens
         assert bool(rejected) == refuse
         assert events == ["promote"]
         assert _sweep(engine)["prepared_stop_line_tokens"] == engine.threshold_tokens
@@ -225,22 +226,26 @@ def test_refused_larger_try_cuts_and_clips_at_the_ordinary_limit(make_engine, cl
 
 
 @pytest.mark.parametrize("system", [True, False])
-def test_refused_piece_rejoins_the_ready_chain_after_one_ordinary_call(tmp_path, monkeypatch, clock, provider, system):
-    engine = _engine(tmp_path, window=800_000, **PREP, depth_target_ratio=.60, leaf_chunk_tokens=40_000,
-                     proactive_recall_enabled=False, background_leaf_prep_max_calls=6)
+# After one promotion the pass must go on. After three it could already stop.
+@pytest.mark.parametrize(("index", "restart"), [(1, False), (3, False), (3, True)])
+def test_refused_piece_rejoins_the_ready_chain_after_one_ordinary_call(
+        tmp_path, monkeypatch, clock, provider, system, index, restart):
+    settings = dict(window=800_000, **PREP, depth_target_ratio=.60, leaf_chunk_tokens=40_000,
+                    proactive_recall_enabled=False, background_leaf_prep_max_calls=6)
+    engine = _engine(tmp_path, **settings)
     try:
         view = _view(395)[0 if system else 1:]
         _turn_end(engine, view, tokens_now=710_000)
         chain = leaf_prep.ready_chain(engine._store.db_path, "conv", _frontier(engine))
-        end = chain[3].covered_end
+        end = chain[index].covered_end
         before = _stored_row_hashes(engine)
-        # The host dropped a turn inside the fourth piece. The visible rows alone no longer pay for its end.
-        start = list(before).index(chain[3].covered_store_ids[0])
+        # The host dropped a turn inside the refused piece. The visible rows alone no longer pay for its end.
+        start = list(before).index(chain[index].covered_store_ids[0])
         shown = view[:start + 2] + view[start + 4:]
         match = engine._prepared_chunk_consumption
 
         def consumption(*args, **kwargs):
-            if kwargs["prepared_end"] == end and _frontier(engine) == chain[3].start_frontier:
+            if kwargs["prepared_end"] == end and _frontier(engine) == chain[index].start_frontier:
                 return [], []
             return match(*args, **kwargs)
 
@@ -250,7 +255,7 @@ def test_refused_piece_rejoins_the_ready_chain_after_one_ordinary_call(tmp_path,
         result = _compress(engine, shown)
         assert result and result[-2:] == view[-2:]
         assert len(provider.calls) == 1
-        assert _leaves(engine)[-1].source_ids[0] == chain[3].covered_store_ids[0]
+        assert _leaves(engine)[-1].source_ids[0] == chain[index].covered_store_ids[0]
         _check(engine, before, view, result)
         frontier = _frontier(engine)
         assert 23_000 < count_messages_tokens(view[start:list(before).index(frontier) + 1]) <= 24_000
@@ -267,12 +272,17 @@ def test_refused_piece_rejoins_the_ready_chain_after_one_ordinary_call(tmp_path,
         ready = leaf_prep.ready_chain(engine._store.db_path, "conv", frontier)
         assert len(provider.calls) == 1
         assert ready[0].start_frontier == frontier and ready[0].covered_end == end
-        assert ready[1:] == chain[4:] and ready[1] is chain[4]
+        assert ready[1:] == chain[index + 1:] and ready[1] is chain[index + 1]
         provider.calls.clear()
+        if restart:
+            engine.shutdown()
+            monkeypatch.setattr(leaf_prep, "_LEAF_PREP", leaf_prep._LeafPrep())
+            engine = _engine(tmp_path, **settings)
+            assert leaf_prep.ready_chain(engine._store.db_path, "conv", frontier) == ready
         before = _stored_row_hashes(engine)
         second = _compress(engine, refill)
         _check(engine, before, view + extra, second)
-        assert _frontier(engine) >= chain[4].covered_end
+        assert _frontier(engine) >= chain[index + 1].covered_end
         assert not provider.calls
     finally:
         engine.shutdown()

@@ -314,7 +314,7 @@ class _CompressionState:
 
     level3_leaves: int = 0
     promoted_leaves: int = 0
-    refused_piece_end: int | None = None  # the pass makes one leaf here, although it could stop
+    refused_piece_end: int | None = None  # the pass makes one leaf here, even if it could stop
     slow_leaf: float = 0.0  # #3450: the usual time of one call, when two do not fit into this pass
     merge_waits: bool = False  # #3450: the merge left this pass to a leaf
     slow_merge_asked: bool = False  # #3450: a merge used time of this pass
@@ -7040,9 +7040,13 @@ class CompactionMixin:
                     restore_first_promotion()
                 if leaf_passes >= max_leaf_passes:
                     break
-            if promotion_frontier is None and self._prepared_work_is_enough(state):
-                state.refused_piece_end = self._refused_piece_ahead(state)
-                if state.refused_piece_end is None:
+            if promotion_frontier is None:
+                enough = self._prepared_work_is_enough(state)
+                # Above low water the retry must also skip the gap, or matching prunes the kept suffix.
+                if enough or (state.prepared_depth_only and state.promoted_leaves
+                              and self._config.leaf_chunk_tokens > _FREE_EXIT_CHUNK_TOKENS):
+                    state.refused_piece_end = self._refused_piece_ahead(state)
+                if enough and state.refused_piece_end is None:
                     sweep_stop_reason = "prepared_leaves_promoted"
                     break
             try:
