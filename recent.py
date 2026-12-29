@@ -2084,6 +2084,8 @@ def _fit_recent(result, sections, now, limit, legacy_sections, scope, legacy_byt
 # A chat at the computer also gets the other chats held there (#3280): find them, add them to the answer.
 _LOCAL_PLATFORMS = frozenset({"cli", "desktop", "tui", "acp", "local", "gui"})
 _HELPER_PLATFORMS = frozenset({"cron", "subagent", "curator", "batch", "webhook", "msgraph_webhook"})
+# Where Hermes' "dm" key is one person's. Slack's stands for group messages, too, Matrix' for rooms without a name.
+_ONE_PERSON_DMS = frozenset({"telegram", "discord", "whatsapp", "whatsapp_cloud", "signal", "sms", "bluebubbles", "mattermost"})
 _HELPER_IDS = ("cron_", "bg_", "preview_", "lcm-sidecar:")
 _NAMED_CHATS, _TEXT_CHATS, _TEXT_MESSAGES, _MESSAGE_CHARS, _SHORTEST_TEXT = 10, 24, 400, 1200, 80
 _NOTE_ROOM, _CHAT_ROOM, _LEAST_ROOM = 800, 800, 2000  # Characters.
@@ -2174,9 +2176,10 @@ def _said_here(conn, engine):
                 "SELECT (SELECT json_extract(value, '$') FROM metadata WHERE key = ?), EXISTS (SELECT 1 FROM metadata WHERE key IN (?, ?)), "
                 "(SELECT count(*) FROM messages WHERE session_id = ?) > (SELECT count(*) FROM messages WHERE conversation_id = ? AND session_id = ?)",
                 (session_began_key(session), reowned_session_rows_key(session), session_route_names_key(session), session, key, session)).fetchone()
-            # Older than the notes: it, or one that it goes on from by a compaction, was stored before the first of them. A client of
-            # the API server often gets no note at all, and nobody else reads its answers.
-            old = old and began is None and (app == "api_server" or conn.execute(
+            # Older than the notes: it, or one that it goes on from by a compaction, was stored before the first of them. That counts
+            # in one person's direct chat only: where others can read along, a note has to say it. A client of the API server often
+            # gets no note at all, and nobody else reads its answers.
+            old = old and began is None and (app == "api_server" or app in _ONE_PERSON_DMS and key.split(":")[2:4] == [app, "dm"] and conn.execute(
                 "SELECT 1 FROM json_each(?) CROSS JOIN messages ON session_id = json_each.value WHERE ifnull(ingested_at, timestamp) < "
                 "(SELECT json_extract(value, '$') FROM metadata WHERE key = ?) LIMIT 1",
                 (json.dumps(_snapshot_raw_sessions(conn, [session], engine)[0]), SESSION_BEGAN_SINCE_KEY)).fetchone())
