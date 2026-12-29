@@ -16,6 +16,12 @@ PERIOD = "date:2026-07-15"
 READ_MESSAGES = recent._recent_read_messages
 
 
+@pytest.fixture(autouse=True)
+def _no_hurry(monkeypatch):
+    """On a slow machine the half second ends an answer early. Tests about time set the clock themselves."""
+    monkeypatch.setattr(recent, "monotonic", lambda: 0.0)
+
+
 @pytest.fixture
 def reader(handles_only_reader, monkeypatch):  # noqa: F811
     monkeypatch.setattr(recent, "_recent_read_messages", READ_MESSAGES)

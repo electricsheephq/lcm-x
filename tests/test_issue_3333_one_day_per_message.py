@@ -21,6 +21,12 @@ WEDNESDAY, THURSDAY = MONDAY + timedelta(days=2), MONDAY + timedelta(days=3)
 NINE = timedelta(hours=9)
 
 
+@pytest.fixture(autouse=True)
+def _no_hurry(monkeypatch):
+    """On a slow machine the half second ends an answer early. Tests about time set the clock themselves."""
+    monkeypatch.setattr(recent, "monotonic", lambda: 0.0)
+
+
 def label(day):
     return f"date:{day.date()}"
 
