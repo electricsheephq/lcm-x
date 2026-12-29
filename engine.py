@@ -6908,9 +6908,15 @@ class LCMEngine(
                 pass
 
     def on_session_end(self, session_id: str, messages: List[Dict[str, Any]]) -> None:
+        proof = None
         try:
             if self._config.background_leaf_prep_enabled:
-                leaf_prep._LEAF_PREP.mark_turn(session_id)
+                # A host may end the old list to commit a compaction mid-turn. Don't wake the worker
+                # before the session-end classifier has matched that list (#3185).
+                proof = self._compress_commit_proof or getattr(self, "_replaced_list_proof", None)
+                if not proof or proof.get("session_id") != session_id or proof.get("end_consumed"):
+                    proof = None
+                    leaf_prep._LEAF_PREP.mark_turn(session_id)
             started = time.perf_counter()
             sender_capture.retire(self)
             admission_started = time.perf_counter()
@@ -6932,6 +6938,10 @@ class LCMEngine(
                             self._session_end_flush_active = False
         except _UnloadedDatabaseMissingError:
             logger.debug("LCM on_session_end skipped: database removed after unload")
+        finally:
+            # Only a newly consumed proof leaves the mark for the turn's own completion hook.
+            if proof and not proof.get("end_consumed"):
+                leaf_prep._LEAF_PREP.mark_turn(session_id)
 
     def _on_session_end_unlocked(
         self,
