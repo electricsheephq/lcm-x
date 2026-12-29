@@ -2175,9 +2175,9 @@ def _said_here(conn, engine):
                 "(SELECT count(*) FROM messages WHERE session_id = ?) > (SELECT count(*) FROM messages WHERE conversation_id = ? AND session_id = ?)",
                 (session_began_key(session), reowned_session_rows_key(session), session_route_names_key(session), session, key, session)).fetchone()
             # Older than the notes: it, or one that it goes on from by a compaction, was stored before the first of them. That counts
-            # in a direct chat only: where others read along, a note has to say it. A client of the API server often gets no note at
-            # all, and nobody else reads its answers.
-            old = old and began is None and (app == "api_server" or key.split(":")[3:4] == ["dm"] and conn.execute(
+            # in a messenger's direct chat only: where others read along (a hosted room has a local key), a note has to say it. A
+            # client of the API server often gets no note at all, and nobody else reads its answers.
+            old = old and began is None and (app == "api_server" or key.split(":")[2:4] == [app, "dm"] and conn.execute(
                 "SELECT 1 FROM json_each(?) CROSS JOIN messages ON session_id = json_each.value WHERE ifnull(ingested_at, timestamp) < "
                 "(SELECT json_extract(value, '$') FROM metadata WHERE key = ?) LIMIT 1",
                 (json.dumps(_snapshot_raw_sessions(conn, [session], engine)[0]), SESSION_BEGAN_SINCE_KEY)).fetchone())

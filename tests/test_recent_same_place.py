@@ -730,7 +730,8 @@ def test_a_session_of_two_conversations_is_shown_in_neither(tmp_path, way):
 
 @pytest.mark.parametrize("event_time_dates", [True, False])
 @pytest.mark.parametrize("place", [DIRECT, HERE, *(_place(app, kind) for app, kind in (
-    ("discord", "channel"), ("discord", "thread"), ("slack", "group"), ("matrix", "group")))], ids=lambda place: ":".join(place["key"].split(":")[2:4]))
+    ("discord", "channel"), ("discord", "thread"), ("slack", "group"), ("matrix", "group"))),
+    dict(key="agent:main:local:dm:room", platform="bot_room")], ids=lambda place: ":".join(place["key"].split(":")[2:4]))
 def test_sessions_from_before_the_notes_are_left_out_except_the_last_one_of_a_direct_chat(tmp_path, place, event_time_dates):
     """Where others read along, only a note says that all of a session was said there."""
     direct = place is DIRECT

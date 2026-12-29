@@ -1013,13 +1013,14 @@ Outside the computer a session counts only if all of this is certain:
 - Every message LCM-X stored of it was said in this conversation.
 - LCM-X has no record that messages in it were taken over from another conversation.
 
-Sessions from before this version have no such note. They are left out, except the last finished session of a direct chat.
+Sessions from before this version have no such note. They are left out, except the last finished session of a direct chat or of
+a client of the API server.
 
 The summaries of a day count only if that holds for all messages behind them; otherwise the day's own messages stand there,
 and there is no `load_rest`, which would open what is left out. There is none either if not everything of the period was
 looked at: more than 400 messages without a summary, or the time was over. What is not certain is left out, and the note says so. This
-also goes for the last finished session of the running chat: after `/handoff` and `/new`, what was said at the computer is not
-shown. In the running chat itself nothing changes. Ready day texts of other sessions are used only at the computer. The note ends with one fixed sentence on what the
+also goes for the last finished session of the running chat. In the running session itself nothing changes. Ready day texts of
+other sessions are used only at the computer. The note ends with one fixed sentence on what the
 answer covers (only an answer that is full to the last characters lacks it) and gives no hint of any other chat, so a day in
 `empty_ranges`, and `coverage`, speak only of this conversation.
 
