@@ -758,6 +758,38 @@ def test_a_session_from_before_the_notes_that_was_moved_since_is_not_shown(tmp_p
     _after_new(chats, HERE, "oldword", "PRIVATE")
 
 
+@pytest.mark.parametrize("event_time_dates", [True, False])
+@pytest.mark.parametrize("copy", [False, True], ids=["words alone", "and a copy of their summary"])
+@pytest.mark.parametrize("period", [f"date:{(NOON - timedelta(days=3)).date()}", f"date:{(NOON - timedelta(days=2)).date()}", "7d"])
+def test_a_session_handed_over_before_the_notes_and_compacted_since_is_not_shown(tmp_path, period, copy, event_time_dates):
+    """Its newest part was said here in full. What was typed at the computer stands in the part before the compaction."""
+    chats = Chats(tmp_path, temporal_rollups_enabled=False, event_time_dates=event_time_dates)
+    chats.engine._store._ensure_identity_anchor_schema()
+    computer, day = dict(key="agent:main:local:dm:moved", platform="cli"), NOON - timedelta(days=20)
+    _begin(chats, computer, "moved")
+    chats.summary("moved", "PRIVATE summary", chats.say("moved", "PRIVATE words", "PRIVATE answer", at=day, **computer), at=day)
+    node, = chats.engine._dag.get_session_nodes("moved")
+    chats.say("moved", "PRIVATE draft", "PRIVATE reply", at=NOON - timedelta(days=3), **computer)
+    _bind(chats, "moved", **HERE)
+    if copy:
+        row, = chats.say("moved", list(summary_part_renderings(node))[0] + "\n\nplease go on", at=NOON - timedelta(days=2), **HERE)
+        with chats.engine._store.connection as conn:
+            conn.execute("INSERT INTO message_relations(store_id, kind) VALUES (?, 'generated_unproven')", (row,))
+    _hermes(chats, "moved2", parent="moved", model_config=None)
+    _bind(chats, "moved2", **HERE, boundary_reason="compression", old_session_id="moved")
+    chats.say("moved2", "now in the group", at=NOON, **HERE)
+    chats.engine.on_session_end("moved2", [])
+    _begin(chats, HERE, "current", parent="moved2", model_config='{"_reset_from":"moved2"}')
+    with chats.engine._store.connection as conn:
+        conn.execute("DELETE FROM metadata WHERE key IN ('session_began:moved', 'session_began:moved2')")
+        conn.execute("UPDATE metadata SET value = ? WHERE key = 'session_began_since'", (str(NOON.timestamp() + 3600),))
+
+    answer = chats.ask(period)
+    assert "PRIVATE" not in json.dumps(answer)
+    if period == "7d":
+        assert LEFT_OUT in answer["other_chats_note"]
+
+
 def test_a_compaction_of_a_session_from_before_the_notes_keeps_the_last_one(tmp_path):
     chats = Chats(tmp_path, temporal_rollups_enabled=False)
     _hermes(chats, "old")

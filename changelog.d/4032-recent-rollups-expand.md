@@ -4,3 +4,4 @@
 - Fix: Preserve a waiting session-origin note when another agent finishes writing an earlier note.
 - Fix: Trim a single oversized message to the day rollup request budget.
 - Fix: Shorten oversized tool names in `lcm_expand` and report `name_truncated`.
+- Fix: In a messenger, a chat handed over from the computer before the update no longer shows what was typed there, when it was compacted since.
