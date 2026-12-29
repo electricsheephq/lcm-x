@@ -2310,18 +2310,20 @@ def _made_from_here(conn, said_here, sources):
 
 
 def _first_own_message(conn, engine, session, parent):
-    """Where a branch goes on by itself: at its person's first message that the first chat lacks, behind the last sure copy.
+    """Where a branch goes on by itself: at its person's first message that is no copy of one in the first chat.
 
-    Copies come first, but not each is like its original: a picture gets another mark, a long text another file. And a new message can
-    have a copied one's time, when Hermes joined it to one without an answer. So only the same time and text together are a sure copy."""
+    The same time and text together are a sure copy. Not each copy is like its original (a picture gets another mark, a long text
+    another file), so with the time of an original it is one, too, if a sure copy follows. If none does, it is new: Hermes joins a new
+    message to one without an answer, under its time. What stands before the first copy is a compaction's summary."""
     said = "SELECT store_id, role, observed_at, content FROM messages WHERE session_id = ? AND role IN ('user', 'assistant') ORDER BY store_id"
     held = {tuple(row[1:]) for part in _snapshot_raw_sessions(conn, [parent], engine)[0] for row in conn.rows(said, (part,))}
     rows = [(row[0], tuple(row[1:])) for row in conn.rows(said, (session,))]
     last = max((store_id for store_id, message in rows if message[1] is not None and message in held), default=0)
+    times = {at for role, at, _ in held if role == "user"}
     copied = False
     for store_id, message in rows:
         if message[0] == "user":
-            if store_id > last and message not in held:
+            if message not in held and (store_id > last or copied and message[1] not in times):  # Both can get an answer later.
                 return store_id if copied else 0
             copied = True
     return float("inf") if copied else 0

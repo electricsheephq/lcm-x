@@ -1110,6 +1110,20 @@ def test_a_copy_that_reads_differently_doesnt_bring_the_old_messages_back(chats,
     assert [text.count(words) for words in ("head answer", "a bird", "tail answer", "heron pump", "noted")] == [1] * 5
 
 
+def test_an_answer_that_both_chats_get_after_the_branch_hides_no_new_message(chats):
+    """A scheduled job's result, for example, with the same time and text in both."""
+    chats.hermes(("first", None, "cli", "not json"), ("branch", "first", "cli", json.dumps({"_branched_from": "first"})))
+    chats.engine._store._ensure_identity_anchor_schema()
+    for session, new in (("first", []), ("branch", ["we decided on the heron pump", "noted"])):
+        chats.say(session, "old question", "old answer")
+        if new:
+            chats.say(session, *new, at=NOON + timedelta(minutes=5))
+        chats.say(session, "the nightly report", at=NOON + timedelta(minutes=30), roles=("assistant",))
+    chats.start()
+    text = json.dumps(chats.ask())
+    assert (text.count("old question"), text.count("heron pump"), text.count("noted")) == (1, 1, 1)
+
+
 def test_a_new_message_that_hermes_joined_to_an_unanswered_one_is_shown(chats):
     chats.hermes(("first", None, "cli", "not json"), ("branch", "first", "cli", json.dumps({"_branched_from": "first"})))
     chats.engine._store._ensure_identity_anchor_schema()
