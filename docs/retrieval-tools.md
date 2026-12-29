@@ -953,7 +953,8 @@ When chats besides the running one hold messages of the window, the answer start
 newest four sessions; `load_rest_more_sessions` counts the others). The sessions of one conversation are one chat. What
 Hermes' `/branch` copied counts once, in the first chat, on the day it was said. A day of such a chat is not in
 `empty_ranges`. `coverage` is `incomplete`, with the reason `other_chats`, while a chat stands there without content, does
-not fit or was not read, and when something was left out. If the time was over before all chats were looked at, the days without messages so far are in
+not fit or was not read. `complete` means that everything was looked at, not that all of it is shown: what a chat's text
+lacks stands beside it, as `content_truncated` and `left_out` (how many messages). If the time was over before all chats were looked at, the days without messages so far are in
 `unknown_ranges` with the reason `other_chats`.
 
 `content` holds what a chat has for the window: for each day its ready day text or its summaries, then the messages
