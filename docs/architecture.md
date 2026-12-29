@@ -58,8 +58,8 @@ claim that Hermes core has no persisted record of pre-compression history.
 
 ## Derived vectors and cloud privacy
 
-Raw messages remain source truth. Summaries, FTS indexes, embeddings, temporal
-and rollups are derived layers and must retain explicit
+Raw messages remain source truth. Summaries, FTS indexes, embeddings and temporal
+rollups are derived layers and must retain explicit
 source/provenance relationships.
 
 Known cloud embedding dispatch follows a separate provider-input privacy path (v0.23.1

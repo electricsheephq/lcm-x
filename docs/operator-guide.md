@@ -18,6 +18,15 @@ Removed in v0.36.0 (#1246) and ignored. Each non-default or invalid value logs o
   from each message, the tool `lcm_query_state` that read them, and `/lcm assertions rebuild`. `lcm_recall` and `lcm_grep`
   find the messages those facts came from. The three tables stay in the database. When a message changes
   or goes away, its stored facts are marked as no longer valid, as before; their text stays in the tables.
+- `LCM_PROACTIVE_RECALL_ENABLED`, `LCM_PROACTIVE_RECALL_MIN_SCORE`, `LCM_PROACTIVE_RECALL_BUDGET_TOKENS` and
+  `LCM_PROACTIVE_RECALL_PROVIDER`: up to three memories put into the prompt without being asked. The agent asks
+  `lcm_recall` instead. Blocks of this kind in stored messages are still recognized.
+- `LCM_ADAPTIVE_RETRIEVAL_ENABLED`: the tool `lcm_retrieve`, which chose between the other searches. The agent calls
+  `lcm_recall`, `lcm_expand` and `lcm_compile_evidence` itself. Its stored answers still count as the agent's own.
+- `LCM_QUERY_VIEWS_ENABLED`: the evidence for a question, kept in the store for seven days. `lcm_evidence_pack` and
+  `lcm_compile_evidence` read the messages each time. The five `lcm_query_*` tables stay in the database, with the
+  exact quotes in them, also when a message is deleted. Three triggers go on adding a small row for each message (ids,
+  role, source and times, no text), so that an older version finds its tables complete.
 
 ## Requirements
 
@@ -358,7 +367,7 @@ Chunk pages use the same apply command with `--corpus chunks` and
 `--confirm-raw-text`; `--corpus both --apply` likewise requires
 `--confirm-raw-text` on every apply command. Until every selected corpus
 finishes, semantic coverage is degraded and FTS remains the fallback.
-Query-view, trajectory, and embedding families remain
+Trajectory and embedding families remain
 additive/default-off and create derived state only when their workflows are
 invoked. Temporal rollups are on by default from v0.27.0: the first session
 bind creates the rollup tables and schedules background maintenance; set

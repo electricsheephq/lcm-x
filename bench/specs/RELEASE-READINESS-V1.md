@@ -395,8 +395,7 @@ accepts that partial shape with a real dispatch (any error still fails), and the
 that did dispatch. Opt-out proves `privacy:off`
 preserves byte-identical provider input. Durable-redaction enables both durable sensitive patterns
 and the opt-in embedding privacy filter for its redaction and placeholder checks. Misconfiguration uses an
-invalid pattern catalog to prove lcm_recall raises, the proactive counter increments, status exposes
-privacy_policy_errors, and assembly never breaks. Its negative control checks recall on the cloud-default matrix engine.
+invalid pattern catalog to prove lcm_recall raises and assembly never breaks. Its negative control checks recall on the cloud-default matrix engine.
 
 The `auto-catchup` battery exercises the default install path. Its engine sets only the database
 path, enables embeddings, and selects the provider and model. All other settings use product defaults,
