@@ -5,7 +5,6 @@ import logging
 import re
 import sqlite3
 from datetime import date, datetime, timedelta, timezone
-from pathlib import Path
 from time import perf_counter
 from types import SimpleNamespace
 
@@ -453,7 +452,7 @@ def test_engine_publication_passes_its_calendar(tmp_path, monkeypatch):
     assert calendars == [RollupCalendar(BKK, True)]
 
 
-# Proof 5: everything comes back, for both builders and all three ways a pass starts.
+# Proof 5: everything comes back after a compaction or bind, for both builders.
 
 def _history(h, start, days, step):
     stamps = []
@@ -475,23 +474,14 @@ def rebuild_numbers(h, mode, first_level):
     fresh = _ts(NOW.date() - timedelta(days=1), 3)
     h.leaf(fresh, "Fresh entry.")
     stamps.append(fresh)
-    if mode == "per_turn":
-        h.config.rollup_builds_per_turn = 2
-    # Passes run a minute apart; turns come every 5 minutes, compactions and binds every 30.
-    gap = timedelta(minutes=5 if mode == "per_turn" else 30)
+    # Passes run a minute apart; compactions and binds come every 30 minutes.
+    gap = timedelta(minutes=30)
     bkk = RollupCalendar(BKK, True)
     started, clock_start, passes, triggers, follow_ups = perf_counter(), h.clock.current, 0, 0, []
-    key = (str(Path(h.dag.db_path).resolve()), SCOPE)
     while not _closed(_expected_periods(stamps, bkk), bkk, h.clock.current) <= _ready(h) and triggers < 300:
         if triggers:
             h.clock.current += gap
         triggers += 1
-        if mode == "per_turn":
-            rollup_builder._set_turn_allowance(key, 2)
-            h.run()
-            passes += 1
-            h.clock.current += timedelta(minutes=1)
-            continue
         follow_ups.append(True)
         first = True
         while follow_ups:
@@ -513,14 +503,14 @@ def rebuild_numbers(h, mode, first_level):
     )
 
 
-@pytest.mark.parametrize("mode", ["compaction", "bind", "per_turn"])
+@pytest.mark.parametrize("mode", ["compaction", "bind"])
 @pytest.mark.parametrize("first_level", [False, True], ids=["default", "first_level"])
 def test_every_period_comes_back(h, mode, first_level):
     numbers = rebuild_numbers(h, mode, first_level)
     print("PROOF5", mode, "first_level" if first_level else "default", json.dumps(numbers))
     assert numbers["never_ready"] == [] and numbers["outside_window"] > 10
     # One compaction, or one bind, and the follow-ups it asks for bring everything back.
-    assert numbers["triggers"] == 1 or mode == "per_turn"
+    assert numbers["triggers"] == 1
     assert numbers["first_build"] == ("day", numbers["fresh_day"])
     # About one call per period with content, and none for periods without it.
     assert numbers["calls"] <= numbers["periods"] + 8

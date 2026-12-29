@@ -1,0 +1,1 @@
+- Changed: Finishing a turn no longer requests a rollup pass through the old per-turn setting. LCM-X reads the setting, ignores it, and logs its removal once when set to a non-default value.

@@ -5,10 +5,11 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from hermes_lcm.config import LCMConfig
+from hermes_lcm.config import ENV_FIELD_SPECS, LCMConfig
 
 
 BASELINE = json.loads((Path(__file__).parents[1] / "fixtures" / "trace_config_baseline.json").read_text())
+REMOVED_FIELDS = frozenset(spec.name for spec in ENV_FIELD_SPECS if spec.removed)
 
 
 def trace_config(config: LCMConfig, serialize: Callable[[Any, str], Any]) -> dict[str, Any]:
@@ -24,6 +25,8 @@ def trace_config(config: LCMConfig, serialize: Callable[[Any, str], Any]) -> dic
     current_defaults = None
     for field in dataclasses.fields(config):
         name = field.name
+        if name in REMOVED_FIELDS:
+            continue
         value = serialize(getattr(config, name), name)
         if name in BASELINE["defaults"]:
             default = BASELINE["defaults"][name]

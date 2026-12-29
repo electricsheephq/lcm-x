@@ -1,13 +1,17 @@
 """A setting that was taken out is still read, does nothing, and says so once at start."""
 
+import importlib
 import json
 import logging
+from datetime import timedelta
+from unittest.mock import Mock
 
 import pytest
 
-from hermes_lcm import config, tools
+from hermes_lcm import config, rollup_builder, tools
 from hermes_lcm.config import LCMConfig, warn_removed_settings
 from tests.harness import engine_context
+from tests.test_issue_622_slow_load import _Ctx, _Manager, _install_host, _load_plugin
 
 # One value for each removed setting that did something while the setting was alive.
 ONCE = {
@@ -84,3 +88,61 @@ def test_the_engine_says_it_once_and_every_answer_stays_the_same(monkeypatch, tm
         assert answers("set", loaded) == plain
         assert answers("again", loaded) == plain
     assert said(caplog) == sorted(map(line, ONCE))
+
+
+def test_removed_rollup_setting_keeps_turn_and_maintenance_behavior(tmp_path, monkeypatch, caplog, rollup_clock):
+    plugin = _load_plugin("hermes_lcm_removed_rollup_test")
+    builder = importlib.import_module(f"{plugin.__name__}.rollup_builder")
+    dag = importlib.import_module(f"{plugin.__name__}.dag")
+    monkeypatch.setattr(builder, "datetime", rollup_builder.datetime)
+    monkeypatch.setattr(builder, "monotonic", lambda: 0.0)
+    monkeypatch.setattr(builder, "summarize_with_escalation", Mock(return_value=("Day summary.", 1)))
+    monkeypatch.setenv("LCM_EMBEDDINGS_ENABLED", "0")
+    monkeypatch.setenv("LCM_ROLLUP_FROM_FIRST_LEVEL", "0")
+    scope = "rollup-removal"
+    expected = []
+    stamp = (rollup_clock[0] - timedelta(days=2)).timestamp()
+    day = (rollup_clock[0].date() - timedelta(days=2)).isoformat()
+
+    for index, value in enumerate((0, 3, 3)):
+        home = tmp_path / str(index)
+        home.mkdir()
+        _install_host(monkeypatch, home)
+        monkeypatch.setenv("LCM_ROLLUP_BUILDS_PER_TURN", str(value))
+        ctx = _Ctx(_Manager())
+        plugin.register(ctx)
+        engine = ctx.offered
+        try:
+            assert engine._config.rollup_builds_per_turn == value
+            engine.on_session_start(scope, platform="telegram", conversation_id=scope, context_length=32_768)
+            assert engine.drain_rollup_maintenance(10)
+            with monkeypatch.context() as patch:
+                schedule = Mock()
+                patch.setattr(engine, "_schedule_rollup_maintenance", schedule)
+                ctx.hooks["post_llm_call"][0](
+                    session_id=scope, conversation_id=scope, platform="telegram", context_compressor=engine,
+                    conversation_history=[
+                        {"role": "user", "content": "Which clay fits the kiln?"},
+                        {"role": "assistant", "content": "Use stoneware."},
+                    ],
+                )
+                schedule.assert_not_called()
+
+            engine._dag.add_node(dag.SummaryNode(
+                session_id=scope, depth=0, summary="Use stoneware in the kiln.", token_count=12,
+                source_token_count=20, source_ids=[1], source_type="messages",
+                created_at=stamp, earliest_at=stamp, latest_at=stamp,
+            ))
+            usage = []
+            assert builder.run_rollup_maintenance(
+                engine._dag, engine._config, scope, seed=(("day", day),), after_compaction=True, usage=usage,
+            ) == 1
+            assert [(build["period"], build["built"]) for build in usage] == [(day, "yes")]
+            if value == 0:
+                expected = usage
+                assert said(caplog) == []
+            else:
+                assert usage == expected
+                assert said(caplog) == [line("rollup_builds_per_turn")]
+        finally:
+            engine.shutdown()

@@ -779,12 +779,12 @@ Useful environment variables:
 | `LCM_ROLLUP_DAILY_MAX_TOKENS` | `15000` | Hard token ceiling for a daily rollup |
 | `LCM_ROLLUP_AGGREGATE_MAX_TOKENS` | `20000` | Hard token ceiling for weekly and monthly rollups; for a week or month built the older way, the prompt names at most half of the period's input (#3778) |
 | `LCM_ROLLUP_BUILDS_PER_PASS` | `2` | Maximum rollups built by one automatic pass or `/lcm rollups rebuild` command |
-| `LCM_ROLLUP_BUILDS_PER_TURN` | `0` | A positive value enables turn-end requests and sets the session's build-start allowance. Zero and negative values keep the default behavior. |
+| `LCM_ROLLUP_BUILDS_PER_TURN` | `0` | Removed in v0.36.0, no effect. |
 | `LCM_ROLLUP_FROM_FIRST_LEVEL` | by store | Unset or invalid: on for a store whose rollup tables this release made, off for every store that already had them. `true` or `false` wins on every store. See [Which stores build from first-level summaries](#first-level-stores). When on, build day rollups from dated first-level summaries, weeks from ready days, and months from ready whole weeks and edge days. Existing rows stay readable. To replace older rows for a month, rebuild its content days first, its whole weeks second, and the month last. Each `/lcm rollups rebuild` command takes one date, in the days of the store. |
 | `LCM_LOCAL_DAYS` | by store | Unset or invalid: a store that Hermes opens empty and with rollups on counts in its own time zone, every other store in UTC days. `true`: the days of `LCM_SUMMARY_TIME_ZONE` on every store. `false`: UTC days on every store. See [Local days](#local-days). |
 | `LCM_RECENT_OTHER_CHATS` | `true` | `lcm_recent` also brings the text of the other local chats at the computer, and of the earlier sessions of the same conversation elsewhere. `false`: it reads the running chat only, as before. See [whose chats count](retrieval-tools.md#other-chats). |
 | `LCM_COVER_NOTES_ENABLED` | `false` | If hidden stored messages exceed the threshold (80,000 tokens at defaults), write cover notes so compaction can reach the visible chat sooner. A note records the date range and message count. Each pass writes up to eight notes. |
-| `LCM_ROLLUP_LOOKBACK_DAYS` | `90` | With per-turn builds on, bounds how far back automatic catch-up looks, measured from today's date in the store's days. Zero or negative removes the limit. |
+| `LCM_ROLLUP_LOOKBACK_DAYS` | `90` | Still read. Automatic maintenance does not use it. |
 | `LCM_EXPANSION_TIMEOUT_MS` | `120000` | Timeout for one `lcm_expand_query` synthesis call |
 | `LCM_DATABASE_PATH` | auto | SQLite database path. Empty config resolves to `HERMES_HOME/lcm.db`; plugin installs or operators may set this env var to another profile-scoped path such as `${HOME}/.hermes/hermes-lcm.db`. |
 | `LCM_ALLOW_SHARED_DATABASE` | false | Allow a profile to deliberately open a database outside its own default path, even if the store has another profile's stamp. |
@@ -1193,8 +1193,7 @@ messages per session, so a larger day waits the 24 hours. Until a ready daily su
 `lcm_recent` answers for it from the day's stored summaries instead, within the same length limit; the
 [retrieval tools](retrieval-tools.md) page describes those responses and how they give messages that no summary covers.
 Automatic attempts use the
-rollup spend guard and a 60-minute cooldown per row. With the default
-`LCM_ROLLUP_BUILDS_PER_TURN=0`, after compaction,
+rollup spend guard and a 60-minute cooldown per row. After compaction,
 maintenance runs additional bounded passes for the remaining closed days, weeks
 and months and the eligible early retries. It requests another pass only while the rollup
 spend guard has more calls left than twice the larger of the calls this pass
@@ -1213,6 +1212,9 @@ ceiling for that period.
 
 In a store that counts in [local days](#local-days), passes that did not follow a compaction request further passes,
 too, as long as a closed day, week or month waits that was never built. The limits above apply to them as well.
+
+A day requested by `lcm_recent` is lost from the request if the queue refuses it or the pass
+expires before seeding it ([#3640](https://github.com/electricsheephq/lcm-x/issues/3640)).
 
 <a id="rollups-one-compression-call"></a>
 
@@ -1250,91 +1252,8 @@ LCM-X reads this value from the profile's own `config.yaml` as written. `true`, 
 broken while Hermes runs can mean `1` to Hermes and nothing to LCM-X. Rollups are
 then still built in the background. Write the number itself.
 
-Set `LCM_ROLLUP_BUILDS_PER_TURN` above zero to give each completed turn's
-session a fresh allowance of that many build starts and request a background
-pass. Each turn end replaces any unused allowance. A build spends one slot
-when it first calls the summarizer. Restores, deferrals before summarization,
-deletions of rollup rows with no sources, and re-parks use no slot. With no
-allowance, a pass can still drain invalidations, reclaim expired leases and
-seed rows. The per-pass build limit, time budget and spend guard still apply.
-
-At the end of each completed turn, LCM-X compares the prompt size it last
-recorded with the compaction threshold. With a positive threshold, it
-withdraws the allowance and skips the background pass request when the
-recorded size is at or over the threshold. A threshold of zero or less leaves
-the allowance available. A turn that does not reach this step, such as an
-interrupted one, leaves the allowance as it was.
-
-The recorded size changes in these ways:
-
-- A response that Hermes reports with usage for the session's own
-  conversation sets it to the prompt size in that report.
-- A compaction that Hermes completes (an automatic one, an overflow
-  recovery or a manual `/compress`) clears it, and the pause then cannot
-  start again until a response with usage is reported. An attempt that
-  Hermes rejects, for example because it made no progress, leaves it as it
-  was.
-- A response without usage never raises it. Hermes skips the usage report
-  for such a response unless a compaction verdict is pending; in that one
-  case the report sets the size to zero.
-- A switch to another session or conversation, or a reset, sets it to
-  zero. A model switch leaves it as it was.
-
-So a provider that never reports usage does not start the pause. The
-exception is a switch from a model whose provider did report: the old size
-stays until the next compaction or session change.
-
-The recorded size excludes the turn's final answer and the next user message.
-If their addition brings the prompt to the threshold, the pause misses that
-crossing and a rollup model call can run alongside compaction. The per-turn
-allowance still applies.
-
-A session whose turns keep ending with a recorded size at or over the
-threshold stays paused, and no automatic rollup build starts in this mode.
-An operator's rebuild still runs.
-
-An admitted build that has yet to call the summarizer defers. A model call
-already running finishes, and a pass still makes short store transactions for
-claims, publication and invalidation drains.
-
-In per-turn mode, all automatic passes use the allowance. Builds and early
-retries go by most recent period end first. When periods end on the same day,
-the day goes first, then the week, then the month.
-Passes request no follow-ups. Work still pending after the
-session's last turn waits for its next completed turn. A session bind has no
-allowance of its own. Each process keeps allowances for at most 256 sessions.
-If the process drops a session's allowance, automatic passes for that session
-build nothing until its next completed turn. When requests with different
-settings share a queued job, the first job's settings apply. A queued job with
-the setting at zero retains the default behavior, including follow-up passes
-bounded by the spend guard. A turn-end request adds at most one queued job
-per session and can be refused when the 64-job queue is full. A day requested
-by `lcm_recent` is lost from the request if the queue refuses it or the pass
-expires before seeding it ([#3640](https://github.com/electricsheephq/lcm-x/issues/3640)).
-
-With per-turn builds on, catch-up discovers missing closed days with summary content
-inside `LCM_ROLLUP_LOOKBACK_DAYS`. The window includes its edge day, today's
-date minus the look-back. A look-back of 1 covers yesterday, 13 covers the last
-full week on any weekday, and 61 covers the last full month. If a session can sit
-idle for days, add that many days to the look-back.
-A pass checks up to 31 days and creates up to 16 missing rows during discovery.
-Coverage is kept in memory per session and database, so a restart walks the dates
-again. Existing day rows, reader requests and invalidation remain eligible outside
-the window.
-
-Automatic weeks and months must lie entirely inside the window and the dates
-discovery has covered. They need at least one day row, with all day rows ready.
-A parked or failed day blocks the period. In per-turn mode, automatic maintenance skips
-building or rebuilding a week or month outside the window or crossing its edge, even if a
-day rebuild makes it stale. Readers fall back to its days. In a store that counts in local days, such weeks and months
-are built, too.
-
-`/lcm rollups rebuild` builds directly at any age. In per-turn mode, automatic
-passes finish a week or month that the rebuild deferred or did not attempt only
-if the period lies entirely inside the window. For a period outside the window,
-run the rebuild for that week or month again once its days are ready, or set the
-look-back to 0. Where Hermes allows [one compression call at a time](#rollups-one-compression-call), no automatic pass
-finishes them.
+`/lcm rollups rebuild` builds directly at any age. Where Hermes allows [one compression call at a time](#rollups-one-compression-call), no automatic pass
+finishes the periods the rebuild deferred or did not attempt.
 
 An idle week spanned only by a merged summary has no day row and gets no rollup.
 Discovery checks the day's sources and a builder checks the summary frontier.

@@ -156,7 +156,6 @@ CONFIG_ROWS = (
     ('rollup_daily_max_tokens', 'LCM_ROLLUP_DAILY_MAX_TOKENS', 'int', 15000),
     ('rollup_aggregate_max_tokens', 'LCM_ROLLUP_AGGREGATE_MAX_TOKENS', 'int', 20000),
     ('rollup_builds_per_pass', 'LCM_ROLLUP_BUILDS_PER_PASS', 'int', 2),
-    ('rollup_builds_per_turn', 'LCM_ROLLUP_BUILDS_PER_TURN', 'int', 0),
     ('rollup_lookback_days', 'LCM_ROLLUP_LOOKBACK_DAYS', 'int', 90),
     ('rollup_maintenance_budget_ms', 'LCM_ROLLUP_MAINTENANCE_BUDGET_MS', 'int', 5000),
     ('background_leaf_prep_max_calls', 'LCM_BACKGROUND_LEAF_PREP_MAX_CALLS', 'int', 8),
@@ -512,7 +511,7 @@ def test_embedding_key_call_time(monkeypatch):
 
 
 def test_key_inventory_is_complete():
-    scalar = {(spec.name, spec.env_key, spec.py_type.__name__) for spec in config.ENV_FIELD_SPECS}
+    scalar = {(spec.name, spec.env_key, spec.py_type.__name__) for spec in config.ENV_FIELD_SPECS if not spec.removed}
     assert scalar == {row[:3] for row in CONFIG_ROWS}
     covered = {row[1] for row in CONFIG_ROWS + EXTRA_CONFIG_ROWS}
     covered.update(row[0] for row in DYNAMIC_ROWS)
@@ -521,7 +520,8 @@ def test_key_inventory_is_complete():
                     "LCM_SENDER_CAPTURE",
                     # Default-off recorder (#2243), read by register() and recorder.py; tests/test_recorder.py.
                     "LCM_RECORDER_ENABLED", "LCM_RECORDER_DIR", "LCM_RECORDER_MAX_BYTES"})
-    assert derive_environment_keys() == covered
+    removed = {spec.env_key for spec in config.ENV_FIELD_SPECS if spec.removed}
+    assert derive_environment_keys() - removed == covered
 
 
 @pytest.mark.parametrize("key,raw,field,expected,warns", (
