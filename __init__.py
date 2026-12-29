@@ -1021,7 +1021,7 @@ def _finish_register_plugin(
                 disabled = _disabled_tool_names()
                 note = lcm_system_prompt_note(disabled)
                 if (getattr(resolved._config, "recall_guidance", "v1") == "look"
-                        and resolved._tools_asked_for  # a chat with a tool list of its own may have none of ours
+                        and getattr(resolved, "_tools_asked_for", False)  # a chat with a tool list of its own may have none of ours
                         and not disabled & {"lcm_recall", "lcm_grep"}):  # the paragraph names both
                     note += "\n\n" + LCM_WHEN_TO_LOOK_NOTE
                 with suppress(Exception):  # then the note without the sentence
