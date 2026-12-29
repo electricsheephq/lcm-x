@@ -6,6 +6,7 @@ import inspect
 import json
 import logging
 import os
+import re
 import sqlite3
 import sys
 from contextlib import closing, nullcontext
@@ -36,7 +37,7 @@ from .day_sources import (
     summary_spans,
 )
 from .db_bootstrap import SESSION_BEGAN_SINCE_KEY, rotation_predecessor_metadata_key, session_began_key, session_route_names_key
-from .head_copy import known_head_copy_parts, text_behind_head
+from .head_copy import known_head_copy_parts, text_behind_head, words_start
 from .lifecycle_state import LifecycleStateStore, reowned_session_rows_key
 from .message_copy import content_hash
 from .rollup_periods import (
@@ -1508,8 +1509,8 @@ def _read_section_messages(conn, section, event_time_dates, own):
         conn.check_deadline()
         # The proof of a copy searches the whole chain for its original. Here the head alone is
         # verified and taken off; the words behind it are left out if they stand in the answer already.
-        behind = {store_id: words for store_id, role, text, calls in rows if not calls and (words := text_behind_head(
-            conn, dict(store_id=store_id, session_id=stamps[store_id][0], role=role, content=text))) is not None}
+        behind = {store_id: text[start:] for store_id, role, text, calls in rows if not calls and (start := words_start(
+            conn, dict(store_id=store_id, session_id=stamps[store_id][0], role=role, content=text), moved=True))}
         conn.check_deadline()
     except (_RecentQueryDeadline, sqlite3.Error):
         return None
@@ -2289,6 +2290,14 @@ def _branch_parents(conn, engine, sessions):
     return branches, known
 
 
+_FILE = "[Externalized payload: kind="
+
+
+def _file_shows_a_summary(text):
+    """Whether the first words of a message kept as a file hold a summary's first line. Its square brackets are round there."""
+    return text.startswith(_FILE) and re.search(r"\((?:Recent|Session Arc|Durable|Depth-\d+) Summary \(d\d+, node \d+\)\)", text) is not None
+
+
 def _texts_from_here(conn, engine, said_here, session, window, now, source_times, timed, conversation):
     """Whether everything that the last finished session has for the window was said here, and no stored copy of a summary hides
     where it is from. If not, the session is read like the earlier ones, without its summaries."""
@@ -2303,8 +2312,10 @@ def _texts_from_here(conn, engine, said_here, session, window, now, source_times
         for store_id, role, content, stored, sent_at in conn.rows(
                 f"SELECT store_id, role, content, timestamp, {sent} FROM json_each(?) "
                 "CROSS JOIN messages INDEXED BY idx_msg_session_ts ON session_id = value "
-                f"WHERE timestamp >= ? AND (timestamp < ?{late}) AND instr(content, '[Expand for details:')",
-                (json.dumps(parts), lo, hi, *((lo, hi) if own else ()))):
+                f"WHERE timestamp >= ? AND (timestamp < ?{late}) AND (instr(content, '[Expand for details:') OR instr(content, ?) = 1)",
+                (json.dumps(parts), lo, hi, *((lo, hi) if own else ()), _FILE)):
+            if _file_shows_a_summary(content) and lo <= message_moment(stored, sent_at, window.calendar) < hi:
+                return False
             # A compaction takes a session's summaries along, but not its messages: look for them where they are now.
             while "[Expand for details:" in content and lo <= message_moment(stored, sent_at, window.calendar) < hi:
                 row = {"store_id": store_id, "session_id": session, "role": role, "content": content}
@@ -2312,7 +2323,7 @@ def _texts_from_here(conn, engine, said_here, session, window, now, source_times
                     return False
                 copied.update(known_head_copy_parts(conn, row, find_original=False)[2])
         return _summaries_from_here(conn, said_here, session, lo, window.end.timestamp(), copied)
-    except (_RecentQueryDeadline, sqlite3.OperationalError, TypeError, ValueError):  # The time is over, or nobody can read what it is made of.
+    except (_RecentQueryDeadline, sqlite3.OperationalError, TypeError, ValueError, RecursionError):  # The time is over, or nobody can read what it is made of.
         return False
 
 
@@ -2329,10 +2340,12 @@ def _summaries_from_here(conn, said_here, session, lo, hi, copied):
         if len(rows) < len(below):
             return False  # One is gone, so nobody knows what it was made of.
         known, below = known | below, set()
-        for _, kind, sources in rows:
+        for node_id, kind, sources in rows:
             sources = json.loads(sources or "[]")
             if kind not in ("messages", "nodes") or not sources or not isinstance(sources, list) or any(type(one) is not int for one in sources):
                 return False
+            if kind == "nodes" and max(sources) >= node_id:
+                return False  # A summary is made of older ones, so two that name each other prove nothing.
             (below if kind == "nodes" else messages).update(sources)
         below -= known
     sessions = conn.execute("SELECT session_id, count(*) FROM json_each(?) CROSS JOIN messages ON store_id = value GROUP BY session_id",
@@ -2549,13 +2562,13 @@ def _read_chat_text(conn, others, said_here, parts, window, now, family, enabled
                               "FROM json_each(?) source CROSS JOIN messages ON store_id = source.value",
                               (_MESSAGE_CHARS + 1, json.dumps([row[1] for row in fresh]))))
     # As in the running chat's part: a stored copy of a summary is taken off, and the words behind it stand once.
-    behind = {row[1]: words for row in fresh if (words := text_behind_head(
-        conn, dict(store_id=row[1], session_id=row[0], role=row[4], content=texts[row[1]]))) is not None}
+    behind = {row[1]: texts[row[1]][start:] for row in fresh if (start := words_start(
+        conn, dict(store_id=row[1], session_id=row[0], role=row[4], content=texts[row[1]]), moved=True))}
     seen = {(row[5], texts[row[1]]) for row in fresh if row[4] == "user" and row[1] not in behind}
     chat.items = list(reversed(summaries.values()))
     for row in fresh:
         words = behind.get(row[1], texts[row[1]])
-        if said_here and "[Expand for details:" in words:
+        if said_here and ("[Expand for details:" in words or _file_shows_a_summary(words)):
             others.hidden.add(row[7])  # A summary of LCM-X that can't be taken off: nobody knows where it is from.
             partly = True
             continue

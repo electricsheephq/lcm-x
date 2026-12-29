@@ -63,7 +63,7 @@ def _head_copy_candidate(row) -> bool:
 
 
 def _verify_marked_head_copy(conn, row, *, load_coverage=None, find_original=True,
-                             evidence=False) -> tuple[int, int | None, list[int]] | None:
+                             moved=False) -> tuple[int, int | None, list[int]] | None:
     content = row["content"]
     session_id = row["session_id"]
 
@@ -98,7 +98,7 @@ def _verify_marked_head_copy(conn, row, *, load_coverage=None, find_original=Tru
         # Rotation can move the node ahead of its raw row. This proves whose words are shown,
         # never that an earlier copy exists or that the row may be dropped from compaction.
         return owner == session_id or owner in predecessors() or (
-            evidence and session_id in rotation_predecessor_session_ids(conn, owner)
+            moved and session_id in rotation_predecessor_session_ids(conn, owner, 256)  # as far as lcm_recent reads
         )
 
     end, node_ids = verify_summary_prefix(content, get_node, owns_node)
@@ -186,12 +186,12 @@ def _is_marked(conn, row) -> bool:
 
 
 def known_head_copy_parts(conn, row, *, load_coverage=None, find_original=True,
-                          evidence=False) -> tuple[int, int | None, list[int]] | None:
+                          moved=False) -> tuple[int, int | None, list[int]] | None:
     """Prove a stored copy and return its prefix end, optional original row id and node ids."""
     if conn is None or not _head_copy_candidate(row) or not _is_marked(conn, row):
         return None
     return _verify_marked_head_copy(conn, row, load_coverage=load_coverage,
-                                    find_original=find_original, evidence=evidence)
+                                    find_original=find_original, moved=moved)
 
 
 def is_known_head_copy(conn, row, *, load_coverage=None) -> bool:
@@ -235,11 +235,12 @@ def known_head_copy_ids(conn, session_id=None, *, store_ids=None) -> set[int]:
             and _verify_marked_head_copy(conn, row)}
 
 
-def text_behind_head(conn, row, *, evidence=False) -> str | None:
+def text_behind_head(conn, row, *, evidence=False, moved=False) -> str | None:
     """Return what stands behind the verified summary head of a marked row, "" for a head alone, else None.
 
     Only the nodes the head names are read. Unlike ``known_head_copy_parts`` it neither searches the
-    session for the original message nor claims that there is one.
+    session for the original message nor claims that there is one. ``moved``: a compaction may have taken the
+    summary on to a later session of the chain. ``evidence`` allows that, too, and takes a preserved objective off.
     """
     # Hermes can join a new message behind the preserved objective and summary. Only the marked,
     # node-verified block is scaffolding. Keep the original objective rows and the new message.
@@ -255,7 +256,7 @@ def text_behind_head(conn, row, *, evidence=False) -> str | None:
                     if rest is not None:
                         return rest
                 at = content.find("\n\n---\n\n", at + 7)
-    parts = known_head_copy_parts(conn, row, find_original=False, evidence=evidence)
+    parts = known_head_copy_parts(conn, row, find_original=False, moved=moved or evidence)
     if parts is None:
         return None
     suffix = row["content"][parts[0]:]
@@ -269,12 +270,12 @@ def exclude_head_copies(where, args, copies, column="store_id"):
         args.append(json.dumps(sorted(copies)))
 
 
-def words_start(conn, row, *, evidence=False) -> int | None:
+def words_start(conn, row, **more) -> int | None:
     """Return where the words begin behind every summary head of a marked row (its length if none do), else None."""
-    start, rest = None, text_behind_head(conn, row, evidence=evidence)
+    start, rest = None, text_behind_head(conn, row, **more)
     while rest is not None:
         start = len(row["content"]) - len(rest)
-        rest = text_behind_head(conn, {**row, "content": rest}, evidence=evidence) if rest else None
+        rest = text_behind_head(conn, {**row, "content": rest}, **more) if rest else None
     return start
 
 
