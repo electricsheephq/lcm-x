@@ -244,7 +244,8 @@ def test_no_scope_snapshot_matches_main(host, load_profile, monkeypatch, tmp_pat
     with host.bind(tmp_path):
         removed = {spec.name for spec in config.ENV_FIELD_SPECS if spec.removed}
         actual = {name: value for name, value in asdict(config.LCMConfig.from_env()).items() if name not in removed}
-        assert actual == {**fixture["expected"], "allow_shared_database": False}
+        expected = {name: value for name, value in fixture["expected"].items() if name not in removed}
+        assert actual == {**expected, "allow_shared_database": False}
         for key in ("VOYAGE_API_KEY", "SILICONFLOW_API_KEY", "LCM_EMBEDDING_API_KEY"):
             assert config.lcm_env_get(key) == fixture["env"][key]
         command = importlib.import_module(module.__name__ + ".command")

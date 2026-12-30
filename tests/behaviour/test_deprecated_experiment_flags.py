@@ -1,4 +1,4 @@
-"""Pin parsed-and-ignored experiments and the remaining deprecation."""
+"""Pin parsed-and-ignored experiments and their remaining compatibility."""
 
 import pytest
 
@@ -103,11 +103,7 @@ def test_deprecation_warning_consumers(monkeypatch, tmp_path, caplog, field, key
 def test_removed_flag_warns_once_per_process(monkeypatch, tmp_path, caplog, field, key, raw):
     from hermes_lcm import engine as engine_module
 
-    warning_flag = {
-        "cache_friendly_condensation_enabled": "_CACHE_FRIENDLY_CONDENSATION_WARNING_LOGGED",
-        "large_output_transcript_gc_enabled": "_LARGE_OUTPUT_TRANSCRIPT_GC_WARNING_LOGGED",
-    }[field]
-    monkeypatch.setattr(engine_module, warning_flag, False)
+    monkeypatch.setattr(config, "_REMOVED_SETTINGS_WARNED", set())
     monkeypatch.setenv("LCM_EMBEDDINGS_ENABLED", "false")
     monkeypatch.setenv("LCM_TEMPORAL_ROLLUPS_ENABLED", "false")
     if raw is not None:
@@ -118,11 +114,8 @@ def test_removed_flag_warns_once_per_process(monkeypatch, tmp_path, caplog, fiel
         assert c.config_source_warnings == []
         engine = engine_module.LCMEngine(config=c, hermes_home=str(tmp_path))
         engine.shutdown()
-    expected = f"{key} is no longer supported (removed in v0.30.0) and is ignored"
-    if field == "large_output_transcript_gc_enabled":
-        expected += "; summarized tool rows are no longer rewritten"
     assert [record.message for record in caplog.records if key in record.message] == (
-        [expected] if raw == "true" else []
+        [f"{key} was removed in v0.30.0 and has no effect"] if raw == "true" else []
     )
 
 

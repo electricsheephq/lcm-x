@@ -182,7 +182,6 @@ Use [docs/operator-guide.md](https://github.com/electricsheephq/lcm-x/blob/main/
 - `LCM_LEAF_TARGET_RATIO` (default `0.20`), `LCM_LEAF_TARGET_MIN_TOKENS` (default `2000`) and `LCM_LEAF_TARGET_MAX_TOKENS` (default `2000`): leaf summary target `min(MAX, max(MIN, int(source_tokens * RATIO)))`; the first summary call gets twice the target as `max_tokens`. Defaults give a fixed 2,000-token target. Setting only RATIO has no effect while MIN equals MAX and warns; set `LCM_LEAF_TARGET_MAX_TOKENS` above MIN to enable the ratio. A MIN above the default cap also needs MAX, otherwise MIN resets with a warning naming that key (#614, #1138);
 - `LCM_DATABASE_PATH`: profile-local SQLite path when the default is unsuitable;
 - `LCM_RECORDER_ENABLED` (default `false`, needs Python 3.12 or newer, #2243): opt-in event recorder that writes the engine calls Hermes makes, the message views and the state they read to local files under the profile, for offline replay; `LCM_RECORDER_DIR` (default `<resolved Hermes home>/lcm-recorder/` via `resolve_hermes_home()`, falling back to `~/.hermes/lcm-recorder/` when no host or `HERMES_HOME` is available) sets where and `LCM_RECORDER_MAX_BYTES` (default 20 GiB) caps all recorder writes (events, blobs, snapshots, payload copies, manifests, checkpoints and status) across every recording under `LCM_RECORDER_DIR`. Recording preserves what LCM stores and returns during ordinary calls; KeyboardInterrupt propagates and the recorder logs its own diagnostics. With the flag off nothing is imported or created. The files hold message content. See [docs/recorder.md](https://github.com/electricsheephq/lcm-x/blob/main/docs/recorder.md);
-- `LCM_NATIVE_RECOVERY` (default `false`): removed in v0.25.0; ignored if set
 - `LCM_SURVIVAL_FIT` (default `true`) and `LCM_SURVIVAL_RESERVE` (default `0.15`): when compaction cannot bring the list under the model window, the oldest whole user turns leave live context (an oversized newest turn is projected; after the provider has rejected a request, or from the second compaction of that turn on that stored no summary over the threshold, finished tool steps of it can leave too, oldest first) so the session survives; rows stay stored and searchable, a WARNING `LCM survival fit applied` is logged, a cut warns once until summaries cover the messages that left the prompt (`LCM_SURVIVAL_FIT_NOTICE=log`, default `chat`, keeps that warning out of the chat) and `/lcm doctor` reports `survival_fit` as history without changing its status. The `lcm_doctor` tool returns that history in its top-level `survival_fit` field (null when no fit is recorded); it is not a health check and does not affect `overall`. `lcm_status.last_survival_fit` describes the latest fit in the current session, or null, including `cause` when recorded; doctor history retains `last_cause`. The reserve is the share of the window kept free;
 - `LCM_HOST_MESSAGE_UID` (default `shadow`; `off`, `shadow`, `on`; env only): on a host whose messages carry `message_uid`, record which stored row each uid was bound to in the droppable `host_uid_bindings` table and count agreement with the existing identity matching. `shadow` writes bindings and never skips a row on a uid alone. Right before messages are stored, one whose uid is already bound to a stored row that says literally the same (the forms the host itself makes of a text count as the same: its task list joined behind a message, its own rewrite of a prompt, and a large output that LCM-X or Hermes keeps in a file) is left out, a tool call and its results only together (#1674). LCM-X's own summary block, when it comes back as a user message under the id LCM-X gave it, is left out too. Neither applies while `LCM_IGNORE_MESSAGE_PATTERNS` is set, or while the store still holds replies to messages it ignored. The bindings are also read as evidence: store-complete copy exclusion (#1124), the NULL-stamp audit proof (#1403), the tail-rewind veto for a bound stored row, tool-segment replay binding, and matching a saved picture or voice message joined to a summary after an emergency cut (#4013). With `off`, if the cut skipped an uncovered turn, LCM-X stores the joined message again as before. In every mode, an incoming `message_uid` on a row vetoes the stamp-tail rewind. `/lcm doctor` reports `host_uid_*` counts. `off`: no capture, no table writes, no counts, no log line. Under `shadow` and `on`, canonical uid evidence can also exclude a proven hidden re-ingest copy of an assistant message from leaf summary input (the row stays stored and searchable); `off` disables that. `on` is opt-in in this release. It adds byte-proven UID replay recognition, maps live rows to their bound store rows first, removes node-covered live rows when a leaf publishes, excludes UID-proven copies from summariser input, and bounds the cold cursor search. With `on`, a tool result that comes back under the same message id with text equal to Hermes' saved form of the stored image result is kept once. When you edit an earlier message in Hermes' terminal interface, Hermes can give a new tool result the id of an older one. If the new result has exactly the same text, LCM-X keeps it once, as Hermes does. This match applies only to tool results. If Hermes sends back a user message with pictures and changed content under the same id, LCM-X stores it again, as before. Both modes record count-only alias UID-conflict diagnostics. `off` performs no UID/binding reads on this diagnostic path. One read is not gated: bindings stored by an earlier `shadow` run are still read as occurrence proof for NULL-stamp audit copies (#1403) after a switch to `off`. Unknown values behave as `shadow` and warn once. No-op on hosts without uids;
 - `FASTEMBED_CACHE_PATH` (fastembed's own variable, not an `LCM_*` key): the model cache the local `fastembed` provider loads from (default: the user cache directory); it may be a shared, read-only cache. A read-only cache must be pre-seeded, because preparation cannot download into it. Bge-small uses one ONNX Runtime intra-op thread; other models use two;
@@ -225,9 +224,10 @@ except `LCM_EMBEDDINGS_ENABLED`: a blank value there turns embeddings off instea
 keeping the local default.
 Range warnings (`LCM_CONTEXT_THRESHOLD`, `LCM_SURVIVAL_RESERVE`, `LCM_LEAF_CHUNK_TOKENS`, `LCM_SUMMARY_TIMEOUT_MS`), choice warnings (`LCM_EMBEDDING_PROVIDER`, `LCM_PREANSWER_EVIDENCE_MODE`, `LCM_EMBEDDING_STORAGE_DTYPE`, `LCM_SURVIVAL_FIT_NOTICE`), and dropped-input warnings (`LCM_EMPTY_LIFECYCLE_GC_MAX_AGE_HOURS`, `LCM_RECALL_ARM_WEIGHTS`, `LCM_MODEL_THRESHOLDS`) use the same channel without changing values or consumer fallbacks.
 
-`LCM_CACHE_FRIENDLY_CONDENSATION_ENABLED`, `LCM_CACHE_FRIENDLY_MIN_DEBT_GROUPS`, and `LCM_LARGE_OUTPUT_TRANSCRIPT_GC_ENABLED` were removed in v0.30.0 (#1246); they are parsed and ignored. Each true flag logs one warning per process; summarized tool rows are no longer rewritten. They add no deprecation entry to `config_source_warnings`, and existing GC placeholders remain readable.
+Placeholders that the old transcript garbage collection left in a store stay readable; keep the externalized payload
+files with the database.
 
-A setting marked "Removed v0.36.0; ignored" in the table below is still read and changes nothing. LCM-X logs each setting once per process if its value differs from the shipped default or is invalid. The line appears as `LCM_... was removed in v0.36.0 and has no effect`. Take it out of the environment or `config.yaml`. Settings that were environment-only appear as ignored keys in `/lcm status` if they are in `config.yaml`.
+A setting marked "Removed ...; ignored" in the table below is still read and changes nothing. LCM-X logs each setting once per process if its value differs from the shipped default or is invalid. The line appears as `LCM_... was removed in v0.36.0 and has no effect`, with the release in which it went. Take it out of the environment or `config.yaml`. Settings that were environment-only appear as ignored keys in `/lcm status` if they are in `config.yaml`.
 
 Before rolling back to v0.35.0 or older with an index built under `LCM_EMBEDDING_BINARY_PRESCREEN`, set it again to keep using that index.
 
@@ -256,7 +256,8 @@ Both native context-engine schemas and plugin-registry registration advertise th
 ### Recall ranking
 
 - `LCM_RECALL_RECENCY_FLOOR` (float, default `0.5`; YAML `lcm.recall_recency_floor`, nonblank environment wins): lower bound in `0..1` for recall's 30-day half-life multiplier. Missing or zero timestamps receive the floor. Set `1.0` to disable recency decay. Out-of-range, non-numeric, boolean and non-finite values warn and fall back to `0.5`; YAML accepts numbers and the environment accepts numeric strings.
-- `LCM_RECALL_GREP_STEMMED` (bool, default `false`; YAML `lcm.recall_grep_stemmed`, environment wins): full-text `lcm_grep` uses the Porter index when ready, with the same plain-index fallback as recall when unavailable or failing. A top-level uppercase `OR` query defaults to relevance ordering; any caller-supplied `sort` is kept. Quoted, lowercase or parenthesized OR text keeps the existing recency default. Semantic and hybrid modes retain their behavior. Omitted options preserve existing answer bytes and tool schemas. FMP accepts `--recall-option recall_recency_floor=1.0 --recall-option recall_grep_stemmed=true` at recall time.
+- Full-text `lcm_grep` starts with the words as typed and can go on with other word forms when the stem index is ready.
+  Pass `sort: "relevance"` to rank by relevance. FMP still accepts `--recall-option recall_recency_floor=1.0`.
 - `LCM_RECALL_GUIDANCE` (default `v1`; YAML `lcm.recall_guidance`, environment takes precedence): `look` keeps the tool descriptions of `v1` and adds one paragraph (about 350 tokens) to LCM-X's section of the system prompt that says when to search the store before writing something; it is left out when `LCM_DISABLED_TOOLS` names `lcm_recall` or `lcm_grep`. Restart Hermes after a change; new sessions then get it. `v2` adds guidance for questions spanning conversations on all three schema paths and advertises `lcm_load_session` anchor parameters. Pass `anchor_store_id` with its owning `session_id`; a foreign anchor returns an error without rows. `before` defaults to 6 and `after` to 12, each clamped to 0..40. Existing role and inclusive stored-write-time filters apply within the window. When `has_more` is true, continue using `after_store_id=next_cursor` without the anchor; otherwise the cursor is null. With `detail="answer_ready"`, `lcm_recall` adds `provenance.answer_ready.sessions_delivered` and `sessions_in_pool` (distinct sessions in the ranked pool). Compare the counts; when fewer sessions were delivered than are in the pool, call again with `exclude_session_ids` set to the sessions already read. Values are stripped and lowercased; unknown values use `v1`; defaults keep existing output and schemas.
 
 - `LCM_RECALL_ARM_WEIGHTS` (default `fts=0.5,summary=1.0,chunk=1.0`): per-arm RRF weights for `lcm_recall`; see [docs/retrieval-tools.md](https://github.com/electricsheephq/lcm-x/blob/main/docs/retrieval-tools.md).
@@ -324,7 +325,7 @@ can still have an unset default.
 Ranges and nonempty choices are the loader's diagnostic metadata; consumers keep
 their existing clamping, fallback, and normalization rules. `—` means no metadata
 in that column, not that every input is valid or that a removed option is active.
-`LCM_NATIVE_RECOVERY` was removed in v0.25.0; it is parsed and ignored.
+The native recovery writer was retired in v0.25.0; proofs it stored are still read.
 The operator guide and the prose above explain behavior and coupled settings.
 
 <!-- BEGIN GENERATED CONFIG REFERENCE -->
@@ -343,8 +344,8 @@ The operator guide and the prose above explain behavior and coupled settings.
 | `LCM_CONDENSATION_FANIN` | `int` | `4` | — | — |
 | `LCM_DYNAMIC_LEAF_CHUNK_ENABLED` | `bool` | `false` | — | Removed v0.36.0; ignored |
 | `LCM_DYNAMIC_LEAF_CHUNK_MAX` | `int` | `40000` | — | — |
-| `LCM_CACHE_FRIENDLY_CONDENSATION_ENABLED` | `bool` | `false` | — | — |
-| `LCM_CACHE_FRIENDLY_MIN_DEBT_GROUPS` | `int` | `2` | — | — |
+| `LCM_CACHE_FRIENDLY_CONDENSATION_ENABLED` | `bool` | `false` | — | Removed v0.30.0; ignored |
+| `LCM_CACHE_FRIENDLY_MIN_DEBT_GROUPS` | `int` | `2` | — | Removed v0.30.0; ignored |
 | `LCM_DEFERRED_MAINTENANCE_ENABLED` | `bool` | `false` | — | Removed v0.36.0; ignored |
 | `LCM_DEFERRED_MAINTENANCE_MAX_PASSES` | `int` | `4` | — | Removed v0.36.0; ignored |
 | `LCM_CRITICAL_BUDGET_PRESSURE_RATIO` | `float` | `0.0` | — | Removed v0.36.0; ignored |
@@ -384,12 +385,12 @@ The operator guide and the prose above explain behavior and coupled settings.
 | `LCM_LARGE_OUTPUT_ACTIVE_REPLAY_STUBBING_ENABLED` | `bool` | `true` | — | — |
 | `LCM_LARGE_OUTPUT_ACTIVE_REPLAY_STUB_THRESHOLD_TOKENS` | `int` | `10000` | — | — |
 | `LCM_LARGE_OUTPUT_ACTIVE_REPLAY_STUB_AGED_THRESHOLD_TOKENS` | `int` | `2000` | — | — |
-| `LCM_LARGE_OUTPUT_TRANSCRIPT_GC_ENABLED` | `bool` | `false` | — | — |
+| `LCM_LARGE_OUTPUT_TRANSCRIPT_GC_ENABLED` | `bool` | `false` | — | Removed v0.30.0; ignored |
 | `LCM_STUB_FIRST_EXIT_TARGET_RATIO` | `float` | `0.0` | — | Removed v0.36.0; ignored |
 | `LCM_DEPTH_TARGET_RATIO` | `float` | `0.6` | — | — |
 | `LCM_SUMMARY_PREFIX_TARGET_RATIO` | `float` | `0.0` | — | — |
 | `LCM_SUMMARY_MODEL` | `str` | `""` | — | — |
-| `LCM_NATIVE_RECOVERY` | `bool` | `false` | — | — |
+| `LCM_NATIVE_RECOVERY` | `bool` | `false` | — | Removed v0.25.0; ignored |
 | `LCM_SURVIVAL_FIT` | `bool` | `true` | — | — |
 | `LCM_SURVIVAL_FIT_NOTICE` | `str` | `"chat"` | `"chat"`, `"log"` | — |
 | `LCM_SURVIVAL_RESERVE` | `float` | `0.15` | `>= 0.0`, `<= 0.9` | — |
@@ -428,7 +429,7 @@ The operator guide and the prose above explain behavior and coupled settings.
 | `LCM_RECALL_GUIDANCE` | `str` | `"v1"` | — | — |
 | `LCM_RECALL_FTS_ANCHOR` | `bool` | `true` | — | — |
 | `LCM_RECALL_RECENCY_FLOOR` | `float` | `0.5` | — | — |
-| `LCM_RECALL_GREP_STEMMED` | `bool` | `false` | — | — |
+| `LCM_RECALL_GREP_STEMMED` | `bool` | `false` | — | Removed v0.36.0; ignored |
 | `LCM_PROACTIVE_RECALL_ENABLED` | `bool` | `false` | — | Removed v0.36.0; ignored |
 | `LCM_PROACTIVE_RECALL_MIN_SCORE` | `float` | `0.01` | — | Removed v0.36.0; ignored |
 | `LCM_PROACTIVE_RECALL_BUDGET_TOKENS` | `int` | `500` | — | Removed v0.36.0; ignored |

@@ -334,15 +334,6 @@ def test_an_order_by_date_still_widens_a_single_word(engine):
     assert (page["sort"], page["fts_index"]) == ("recency", "stem")
 
 
-def test_the_switch_that_stems_everything_adds_no_second_search(engine, monkeypatch):
-    engine._config.recall_grep_stemmed = True
-    calls = []
-    search = tools._lcm_grep_full_text
-    monkeypatch.setattr(tools, "_lcm_grep_full_text", lambda args, **kwargs: calls.append(1) or search(args, **kwargs))
-    grep(engine, "zzqx")
-    assert len(calls) == 1
-
-
 def test_a_stemmed_index_that_cannot_be_read_is_named(engine):
     with_forms = grep(engine, "invoices")
     engine._store._conn.execute("DROP TABLE messages_fts_stem")

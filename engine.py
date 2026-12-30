@@ -262,9 +262,6 @@ from . import tools as lcm_tools
 
 logger = logging.getLogger(__name__)
 _DIAGNOSTIC_ENGINE_TOKENS = itertools.count(1)
-_NATIVE_RECOVERY_WARNING_LOGGED = False
-_CACHE_FRIENDLY_CONDENSATION_WARNING_LOGGED = False
-_LARGE_OUTPUT_TRANSCRIPT_GC_WARNING_LOGGED = False
 
 
 # Hermes' MODEL_ONLY_DISPLAY_METADATA_KEY (agent/context_compressor.py), the same on every supported host (>=1.0.3).
@@ -1171,25 +1168,6 @@ class LCMEngine(
         self._absolute_threshold_tokens = getattr(
             self._config, "_absolute_threshold_tokens", None
         )
-        global _NATIVE_RECOVERY_WARNING_LOGGED
-        if self._config.native_recovery and not _NATIVE_RECOVERY_WARNING_LOGGED:
-            _NATIVE_RECOVERY_WARNING_LOGGED = True
-            logger.warning(
-                "LCM_NATIVE_RECOVERY is no longer supported (removed in v0.25.0) and is ignored; "
-                "compaction uses the LCM path"
-            )
-        global _CACHE_FRIENDLY_CONDENSATION_WARNING_LOGGED, _LARGE_OUTPUT_TRANSCRIPT_GC_WARNING_LOGGED
-        if self._config.cache_friendly_condensation_enabled and not _CACHE_FRIENDLY_CONDENSATION_WARNING_LOGGED:
-            _CACHE_FRIENDLY_CONDENSATION_WARNING_LOGGED = True
-            logger.warning(
-                "LCM_CACHE_FRIENDLY_CONDENSATION_ENABLED is no longer supported (removed in v0.30.0) and is ignored"
-            )
-        if self._config.large_output_transcript_gc_enabled and not _LARGE_OUTPUT_TRANSCRIPT_GC_WARNING_LOGGED:
-            _LARGE_OUTPUT_TRANSCRIPT_GC_WARNING_LOGGED = True
-            logger.warning(
-                "LCM_LARGE_OUTPUT_TRANSCRIPT_GC_ENABLED is no longer supported (removed in v0.30.0) and is ignored; "
-                "summarized tool rows are no longer rewritten"
-            )
         warn_removed_settings(self._config)
         self._hermes_home = hermes_home
         self._stable_use_lock = threading.Lock()
@@ -3242,7 +3220,7 @@ class LCMEngine(
             "l2_budget_ratio", "summary_prompt_version",
             "embeddings_enabled",
             "dynamic_leaf_chunk_max", "incremental_max_depth",
-            "condensation_fanin", "cache_friendly_condensation_enabled", "cache_friendly_min_debt_groups",
+            "condensation_fanin",
             "threshold_full_sweep_enabled", "summary_prefix_target_tokens", "l3_truncate_tokens",
             "survival_fit", "survival_reserve", "max_assembly_tokens", "reserve_tokens_floor",
             "foreground_soft_seconds", "foreground_hard_seconds", "summary_model", "summary_fallback_models",
@@ -3287,6 +3265,7 @@ class LCMEngine(
             for name, defaults in reversed((
                 ("embeddings_enabled", [0.0, False, 500]),
                 ("dynamic_leaf_chunk_max", [False]),
+                ("threshold_full_sweep_enabled", [False, 2]),
                 ("foreground_soft_seconds", [False, 4, 0.0]),
             )):
                 slot = names.index(name)
