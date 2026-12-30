@@ -822,3 +822,160 @@ def test_an_outdated_hit_is_not_shown_even_before_reopening(tmp_path, monkeypatc
         boot.join_background_stem_backfills(10)
         # An older writer cannot tell us the old text. A stale posting must still never supply a hit.
         assert not ids(store, "昨日的消息")
+
+
+@pytest.mark.parametrize("prefix", ["", "mcp_lcm-x_"])
+@pytest.mark.parametrize("question", ["钥匙", "备用钥匙在哪里"])
+def test_old_answers_leave_room_for_the_message(engine, way, prefix, question):
+    store = engine._store
+    fact = "备用钥匙在大门旁边"
+    fill(store, fact)
+    for count in (60, 180):
+        answer = {"query": question, "hits": [{"snippet": question}]}
+        rows = [{"role": "tool", "tool_name": prefix + name, "tool_call_id": f"{count}-{i}-{name}",
+                 "content": json.dumps({**answer, "n": i}, ensure_ascii=False)}
+                for i in range(count // 2) for name in ("lcm_recall", "lcm_grep")]
+        store.append_batch("earlier", rows, [20] * len(rows), conversation_id="chat-earlier")
+        hits, index = recall(engine, question)
+        assert index == way
+        assert hits[0] == fact and len(hits) == 8
+        assert ids(store, question, limit=8)[0] == 1
+        tools = store.search(question, **ASK, role="tool", limit=8)
+        assert len(tools) == 8 and all(hit["role"] == "tool" for hit in tools)
+        args = {"query": "钥匙", "role": "tool", "session_scope": "all"}
+        grep = json.loads(engine.handle_tool_call("lcm_grep", args))
+        assert len(grep["results"]) == 10 and all(hit["store_id"] != 1 for hit in grep["results"])
+
+
+def test_a_failed_edit_is_rebuilt_from_the_messages(engine, monkeypatch):
+    store = engine._store
+    fill(store, "昨日的消息")
+    assert ids(store, "昨日的消息")
+    conn = store.connection
+
+    # Fail the change to the index. The edit itself has already committed.
+    def deny_once(action, table, *_):
+        if action == sqlite3.SQLITE_INSERT and table == "messages_fts_tri":
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    with store._write_lock:
+        conn.set_authorizer(deny_once)
+        try:
+            with store.atomic():
+                conn.execute("UPDATE messages SET content='今天的通知'")
+        finally:
+            conn.set_authorizer(None)
+        assert boot._stem_metadata(conn, "fts_tri_state") == "reset"
+    boot.join_background_stem_backfills(10)
+    assert complete(conn) and ids(store, "今天的通知") == [1]
+
+
+def test_busy_setup_tries_again_on_the_next_open(tmp_path):
+    path = tmp_path / "busy.db"
+    with closing(MessageStore(path)) as store, closing(sqlite3.connect(path, timeout=1)) as other:
+        with store.atomic():
+            boot.drop_trigrams(store.connection)
+        statements = []
+        other.set_trace_callback(statements.append)
+        with store.atomic(immediate=True):
+            assert not boot.ensure_message_trigram_fts(other, build_message_trigram_fts_spec())
+        assert "PRAGMA busy_timeout=50" in statements
+        assert other.execute("PRAGMA busy_timeout").fetchone() == (1000,)
+        assert boot.ensure_message_trigram_fts(other, build_message_trigram_fts_spec())
+
+
+def test_short_english_tails_do_not_start_a_worker_or_move_the_mark(engine, monkeypatch):
+    store = engine._store
+    with monkeypatch.context() as quiet:
+        quiet.setattr(boot, "_schedule_index", lambda *a: pytest.fail("worker for a short English tail"))
+        for i in range(63):
+            fill(store, f"English message {i}")
+            engine.note_turn_complete()
+        assert not boot._stem_metadata(store.connection, "fts_tri_through")
+    fill(store, "Once more")
+    engine.note_turn_complete()
+    boot.join_background_stem_backfills(10)
+    assert boot._stem_metadata(store.connection, "fts_tri_through") == "64"
+    fill(store, "钥匙")
+    assert ids(store, "钥匙") == [65]
+
+
+def test_twenty_questions_respect_the_same_chat_boundaries_as_words_and_scan(engine, monkeypatch):
+    questions = [
+        "备用钥匙", "大门旁边", "旧服务器", "上周二",
+        "サーバー", "火曜日", "再起動", "会議室",
+        "재시작", "화요일", "오래된", "서버를",
+        "รีสตาร์ท", "เมื่อวัน", "อังคาร", "เซิร์ฟเวอร์",
+        "تشغيل", "الخادم", "القديم", "الثلاثاء",
+    ]
+    store, start = engine._store, 1_750_000_000
+    monkeypatch.setattr(MessageStore, "_index_is_quicker", lambda *a: True)
+    chats = [("now", "chat-now", "telegram"), ("bob", "chat-bob", "telegram"),
+             ("group", "shared", "discord"), ("excluded", "chat-bob", "telegram"),
+             ("forgotten", "shared", "discord"), ("group/agent:helper", "shared", "cli")]
+    for n, (session, chat, source) in enumerate(chats):
+        rows = [dict(role=role, timestamp=start + n, content=f"witness {session} {role} " + " ".join(questions))
+                for role in ("user", "assistant", "tool")]
+        store.append_batch(session, rows, [90] * len(rows), source=source, conversation_id=chat)
+    assert store._catch_up_for_search()
+    store.delete_session_messages("forgotten")
+    excluded = ["excluded"]
+    bounds = {"time_from": start + 1, "time_to": start + 2}
+    common = [{"exclude_session_ids": excluded}, {"exclude_current_session": True},
+              {"time_from": start + 2}, {"time_to": start + 1}, {**bounds, "exclude_session_ids": excluded}]
+    filters = [{}, {"session_id": "group"}, {"session_id": "forgotten"}, {"source": "cli"},
+               {"conversation_id": "shared"}, {"role": "assistant"}, {"role": "user"}, {"role": "tool"},
+               {"exclude_session_ids": ["now", "excluded"]}, *common[2:],
+               dict(**bounds, role="assistant", source="discord", conversation_id="shared",
+                    exclude_session_ids=excluded)]
+
+    def ask(tool, query, options):
+        result = json.loads(engine.handle_tool_call(tool, {"query": query, "limit": 30, **options}))
+        assert "error" not in result and not result.get("timeout")
+        return {r["store_id"] for r in result["hits" if tool == "lcm_recall" else "results"]}
+
+    for n, question in enumerate(questions):
+        for options in filters:
+            words = {r["store_id"] for r in store.search("witness", limit=30, **options)}
+            scan = {r["store_id"] for r in store._search_like("witness", limit=30, **options)}
+            actual = set(ids(store, question, limit=30, **options))
+            assert store._last_fts_index == "trigram"
+            assert actual == words == scan, (question, options)
+        options = common[n % len(common)]
+        recall_filters = {"include": ("all", "verbatim", "summaries")[n % 3], **options}
+        assert ask("lcm_recall", question, recall_filters) == ask("lcm_recall", "witness", recall_filters)
+        scoped = filters[n % len(filters)]
+        scope = "session" if "session_id" in scoped else "current" if n == 0 else "all"
+        args = {"session_scope": scope, "content_scope": "history", **options, **scoped}
+        assert ask("lcm_grep", question, args) == ask("lcm_grep", "witness", args)
+
+    args = dict(query=questions[0], detail="answer_ready", include="verbatim", seen_refs=[], **common[0])
+    first = json.loads(engine.handle_tool_call("lcm_recall", args))["hits"][0]
+    assert first["session_id"] not in excluded
+    args["seen_refs"] = [first["exact_ref"]]
+    more = json.loads(engine.handle_tool_call("lcm_recall", args))["hits"]
+    assert all(hit["session_id"] not in excluded and hit["exact_ref"] != first["exact_ref"] for hit in more)
+
+
+def test_the_worker_waits_for_ingest_even_before_its_first_write(engine, monkeypatch):
+    from threading import Event
+
+    store = engine._store
+    fill(store, "今天的通知")
+    started, writing = Event(), Event()
+    catch_up = boot.catch_up_trigrams
+
+    def observe(*args, **kwargs):
+        writing.set()
+        return catch_up(*args, **kwargs)
+
+    monkeypatch.setattr(boot, "_check_disk_space", lambda path: started.set() or True)
+    monkeypatch.setattr(boot, "catch_up_trigrams", observe)
+    with store.ingest_atomic(prelock=True):
+        store._index_after_turn()
+        assert started.wait(5)
+        assert not writing.wait(0.1)
+        store._acquire_ingest_prelock()
+    boot.join_background_stem_backfills(10)
+    assert writing.is_set() and complete(store.connection)

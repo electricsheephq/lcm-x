@@ -22,7 +22,7 @@ import types
 import unicodedata
 import uuid
 import weakref
-from contextlib import closing, contextmanager, suppress
+from contextlib import closing, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
@@ -163,6 +163,7 @@ class ExternalContentFtsSpec:
         tokenize: str = "",
         state_key: str = "fts_stem",
         partial: bool = False,
+        write_lock=None,
         setup_sql: str = "",
     ) -> None:
         self.table_name = table_name
@@ -174,7 +175,7 @@ class ExternalContentFtsSpec:
         # The optional indexes built in the background (stem, trigram): the prefix of their metadata keys, whether
         # ``content_table`` holds only some of the messages, and what must exist before the index.
         self.state_key = state_key
-        self.partial = partial
+        self.partial, self.write_lock = partial, write_lock
         self.setup_sql = setup_sql
 
 
@@ -3421,7 +3422,8 @@ def ensure_message_trigram_fts(conn: sqlite3.Connection, spec: ExternalContentFt
         state = _stem_metadata(conn, "fts_tri_state")
         if (not state or not get_existing_table_names(conn, [spec.table_name])
                 or not conn.execute("SELECT 1 FROM messages_fts_tri_data WHERE id=1").fetchone()):
-            with conn:
+            from .sqlite_util import _temporary_sqlite_busy_timeout
+            with conn, _temporary_sqlite_busy_timeout([conn], INTEGRITY_SCAN_CLAIM_BUSY_TIMEOUT_MS):
                 conn.execute("BEGIN IMMEDIATE")
                 if state:
                     drop_trigrams(conn)
@@ -3433,13 +3435,14 @@ def ensure_message_trigram_fts(conn: sqlite3.Connection, spec: ExternalContentFt
         # Keep the first pre-image across repeated changes. A savepoint rollback undoes its queue too.
         conn.execute("CREATE TEMP TABLE IF NOT EXISTS tri_changes(id INTEGER PRIMARY KEY, prior TEXT)")
         from .search_query import TRIGRAM_SCRIPT_RANGES
+        # Skip the Unicode range test for ASCII text, especially during bulk deletes.
         script = f"GLOB '*[{TRIGRAM_SCRIPT_RANGES}]*'"
         for op, event, extra in (("delete", "DELETE", ""), ("update", "UPDATE OF content", f" OR new.content {script}")):
             conn.execute(f"""CREATE TEMP TRIGGER IF NOT EXISTS msg_fts_tri_{op} AFTER {event} ON main.messages
-                WHEN old.content {script}{extra} BEGIN
+                WHEN length(CAST(old.content AS BLOB)) != length(old.content) AND old.content {script}{extra} BEGIN
                     INSERT INTO tri_changes VALUES(old.store_id, old.content) ON CONFLICT DO NOTHING;
                 END""")
-        if state == "backfilling":
+        if state in ("backfilling", "reset"):
             dispatch_background_stem_backfill(conn, spec)
         return True
     except sqlite3.Error as exc:
@@ -3448,14 +3451,21 @@ def ensure_message_trigram_fts(conn: sqlite3.Connection, spec: ExternalContentFt
 
 
 def trigram_tail(conn: sqlite3.Connection) -> bool:
-    return bool(conn.execute("SELECT 1 FROM messages WHERE store_id > COALESCE("
-                             "(SELECT CAST(value AS INTEGER) FROM metadata WHERE key='fts_tri_through'),0) LIMIT 1").fetchone())
+    # A short tail without a posting needs neither a thread nor a commit. Recheck at most 63 rows after restart.
+    from .search_query import TRIGRAM_SCRIPT_RANGES
+    return bool(conn.execute(f"""SELECT count(*) = 64 OR max(CASE WHEN
+        length(CAST(content AS BLOB)) != length(content) THEN content GLOB '*[{TRIGRAM_SCRIPT_RANGES}]*' END) FROM
+        (SELECT content FROM messages WHERE store_id > COALESCE(
+            (SELECT CAST(value AS INTEGER) FROM metadata WHERE key='fts_tri_through'),0) LIMIT 64)""").fetchone()[0])
 
 
 def catch_up_trigrams(conn: sqlite3.Connection, spec: ExternalContentFtsSpec, *, background=False) -> bool:
     """Advance the cursor and postings together. Competing processes resume from the last committed page."""
     with conn:
         conn.execute("BEGIN IMMEDIATE")
+        if conn.execute("UPDATE metadata SET value='backfilling' WHERE key='fts_tri_state' AND value='reset'").rowcount:
+            conn.execute("INSERT INTO messages_fts_tri(messages_fts_tri) VALUES('delete-all')")
+            conn.execute("DELETE FROM metadata WHERE key='fts_tri_through'")
         last = int(_stem_metadata(conn, "fts_tri_through") or 0)
         end = conn.execute("SELECT max(store_id) FROM (SELECT store_id FROM messages WHERE store_id > ? "
                            "ORDER BY store_id LIMIT ?)", (last, 100 if background else 300)).fetchone()[0]
@@ -3487,7 +3497,16 @@ def _run_stem_backfill(db_path: str, spec: ExternalContentFtsSpec, stamp: str) -
 
             if spec.partial:
                 conn.execute("PRAGMA secure_delete=ON")
-                while disk_available() and not catch_up_trigrams(conn, spec, background=True):
+                # Yield to the same lock as foreground ingest, including its reads before BEGIN IMMEDIATE.
+                conn.execute("PRAGMA busy_timeout=0")
+                while disk_available():
+                    try:
+                        with spec.write_lock or nullcontext():
+                            if catch_up_trigrams(conn, spec, background=True):
+                                break
+                    except sqlite3.OperationalError as exc:
+                        if not _is_sqlite_lock_error(exc):
+                            raise
                     time.sleep(0.03)
                 return
             if not disk_available():

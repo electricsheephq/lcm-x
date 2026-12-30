@@ -706,16 +706,13 @@ def build_message_stem_fts_spec() -> ExternalContentFtsSpec:
     )
 
 
-def build_message_trigram_fts_spec() -> ExternalContentFtsSpec:
-    """Pieces of three characters of the messages written in Arabic, Thai, Korean, Japanese or Chinese.
-
-    A word of one or two characters is found as the beginning of a piece, so the view adds two spaces: the last
-    character of a message begins a piece too."""
+def build_message_trigram_fts_spec(write_lock=None) -> ExternalContentFtsSpec:
+    """Pad by two spaces so even the last character begins a searchable piece."""
     script = f"GLOB '*[{TRIGRAM_SCRIPT_RANGES}]*'"
     return ExternalContentFtsSpec(
         table_name="messages_fts_tri", content_table="messages_tri_text",
         content_rowid="store_id", indexed_column="content", tokenize="trigram",
-        state_key="fts_tri", partial=True,
+        state_key="fts_tri", partial=True, write_lock=write_lock,
         setup_sql="CREATE VIEW IF NOT EXISTS messages_tri_text AS "
                   f"SELECT store_id, content || '  ' AS content FROM messages WHERE content {script}",
         trigger_sqls=(),  # No reader or other writer depends on a trigram tokenizer.
@@ -1412,7 +1409,7 @@ class MessageStore:
         self._conn.commit()
         # False: a busy writer deferred stem init, so this handle reads only the plain index.
         self._stem_usable = ensure_message_stem_fts(self._conn, build_message_stem_fts_spec())
-        self._trigram_usable = ensure_message_trigram_fts(self._conn, build_message_trigram_fts_spec())
+        self._trigram_usable = ensure_message_trigram_fts(self._conn, build_message_trigram_fts_spec(self._write_lock))
 
     def _ensure_source_column(self) -> None:
         columns = {
@@ -3119,7 +3116,7 @@ class MessageStore:
 
     def _index_after_turn(self) -> None:
         if self._trigram_usable and trigram_tail(self._conn):
-            dispatch_background_stem_backfill(self._conn, build_message_trigram_fts_spec())
+            dispatch_background_stem_backfill(self._conn, build_message_trigram_fts_spec(self._write_lock))
 
     def _flush_trigrams(self):
         # Even SQLITE_FULL can roll the transaction back. Wait for the outermost commit.
@@ -3153,6 +3150,13 @@ class MessageStore:
             with suppress(sqlite3.Error), _temporary_sqlite_busy_timeout([conn], 0):
                 held_checkpoint(conn, wait=0, mode="TRUNCATE")
         except sqlite3.Error as exc:
+            with suppress(sqlite3.Error), _temporary_sqlite_busy_timeout([conn], 50):
+                with conn:
+                    conn.execute("UPDATE metadata SET value='reset' WHERE key='fts_tri_state'")
+                    conn.execute("DELETE FROM tri_changes")
+                if conn.execute("SELECT 1 FROM messages_fts_tri_data WHERE id=1").fetchone():
+                    dispatch_background_stem_backfill(conn, build_message_trigram_fts_spec(self._write_lock))
+                    return
             self._trigram_usable = False
             _failed_trigrams.add(self.db_identity)
             logger.warning("Trigram writes disabled until restart: %s", exc)
@@ -3694,10 +3698,7 @@ class MessageStore:
         return results
 
     def _search_trigrams(self, query: str, *args: Any, **kwargs: Any) -> List[Dict[str, Any]] | None:
-        """Recall's question with Arabic, Thai, Korean, Japanese or Chinese in it, from the trigram index.
-
-        Words of another script in it are asked of the word index as well: a message holds such a word if either index
-        says so. None: not such a question, or no complete index; ``search`` goes on."""
+        """Also ask the word index about other scripts. Return None to use the ordinary search."""
         pieces, pairs, words = trigram_terms(query)
         usable = getattr(self, "_trigram_usable", True) and getattr(self, "_fts_usable", True)
         if not (pieces or pairs) or not usable or self._index_state("fts_tri_state") != "ready":
@@ -4291,10 +4292,23 @@ class MessageStore:
         base_args = list(args)
         if _pieces is not None:
             by_places = _pieces.by_places
-            best = self._best_by_pieces(
-                " AND ".join(where), args, _pieces, compute_search_candidate_cap(limit) if by_places else limit, sort)
-            found = {row[0]: row for row in self._conn.execute(
-                f"SELECT {select_columns} FROM messages WHERE store_id IN (SELECT value FROM json_each(?))", (json.dumps(list(best)),))}
+            cap = compute_search_candidate_cap(limit) if by_places else limit
+
+            def page():
+                best = self._best_by_pieces(" AND ".join(where), args, _pieces, cap, sort)
+                rows = self._conn.execute(
+                    f"SELECT {select_columns} FROM messages WHERE store_id IN (SELECT value FROM json_each(?)) "
+                    f"AND {' AND '.join(where)}", [json.dumps(list(best)), *args])
+                return best, {row[0]: row for row in rows}
+
+            best, found = page()
+            own = {i for i, row in found.items() if role is None and is_own_answer(self._row_to_dict(row))}
+            if own and len(best) == cap and len(found) - len(own) < limit:
+                # The window can contain only old answers. Keep them behind the second page, as in the scan below.
+                where.append(f"NOT {_own_answer_sql()}")
+                more, rows = page()
+                best = {**more, **{i: value for i, value in best.items() if i in own}}
+                found.update(rows)
             if _copy_ids is None and any(_could_be_head_copy(row[3], row[4]) for row in found.values()):
                 raise _HeadCopySearchNeeded(session_id)
             hits: List[Dict[str, Any]] = []
@@ -4320,6 +4334,8 @@ class MessageStore:
                 hits.sort(key=lambda hit: _fallback_result_sort_key(hit, sort))
                 for hit in hits:
                     hit.pop("_fallback_score")
+            if own:
+                hits.sort(key=is_own_answer)
             return hits[:limit]
         normalized_sort = normalize_search_sort(sort)
         results: List[Dict[str, Any]] = []
