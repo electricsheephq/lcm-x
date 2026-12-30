@@ -393,7 +393,7 @@ def test_a5_disk_floor(world, clone):
     space = cv.FLOOR
     result = cv.build(home, COPY, free_space=lambda _: space, clone=try_clone)
     assert result['code'] == 'view_disk_floor'
-    space += 2 * copy.joinpath('gen-1/lcm.db').stat().st_size
+    space += 3 * copy.joinpath('gen-1/lcm.db').stat().st_size
     assert cv.build(home, COPY, free_space=lambda _: space, clone=try_clone)['code'] == 'ok'
     assert cv.build(home, COPY, free_space=lambda _: 0)['code'] == 'ok'
     old = json.loads((copy / 'view.json').read_bytes())
@@ -715,10 +715,10 @@ def test_r3_floor_before_clone(world, clone_ok):
         if clone_ok:
             shutil.copyfile(source, target)
         return clone_ok
-    result = cv.build(home, COPY, free_space=lambda _: cv.FLOOR + 2 * size - 1, clone=clone)
+    result = cv.build(home, COPY, free_space=lambda _: cv.FLOOR + 3 * size - 1, clone=clone)
     assert result['code'] == 'view_disk_floor', result
     assert not attempted and not list(copy.glob('*.tmp-*'))
-    assert cv.build(home, COPY, free_space=lambda _: cv.FLOOR + 2 * size, clone=clone)['code'] == 'ok'
+    assert cv.build(home, COPY, free_space=lambda _: cv.FLOOR + 3 * size, clone=clone)['code'] == 'ok'
     assert attempted == [True]
 
 
@@ -1229,7 +1229,7 @@ def test_r5_upload_competes_with_view(world, monkeypatch):
     # Keep the forget out of the uploader's origin; it belongs to this replica.
     (copy / 'removed.json').write_text(json.dumps({'format': 1, 'session_ids': [H], 'row_ids': []}))
     size = (copy / 'gen-1/lcm.db').stat().st_size
-    available = cv.FLOOR + 2 * size
+    available = cv.FLOOR + 3 * size
     codes, waits, remaining = [], [], []
     stage = cp._stage
     def bounded(fd, seconds):
@@ -1256,7 +1256,7 @@ def test_r5_upload_competes_with_view(world, monkeypatch):
                         chain_check=lambda *a: None, after_create=lambda m: {}, prepare_manifest=lambda m: None)
     assert codes == ['view_busy', 'view_disk_floor'], codes
     assert waits == [600, 600]
-    assert remaining and cp.DISK_MARGIN <= remaining[0] < cv.FLOOR + 2 * size
+    assert remaining and cp.DISK_MARGIN <= remaining[0] < cv.FLOOR + 3 * size
     assert result['generation'] == 1 and not (copy / 'view.json').exists()
 
 
@@ -1284,7 +1284,7 @@ def test_r6_abandoned_build_before_floor(world, tmp_path, reader_holds_view):
     (outside / 'keep').write_bytes(b'symlink control')
     symlink = copy / ('view-2-1-' + 'c' * 16 + '.tmp-' + 'd' * 32)
     symlink.symlink_to(outside, target_is_directory=True)
-    floor = cv.FLOOR + 2 * (copy / 'gen-2/lcm.db').stat().st_size
+    floor = cv.FLOOR + 3 * (copy / 'gen-2/lcm.db').stat().st_size
     checks, steps = [], []
     def free_space(_):
         available = floor - (abandoned_bytes if abandoned.exists() else 0)
@@ -1327,7 +1327,7 @@ def test_r6_abandoned_build_removal_failure(world, monkeypatch, capsys, enough_f
             raise PermissionError('synthetic removal refusal')
         return original(path, *args, **kwargs)
     monkeypatch.setattr(cv.shutil, 'rmtree', fail_removal)
-    floor = cv.FLOOR + 2 * (copy / 'gen-1/lcm.db').stat().st_size
+    floor = cv.FLOOR + 3 * (copy / 'gen-1/lcm.db').stat().st_size
     checks = []
     def free_space(_):
         checks.append(True)
@@ -1376,7 +1376,7 @@ def test_r7_renamed_orphan_before_floor(world):
     orphan_bytes = r7_bytes(orphan)
     assert 0 < orphan_bytes < 5_000_000
     r7_advance(copy, 3)
-    floor = cv.FLOOR + 2 * (copy / 'gen-3/lcm.db').stat().st_size
+    floor = cv.FLOOR + 3 * (copy / 'gen-3/lcm.db').stat().st_size
     checks = []
     pointer = (copy / 'view.json').read_bytes()
     def free_space(_):
@@ -1430,7 +1430,7 @@ def test_r7_released_reader_before_floor(world):
         assert old.is_dir()
         old_bytes = r7_bytes(old)
         r7_advance(copy, 3)
-        floor = cv.FLOOR + 2 * (copy / 'gen-3/lcm.db').stat().st_size
+        floor = cv.FLOOR + 3 * (copy / 'gen-3/lcm.db').stat().st_size
         pointer = (copy / 'view.json').read_bytes()
         checks = []
         def free_space(_):
@@ -1472,7 +1472,7 @@ def test_r7_held_temp_before_floor(world, tmp_path):
         (path / 'keep').write_bytes(b'near miss control')
     regular = copy / ('view-3-1-' + 'a' * 16)
     regular.write_bytes(b'regular file control')
-    floor = cv.FLOOR + 2 * (copy / 'gen-2/lcm.db').stat().st_size
+    floor = cv.FLOOR + 3 * (copy / 'gen-2/lcm.db').stat().st_size
     checks = []
     def free_space(_):
         checks.append(True)
@@ -1508,7 +1508,7 @@ def test_r7_cleanup_stderr_cannot_affect_build(world, monkeypatch, capsys, stder
     class BrokenStderr:
         def write(self, _):
             raise RuntimeError('synthetic stderr refusal')
-    floor = cv.FLOOR + 2 * (copy / 'gen-1/lcm.db').stat().st_size
+    floor = cv.FLOOR + 3 * (copy / 'gen-1/lcm.db').stat().st_size
     checks = []
     def free_space(_):
         checks.append(True)
