@@ -1802,6 +1802,8 @@ end of the chat alone. Compaction still takes priority.
 A provider with a shared limit can delay your request. If a background call
 hits a rate or quota limit during a turn, preparation pauses for the profile
 and that route goes back to working only between turns.
+If your provider allows very few requests at a time and your answers wait,
+`LCM_BACKGROUND_LEAF_PREP_ENABLED=false` switches preparation off.
 When a long chat fills up, it can reuse that work and answer sooner. This can
 send more text to the summary model, including work the chat never uses.
 To turn both steps off, set `LCM_BACKGROUND_LEAF_PREP_ENABLED=false` and restart Hermes.
