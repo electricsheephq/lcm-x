@@ -1,5 +1,3 @@
-- Changed: Long chats can pause for less time because LCM-X prepares summaries between turns
-  on hosted models with spare capacity. This can send more text to the summary model.
-  Chats without a usable prepared summary keep the usual foreground compaction.
-  If compaction overtakes the worker twice, preparation pauses until turns slow down.
-  Set `LCM_BACKGROUND_LEAF_PREP_ENABLED=false` and restart Hermes to turn it off (#787, #4026).
+- Changed: On hosted models with spare capacity, LCM-X prepares summaries between turns so long chats can pause for less time.
+  This can send more text to the summary model, but typing `/compress` with or without a topic keeps the usual input budget for new summaries.
+  To turn preparation off, set `LCM_BACKGROUND_LEAF_PREP_ENABLED=false` and restart Hermes (#787, #4026).

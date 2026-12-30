@@ -6458,7 +6458,12 @@ class CompactionMixin:
                 waiting = waiting_tokens(len(candidate_raw) - len(rest))
 
         # Ready pieces keep their own boundaries. Cap the call, including stored rows and saved previews.
-        if (not state.forced and not state.force_overflow and not state.preparing_promotion
+        # A typed /compress keeps explicit sizes, even on a full sweep.
+        if state.forced and not state.force_overflow and not state.preparing_promotion:
+            chunk = self._config.leaf_chunk_tokens
+            if self._foreground_leaf_minimum(chunk) < chunk:
+                leaf.ordinary_budget = _FREE_EXIT_CHUNK_TOKENS
+        elif (not state.forced and not state.force_overflow and not state.preparing_promotion
                 and self._config.background_leaf_prep_enabled and self._config.background_merge_prep_enabled
                 and self._config.leaf_chunk_tokens > _FREE_EXIT_CHUNK_TOKENS
                 and (state.threshold_full_sweep_active
@@ -6720,7 +6725,8 @@ class CompactionMixin:
             if target > budget and leaf.hidden_summary_route is not None and self._summary_route_available():
                 hidden_budget = target
 
-        if leaf.ordinary_budget and leaf.prepared is None:
+        # A stamped typed call already selected whole rows with label charges. Clip only their bodies.
+        if leaf.ordinary_budget and leaf.prepared is None and not (state.forced and leaf.stamped_budget is not None):
             budget = min(budget, leaf.ordinary_budget)
         larger = False
         for limit in (hidden_budget, None):
