@@ -1,6 +1,5 @@
 """#1201: display-only summaries, visible carriers, and auxiliary prompt isolation."""
 
-import hashlib
 import json
 import os
 import sqlite3
@@ -13,11 +12,10 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from hermes_lcm import assertion_extraction, escalation, extraction, selective_compiler
+from hermes_lcm import escalation, selective_compiler
 from hermes_lcm import expand_query_tools
 from tests.harness import make_engine
 from hermes_lcm import engine as engine_module
-from hermes_lcm.assertion_store import SourceSnapshot
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.engine import LCMEngine
@@ -54,7 +52,7 @@ def host(monkeypatch):
 def engine(tmp_path, monkeypatch):
     instance = LCMEngine(config=LCMConfig(
         database_path=str(tmp_path / "l.db"), fresh_tail_count=4,
-        leaf_chunk_tokens=100, extraction_enabled=False,
+        leaf_chunk_tokens=100,
         temporal_rollups_enabled=False,
     ), hermes_home=str(tmp_path / "home"))
     instance.on_session_start("issue-1201", platform="cli", context_length=200_000)
@@ -68,7 +66,7 @@ def engine(tmp_path, monkeypatch):
 def expansion_engine(tmp_path, monkeypatch):
     instance = make_engine(
         tmp_path, window=200_000, session_id="issue-1201", fresh_tail_count=4,
-        leaf_chunk_tokens=100, extraction_enabled=False, temporal_rollups_enabled=False,
+        leaf_chunk_tokens=100, temporal_rollups_enabled=False,
     )
     monkeypatch.setattr(engine_module, "summarize_with_escalation",
                         lambda *a, **k: ("Earlier work completed.\nExpand for details about: work", 1))
@@ -505,6 +503,7 @@ def _r2_survival_fit_standalone_summary(engine, monkeypatch, key, path):
 @pytest.mark.usefixtures("old_joined_rows")
 @pytest.mark.parametrize("key", ["model_only"])
 @pytest.mark.parametrize("path", ["direct", "normal-compress", "exception-compress"])
+@pytest.mark.usefixtures("local_token_estimate")
 def test_r2_survival_fit_stamps_standalone_summary(engine, monkeypatch, key, path):
     _r2_survival_fit_standalone_summary(engine, monkeypatch, key, path)
 
@@ -512,6 +511,7 @@ def test_r2_survival_fit_stamps_standalone_summary(engine, monkeypatch, key, pat
 @pytest.mark.skipif(not os.environ.get("LCM_REAL_HERMES_SRC"), reason="no real Hermes source supplied")
 @pytest.mark.parametrize("key", ["model_only"])
 @pytest.mark.parametrize("path", ["direct", "normal-compress", "exception-compress"])
+@pytest.mark.usefixtures("local_token_estimate")
 def test_r2_survival_fit_standalone_summary_real_host(engine, monkeypatch, tmp_path, key, path):
     fitted = _r2_survival_fit_standalone_summary(engine, monkeypatch, key, path)
     merged = _real_merge(fitted, tmp_path)
@@ -743,7 +743,7 @@ def test_t6_existing_metadata(engine, monkeypatch):
     assert metadata == {"origin": "recall", "model_only": False}
 
 
-@pytest.mark.parametrize("builder", ["summary-l1", "summary-l2", "extraction", "assertion",
+@pytest.mark.parametrize("builder", ["summary-l1", "summary-l2",
                                     "selective", "expansion"])
 def test_t7_auxiliary_prompt_builders_never_forward_live_rows(expansion_engine, monkeypatch, tmp_path, builder):
     engine = expansion_engine
@@ -763,14 +763,6 @@ def test_t7_auxiliary_prompt_builders_never_forward_live_rows(expansion_engine, 
         prompt = (escalation._build_l1_prompt(serialized, 100, 0) if builder == "summary-l1"
                   else escalation._build_l2_prompt(serialized, 100))
         escalation._call_llm_for_summary(prompt, 100)
-    elif builder == "extraction":
-        extraction.extract_before_compaction(serialized, str(tmp_path / "notes"))
-    elif builder == "assertion":
-        content = rows[0]["content"]
-        snapshot = SourceSnapshot(1, "issue-1201", "cli", "user", content, 1,
-                                  hashlib.sha256(content.encode()).hexdigest())
-        prompt = assertion_extraction.build_structured_assertion_prompt(snapshot, SimpleNamespace(query_assertions=lambda **k: []))
-        assertion_extraction._call_structured_assertion_llm(prompt, "", 1)
     elif builder == "selective":
         selective_compiler.call_selective_auxiliary_selector({
             "status": "selector_required", "prompt": selective_compiler._prompt(

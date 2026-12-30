@@ -1,14 +1,13 @@
 """View-map coverage must include enabled feature tables, not just capture core."""
 
 from contextlib import closing
-import json
 import sqlite3
 
 import pytest
 
 from hermes_lcm import claude_code_store as cc, cloud_view
 from hermes_lcm.config import LCMConfig
-from hermes_lcm.entity_store import EntityStore
+from tests.legacy_facts import ENTITY_TABLES, add_entity_tables
 from tests.test_claude_code_store import _entry, _transcript
 
 
@@ -52,20 +51,10 @@ def test_a3_table_map_capture(tmp_path):
 
 def test_a3_table_map_entity_memory(tmp_path):
     database, ids = capture_store(tmp_path)
-    with closing(EntityStore(database, profile_key='synthetic-profile')) as entities:
-        entity = entities.create_entity('synthetic entity')
-        entities.add_alias(entity, PLANTED, source_store_ids=[ids[HIDDEN]])
-        entities.add_note(PLANTED, entity_id=entity, cites=[ids[HIDDEN]])
-        entities.add_note(PLANTED + ' and visible control', entity_id=entity,
-                          cites=[ids[HIDDEN], ids[VISIBLE]])
-        notes = entities.connection.execute('SELECT text,cites FROM lcm_memory_notes ORDER BY rowid').fetchall()
-        assert [(row[0], json.loads(row[1])) for row in notes] == [
-            (PLANTED, [ids[HIDDEN]]),
-            (PLANTED + ' and visible control', [ids[HIDDEN], ids[VISIBLE]])]
-        assert any(PLANTED in row[0] for row in entities.connection.execute(
-            'SELECT payload_json FROM lcm_memory_events'))
+    with closing(sqlite3.connect(database)) as conn:
+        add_entity_tables(conn, cites=[ids[HIDDEN]])
         with pytest.raises(sqlite3.IntegrityError, match='append-only'):
-            entities.connection.execute('DELETE FROM lcm_memory_events')
+            conn.execute('DELETE FROM lcm_memory_events')
     assert cc.leave_readable(database)
     assert database.stat().st_size < 5_000_000
     assert_mapped(database)
@@ -79,15 +68,13 @@ def test_a3_table_map_entity_memory(tmp_path):
     copy.mkdir(parents=True)
     shutil.copytree(database.parent, copy / 'gen-1')
     (copy / 'current').write_text('1')
-    entity_tables = ('lcm_entities', 'lcm_entity_aliases', 'lcm_entity_keys',
-                     'lcm_memory_notes', 'lcm_memory_events', 'lcm_memory_host_file_revisions')
-    assert all(cloud_view.TABLES.get(t) == 'unsupported' for t in entity_tables)
-    before = {t: sql(database, f'SELECT * FROM {t}') for t in entity_tables}
+    assert all(cloud_view.TABLES.get(t) == 'unsupported' for t in ENTITY_TABLES)
+    before = {t: sql(database, f'SELECT * FROM {t}') for t in ENTITY_TABLES}
     folder, _ = built((home, copy, {}))
     assert (folder / 'lcm.db').stat().st_ino == (copy / 'gen-1/lcm.db').stat().st_ino
     forget(home, HIDDEN)
     assert cloud_view.build(home, COPY)['code'] == 'view_unsupported_table'
-    assert {t: sql(copy / 'gen-1/lcm.db', f'SELECT * FROM {t}') for t in entity_tables} == before
+    assert {t: sql(copy / 'gen-1/lcm.db', f'SELECT * FROM {t}') for t in ENTITY_TABLES} == before
 
 
 @pytest.mark.parametrize('plant', [False, True])
@@ -114,12 +101,11 @@ def test_a3_every_capture_feature(tmp_path, plant):
 
 
 def test_a3_empty_entity_tables(tmp_path):
-    from hermes_lcm.db_bootstrap import ensure_entity_tables
     from tests.test_cloud_view import COPY, built, forget
     import shutil
     database, _ = capture_store(tmp_path)
     with closing(sqlite3.connect(database)) as conn:
-        ensure_entity_tables(conn)
+        add_entity_tables(conn)
     home = tmp_path / 'local'
     home.mkdir()
     shutil.copyfile(database, home / 'lcm.db')

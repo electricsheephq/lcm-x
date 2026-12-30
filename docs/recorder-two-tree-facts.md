@@ -91,7 +91,7 @@ the callback's code object and name, then call the original registrar unchanged.
 
 Paths into the engine that are not roots (declared gaps): background threads started by the engine itself
 (maintenance scheduler, embedding maintenance, background leaf prep), whose summary calls appear as `bg` roots;
-direct `call_llm` callers (`extraction.py`, `assertion_extraction.py`, `host_evidence.py`, `selective_compiler.py`,
+direct `call_llm` callers (`host_evidence.py`, `selective_compiler.py`,
 `expand_query_tools.py`), whose tables are outside the comparison. Engine names H reads that LCM does not define
 (`get_active_compression_failure_cooldown`, `note_usage_less_response`, `snapshot_preflight_display_tokens`, ...)
 are guarded by `getattr` in H and are not store-affecting. `name` and `_last_compress_aborted` are properties

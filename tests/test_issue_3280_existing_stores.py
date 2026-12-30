@@ -8,7 +8,7 @@ import json
 import sqlite3
 import time
 from contextlib import closing
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta
 
 import pytest
 
@@ -119,7 +119,7 @@ def test_readers_move_nothing_and_the_descriptions_say_what_the_opening_will_do(
     assert json.dumps(engine.get_tool_schemas()) == described and _metadata(h.path)[NOTE] == BKK
 
 
-def test_a_move_costs_at_most_45_calls_and_older_days_come_when_asked_for(older):
+def test_a_move_costs_at_most_45_texts_and_older_days_come_when_asked_for(older):
     h = older(120)
     engine = h.update()
     h.settle()
@@ -135,7 +135,7 @@ def test_a_move_costs_at_most_45_calls_and_older_days_come_when_asked_for(older)
     # A question for an old day brings that day and no other.
     day = "2026-03-10"
     waiting = lambda: h.store.connection.execute(  # noqa: E731
-        "SELECT COUNT(*) FROM lcm_rollups WHERE source_fingerprint GLOB 'waits:*' AND status='stale'").fetchone()[0]
+        "SELECT COUNT(*) FROM lcm_rollups WHERE period_kind='day' AND source_fingerprint='waits:' AND status='stale'").fetchone()[0]
     left = waiting()
     answer = h.recent(f"date:{day}")
     assert answer["time_zone"] == BKK and f"Entry {day} 2." in json.dumps(answer)
@@ -157,12 +157,17 @@ def test_a_day_that_never_had_a_row_waits_for_a_question_too(older):
     h = older(60)
     with h.store.connection as conn:
         conn.execute("DELETE FROM lcm_rollups WHERE period_kind='day' AND period_start<'2026-05-27'")
+    h.leaf(days._ts(date(2026, 5, 10), 4), "An invalidation pending at the update.")
     h.update()
     h.settle()
     assert min(start for kind, start in _texts(h) if kind == "day") == "2026-05-27" and len(h.calls) < 20
+    assert h.store.get_rollup("day", "2026-05-10", days.SCOPE)["source_fingerprint"] == "waits:"
     h.recent("date:2026-05-10")
     h.run(seed=h.seeds.pop())
     assert ("day", "2026-05-10") in _texts(h)
+    h.leaf(days._ts(date(2026, 4, 8), 4), "Coverage first published after the update.")
+    h.settle()
+    assert ("day", "2026-04-08") in _texts(h)
 
 
 def test_going_back_to_utc_days_costs_no_more_than_the_way_there(older):
@@ -268,19 +273,14 @@ def test_a_zone_somebody_sets_and_the_switch_do_not_wait(older):
     assert stored_rollup_zone(h.store.connection) == "UTC"
 
 
-def test_in_utc_the_old_texts_stay_and_the_next_week_is_built_from_them(older):
+def test_in_utc_the_old_texts_and_the_way_of_building_stay(older):
     h = older(12)
-    before = {row[:5] for row in _rows(h) if row[3] == "ready"}
+    before = _metadata(h.path), _rows(h)
     h.update(hermes="UTC")
-    assert _metadata(h.path)[NOTE] == "UTC"
     h.settle()
-    assert not h.calls and before <= {row[:5] for row in _rows(h)}
-    for n in range(1, 5):
-        h.leaf(days._ts(LAST + timedelta(days=n)), "Entry.")
-    h.clock.current = datetime(2026, 6, 16, 12, tzinfo=timezone.utc)
-    h.settle()
-    assert ("week", "2026-06-08") in _texts(h) and ("day", "2026-06-12") in _texts(h) and ("day", "2026-06-10") not in _texts(h)
-    assert len(h.calls) == 4 and "rollup_time_zone" not in _metadata(h.path)
+    assert not h.calls and (_metadata(h.path), _rows(h)) == before
+    h.update(hermes=BKK)
+    assert _metadata(h.path)[NOTE] == BKK
 
 
 def test_a_store_that_is_being_written_gets_its_zone_at_the_next_opening(older, host):  # noqa: F811

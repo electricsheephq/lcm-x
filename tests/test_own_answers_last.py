@@ -10,6 +10,7 @@ from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.externalize import extract_externalized_ref
+from hermes_lcm.search_query import agent_grep_operands
 from hermes_lcm.store import _own_answer_sql, is_own_answer
 from hermes_lcm.tool_registry import TOOL_REGISTRY
 from tests.test_issue_2225_reader_payload_search import TOKEN, archive, payload_hits  # noqa: F401 - pytest fixture
@@ -212,6 +213,59 @@ def test_an_own_answer_that_found_nothing_costs_no_message_its_place(engine, sor
     assert set(hits[:12]) == set(others) and hits[12:] == [empty]
 
 
+@pytest.mark.parametrize("query, answer, found", [
+    ("spare key", {"names_searched": ["spare key", "shed"], "mention_count": 0, "sessions": []}, False),
+    ("spare key", {"names_searched": ["Ann"], "sessions": [{"snippets": ["the >>>spare<<< key"]}]}, True),
+    ("cat dog", {"query": "cat dog", "results": [{"snippet": "concatenate dog"}]}, False),
+    ("cat dog", {"query": "cat dog", "results": [{"snippet": "a dog\nCat"}]}, True),
+    ("session limit", {"query": "session limit", "session_scope": "current", "results": [], "limit": 10}, False),  # only names
+    ("session limit", {"limit": 10, "results": [{"session_id": "s1", "snippet": "a new session"}]}, False),
+    ("session limit", {"limit": 10, "results": [{"session_id": "s1", "snippet": "session: the limit is 5"}]}, True),
+    ("archive retention", {"limit": 10, "results": [{"snippet": 'Choose "Archive": retention is 30 days.'}]}, True),
+    ("max_tokens 4096", {"limit": 10, "results": [{"snippet": '{"temperature": 0.7, "max_tokens": 4096}'}]}, True),
+    ("max_tokens 4096", {"query": '{"max_tokens":4096}', "results": [{"snippet": 'we set {"max_tokens":4096}'}]}, True),
+    ("max_tokens 4096", {"prompt": '{"max_tokens":4096}', "results": [{"snippet": 'we set {"max_tokens":4096}'}]}, True),
+    ("max_tokens 4096", {"query": '{"max_tokens":4096}', "results": [{"snippet": "nothing of that"}]}, False),
+    ("archive limit", {"limit": 10, "results": [{"snippet": 'Choose "Archive": retention is 30 days.'}]}, False),
+    ("invoices dog", {"query": "invoices dog", "results": [{"snippet": "one invoice of the dog"}]}, True),
+    ("invo* dog", {"query": "invo* dog", "results": [{"snippet": "one invoice of the dog"}]}, True),
+    ("organiz* shed", {"query": "organiz* shed", "results": [{"snippet": "the organization of the shed"}]}, True),
+    ("reports notes", {"query": "reports notes", "results": [{"snippet": "C:\\reports\\notes"}]}, True),
+    ('"spare keys" shed', {"query": "spare keys shed", "results": [{"snippet": "the spare key is in the shed"}]}, False),
+    ('"spare key" shed', {"query": "spare key shed", "results": [{"snippet": "the key is spare, in the shed"}]}, False),
+    ('"spare key" shed', {"query": "spare key shed", "results": [{"snippet": "the spare key is in the shed"}]}, True),
+])
+def test_an_own_answer_found_the_words_only_when_its_hits_hold_them_as_words(query, answer, found):
+    text = json.dumps(answer)
+    wrapped = json.dumps({"result": text})  # as an MCP client wraps it
+    for content in (text, wrapped, f"<note>\n{wrapped}\n</note>", text[:-1], wrapped[:-2]):  # the last two are cut off
+        assert tools._found_every_word(content, agent_grep_operands(query)[2]) is found, content
+
+
+def test_an_empty_answer_whose_field_names_match_costs_no_message_its_place(engine):
+    engine.on_session_start("now", conversation_id="now", context_length=200_000)
+    talk(engine, ["Something else."], ["session limit"], ("lcm_grep",))
+    messages = engine._store.append_batch("now", [{"role": "user", "content": f"The session number {n} went well."} for n in range(10)])
+    assert {hit["store_id"] for hit in ask(engine, "lcm_grep", "session limit")} == set(messages)
+
+
+def test_a_word_in_quotes_in_an_earlier_answer_keeps_its_place(engine):
+    engine.on_session_start("now", conversation_id="now", context_length=200_000)
+    shown = json.dumps({"query": "x", "limit": 10, "results": [{"snippet": 'Choose "Archive": retention is 30 days.'}]})
+    own = engine._store.append("now", {"role": "tool", "tool_name": "lcm_grep", "tool_call_id": "c1", "content": shown})
+    engine._store.append_batch("now", [{"role": "user", "content": f"retention number {n}"} for n in range(2)])
+    hits = ask(engine, "lcm_grep", "archive retention", sort="recency", limit=2)
+    assert len(hits) == 2 and hits[-1]["store_id"] == own
+
+
+def test_an_own_answer_that_cannot_be_checked_has_not_found_the_words(monkeypatch):
+    def refused(*_args):
+        raise tools.sqlite3.OperationalError("out of memory")
+    assert tools._found_every_word("the spare key", ["spare", "key"])
+    monkeypatch.setattr(tools.sqlite3, "connect", refused)
+    assert not tools._found_every_word("the spare key", ["spare", "key"])
+
+
 @pytest.mark.parametrize("name", ["lcm_expand", "mcp__lcm-x__lcm_expand"])
 def test_an_opened_saved_output_is_found_like_the_output_itself(engine, name):
     """The store holds only a stub of a saved output, so what ``lcm_expand`` opened is the one row with its text."""
@@ -365,6 +419,24 @@ def test_hermes_too_shows_saved_own_answers_of_other_chats_last(archive, scope):
     assert [hit.get("tool_name") for hit in hits] == [None, "lcm_load_session"] and hits[0]["ref"] == ref
 
 
+@pytest.mark.parametrize("limit, kept", [(2, True), (3, True), (10, True), (1, False)])
+def test_a_found_file_does_not_push_the_own_answer_that_found_the_words_off_the_page(archive, limit, kept):  # noqa: F811
+    ref, _ = archive.save("other", "padding " * 1700 + FACT["en"])
+    archive.store.append_batch("now", [{"role": "user", "content": f"shed number {number}"} for number in range(14)])
+    own = archive.store.append("now", {"role": "tool", "tool_name": "lcm_recall", "content": json.dumps({"hits": [{"snippet": FACT["en"]}]})})
+    hits = [hit.get("ref") or hit["store_id"] for hit in hermes_grep(archive, query="spare key shed", limit=limit)["results"]]
+    assert len(hits) == limit and hits[0] == ref and (hits[-1] == own) is kept
+
+
+def test_a_message_that_holds_the_words_stays_before_the_own_answer_when_files_join(archive):  # noqa: F811
+    for chat in ("a", "b", "c"):
+        archive.save(chat, f"padding {chat} " * 1700 + FACT["en"])
+    messages = archive.store.append_batch("now", [{"role": "user", "content": f"{FACT['en']} {number}"} for number in range(2)])
+    archive.store.append("now", {"role": "tool", "tool_name": "lcm_recall", "content": json.dumps({"hits": [{"snippet": FACT["en"]}]})})
+    hits = hermes_grep(archive, query="spare key shed", limit=4)["results"]
+    assert [hit["type"] for hit in hits] == ["externalized"] * 3 + ["message"] and hits[3]["store_id"] in messages
+
+
 def test_an_opened_saved_output_does_not_keep_the_other_files_unread(archive):  # noqa: F811
     ref, _ = archive.save("other", "padding " * 1700 + TOKEN)
     opened = archive.store.append("asked", {"role": "tool", "tool_name": "lcm_expand", "tool_call_id": "c1", "content": json.dumps(
@@ -410,17 +482,7 @@ def test_a_saved_own_answer_keeps_the_last_place_only_when_it_found_the_words(ar
         assert (hits[9] == ref) is found and not any("_found" in hit for hit in result["results"])
 
 
-def test_lcm_memory_counts_every_mention_when_own_answers_fill_its_window(engine):
-    engine.on_session_start("one", conversation_id="one", context_length=200_000)
-    message = engine._store.append("one", {"role": "user", "content": CHINESE})
-    crowd(engine, 1000, CHINESE + CHINESE, "one")
-    engine._config.entities_enabled = True
-    card = json.loads(tools.lcm_memory({"action": "lookup", "name": "蓝色石头", "limit": 3}, engine=engine))
-    assert card["mention_count"] == 1001
-    assert card["sessions"][0]["snippets"][0]["store_id"] == message
-
-
-def test_lcm_expand_query_and_lcm_memory_take_messages_first(engine):
+def test_lcm_expand_query_takes_messages_first(engine):
     for session in ("one", "two"):
         crowd(engine, 8, FACT["en"], session)
     message = engine._store.append("two", {"role": "user", "content": FACT["en"] + ". " + "More words follow. " * 30})
@@ -430,14 +492,11 @@ def test_lcm_expand_query_and_lcm_memory_take_messages_first(engine):
     _, rows = expand_query_tools._retrieve_expand_query_matches(
         engine=engine, query="key shed", raw_node_ids=[], session_ids=["one", "two"], max_results=4)
     assert {row["store_id"] for row in rows[:2]} == {message, opened} and len(rows) == 4
-    engine._config.entities_enabled = True
-    card = json.loads(tools.lcm_memory({"action": "lookup", "name": "shed", "limit": 3}, engine=engine))
-    assert card["mention_count"] == 18
-    assert message in [snippet["store_id"] for found in card["sessions"] for snippet in found["snippets"]]
 
 
 NAMES = [None, "", "terminal", "lcm_recall", "lcm_status", "lcm_of", "xlcm_recall", "LCM_RECALL", "mcp__lcm__lcm_recall",
-         "mcp_lcm_lcm_grep", "mcp__lcm-x__lcm_expand", "mcp__lcm__other", "mcp__math__lcm_gcd", "mcp_lcm_recall", "mcp__lcm_grep"]
+         "mcp_lcm_lcm_grep", "mcp__lcm-x__lcm_expand", "mcp__lcm__other", "mcp__math__lcm_gcd", "mcp_lcm_recall", "mcp__lcm_grep",
+         "lcm_memory", "mcp__lcm-x__lcm_memory", "lcm_query_state"]  # removed in v0.36.0; older chats hold their answers
 
 
 def test_the_rule_in_sql_and_in_python_is_one(engine):
@@ -452,6 +511,7 @@ def test_the_rule_in_sql_and_in_python_is_one(engine):
                 f"SELECT {_own_answer_sql(prefix)} FROM (SELECT ? AS role, ? AS tool_name, ? AS content) m", tuple(row.values())).fetchone()[0]
             assert in_sql == is_own_answer(row), row
     assert {row["tool_name"] for row in rows if is_own_answer(row)} == {
-        "lcm_recall", "lcm_status", "mcp__lcm__lcm_recall", "mcp_lcm_lcm_grep", "mcp__lcm-x__lcm_expand", "mcp__lcm_grep", *served}
+        "lcm_recall", "lcm_status", "mcp__lcm__lcm_recall", "mcp_lcm_lcm_grep", "mcp__lcm-x__lcm_expand", "mcp__lcm_grep",
+        "lcm_memory", "mcp__lcm-x__lcm_memory", "lcm_query_state", *served}
     assert not any(is_own_answer(row) for row in rows if row["content"] in (opened, wrapped))
     assert all(is_own_answer({"role": "tool", "tool_name": spec.name}) for spec in TOOL_REGISTRY)

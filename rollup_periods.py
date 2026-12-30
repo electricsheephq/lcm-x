@@ -357,9 +357,8 @@ LOCAL_DAY_ZONE_KEY = "local_day_zone"
 # Only in a store that existed before it got its own zone: when its rollups last moved there; empty before that.
 # SET_MOVE at the end: a zone somebody set has had its one move without waiting.
 DAY_MOVE_KEY, SET_MOVE = "local_day_move", "set"
-# In place of a rollup's fingerprint, followed by the old zone: the text is still the one from before the move. A day
-# that waits is written anew only once somebody has asked for it.
-MOVED_PREFIX, WAITS_PREFIX = "moved:", "waits:"
+# A period outside the automatic rebuild batch. It can be requested explicitly.
+WAITS_FINGERPRINT = "waits:"
 _UTC_NAMES = {"UTC", "UCT", "ZULU", "UNIVERSAL", "GREENWICH", "GMT", "GMT0", "GMT+0", "GMT-0"}
 SET_ZONE_SOURCES = ("LCM_SUMMARY_TIME_ZONE", "Hermes' `timezone`")
 # Stores this process has opened, and their zones then: a later open must not bring an old setting back.
@@ -427,6 +426,8 @@ def _own_zone(noted, config, path, *, new: bool) -> str | None:
             or (os.path.realpath(path) in _opened_stores if noted else not moves)):
         return noted
     zone, source = host_zone(config)
+    if not new and not noted and zone == "UTC":
+        return None  # The old store already has these days. Leave its texts and builder alone.
     return zone if not noted or source in SET_ZONE_SOURCES else noted
 
 
@@ -448,11 +449,21 @@ def note_day_zone(connection, config, path, *, new: bool) -> None:
         wait = nullcontext() if new or noted else _temporary_sqlite_busy_timeout([connection], 1_000)
         try:
             with wait:
+                if not (new or noted):
+                    result = connection.execute(
+                        "INSERT OR IGNORE INTO metadata(key, value) VALUES (?, ?)", notes[0],
+                    )
+                    if not result.rowcount:
+                        _opened_stores[os.path.realpath(path)] = stored_day_zone(connection)
+                        return
+                    notes = notes[1:]
                 connection.executemany("INSERT OR REPLACE INTO metadata(key, value) VALUES (?, ?)", notes)
         except sqlite3.OperationalError as exc:
             if new or noted or not _is_sqlite_locked_error(exc):
                 raise
-            return  # Another process writes: the next opening tries again.
+            # Reads can already use the person's days. The next open retries the durable note.
+            _opened_stores[os.path.realpath(path)] = zone
+            return
     _opened_stores[os.path.realpath(path)] = zone
 
 
@@ -489,16 +500,18 @@ def engine_calendar(engine) -> RollupCalendar:
 def unopened_calendar(path, config, *, opens: bool = True) -> RollupCalendar:
     """The days a store will have once it is open, from a read-only look; without ``opens``, those it has now."""
     if getattr(config, "local_days", None) is None:
-        from .readonly_store import wal_sidecars_missing
         with suppress(Exception):  # Then the text without local days, as ever.
             noted, new = None, str(path) != ":memory:" and not Path(path).exists()
             if not new:
-                # A stopped store has no -wal and -shm files, and a look must not make them.
-                still = "&immutable=1" if wal_sidecars_missing(path) else ""
-                with closing(sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro{still}", uri=True)) as conn:
+                # The header probe retains a descriptor for life (#2232). This look must leave none on unload.
+                target = Path(path).resolve()
+                live = Path(f"{target}-wal").exists() and Path(f"{target}-shm").exists()
+                still = "" if live or Path(f"{target}-journal").exists() else "&immutable=1"
+                with closing(sqlite3.connect(f"{target.as_uri()}?mode=ro{still}", uri=True)) as conn:
                     noted = stored_day_zone(conn)
-                    new = not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='lcm_rollups' "
-                                           "UNION ALL SELECT 1 FROM messages LIMIT 1").fetchone()
+                    tables = {name for name, in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                    new = not tables or "lcm_rollups" not in tables and not conn.execute(
+                        "SELECT 1 FROM messages LIMIT 1").fetchone()
             return _own_calendar(_own_zone(noted, config, path, new=new) if opens else noted, config)
     return RollupCalendar.from_config(config)
 

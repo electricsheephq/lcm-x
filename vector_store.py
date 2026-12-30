@@ -20,6 +20,7 @@ import uuid
 from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
@@ -44,7 +45,7 @@ from .db_bootstrap import (
 )
 from .sqlite_session import ConnectionPolicy, open_connection
 from .sqlite_util import _is_sqlite_locked_error
-from .store import _hidden_copy_clause, _message_event_time_sql, _written_range_sql
+from .store import _dated_ids_sql, _hidden_copy_clause, _message_event_time_sql, _written_range_sql
 
 logger = logging.getLogger(__name__)
 
@@ -117,12 +118,9 @@ _INT8_MAX = 127
 # to a NumPy lookup array at query time). Indexing a uint8 XOR result into this
 # table and summing rows is the popcount without a per-element Python loop.
 _POPCOUNT_TABLE = tuple(bin(value).count("1") for value in range(256))
-# Revision tag that folds the float32 sign-bit prescreen opt-in
-# (LCM_EMBEDDING_BINARY_PRESCREEN) into the profile identity. A prescreen corpus
-# grows a companion sign-bit table that drives the two-stage KNN, so it MUST be a
-# distinct identity from a legacy binary-free float32 corpus — otherwise flipping
-# the flag on a populated identity leaves a mixed corpus the two-stage INNER JOIN
-# silently truncates. See VectorStore._prescreen_revision / FIX 1.
+# Revision of a float32 corpus built while LCM_EMBEDDING_BINARY_PRESCREEN existed (removed in v0.36.0). Such a
+# corpus has a sign-bit row beside every vector and drives the two-stage KNN. It stays in use and keeps getting
+# both; a new corpus never gets the tag. See VectorStore._keep_prescreen_corpus.
 _BINARY_PRESCREEN_REVISION_TAG = "binprescreen"
 _DEFAULT_TASK = "summary"
 _CHUNK_TASK = "chunk"
@@ -157,6 +155,11 @@ _SCORE_MARGIN = 1e-6
 # range, but no more than this many: then the range is so narrow that a list of it costs less.
 _DATED_LOOKUPS = 12_000
 _LOOKUP_STEP = 1_000
+# Reading a vector by its number takes about as long as 24 of a stretch after a restart, and less in memory.
+_ROWS_PER_LOOKUP = 16
+# Messages of a range that lead to more than every sixteenth vector are not listed: reading all costs about the same.
+# Finding vectors that lie scattered takes longer: then the limit is every 32nd.
+_ROWS_PER_LISTED = 16
 _SOURCE_LINEAGE_WORK_LIMIT = 4096
 
 
@@ -390,16 +393,6 @@ class VectorStore:
         # once at construction so a pooled store honors the configured value.
         self.knn_prescreen_multiplier = max(
             1, int(getattr(resolved_config, "knn_prescreen_multiplier", 4) or 4)
-        )
-        # Opt-in: also write the sign-bit prescreen for float32 identities (not
-        # just int8). A float32-vec identity carrying the prescreen gets the
-        # full-corpus two-stage path with EXACT float rescore of survivors — the
-        # high-recall, low-RAM config. Default-off keeps stock float32 identities
-        # byte-identical AND binary-free (legacy bounded path). Operators pick a
-        # distinct identity (e.g. via revision) so prescreen rows never mix into a
-        # legacy float32 identity.
-        self._write_binary_prescreen = bool(
-            getattr(resolved_config, "embedding_binary_prescreen", False)
         )
         self._conn: Optional[sqlite3.Connection] = None
         self._write_lock = threading.RLock()
@@ -708,27 +701,18 @@ class VectorStore:
             raise ValueError(f"embedding profile is not registered: {target}")
         return self._identity_from_profile(profile)
 
-    def _prescreen_revision(self, revision: str, *, dtype: str) -> str:
-        """Fold the float32 sign-bit prescreen opt-in into the identity via revision.
+    def _keep_prescreen_corpus(self, canonical: EmbeddingIdentity) -> EmbeddingIdentity:
+        """Go on with the float32 corpus that the removed LCM_EMBEDDING_BINARY_PRESCREEN built, if there is one.
 
-        ``LCM_EMBEDDING_BINARY_PRESCREEN`` changes a float32 identity's stored
-        corpus shape (it grows a companion sign-bit table that drives the
-        two-stage KNN), so a prescreen corpus MUST be a distinct identity from a
-        legacy binary-free one. Otherwise flipping the flag on a populated
-        float32 identity leaves a mixed corpus (a few post-flip rows with
-        sign-bits, the rest without) that the two-stage INNER JOIN silently
-        truncates while reporting coverage='full' (FIX 1).
-
-        Only the default (empty) revision is auto-tagged: an operator who set an
-        explicit revision has already taken ownership of identity separation (the
-        documented manual escape hatch), so their value is respected verbatim.
-        int8 identities always carry the prescreen and are already distinguished
-        by dtype, so the tag is float32-only — int8 identity hashes stay stable.
+        Its vectors are as good as any, so nothing is embedded a second time. It is taken when it is the
+        active corpus, or when this model has no plain one to go back to.
         """
-        base = str(revision).strip()
-        if base or str(dtype).strip().lower() == _INT8_DTYPE:
-            return base
-        return _BINARY_PRESCREEN_REVISION_TAG if self._write_binary_prescreen else base
+        tagged = replace(canonical, revision=_BINARY_PRESCREEN_REVISION_TAG + canonical.revision)
+        old = self._profile_by_identity(tagged.identity_hash)
+        if old is None:
+            return canonical
+        active = bool(old["active"]) and old["archived_at"] is None
+        return tagged if active or self._profile_by_identity(canonical.identity_hash) is None else canonical
 
     def register_profile(
         self,
@@ -752,7 +736,8 @@ class VectorStore:
         needs no re-backfill). Exactly one profile is left active. Returns the
         identity hash.
         """
-        revision = self._prescreen_revision(revision, dtype=dtype) + revision_suffix
+        plain = not str(revision).strip()
+        revision = str(revision).strip() + revision_suffix
         canonical = EmbeddingIdentity.canonical(
             provider, model_name, revision, dim, dtype, byteorder,
             task + ("+prefix" if revision_suffix else ""),
@@ -765,8 +750,10 @@ class VectorStore:
             raise ValueError("embedding dimension must be between 1 and 4096")
         _require_supported_identity(canonical)
 
-        identity = canonical.identity_hash
         with self._write_transaction():
+            if plain and canonical.dtype == _VECTOR_DTYPE:
+                canonical = self._keep_prescreen_corpus(canonical)
+            identity = canonical.identity_hash
             # rc1's revision-only profiles may contain unprefixed rollback writes.
             # Quarantine only profile metadata; never copy those derived vectors.
             for row in self._conn.execute(
@@ -1091,9 +1078,8 @@ class VectorStore:
 
         Returns ``(normalized, vec_blob, sign_bits)``. For a float32 profile the
         blob is the existing little-endian float32 wire format; ``sign_bits`` is
-        None unless the store opts into a float32 prescreen
-        (``LCM_EMBEDDING_BINARY_PRESCREEN``), which yields float32-vec + binary =
-        the two-stage path with EXACT float rescore. For an int8 profile the blob
+        None except for a corpus that already has them (``_keep_prescreen_corpus``):
+        float32-vec + binary = the two-stage path with EXACT float rescore. For an int8 profile the blob
         is the quantized ``dim`` bytes + float32 scale and ``sign_bits`` is always
         the packed prescreen row. When the incoming vector is longer than the
         profile dim (Matryoshka ``LCM_EMBEDDING_STORE_DIM``), it is truncated to
@@ -1109,8 +1095,9 @@ class VectorStore:
             )
         # Persist an explicit little-endian float32 wire format. Native
         # ``array('f')`` bytes would be mislabeled on a big-endian host. The
-        # sign-bit prescreen is written only when explicitly opted in.
-        sign_bits = _pack_sign_bits(normalized) if self._write_binary_prescreen else None
+        # sign-bit prescreen is written only to a corpus that has it.
+        prescreen = str(profile["revision"]).startswith(_BINARY_PRESCREEN_REVISION_TAG)
+        sign_bits = _pack_sign_bits(normalized) if prescreen else None
         return normalized, struct.pack(f"<{len(normalized)}f", *normalized), sign_bits
 
     def _write_embedding_row(
@@ -1843,10 +1830,9 @@ class VectorStore:
 
         Defense-in-depth for FIX 1: the two-stage path INNER JOINs the binary
         table, so it is only correct when the binary corpus is a COMPLETE mirror
-        of the vector corpus. A partial binary corpus — e.g.
-        ``LCM_EMBEDDING_BINARY_PRESCREEN`` flipped on mid-life so sign-bits exist
-        only for rows written after the flip — would silently exclude every
-        pre-flip vector while reporting coverage='full'. When the counts disagree
+        of the vector corpus. A partial binary corpus — e.g. a cloud corpus from
+        before v0.36.0 whose sign-bits stop at the update — would silently exclude every
+        vector without one while reporting coverage='full'. When the counts disagree
         (or no binary rows exist) this returns False so ``knn`` stays on the exact
         scan with honest coverage. Both tables are written/deleted in lockstep for
         a genuine prescreen identity (int8 or float32-with-prescreen), so a
@@ -2570,7 +2556,7 @@ class VectorStore:
 
         None when a piece could not be read: a damaged vector, a value too big, no memory.
         The caller then scans row by row within the same deadline. Also None when a list of
-        the chunks between ``dates`` costs less: a small store, or few chunks far apart.
+        the chunks between ``dates`` costs less: a small store, or no vector that can lie between them.
         """
         remaining = 5.0 if deadline is None else deadline - _monotonic()
         if remaining <= 0:
@@ -2582,7 +2568,8 @@ class VectorStore:
         pending: deque[tuple[str, tuple[Any, ...]]] = deque()
         # Row numbers and scores as bytes: numpy gives up Python's lock for each array it joins.
         scored: list[tuple[bytes, bytes]] = []
-        written: list[int] | None = None  # The rows written since the start date, when they are few.
+        written: list[int] | None = None  # The rows of the messages in the range or written since, when they are few.
+        far_apart = 0  # The rows between the first and the last of them, when those are too many to read.
 
         def connect() -> tuple[sqlite3.Connection, Any]:
             conn = sqlite3.connect(
@@ -2628,13 +2615,18 @@ class VectorStore:
                     rows = 0 if low is None else high - low + 1
                     if dates is not None:
                         few = _TWO_READERS_BYTES // (dim * 4)
-                        # Those of an older model and archived ones do not count, although they are read past.
-                        if rows <= few or first.execute(
-                            """SELECT count(*) FROM (SELECT 1 FROM lcm_chunk_meta
-                                WHERE identity_hash = ? AND archived = 0 LIMIT ?)""", (identity, few + 1),
-                        ).fetchone()[0] <= few:
+                        if rows <= few:
                             return None
-                        recent = self._recent_messages_sql(first, dates[0])
+                        recent = self._few_messages_sql(first, *dates)
+                        only_since = recent is None
+                        if only_since:
+                            # Those of an older model and archived ones do not count, although they are read past.
+                            if first.execute(
+                                """SELECT count(*) FROM (SELECT 1 FROM lcm_chunk_meta
+                                    WHERE identity_hash = ? AND archived = 0 LIMIT ?)""", (identity, few + 1),
+                            ).fetchone()[0] <= few:
+                                return None
+                            recent = self._recent_messages_sql(first, dates[0])
                         if recent is not None:
                             low, high, inside = first.execute(
                                 f"""SELECT min(v.rowid), max(v.rowid), json_group_array(v.rowid) FROM ({recent[0]}) r
@@ -2643,14 +2635,27 @@ class VectorStore:
                                         ON v.chunk_id = m.chunk_id AND v.identity_hash = m.identity_hash
                                     WHERE m.identity_hash = ?""", (*recent[1], identity)).fetchone()
                             written = json.loads(inside)
-                            rows = high - low + 1 if written else 0
-                            if rows > 16 * len(written) or not written:
+                            if not written:
                                 return None
+                            rows = high - low + 1
+                            if rows > _ROWS_PER_LOOKUP * len(written):  # Far apart: read by their numbers.
+                                if only_since:  # But this list knows no end date: the path with a list reads fewer.
+                                    return None
+                                far_apart, rows = rows, len(written)
                 else:
                     rows = len(ids)
                 piece_bytes, reader_count = _reading_plan(rows * dim * 4, effective_cpus())
                 piece_rows = max(1, piece_bytes // (dim * 4))
-                if ids is None:
+                if far_apart:  # Many small reads: as many readers as for the whole stretch, and each gets a share.
+                    reader_count = _reading_plan(far_apart * dim * 4, effective_cpus())[1]
+                    piece_rows = min(piece_rows, -(-rows // reader_count))
+                    newest_first = sorted(written or [], reverse=True)
+                    pending.extend(
+                        (f"json_each(?) t CROSS JOIN {table} v ON v.rowid = t.value",
+                         (json.dumps(newest_first[start:start + piece_rows]),))
+                        for start in range(0, rows, piece_rows)
+                    )
+                elif ids is None:
                     tops: Sequence[int] = range(high or 0, (high or 0) - rows, -piece_rows)
                     if len(tops) > 1:
                         # Newest message or summary first: a scan that is cut short has seen the newest. A backfill
@@ -3167,6 +3172,22 @@ class VectorStore:
             )
         """)
 
+    def _few_messages_sql(
+        self, conn: sqlite3.Connection, since: float | None, until: float | None,
+    ) -> tuple[str, list[Any]] | None:
+        """``_dated_ids_sql``, each id once, when they lead to so few vectors that reading all would take longer."""
+        # A store without observed_at has no index on it, and so no list. A longer list leads to too many vectors, as a rule.
+        dated = _dated_ids_sql(conn, since, until, event_time=self._event_time_dates, one_in=_ROWS_PER_LISTED)
+        if dated is None:
+            return None
+        sql, args = f"SELECT DISTINCT store_id FROM ({dated[0]})", dated[1]
+        most = (conn.execute("SELECT max(rowid) FROM lcm_chunk_vectors").fetchone()[0] or 0) // _ROWS_PER_LISTED
+        # A chunk and its vector are stored together, so the index of the chunks tells whether the vectors lie close together.
+        found, low, high = conn.execute(
+            f"""SELECT count(*), min(id), max(id) FROM (SELECT m.rowid AS id FROM ({sql}) r
+                CROSS JOIN lcm_chunk_meta m ON m.store_id = r.store_id LIMIT ?)""", [*args, most + 1]).fetchone()
+        return (sql, args) if found <= most // 2 or (found <= most and high - low < 4 * found) else None
+
     @staticmethod
     def _recent_messages_sql(conn: sqlite3.Connection, since: float | None) -> tuple[str, list[Any]] | None:
         """``_written_range_sql`` when ``since`` lies in the newest quarter; else it saves nothing."""
@@ -3241,8 +3262,12 @@ class VectorStore:
         args.append(int(limit))
         chunk_source = """lcm_chunk_meta cm
                 JOIN messages m ON m.store_id = cm.store_id"""
-        recent = self._recent_messages_sql(self._conn, since) if one_row else None
-        if recent is not None:  # The messages written since then lead to their chunks.
+        recent = None
+        if one_row and conversation_ids is None and source is None and not hide_copies:  # So there is a date.
+            recent = self._few_messages_sql(self._conn, since, until)
+        if one_row and recent is None:
+            recent = self._recent_messages_sql(self._conn, since)
+        if recent is not None:  # The messages of the range, or those written since its start, lead to their chunks.
             chunk_source = f"""({recent[0]}) recent
                 CROSS JOIN lcm_chunk_meta cm ON cm.store_id = recent.store_id
                 CROSS JOIN messages m ON m.store_id = cm.store_id"""
@@ -3662,10 +3687,15 @@ class VectorStore:
             return
         conn = getattr(self, "_conn", None)
         if conn is not None:
-            try:
-                held_checkpoint(conn)
-            except sqlite3.Error:
-                pass
+            checkpoint_wait = _VECTOR_CLOSE_CHECKPOINT_WAIT.get()
+            if checkpoint_wait is None or checkpoint_wait > 0:
+                try:
+                    if checkpoint_wait is None:
+                        held_checkpoint(conn)
+                    else:
+                        held_checkpoint(conn, wait=min(0.2, checkpoint_wait))
+                except sqlite3.Error:
+                    pass
             conn.close()
             self._conn = None
         with self._cache_lock:
@@ -3679,3 +3709,21 @@ class VectorStore:
             self.close()
         except Exception:
             pass
+
+
+_VECTOR_CLOSE_CHECKPOINT_WAIT: ContextVar[float | None] = ContextVar(
+    "lcm_vector_close_checkpoint_wait", default=None,
+)
+
+
+@contextmanager
+def _bounded_vector_close(checkpoint_wait: float | None):
+    """Bound ``VectorStore.close()`` checkpoint wait without changing the store's public method surface."""
+    if checkpoint_wait is None:
+        yield
+        return
+    token = _VECTOR_CLOSE_CHECKPOINT_WAIT.set(max(0.0, float(checkpoint_wait)))
+    try:
+        yield
+    finally:
+        _VECTOR_CLOSE_CHECKPOINT_WAIT.reset(token)

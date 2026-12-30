@@ -58,7 +58,7 @@ TURN_PATH_FILES = {
     "head_copy.py",  # v0.30.3: a stored copy of the summary head stays out of assembly and compaction input.
     "host_rewrite.py", "host_uid.py", "host_uid_emit.py", "identity_anchor.py", "ingest_protection.py",
     "leaf_prep.py", "lifecycle_state.py", "message_analysis.py", "message_content.py", "placeholder_ledger.py",
-    "prefix_matching.py", "reconcile.py", "sanitize.py", "sender_capture.py", "store_complete.py",
+    "prefix_matching.py", "prep_file.py", "reconcile.py", "sanitize.py", "sender_capture.py", "store_complete.py",
     "summary_attempt.py", "summary_input_clip.py", "summary_outcome.py", "summary_prefix.py",
     "summary_stamps.py", "survival_codec.py",
     "survival_fit.py", "tokens.py", "tool_pairs.py",
@@ -94,14 +94,8 @@ NON_TURN_PATH_FILES = {
     "ingest_classifier.py",  # Pure, unwired P2 classifier; L1 moves it to TURN_PATH_FILES when wired.
     "recorder.py",  # Default-off recorder (#2243): register() imports it only when LCM_RECORDER_ENABLED is on.
     "recorder_read.py",  # Offline recording reader (#2243): imports nothing from the plugin.
-    "entity_ops.py",  # Default-off entity event operations and resolved view.
-    "entity_store.py",  # Default-off entity-memory persistence.
     "adaptive_retrieval.py",  # Default-off adaptive retrieval controller.
     "answer_contract.py",  # Default-off pre-answer requirements.
-    "assertion_extraction.py",  # Default-off structured extraction.
-    "assertion_rebuild.py",  # Explicit opt-in assertion rebuild.
-    "assertion_state.py",  # Default-off assertion query state.
-    "assertion_store.py",  # Default-off assertion persistence.
     "chunking.py",  # Explicit chunk backfill or default-off embeddings.
     "claude_code_audit.py",  # Claude Code capture audit; reads a capture store only, never on the turn path.
     "claude_code_capture.py",  # Claude Code transcript projection; not imported by the Hermes turn path.
@@ -118,6 +112,7 @@ NON_TURN_PATH_FILES = {
     "command_doctor.py",  # Read-only /lcm doctor text diagnostics only.
     "command_router.py",  # Explicit slash-command grammar only.
     "command_status.py",  # Operator status rendering only.
+    "command_public.py",  # What /lcm answers without the operator's yes; reads the finished text only.
     "command_map.py",  # Memory-only operator diagnostics for the explicit /lcm map command.
     "doctor_dedupe.py",  # Explicit /lcm doctor dedupe command only; no ingest, assembly or compaction path.
     "cpu_capacity.py",  # Explicit recall/doctor policy; no ingest or context shaping.
@@ -135,7 +130,6 @@ NON_TURN_PATH_FILES = {
     "level3_repair.py",  # Explicit repair or read-only doctor scan.
     "maintenance.py",  # Explicit backup, repair or rotation only.
     "mcp_reader.py",  # Separate read-only `lcm-x mcp` process; never loaded by Hermes.
-    "memory_tools.py",  # Default-off, read-only entity cards.
     "message_copy.py",  # Doctor dedupe marking and the default-off search copy filter; no ingest, assembly or compaction path.
     "occurrence_time.py",  # Retrieval metadata; never durable turn occurrence.
     "presets.py",  # Status/dry-run suggestions; no live config mutation.
@@ -143,7 +137,6 @@ NON_TURN_PATH_FILES = {
     "readonly_store.py",  # Read-only store views for the `lcm-x mcp` reader only.
     "reasoning.py",  # Explicit computation or default-off pre-answer hook.
     "recall_delivery.py",  # Explicit recall; proactive assembly defaults off.
-    "recall_session.py",  # Default-off session delivery for explicit recall only.
     "recent.py",  # Explicit recent-history tool response only.
     "day_sources.py",  # Read-only source selection for the explicit recent-history tool.
     "requirements_compiler.py",  # Default-off pre-answer compilation.

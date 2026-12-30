@@ -326,12 +326,11 @@ def test_every_surface_counts_in_the_stores_days(host, opened, tmp_path, zone):
     assert stored_rollup_zone(engine._dag.connection) == zone
 
 
-@pytest.mark.parametrize("unit", ["hits", "session"])
 @pytest.mark.parametrize("zone", [BKK, NYC])
-def test_a_search_for_the_stored_day_of_a_hit_finds_the_hit(host, opened, zone, unit):
+def test_a_search_for_the_stored_day_of_a_hit_finds_the_hit(host, opened, zone):
     """The last minute of a day and the first of the next: one of the two has another date in UTC."""
     host.process(hermes=zone)
-    engine = opened(recall_delivery_unit=unit)
+    engine = opened()
     midnight = datetime(2026, 6, 1, tzinfo=ZoneInfo(zone))
     for text, stamp in (("kiln before", midnight - timedelta(minutes=1)), ("kiln after", midnight)):
         _say(engine, text, stamp.timestamp())
@@ -779,6 +778,17 @@ def test_the_operator_sees_the_zone_and_its_source(host, opened, tmp_path, made,
     assert [text for text in lines if text.startswith("days: ") or "Days are UTC" in text] == [line]
     inspected = json.dumps(_temporal_rollups_status(engine))
     assert "Days are UTC" not in inspected and '"days"' not in inspected
+
+
+@pytest.mark.parametrize("there", ["no file", "an empty file"])
+def test_the_tools_name_the_days_that_a_store_will_have(host, opened, tmp_path, there):
+    path = tmp_path / "home" / "lcm.db"
+    if there == "an empty file":
+        path.parent.mkdir()
+        path.touch()
+    host.process(hermes=BKK)
+    look = unopened_calendar(path, LCMConfig())
+    assert look == RollupCalendar(BKK, True) == opened(path).tool_calendar()
 
 
 def test_the_look_from_outside_is_what_the_open_store_says(host, opened, tmp_path):

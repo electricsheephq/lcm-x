@@ -191,7 +191,8 @@ def test_3_recency_floor_validation(monkeypatch, source, value):
 def test_4_grep_stemmed(engine, monkeypatch, state):
     args = {"query": "cake", "session_scope": "session", "session_id": "plural"}
     engine._config.recall_grep_stemmed = False
-    assert json.loads(tools.lcm_grep({**args, "_stemmed": True}, engine=engine))["results"] == []
+    off = json.loads(tools.lcm_grep({**args, "_stemmed": True}, engine=engine))
+    assert (off["retried"], [hit["store_id"] for hit in off["results"]]) == ("any_term", [engine.plural])
     engine._config.recall_grep_stemmed = True
     result = json.loads(tools.lcm_grep(args, engine=engine))
     assert [hit["store_id"] for hit in result["results"]] == [engine.plural]

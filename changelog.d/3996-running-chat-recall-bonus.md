@@ -1,0 +1,1 @@
+- Changed: `lcm_recall` no longer prefers the chat you closed last. Its ranking bonus goes to the running chat, also under the ids it had before a compaction, and to its subagents (#3996). The memory block that is off by default (`LCM_PROACTIVE_RECALL_ENABLED`) uses the same bonus, so a weak hit from the last chat can fall under its limit.

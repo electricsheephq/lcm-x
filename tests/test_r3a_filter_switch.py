@@ -12,7 +12,7 @@ from uuid import UUID
 
 import pytest
 
-from hermes_lcm import config, message_copy, recall_delivery, retrieval_core, store, tools, vector_store
+from hermes_lcm import config, message_copy, retrieval_core, store, tools, vector_store
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.mcp_reader import StoreReader
 from hermes_lcm.readonly_store import ReadOnlyVectorStore
@@ -94,15 +94,10 @@ def _cases(engine, monkeypatch):
                     if scope == "session":
                         args["session_id"] = OTHER
                     yield f"grep-{method}-{scope}-{copy_filter}", tools.lcm_grep, args
-    for mode in ("snippets", "fts", "adjacent", "session", "hint", "later", "exact", "binary", "summary", "copies"):
+    for mode in ("snippets", "fts", "exact", "summary"):
         config = engine._config
-        config.embeddings_enabled = mode in {"exact", "binary", "summary", "copies"}
+        config.embeddings_enabled = mode in {"exact", "summary"}
         config.recall_scan_max_rows = 100 if mode == "exact" else 0
-        config.recall_adjacent_reply = mode == "adjacent"
-        config.recall_delivery_unit = "session" if mode == "session" else "hits"
-        config.recall_session_hints = mode == "hint"
-        config.recall_later_statements = int(mode == "later")
-        config.recall_hide_copies = "all" if mode == "copies" else "off"
         args = {"query": QUERY, "limit": 25}
         if mode != "snippets":
             args["detail"] = "answer_ready"
@@ -120,7 +115,7 @@ def _observe(tmp_path, monkeypatch, live, enabled):
     results = {}
     with engine_context(
         tmp_path, window=200_000, conversation_id=SESSION, embedding_provider="mock",
-        embedding_model="mock-model", embeddings_enabled=False, embedding_binary_prescreen=True,
+        embedding_model="mock-model", embeddings_enabled=False,
         temporal_rollups_enabled=False,
         **overrides,
     ) as engine:
@@ -142,10 +137,8 @@ def _observe(tmp_path, monkeypatch, live, enabled):
                     assert "error" not in data, (case, window, data)
                     assert "message_search_error" not in data, (case, window, data)
                     assert sql, (case, window)
-                    if case in {"recall-exact", "recall-binary"} and window == "unbounded":
-                        assert data["provenance"]["coverage"]["chunk"] == (
-                            "full" if case == "recall-exact" else "full_approx"
-                        ), data
+                    if case == "recall-exact" and window == "unbounded":
+                        assert data["provenance"]["coverage"]["chunk"] == "full", data
                     results[f"{case}/{window}"] = (raw, sql)
     return results
 
@@ -180,9 +173,16 @@ def test_filter_switch_bytes(tmp_path, monkeypatch, live, enabled):
     def zone_read(statement):  # The store's own day (#3280): a call asks for it up to three times, not once per hit.
         return statement.startswith("SELECT value FROM metadata WHERE key=") and LOCAL_DAY_ZONE_KEY in statement
 
+    def earlier_part_read(statement):  # The bonus (#3920): lcm_recall asks once which chat a compaction continued.
+        return statement.startswith("SELECT value FROM metadata WHERE key = 'rotation_predecessor_session:")
+
+    earlier_part_reads = {cell: sum(map(earlier_part_read, sql)) for cell, (_raw, sql) in actual.items()}
+    assert {cell for cell, reads in earlier_part_reads.items() if reads} <= {cell for cell in actual if cell.startswith("recall-")}
+    assert max(earlier_part_reads.values()) == 1, earlier_part_reads
     zone_reads = {cell: sum(map(zone_read, sql)) for cell, (_raw, sql) in actual.items()}
     assert max(zone_reads.values()) <= 3, zone_reads
-    actual = {cell: (raw, [without_own_answer_key(statement) for statement in sql if not zone_read(statement)])
+    actual = {cell: (raw, [without_own_answer_key(statement) for statement in sql
+                           if not zone_read(statement) and not earlier_part_read(statement)])
               for cell, (raw, sql) in actual.items()}
     for index, kind in enumerate(("response", "sql")):
         observed = {cell: value[index] for cell, value in actual.items()}
@@ -196,18 +196,21 @@ def test_filter_switch_bytes(tmp_path, monkeypatch, live, enabled):
 # The SQL was re-pinned after main moved, for the word search that ranks first (#3003), and for full scans that
 # read in pieces (#2748). Without those two and the fixed join order of a summary's dated messages, all eight
 # pins from before still match. The sort key for answers of LCM-X's own tools and the look at the store's own day are
-# taken out before the comparison. The four SQL pins were written anew when SQLite's own reads of the word index's
-# settings left the trace (#3280). With this trace main at da462b54f and the change gave the same fingerprints on one
-# machine.
+# taken out before the comparison. The four SQL pins changed once more for searches in Chinese, Japanese, Korean or emoji over
+# other chats: a hit counts as found only when its whole text holds every term, so ``grep-like-all`` and
+# ``grep-like-session`` read a row by its id. They were written anew when SQLite's own reads of the word index's settings
+# left the trace (#3280): with this trace, main at 2bec27a2d and the change gave the same fingerprints on one machine.
+# And for ``load-page`` and ``load-anchor`` alone: the page no longer searches the chat for a stored summary head.
+# The surviving cases were captured on 870ffd774 with prescreen off. Their response bytes and SQL match this tree.
 BASELINES = {
-    ("off", "replay", "response"): "6c128982bb07518ba23ce8180c82459c901a2b127199985eb1b8bd3f8568063d",
-    ("off", "replay", "sql"): "453357ba05ff2112c2ad104caefd46fef8e9d269e6f7012dc060eedc7896a85a",
-    ("off", "live", "response"): "0d3c05408c04c81565171d9f918d92d91390fea156a38416c29425d7208c2d98",
-    ("off", "live", "sql"): "4a748ddf97d2d19d37d95cc205eede35266cc55d95e79461b422ea98ae810859",
-    ("on", "replay", "response"): "cfc90e55353b4fe0097357b54bfbf02e325a50153406eb180154c24e8972a4f9",
-    ("on", "replay", "sql"): "6ebd7edfe263f3db60500cb8dbc7734ba8767e68262377f3c44168970a0a0358",
-    ("on", "live", "response"): "0d3c05408c04c81565171d9f918d92d91390fea156a38416c29425d7208c2d98",
-    ("on", "live", "sql"): "5296fe676e56274788b833224c4538d1be49c3b311424be1f78890a8176c9562",
+    ("off", "replay", "response"): "be6fe807707f74c004f524a7b37cb2250f2fade00cb9a88287bda5b37156fdd6",
+    ("off", "replay", "sql"): "f9269dcb0de7c66f1abe58ae7c0d2b836cb3ce3f4a1bf407ddc40587f2231d08",
+    ("off", "live", "response"): "35fe6725df07e77dcd8cf7628f4b407baa1496fd65308bf4ad95114358803abc",
+    ("off", "live", "sql"): "e2496df2195a1db1c13701fb88577253c9620e84fdbc3afda27e59fe707d1458",
+    ("on", "replay", "response"): "b120aa7a5f66ef7b65c8a50dc5bfd7741d692d7ca714e556b66b26729cba9fca",
+    ("on", "replay", "sql"): "bfa65a498240c9d9442c69d97d449ad1a67f8cfecd60dee089075440d0739452",
+    ("on", "live", "response"): "35fe6725df07e77dcd8cf7628f4b407baa1496fd65308bf4ad95114358803abc",
+    ("on", "live", "sql"): "829662115e5cc93c2b0f2e3c77311bd013e3834b5c259ecb1a5ba98a5d87b3d7",
 }
 
 
@@ -220,11 +223,6 @@ def test_filter_default(monkeypatch):
 def test_filter_helpers_require_a_keyword():
     with pytest.raises(TypeError):
         store._message_event_time_sql()
-    with pytest.raises(TypeError):
-        recall_delivery._message_event_time({"timestamp": D5.timestamp()})
-    row = {"timestamp": D5.timestamp(), "observed_at": D2.timestamp()}
-    assert recall_delivery._message_event_time(row, enabled=False) == D5.timestamp()
-    assert recall_delivery._message_event_time(row, enabled=True) == D2.timestamp()
     assert store._message_event_time_sql("m.", enabled=False) == "m.timestamp"
 
 
@@ -247,8 +245,9 @@ def test_summary_publication_keeps_event_span_with_date_switch_off(tmp_path, mon
 
 def test_filter_helper_calls_are_explicit():
     expected = {
-        "dag.py": 3, "recall_session.py": 1, "recent.py": 1, "retrieval_core.py": 1,
-        "store.py": 6, "tools.py": 2, "vector_store.py": 3,
+        # Recent uses the helper for load hints, short-answer quotes, and other-chat load bounds.
+        "dag.py": 3, "recent.py": 3,
+        "store.py": 6, "vector_store.py": 3,
     }
     calls = {}
     for path in Path(store.__file__).parent.glob("*.py"):
@@ -256,7 +255,7 @@ def test_filter_helper_calls_are_explicit():
             if not isinstance(node, ast.Call):
                 continue
             name = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
-            if name in {"_message_event_time", "_message_event_time_sql"}:
+            if name == "_message_event_time_sql":
                 assert any(keyword.arg == "enabled" for keyword in node.keywords), (
                     path.name, node.lineno,
                 )

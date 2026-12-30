@@ -121,31 +121,6 @@
     }
   },
   {
-    "id": "cron-lcm-query-state",
-    "category": "cron",
-    "module": "tools.py",
-    "entry_point": "lcm_query_state",
-    "authority_requirement": "read_scoped",
-    "discloses": [
-      "existence",
-      "count",
-      "content"
-    ],
-    "notes": "Cron-triggered state queries need the same context as interactive work.",
-    "hook": {
-      "required": true,
-      "sites": [
-        "engine.py:LCMEngine.handle_tool_call"
-      ]
-    },
-    "target_binding": {
-      "args": [
-        "subject_key",
-        "scope_key"
-      ]
-    }
-  },
-  {
     "id": "cron-lcm-compute",
     "category": "cron",
     "module": "tools.py",
@@ -583,7 +558,7 @@
       "existence",
       "content"
     ],
-    "notes": "Apply-mode subcommands that rewrite derived state -- assertions rebuild, embedding backfill, chunk backfill -- reached their writable stores with no authorization at all. Unlike the other apply-mode handlers they get no coverage transitively via maintenance.py, and the completeness test could not see the gap because it only observes handlers that already call the seam. Entry point names the current in-tree ingress; the authorization hook in hook.sites lands with the wiring slices (slice 5 of the extraction train).",
+    "notes": "Apply-mode subcommands that rewrite derived state -- embedding backfill, chunk backfill -- reached their writable stores with no authorization at all. Unlike the other apply-mode handlers they get no coverage transitively via maintenance.py, and the completeness test could not see the gap because it only observes handlers that already call the seam. Entry point names the current in-tree ingress; the authorization hook in hook.sites lands with the wiring slices (slice 5 of the extraction train).",
     "hook": {
       "required": true,
       "sites": [
@@ -847,30 +822,6 @@
       "sites": [
         "engine.py:LCMEngine._schedule_rollup_maintenance"
       ]
-    }
-  },
-  {
-    "id": "retrieval-lcm-memory",
-    "category": "retrieval",
-    "module": "tools.py",
-    "entry_point": "lcm_memory",
-    "authority_requirement": "read_scoped",
-    "discloses": [
-      "existence",
-      "count",
-      "ranking",
-      "content"
-    ],
-    "notes": "Read-only entity cards over this profile; names are labels, not access grants.",
-    "hook": {
-      "required": true,
-      "sites": [
-        "engine.py:LCMEngine.handle_tool_call"
-      ]
-    },
-    "target_binding": {
-      "target_free": true,
-      "reason": "Searches the current profile store only, across stored sessions."
     }
   }
 ]
