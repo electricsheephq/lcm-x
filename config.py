@@ -1958,6 +1958,8 @@ class LCMConfig:
             aux = (cfg.get("auxiliary") or {}).get("compression") or {}
             self._preparation_route = (self.summary_model, tuple(self.summary_fallback_models or ()),
                                        *(str(aux.get(k) or "") for k in ("provider", "model", "base_url")))
+            if not self.summary_model and not aux.get("model"):
+                self._preparation_route += getattr(self, "_preparation_chat", ())
             return bool(cfg) and not _preparation_hold(
                 cfg, self.summary_model, self.summary_fallback_models, lcm_env(),
                 live=getattr(self, "_preparation_main", None), during_turn=True)

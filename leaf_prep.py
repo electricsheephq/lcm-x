@@ -2102,7 +2102,7 @@ def refused_piece_ahead(frontier) -> Optional[int]:
 
 
 class compress_in_flight:
-    """Marks a foreground ``compress()`` pass in flight while preparation is on, so no prep call starts during it,
+    """Marks a foreground ``compress()`` pass even if only another profile prepares,
     and settles at its end whether it used or refused the prepared leaves (``settle_pass``).
 
     A context manager rather than a decorator: ``compress`` keeps its own code object and frame, which the
@@ -2114,21 +2114,22 @@ class compress_in_flight:
         self._on = bool(getattr(config, "background_leaf_prep_enabled", False))
 
     def __enter__(self):
+        with _LEAF_PREP._condition:
+            _LEAF_PREP._compressing += 1
         if self._on:
-            with _LEAF_PREP._condition:
-                _LEAF_PREP._compressing += 1
             self._outer = getattr(_LEAF_PREP._pass, "used", None)  # compress() may run inside a pass on this thread
             _LEAF_PREP._pass.used, _LEAF_PREP._pass.refused = {}, None
         return self
 
     def __exit__(self, *_exc):
-        if self._on:
-            with _LEAF_PREP._condition:
-                _LEAF_PREP._compressing -= 1
-                _LEAF_PREP._condition.notify_all()
+        with _LEAF_PREP._condition:
+            _LEAF_PREP._compressing -= 1
+            _LEAF_PREP._condition.notify_all()
+            if self._on:
                 # still under the lock, so before a waiting job goes on: its next leaf already follows the brake
                 used, _LEAF_PREP._pass.used = _LEAF_PREP._pass.used, self._outer
                 _LEAF_PREP.settle_pass(used)
+        if self._on:
             _LEAF_PREP.save_changed()
         return False
 
@@ -2205,6 +2206,7 @@ def enqueue_after_turn(engine, history) -> bool:
         depth_target_ratio=engine._config.depth_target_ratio if engine._config.threshold_full_sweep_enabled else 0.0)
     key = str(engine._store.db_path), engine._conversation_id
     if hasattr(engine._config, "_preparation_hosted"):
+        engine._config._preparation_chat = engine.provider, engine.model, engine.base_url
         engine._config._preparation_hosted = engine._config.preparation_during_turn(engine._hermes_home)
     if getattr(engine._config, "_preparation_hosted", False):
         _LEAF_PREP.turn_started(key)  # count the turn before resetting the clock for this chat
