@@ -1463,8 +1463,8 @@ class CompactionMixin:
             except Exception:
                 logger.debug("LCM hidden-only streak update failed", exc_info=True)
             # Ordinary passes can finish without writing a summary. Forced passes
-            # own their recovery result, even when they also report a no-op. A /compress
-            # that wrote a summary is a success, too.
+            # own their recovery result, even when they also report a no-op. A retry after
+            # the provider refused the prompt is a success only when it wrote a summary.
             if (not self._compress_forced_overflow
                     and (not bypass_cooldown or self._last_compression_status == "compacted")
                     and self._last_compression_status in {"noop", "sanitized", "compacted"}

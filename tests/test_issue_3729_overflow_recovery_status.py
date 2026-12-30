@@ -338,7 +338,7 @@ def test_ordinary_error_keeps_warning(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("status, clears", [("compacted", True), ("noop", False)])
-def test_compress_on_request_clears_the_warning_only_when_it_wrote_a_summary(tmp_path, monkeypatch, status, clears):
+def test_a_retry_after_a_refused_prompt_clears_the_warning_only_when_it_wrote_a_summary(tmp_path, monkeypatch, status, clears):
     instance = _build_guardrail_engine(tmp_path, monkeypatch)
     instance._set_overflow_recovery_failed(True)
     when = instance._last_overflow_recovery_failed_at

@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 
 OVERFLOW_RECOVERY_REASON = (
-    "the prompt was too large, and the emergency shortening could not keep everything. Nothing stored is lost."
+    "the prompt was too large, and the emergency shortening was not enough. Nothing stored is lost."
 )
 OVERFLOW_RECOVERY_ACTION = (
     "Send a shorter message or start a fresh chat with /new. "
