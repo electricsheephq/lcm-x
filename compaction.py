@@ -1418,6 +1418,7 @@ class CompactionMixin:
                 result = self._keep_host_compress_rows(messages, fit(restored))
             # #2924 (T1-674): a deadline yield arms no hold; the host's next attempt resumes from committed ingest.
             pending_no_progress = (self._no_progress_candidate and not bypass_cooldown
+                    and not getattr(budget, "unconfirmed_room_load", False)
                     and not getattr(budget, "deadline_yield", False)
                     and self._last_compression_status != "error" and len(result) >= len(messages)) and (
                     count_messages_tokens(result) >= count_messages_tokens(messages))
@@ -4128,8 +4129,7 @@ class CompactionMixin:
         # A tool turn must use the ordinary sweep, even for the observation that
         # would otherwise confirm a high fixed cost on the next request.
         question = next((i for i in reversed(range(len(rows))) if rows[i].get("role") == "user"), None)
-        if any(row.get("role") == "tool" or row.get("tool_calls")
-               for row in rows[question + 1 if question is not None else -1:]):
+        if question is None or any(row.get("role") == "tool" or row.get("tool_calls") for row in rows[question + 1:]):
             return
         start = question
         if question is not None:
@@ -4156,7 +4156,7 @@ class CompactionMixin:
         high = overhead > self.context_length // 2 and self.threshold_tokens - overhead < 12_000
         self._last_room_load = (binding, overhead) if high else None
         if high and (not previous or previous[0] != binding or previous[1] < overhead * .9):
-            self._no_progress_candidate = False  # Let the next request confirm it.
+            state.budget.unconfirmed_room_load = True  # Keep the free exit, but let the next request confirm the count.
             return
         state.prompt_overhead = overhead
         system = sum(count_message_tokens(row) for row in rows if row.get("role") == "system")

@@ -24,8 +24,10 @@ def test_long_replies_leave_room_for_several_more_turns(make_engine, fixed):  # 
 
 def test_a_large_last_exchange_can_exceed_its_share_of_the_room(make_engine):  # noqa: F811
     engine = make_engine(64_000)
+    passes = 0
     for turn, (rows, compacted) in enumerate(_talk(engine, turns=8, fixed=28_800, turn_tokens=8_000), 1):
         if compacted:
+            passes += 1
             assert f"[user turn {turn}]" in rows[-2]["content"]
             assert rows[-1]["content"].startswith(f"[reply {turn}]")
             # A scaffold can repeat the question even after a cut between it and its answer.
@@ -33,6 +35,8 @@ def test_a_large_last_exchange_can_exceed_its_share_of_the_room(make_engine):  #
             newest = [r for r in engine._store.get_session_messages("S")
                       if r["content"].startswith((f"[user turn {turn}]", f"[reply {turn}]"))]
             assert len(newest) == 2 and all(r["store_id"] not in sources for r in newest)
+    assert passes > 0
+    assert _sources(engine)
 
 
 def test_fixed_text_over_half_the_window_does_not_buy_a_free_exit(make_engine):  # noqa: F811
@@ -71,8 +75,10 @@ def test_preflight_keeps_the_finished_tool_exchange_and_new_question(make_engine
     [assistant("Checking", calls=[call("a")])],
     [user("Check"), assistant("Checking", calls=[call("a")]), assistant("Still checking")],
     [user("Check"), tool("a", "result"), assistant("Still checking")],
+    [assistant("Checking", calls=[call("a")]), tool("a", "result"), assistant("Still checking")],
+    [assistant("Still checking")],
     [user("Check"), assistant(prose(110_000)), user("What next?")],
-], ids=["tool", "call", "earlier-call", "earlier-result", "over-cap"])
+], ids=["tool", "call", "earlier-call", "earlier-result", "no-question", "assistant-only", "over-cap"])
 def test_room_rule_leaves_running_or_oversized_exchanges_alone(make_engine, tail):  # noqa: F811
     from hermes_lcm.compaction import _CompressionState
 
@@ -101,6 +107,18 @@ def test_room_rule_includes_the_follow_up_in_the_cap(make_engine):  # noqa: F811
         engine._allow_for_fixed_text(state)
         assert bool(state.room_tokens) == (size == 24_000)
         rows[-1]["content"] += " now"
+
+
+def test_unconfirmed_high_count_keeps_the_free_exit(make_engine):  # noqa: F811
+    engine = make_engine(200_000)
+    rows = [m for i in range(16) for m in (user(f"Question {i}"), assistant(f"Answer {i}" + " pad" * 290))]
+    rows[-1]["content"] += " pad" * (5_000 - count_messages_tokens(rows))
+    assert count_messages_tokens(rows) == 5_000
+    engine.ingest(rows)
+    # The first observation must leave all 32 rows in the free exit's reply.
+    assert _compress(engine, rows, 145_000) == rows
+    assert not _sources(engine)
+    assert engine._last_threshold_full_sweep["stop_reason"] == "stub_first_exit"
 
 
 def test_short_chat_needs_a_second_high_count(make_engine):  # noqa: F811
