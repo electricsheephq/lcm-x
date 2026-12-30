@@ -623,6 +623,38 @@ Both host paths advertise 13 tools. `LCM_DISABLED_TOOLS` hides any named tool.
 
 ## Recall skill and policy
 
+For a question such as `什么时候重启服务器的？`, the word search in `lcm_recall` can match
+`重启` and `服务器` inside a longer message. It uses overlapping groups of three
+characters for Chinese, Japanese, Korean, Thai and Arabic. This works even
+when search by meaning is unavailable. Try distinctive words if a paraphrase misses.
+
+This needs FTS5 and SQLite 3.42 or newer in the Python that runs the plugin.
+Check with `python -c "import sqlite3; print(sqlite3.sqlite_version)"`.
+Debian 12's system Python uses SQLite 3.40. There, messages still save and
+the previous search still works. A whole question may miss a phrase inside a
+longer word. Try two distinctive words. An index brought from another machine
+stays untouched on that Python.
+
+There is no setting. The first pass reads existing messages in the background
+and indexes only those containing these scripts. New messages catch up after
+a turn. With only English text, it saves its place every 64 messages and may
+check up to 63 again after restart. A search can catch up 300 rows itself.
+Until then, a read-only reader or a search with a larger backlog uses the
+previous search. An earlier answer from a recall tool leaves room for the
+original message. A common fragment can still push a better answer down.
+
+If an index update fails after an edit, the next background pass normally
+rebuilds from the saved messages. If the index has lost its structure record,
+run `/lcm doctor repair apply` or restart. A crash between commits or an edit by an older
+writer can leave old entries. Recall checks the current text but may miss
+the replacement. Use `/lcm doctor repair apply` on a supported SQLite to rebuild.
+
+When a forgotten session must be removed from a replica, use this version
+with SQLite 3.42 or newer. Older SQLite can refuse a filtered copy with
+`view_unsupported_table` if it cannot discard the index. Older LCM-X can refuse
+one with `view_unsupported_table` even for an English-only store. Retry on
+the newer reader. A full copy still contains the index.
+
 LCM-X ships `skills/hermes-lcm/SKILL.md` plus progressive-disclosure
 references for configuration, architecture, diagnostics, recall routing, and
 session lifecycle. The installer links that directory into the active Hermes

@@ -119,8 +119,8 @@ def _observe(tmp_path, monkeypatch, live, enabled):
         temporal_rollups_enabled=False,
         **overrides,
     ) as engine:
-        # A background stem rebuild may finish at different times across exports.
-        engine._store._stem_usable = False
+        # A background stem or trigram rebuild may finish at different times across exports.
+        engine._store._stem_usable = engine._store._trigram_usable = False
         with monkeypatch.context() as clock:
             clock.setattr(time, "time", NOW.timestamp)
             _seed_switch_store(engine, monkeypatch, live)
@@ -247,7 +247,7 @@ def test_filter_helper_calls_are_explicit():
     expected = {
         # Recent uses the helper for load hints, short-answer quotes, and other-chat load bounds.
         "dag.py": 3, "recent.py": 3,
-        "store.py": 6, "vector_store.py": 3,
+        "store.py": 7, "vector_store.py": 3,
     }
     calls = {}
     for path in Path(store.__file__).parent.glob("*.py"):

@@ -2382,6 +2382,8 @@ def _lcm_grep_full_text_with_deadline(
                 message_conn, dag_conn,
             )
             read_engine._store = read_io.store
+            if args.get("_skip_trigrams"):
+                read_engine._store._trigram_usable = False
             read_engine._dag = read_io.dag
             require_remaining("full-text search")
             payload = json.loads(
@@ -4425,6 +4427,8 @@ def _lcm_recall_fts_arm(
     """FTS arm: raw messages across all eligible sessions."""
     # Emoji cannot reach MATCH: keep the raw query on the existing LIKE route.
     or_query = "" if contains_emoji(query) else build_recall_or_query(query)
+    # The deadline worker opens a read-only snapshot. Only the live store can advance the index.
+    from .search_query import TRIGRAM_SCRIPT_RE
     args = {
         "query": or_query or query,
         "_allow_operators": bool(or_query),
@@ -4435,6 +4439,10 @@ def _lcm_recall_fts_arm(
         "limit": candidate_limit,
         "_excluded_session_ids": excluded_session_ids,
     }
+    if or_query and TRIGRAM_SCRIPT_RE.search(query) and getattr(engine._store, "_trigram_usable", False):
+        with suppress(sqlite3.Error):
+            if not engine._store._catch_up_for_search(deadline):
+                args["_skip_trigrams"] = True
     if time_from is not None:
         args["time_from"] = time_from
     if time_to is not None:

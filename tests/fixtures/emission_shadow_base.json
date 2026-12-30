@@ -99,6 +99,10 @@
           1700001000.0
         ],
         [
+          "fts_tri_v1",
+          1700001000.0
+        ],
+        [
           "ingest_ledger_v1",
           1700001000.0
         ],
@@ -201,6 +205,10 @@
         ],
         [
           "fts_stem_state",
+          "ready"
+        ],
+        [
+          "fts_tri_state",
           "ready"
         ],
         [
@@ -524,6 +532,10 @@
           1700001000.0
         ],
         [
+          "fts_tri_v1",
+          1700001000.0
+        ],
+        [
           "ingest_ledger_v1",
           1700001000.0
         ],
@@ -629,6 +641,10 @@
           "ready"
         ],
         [
+          "fts_tri_state",
+          "ready"
+        ],
+        [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
         ],
@@ -686,7 +702,8 @@
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('compaction_commit_proof:S', '{\"carry_ranges\": [[\"S\", 3, 4]], \"conversation_id\": \"conv\", \"created_at\": 1700001000.0, \"descriptor_version\": 4, \"droppable\": [], \"effective_sha256\": [\"d85f05a036176872c58215327a8ceaa2bce6eb409c3873e15721d7c874c00fa1\", \"2e30212386d2ca313449a640d89a474f9ca9d4d053c683b2197cbcacde95ef35\", \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\"], \"effective_sha256_v4\": [\"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\"], \"emissions\": [{\"generated_span_bytes\": 23, \"generated_span_sha256\": \"0d35fe57079d1bb33775b03706359c7cc7d707b7b4cb9c5f53a1ad115d1c74ad\", \"kind\": \"summary\", \"output_multiplicity\": 1, \"output_occurrence\": {\"index\": 0, \"of\": 3, \"same_identity_ordinal\": 0}, \"retained_source\": null, \"role\": \"user\", \"same_prefix_ordinal\": 0, \"scope\": {\"conversation_id\": \"conv\", \"hermes_home\": \"fixture-home\", \"reset_epoch\": null, \"session_id\": \"S\"}, \"suffix_length\": 0, \"suffix_sha256\": \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"}, {\"generated_span_bytes\": 17, \"generated_span_sha256\": \"72e0f388aca3af45d26ae59dad12a62f36f3f71eed4251c011b7c5a656d1bd17\", \"kind\": \"summary\", \"output_multiplicity\": 1, \"output_occurrence\": {\"index\": 1, \"of\": 3, \"same_identity_ordinal\": 0}, \"retained_source\": null, \"role\": \"user\", \"same_prefix_ordinal\": 0, \"scope\": {\"conversation_id\": \"conv\", \"hermes_home\": \"fixture-home\", \"reset_epoch\": null, \"session_id\": \"S\"}, \"suffix_length\": 0, \"suffix_sha256\": \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"}], \"hermes_home\": \"fixture-home\", \"last_store_id\": 4, \"native\": false, \"native_summary_index\": null, \"quoted_marks\": false, \"reset_epoch\": null, \"session_id\": \"S\", \"skip_landing\": [], \"version\": 3}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
       "SELECT value FROM metadata WHERE key='host_occurrence_snapshot:S'",
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('host_occurrence_snapshot:S', '{\"output_length\": 3, \"output_metadata\": [{\"identity_sha256\": null, \"message_uid\": null, \"timestamp\": null}, {\"identity_sha256\": null, \"message_uid\": \"engine-fixed\", \"timestamp\": null}, {\"identity_sha256\": \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\", \"message_uid\": null, \"timestamp\": 13.0}], \"proof_sha256\": \"59df7576c3446980fdc7a8c247853595cc39252d2060bdbd3b4bf5d8cc7ed97b\"}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
-      "COMMIT"
+      "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1"
     ]
   },
   "off:cursor": {
@@ -772,6 +789,10 @@
         ],
         [
           "fts_stem_v1",
+          1700001000.0
+        ],
+        [
+          "fts_tri_v1",
           1700001000.0
         ],
         [
@@ -877,6 +898,10 @@
         ],
         [
           "fts_stem_state",
+          "ready"
+        ],
+        [
+          "fts_tri_state",
           "ready"
         ],
         [
@@ -1020,6 +1045,10 @@
           1700001000.0
         ],
         [
+          "fts_tri_v1",
+          1700001000.0
+        ],
+        [
           "ingest_ledger_v1",
           1700001000.0
         ],
@@ -1122,6 +1151,10 @@
         ],
         [
           "fts_stem_state",
+          "ready"
+        ],
+        [
+          "fts_tri_state",
           "ready"
         ],
         [
@@ -1386,6 +1419,10 @@
           1700001000.0
         ],
         [
+          "fts_tri_v1",
+          1700001000.0
+        ],
+        [
           "ingest_ledger_v1",
           1700001000.0
         ],
@@ -1491,6 +1528,10 @@
           "ready"
         ],
         [
+          "fts_tri_state",
+          "ready"
+        ],
+        [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
         ],
@@ -1548,7 +1589,8 @@
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('compaction_commit_proof:S', '{\"carry_ranges\": [[\"S\", 3, 4]], \"conversation_id\": \"conv\", \"created_at\": 1700001000.0, \"descriptor_version\": 4, \"droppable\": [], \"effective_sha256\": [\"2e30212386d2ca313449a640d89a474f9ca9d4d053c683b2197cbcacde95ef35\", \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\"], \"effective_sha256_v4\": [\"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\"], \"emissions\": [{\"generated_span_bytes\": 17, \"generated_span_sha256\": \"72e0f388aca3af45d26ae59dad12a62f36f3f71eed4251c011b7c5a656d1bd17\", \"kind\": \"summary\", \"output_multiplicity\": 1, \"output_occurrence\": {\"index\": 0, \"of\": 2, \"same_identity_ordinal\": 0}, \"retained_source\": null, \"role\": \"user\", \"same_prefix_ordinal\": 0, \"scope\": {\"conversation_id\": \"conv\", \"hermes_home\": \"fixture-home\", \"reset_epoch\": null, \"session_id\": \"S\"}, \"suffix_length\": 0, \"suffix_sha256\": \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"}], \"hermes_home\": \"fixture-home\", \"last_store_id\": 4, \"native\": false, \"native_summary_index\": null, \"quoted_marks\": false, \"reset_epoch\": null, \"session_id\": \"S\", \"skip_landing\": [], \"version\": 3}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
       "SELECT value FROM metadata WHERE key='host_occurrence_snapshot:S'",
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('host_occurrence_snapshot:S', '{\"output_length\": 2, \"output_metadata\": [{\"identity_sha256\": null, \"message_uid\": \"engine-fixed\", \"timestamp\": null}, {\"identity_sha256\": \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\", \"message_uid\": null, \"timestamp\": 13.0}], \"proof_sha256\": \"05e8dba56242dd3e6bca9b75ef59d22698eb5ca44c935735db21d17c8351a1f2\"}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
-      "COMMIT"
+      "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1"
     ]
   },
   "off:fit": {
@@ -1666,6 +1708,10 @@
           1700001000.0
         ],
         [
+          "fts_tri_v1",
+          1700001000.0
+        ],
+        [
           "ingest_ledger_v1",
           1700001000.0
         ],
@@ -1768,6 +1814,10 @@
         ],
         [
           "fts_stem_state",
+          "ready"
+        ],
+        [
+          "fts_tri_state",
           "ready"
         ],
         [
@@ -2082,6 +2132,10 @@
           1700001000.0
         ],
         [
+          "fts_tri_v1",
+          1700001000.0
+        ],
+        [
           "ingest_ledger_v1",
           1700001000.0
         ],
@@ -2187,6 +2241,10 @@
           "ready"
         ],
         [
+          "fts_tri_state",
+          "ready"
+        ],
+        [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
         ],
@@ -2250,7 +2308,8 @@
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('compaction_commit_proof:S', '{\"carry_ranges\": [[\"S\", 2, 4]], \"conversation_id\": \"conv\", \"created_at\": 1700001000.0, \"descriptor_version\": 4, \"droppable\": [], \"effective_sha256\": [\"d85f05a036176872c58215327a8ceaa2bce6eb409c3873e15721d7c874c00fa1\", \"33fdf89e277bb790947a3d994b1cbe1ae8b94590b812e727c4ef88ba778882eb\", \"a9eb62e0e0afba86bad6b125bed136f30146fa430b6677eba8eed2ab72a71df1\", \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\"], \"effective_sha256_v4\": [\"33fdf89e277bb790947a3d994b1cbe1ae8b94590b812e727c4ef88ba778882eb\", \"a9eb62e0e0afba86bad6b125bed136f30146fa430b6677eba8eed2ab72a71df1\", \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\"], \"emissions\": [{\"generated_span_bytes\": 23, \"generated_span_sha256\": \"0d35fe57079d1bb33775b03706359c7cc7d707b7b4cb9c5f53a1ad115d1c74ad\", \"kind\": \"summary\", \"output_multiplicity\": 1, \"output_occurrence\": {\"index\": 0, \"of\": 4, \"same_identity_ordinal\": 0}, \"retained_source\": null, \"role\": \"user\", \"same_prefix_ordinal\": 0, \"scope\": {\"conversation_id\": \"conv\", \"hermes_home\": \"fixture-home\", \"reset_epoch\": null, \"session_id\": \"S\"}, \"suffix_length\": 0, \"suffix_sha256\": \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"}], \"hermes_home\": \"fixture-home\", \"last_store_id\": 4, \"native\": false, \"native_summary_index\": null, \"quoted_marks\": false, \"reset_epoch\": null, \"session_id\": \"S\", \"skip_landing\": [], \"version\": 3}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
       "SELECT value FROM metadata WHERE key='host_occurrence_snapshot:S'",
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('host_occurrence_snapshot:S', '{\"output_length\": 4, \"output_metadata\": [{\"identity_sha256\": null, \"message_uid\": null, \"timestamp\": null}, {\"identity_sha256\": \"33fdf89e277bb790947a3d994b1cbe1ae8b94590b812e727c4ef88ba778882eb\", \"message_uid\": null, \"timestamp\": 11.0}, {\"identity_sha256\": \"a9eb62e0e0afba86bad6b125bed136f30146fa430b6677eba8eed2ab72a71df1\", \"message_uid\": null, \"timestamp\": 12.0}, {\"identity_sha256\": \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\", \"message_uid\": null, \"timestamp\": 13.0}], \"proof_sha256\": \"36dacfe8ee789c1ddb10bbe001a33ca9ef8af970c25e213b12f336a816f564a1\"}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
-      "COMMIT"
+      "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1"
     ]
   },
   "off:hidden_same": {
@@ -2346,6 +2405,10 @@
         ],
         [
           "fts_stem_v1",
+          1700001000.0
+        ],
+        [
+          "fts_tri_v1",
           1700001000.0
         ],
         [
@@ -2451,6 +2514,10 @@
         ],
         [
           "fts_stem_state",
+          "ready"
+        ],
+        [
+          "fts_tri_state",
           "ready"
         ],
         [
@@ -2592,6 +2659,10 @@
           1700001000.0
         ],
         [
+          "fts_tri_v1",
+          1700001000.0
+        ],
+        [
           "ingest_ledger_v1",
           1700001000.0
         ],
@@ -2694,6 +2765,10 @@
         ],
         [
           "fts_stem_state",
+          "ready"
+        ],
+        [
+          "fts_tri_state",
           "ready"
         ],
         [
@@ -2973,6 +3048,10 @@
           1700001000.0
         ],
         [
+          "fts_tri_v1",
+          1700001000.0
+        ],
+        [
           "ingest_ledger_v1",
           1700001000.0
         ],
@@ -3078,6 +3157,10 @@
           "ready"
         ],
         [
+          "fts_tri_state",
+          "ready"
+        ],
+        [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
         ],
@@ -3135,7 +3218,8 @@
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('compaction_commit_proof:S', '{\"carry_ranges\": [[\"S\", 3, 4]], \"conversation_id\": \"conv\", \"created_at\": 1700001000.0, \"descriptor_version\": 4, \"droppable\": [], \"effective_sha256\": [\"2e30212386d2ca313449a640d89a474f9ca9d4d053c683b2197cbcacde95ef35\", \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\"], \"effective_sha256_v4\": [\"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\"], \"emissions\": [{\"generated_span_bytes\": 17, \"generated_span_sha256\": \"72e0f388aca3af45d26ae59dad12a62f36f3f71eed4251c011b7c5a656d1bd17\", \"kind\": \"summary\", \"output_multiplicity\": 1, \"output_occurrence\": {\"index\": 0, \"of\": 2, \"same_identity_ordinal\": 0}, \"retained_source\": null, \"role\": \"user\", \"same_prefix_ordinal\": 0, \"scope\": {\"conversation_id\": \"conv\", \"hermes_home\": \"fixture-home\", \"reset_epoch\": null, \"session_id\": \"S\"}, \"suffix_length\": 0, \"suffix_sha256\": \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"}], \"hermes_home\": \"fixture-home\", \"last_store_id\": 4, \"native\": false, \"native_summary_index\": null, \"quoted_marks\": false, \"reset_epoch\": null, \"session_id\": \"S\", \"skip_landing\": [], \"version\": 3}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
       "SELECT value FROM metadata WHERE key='host_occurrence_snapshot:S'",
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('host_occurrence_snapshot:S', '{\"output_length\": 2, \"output_metadata\": [{\"identity_sha256\": null, \"message_uid\": \"engine-fixed\", \"timestamp\": null}, {\"identity_sha256\": \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\", \"message_uid\": null, \"timestamp\": 13.0}], \"proof_sha256\": \"05e8dba56242dd3e6bca9b75ef59d22698eb5ca44c935735db21d17c8351a1f2\"}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
-      "COMMIT"
+      "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1"
     ]
   },
   "off:late_exception": {
@@ -3371,6 +3455,10 @@
           1700001000.0
         ],
         [
+          "fts_tri_v1",
+          1700001000.0
+        ],
+        [
           "ingest_ledger_v1",
           1700001000.0
         ],
@@ -3476,6 +3564,10 @@
           "ready"
         ],
         [
+          "fts_tri_state",
+          "ready"
+        ],
+        [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
         ],
@@ -3533,7 +3625,8 @@
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('compaction_commit_proof:S', '{\"carry_ranges\": [[\"S\", 3, 4]], \"conversation_id\": \"conv\", \"created_at\": 1700001000.0, \"descriptor_version\": 4, \"droppable\": [], \"effective_sha256\": [\"2e30212386d2ca313449a640d89a474f9ca9d4d053c683b2197cbcacde95ef35\", \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\"], \"effective_sha256_v4\": [\"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\"], \"emissions\": [{\"generated_span_bytes\": 17, \"generated_span_sha256\": \"72e0f388aca3af45d26ae59dad12a62f36f3f71eed4251c011b7c5a656d1bd17\", \"kind\": \"summary\", \"output_multiplicity\": 1, \"output_occurrence\": {\"index\": 0, \"of\": 2, \"same_identity_ordinal\": 0}, \"retained_source\": null, \"role\": \"user\", \"same_prefix_ordinal\": 0, \"scope\": {\"conversation_id\": \"conv\", \"hermes_home\": \"fixture-home\", \"reset_epoch\": null, \"session_id\": \"S\"}, \"suffix_length\": 0, \"suffix_sha256\": \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"}], \"hermes_home\": \"fixture-home\", \"last_store_id\": 4, \"native\": false, \"native_summary_index\": null, \"quoted_marks\": false, \"reset_epoch\": null, \"session_id\": \"S\", \"skip_landing\": [], \"version\": 3}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
       "SELECT value FROM metadata WHERE key='host_occurrence_snapshot:S'",
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('host_occurrence_snapshot:S', '{\"output_length\": 2, \"output_metadata\": [{\"identity_sha256\": null, \"message_uid\": \"engine-fixed\", \"timestamp\": null}, {\"identity_sha256\": \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\", \"message_uid\": null, \"timestamp\": 13.0}], \"proof_sha256\": \"05e8dba56242dd3e6bca9b75ef59d22698eb5ca44c935735db21d17c8351a1f2\"}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
-      "COMMIT"
+      "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1"
     ]
   },
   "off:normal": {
@@ -3770,6 +3863,10 @@
           1700001000.0
         ],
         [
+          "fts_tri_v1",
+          1700001000.0
+        ],
+        [
           "ingest_ledger_v1",
           1700001000.0
         ],
@@ -3875,6 +3972,10 @@
           "ready"
         ],
         [
+          "fts_tri_state",
+          "ready"
+        ],
+        [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
         ],
@@ -3932,7 +4033,8 @@
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('compaction_commit_proof:S', '{\"carry_ranges\": [[\"S\", 3, 4]], \"conversation_id\": \"conv\", \"created_at\": 1700001000.0, \"descriptor_version\": 4, \"droppable\": [], \"effective_sha256\": [\"2e30212386d2ca313449a640d89a474f9ca9d4d053c683b2197cbcacde95ef35\", \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\"], \"effective_sha256_v4\": [\"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\"], \"emissions\": [{\"generated_span_bytes\": 17, \"generated_span_sha256\": \"72e0f388aca3af45d26ae59dad12a62f36f3f71eed4251c011b7c5a656d1bd17\", \"kind\": \"summary\", \"output_multiplicity\": 1, \"output_occurrence\": {\"index\": 0, \"of\": 2, \"same_identity_ordinal\": 0}, \"retained_source\": null, \"role\": \"user\", \"same_prefix_ordinal\": 0, \"scope\": {\"conversation_id\": \"conv\", \"hermes_home\": \"fixture-home\", \"reset_epoch\": null, \"session_id\": \"S\"}, \"suffix_length\": 0, \"suffix_sha256\": \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"}], \"hermes_home\": \"fixture-home\", \"last_store_id\": 4, \"native\": false, \"native_summary_index\": null, \"quoted_marks\": false, \"reset_epoch\": null, \"session_id\": \"S\", \"skip_landing\": [], \"version\": 3}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
       "SELECT value FROM metadata WHERE key='host_occurrence_snapshot:S'",
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('host_occurrence_snapshot:S', '{\"output_length\": 2, \"output_metadata\": [{\"identity_sha256\": null, \"message_uid\": \"engine-fixed\", \"timestamp\": null}, {\"identity_sha256\": \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\", \"message_uid\": null, \"timestamp\": 13.0}], \"proof_sha256\": \"05e8dba56242dd3e6bca9b75ef59d22698eb5ca44c935735db21d17c8351a1f2\"}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
-      "COMMIT"
+      "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1"
     ]
   },
   "off:provisional": {
@@ -4169,6 +4271,10 @@
           1700001000.0
         ],
         [
+          "fts_tri_v1",
+          1700001000.0
+        ],
+        [
           "ingest_ledger_v1",
           1700001000.0
         ],
@@ -4274,6 +4380,10 @@
           "ready"
         ],
         [
+          "fts_tri_state",
+          "ready"
+        ],
+        [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
         ],
@@ -4331,7 +4441,8 @@
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('compaction_commit_proof:S', '{\"carry_ranges\": [[\"S\", 3, 4]], \"conversation_id\": \"conv\", \"created_at\": 1700001000.0, \"descriptor_version\": 4, \"droppable\": [], \"effective_sha256\": [\"2e30212386d2ca313449a640d89a474f9ca9d4d053c683b2197cbcacde95ef35\", \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\"], \"effective_sha256_v4\": [\"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\"], \"emissions\": [{\"generated_span_bytes\": 17, \"generated_span_sha256\": \"72e0f388aca3af45d26ae59dad12a62f36f3f71eed4251c011b7c5a656d1bd17\", \"kind\": \"summary\", \"output_multiplicity\": 1, \"output_occurrence\": {\"index\": 0, \"of\": 2, \"same_identity_ordinal\": 0}, \"retained_source\": null, \"role\": \"user\", \"same_prefix_ordinal\": 0, \"scope\": {\"conversation_id\": \"conv\", \"hermes_home\": \"fixture-home\", \"reset_epoch\": null, \"session_id\": \"S\"}, \"suffix_length\": 0, \"suffix_sha256\": \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"}], \"hermes_home\": \"fixture-home\", \"last_store_id\": 4, \"native\": false, \"native_summary_index\": null, \"quoted_marks\": false, \"reset_epoch\": null, \"session_id\": \"S\", \"skip_landing\": [], \"version\": 3}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
       "SELECT value FROM metadata WHERE key='host_occurrence_snapshot:S'",
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('host_occurrence_snapshot:S', '{\"output_length\": 2, \"output_metadata\": [{\"identity_sha256\": null, \"message_uid\": \"engine-fixed\", \"timestamp\": null}, {\"identity_sha256\": \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\", \"message_uid\": null, \"timestamp\": 13.0}], \"proof_sha256\": \"05e8dba56242dd3e6bca9b75ef59d22698eb5ca44c935735db21d17c8351a1f2\"}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
-      "COMMIT"
+      "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1"
     ]
   },
   "off:raise": {
@@ -4409,6 +4520,10 @@
         ],
         [
           "fts_stem_v1",
+          1700001000.0
+        ],
+        [
+          "fts_tri_v1",
           1700001000.0
         ],
         [
@@ -4514,6 +4629,10 @@
         ],
         [
           "fts_stem_state",
+          "ready"
+        ],
+        [
+          "fts_tri_state",
           "ready"
         ],
         [
@@ -4776,6 +4895,10 @@
           1700001000.0
         ],
         [
+          "fts_tri_v1",
+          1700001000.0
+        ],
+        [
           "ingest_ledger_v1",
           1700001000.0
         ],
@@ -4881,6 +5004,10 @@
           "ready"
         ],
         [
+          "fts_tri_state",
+          "ready"
+        ],
+        [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
         ],
@@ -4939,7 +5066,8 @@
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('compaction_commit_proof:S', '{\"carry_ranges\": [[\"S\", 3, 4]], \"conversation_id\": \"conv\", \"created_at\": 1700001000.0, \"descriptor_version\": 4, \"droppable\": [], \"effective_sha256\": [\"2e30212386d2ca313449a640d89a474f9ca9d4d053c683b2197cbcacde95ef35\", \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\"], \"effective_sha256_v4\": [\"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\"], \"emissions\": [{\"generated_span_bytes\": 17, \"generated_span_sha256\": \"72e0f388aca3af45d26ae59dad12a62f36f3f71eed4251c011b7c5a656d1bd17\", \"kind\": \"recovery\", \"output_multiplicity\": 1, \"output_occurrence\": {\"index\": 0, \"of\": 2, \"same_identity_ordinal\": 0}, \"retained_source\": null, \"role\": \"user\", \"same_prefix_ordinal\": 0, \"scope\": {\"conversation_id\": \"conv\", \"hermes_home\": \"fixture-home\", \"reset_epoch\": null, \"session_id\": \"S\"}, \"suffix_length\": 0, \"suffix_sha256\": \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"}], \"hermes_home\": \"fixture-home\", \"last_store_id\": 4, \"native\": false, \"native_summary_index\": null, \"quoted_marks\": false, \"reset_epoch\": null, \"session_id\": \"S\", \"skip_landing\": [], \"version\": 3}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
       "SELECT value FROM metadata WHERE key='host_occurrence_snapshot:S'",
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('host_occurrence_snapshot:S', '{\"output_length\": 2, \"output_metadata\": [{\"identity_sha256\": null, \"message_uid\": \"engine-fixed\", \"timestamp\": null}, {\"identity_sha256\": \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\", \"message_uid\": null, \"timestamp\": 13.0}], \"proof_sha256\": \"cacdd28c0c257e7fda1722e800377b538e4485226d53cd3ed728b58592cbe1af\"}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
-      "COMMIT"
+      "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1"
     ]
   },
   "off:refusal": {
@@ -5028,6 +5156,10 @@
           1700001000.0
         ],
         [
+          "fts_tri_v1",
+          1700001000.0
+        ],
+        [
           "ingest_ledger_v1",
           1700001000.0
         ],
@@ -5133,6 +5265,10 @@
           "ready"
         ],
         [
+          "fts_tri_state",
+          "ready"
+        ],
+        [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
         ],
@@ -5183,11 +5319,13 @@
       "SELECT value FROM metadata WHERE key='host_occurrence_snapshot:S'",
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('host_occurrence_snapshot:S', '{\"output_length\": 2, \"output_metadata\": [{\"identity_sha256\": null, \"message_uid\": \"engine-fixed\", \"timestamp\": null}, {\"identity_sha256\": \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\", \"message_uid\": null, \"timestamp\": 13.0}], \"proof_sha256\": \"05e8dba56242dd3e6bca9b75ef59d22698eb5ca44c935735db21d17c8351a1f2\"}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
       "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1",
       "BEGIN IMMEDIATE",
       "SELECT value FROM metadata WHERE key='compaction_commit_proof:S'",
       "DELETE FROM metadata WHERE key='compaction_commit_proof:S' AND value='{\"carry_ranges\": [[\"S\", 3, 4]], \"conversation_id\": \"conv\", \"created_at\": 1700001000.0, \"descriptor_version\": 4, \"droppable\": [], \"effective_sha256\": [\"2e30212386d2ca313449a640d89a474f9ca9d4d053c683b2197cbcacde95ef35\", \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\"], \"effective_sha256_v4\": [\"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\"], \"emissions\": [{\"generated_span_bytes\": 17, \"generated_span_sha256\": \"72e0f388aca3af45d26ae59dad12a62f36f3f71eed4251c011b7c5a656d1bd17\", \"kind\": \"summary\", \"output_multiplicity\": 1, \"output_occurrence\": {\"index\": 0, \"of\": 2, \"same_identity_ordinal\": 0}, \"retained_source\": null, \"role\": \"user\", \"same_prefix_ordinal\": 0, \"scope\": {\"conversation_id\": \"conv\", \"hermes_home\": \"fixture-home\", \"reset_epoch\": null, \"session_id\": \"S\"}, \"suffix_length\": 0, \"suffix_sha256\": \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"}], \"hermes_home\": \"fixture-home\", \"last_store_id\": 4, \"native\": false, \"native_summary_index\": null, \"quoted_marks\": false, \"reset_epoch\": null, \"session_id\": \"S\", \"skip_landing\": [], \"version\": 3}'",
       "DELETE FROM metadata WHERE key='host_occurrence_snapshot:S' AND value='{\"output_length\": 2, \"output_metadata\": [{\"identity_sha256\": null, \"message_uid\": \"engine-fixed\", \"timestamp\": null}, {\"identity_sha256\": \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\", \"message_uid\": null, \"timestamp\": 13.0}], \"proof_sha256\": \"05e8dba56242dd3e6bca9b75ef59d22698eb5ca44c935735db21d17c8351a1f2\"}'",
-      "COMMIT"
+      "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1"
     ]
   },
   "off:rotation": {
@@ -5395,6 +5533,10 @@
           1700001000.0
         ],
         [
+          "fts_tri_v1",
+          1700001000.0
+        ],
+        [
           "ingest_ledger_v1",
           1700001000.0
         ],
@@ -5500,6 +5642,10 @@
           "ready"
         ],
         [
+          "fts_tri_state",
+          "ready"
+        ],
+        [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
         ],
@@ -5578,6 +5724,7 @@
       "SELECT value FROM metadata WHERE key='host_occurrence_snapshot:S'",
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('host_occurrence_snapshot:S', '{\"output_length\": 2, \"output_metadata\": [{\"identity_sha256\": null, \"message_uid\": \"engine-fixed\", \"timestamp\": null}, {\"identity_sha256\": \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\", \"message_uid\": null, \"timestamp\": 13.0}], \"proof_sha256\": \"05e8dba56242dd3e6bca9b75ef59d22698eb5ca44c935735db21d17c8351a1f2\"}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
       "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1",
       "SELECT value FROM metadata WHERE key = 'native_recovery_replay_snapshot_digests:S'",
       "SELECT value FROM metadata WHERE key = 'ignored_active_replay_placeholder_hashes:S'",
       "SELECT value FROM metadata WHERE key = 'ignored_active_replay_placeholder_hashes:S'",
@@ -5592,21 +5739,25 @@
       "BEGIN IMMEDIATE",
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('ignored_active_replay_placeholder_hash_counts:child', '{}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
       "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1",
       "SELECT value FROM metadata WHERE key = 'ignored_active_replay_placeholder_hash_ordinals:child'",
       "BEGIN IMMEDIATE",
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('ignored_active_replay_placeholder_hash_ordinals:child', '{}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
       "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1",
       "SELECT value FROM metadata WHERE key = 'rotation_predecessor_session:child'",
       "BEGIN IMMEDIATE",
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('rotation_predecessor_session:child', '\"S\"')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
       "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1",
       "SELECT value FROM metadata WHERE key = 'session_began:child'",
       "SELECT store_id, session_id, source, role, content, tool_call_id, tool_calls, tool_name, timestamp, token_estimate, pinned, conversation_id, ingested_at, observed_at, observed_at_source\n               FROM (\n                   SELECT store_id, session_id, source, role, content, tool_call_id, tool_calls, tool_name, timestamp, token_estimate, pinned, conversation_id, ingested_at, observed_at, observed_at_source\n                   FROM messages\n                   WHERE session_id = 'child'\n                   ORDER BY store_id DESC\n                   LIMIT 1\n               )\n               ORDER BY store_id",
       "BEGIN IMMEDIATE",
       "SELECT value FROM metadata WHERE key = 'compaction_commit_proof:child'",
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('compaction_commit_proof:child', '{\"carry_ranges\": [[\"S\", 3, 4]], \"conversation_id\": \"conv\", \"created_at\": 1700001000.0, \"descriptor_version\": 4, \"droppable\": [], \"effective_sha256\": [\"2e30212386d2ca313449a640d89a474f9ca9d4d053c683b2197cbcacde95ef35\", \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\"], \"effective_sha256_v4\": [\"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\"], \"emissions\": [{\"generated_span_bytes\": 17, \"generated_span_sha256\": \"72e0f388aca3af45d26ae59dad12a62f36f3f71eed4251c011b7c5a656d1bd17\", \"kind\": \"summary\", \"output_multiplicity\": 1, \"output_occurrence\": {\"index\": 0, \"of\": 2, \"same_identity_ordinal\": 0}, \"retained_source\": null, \"role\": \"user\", \"same_prefix_ordinal\": 0, \"scope\": {\"conversation_id\": \"conv\", \"hermes_home\": \"fixture-home\", \"reset_epoch\": null, \"session_id\": \"child\"}, \"suffix_length\": 0, \"suffix_sha256\": \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"}], \"hermes_home\": \"fixture-home\", \"last_store_id\": 0, \"native\": false, \"native_summary_index\": null, \"quoted_marks\": false, \"reset_epoch\": null, \"session_id\": \"child\", \"skip_landing\": [], \"version\": 3}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('host_occurrence_snapshot:child', '{\"output_length\": 2, \"output_metadata\": [{\"identity_sha256\": null, \"message_uid\": \"engine-fixed\", \"timestamp\": null}, {\"identity_sha256\": \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\", \"message_uid\": null, \"timestamp\": 13.0}], \"proof_sha256\": \"9168f2adacf41cad3b60dc83bec09b784518d51a6523946de9ef88dc5b27ad3f\"}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
-      "COMMIT"
+      "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1"
     ]
   },
   "off:rotation_drift": {
@@ -5814,6 +5965,10 @@
           1700001000.0
         ],
         [
+          "fts_tri_v1",
+          1700001000.0
+        ],
+        [
           "ingest_ledger_v1",
           1700001000.0
         ],
@@ -5950,6 +6105,10 @@
           "ready"
         ],
         [
+          "fts_tri_state",
+          "ready"
+        ],
+        [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
         ],
@@ -6043,6 +6202,7 @@
       "SELECT value FROM metadata WHERE key='host_occurrence_snapshot:S'",
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('host_occurrence_snapshot:S', '{\"output_length\": 2, \"output_metadata\": [{\"identity_sha256\": null, \"message_uid\": \"engine-fixed\", \"timestamp\": null}, {\"identity_sha256\": \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\", \"message_uid\": null, \"timestamp\": 13.0}], \"proof_sha256\": \"05e8dba56242dd3e6bca9b75ef59d22698eb5ca44c935735db21d17c8351a1f2\"}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
       "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1",
       "SELECT value FROM metadata WHERE key = 'native_recovery_replay_snapshot_digests:S'",
       "SELECT value FROM metadata WHERE key = 'ignored_active_replay_placeholder_hash_counts:S'",
       "SELECT value FROM metadata WHERE key = 'ignored_active_replay_placeholder_hash_ordinals:S'",
@@ -6055,21 +6215,25 @@
       "BEGIN IMMEDIATE",
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('ignored_active_replay_placeholder_hash_counts:child', '{}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
       "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1",
       "SELECT value FROM metadata WHERE key = 'ignored_active_replay_placeholder_hash_ordinals:child'",
       "BEGIN IMMEDIATE",
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('ignored_active_replay_placeholder_hash_ordinals:child', '{}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
       "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1",
       "SELECT value FROM metadata WHERE key = 'rotation_predecessor_session:child'",
       "BEGIN IMMEDIATE",
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('rotation_predecessor_session:child', '\"S\"')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
       "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1",
       "SELECT value FROM metadata WHERE key = 'session_began:child'",
       "SELECT store_id, session_id, source, role, content, tool_call_id, tool_calls, tool_name, timestamp, token_estimate, pinned, conversation_id, ingested_at, observed_at, observed_at_source\n               FROM (\n                   SELECT store_id, session_id, source, role, content, tool_call_id, tool_calls, tool_name, timestamp, token_estimate, pinned, conversation_id, ingested_at, observed_at, observed_at_source\n                   FROM messages\n                   WHERE session_id = 'child'\n                   ORDER BY store_id DESC\n                   LIMIT 1\n               )\n               ORDER BY store_id",
       "BEGIN IMMEDIATE",
       "SELECT value FROM metadata WHERE key = 'compaction_commit_proof:child'",
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('compaction_commit_proof:child', '{\"carry_ranges\": [[\"S\", 3, 4]], \"conversation_id\": \"conv\", \"created_at\": 1700001000.0, \"descriptor_version\": 4, \"droppable\": [], \"effective_sha256\": [\"2e30212386d2ca313449a640d89a474f9ca9d4d053c683b2197cbcacde95ef35\", \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\"], \"effective_sha256_v4\": [\"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\"], \"emissions\": [{\"generated_span_bytes\": 17, \"generated_span_sha256\": \"72e0f388aca3af45d26ae59dad12a62f36f3f71eed4251c011b7c5a656d1bd17\", \"kind\": \"summary\", \"output_multiplicity\": 1, \"output_occurrence\": {\"index\": 0, \"of\": 2, \"same_identity_ordinal\": 0}, \"retained_source\": null, \"role\": \"user\", \"same_prefix_ordinal\": 0, \"scope\": {\"conversation_id\": \"conv\", \"hermes_home\": \"fixture-home\", \"reset_epoch\": null, \"session_id\": \"child\"}, \"suffix_length\": 0, \"suffix_sha256\": \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"}], \"hermes_home\": \"fixture-home\", \"last_store_id\": 0, \"native\": false, \"native_summary_index\": null, \"quoted_marks\": false, \"reset_epoch\": null, \"session_id\": \"child\", \"skip_landing\": [], \"version\": 3}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('host_occurrence_snapshot:child', '{\"output_length\": 2, \"output_metadata\": [{\"identity_sha256\": null, \"message_uid\": \"engine-fixed\", \"timestamp\": null}, {\"identity_sha256\": \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\", \"message_uid\": null, \"timestamp\": 13.0}], \"proof_sha256\": \"9168f2adacf41cad3b60dc83bec09b784518d51a6523946de9ef88dc5b27ad3f\"}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
-      "COMMIT"
+      "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1"
     ]
   },
   "off:rotation_skip": {
@@ -6171,6 +6335,10 @@
         ],
         [
           "fts_stem_v1",
+          1700001000.0
+        ],
+        [
+          "fts_tri_v1",
           1700001000.0
         ],
         [
@@ -6279,6 +6447,10 @@
           "ready"
         ],
         [
+          "fts_tri_state",
+          "ready"
+        ],
+        [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
         ],
@@ -6337,6 +6509,7 @@
       "SELECT value FROM metadata WHERE key='host_occurrence_snapshot:S'",
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('host_occurrence_snapshot:S', '{\"output_length\": 2, \"output_metadata\": [{\"identity_sha256\": null, \"message_uid\": \"engine-fixed\", \"timestamp\": null}, {\"identity_sha256\": \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\", \"message_uid\": null, \"timestamp\": 13.0}], \"proof_sha256\": \"05e8dba56242dd3e6bca9b75ef59d22698eb5ca44c935735db21d17c8351a1f2\"}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
       "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1",
       "SELECT value FROM metadata WHERE key = 'session_began:child'",
       "SELECT EXISTS(SELECT 1 FROM messages WHERE session_id = 'child')",
       "SELECT value FROM metadata WHERE key = 'compaction_commit_proof:child'",
@@ -6586,6 +6759,10 @@
           1700001000.0
         ],
         [
+          "fts_tri_v1",
+          1700001000.0
+        ],
+        [
           "ingest_ledger_v1",
           1700001000.0
         ],
@@ -6688,6 +6865,10 @@
         ],
         [
           "fts_stem_state",
+          "ready"
+        ],
+        [
+          "fts_tri_state",
           "ready"
         ],
         [
@@ -6952,6 +7133,10 @@
           1700001000.0
         ],
         [
+          "fts_tri_v1",
+          1700001000.0
+        ],
+        [
           "ingest_ledger_v1",
           1700001000.0
         ],
@@ -7054,6 +7239,10 @@
         ],
         [
           "fts_stem_state",
+          "ready"
+        ],
+        [
+          "fts_tri_state",
           "ready"
         ],
         [
@@ -7202,6 +7391,10 @@
           1700001000.0
         ],
         [
+          "fts_tri_v1",
+          1700001000.0
+        ],
+        [
           "ingest_ledger_v1",
           1700001000.0
         ],
@@ -7304,6 +7497,10 @@
         ],
         [
           "fts_stem_state",
+          "ready"
+        ],
+        [
+          "fts_tri_state",
           "ready"
         ],
         [
@@ -7627,6 +7824,10 @@
           1700001000.0
         ],
         [
+          "fts_tri_v1",
+          1700001000.0
+        ],
+        [
           "ingest_ledger_v1",
           1700001000.0
         ],
@@ -7732,6 +7933,10 @@
           "ready"
         ],
         [
+          "fts_tri_state",
+          "ready"
+        ],
+        [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
         ],
@@ -7789,7 +7994,25 @@
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('compaction_commit_proof:S', '{\"carry_ranges\": [[\"S\", 3, 4]], \"conversation_id\": \"conv\", \"created_at\": 1700001000.0, \"descriptor_version\": 4, \"droppable\": [], \"effective_sha256\": [\"d85f05a036176872c58215327a8ceaa2bce6eb409c3873e15721d7c874c00fa1\", \"2e30212386d2ca313449a640d89a474f9ca9d4d053c683b2197cbcacde95ef35\", \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\"], \"effective_sha256_v4\": [\"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\"], \"emissions\": [{\"generated_span_bytes\": 23, \"generated_span_sha256\": \"0d35fe57079d1bb33775b03706359c7cc7d707b7b4cb9c5f53a1ad115d1c74ad\", \"kind\": \"summary\", \"output_multiplicity\": 1, \"output_occurrence\": {\"index\": 0, \"of\": 3, \"same_identity_ordinal\": 0}, \"retained_source\": null, \"role\": \"user\", \"same_prefix_ordinal\": 0, \"scope\": {\"conversation_id\": \"conv\", \"hermes_home\": \"fixture-home\", \"reset_epoch\": null, \"session_id\": \"S\"}, \"suffix_length\": 0, \"suffix_sha256\": \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"}, {\"generated_span_bytes\": 17, \"generated_span_sha256\": \"72e0f388aca3af45d26ae59dad12a62f36f3f71eed4251c011b7c5a656d1bd17\", \"kind\": \"summary\", \"output_multiplicity\": 1, \"output_occurrence\": {\"index\": 1, \"of\": 3, \"same_identity_ordinal\": 0}, \"retained_source\": null, \"role\": \"user\", \"same_prefix_ordinal\": 0, \"scope\": {\"conversation_id\": \"conv\", \"hermes_home\": \"fixture-home\", \"reset_epoch\": null, \"session_id\": \"S\"}, \"suffix_length\": 0, \"suffix_sha256\": \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"}], \"hermes_home\": \"fixture-home\", \"last_store_id\": 4, \"native\": false, \"native_summary_index\": null, \"quoted_marks\": false, \"reset_epoch\": null, \"session_id\": \"S\", \"skip_landing\": [], \"version\": 3}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
       "SELECT value FROM metadata WHERE key='host_occurrence_snapshot:S'",
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('host_occurrence_snapshot:S', '{\"output_length\": 3, \"output_metadata\": [{\"identity_sha256\": null, \"message_uid\": null, \"timestamp\": null}, {\"identity_sha256\": null, \"message_uid\": \"engine-fixed\", \"timestamp\": null}, {\"identity_sha256\": \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\", \"message_uid\": null, \"timestamp\": 13.0}], \"proof_sha256\": \"59df7576c3446980fdc7a8c247853595cc39252d2060bdbd3b4bf5d8cc7ed97b\"}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
-      "COMMIT"
+      "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='session_lineage:S'",
+      "PRAGMA busy_timeout",
+      "PRAGMA busy_timeout=100",
+      "BEGIN IMMEDIATE",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='session_lineage:S'",
+      "UPDATE ledger_meta SET value=CAST(value AS INTEGER)+1 WHERE key='view_seq'",
+      "SELECT value FROM ledger_meta WHERE key='view_seq'",
+      "INSERT INTO ledger_emissions(lineage,view_seq,output_index,descriptor_digest,kind,source_store_ids,state,next_occ_id,recovered_store_id) VALUES ('fixture-lineage',2,1,x'22530e56628c467f11c4ebdf016c7b7e','summary','[]','proposed',NULL,(SELECT CASE WHEN count(*)=1 THEN min(store_id) END FROM messages WHERE role='user' AND session_id=NULL AND (conversation_id IN (NULL, '') OR conversation_id IS NULL) AND observed_at=NULL AND store_id<=NULL))",
+      "INSERT INTO ingest_views VALUES ('fixture-lineage',2,'emission','proposed',x'018f05750513d82b45f1db0748babfb037080000000000000000000000000000000000000000000000000000000000000000000000000000000022530e56628c467f11c4ebdf016c7b7e060000000000000000000000000000000087cd33f0232f1428728f17e85bcdd0e60000000000000001c50eab78e12867ac8f271473bfc6c43d099a53ff3cf2cd56122c3b263757126aa3000000000000000000000000000000000000000000000000',x'd1dd14726a479a418033dfde36f52d06f2ed87a116e6f04588edcac60321464a3e90b15617eee3447d6d57b8a70aea75')",
+      "DELETE FROM ingest_views WHERE lineage='fixture-lineage' AND kind='emission' AND view_seq NOT IN (SELECT view_seq FROM ingest_views WHERE lineage='fixture-lineage' AND kind='emission' ORDER BY view_seq DESC LIMIT 2)",
+      "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1",
+      "PRAGMA busy_timeout=30000"
     ]
   },
   "shadow:cursor": {
@@ -7875,6 +8098,10 @@
         ],
         [
           "fts_stem_v1",
+          1700001000.0
+        ],
+        [
+          "fts_tri_v1",
           1700001000.0
         ],
         [
@@ -7980,6 +8207,10 @@
         ],
         [
           "fts_stem_state",
+          "ready"
+        ],
+        [
+          "fts_tri_state",
           "ready"
         ],
         [
@@ -8123,6 +8354,10 @@
           1700001000.0
         ],
         [
+          "fts_tri_v1",
+          1700001000.0
+        ],
+        [
           "ingest_ledger_v1",
           1700001000.0
         ],
@@ -8228,6 +8463,10 @@
           "ready"
         ],
         [
+          "fts_tri_state",
+          "ready"
+        ],
+        [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
         ],
@@ -8252,7 +8491,24 @@
       "summary_nodes": []
     },
     "sql": [
-      "SELECT value FROM metadata WHERE key = 'compaction_commit_proof:S'"
+      "SELECT value FROM metadata WHERE key = 'compaction_commit_proof:S'",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='session_lineage:S'",
+      "PRAGMA busy_timeout",
+      "PRAGMA busy_timeout=100",
+      "BEGIN IMMEDIATE",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='session_lineage:S'",
+      "UPDATE ledger_meta SET value=CAST(value AS INTEGER)+1 WHERE key='view_seq'",
+      "SELECT value FROM ledger_meta WHERE key='view_seq'",
+      "INSERT INTO ledger_emissions(lineage,view_seq,output_index,descriptor_digest,kind,source_store_ids,state,next_occ_id,recovered_store_id) VALUES ('fixture-lineage',2,0,x'b458dc13f039f49c8d38c29d29b512ec','carrier','[]','proposed',NULL,(SELECT CASE WHEN count(*)=1 THEN min(store_id) END FROM messages WHERE role='user' AND session_id=NULL AND (conversation_id IN (NULL, '') OR conversation_id IS NULL) AND observed_at=NULL AND store_id<=NULL))",
+      "INSERT INTO ingest_views VALUES ('fixture-lineage',2,'emission','proposed',x'01b458dc13f039f49c8d38c29d29b512ec0600000000000000000000000000000000bc4c9f9d512823787497a27c8c0bb0660000000000000001c50eab78e12867ac8f271473bfc6c43d099a53ff3cf2cd56122c3b263757126aa3000000000000000000000000000000000000000000000000',x'57067081177c57a66022dc64a199821b0d0e44de69396a737adbe329949ccf0d')",
+      "DELETE FROM ingest_views WHERE lineage='fixture-lineage' AND kind='emission' AND view_seq NOT IN (SELECT view_seq FROM ingest_views WHERE lineage='fixture-lineage' AND kind='emission' ORDER BY view_seq DESC LIMIT 2)",
+      "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1",
+      "PRAGMA busy_timeout=30000"
     ]
   },
   "shadow:false_boundary": {
@@ -8489,6 +8745,10 @@
           1700001000.0
         ],
         [
+          "fts_tri_v1",
+          1700001000.0
+        ],
+        [
           "ingest_ledger_v1",
           1700001000.0
         ],
@@ -8594,6 +8854,10 @@
           "ready"
         ],
         [
+          "fts_tri_state",
+          "ready"
+        ],
+        [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
         ],
@@ -8651,7 +8915,25 @@
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('compaction_commit_proof:S', '{\"carry_ranges\": [[\"S\", 3, 4]], \"conversation_id\": \"conv\", \"created_at\": 1700001000.0, \"descriptor_version\": 4, \"droppable\": [], \"effective_sha256\": [\"2e30212386d2ca313449a640d89a474f9ca9d4d053c683b2197cbcacde95ef35\", \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\"], \"effective_sha256_v4\": [\"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\"], \"emissions\": [{\"generated_span_bytes\": 17, \"generated_span_sha256\": \"72e0f388aca3af45d26ae59dad12a62f36f3f71eed4251c011b7c5a656d1bd17\", \"kind\": \"summary\", \"output_multiplicity\": 1, \"output_occurrence\": {\"index\": 0, \"of\": 2, \"same_identity_ordinal\": 0}, \"retained_source\": null, \"role\": \"user\", \"same_prefix_ordinal\": 0, \"scope\": {\"conversation_id\": \"conv\", \"hermes_home\": \"fixture-home\", \"reset_epoch\": null, \"session_id\": \"S\"}, \"suffix_length\": 0, \"suffix_sha256\": \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"}], \"hermes_home\": \"fixture-home\", \"last_store_id\": 4, \"native\": false, \"native_summary_index\": null, \"quoted_marks\": false, \"reset_epoch\": null, \"session_id\": \"S\", \"skip_landing\": [], \"version\": 3}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
       "SELECT value FROM metadata WHERE key='host_occurrence_snapshot:S'",
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('host_occurrence_snapshot:S', '{\"output_length\": 2, \"output_metadata\": [{\"identity_sha256\": null, \"message_uid\": \"engine-fixed\", \"timestamp\": null}, {\"identity_sha256\": \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\", \"message_uid\": null, \"timestamp\": 13.0}], \"proof_sha256\": \"05e8dba56242dd3e6bca9b75ef59d22698eb5ca44c935735db21d17c8351a1f2\"}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
-      "COMMIT"
+      "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='session_lineage:S'",
+      "PRAGMA busy_timeout",
+      "PRAGMA busy_timeout=100",
+      "BEGIN IMMEDIATE",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='session_lineage:S'",
+      "UPDATE ledger_meta SET value=CAST(value AS INTEGER)+1 WHERE key='view_seq'",
+      "SELECT value FROM ledger_meta WHERE key='view_seq'",
+      "INSERT INTO ledger_emissions(lineage,view_seq,output_index,descriptor_digest,kind,source_store_ids,state,next_occ_id,recovered_store_id) VALUES ('fixture-lineage',2,0,x'22530e56628c467f11c4ebdf016c7b7e','summary','[]','proposed',NULL,(SELECT CASE WHEN count(*)=1 THEN min(store_id) END FROM messages WHERE role='user' AND session_id=NULL AND (conversation_id IN (NULL, '') OR conversation_id IS NULL) AND observed_at=NULL AND store_id<=NULL))",
+      "INSERT INTO ingest_views VALUES ('fixture-lineage',2,'emission','proposed',x'0122530e56628c467f11c4ebdf016c7b7e060000000000000000000000000000000087cd33f0232f1428728f17e85bcdd0e60000000000000001c50eab78e12867ac8f271473bfc6c43d099a53ff3cf2cd56122c3b263757126aa3000000000000000000000000000000000000000000000000',x'334d7761efc1dd73292a559958b8fb2114b672f1c0d7d0f6ca7f9bcddff5766b')",
+      "DELETE FROM ingest_views WHERE lineage='fixture-lineage' AND kind='emission' AND view_seq NOT IN (SELECT view_seq FROM ingest_views WHERE lineage='fixture-lineage' AND kind='emission' ORDER BY view_seq DESC LIMIT 2)",
+      "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1",
+      "PRAGMA busy_timeout=30000"
     ]
   },
   "shadow:fit": {
@@ -8769,6 +9051,10 @@
           1700001000.0
         ],
         [
+          "fts_tri_v1",
+          1700001000.0
+        ],
+        [
           "ingest_ledger_v1",
           1700001000.0
         ],
@@ -8874,6 +9160,10 @@
           "ready"
         ],
         [
+          "fts_tri_state",
+          "ready"
+        ],
+        [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
         ],
@@ -8898,7 +9188,24 @@
       "summary_nodes": []
     },
     "sql": [
-      "SELECT value FROM metadata WHERE key = 'compaction_commit_proof:S'"
+      "SELECT value FROM metadata WHERE key = 'compaction_commit_proof:S'",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='session_lineage:S'",
+      "PRAGMA busy_timeout",
+      "PRAGMA busy_timeout=100",
+      "BEGIN IMMEDIATE",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='session_lineage:S'",
+      "UPDATE ledger_meta SET value=CAST(value AS INTEGER)+1 WHERE key='view_seq'",
+      "SELECT value FROM ledger_meta WHERE key='view_seq'",
+      "INSERT INTO ledger_emissions(lineage,view_seq,output_index,descriptor_digest,kind,source_store_ids,state,next_occ_id,recovered_store_id) VALUES ('fixture-lineage',2,0,x'b458dc13f039f49c8d38c29d29b512ec','carrier','[]','proposed',NULL,(SELECT CASE WHEN count(*)=1 THEN min(store_id) END FROM messages WHERE role='user' AND session_id=NULL AND (conversation_id IN (NULL, '') OR conversation_id IS NULL) AND observed_at=NULL AND store_id<=NULL))",
+      "INSERT INTO ingest_views VALUES ('fixture-lineage',2,'emission','proposed',x'01b458dc13f039f49c8d38c29d29b512ec0600000000000000000000000000000000bc4c9f9d512823787497a27c8c0bb0660000000000000001c50eab78e12867ac8f271473bfc6c43d099a53ff3cf2cd56122c3b263757126aa3000000000000000000000000000000000000000000000000',x'57067081177c57a66022dc64a199821b0d0e44de69396a737adbe329949ccf0d')",
+      "DELETE FROM ingest_views WHERE lineage='fixture-lineage' AND kind='emission' AND view_seq NOT IN (SELECT view_seq FROM ingest_views WHERE lineage='fixture-lineage' AND kind='emission' ORDER BY view_seq DESC LIMIT 2)",
+      "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1",
+      "PRAGMA busy_timeout=30000"
     ]
   },
   "shadow:hidden_carried": {
@@ -9185,6 +9492,10 @@
           1700001000.0
         ],
         [
+          "fts_tri_v1",
+          1700001000.0
+        ],
+        [
           "ingest_ledger_v1",
           1700001000.0
         ],
@@ -9290,6 +9601,10 @@
           "ready"
         ],
         [
+          "fts_tri_state",
+          "ready"
+        ],
+        [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
         ],
@@ -9353,7 +9668,8 @@
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('compaction_commit_proof:S', '{\"carry_ranges\": [[\"S\", 2, 4]], \"conversation_id\": \"conv\", \"created_at\": 1700001000.0, \"descriptor_version\": 4, \"droppable\": [], \"effective_sha256\": [\"d85f05a036176872c58215327a8ceaa2bce6eb409c3873e15721d7c874c00fa1\", \"33fdf89e277bb790947a3d994b1cbe1ae8b94590b812e727c4ef88ba778882eb\", \"a9eb62e0e0afba86bad6b125bed136f30146fa430b6677eba8eed2ab72a71df1\", \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\"], \"effective_sha256_v4\": [\"33fdf89e277bb790947a3d994b1cbe1ae8b94590b812e727c4ef88ba778882eb\", \"a9eb62e0e0afba86bad6b125bed136f30146fa430b6677eba8eed2ab72a71df1\", \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\"], \"emissions\": [{\"generated_span_bytes\": 23, \"generated_span_sha256\": \"0d35fe57079d1bb33775b03706359c7cc7d707b7b4cb9c5f53a1ad115d1c74ad\", \"kind\": \"summary\", \"output_multiplicity\": 1, \"output_occurrence\": {\"index\": 0, \"of\": 4, \"same_identity_ordinal\": 0}, \"retained_source\": null, \"role\": \"user\", \"same_prefix_ordinal\": 0, \"scope\": {\"conversation_id\": \"conv\", \"hermes_home\": \"fixture-home\", \"reset_epoch\": null, \"session_id\": \"S\"}, \"suffix_length\": 0, \"suffix_sha256\": \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"}], \"hermes_home\": \"fixture-home\", \"last_store_id\": 4, \"native\": false, \"native_summary_index\": null, \"quoted_marks\": false, \"reset_epoch\": null, \"session_id\": \"S\", \"skip_landing\": [], \"version\": 3}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
       "SELECT value FROM metadata WHERE key='host_occurrence_snapshot:S'",
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('host_occurrence_snapshot:S', '{\"output_length\": 4, \"output_metadata\": [{\"identity_sha256\": null, \"message_uid\": null, \"timestamp\": null}, {\"identity_sha256\": \"33fdf89e277bb790947a3d994b1cbe1ae8b94590b812e727c4ef88ba778882eb\", \"message_uid\": null, \"timestamp\": 11.0}, {\"identity_sha256\": \"a9eb62e0e0afba86bad6b125bed136f30146fa430b6677eba8eed2ab72a71df1\", \"message_uid\": null, \"timestamp\": 12.0}, {\"identity_sha256\": \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\", \"message_uid\": null, \"timestamp\": 13.0}], \"proof_sha256\": \"36dacfe8ee789c1ddb10bbe001a33ca9ef8af970c25e213b12f336a816f564a1\"}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
-      "COMMIT"
+      "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1"
     ]
   },
   "shadow:hidden_same": {
@@ -9449,6 +9765,10 @@
         ],
         [
           "fts_stem_v1",
+          1700001000.0
+        ],
+        [
+          "fts_tri_v1",
           1700001000.0
         ],
         [
@@ -9554,6 +9874,10 @@
         ],
         [
           "fts_stem_state",
+          "ready"
+        ],
+        [
+          "fts_tri_state",
           "ready"
         ],
         [
@@ -9695,6 +10019,10 @@
           1700001000.0
         ],
         [
+          "fts_tri_v1",
+          1700001000.0
+        ],
+        [
           "ingest_ledger_v1",
           1700001000.0
         ],
@@ -9797,6 +10125,10 @@
         ],
         [
           "fts_stem_state",
+          "ready"
+        ],
+        [
+          "fts_tri_state",
           "ready"
         ],
         [
@@ -10076,6 +10408,10 @@
           1700001000.0
         ],
         [
+          "fts_tri_v1",
+          1700001000.0
+        ],
+        [
           "ingest_ledger_v1",
           1700001000.0
         ],
@@ -10181,6 +10517,10 @@
           "ready"
         ],
         [
+          "fts_tri_state",
+          "ready"
+        ],
+        [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
         ],
@@ -10238,7 +10578,38 @@
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('compaction_commit_proof:S', '{\"carry_ranges\": [[\"S\", 3, 4]], \"conversation_id\": \"conv\", \"created_at\": 1700001000.0, \"descriptor_version\": 4, \"droppable\": [], \"effective_sha256\": [\"2e30212386d2ca313449a640d89a474f9ca9d4d053c683b2197cbcacde95ef35\", \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\"], \"effective_sha256_v4\": [\"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\"], \"emissions\": [{\"generated_span_bytes\": 17, \"generated_span_sha256\": \"72e0f388aca3af45d26ae59dad12a62f36f3f71eed4251c011b7c5a656d1bd17\", \"kind\": \"summary\", \"output_multiplicity\": 1, \"output_occurrence\": {\"index\": 0, \"of\": 2, \"same_identity_ordinal\": 0}, \"retained_source\": null, \"role\": \"user\", \"same_prefix_ordinal\": 0, \"scope\": {\"conversation_id\": \"conv\", \"hermes_home\": \"fixture-home\", \"reset_epoch\": null, \"session_id\": \"S\"}, \"suffix_length\": 0, \"suffix_sha256\": \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"}], \"hermes_home\": \"fixture-home\", \"last_store_id\": 4, \"native\": false, \"native_summary_index\": null, \"quoted_marks\": false, \"reset_epoch\": null, \"session_id\": \"S\", \"skip_landing\": [], \"version\": 3}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
       "SELECT value FROM metadata WHERE key='host_occurrence_snapshot:S'",
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('host_occurrence_snapshot:S', '{\"output_length\": 2, \"output_metadata\": [{\"identity_sha256\": null, \"message_uid\": \"engine-fixed\", \"timestamp\": null}, {\"identity_sha256\": \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\", \"message_uid\": null, \"timestamp\": 13.0}], \"proof_sha256\": \"05e8dba56242dd3e6bca9b75ef59d22698eb5ca44c935735db21d17c8351a1f2\"}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
-      "COMMIT"
+      "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='session_lineage:S'",
+      "PRAGMA busy_timeout",
+      "PRAGMA busy_timeout=100",
+      "BEGIN IMMEDIATE",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='session_lineage:S'",
+      "UPDATE ledger_meta SET value=CAST(value AS INTEGER)+1 WHERE key='view_seq'",
+      "SELECT value FROM ledger_meta WHERE key='view_seq'",
+      "INSERT INTO ledger_emissions(lineage,view_seq,output_index,descriptor_digest,kind,source_store_ids,state,next_occ_id,recovered_store_id) VALUES ('fixture-lineage',2,0,x'22530e56628c467f11c4ebdf016c7b7e','summary','[]','proposed',NULL,(SELECT CASE WHEN count(*)=1 THEN min(store_id) END FROM messages WHERE role='user' AND session_id=NULL AND (conversation_id IN (NULL, '') OR conversation_id IS NULL) AND observed_at=NULL AND store_id<=NULL))",
+      "INSERT INTO ingest_views VALUES ('fixture-lineage',2,'emission','proposed',x'0122530e56628c467f11c4ebdf016c7b7e060000000000000000000000000000000087cd33f0232f1428728f17e85bcdd0e60000000000000001c50eab78e12867ac8f271473bfc6c43d099a53ff3cf2cd56122c3b263757126aa3000000000000000000000000000000000000000000000000',x'334d7761efc1dd73292a559958b8fb2114b672f1c0d7d0f6ca7f9bcddff5766b')",
+      "DELETE FROM ingest_views WHERE lineage='fixture-lineage' AND kind='emission' AND view_seq NOT IN (SELECT view_seq FROM ingest_views WHERE lineage='fixture-lineage' AND kind='emission' ORDER BY view_seq DESC LIMIT 2)",
+      "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1",
+      "PRAGMA busy_timeout=30000",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "PRAGMA busy_timeout",
+      "PRAGMA busy_timeout=100",
+      "BEGIN IMMEDIATE",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='session_lineage:S'",
+      "UPDATE ledger_emissions SET state='adopted' WHERE lineage='fixture-lineage' AND view_seq=2 AND state='proposed'",
+      "UPDATE ingest_views SET state='adopted' WHERE lineage='fixture-lineage' AND view_seq=2 AND kind='emission' AND state='proposed'",
+      "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1",
+      "PRAGMA busy_timeout=30000"
     ]
   },
   "shadow:late_exception": {
@@ -10474,6 +10845,10 @@
           1700001000.0
         ],
         [
+          "fts_tri_v1",
+          1700001000.0
+        ],
+        [
           "ingest_ledger_v1",
           1700001000.0
         ],
@@ -10579,6 +10954,10 @@
           "ready"
         ],
         [
+          "fts_tri_state",
+          "ready"
+        ],
+        [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
         ],
@@ -10636,7 +11015,25 @@
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('compaction_commit_proof:S', '{\"carry_ranges\": [[\"S\", 3, 4]], \"conversation_id\": \"conv\", \"created_at\": 1700001000.0, \"descriptor_version\": 4, \"droppable\": [], \"effective_sha256\": [\"2e30212386d2ca313449a640d89a474f9ca9d4d053c683b2197cbcacde95ef35\", \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\"], \"effective_sha256_v4\": [\"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\"], \"emissions\": [{\"generated_span_bytes\": 17, \"generated_span_sha256\": \"72e0f388aca3af45d26ae59dad12a62f36f3f71eed4251c011b7c5a656d1bd17\", \"kind\": \"summary\", \"output_multiplicity\": 1, \"output_occurrence\": {\"index\": 0, \"of\": 2, \"same_identity_ordinal\": 0}, \"retained_source\": null, \"role\": \"user\", \"same_prefix_ordinal\": 0, \"scope\": {\"conversation_id\": \"conv\", \"hermes_home\": \"fixture-home\", \"reset_epoch\": null, \"session_id\": \"S\"}, \"suffix_length\": 0, \"suffix_sha256\": \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"}], \"hermes_home\": \"fixture-home\", \"last_store_id\": 4, \"native\": false, \"native_summary_index\": null, \"quoted_marks\": false, \"reset_epoch\": null, \"session_id\": \"S\", \"skip_landing\": [], \"version\": 3}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
       "SELECT value FROM metadata WHERE key='host_occurrence_snapshot:S'",
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('host_occurrence_snapshot:S', '{\"output_length\": 2, \"output_metadata\": [{\"identity_sha256\": null, \"message_uid\": \"engine-fixed\", \"timestamp\": null}, {\"identity_sha256\": \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\", \"message_uid\": null, \"timestamp\": 13.0}], \"proof_sha256\": \"05e8dba56242dd3e6bca9b75ef59d22698eb5ca44c935735db21d17c8351a1f2\"}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
-      "COMMIT"
+      "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='session_lineage:S'",
+      "PRAGMA busy_timeout",
+      "PRAGMA busy_timeout=100",
+      "BEGIN IMMEDIATE",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='session_lineage:S'",
+      "UPDATE ledger_meta SET value=CAST(value AS INTEGER)+1 WHERE key='view_seq'",
+      "SELECT value FROM ledger_meta WHERE key='view_seq'",
+      "INSERT INTO ledger_emissions(lineage,view_seq,output_index,descriptor_digest,kind,source_store_ids,state,next_occ_id,recovered_store_id) VALUES ('fixture-lineage',2,0,x'b458dc13f039f49c8d38c29d29b512ec','carrier','[]','proposed',NULL,(SELECT CASE WHEN count(*)=1 THEN min(store_id) END FROM messages WHERE role='user' AND session_id=NULL AND (conversation_id IN (NULL, '') OR conversation_id IS NULL) AND observed_at=NULL AND store_id<=NULL))",
+      "INSERT INTO ingest_views VALUES ('fixture-lineage',2,'emission','proposed',x'01b458dc13f039f49c8d38c29d29b512ec0600000000000000000000000000000000bc4c9f9d512823787497a27c8c0bb0660000000000000001c50eab78e12867ac8f271473bfc6c43d099a53ff3cf2cd56122c3b263757126aa3000000000000000000000000000000000000000000000000',x'57067081177c57a66022dc64a199821b0d0e44de69396a737adbe329949ccf0d')",
+      "DELETE FROM ingest_views WHERE lineage='fixture-lineage' AND kind='emission' AND view_seq NOT IN (SELECT view_seq FROM ingest_views WHERE lineage='fixture-lineage' AND kind='emission' ORDER BY view_seq DESC LIMIT 2)",
+      "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1",
+      "PRAGMA busy_timeout=30000"
     ]
   },
   "shadow:normal": {
@@ -10873,6 +11270,10 @@
           1700001000.0
         ],
         [
+          "fts_tri_v1",
+          1700001000.0
+        ],
+        [
           "ingest_ledger_v1",
           1700001000.0
         ],
@@ -10978,6 +11379,10 @@
           "ready"
         ],
         [
+          "fts_tri_state",
+          "ready"
+        ],
+        [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
         ],
@@ -11035,7 +11440,25 @@
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('compaction_commit_proof:S', '{\"carry_ranges\": [[\"S\", 3, 4]], \"conversation_id\": \"conv\", \"created_at\": 1700001000.0, \"descriptor_version\": 4, \"droppable\": [], \"effective_sha256\": [\"2e30212386d2ca313449a640d89a474f9ca9d4d053c683b2197cbcacde95ef35\", \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\"], \"effective_sha256_v4\": [\"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\"], \"emissions\": [{\"generated_span_bytes\": 17, \"generated_span_sha256\": \"72e0f388aca3af45d26ae59dad12a62f36f3f71eed4251c011b7c5a656d1bd17\", \"kind\": \"summary\", \"output_multiplicity\": 1, \"output_occurrence\": {\"index\": 0, \"of\": 2, \"same_identity_ordinal\": 0}, \"retained_source\": null, \"role\": \"user\", \"same_prefix_ordinal\": 0, \"scope\": {\"conversation_id\": \"conv\", \"hermes_home\": \"fixture-home\", \"reset_epoch\": null, \"session_id\": \"S\"}, \"suffix_length\": 0, \"suffix_sha256\": \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"}], \"hermes_home\": \"fixture-home\", \"last_store_id\": 4, \"native\": false, \"native_summary_index\": null, \"quoted_marks\": false, \"reset_epoch\": null, \"session_id\": \"S\", \"skip_landing\": [], \"version\": 3}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
       "SELECT value FROM metadata WHERE key='host_occurrence_snapshot:S'",
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('host_occurrence_snapshot:S', '{\"output_length\": 2, \"output_metadata\": [{\"identity_sha256\": null, \"message_uid\": \"engine-fixed\", \"timestamp\": null}, {\"identity_sha256\": \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\", \"message_uid\": null, \"timestamp\": 13.0}], \"proof_sha256\": \"05e8dba56242dd3e6bca9b75ef59d22698eb5ca44c935735db21d17c8351a1f2\"}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
-      "COMMIT"
+      "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='session_lineage:S'",
+      "PRAGMA busy_timeout",
+      "PRAGMA busy_timeout=100",
+      "BEGIN IMMEDIATE",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='session_lineage:S'",
+      "UPDATE ledger_meta SET value=CAST(value AS INTEGER)+1 WHERE key='view_seq'",
+      "SELECT value FROM ledger_meta WHERE key='view_seq'",
+      "INSERT INTO ledger_emissions(lineage,view_seq,output_index,descriptor_digest,kind,source_store_ids,state,next_occ_id,recovered_store_id) VALUES ('fixture-lineage',2,0,x'22530e56628c467f11c4ebdf016c7b7e','summary','[]','proposed',NULL,(SELECT CASE WHEN count(*)=1 THEN min(store_id) END FROM messages WHERE role='user' AND session_id=NULL AND (conversation_id IN (NULL, '') OR conversation_id IS NULL) AND observed_at=NULL AND store_id<=NULL))",
+      "INSERT INTO ingest_views VALUES ('fixture-lineage',2,'emission','proposed',x'0122530e56628c467f11c4ebdf016c7b7e060000000000000000000000000000000087cd33f0232f1428728f17e85bcdd0e60000000000000001c50eab78e12867ac8f271473bfc6c43d099a53ff3cf2cd56122c3b263757126aa3000000000000000000000000000000000000000000000000',x'334d7761efc1dd73292a559958b8fb2114b672f1c0d7d0f6ca7f9bcddff5766b')",
+      "DELETE FROM ingest_views WHERE lineage='fixture-lineage' AND kind='emission' AND view_seq NOT IN (SELECT view_seq FROM ingest_views WHERE lineage='fixture-lineage' AND kind='emission' ORDER BY view_seq DESC LIMIT 2)",
+      "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1",
+      "PRAGMA busy_timeout=30000"
     ]
   },
   "shadow:provisional": {
@@ -11272,6 +11695,10 @@
           1700001000.0
         ],
         [
+          "fts_tri_v1",
+          1700001000.0
+        ],
+        [
           "ingest_ledger_v1",
           1700001000.0
         ],
@@ -11377,6 +11804,10 @@
           "ready"
         ],
         [
+          "fts_tri_state",
+          "ready"
+        ],
+        [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
         ],
@@ -11434,7 +11865,25 @@
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('compaction_commit_proof:S', '{\"carry_ranges\": [[\"S\", 3, 4]], \"conversation_id\": \"conv\", \"created_at\": 1700001000.0, \"descriptor_version\": 4, \"droppable\": [], \"effective_sha256\": [\"2e30212386d2ca313449a640d89a474f9ca9d4d053c683b2197cbcacde95ef35\", \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\"], \"effective_sha256_v4\": [\"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\"], \"emissions\": [{\"generated_span_bytes\": 17, \"generated_span_sha256\": \"72e0f388aca3af45d26ae59dad12a62f36f3f71eed4251c011b7c5a656d1bd17\", \"kind\": \"summary\", \"output_multiplicity\": 1, \"output_occurrence\": {\"index\": 0, \"of\": 2, \"same_identity_ordinal\": 0}, \"retained_source\": null, \"role\": \"user\", \"same_prefix_ordinal\": 0, \"scope\": {\"conversation_id\": \"conv\", \"hermes_home\": \"fixture-home\", \"reset_epoch\": null, \"session_id\": \"S\"}, \"suffix_length\": 0, \"suffix_sha256\": \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"}], \"hermes_home\": \"fixture-home\", \"last_store_id\": 4, \"native\": false, \"native_summary_index\": null, \"quoted_marks\": false, \"reset_epoch\": null, \"session_id\": \"S\", \"skip_landing\": [], \"version\": 3}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
       "SELECT value FROM metadata WHERE key='host_occurrence_snapshot:S'",
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('host_occurrence_snapshot:S', '{\"output_length\": 2, \"output_metadata\": [{\"identity_sha256\": null, \"message_uid\": \"engine-fixed\", \"timestamp\": null}, {\"identity_sha256\": \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\", \"message_uid\": null, \"timestamp\": 13.0}], \"proof_sha256\": \"05e8dba56242dd3e6bca9b75ef59d22698eb5ca44c935735db21d17c8351a1f2\"}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
-      "COMMIT"
+      "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='session_lineage:S'",
+      "PRAGMA busy_timeout",
+      "PRAGMA busy_timeout=100",
+      "BEGIN IMMEDIATE",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='session_lineage:S'",
+      "UPDATE ledger_meta SET value=CAST(value AS INTEGER)+1 WHERE key='view_seq'",
+      "SELECT value FROM ledger_meta WHERE key='view_seq'",
+      "INSERT INTO ledger_emissions(lineage,view_seq,output_index,descriptor_digest,kind,source_store_ids,state,next_occ_id,recovered_store_id) VALUES ('provisional:S',2,0,x'22530e56628c467f11c4ebdf016c7b7e','summary','[]','proposed',NULL,(SELECT CASE WHEN count(*)=1 THEN min(store_id) END FROM messages WHERE role='user' AND session_id=NULL AND (conversation_id IN (NULL, '') OR conversation_id IS NULL) AND observed_at=NULL AND store_id<=NULL))",
+      "INSERT INTO ingest_views VALUES ('provisional:S',2,'emission','proposed',x'0122530e56628c467f11c4ebdf016c7b7e060000000000000000000000000000000087cd33f0232f1428728f17e85bcdd0e60000000000000001c50eab78e12867ac8f271473bfc6c43d099a53ff3cf2cd56122c3b263757126aa3000000000000000000000000000000000000000000000000',x'334d7761efc1dd73292a559958b8fb2114b672f1c0d7d0f6ca7f9bcddff5766b')",
+      "DELETE FROM ingest_views WHERE lineage='provisional:S' AND kind='emission' AND view_seq NOT IN (SELECT view_seq FROM ingest_views WHERE lineage='provisional:S' AND kind='emission' ORDER BY view_seq DESC LIMIT 2)",
+      "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1",
+      "PRAGMA busy_timeout=30000"
     ]
   },
   "shadow:raise": {
@@ -11512,6 +11961,10 @@
         ],
         [
           "fts_stem_v1",
+          1700001000.0
+        ],
+        [
+          "fts_tri_v1",
           1700001000.0
         ],
         [
@@ -11617,6 +12070,10 @@
         ],
         [
           "fts_stem_state",
+          "ready"
+        ],
+        [
+          "fts_tri_state",
           "ready"
         ],
         [
@@ -11879,6 +12336,10 @@
           1700001000.0
         ],
         [
+          "fts_tri_v1",
+          1700001000.0
+        ],
+        [
           "ingest_ledger_v1",
           1700001000.0
         ],
@@ -11984,6 +12445,10 @@
           "ready"
         ],
         [
+          "fts_tri_state",
+          "ready"
+        ],
+        [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
         ],
@@ -12042,7 +12507,25 @@
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('compaction_commit_proof:S', '{\"carry_ranges\": [[\"S\", 3, 4]], \"conversation_id\": \"conv\", \"created_at\": 1700001000.0, \"descriptor_version\": 4, \"droppable\": [], \"effective_sha256\": [\"2e30212386d2ca313449a640d89a474f9ca9d4d053c683b2197cbcacde95ef35\", \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\"], \"effective_sha256_v4\": [\"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\"], \"emissions\": [{\"generated_span_bytes\": 17, \"generated_span_sha256\": \"72e0f388aca3af45d26ae59dad12a62f36f3f71eed4251c011b7c5a656d1bd17\", \"kind\": \"recovery\", \"output_multiplicity\": 1, \"output_occurrence\": {\"index\": 0, \"of\": 2, \"same_identity_ordinal\": 0}, \"retained_source\": null, \"role\": \"user\", \"same_prefix_ordinal\": 0, \"scope\": {\"conversation_id\": \"conv\", \"hermes_home\": \"fixture-home\", \"reset_epoch\": null, \"session_id\": \"S\"}, \"suffix_length\": 0, \"suffix_sha256\": \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"}], \"hermes_home\": \"fixture-home\", \"last_store_id\": 4, \"native\": false, \"native_summary_index\": null, \"quoted_marks\": false, \"reset_epoch\": null, \"session_id\": \"S\", \"skip_landing\": [], \"version\": 3}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
       "SELECT value FROM metadata WHERE key='host_occurrence_snapshot:S'",
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('host_occurrence_snapshot:S', '{\"output_length\": 2, \"output_metadata\": [{\"identity_sha256\": null, \"message_uid\": \"engine-fixed\", \"timestamp\": null}, {\"identity_sha256\": \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\", \"message_uid\": null, \"timestamp\": 13.0}], \"proof_sha256\": \"cacdd28c0c257e7fda1722e800377b538e4485226d53cd3ed728b58592cbe1af\"}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
-      "COMMIT"
+      "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='session_lineage:S'",
+      "PRAGMA busy_timeout",
+      "PRAGMA busy_timeout=100",
+      "BEGIN IMMEDIATE",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='session_lineage:S'",
+      "UPDATE ledger_meta SET value=CAST(value AS INTEGER)+1 WHERE key='view_seq'",
+      "SELECT value FROM ledger_meta WHERE key='view_seq'",
+      "INSERT INTO ledger_emissions(lineage,view_seq,output_index,descriptor_digest,kind,source_store_ids,state,next_occ_id,recovered_store_id) VALUES ('fixture-lineage',2,0,x'22530e56628c467f11c4ebdf016c7b7e','recovery','[]','proposed',NULL,(SELECT CASE WHEN count(*)=1 THEN min(store_id) END FROM messages WHERE role='user' AND session_id='S' AND (conversation_id IN ('conv', '') OR conversation_id IS NULL) AND observed_at=12.0 AND store_id<=4))",
+      "INSERT INTO ingest_views VALUES ('fixture-lineage',2,'emission','proposed',x'0122530e56628c467f11c4ebdf016c7b7e060000000000000000000000000000000087cd33f0232f1428728f17e85bcdd0e60000000000000001c50eab78e12867ac8f271473bfc6c43d099a53ff3cf2cd56122c3b263757126aa3000000000000000000000000000000000000000000000000',x'334d7761efc1dd73292a559958b8fb2114b672f1c0d7d0f6ca7f9bcddff5766b')",
+      "DELETE FROM ingest_views WHERE lineage='fixture-lineage' AND kind='emission' AND view_seq NOT IN (SELECT view_seq FROM ingest_views WHERE lineage='fixture-lineage' AND kind='emission' ORDER BY view_seq DESC LIMIT 2)",
+      "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1",
+      "PRAGMA busy_timeout=30000"
     ]
   },
   "shadow:refusal": {
@@ -12131,6 +12614,10 @@
           1700001000.0
         ],
         [
+          "fts_tri_v1",
+          1700001000.0
+        ],
+        [
           "ingest_ledger_v1",
           1700001000.0
         ],
@@ -12236,6 +12723,10 @@
           "ready"
         ],
         [
+          "fts_tri_state",
+          "ready"
+        ],
+        [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
         ],
@@ -12286,6 +12777,7 @@
       "SELECT value FROM metadata WHERE key='host_occurrence_snapshot:S'",
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('host_occurrence_snapshot:S', '{\"output_length\": 2, \"output_metadata\": [{\"identity_sha256\": null, \"message_uid\": \"engine-fixed\", \"timestamp\": null}, {\"identity_sha256\": \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\", \"message_uid\": null, \"timestamp\": 13.0}], \"proof_sha256\": \"05e8dba56242dd3e6bca9b75ef59d22698eb5ca44c935735db21d17c8351a1f2\"}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
       "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1",
       "SELECT value FROM ledger_meta WHERE key='digest_salt'",
       "SELECT value FROM ledger_meta WHERE key='digest_salt'",
       "SELECT value FROM ledger_meta WHERE key='session_lineage:S'",
@@ -12301,6 +12793,7 @@
       "INSERT INTO ingest_views VALUES ('fixture-lineage',2,'emission','proposed',x'0122530e56628c467f11c4ebdf016c7b7e060000000000000000000000000000000087cd33f0232f1428728f17e85bcdd0e60000000000000001c50eab78e12867ac8f271473bfc6c43d099a53ff3cf2cd56122c3b263757126aa3000000000000000000000000000000000000000000000000',x'334d7761efc1dd73292a559958b8fb2114b672f1c0d7d0f6ca7f9bcddff5766b')",
       "DELETE FROM ingest_views WHERE lineage='fixture-lineage' AND kind='emission' AND view_seq NOT IN (SELECT view_seq FROM ingest_views WHERE lineage='fixture-lineage' AND kind='emission' ORDER BY view_seq DESC LIMIT 2)",
       "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1",
       "PRAGMA busy_timeout=30000",
       "SELECT value FROM ledger_meta WHERE key='digest_salt'",
       "SELECT value FROM ledger_meta WHERE key='digest_salt'",
@@ -12313,12 +12806,14 @@
       "UPDATE ledger_emissions SET state='refused' WHERE lineage='fixture-lineage' AND view_seq=2 AND state='proposed'",
       "UPDATE ingest_views SET state='refused' WHERE lineage='fixture-lineage' AND view_seq=2 AND kind='emission' AND state='proposed'",
       "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1",
       "PRAGMA busy_timeout=30000",
       "BEGIN IMMEDIATE",
       "SELECT value FROM metadata WHERE key='compaction_commit_proof:S'",
       "DELETE FROM metadata WHERE key='compaction_commit_proof:S' AND value='{\"carry_ranges\": [[\"S\", 3, 4]], \"conversation_id\": \"conv\", \"created_at\": 1700001000.0, \"descriptor_version\": 4, \"droppable\": [], \"effective_sha256\": [\"2e30212386d2ca313449a640d89a474f9ca9d4d053c683b2197cbcacde95ef35\", \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\"], \"effective_sha256_v4\": [\"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\"], \"emissions\": [{\"generated_span_bytes\": 17, \"generated_span_sha256\": \"72e0f388aca3af45d26ae59dad12a62f36f3f71eed4251c011b7c5a656d1bd17\", \"kind\": \"summary\", \"output_multiplicity\": 1, \"output_occurrence\": {\"index\": 0, \"of\": 2, \"same_identity_ordinal\": 0}, \"retained_source\": null, \"role\": \"user\", \"same_prefix_ordinal\": 0, \"scope\": {\"conversation_id\": \"conv\", \"hermes_home\": \"fixture-home\", \"reset_epoch\": null, \"session_id\": \"S\"}, \"suffix_length\": 0, \"suffix_sha256\": \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"}], \"hermes_home\": \"fixture-home\", \"last_store_id\": 4, \"native\": false, \"native_summary_index\": null, \"quoted_marks\": false, \"reset_epoch\": null, \"session_id\": \"S\", \"skip_landing\": [], \"version\": 3}'",
       "DELETE FROM metadata WHERE key='host_occurrence_snapshot:S' AND value='{\"output_length\": 2, \"output_metadata\": [{\"identity_sha256\": null, \"message_uid\": \"engine-fixed\", \"timestamp\": null}, {\"identity_sha256\": \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\", \"message_uid\": null, \"timestamp\": 13.0}], \"proof_sha256\": \"05e8dba56242dd3e6bca9b75ef59d22698eb5ca44c935735db21d17c8351a1f2\"}'",
-      "COMMIT"
+      "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1"
     ]
   },
   "shadow:rotation": {
@@ -12526,6 +13021,10 @@
           1700001000.0
         ],
         [
+          "fts_tri_v1",
+          1700001000.0
+        ],
+        [
           "ingest_ledger_v1",
           1700001000.0
         ],
@@ -12631,6 +13130,10 @@
           "ready"
         ],
         [
+          "fts_tri_state",
+          "ready"
+        ],
+        [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
         ],
@@ -12709,6 +13212,24 @@
       "SELECT value FROM metadata WHERE key='host_occurrence_snapshot:S'",
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('host_occurrence_snapshot:S', '{\"output_length\": 2, \"output_metadata\": [{\"identity_sha256\": null, \"message_uid\": \"engine-fixed\", \"timestamp\": null}, {\"identity_sha256\": \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\", \"message_uid\": null, \"timestamp\": 13.0}], \"proof_sha256\": \"05e8dba56242dd3e6bca9b75ef59d22698eb5ca44c935735db21d17c8351a1f2\"}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
       "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='session_lineage:S'",
+      "PRAGMA busy_timeout",
+      "PRAGMA busy_timeout=100",
+      "BEGIN IMMEDIATE",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='session_lineage:S'",
+      "UPDATE ledger_meta SET value=CAST(value AS INTEGER)+1 WHERE key='view_seq'",
+      "SELECT value FROM ledger_meta WHERE key='view_seq'",
+      "INSERT INTO ledger_emissions(lineage,view_seq,output_index,descriptor_digest,kind,source_store_ids,state,next_occ_id,recovered_store_id) VALUES ('fixture-lineage',2,0,x'22530e56628c467f11c4ebdf016c7b7e','summary','[]','proposed',NULL,(SELECT CASE WHEN count(*)=1 THEN min(store_id) END FROM messages WHERE role='user' AND session_id=NULL AND (conversation_id IN (NULL, '') OR conversation_id IS NULL) AND observed_at=NULL AND store_id<=NULL))",
+      "INSERT INTO ingest_views VALUES ('fixture-lineage',2,'emission','proposed',x'0122530e56628c467f11c4ebdf016c7b7e060000000000000000000000000000000087cd33f0232f1428728f17e85bcdd0e60000000000000001c50eab78e12867ac8f271473bfc6c43d099a53ff3cf2cd56122c3b263757126aa3000000000000000000000000000000000000000000000000',x'334d7761efc1dd73292a559958b8fb2114b672f1c0d7d0f6ca7f9bcddff5766b')",
+      "DELETE FROM ingest_views WHERE lineage='fixture-lineage' AND kind='emission' AND view_seq NOT IN (SELECT view_seq FROM ingest_views WHERE lineage='fixture-lineage' AND kind='emission' ORDER BY view_seq DESC LIMIT 2)",
+      "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1",
+      "PRAGMA busy_timeout=30000",
       "SELECT value FROM metadata WHERE key = 'native_recovery_replay_snapshot_digests:S'",
       "SELECT value FROM metadata WHERE key = 'ignored_active_replay_placeholder_hashes:S'",
       "SELECT value FROM metadata WHERE key = 'ignored_active_replay_placeholder_hashes:S'",
@@ -12723,21 +13244,38 @@
       "BEGIN IMMEDIATE",
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('ignored_active_replay_placeholder_hash_counts:child', '{}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
       "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1",
       "SELECT value FROM metadata WHERE key = 'ignored_active_replay_placeholder_hash_ordinals:child'",
       "BEGIN IMMEDIATE",
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('ignored_active_replay_placeholder_hash_ordinals:child', '{}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
       "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1",
       "SELECT value FROM metadata WHERE key = 'rotation_predecessor_session:child'",
       "BEGIN IMMEDIATE",
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('rotation_predecessor_session:child', '\"S\"')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
-      "SELECT value FROM metadata WHERE key = 'session_began:child'",
       "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1",
+      "SELECT value FROM metadata WHERE key = 'session_began:child'",
       "SELECT store_id, session_id, source, role, content, tool_call_id, tool_calls, tool_name, timestamp, token_estimate, pinned, conversation_id, ingested_at, observed_at, observed_at_source\n               FROM (\n                   SELECT store_id, session_id, source, role, content, tool_call_id, tool_calls, tool_name, timestamp, token_estimate, pinned, conversation_id, ingested_at, observed_at, observed_at_source\n                   FROM messages\n                   WHERE session_id = 'child'\n                   ORDER BY store_id DESC\n                   LIMIT 1\n               )\n               ORDER BY store_id",
       "BEGIN IMMEDIATE",
       "SELECT value FROM metadata WHERE key = 'compaction_commit_proof:child'",
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('compaction_commit_proof:child', '{\"carry_ranges\": [[\"S\", 3, 4]], \"conversation_id\": \"conv\", \"created_at\": 1700001000.0, \"descriptor_version\": 4, \"droppable\": [], \"effective_sha256\": [\"2e30212386d2ca313449a640d89a474f9ca9d4d053c683b2197cbcacde95ef35\", \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\"], \"effective_sha256_v4\": [\"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\"], \"emissions\": [{\"generated_span_bytes\": 17, \"generated_span_sha256\": \"72e0f388aca3af45d26ae59dad12a62f36f3f71eed4251c011b7c5a656d1bd17\", \"kind\": \"summary\", \"output_multiplicity\": 1, \"output_occurrence\": {\"index\": 0, \"of\": 2, \"same_identity_ordinal\": 0}, \"retained_source\": null, \"role\": \"user\", \"same_prefix_ordinal\": 0, \"scope\": {\"conversation_id\": \"conv\", \"hermes_home\": \"fixture-home\", \"reset_epoch\": null, \"session_id\": \"child\"}, \"suffix_length\": 0, \"suffix_sha256\": \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"}], \"hermes_home\": \"fixture-home\", \"last_store_id\": 0, \"native\": false, \"native_summary_index\": null, \"quoted_marks\": false, \"reset_epoch\": null, \"session_id\": \"child\", \"skip_landing\": [], \"version\": 3}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('host_occurrence_snapshot:child', '{\"output_length\": 2, \"output_metadata\": [{\"identity_sha256\": null, \"message_uid\": \"engine-fixed\", \"timestamp\": null}, {\"identity_sha256\": \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\", \"message_uid\": null, \"timestamp\": 13.0}], \"proof_sha256\": \"9168f2adacf41cad3b60dc83bec09b784518d51a6523946de9ef88dc5b27ad3f\"}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
-      "COMMIT"
+      "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "PRAGMA busy_timeout",
+      "PRAGMA busy_timeout=100",
+      "BEGIN IMMEDIATE",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='session_lineage:S'",
+      "UPDATE ledger_emissions SET state='adopted' WHERE lineage='fixture-lineage' AND view_seq=2 AND state='proposed'",
+      "UPDATE ingest_views SET state='adopted' WHERE lineage='fixture-lineage' AND view_seq=2 AND kind='emission' AND state='proposed'",
+      "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1",
+      "PRAGMA busy_timeout=30000"
     ]
   },
   "shadow:rotation_drift": {
@@ -12945,6 +13483,10 @@
           1700001000.0
         ],
         [
+          "fts_tri_v1",
+          1700001000.0
+        ],
+        [
           "ingest_ledger_v1",
           1700001000.0
         ],
@@ -13081,6 +13623,10 @@
           "ready"
         ],
         [
+          "fts_tri_state",
+          "ready"
+        ],
+        [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
         ],
@@ -13174,6 +13720,24 @@
       "SELECT value FROM metadata WHERE key='host_occurrence_snapshot:S'",
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('host_occurrence_snapshot:S', '{\"output_length\": 2, \"output_metadata\": [{\"identity_sha256\": null, \"message_uid\": \"engine-fixed\", \"timestamp\": null}, {\"identity_sha256\": \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\", \"message_uid\": null, \"timestamp\": 13.0}], \"proof_sha256\": \"05e8dba56242dd3e6bca9b75ef59d22698eb5ca44c935735db21d17c8351a1f2\"}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
       "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='session_lineage:S'",
+      "PRAGMA busy_timeout",
+      "PRAGMA busy_timeout=100",
+      "BEGIN IMMEDIATE",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='session_lineage:S'",
+      "UPDATE ledger_meta SET value=CAST(value AS INTEGER)+1 WHERE key='view_seq'",
+      "SELECT value FROM ledger_meta WHERE key='view_seq'",
+      "INSERT INTO ledger_emissions(lineage,view_seq,output_index,descriptor_digest,kind,source_store_ids,state,next_occ_id,recovered_store_id) VALUES ('fixture-lineage',2,0,x'22530e56628c467f11c4ebdf016c7b7e','summary','[]','proposed',NULL,(SELECT CASE WHEN count(*)=1 THEN min(store_id) END FROM messages WHERE role='user' AND session_id=NULL AND (conversation_id IN (NULL, '') OR conversation_id IS NULL) AND observed_at=NULL AND store_id<=NULL))",
+      "INSERT INTO ingest_views VALUES ('fixture-lineage',2,'emission','proposed',x'0122530e56628c467f11c4ebdf016c7b7e060000000000000000000000000000000087cd33f0232f1428728f17e85bcdd0e60000000000000001c50eab78e12867ac8f271473bfc6c43d099a53ff3cf2cd56122c3b263757126aa3000000000000000000000000000000000000000000000000',x'334d7761efc1dd73292a559958b8fb2114b672f1c0d7d0f6ca7f9bcddff5766b')",
+      "DELETE FROM ingest_views WHERE lineage='fixture-lineage' AND kind='emission' AND view_seq NOT IN (SELECT view_seq FROM ingest_views WHERE lineage='fixture-lineage' AND kind='emission' ORDER BY view_seq DESC LIMIT 2)",
+      "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1",
+      "PRAGMA busy_timeout=30000",
       "SELECT value FROM metadata WHERE key = 'native_recovery_replay_snapshot_digests:S'",
       "SELECT value FROM metadata WHERE key = 'ignored_active_replay_placeholder_hash_counts:S'",
       "SELECT value FROM metadata WHERE key = 'ignored_active_replay_placeholder_hash_ordinals:S'",
@@ -13186,21 +13750,38 @@
       "BEGIN IMMEDIATE",
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('ignored_active_replay_placeholder_hash_counts:child', '{}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
       "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1",
       "SELECT value FROM metadata WHERE key = 'ignored_active_replay_placeholder_hash_ordinals:child'",
       "BEGIN IMMEDIATE",
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('ignored_active_replay_placeholder_hash_ordinals:child', '{}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
       "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1",
       "SELECT value FROM metadata WHERE key = 'rotation_predecessor_session:child'",
       "BEGIN IMMEDIATE",
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('rotation_predecessor_session:child', '\"S\"')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
-      "SELECT value FROM metadata WHERE key = 'session_began:child'",
       "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1",
+      "SELECT value FROM metadata WHERE key = 'session_began:child'",
       "SELECT store_id, session_id, source, role, content, tool_call_id, tool_calls, tool_name, timestamp, token_estimate, pinned, conversation_id, ingested_at, observed_at, observed_at_source\n               FROM (\n                   SELECT store_id, session_id, source, role, content, tool_call_id, tool_calls, tool_name, timestamp, token_estimate, pinned, conversation_id, ingested_at, observed_at, observed_at_source\n                   FROM messages\n                   WHERE session_id = 'child'\n                   ORDER BY store_id DESC\n                   LIMIT 1\n               )\n               ORDER BY store_id",
       "BEGIN IMMEDIATE",
       "SELECT value FROM metadata WHERE key = 'compaction_commit_proof:child'",
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('compaction_commit_proof:child', '{\"carry_ranges\": [[\"S\", 3, 4]], \"conversation_id\": \"conv\", \"created_at\": 1700001000.0, \"descriptor_version\": 4, \"droppable\": [], \"effective_sha256\": [\"2e30212386d2ca313449a640d89a474f9ca9d4d053c683b2197cbcacde95ef35\", \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\"], \"effective_sha256_v4\": [\"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\"], \"emissions\": [{\"generated_span_bytes\": 17, \"generated_span_sha256\": \"72e0f388aca3af45d26ae59dad12a62f36f3f71eed4251c011b7c5a656d1bd17\", \"kind\": \"summary\", \"output_multiplicity\": 1, \"output_occurrence\": {\"index\": 0, \"of\": 2, \"same_identity_ordinal\": 0}, \"retained_source\": null, \"role\": \"user\", \"same_prefix_ordinal\": 0, \"scope\": {\"conversation_id\": \"conv\", \"hermes_home\": \"fixture-home\", \"reset_epoch\": null, \"session_id\": \"child\"}, \"suffix_length\": 0, \"suffix_sha256\": \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"}], \"hermes_home\": \"fixture-home\", \"last_store_id\": 0, \"native\": false, \"native_summary_index\": null, \"quoted_marks\": false, \"reset_epoch\": null, \"session_id\": \"child\", \"skip_landing\": [], \"version\": 3}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('host_occurrence_snapshot:child', '{\"output_length\": 2, \"output_metadata\": [{\"identity_sha256\": null, \"message_uid\": \"engine-fixed\", \"timestamp\": null}, {\"identity_sha256\": \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\", \"message_uid\": null, \"timestamp\": 13.0}], \"proof_sha256\": \"9168f2adacf41cad3b60dc83bec09b784518d51a6523946de9ef88dc5b27ad3f\"}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
-      "COMMIT"
+      "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "PRAGMA busy_timeout",
+      "PRAGMA busy_timeout=100",
+      "BEGIN IMMEDIATE",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='session_lineage:S'",
+      "UPDATE ledger_emissions SET state='adopted' WHERE lineage='fixture-lineage' AND view_seq=2 AND state='proposed'",
+      "UPDATE ingest_views SET state='adopted' WHERE lineage='fixture-lineage' AND view_seq=2 AND kind='emission' AND state='proposed'",
+      "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1",
+      "PRAGMA busy_timeout=30000"
     ]
   },
   "shadow:rotation_skip": {
@@ -13302,6 +13883,10 @@
         ],
         [
           "fts_stem_v1",
+          1700001000.0
+        ],
+        [
+          "fts_tri_v1",
           1700001000.0
         ],
         [
@@ -13410,6 +13995,10 @@
           "ready"
         ],
         [
+          "fts_tri_state",
+          "ready"
+        ],
+        [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
         ],
@@ -13467,8 +14056,26 @@
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('compaction_commit_proof:S', '{\"carry_ranges\": [[\"S\", 3, 4]], \"conversation_id\": \"conv\", \"created_at\": 1700001000.0, \"descriptor_version\": 4, \"droppable\": [], \"effective_sha256\": [\"2e30212386d2ca313449a640d89a474f9ca9d4d053c683b2197cbcacde95ef35\", \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\"], \"effective_sha256_v4\": [\"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\"], \"emissions\": [{\"generated_span_bytes\": 17, \"generated_span_sha256\": \"72e0f388aca3af45d26ae59dad12a62f36f3f71eed4251c011b7c5a656d1bd17\", \"kind\": \"summary\", \"output_multiplicity\": 1, \"output_occurrence\": {\"index\": 0, \"of\": 2, \"same_identity_ordinal\": 0}, \"retained_source\": null, \"role\": \"user\", \"same_prefix_ordinal\": 0, \"scope\": {\"conversation_id\": \"conv\", \"hermes_home\": \"fixture-home\", \"reset_epoch\": null, \"session_id\": \"S\"}, \"suffix_length\": 0, \"suffix_sha256\": \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"}], \"hermes_home\": \"fixture-home\", \"last_store_id\": 4, \"native\": false, \"native_summary_index\": null, \"quoted_marks\": false, \"reset_epoch\": null, \"session_id\": \"S\", \"skip_landing\": [], \"version\": 3}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
       "SELECT value FROM metadata WHERE key='host_occurrence_snapshot:S'",
       "\n                    INSERT INTO metadata(key, value)\n                    VALUES('host_occurrence_snapshot:S', '{\"output_length\": 2, \"output_metadata\": [{\"identity_sha256\": null, \"message_uid\": \"engine-fixed\", \"timestamp\": null}, {\"identity_sha256\": \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\", \"message_uid\": null, \"timestamp\": 13.0}], \"proof_sha256\": \"05e8dba56242dd3e6bca9b75ef59d22698eb5ca44c935735db21d17c8351a1f2\"}')\n                    ON CONFLICT(key) DO UPDATE SET value = excluded.value\n                    ",
-      "SELECT value FROM metadata WHERE key = 'session_began:child'",
       "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='session_lineage:S'",
+      "PRAGMA busy_timeout",
+      "PRAGMA busy_timeout=100",
+      "BEGIN IMMEDIATE",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='session_lineage:S'",
+      "UPDATE ledger_meta SET value=CAST(value AS INTEGER)+1 WHERE key='view_seq'",
+      "SELECT value FROM ledger_meta WHERE key='view_seq'",
+      "INSERT INTO ledger_emissions(lineage,view_seq,output_index,descriptor_digest,kind,source_store_ids,state,next_occ_id,recovered_store_id) VALUES ('fixture-lineage',2,0,x'22530e56628c467f11c4ebdf016c7b7e','summary','[]','proposed',NULL,(SELECT CASE WHEN count(*)=1 THEN min(store_id) END FROM messages WHERE role='user' AND session_id=NULL AND (conversation_id IN (NULL, '') OR conversation_id IS NULL) AND observed_at=NULL AND store_id<=NULL))",
+      "INSERT INTO ingest_views VALUES ('fixture-lineage',2,'emission','proposed',x'0122530e56628c467f11c4ebdf016c7b7e060000000000000000000000000000000087cd33f0232f1428728f17e85bcdd0e60000000000000001c50eab78e12867ac8f271473bfc6c43d099a53ff3cf2cd56122c3b263757126aa3000000000000000000000000000000000000000000000000',x'334d7761efc1dd73292a559958b8fb2114b672f1c0d7d0f6ca7f9bcddff5766b')",
+      "DELETE FROM ingest_views WHERE lineage='fixture-lineage' AND kind='emission' AND view_seq NOT IN (SELECT view_seq FROM ingest_views WHERE lineage='fixture-lineage' AND kind='emission' ORDER BY view_seq DESC LIMIT 2)",
+      "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1",
+      "PRAGMA busy_timeout=30000",
+      "SELECT value FROM metadata WHERE key = 'session_began:child'",
       "SELECT EXISTS(SELECT 1 FROM messages WHERE session_id = 'child')",
       "SELECT value FROM metadata WHERE key = 'compaction_commit_proof:child'",
       "SELECT value FROM metadata WHERE key = 'native_recovery_replay_snapshot_digests:child'",
@@ -13717,6 +14324,10 @@
           1700001000.0
         ],
         [
+          "fts_tri_v1",
+          1700001000.0
+        ],
+        [
           "ingest_ledger_v1",
           1700001000.0
         ],
@@ -13819,6 +14430,10 @@
         ],
         [
           "fts_stem_state",
+          "ready"
+        ],
+        [
+          "fts_tri_state",
           "ready"
         ],
         [
@@ -14083,6 +14698,10 @@
           1700001000.0
         ],
         [
+          "fts_tri_v1",
+          1700001000.0
+        ],
+        [
           "ingest_ledger_v1",
           1700001000.0
         ],
@@ -14188,6 +14807,10 @@
           "ready"
         ],
         [
+          "fts_tri_state",
+          "ready"
+        ],
+        [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
         ],
@@ -14230,7 +14853,24 @@
       "SELECT value FROM metadata WHERE key = 'folded_tail_lineage:S'",
       "SELECT value FROM metadata WHERE key = 'folded_tail_lineage:S'",
       "SELECT value FROM metadata WHERE key = 'folded_tail_lineage:S'",
-      "SELECT store_id, session_id, source, role, content, tool_call_id, tool_calls, tool_name, timestamp, token_estimate, pinned, conversation_id, ingested_at, observed_at, observed_at_source\n               FROM (\n                   SELECT store_id, session_id, source, role, content, tool_call_id, tool_calls, tool_name, timestamp, token_estimate, pinned, conversation_id, ingested_at, observed_at, observed_at_source\n                   FROM messages\n                   WHERE session_id = 'S'\n                   ORDER BY store_id DESC\n                   LIMIT 1\n               )\n               ORDER BY store_id"
+      "SELECT store_id, session_id, source, role, content, tool_call_id, tool_calls, tool_name, timestamp, token_estimate, pinned, conversation_id, ingested_at, observed_at, observed_at_source\n               FROM (\n                   SELECT store_id, session_id, source, role, content, tool_call_id, tool_calls, tool_name, timestamp, token_estimate, pinned, conversation_id, ingested_at, observed_at, observed_at_source\n                   FROM messages\n                   WHERE session_id = 'S'\n                   ORDER BY store_id DESC\n                   LIMIT 1\n               )\n               ORDER BY store_id",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='session_lineage:S'",
+      "PRAGMA busy_timeout",
+      "PRAGMA busy_timeout=100",
+      "BEGIN IMMEDIATE",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='digest_salt'",
+      "SELECT value FROM ledger_meta WHERE key='session_lineage:S'",
+      "UPDATE ledger_meta SET value=CAST(value AS INTEGER)+1 WHERE key='view_seq'",
+      "SELECT value FROM ledger_meta WHERE key='view_seq'",
+      "INSERT INTO ledger_emissions(lineage,view_seq,output_index,descriptor_digest,kind,source_store_ids,state,next_occ_id,recovered_store_id) VALUES ('fixture-lineage',2,0,x'22530e56628c467f11c4ebdf016c7b7e','summary','[]','proposed',NULL,(SELECT CASE WHEN count(*)=1 THEN min(store_id) END FROM messages WHERE role='user' AND session_id=NULL AND (conversation_id IN (NULL, '') OR conversation_id IS NULL) AND observed_at=NULL AND store_id<=NULL))",
+      "INSERT INTO ingest_views VALUES ('fixture-lineage',2,'emission','proposed',x'0122530e56628c467f11c4ebdf016c7b7e060000000000000000000000000000000087cd33f0232f1428728f17e85bcdd0e60000000000000001c50eab78e12867ac8f271473bfc6c43d099a53ff3cf2cd56122c3b263757126aa3000000000000000000000000000000000000000000000000',x'334d7761efc1dd73292a559958b8fb2114b672f1c0d7d0f6ca7f9bcddff5766b')",
+      "DELETE FROM ingest_views WHERE lineage='fixture-lineage' AND kind='emission' AND view_seq NOT IN (SELECT view_seq FROM ingest_views WHERE lineage='fixture-lineage' AND kind='emission' ORDER BY view_seq DESC LIMIT 2)",
+      "COMMIT",
+      "SELECT 1 FROM tri_changes LIMIT 1",
+      "PRAGMA busy_timeout=30000"
     ]
   }
 }

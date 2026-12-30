@@ -18,7 +18,7 @@ import uuid
 
 from .cloud_copy import EXTERNALIZED_REF_RE, INGEST_PLACEHOLDER_RE, wait_lock
 
-RULES = 1
+RULES = 2
 FORGOTTEN_QUERY = "SELECT key FROM metadata WHERE key LIKE 'capture:forgotten:%'"
 TABLES = {'sqlite_*': 'global', 'messages': 'session', 'summary_nodes': 'session',
           'capture_events': 'session', 'session_lineage': 'link', 'lcm_lifecycle_state': 'link',
@@ -34,7 +34,7 @@ for _name in ('lcm_chunk_meta', 'lcm_chunk_vectors', 'lcm_chunk_binary'):
 for _name in ('lcm_entities', 'lcm_entity_aliases', 'lcm_entity_keys', 'lcm_memory_notes',
               'lcm_memory_events', 'lcm_memory_host_file_revisions'):
     TABLES[_name] = 'unsupported'
-for _index in ('messages_fts', 'messages_fts_stem', 'nodes_fts'):
+for _index in ('messages_fts', 'messages_fts_stem', 'messages_fts_tri', 'nodes_fts'):
     TABLES[_index] = 'full-text'
     for _suffix in ('data', 'idx', 'content', 'docsize', 'config'):
         TABLES[f'{_index}_{_suffix}'] = 'full-text'
@@ -330,8 +330,14 @@ def build(home, copy_id=None, *, seam=lambda _: None, free_space=lambda p: shuti
                 with closing(connect(database, sessions)) as conn:
                     tables, conditions, matches = plan(conn, sessions, removed['row_ids'])
                     kept, omitted = payload_plan(source, conn, sessions, set(removed['row_ids']))
+                    # An older writer can remove the last matching row and leave its postings behind.
+                    strip_index = bool(sessions or removed['row_ids']) and 'messages_fts_tri' in tables
+                    if (strip_index and sqlite3.sqlite_version_info < (3, 42)
+                            and conn.execute("SELECT 1 FROM messages_fts_tri_config WHERE k='version' AND v=5").fetchone()):
+                        raise Refused('view_unsupported_table')  # Even DROP needs a reader for format 5.
                     size = max(database.stat().st_size, conn.execute('PRAGMA page_count').fetchone()[0] * conn.execute('PRAGMA page_size').fetchone()[0])
-                identity = hashlib.sha256(json.dumps([matches, omitted], sort_keys=True).encode()).hexdigest()[:16]
+                key = [matches, omitted, strip_index]
+                identity = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()[:16]
                 name = f'view-{generation}-{RULES}-{identity}'
                 target = folder / name
                 _sweep(folder, keep=name)
@@ -341,7 +347,7 @@ def build(home, copy_id=None, *, seam=lambda _: None, free_space=lambda p: shuti
                 if target.is_dir() and not target.is_symlink():
                     seam('reuse')
                 else:
-                    filtering = any(matches.values()) or bool(omitted)
+                    filtering = strip_index or any(matches.values()) or bool(omitted)
                     linking = not filtering and clean(database)
                     temp = folder / (name + '.tmp-' + uuid.uuid4().hex)
                     temp.mkdir(mode=0o700)
@@ -391,7 +397,19 @@ def build(home, copy_id=None, *, seam=lambda _: None, free_space=lambda p: shuti
                                 validate_keys(conn, predicates, sessions)
                                 if filtering and any(TABLES.get(t, 'unsupported') == 'unsupported' and not t.startswith('sqlite_') and conn.execute(f'SELECT 1 FROM {quote(t)} LIMIT 1').fetchone() for t in tables):
                                     raise Refused('view_unsupported_table')
+                                if filtering:
+                                    # The isolated builder cannot load the plugin or its connection-local triggers.
+                                    conn.execute("DROP TABLE IF EXISTS messages_fts_tri")
+                                    conn.execute("DROP VIEW IF EXISTS messages_tri_text")
+                                    conn.execute("DELETE FROM metadata WHERE key GLOB 'fts_tri_*'")
+                                    if 'lcm_migration_state' in tables:
+                                        conn.execute("DELETE FROM lcm_migration_state WHERE step_name='fts_tri_v1'")
+                                    for name in ('messages_fts', 'messages_fts_stem', 'nodes_fts'):
+                                        if name in tables:
+                                            conn.execute(f"INSERT INTO {name}({name}) VALUES('rebuild')")
                                 conn.commit()
+                                if filtering:
+                                    conn.execute("VACUUM")
                                 if conn.execute('PRAGMA integrity_check').fetchall() != [('ok',)]:
                                     raise Refused('bad_database_block')
                         seam('deleted')

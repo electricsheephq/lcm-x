@@ -3700,6 +3700,7 @@ class LCMEngine(
                     and not self._bypasses_lcm_context_management()):
                 self._no_progress_hold = None
                 logger.info("LCM automatic compaction hold ended at turn end: %s", hold[1])
+            self._store._index_after_turn()
         except Exception:
             pass  # a notification must never break a completed turn
 

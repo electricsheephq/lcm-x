@@ -22,7 +22,7 @@ import sys
 import threading
 import time
 
-RULES = 1
+RULES = 2
 FORGOTTEN_QUERY = "SELECT key FROM metadata WHERE key LIKE 'capture:forgotten:%'"
 VIEW = re.compile(r'view-([1-9][0-9]*)-([1-9][0-9]*)-[0-9a-f]{16}')
 REPLICA_WAIT_S = 0.25
