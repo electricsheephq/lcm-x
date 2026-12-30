@@ -36,7 +36,7 @@ from .db_bootstrap import (
     configure_connection,
     ensure_external_content_fts,
     ensure_message_stem_fts,
-    ensure_message_trigram_fts,
+    ensure_message_trigram_fts, catch_up_trigrams, trigram_tail, dispatch_background_stem_backfill,
     _failed_trigrams,
     existing_sqlite_target,
     held_checkpoint,
@@ -1391,10 +1391,6 @@ class MessageStore:
                 value TEXT
             );
         """)
-        # Before even a migration can update a message on an older SQLite.
-        if self._conn.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name GLOB 'msg_fts_tri_*'").fetchone():
-            for event in ("insert", "update", "delete"):
-                self._conn.execute(f"DROP TRIGGER IF EXISTS main.msg_fts_tri_{event}")
         if not self._conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_msg_session_tool_call'"
         ).fetchone():
@@ -1416,8 +1412,7 @@ class MessageStore:
         self._conn.commit()
         # False: a busy writer deferred stem init, so this handle reads only the plain index.
         self._stem_usable = ensure_message_stem_fts(self._conn, build_message_stem_fts_spec())
-        self._tri_pending = threading.Event()
-        self._trigram_usable = ensure_message_trigram_fts(self._conn, build_message_trigram_fts_spec(), self._tri_pending)
+        self._trigram_usable = ensure_message_trigram_fts(self._conn, build_message_trigram_fts_spec())
 
     def _ensure_source_column(self) -> None:
         columns = {
@@ -1704,7 +1699,6 @@ class MessageStore:
                 owner_active=self._transaction_owner.owns_connection(conn),
             )
             if ids:
-                self._flush_trigrams()
                 self._mark_manual_chunk_backlog()
             return ids
 
@@ -3111,32 +3105,59 @@ class MessageStore:
         self._transaction_owner.commit(self._conn)
         self._flush_trigrams()
 
+    def _catch_up_for_search(self) -> bool:
+        if not trigram_tail(self._conn):
+            return True
+        if (getattr(self, "_trigram_readonly", False) or self._conn.in_transaction
+                or self._conn.execute("PRAGMA query_only").fetchone()[0]):
+            return False
+        with self._write_lock, _temporary_sqlite_busy_timeout([self._conn], 50):
+            if catch_up_trigrams(self._conn, build_message_trigram_fts_spec()):
+                return True
+            self._index_after_turn()
+            return False
+
+    def _index_after_turn(self) -> None:
+        if self._trigram_usable and trigram_tail(self._conn):
+            dispatch_background_stem_backfill(self._conn, build_message_trigram_fts_spec())
+
     def _flush_trigrams(self):
         # Even SQLITE_FULL can roll the transaction back. Wait for the outermost commit.
         conn = self._conn
-        if not getattr(self, "_trigram_usable", False) or not self._tri_pending.is_set():
+        if not getattr(self, "_trigram_usable", False):
             return
         if self.db_identity in _failed_trigrams or conn.in_transaction:
             return
         try:
-            self._tri_pending.clear()
+            # A Python callback from a trigger could deadlock a reader on this shared connection (#2293).
             if not conn.execute("SELECT 1 FROM tri_changes LIMIT 1").fetchone():
                 return
-            with conn:
-                conn.execute("BEGIN IMMEDIATE")
-                conn.execute("""INSERT INTO messages_fts_tri(messages_fts_tri, rowid, content)
-                    SELECT 'delete', id, prior || '  ' FROM tri_changes WHERE prior IS NOT NULL
-                    AND id IN (SELECT id FROM messages_fts_tri_docsize)""")
-                conn.execute("""INSERT INTO messages_fts_tri(rowid, content)
-                    SELECT store_id, content FROM messages_tri_text WHERE store_id IN (SELECT id FROM tri_changes)
-                    AND store_id NOT IN (SELECT id FROM messages_fts_tri_docsize)""")
-                conn.execute("DELETE FROM tri_changes")
+            # On SQLite with the WAL-reset bug held_checkpoint only permits PASSIVE. Let SQLite
+            # retire the old frames on the next write, unless a reader still needs them.
+            limit = conn.execute("PRAGMA journal_size_limit").fetchone()[0]
+            with suppress(sqlite3.Error):
+                held_checkpoint(conn, wait=0)
+            conn.execute("PRAGMA journal_size_limit=0")
+            try:
+                with conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    conn.execute("""INSERT INTO messages_fts_tri(messages_fts_tri, rowid, content)
+                        SELECT 'delete', id, prior || '  ' FROM tri_changes WHERE prior IS NOT NULL
+                        AND id IN (SELECT id FROM messages_fts_tri_docsize)""")
+                    conn.execute("""INSERT INTO messages_fts_tri(rowid, content)
+                        SELECT store_id, content FROM messages_tri_text WHERE store_id IN (SELECT id FROM tri_changes)
+                        AND store_id NOT IN (SELECT id FROM messages_fts_tri_docsize)""")
+                    conn.execute("DELETE FROM tri_changes")
+            finally:
+                conn.execute(f"PRAGMA journal_size_limit={limit}")
+            with suppress(sqlite3.Error), _temporary_sqlite_busy_timeout([conn], 0):
+                held_checkpoint(conn, wait=0, mode="TRUNCATE")
         except sqlite3.Error as exc:
             self._trigram_usable = False
             _failed_trigrams.add(self.db_identity)
             logger.warning("Trigram writes disabled until restart: %s", exc)
             with suppress(sqlite3.Error):
-                for event in ("insert", "update", "delete"):
+                for event in ("update", "delete"):
                     conn.execute(f"DROP TRIGGER IF EXISTS temp.msg_fts_tri_{event}")
 
     def _ingest_transaction_lost(self, conn=None):
@@ -3687,6 +3708,8 @@ class MessageStore:
         like = {key: value for key, value in kwargs.items() if key not in ("allow_operators", "agent_operators")}
         like["_include_excerpt"] = like.pop("_include_like_excerpt", False)
         try:
+            if not self._catch_up_for_search():
+                return None
             if len(pieces) > 48:
                 pieces, pairs = self._rarest_pieces(pieces), []
             indexed = self._index_is_quicker(pairs, count * (_SCAN_BASE + len(pieces) + len(pairs)))
@@ -4114,7 +4137,7 @@ class MessageStore:
                 if _memory is not None and offset == 0:
                     _memory['rows'] = [dict(zip(('store_id', 'session_id', 'timestamp', 'observed_at'), r))
                                        for r in memory_rows]
-                self._last_fts_index = {"messages_fts_stem": "stem", "messages_fts_tri": "trigram"}.get(fts_table, "plain")
+                self._last_fts_index = "stem" if fts_table == "messages_fts_stem" else "plain"
                 scanned_rows += len(rows)
             except sqlite3.Error as exc:
                 if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
@@ -4158,10 +4181,6 @@ class MessageStore:
                 base_columns = _MESSAGE_SELECT_COLUMN_COUNT
                 d["search_rank"] = r[base_columns] if len(r) > base_columns else None
                 d["snippet"] = r[base_columns + 1] if len(r) > (base_columns + 1) else ""
-                if fts_table == "messages_fts_tri":
-                    # The last space is the view's own, not the message's.
-                    mark = "<<<" if d["snippet"].endswith("<<<") else ""
-                    d["snippet"] = d["snippet"].removesuffix(mark).removesuffix(" ") + mark
                 d["_directness_score"] = _message_directness_score(d.get("role"), d.get("content"), terms, phrases)
                 if apply_directness_adjustment and d["search_rank"] is not None:
                     rank_adjustment = max(float(d["_directness_score"]), 0.0)

@@ -46,7 +46,7 @@ from .db_bootstrap import (
     join_background_integrity_scans,
     dispatch_background_stem_backfill,
     stem_index_status as stem_index_status,
-    trigram_supported,
+    trigram_supported, drop_trigrams,
     load_integrity_failed as load_integrity_failed,
     remediate_interim_schema_stamp,
     repair_external_content_fts,
@@ -994,7 +994,8 @@ def _doctor_repair_apply_text(engine) -> str:
     # mid-flight can error out (or re-check) after the repair commits and re-write
     # a fresh fts_integrity_failed marker, reproducing F1's stuck false-positive
     # via a race (F3).
-    join_background_integrity_scans(but="messages_fts_tri")  # its filling takes long and minds a repair itself
+    # The shared backfill worker checks for a reset between pages. Only the integrity scans must finish first.
+    join_background_integrity_scans(include_backfills=False)
 
     store = engine._store
     conn = store.connection
@@ -1008,9 +1009,12 @@ def _doctor_repair_apply_text(engine) -> str:
             nodes_result = repair_external_content_fts(conn, build_nodes_fts_spec())
             with store.atomic(immediate=True):
                 for spec in optional:
+                    if spec.partial:
+                        drop_trigrams(conn)
                     _create_stem_fts(conn, spec)
-                    conn.executemany("INSERT OR REPLACE INTO metadata(key, value) VALUES(?, ?)",
-                                     [(f"{spec.state_key}_state", "backfilling"), (f"{spec.state_key}_reset", "1")])
+                    conn.execute("INSERT OR REPLACE INTO metadata VALUES(?, 'backfilling')", (spec.state_key + "_state",))
+                    if not spec.partial:
+                        conn.execute("INSERT OR REPLACE INTO metadata VALUES('fts_stem_reset','1')")
         for spec in optional:
             dispatch_background_stem_backfill(conn, spec)
     except sqlite3.Error as exc:
@@ -1086,7 +1090,7 @@ def _doctor_repair_level3_text(engine) -> str:
 
 def _doctor_repair_level3_apply_text(engine) -> str:
     """Report in-place repair outcomes, totals, and a second scan."""
-    join_background_integrity_scans(but="messages_fts_tri")  # its filling takes long and minds a repair itself
+    join_background_integrity_scans(include_backfills=False)
     result = repair_level3_fragments(engine)
     lines = ["LCM doctor repair level3 apply", f"status: {result['status']}"]
     if result["reason"]:

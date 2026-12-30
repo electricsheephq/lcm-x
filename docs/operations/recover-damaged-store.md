@@ -56,7 +56,8 @@ sqlite3 -readonly damaged/lcm.db ".recover" | sqlite3 recovered.db > /dev/null
 ```
 
 Then rebuild the search index, which the recovery does not bring back in full. LCM-X makes its other indexes (`…_stem`, `…_tri`)
-anew when it opens the store. Also remove the entries of embeddings whose vector is gone, so that LCM-X can embed these texts
+anew when it opens the store. The optional three-character index needs SQLite 3.42 or newer with FTS5.
+Use that version for recovery if the store has the index. Also remove the entries of embeddings whose vector is gone, so that LCM-X can embed these texts
 again:
 
 ```bash
@@ -73,6 +74,9 @@ DROP TABLE IF EXISTS messages_fts_tri_config;
 DROP TABLE IF EXISTS messages_fts_tri_data;
 DROP TABLE IF EXISTS messages_fts_tri_docsize;
 DROP TABLE IF EXISTS messages_fts_tri_idx;
+DROP VIEW IF EXISTS messages_tri_text;
+DELETE FROM metadata WHERE key GLOB 'fts_tri_*';
+DELETE FROM lcm_migration_state WHERE step_name = 'fts_tri_v1';
 DELETE FROM lcm_chunk_meta WHERE NOT EXISTS (SELECT 1 FROM lcm_chunk_vectors v
   WHERE v.chunk_id = lcm_chunk_meta.chunk_id AND v.identity_hash = lcm_chunk_meta.identity_hash);
 DELETE FROM lcm_embedding_meta WHERE NOT EXISTS (SELECT 1 FROM lcm_embedding_vectors v

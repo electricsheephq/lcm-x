@@ -4424,6 +4424,11 @@ def _lcm_recall_fts_arm(
     """FTS arm: raw messages across all eligible sessions."""
     # Emoji cannot reach MATCH: keep the raw query on the existing LIKE route.
     or_query = "" if contains_emoji(query) else build_recall_or_query(query)
+    # The deadline worker opens a read-only snapshot. Only the live store can advance the index.
+    from .search_query import TRIGRAM_SCRIPT_RE
+    if or_query and TRIGRAM_SCRIPT_RE.search(query) and getattr(engine._store, "_trigram_usable", False):
+        with suppress(sqlite3.Error):
+            engine._store._catch_up_for_search()
     args = {
         "query": or_query or query,
         "_allow_operators": bool(or_query),

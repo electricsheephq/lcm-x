@@ -1,4 +1,4 @@
-"""The previous releases store, change, delete and search in a store with the trigram index, and the index keeps up."""
+"""Previous releases can write a store with the index. The current reader catches up their inserts."""
 from contextlib import closing
 
 import pytest
@@ -7,6 +7,8 @@ from hermes_lcm import db_bootstrap as boot
 from hermes_lcm.store import MessageStore
 from tests.compat.helpers import run_old
 from tests.test_recall_trigram_index import FACTS, complete, fill
+
+pytestmark = pytest.mark.skipif(not boot.trigram_supported(), reason="needs FTS5 secure-delete to create the index")
 
 PINS = {
     "v0.34.3": "cb808c27c740b1c6444316dcca2702ec13372917",
@@ -40,12 +42,12 @@ def test_older_release_writes_a_store_with_the_index(tmp_path, old_tree, host_ro
     path = tmp_path / "lcm.db"
     with closing(MessageStore(path)) as store:
         fill(store, *FACTS.values())
-        assert complete(store.connection)
+        assert store._catch_up_for_search() and complete(store.connection)
     report = run_old(old_tree(release, PINS), tmp_path, host_root, OLD_WRITER)
     assert report["had_index"] and report["ids"][0] in report["found"] and report["ids"][3] in report["english"]
     with closing(MessageStore(path)) as store:
         boot.join_background_stem_backfills(30)
-        assert complete(store.connection)
+        assert store._catch_up_for_search() and complete(store.connection)
         hits = store.search("旧版本修改过了", allow_operators=True, stemmed=True, sort="relevance")
         assert hits[0]["store_id"] == report["ids"][1] and store._last_fts_index == "trigram"
 
@@ -56,5 +58,5 @@ def test_store_of_an_older_release_gets_the_index(tmp_path, old_tree, host_root,
     assert not report["had_index"]
     with closing(MessageStore(tmp_path / "lcm.db")) as store:
         boot.join_background_stem_backfills(30)
-        assert complete(store.connection)
+        assert store._catch_up_for_search() and complete(store.connection)
         assert store.search("旧版本写的", allow_operators=True, stemmed=True, sort="relevance")[0]["store_id"] == report["ids"][0]

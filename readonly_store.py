@@ -38,6 +38,7 @@ from .db_bootstrap import (
     read_existing_schema_version,
     read_store_uuid,
     refuse_schema_version_too_new,
+    trigram_supported,
     verify_chunk_schema,
     verify_embedding_schema,
 )
@@ -236,11 +237,11 @@ def _fts_usable(conn: sqlite3.Connection, db_path: str | Path, spec: Any) -> boo
     return cached
 
 
-def stem_usable(conn: sqlite3.Connection, spec: Any = None) -> bool:
+def stem_usable(conn: sqlite3.Connection) -> bool:
     """The stem index answers only when ready, present and fully triggered (computed, never defaulted)."""
-    spec = spec or build_message_stem_fts_spec()
+    spec = build_message_stem_fts_spec()
     try:
-        row = conn.execute("SELECT value FROM metadata WHERE key = ?", (f"{spec.state_key}_state",)).fetchone()
+        row = conn.execute("SELECT value FROM metadata WHERE key = 'fts_stem_state'").fetchone()
     except sqlite3.Error:
         return False
     return (
@@ -317,8 +318,7 @@ class ReadOnlyMessageStore(_CloseWithoutCheckpoint, MessageStore):
     """MessageStore fields over a caller-owned ``mode=ro`` connection; no constructor writes."""
 
     def __init__(self, db_path: str | Path, conn: sqlite3.Connection, *, config: LCMConfig,
-                 hermes_home: str, stem_usable: bool, fts_usable: bool = True,
-                 trigram_usable: bool = False) -> None:
+                 hermes_home: str, stem_usable: bool, fts_usable: bool = True) -> None:
         self.db_path = Path(db_path)
         self.db_identity = _database_identity(self.db_path, self)
         self._ingest_protection_config = config
@@ -331,7 +331,8 @@ class ReadOnlyMessageStore(_CloseWithoutCheckpoint, MessageStore):
         self._transaction_owner = TransactionOwner(self._write_lock)
         self._manual_chunk_backlog_pending = False
         self._stem_usable = bool(stem_usable)
-        self._trigram_usable = bool(trigram_usable)
+        self._trigram_readonly = True
+        self._trigram_usable = trigram_supported() and bool(get_existing_table_names(conn, ["messages_fts_tri"]))
         self._fts_usable = bool(fts_usable)
         self._last_fts_index = "plain"
         self.ingest_prelock_counts, self._ingest_prelock_state = Counter(), None  # #2293 stock fields (never ingests)

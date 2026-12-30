@@ -40,8 +40,7 @@ RELATIONS = ("message_relations", "host_uid_bindings", "lcm_message_copy")
 CUT = ("messages", "summary_nodes", "summary_node_provenance", "message_relations", "session_lineage",
        "host_uid_bindings", "lcm_message_copy", "metadata")
 KEEP = ("lcm_migration_state", "sqlite_sequence")
-FTS = {"messages_fts": "messages", "messages_fts_stem": "messages", "messages_fts_tri": "messages_tri_text",
-       "nodes_fts": "summary_nodes"}
+FTS = {"messages_fts": "messages", "messages_fts_stem": "messages", "nodes_fts": "summary_nodes"}
 DROP = (
     "lcm_lifecycle_state", "ledger_meta", "occurrence_bindings", "ledger_emissions", "stamp_observations",
     "ingest_views", "lineage_marks", "capture_events", "lcm_rollups", "lcm_rollup_sources",
@@ -71,7 +70,7 @@ VECTOR_PARENTS = {
     "lcm_chunk_vectors": CHUNK_META,
     "lcm_chunk_binary": CHUNK_META,
 }
-KNOWN = {*CUT, *KEEP, *FTS, *DROP} | {f"{name}_{part}" for name in (*FTS, "lcm_trajectory_states_fts")
+KNOWN = {"messages_fts_tri", *CUT, *KEEP, *FTS, *DROP} | {f"{name}_{part}" for name in (*FTS, "messages_fts_tri", "lcm_trajectory_states_fts")
                                       for part in ("data", "idx", "docsize", "config", "content")}
 LAZY = ("summary_node_provenance", "message_relations", "session_lineage", "host_uid_bindings", "lcm_message_copy")
 ROTATION = "rotation_predecessor_session:"
@@ -779,6 +778,9 @@ def build(source, payloads, turn, out, *, index=None, decided=None, carry_vector
                 counts["vector_counts"] = copy_vectors(target, index)
             target.execute("COMMIT")
             target.execute("DETACH DATABASE src")
+            from hermes_lcm.db_bootstrap import drop_trigrams
+            drop_trigrams(target)
+            target.execute("VACUUM")
             check_indexes(target)
             imported = {"imported_messages": kept_imports(target, index.imported, "messages", "store_id"),
                         "imported_summaries": kept_imports(target, index.imported_nodes, "summary_nodes", "node_id")}

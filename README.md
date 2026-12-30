@@ -628,12 +628,21 @@ For a question such as `什么时候重启服务器的？`, the word search in `
 characters for Chinese, Japanese, Korean, Thai and Arabic. This works even
 when search by meaning is unavailable. Try distinctive words if a paraphrase misses.
 
-With SQLite 3.34 or newer, the index fills in the background after an update.
-Only messages containing these scripts get entries. The first pass still reads
-the other messages. No setting is needed. Until the index is ready, or on older
-SQLite, recall uses the previous word search. If you also roll back LCM-X,
-keep SQLite at 3.34 or newer on a store that has the index. Older LCM-X versions
-cannot remove its triggers when the tokenizer is unavailable.
+This needs FTS5 and SQLite 3.42 or newer in the Python that runs the plugin.
+Check with `python -c "import sqlite3; print(sqlite3.sqlite_version)"`.
+Debian 12's system Python uses SQLite 3.40. There, messages still save and
+the previous search still works. A whole question may miss a phrase inside a
+longer word. Try two distinctive words. An index brought from another machine
+stays untouched on that Python.
+
+There is no setting. The first pass reads existing messages in the background
+and indexes only those containing these scripts. New messages catch up after
+a turn. A search can catch up 300 rows itself. Until the index catches up, a
+read-only reader or a search with a larger backlog uses the previous search.
+A common fragment can push a better answer down the list. If an older writer
+edited indexed text, recall checks hits against the current messages but can
+miss the replacement. Use `/lcm doctor repair apply` on a supported SQLite
+to rebuild from the saved messages.
 
 LCM-X ships `skills/hermes-lcm/SKILL.md` plus progressive-disclosure
 references for configuration, architecture, diagnostics, recall routing, and

@@ -332,10 +332,10 @@ def test_a4_identity(world, monkeypatch):
     p = json.loads((copy / 'view.json').read_bytes())
     p['rules'] = 0
     (copy / 'view.json').write_text(json.dumps(p))
-    assert built(world)[1]['rules'] == 1
-    monkeypatch.setattr(cv, 'RULES', 2)
+    assert built(world)[1]['rules'] == 2
+    monkeypatch.setattr(cv, 'RULES', 3)
     changed, rules_pointer = built(world)
-    assert changed != restored and rules_pointer['rules'] == 2
+    assert changed != restored and rules_pointer['rules'] == 3
 
 
 @pytest.mark.parametrize('kind', ['session', 'row'])
@@ -495,7 +495,7 @@ def test_a7_result_record(world):
     record = json.loads((copy / 'view-result.json').read_bytes()) if (copy / 'view-result.json').exists() else {}
     assert record.get('code') == 'ok', result
     assert set(record) == {'code', 'generation', 'rules', 'forgotten_sha256', 'removed_sha256', 'ended_at'}
-    assert record['rules'] == 1 and record['generation'] == 1 and record['ended_at'] > 0
+    assert record['rules'] == 2 and record['generation'] == 1 and record['ended_at'] > 0
     assert record['forgotten_sha256'] == cv.forgotten_digest({H})
     assert record['removed_sha256'] == hashlib.sha256(b'').hexdigest()
     sql(copy / 'gen-1/lcm.db', 'CREATE TABLE future_feature(x)')
@@ -821,7 +821,7 @@ def test_r3_payload_row_removal(world, message_index):
 def assert_row_id_diff(source, view, before, removed_id):
     """Independent V3 oracle: compare every logical table, including kept rows."""
     after = rows(view)
-    assert after.keys() == before.keys()
+    assert after.keys() == {name for name in before if not name.startswith('messages_fts_tri')}
     occurrences = {r[0] for r in sql(source, 'SELECT occ_id FROM occurrence_bindings WHERE store_id=?', (removed_id,))}
     chunks = {r[0] for r in sql(source, 'SELECT chunk_id FROM lcm_chunk_meta WHERE store_id=?', (removed_id,))}
     keys = {'messages': ('store_id', {removed_id}), 'host_uid_bindings': ('store_id', {removed_id}),
@@ -830,9 +830,15 @@ def assert_row_id_diff(source, view, before, removed_id):
             'lcm_chunk_binary': ('chunk_id', chunks), 'messages_fts_docsize': ('id', {removed_id}),
             'messages_fts_stem_docsize': ('id', {removed_id})}
     for table, records in before.items():
+        if table.startswith('messages_fts_tri'):
+            continue
         columns = [r[1] for r in sql(source, f'PRAGMA table_info("{table}")')]
         def leaves(row):
             fields = dict(zip(columns, row))
+            if table == 'metadata':
+                return fields['key'].startswith('fts_tri_')
+            if table == 'lcm_migration_state':
+                return fields['step_name'] == 'fts_tri_v1'
             if table in keys:
                 column, values = keys[table]
                 return fields[column] in values
@@ -1657,3 +1663,20 @@ def test_r9_result_write_releases_lock(world, monkeypatch):
     result = cv.build(home, COPY, lock_wait=nonblocking)
     assert released and result['code'] == 'ok', (released, result)
     assert json.loads((copy / 'view-result.json').read_bytes())['code'] == 'ok'
+
+def test_filtered_copy_discards_the_index_and_vacuums_its_pages(world):
+    from hermes_lcm.store import MessageStore
+    home, copy, _ = world
+    db = copy / 'gen-1/lcm.db'
+    with closing(MessageStore(db)) as store:
+        store.append(H, {'role': 'user', 'content': 'a!b 斑鸠岛'})
+        kept = store.append(V, {'role': 'user', 'content': '公开消息'})
+        assert store.search('斑鸠岛', allow_operators=True, stemmed=True)
+    sql(db, 'PRAGMA journal_mode=DELETE')
+    assert b'a!b' in db.read_bytes()
+    view = built(world)[0] / 'lcm.db'
+    assert not sql(view, "SELECT name FROM sqlite_master WHERE name LIKE 'messages_fts_tri%' OR name='messages_tri_text'")
+    assert not sql(view, "SELECT key FROM metadata WHERE key GLOB 'fts_tri_*'")
+    assert sql(view, "SELECT content FROM messages WHERE store_id=?", (kept,)) == [('公开消息',)]
+    assert b'a!b' not in view.read_bytes() and '斑鸠岛'.encode() not in view.read_bytes()
+    assert b'a!b' in db.read_bytes()
