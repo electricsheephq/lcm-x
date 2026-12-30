@@ -18,7 +18,6 @@ avoid an import cycle (staticmethod resolution is identical).
 
 from __future__ import annotations
 
-import contextvars
 import copy
 import hashlib
 import json
@@ -48,12 +47,9 @@ from .emission_projection import (
     _project_emitted_occurrences as _project_emitted_occurrences,
 )
 from .externalize import (
-    _mark_stands_alone,
     extract_externalized_ref,
     externalized_tool_result_has_persisted_output_marker,
     find_externalized_tool_result_content_for_call,
-    has_embedded_externalized_placeholder,
-    is_externalized_placeholder,
     load_externalized_payload,
 )
 from .ingest_content import _EXTERNALIZED_PLACEHOLDER_PREFIX
@@ -72,18 +68,11 @@ from .ingest_protection import (
     recover_hermes_persisted_output_with_file_stat,
     redact_sensitive_value,
 )
-from .db_bootstrap import session_route_names
 from .lifecycle_state import (
     COMPACTION_COMMIT_PROOF_METADATA_PREFIX as _COMPACTION_COMMIT_PROOF_METADATA_PREFIX,
 )
 from .lifecycle_state import reowned_emission_prefix, reowned_session_rows_key
-from .message_content import (
-    canonical_value,
-    host_send_time,
-    normalize_content_value,
-    shows_send_times,
-    text_content_for_pattern_matching,
-)
+from .message_content import canonical_value, normalize_content_value, text_content_for_pattern_matching
 from .sanitize import _clean_active_assistant_message
 from .store import _normalize_observed_at
 from .survival_codec import _PROJECTED_PREFIX
@@ -258,9 +247,6 @@ def _merge_append_cut(identity, is_base, start: int = 0) -> bool:
 _HOST_REWRITE_IDENTITY_METADATA_PREFIX = "host_rewrite_identity"
 # The in-process override cache is read-through (a miss reloads from metadata): FIFO-bounded.
 _HOST_REWRITE_OVERRIDE_CACHE_CAP = 1024
-# Set only while the digests of a commit proof are read that an older version wrote: they took a text that quotes a file mark
-# for the file.
-_QUOTED_MARKS_AS_FILES: contextvars.ContextVar[bool] = contextvars.ContextVar("lcm_quoted_marks_as_files", default=False)
 
 
 def _commit_proof_identity_digest(identity) -> str:
@@ -648,13 +634,6 @@ class _StoreCursorRun:
 def _strip_volatile_host_scaffolding(content: str) -> str:
     """Strip only the deterministic todo span (#516), then model-switch prefix."""
     _todo_idx = content.find(_PRESERVED_TODO_CONTEXT_PREFIX)
-    if _todo_idx > 0 and content.startswith("[{") and "\n" not in content[:_todo_idx]:
-        # Parts are one line. Hermes adds its list as a part of its own; a caption that quotes the heading cuts nothing off:
-        # behind it stand the path and the picture.
-        _todo_idx = content.rfind('}, {"text": "' + _PRESERVED_TODO_CONTEXT_PREFIX)
-        if _todo_idx < 0:
-            return content
-        _todo_idx += len('}, {"text": "')
     if _todo_idx > 0:
         _tail = content[_todo_annotation_span(content, _todo_idx):]
         _rest = _tail[2:] if _tail.startswith("\n\n") else _tail  # one host delimiter, never user newlines
@@ -830,53 +809,6 @@ class _ReplayIdentityMemo:
                 self.entries, self.size = {}, 0
             self.entries[key] = result
             self.size += size
-
-
-# LCM's pointers to the file of a long user text, and to that of a long part of one. Both say how long it is.
-_USER_TEXT_RE = re.compile(r"\[Externalized payload: kind=(?:raw|media)_payload; role=user; chars=(\d{1,12});")
-_USER_TEXT_PART_RE = re.compile(
-    r"\[Externalized LCM ingest payload: kind=ingest_payload; field=content; chars=([1-9]\d{0,11}); bytes=\d+; ref=([^;\]\s]+)\]")
-
-
-class SessionRebound(RuntimeError):
-    """The engine was bound to another chat while the list of this one was being read."""
-
-
-def _can_be_parts(text) -> bool:
-    """This stored text can be a message of parts, such as one with a picture: that is stored as JSON or as a pointer to its file."""
-    try:
-        return text.startswith(_EXTERNALIZED_REF_HEADS) or (text.startswith(("[", "{")) and json.loads(text) is not None)
-    except (ValueError, RecursionError):
-        return False
-
-
-def _with_text(row, old, text) -> dict:
-    """The user row with this text for its old one, also in ``api_content``: there the host puts context for the model behind
-    the text, and sometimes a line in front. The place is the one that persist_sidecar_messages() finds the context by."""
-    api = row.get("api_content")
-    if type(api) is not str:
-        return {**row, "content": text}
-    at = 0 if api.startswith(old) else api.find(f"{old}\n\n")
-    for block in _OOB_MESSAGE_BLOCK_RE.finditer(api) if at > 0 else ():
-        if at < block.start():
-            break
-        if at < block.end():
-            at = api.find(f"{old}\n\n", block.end())
-    return {**row, "content": text, **({"api_content": api[:at] + text + api[at + len(old):]} if at >= 0 else {})}
-
-
-def _clock(row) -> Optional[float]:
-    """The row's own clock. None without one that can be read, whatever the host put there."""
-    try:
-        return _normalize_observed_at(row.get("timestamp"))
-    except Exception:
-        return None
-
-
-def _sent_row(row) -> Optional[tuple[float, str]]:
-    """(clock, text) of a user row. None for any other row, or without a clock."""
-    text = row.get("content") if row.get("role") == "user" else None
-    return (clock, text) if type(text) is str and (clock := _clock(row)) is not None else None
 
 
 class ReconcileMixin:
@@ -1287,169 +1219,6 @@ class ReconcileMixin:
         pairs = tuple((original, clean) for original, clean in zip(raw, messages) if original is not clean)
         return messages, {"host_pairs": pairs}
 
-    def _list_binding(self) -> tuple:
-        """The chat that a list from the host belongs to."""
-        return self._session_id, self._conversation_id, self._pressure_yield_reset_epoch
-
-    def _with_send_times_as_stored(self, messages, host_pairs=(), budget=None):
-        """(the bound chat's list as LCM reads it, its ``host_pairs``): a user row's send time as its stored row has it (#3774).
-
-        Hermes (``gateway.message_timestamps``) shows a send time before a user row in the turn it is sent in and in a
-        chat it loads, and takes it off when that turn ends. It is one row either way, so it is read as it is stored: a
-        stored row of this chat with its very clock and its words, with the time or without. Each stored row is one row
-        of the list, and any other row stays as it is shown. A time before LCM's own block goes, or the block would be
-        the person's words, unless an older version stored it that way. A block alone is never read with a time.
-        The ``budget`` of a compaction gets the way back. The chat is checked last, so nothing here can go into another."""
-        bound, read = self._list_binding(), {}
-        try:
-            shown, sent = messages if bound[0] and shows_send_times() else (), {}
-            of_parts = {_clock(message) for message in shown if message.get("role") == "user" and type(message.get("content")) is not str}
-            for index, message in enumerate(shown):
-                if (row := _sent_row(message)) is not None:
-                    sent.setdefault(row[0], []).append((index, row[1]))
-            stored = self._store.find_user_texts_at(bound[1], bound[0], [*sent]) if sent else {}
-            proof, file_text = lru_cache(maxsize=None)(self._active_emission_proof), lru_cache(maxsize=None)(self._user_text_in)
-            for clock, rows in sent.items():
-                texts = [text for text in stored.get(clock, ()) if clock not in of_parts or not _can_be_parts(text)]
-                if texts == [text for _index, text in rows] or not (prefix := host_send_time(messages[rows[0][0]]["timestamp"])):
-                    continue  # all of them are stored as they are shown, or the host shows no time for this clock
-                known = self._stored_texts_in_order(rows, texts, prefix, file_text)
-                for index, text in rows:
-                    timed, kept = text.startswith(prefix), known.get(index)
-                    if kept is None:  # a new row: only the time before LCM's own block goes
-                        kept = text[len(prefix):] if timed and self._behind_own_block(text[len(prefix):], proof) is not None else text
-                    elif not timed and not kept.startswith(prefix):
-                        kept = text  # no time here and in the store: left to the match of the rows, as in a list that never had one
-                    if kept != text and (timed or self._behind_own_block(text, proof) != ""):  # the block alone never gets a time
-                        read[index] = _with_text(messages[index], text, kept)
-        except Exception as exc:  # no store or no host to ask proves nothing: the rows stay as they are shown
-            logger.debug("LCM could not look up the send times of stored rows: %s", type(exc).__name__)
-            read = {}
-        rows = [read.get(index, message) for index, message in enumerate(messages)] if read else messages
-        if read:
-            raw = {id(clean): original for original, clean in host_pairs}
-            host_pairs = tuple((raw.get(id(message), message), row) for message, row in zip(messages, rows)
-                               if row is not message or id(message) in raw)
-            if budget is not None:
-                budget.as_shown = self._way_back(messages, rows)
-        if self._list_binding() != bound:
-            raise SessionRebound("LCM was bound to another session while this list was read; try again")
-        return rows, host_pairs
-
-    @staticmethod
-    def _as_compress_read_it(messages, proof):
-        """The list that the host gave to compress(), read as it was read there. It ends the chat with that list."""
-        read = (proof or {}).get("input_read") or {}
-        return [_with_text(message, *read[index])
-                if index in read and type(message.get("content")) is str and message["content"] == read[index][0] else message
-                for index, message in enumerate(messages)] if read else messages
-
-    @staticmethod
-    def _way_back(messages, rows):
-        """How compress() hands rows back: a row with the clock and the text of one of ``rows`` gets the text that one has in
-        ``messages``, the same list as the host shows it. LCM's own rows stay as LCM wrote them. Of equal rows the last ones
-        are left, and what the host added for the model can tell them apart."""
-        def added(row):
-            return api if type(api := row.get("api_content")) is str else None
-
-        shown = {}
-        for message, row in zip(messages, rows):
-            if (read := _sent_row(row)) is not None:
-                shown.setdefault(read, []).append((added(row), message))
-
-        def as_shown(result):
-            left, out = {}, list(result)
-            for index in range(len(out) - 1, -1, -1):
-                row = out[index]
-                if (read := _sent_row(row)) not in shown:
-                    continue
-                if read not in left:
-                    left[read] = [*shown[read]]
-                if not (equal := left[read]):
-                    continue
-                at = next((at for at in range(len(equal) - 1, -1, -1) if equal[at][0] == added(row)), None)
-                alike, (_added, message) = at is not None, equal.pop(-1 if at is None else at)
-                if (text := message.get("content")) != read[1]:
-                    out[index] = ({**row, "content": text, "api_content": message["api_content"]}
-                                  if alike and added(row) is not None else _with_text(row, read[1], text))
-            return out
-
-        return as_shown
-
-    @staticmethod
-    def _stored_texts_in_order(rows, texts, prefix, file_text) -> dict:
-        """{index: the text of its stored row} for the user rows ``[(index, text)]`` of one clock and the stored ``texts`` of
-        it, a long one as its file has it. ``prefix``: the time that the host shows for the clock. Hermes loads a text without
-        the whitespace at its edges and then puts the time in front, so a stored row is the same one when only those two
-        differ. Rows with the same words go in order. More of them here than there: the last ones are new. Fewer: the first
-        ones left the list, or those that differ more. As many: they are the same ones. If one of them left the list and
-        another was sent in the same second, nothing here tells the two apart, and the new one is taken for the old one."""
-        def bare(text):
-            return text[len(prefix):] if text.startswith(prefix) else text
-
-        def words(text):  # a text of blanks alone is known by them
-            return bare(text).strip() or bare(text)
-
-        here, there, long, taken, found = {}, {}, set(), set(), {}
-        for index, text in rows:
-            here.setdefault(words(text), []).append((index, text))
-        for place, text in enumerate(texts):
-            there.setdefault(words(text), []).append((place, text))
-            others = [len(said) for said in here if said != words(text)] if "[Externalized " in text else ()
-            if others and (whole := ReconcileMixin._text_in_files(text, file_text, min(others).__le__)) is not None:
-                there.setdefault(words(whole), []).append((place, whole))
-                long.add(words(whole))
-        for said in sorted(here, key=lambda said: said not in long):  # a pasted pointer does not get the row of the long text
-            same, left = here[said], [row for row in there.get(said, ()) if row[0] not in taken]
-            for before in range(min(len(same), len(left)) - 1, -1, -1):  # from the last one; those before it need a row each
-                index, text = same[before]
-                room = range(len(left) - 1, before - 1, -1)
-                at = next((at for alike in (text.__eq__, lambda whole: bare(whole) == bare(text)) for at in room
-                           if alike(left[at][1])), room[0])
-                place, found[index] = left[at]
-                taken.add(place)
-                del left[at:]
-        return found
-
-    @staticmethod
-    def _text_in_files(kept, file_text, fits) -> Optional[str]:
-        """The text of the stored user row ``kept`` that points to a file with it, or to files with the long parts of it. None
-        for any other row and for a text whose length does not ``fits``: no file is read for that one. ``file_text(ref,
-        *kinds)``: what the file of a user row of this chat holds, or None."""
-        if whole := _USER_TEXT_RE.match(kept):
-            return (file_text(extract_externalized_ref(kept), "raw_payload", "media_payload")
-                    if fits(int(whole[1])) and is_externalized_placeholder(kept) else None)
-        parts = list(_USER_TEXT_PART_RE.finditer(kept))
-        if (not parts or not fits(len(kept) + sum(int(part[1]) - len(part[0]) for part in parts))
-                or any(file_text(part[2], "ingest_payload") is None for part in parts)):
-            return None
-        return _USER_TEXT_PART_RE.sub(lambda part: file_text(part[2], "ingest_payload"), kept)
-
-    def _user_text_in(self, ref, *kinds) -> Optional[str]:
-        """What the file holds, when LCM wrote it for a user row of this chat. A person can paste a pointer to any other."""
-        payload = load_externalized_payload(ref, config=self._config, hermes_home=self._hermes_home) or {}
-        ours = (payload.get("kind") in kinds and payload.get("role") == "user"
-                and payload.get("session_id") == self._session_id)
-        return payload["content"] if ours and isinstance(payload.get("content"), str) else None
-
-    def _behind_own_block(self, text, proof) -> Optional[str]:
-        """What is behind LCM's own block at the start of this text, "" for the block alone. None when no block is there.
-        The block: summaries of this chat, checked against their nodes, alone or behind the objective; else what the last
-        compaction noted as its own (the objective alone, the overflow note)."""
-        end = self._verified_lcm_summary_prefix_end(text)
-        objective = text.startswith(_PRESERVED_OBJECTIVE_CONTEXT_PREFIX)
-        if end is None and objective:  # only the first summary behind it is looked up
-            at = next((part.end() for part in re.finditer("\n\n---\n\n", text)
-                       if self._LCM_SUMMARY_PART_HEADER_RE.match(text, part.end())), None)
-            if at is not None and (behind := self._verified_lcm_summary_prefix_end(text[at:])) is not None:
-                end = at + behind
-        if end is None and (objective or text.startswith("[LCM overflow recovery] ")):
-            [entry] = _project_emitted_occurrences([{"role": "user", "content": text}], proof=proof()).entries
-            end = None if entry.generated_span is None else len(entry.generated_span)
-        if end is None or end < len(text) and not text.startswith("\n\n", end):
-            return None  # nothing is ours, or it goes on where ours would end: a person's text that begins like it
-        return text[end:].strip()
-
     def _watch_stored_user_rows(self, stored, host_pairs=()) -> None:
         """Remember the user rows this process just stored: (object, store_id, identity, content)."""
         watch = self._host_rewrite_state()[0]
@@ -1506,9 +1275,7 @@ class ReconcileMixin:
     def _capture_host_rewrite(self, store_id, identity, stored, message) -> None:
         """Record one override; drop the watch only once it is durable or refused."""
         watch, overrides = self._host_rewrite_state()
-        # Reuse the raw payload, no second file, when only edge whitespace differs (not for a picture's saved text).
-        reuse = bool(extract_externalized_ref(stored)) and (
-            _proof_user_identity(self._message_replay_identity(message)) == _proof_user_identity(identity))
+        reuse = bool(extract_externalized_ref(stored))  # reuse the raw payload: no second file
         protected = {"content": stored} if reuse else protect_messages_for_ingest(
             [message], config=self._config, hermes_home=self._hermes_home, session_id=self._session_id,
             context_window_tokens=self._publish_ingest_context_window(),
@@ -1581,7 +1348,7 @@ class ReconcileMixin:
             self._pruned_tool_source_store, self._pruned_tool_source_identities = store, {}
             self._pruned_tool_source_generation = generation
         known = {} if target else self._pruned_tool_source_identities
-        key = (session, conversation, call_id, tool_name, _QUOTED_MARKS_AS_FILES.get())
+        key = (session, conversation, call_id, tool_name)
         if key not in known:
             try:
                 rows = store.find_session_tool_rows(session, call_id, conversation_id=conversation,
@@ -1874,12 +1641,8 @@ class ReconcileMixin:
             )
             tool_calls = self._restore_ingest_payload_placeholders_in_value(tool_calls, session_id=session_id,
                 **(dict(hermes_home=hermes_home) if hermes_home is not None else {}))
-        # Only a mark that stands alone is the file it names. A text or a message in parts that quotes a mark is its own
-        # message: read as the file, it would share one identity with every other message that quotes the same mark.
         ref = extract_externalized_ref(content)
-        if strip_payload and ref and not _mark_stands_alone(content):
-            content = content.strip()  # the reused text of a row whose edges Hermes trimmed
-        if ref and "quarantined_assistant_output" not in content and (_mark_stands_alone(content) or _QUOTED_MARKS_AS_FILES.get()):
+        if ref and "quarantined_assistant_output" not in content:
             payload = load_externalized_payload(
                 ref,
                 config=self._config,
@@ -1887,8 +1650,6 @@ class ReconcileMixin:
             )
             if payload is not None and isinstance(payload.get("content"), str):
                 content = payload["content"].strip() if strip_payload else payload["content"]
-                if role == "user" and content.startswith("[{") and "\n" not in content:
-                    content = _strip_volatile_host_scaffolding(content)  # parts: Hermes' task list is one of them, as in the list
         tool_calls_identity = self._stable_tool_calls_identity(tool_calls)
         # WHICH TOOL RAN is part of a tool row's identity. A tool result
         # carries no ``tool_calls``, so without the name the only distinguishing
@@ -3485,33 +3246,6 @@ class ReconcileMixin:
             return False
         return stored_head[: len(incoming_identities)] == incoming_identities
 
-    def _is_own_home_store(self, home: str) -> bool:
-        """Whether the bound store is ``<home>/lcm.db`` itself and not configured for sharing."""
-        if not home or getattr(self._config, "allow_shared_database", False):
-            return False
-        identity = getattr(self._store, "db_identity", "") or str(getattr(self._store, "db_path", "") or "")
-        if not identity:
-            return False
-        try:
-            return str(Path(identity).resolve()) == str(Path(home).resolve() / "lcm.db")
-        except (OSError, RuntimeError, ValueError):
-            return False
-
-    def _durable_proof_home_matches(self, payload: Mapping[str, Any], current_home: str) -> bool:
-        """#3925: accept a proof written for ``current_home``, for a link/alias to the same directory,
-        or for an unshared own-home ``<home>/lcm.db`` store after the home folder moved or was copied."""
-        proof_home = payload.get("hermes_home")
-        if proof_home == current_home:
-            return True
-        if not isinstance(proof_home, str) or not proof_home or not current_home:
-            return False
-        try:
-            if Path(proof_home).samefile(Path(current_home)):
-                return True
-        except OSError:
-            pass
-        return payload.get("own_store") is True and self._is_own_home_store(current_home)
-
     def _durable_commit_proof_payload(
         self, session_id: str | None = None, *, binding: dict | None = None, reowned: bool = False,
     ) -> Optional[Dict[str, Any]]:
@@ -3523,11 +3257,7 @@ class ReconcileMixin:
         payload = self._store.read_metadata_json(self._replay_snapshot_metadata_key(prefix, effective_session_id))
         if not isinstance(payload, dict) or payload.get("version") not in (2, 3, _COMPACTION_COMMIT_PROOF_VERSION):
             return None
-        current_home = (
-            binding["hermes_home"] if binding is not None and "hermes_home" in binding
-            else str(getattr(self, "_hermes_home", "") or "")
-        )
-        if not self._durable_proof_home_matches(payload, current_home):
+        if payload.get("hermes_home") != str(getattr(self, "_hermes_home", "") or ""):
             return None
         conversation_id = (
             binding["conversation_id"] if binding is not None else getattr(self, "_conversation_id", "") or ""
@@ -3542,9 +3272,6 @@ class ReconcileMixin:
         if reset_epoch is not None and float(payload.get("created_at") or 0) <= reset_epoch:
             return None
         payload = dict(payload)
-        proof_home = payload.get("hermes_home")
-        moved_home = proof_home != current_home
-        original_binding = {**binding, "hermes_home": proof_home} if moved_home else binding
         # A version-3 wire record with descriptor_version 4 is relabelled 4 for
         # every consumer; a bound top-level version 4 (pre-#517 main) still counts.
         # A version-2 record keeps its exact-identity hashes: never relabelled.
@@ -3552,7 +3279,7 @@ class ReconcileMixin:
         has_descriptors = (
             (wire[0] == _COMPACTION_COMMIT_PROOF_VERSION
              or wire == (_COMPACTION_COMMIT_PROOF_WIRE_VERSION, _COMPACTION_COMMIT_PROOF_VERSION))
-            and self._emission_proof_matches_binding(payload, original_binding)
+            and self._emission_proof_matches_binding(payload, binding)
             and isinstance(payload.get("emissions"), list)
         )
         if has_descriptors:
@@ -3560,12 +3287,6 @@ class ReconcileMixin:
             emissions = [item for item in payload["emissions"] if _descriptor_shape_is_well_formed(item)]
             if len(emissions) != len(payload["emissions"]):
                 logger.debug("LCM durable proof dropped %d malformed emission descriptors", len(payload["emissions"]) - len(emissions))
-            if moved_home:
-                emissions = [
-                    {**item, "scope": {**item["scope"], "hermes_home": current_home}}
-                    for item in emissions
-                    if item["scope"] == original_binding
-                ]
             payload["emissions"] = emissions
             for key in ("effective_sha256", "scaffold_sha256"):  # this reader's projection digests
                 if f"{key}_v4" in payload:
@@ -3574,8 +3295,6 @@ class ReconcileMixin:
             return None  # a pre-#517 version-4 record not bound here proves nothing
         else:
             payload["emissions"] = []
-        if moved_home:
-            payload["hermes_home"] = current_home
         return payload
 
     def _load_compression_carry_ranges(
@@ -3632,63 +3351,7 @@ class ReconcileMixin:
         return coalesced
 
     def _cursor_from_durable_commit_proof(
-        self, messages, allow_replaced_tail: Optional[list] = None, *, payload=None, **options
-    ) -> Optional[int]:
-        """``_walk_durable_commit_proof``; where that proves nothing, the digests of a proof without the key ``quoted_marks`` are
-        read once more as an older version wrote them. Else the first start after an update stores untimed replies again. Which
-        proof it was is kept for ``_remapped_output_metadata``, which reads its digests too."""
-        self._proof_read_with_marks_as_files = None
-        try:
-            payload = self._durable_commit_proof_payload() if payload is None else payload
-        except Exception:
-            logger.debug("LCM durable compaction-commit proof load failed", exc_info=True)
-            return None
-        cursor = self._walk_durable_commit_proof(messages, allow_replaced_tail, payload=payload, **options)
-        if cursor is None and self._quotes_marks_behind_an_older_proof(messages, payload):
-            token = _QUOTED_MARKS_AS_FILES.set(True)
-            try:
-                if allow_replaced_tail:
-                    allow_replaced_tail.clear()
-                cursor = self._walk_durable_commit_proof(messages, allow_replaced_tail, payload=payload, **options)
-                if cursor is not None:
-                    self._proof_read_with_marks_as_files = payload.get("created_at")
-            finally:
-                _QUOTED_MARKS_AS_FILES.reset(token)
-        return cursor
-
-    def _quotes_marks_behind_an_older_proof(self, messages, payload=None) -> bool:
-        """Whether a message quotes a file mark and the last compaction's proof is of a version that took it for the file."""
-        if not any(has_embedded_externalized_placeholder(normalize_content_value(m.get("content")) or "") for m in messages):
-            return False
-        try:
-            payload = self._durable_commit_proof_payload() if payload is None else payload
-        except Exception:
-            return False
-        return payload is not None and "quoted_marks" not in payload
-
-    def _grown_behind_a_quoted_mark(self, message) -> bool:
-        """In the old reading a text that quotes a mark is the file, whatever stands behind the quotation. Read as itself it is
-        longer than each stored row of its time (a long one as its file has it) when Hermes joined new words to it."""
-        if not _QUOTED_MARKS_AS_FILES.get() or message.get("role") != "user" or not has_embedded_externalized_placeholder(
-                normalize_content_value(message.get("content")) or "") or (at := _clock(message)) is None:
-            return False
-        rows = self._store.find_rows_by_observed_at(
-            str(self._conversation_id or ""), [str(self._session_id), *self._identity_anchor_chain()], [at])
-        token = _QUOTED_MARKS_AS_FILES.set(False)
-        try:
-            # A failed turn can end with the file mark itself. Hermes appends to that short text, not the
-            # restored paste, so even the joined message can be much shorter than the stored original.
-            identity = self._message_replay_identity(message)
-            if any(row.get("role") == "user" and isinstance(mark := row.get("content"), str) and _mark_stands_alone(mark)
-                   and identity[1].startswith(mark + "\n\n") for row in rows):
-                return True
-            held = [len(self._message_replay_identity(row, stored_row=True)[1]) for row in rows if row.get("role") == "user"]
-            return bool(held) and len(identity[1]) > max(held)
-        finally:
-            _QUOTED_MARKS_AS_FILES.reset(token)
-
-    def _walk_durable_commit_proof(
-        self, messages, allow_replaced_tail: Optional[list] = None, *, payload, provisional_owners=(),
+        self, messages, allow_replaced_tail: Optional[list] = None, *, payload=None, provisional_owners=(),
         emitted_only: bool = False,
     ) -> Optional[int]:
         """Cursor proven by the last compaction's durable output proof, else None.
@@ -3701,6 +3364,8 @@ class ReconcileMixin:
         the accepted carry range is appended to it.
         """
         try:
+            if payload is None:
+                payload = self._durable_commit_proof_payload()
             if payload is None:
                 return None
 
@@ -3757,10 +3422,6 @@ class ReconcileMixin:
                 if _has_lossy_redacted_identity(identity):
                     return None
                 digest = _commit_proof_identity_digest(identity)
-                if digest == target[matched] and matched == len(target) - 1 and self._grown_behind_a_quoted_mark(messages[index - 1]):
-                    index -= 1  # as in #535, where the old reading took the question and the words behind it for one file
-                    matched += 1
-                    break
                 if digest != target[matched] and matched == len(target) - 1 and _merge_append_cut(
                     identity, lambda head: _commit_proof_identity_digest(proof_identity(head)) == target[matched]
                 ):
@@ -3817,7 +3478,6 @@ class ReconcileMixin:
                 return index
             while index < n and occurrences[index] is None and projection.entries[index].kind == "recovery":
                 index += 1
-            _QUOTED_MARKS_AS_FILES.set(False)  # the stored rows behind the output are read as they are now
             after_store_id = int(payload.get("last_store_id") or 0)
             while True:
                 page = self._store.get_session_messages_after(
@@ -3832,8 +3492,6 @@ class ReconcileMixin:
                     # regular proof walk continues to account for all stored rows.
                     if row["conversation_id"] in provisional_owners and row["source"] == _DELEGATE_SOURCE:
                         continue
-                    while provisional_owners and index < n and self._is_ignored_without_row(messages[index], row):
-                        index += 1
                     if index >= n:
                         return None
                     identity = proof_identity(
@@ -4489,7 +4147,9 @@ class ReconcileMixin:
         # Later cuts can mistake new rows for older equal content (#1511). Earlier ones keep their own proof.
         content_cut = (self._host_uid_tail_cut(messages, stored_tail_rows[-1], reowned=receipt_ids)
                        if budgeted and stored_tail_rows else None)
-        search = dict(
+        cursor = self._find_reconciled_cursor_for_store_tail(
+            messages,
+            stored_tail,
             stored_tail_rows=stored_tail_rows,
             allow_empty_prefix=True,
             session_count=len(stored_tail),
@@ -4498,19 +4158,6 @@ class ReconcileMixin:
             **({"content_cut": content_cut, "cut_budget": _UID_ON_CURSOR_CUT_BUDGET, "uid_cursor": uid_cursor}
                if budgeted else {}),
         )
-        cursor = self._find_reconciled_cursor_for_store_tail(messages, stored_tail, **search)
-        # Nothing found but rows of ours in front, in a store from before: search as the version that wrote it did.
-        if self._quotes_marks_behind_an_older_proof(messages) and not self._effective_replay_identities(
-                messages[:max(cursor or 0, uid_cursor)]):
-            token = _QUOTED_MARKS_AS_FILES.set(True)
-            try:
-                found = self._find_reconciled_cursor_for_store_tail(messages, [
-                    self._message_replay_identity(row, stored_row=True, allow_pruned_tool_alias=False)
-                    for row in stored_tail_rows
-                ], **search)
-            finally:
-                _QUOTED_MARKS_AS_FILES.reset(token)
-            cursor = found if (found or 0) > (cursor or 0) else cursor
         head_cursor = self._cursor_from_host_rewrite_head(messages, session_count)
         if head_cursor is not None and head_cursor > (cursor or 0):
             cursor = head_cursor  # the greatest independently proven cursor wins
@@ -4669,7 +4316,7 @@ class ReconcileMixin:
 
         return self._reconcile_unmatched_store_history(run)
 
-    def _provisional_rebind_proof(self, provisional_owners, names=()):
+    def _provisional_rebind_proof(self, provisional_owners):
         session_id = self._session_id
         current_binding = self._emission_binding()
         for owner in provisional_owners:
@@ -4677,7 +4324,6 @@ class ReconcileMixin:
             if previous is None or not (
                 previous.current_session_id == session_id
                 or previous.current_session_id is None and previous.last_finalized_session_id == session_id
-                or owner in names  # #1250: after a crash the old route names the next chat; the proof is this session's
             ):
                 continue
             proof = self._durable_commit_proof_payload(binding={
@@ -4689,15 +4335,6 @@ class ReconcileMixin:
             ):
                 return proof
         return None
-
-    def _is_ignored_without_row(self, message, row) -> bool:
-        """#1250: whether ``message`` is ignored, or our placeholder for an ignored one, and ``row`` is not a copy of it.
-        The ordered walks pass over it, because an ignored message is never stored."""
-        text = text_content_for_pattern_matching(message.get("content")) or ""
-        return bool(_IGNORED_REPLAY_PLACEHOLDER_RE.fullmatch(text.strip())
-                    or self._matches_ignore_message_patterns(message)) and (
-            not row or self._message_replay_identity(message, strip_carrier=False)
-            != self._message_replay_identity(row, stored_row=True, allow_pruned_tool_alias=False))
 
     def _cursor_from_provisional_rebind(
         self, messages, stored_rows, *, original_messages=None, tool_rewind=None,
@@ -4711,18 +4348,13 @@ class ReconcileMixin:
             owners = {session_id, *predecessors}
             if self._conversation_id in owners:
                 return None
-            # #1250: after /handoff the previous binding is another proven name of this session.
-            names = []
-            if any(row["conversation_id"] not in {"", self._conversation_id, *owners} for row in stored_rows):
-                names = session_route_names(self._store.connection, self._conversation_id, session_id)
-            owners.update(names)
             stored_rows = [
                 row for row in stored_rows
                 if not (row["conversation_id"] in owners and row["source"] == _DELEGATE_SOURCE)
             ]
-            if not predecessors and not any(row["conversation_id"] in owners for row in stored_rows):
+            if not predecessors and not any(row["conversation_id"] == session_id for row in stored_rows):
                 return None
-            proof = self._provisional_rebind_proof([session_id, *predecessors, *names], names)
+            proof = self._provisional_rebind_proof([session_id, *predecessors])
             if not proof:
                 return None
             cursor = self._cursor_from_durable_commit_proof(messages, payload=proof, provisional_owners=owners)
@@ -4733,15 +4365,11 @@ class ReconcileMixin:
             # Every projected raw occurrence must still match its row in the ordered tail.
             projection, identities = self._occurrence_replay_identities(messages, proof)
             matched = [(index, identity) for index, identity in enumerate(identities[:cursor]) if identity is not None]
-            # What stands in the list without our own text: behind a carrier's summary only the host's message.
-            own = [message if entry.generated_span is None else {**message, "content": entry.effective_identity[1].strip()}
-                   for message, entry in zip(messages, projection.entries[:cursor])]
             if not matched or not any(
                 entry.generated_span is not None and (
-                    identity is None or entry.kind == "carrier" and (
-                        (entry.retained_source or {}).get("store_id") or self._is_ignored_without_row(message, None))
+                    identity is None or entry.kind == "carrier" and (entry.retained_source or {}).get("store_id")
                 )
-                for message, entry, identity in zip(own, projection.entries, identities)
+                for entry, identity in zip(projection.entries[:cursor], identities[:cursor])
             ):
                 return None
             if proof["conversation_id"] in predecessors:
@@ -4757,14 +4385,9 @@ class ReconcileMixin:
                         if row["conversation_id"] in owners and row["source"] != _DELEGATE_SOURCE
                     )
                 stored_rows = sorted([*stored_rows, *carried.values()], key=lambda row: row["store_id"])
-            shown, left = [], list(stored_rows)
-            for index, identity in reversed(matched):
-                if self._is_ignored_without_row(own[index], left[-1] if left else None):
-                    continue
-                if not left:
-                    return None
-                shown.append((index, identity, left.pop()))
-            matched, suffix = [(index, identity) for index, identity, _ in shown[::-1]], [row for *_, row in shown[::-1]]
+            if len(matched) > len(stored_rows):
+                return None
+            suffix = stored_rows[-len(matched):]
             if not any(row["conversation_id"] in owners for row in suffix):
                 return None
             metadata = self._remapped_output_metadata(messages, proof, cursor)
@@ -4813,9 +4436,7 @@ class ReconcileMixin:
                         or durable_uids and uid not in durable_uids
                     )
                     uid_row = resolved_uids.get(index)
-                    # #1250: after a move the id bound to this very row is a witness too, next to bytes and order.
-                    same_uid = (uid_row is not None and uid_row["store_id"] == store_id
-                                or names and uid is not None and uid in durable_uids)
+                    same_uid = uid_row is not None and uid_row["store_id"] == store_id
                     same_stamp = stamp is not None and stamp == observed
                     if (uid_conflict or (stamp is not None and observed is not None and not same_stamp)
                             or not (same_stamp or same_uid)):
@@ -5414,7 +5035,7 @@ class ReconcileMixin:
 
     def _get_store_id_map_for_messages(
         self, messages: List[Dict[str, Any]], occurrences=None, *, exclude_store_ids=frozenset(), uid_first=True,
-        head_in_order=False, late_messages=frozenset(),
+        head_in_order=False,
     ) -> dict[int, int]:
         """Map current raw message objects back to store_ids in stable order.
 
@@ -5433,7 +5054,6 @@ class ReconcileMixin:
 
         ``head_in_order`` (#3548): the text behind our own summary at the top stands before every later message, so
         it does not take a stored row that lies behind one of theirs (a copy, or a head that was stored again).
-        ``late_messages`` (#1162), by id(), take no stored row either; they still count among the messages equal to them.
         """
         candidates: list[Dict[str, Any]] = []
         head = self._leading_carrier_index(messages) if head_in_order else None
@@ -5741,8 +5361,7 @@ class ReconcileMixin:
         store_idx = 0
         for msg_idx, msg in enumerate(messages):
             msg_content = normalize_content_value(msg.get("content")) or ""
-            if id(msg) not in late_messages and msg.get("store_id") is None and (
-                    self._content_has_externalized_placeholder_ref(msg_content)):
+            if msg.get("store_id") is None and self._content_has_externalized_placeholder_ref(msg_content):
                 raw_identity = self._raw_externalized_placeholder_replay_identity(msg)
                 if placeholder_identity_counts.get(raw_identity, 0) > 1:
                     match_idx = find_raw_placeholder_match_index(raw_identity, store_idx)
@@ -5785,8 +5404,6 @@ class ReconcileMixin:
             surplus = active_surplus_skips.get(message_identity, 0)
             if surplus > 0:
                 active_surplus_skips[message_identity] = surplus - 1
-                continue
-            if id(msg) in late_messages:
                 continue
             match_idx = find_message_match_index(msg, store_idx)
             if msg_idx == head and match_idx is not None and match_idx > store_idx and not (

@@ -16,38 +16,6 @@ _TEXT_PART_TYPES = {"text", "input_text", "output_text"}
 _IMAGE_PART_TYPES = {"image", "image_url", "input_image"}
 _MULTIMODAL_IMAGE_PART_TYPES = {"image", "image_url"}
 _SURROGATES = re.compile(r"[\ud800-\udfff]")
-_JSON_ESCAPE = re.compile(r"\\(?:(u[0-9a-fA-F]{4}(?:\\u[0-9a-fA-F]{4})*)|.)")
-
-
-_host_time: tuple | None = None  # Hermes' function for a send time and the one for its zone, () on a host without them
-
-
-def shows_send_times() -> bool:
-    """Whether the host can put a send time before a user row. Looked up once per process, as host_uid_capable() is."""
-    global _host_time
-    if _host_time is None:
-        try:
-            from gateway.message_timestamps import format_message_timestamp
-            from hermes_time import get_timezone
-
-            _host_time = (format_message_timestamp, get_timezone)
-        except Exception:
-            _host_time = ()
-    return bool(_host_time)
-
-
-def host_send_time(timestamp: Any) -> str:
-    """``"[Tue 2026-12-22 02:23:39 GMT] "``: what Hermes (``gateway.message_timestamps``) puts before the text of a user row
-    with this ``timestamp``, in its own words and zone. Empty when it shows none for it."""
-    shown = _host_time[0](timestamp, tz=_host_time[1]()) if shows_send_times() else ""
-    return f"{shown} " if shown else ""
-
-
-def only_repaired(raw: Any, copy: Any) -> bool:
-    """``copy`` has the text of the host's row ``raw``, with at most invalid Unicode replaced. Else it was read as it is
-    stored, with or without the host's send time (#3774), which is only done with a plain string."""
-    text = raw.get("content")
-    return type(text) is not str or canonical_text(text) == copy.get("content")
 
 
 def canonical_text(text: str) -> str:
@@ -58,22 +26,6 @@ def canonical_text(text: str) -> str:
         except UnicodeEncodeError:
             return _SURROGATES.sub("\ufffd", text)
     return text
-
-
-def own_letters(encoded: str) -> str:
-    """JSON text with each ``\\uXXXX`` of a printable character replaced by the character itself (#2376).
-
-    Decodes to the same value. Every other byte stays, so a text without such escapes comes back unchanged. What
-    ``str.isprintable`` refuses (control and format characters, half surrogate pairs) keeps its escape.
-    """
-    return _JSON_ESCAPE.sub(_own_letters_of_run, encoded) if "\\u" in encoded else encoded
-
-
-def _own_letters_of_run(match: re.Match) -> str:
-    if match[1] is None:
-        return match[0]  # another escape, such as a backslash before a literal "u"
-    return "".join(char if char.isprintable() and not char.isascii() else json.dumps(char)[1:-1]
-                   for char in json.loads(f'"{match[0]}"'))
 
 
 def canonical_value(value: Any) -> Any:

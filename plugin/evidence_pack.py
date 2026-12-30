@@ -17,8 +17,6 @@ import re
 import time
 from typing import Any, Callable, Mapping, Sequence
 
-from .retrieval_core import lead_with_incomplete
-from .head_copy import QUOTE_FROM_SUMMARY, evidence_start
 from .store import get_recall_message
 from .occurrence_time import resolve_occurrence_time
 from .reasoning import (
@@ -348,12 +346,6 @@ def _resolve_candidate(
         return None, "exact_ref_out_of_bounds"
 
     proposed_quote = str(raw.get("quote") or "")
-    # A row can begin with LCM-X's own summary. It is no evidence of what the row's role said, whoever gave the reference.
-    own_start = max(declared_start, evidence_start(getattr(engine._store, "connection", None), row))
-    if own_start >= declared_end or (proposed_quote not in content[own_start:declared_end]
-                                     and proposed_quote in content[declared_start:declared_end]):
-        return None, QUOTE_FROM_SUMMARY
-    declared_start = own_start
     if proposed_quote:
         if len(proposed_quote) > budgets.max_quote_chars:
             return None, "quote_budget_exceeded"
@@ -622,7 +614,6 @@ def _run_retrieval_probe(
             and delta.get("termination_reason") == "no_novel_exact_ref"
         )
         return {
-            "incomplete": payload.get("incomplete"),
             "status": (
                 "novel_refs_available"
                 if novel
@@ -847,7 +838,6 @@ def build_evidence_pack(
             "usage": {},
         }
     )
-    incomplete = retrieval.pop("incomplete", None)
     computation: dict[str, Any] | None = None
     computation_reason: str | None = None
     from .evidence_compiler import observation_independent
@@ -891,7 +881,7 @@ def build_evidence_pack(
         else (list(grounded_resolved), 0)
     )
     selection = _latest_selection(plan, output_evidence)
-    response = lead_with_incomplete({
+    response = {
         "status": status,
         "version": EVIDENCE_PACK_VERSION,
         "question_date": question_date.public_dict() if question_date else None,
@@ -938,7 +928,7 @@ def build_evidence_pack(
             "rejected_ref_count": len(rejections),
             "latency_ms": round((time.perf_counter() - started) * 1_000.0, 3),
         },
-    }, incomplete)
+    }
     encoded = json.dumps(response, ensure_ascii=False)
     if len(encoded) <= RESPONSE_CHAR_CAP:
         return encoded
@@ -968,10 +958,10 @@ def build_evidence_pack(
     if len(encoded) <= RESPONSE_CHAR_CAP:
         return encoded
     # Constant-size fallback: no caller text, partial evidence or computation.
-    return json.dumps(lead_with_incomplete({
+    return json.dumps({
         "status": "fallback", "evidence": [], "computation": None, "selection": None,
         "completeness": {"state": "partial", "reason_code": "response_char_cap_exceeded",
                          "product_verified": False},
         "retrieval": {"status": "truncated"},
         "truncation": {"response_truncated": True},
-    }, incomplete), separators=(",", ":"))
+    }, separators=(",", ":"))

@@ -5,9 +5,7 @@ import json
 import re
 import sqlite3
 
-from .db_bootstrap import (
-    LEGACY_COVERAGE_LINE_PREFIX, conversation_owns_stored_id, rotation_predecessor_session_ids, session_route_names,
-)
+from .db_bootstrap import LEGACY_COVERAGE_LINE_PREFIX, conversation_owns_stored_id, rotation_predecessor_session_ids
 
 
 COVER_NOTE_PREFIX = "[LCM cover note, not a summary]"
@@ -40,7 +38,7 @@ _HOST_FIXED_TEXTS = (
 _EXPIRED_MARK = " (expired: ask again)"
 _HOST_MEMORY_TAG = "memory-context"
 _HOST_TRIGGER_RE = re.compile(
-    "|".join([*map(re.escape, _HOST_FIXED_TEXTS), rf"<\s*(?:/\s*)?{_HOST_MEMORY_TAG}\s*>"]), re.IGNORECASE)
+    "|".join([*map(re.escape, _HOST_FIXED_TEXTS), rf"<\s*/?\s*{_HOST_MEMORY_TAG}\s*>"]), re.IGNORECASE)
 
 
 def _without_host_triggers(text: str) -> str:
@@ -106,7 +104,7 @@ def _summary_part_text(node, *, include_legacy=True) -> str:
 
 
 def _stored_summary_part_text(node, *, include_legacy=True) -> str:
-    """The same part with every word as it is stored: what versions before v0.35.0 put into the list."""
+    """The same part with every word as it is stored: what versions before v0.34.3 put into the list."""
     label = _SUMMARY_DEPTH_LABELS.get(node.depth, f"Depth-{node.depth}")
     return (
         f"[{label} Summary (d{node.depth}, node {node.node_id})]\n"
@@ -250,9 +248,7 @@ def complete_summary_coverage(conn, node_ids, candidate_ids, *, conversation_id=
             # leaf's sources are subject to re-ownership at publication.
             if position is None:
                 position = _provisional_owner_positions(conn, conversation_id, session_id)
-                names = session_route_names(conn, conversation_id, session_id) if position else []
-            if not (source_session == session_id and owner in names) and (
-                    source_session not in position or owner not in position or position[source_session] > position[owner]):
+            if source_session not in position or owner not in position or position[source_session] > position[owner]:
                 return None, set()
         if max_id is not None:
             boundary = max(boundary or 0, max_id)

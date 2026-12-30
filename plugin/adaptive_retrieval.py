@@ -21,7 +21,6 @@ import time
 from typing import Any, Callable, Iterable, Literal, Mapping, Sequence
 import uuid
 
-from .head_copy import evidence_start, without_mark
 from .store import get_recall_message
 from .query_view_store import (
     CorpusSnapshot,
@@ -36,7 +35,6 @@ ADAPTIVE_RETRIEVAL_VERSION = "adaptive-retrieval-v1"
 MAX_RETRIEVAL_ROUNDS = 3
 MAX_CANDIDATE_REFS = 40
 MAX_SEARCH_LEADS = 24
-MAX_RANGE_LEADS = 8  # Of one answer: later ranges of a session share its plain lead (#3688).
 MAX_CONTEXT_TOKENS = 7_500
 MAX_CONTEXT_CHARS = 40_000
 MAX_REQUIREMENTS = 12
@@ -463,10 +461,11 @@ def _candidate_from_item(
     content = str(row.get("content") or "")
     explicit_span = "span_start" in ref or "span_end" in ref
     quote_value = ref.get("quote") if explicit_span else item.get("content")
-    begins = evidence_start(getattr(engine._store, "connection", None), row)
-    quote = without_mark(str(quote_value or ""), content, begins)
+    quote = str(quote_value or "")
     if not quote:
         return None
+    if len(quote) > MAX_EVIDENCE_CHARS:
+        quote = quote[:MAX_EVIDENCE_CHARS]
     try:
         start = int(ref.get("span_start")) if explicit_span else int(item.get("content_offset", 0))
     except (TypeError, ValueError, OverflowError):
@@ -488,10 +487,6 @@ def _candidate_from_item(
             return None
         start = first
         end = first + len(quote)
-    start = max(start, begins)
-    if not (quote := content[start:end][:MAX_EVIDENCE_CHARS]):
-        return None  # LCM-X's own summary in front of the words is not what the person said.
-    end = start + len(quote)
     assertion_id = str(item.get("assertion_id") or "").strip().casefold()
     if assertion_id and not _SHA256_RE.fullmatch(assertion_id):
         return None
@@ -559,7 +554,6 @@ def _extract_search_leads(
 ) -> list[SearchLead]:
     """Return bounded drill-down handles; leads can never close evidence slots."""
     found: dict[str, SearchLead] = {}
-    ranges = 0
     locator_keys = (
         "node_id",
         "store_id",
@@ -591,7 +585,6 @@ def _extract_search_leads(
         return None
 
     def visit(value: Any) -> None:
-        nonlocal ranges
         if isinstance(value, Mapping):
             lead: dict[str, Any] = {}
             for key in locator_keys + metadata_keys:
@@ -599,15 +592,6 @@ def _extract_search_leads(
                     bounded = bounded_value(value[key])
                     if bounded not in (None, ""):
                         lead[key] = bounded
-            if value.get("tool") == "lcm_load_session" and "session_id" in lead and ranges < MAX_RANGE_LEADS:
-                ranges += 1
-                lead["tool"] = "lcm_load_session"
-                for key in ("time_from", "time_to"):
-                    bound = value.get(key)
-                    if type(bound) in (int, float) and bounded_value(bound) is not None:
-                        lead[key] = bound
-                if isinstance(value.get("partial"), bool):
-                    lead["partial"] = value["partial"]
             expand_args = value.get("expand_args")
             if isinstance(expand_args, Mapping):
                 bounded_args = {

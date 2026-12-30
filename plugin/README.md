@@ -10,14 +10,13 @@ hermes plugins enable hermes-lcm-x
 
 Set `context.engine: lcm-x` in your Hermes configuration, then restart Hermes.
 
-Search by meaning needs the package that this companion brings (about 40 to 55 MB, plus a 67 MB model). Without it,
-recall searches by words. Restart Hermes afterwards.
+Local semantic recall needs the companion below; without it, recall uses full text.
 
 ```sh
-hermes plugins install electricsheephq/lcm-x/companions/hermes-lcm-x-local-embeddings --ref 5f3848c49456db48bdbf11ed42cace5d9d9823cf --enable
+hermes plugins install electricsheephq/lcm-x/companions/hermes-lcm-x-local-embeddings --ref cb808c27c740b1c6444316dcca2702ec13372917
 ```
 
-- [Setup and configuration](https://github.com/electricsheephq/lcm-x/blob/f309368ec5fdea26783a56ae25a98aba288f43e1/README.md)
-- [Embedding setup](https://github.com/electricsheephq/lcm-x/blob/f309368ec5fdea26783a56ae25a98aba288f43e1/docs/embeddings-setup.md)
-- [Catalog payload and provenance](https://github.com/electricsheephq/lcm-x/blob/f309368ec5fdea26783a56ae25a98aba288f43e1/docs/operations/catalog-payload.md)
-- [License](https://github.com/electricsheephq/lcm-x/blob/f309368ec5fdea26783a56ae25a98aba288f43e1/LICENSE)
+- [Setup and configuration](https://github.com/electricsheephq/lcm-x/blob/cb808c27c740b1c6444316dcca2702ec13372917/README.md)
+- [Embedding setup](https://github.com/electricsheephq/lcm-x/blob/cb808c27c740b1c6444316dcca2702ec13372917/docs/embeddings-setup.md)
+- [Catalog payload and provenance](https://github.com/electricsheephq/lcm-x/blob/cb808c27c740b1c6444316dcca2702ec13372917/docs/operations/catalog-payload.md)
+- [License](https://github.com/electricsheephq/lcm-x/blob/cb808c27c740b1c6444316dcca2702ec13372917/LICENSE)

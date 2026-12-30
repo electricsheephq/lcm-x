@@ -19,7 +19,6 @@ from .reasoning import (
     validate_selector_alignment,
     verify_final_answer,
 )
-from .retrieval_core import lead_with_incomplete
 
 
 def _shape_assertion_state_row(row: dict[str, Any]) -> dict[str, Any]:
@@ -494,16 +493,6 @@ def lcm_evidence_pack(args: Dict[str, Any], **kwargs: Any) -> str:
     )
 
 
-def _noting_cuts(search: Any, cuts: list[str]) -> Any:
-    """Run a search for another tool and keep its ``incomplete`` sentence."""
-    def run(*args: Any) -> Any:
-        raw = search(*args)
-        if raw.startswith('{"incomplete": '):
-            cuts.append(json.loads(raw)["incomplete"])
-        return raw
-    return run
-
-
 def lcm_compile_evidence(args: Dict[str, Any], **kwargs: Any) -> str:
     """Compile evidence through legacy proposal or deterministic auto mode."""
     engine = _tools._require_engine(kwargs)
@@ -515,7 +504,6 @@ def lcm_compile_evidence(args: Dict[str, Any], **kwargs: Any) -> str:
     mode = str(args.get("mode") or "proposal").strip().casefold()
     if mode not in {"proposal", "auto"}:
         return json.dumps({"error": "mode must be one of: proposal, auto"})
-    cuts: list[str] = []
     if mode == "auto":
         try:
             result = compile_preanswer_evidence(  # type: ignore[no-untyped-call]
@@ -523,7 +511,7 @@ def lcm_compile_evidence(args: Dict[str, Any], **kwargs: Any) -> str:
                 engine=engine,
                 baseline_refs=args.get("baseline_refs") or (),
                 question_as_of=args.get("question_date"),
-                retrieve=_noting_cuts(lambda recall_args: _tools.lcm_recall(recall_args, engine=engine, delivery_unit="hits", delivery_order="score", adjacent_reply=False, later_statements=0, min_sessions=0, session_hints=False, recall_guidance="v1", recency_floor=0.5, summary_event_time=False, extra_entries=0), cuts),
+                retrieve=lambda recall_args: _tools.lcm_recall(recall_args, engine=engine, delivery_unit="hits", delivery_order="score", adjacent_reply=False, later_statements=0, min_sessions=0, session_hints=False, recall_guidance="v1", recency_floor=0.5, summary_event_time=False, extra_entries=0),
                 enabled=True,
                 budgets=args.get("budgets"),
             )
@@ -533,7 +521,7 @@ def lcm_compile_evidence(args: Dict[str, Any], **kwargs: Any) -> str:
                       "reason_code": "store_unavailable",
                       "next_path": "evidence_only", "context": None,
                       "computation": None, "evidence": []}
-        return json.dumps(lead_with_incomplete(result, next(iter(cuts), None)), ensure_ascii=False)
+        return json.dumps(result, ensure_ascii=False)
 
     proposal = args.get("proposal")
     try:
@@ -543,7 +531,7 @@ def lcm_compile_evidence(args: Dict[str, Any], **kwargs: Any) -> str:
             baseline_refs=args.get("baseline_refs") or (),
             question_date=args.get("question_date"),
             selector=lambda _request: proposal,
-            retrieve=_noting_cuts(lambda recall_args: _tools.lcm_recall(recall_args, engine=engine, delivery_unit="hits", delivery_order="score", adjacent_reply=False, later_statements=0, min_sessions=0, session_hints=False, recall_guidance="v1", recency_floor=0.5, summary_event_time=False, extra_entries=0), cuts),
+            retrieve=lambda recall_args: _tools.lcm_recall(recall_args, engine=engine, delivery_unit="hits", delivery_order="score", adjacent_reply=False, later_statements=0, min_sessions=0, session_hints=False, recall_guidance="v1", recency_floor=0.5, summary_event_time=False, extra_entries=0),
             enabled=True,
             persist_view=args.get("persist_view") is True,
             budgets=args.get("budgets"),
@@ -553,7 +541,7 @@ def lcm_compile_evidence(args: Dict[str, Any], **kwargs: Any) -> str:
                   "reason": "store_unavailable", "reason_code": "store_unavailable",
                   "next_path": "evidence_only", "context": None,
                   "computation": None, "evidence": []}
-    return json.dumps(lead_with_incomplete(result, next(iter(cuts), None)), ensure_ascii=False)
+    return json.dumps(result, ensure_ascii=False)
 
 
 def lcm_retrieve(args: Dict[str, Any], **kwargs: Any) -> str:
@@ -588,7 +576,6 @@ def lcm_retrieve(args: Dict[str, Any], **kwargs: Any) -> str:
         })
 
     action = str(args.get("action") or "").strip().casefold()
-    cuts: list[str] = []
     def dispatch(name: str, payload: dict[str, Any]) -> str:
         if name == "lcm_recent":
             return engine.handle_tool_call(name, payload, require_summary_leads=True)
@@ -611,7 +598,7 @@ def lcm_retrieve(args: Dict[str, Any], **kwargs: Any) -> str:
                 tool_args=args.get("tool_args"),
                 resolved_slots=args.get("resolved_slots"),
                 engine=engine,
-                dispatch=_noting_cuts(dispatch, cuts),
+                dispatch=dispatch,
             )
         elif action == "finish":
             result = controller.finish(
@@ -646,12 +633,11 @@ def lcm_retrieve(args: Dict[str, Any], **kwargs: Any) -> str:
                 }
             },
         }
-    incomplete = next(iter(cuts), None)
-    encoded = json.dumps(lead_with_incomplete(result, incomplete), ensure_ascii=False)
+    encoded = json.dumps(result, ensure_ascii=False)
     if len(encoded) > _tools._LCM_RETRIEVE_RESPONSE_CHAR_CAP:
-        return json.dumps(lead_with_incomplete({
+        return json.dumps({
             "status": "error",
             "error": "adaptive retrieval response exceeded its bounded response cap",
             "response_char_cap": _tools._LCM_RETRIEVE_RESPONSE_CHAR_CAP,
-        }, incomplete))
+        })
     return encoded

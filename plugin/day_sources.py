@@ -149,10 +149,7 @@ def _leaf_messages(conn, nodes, start, end, *, timestamps=None):
 
 
 def first_level_day_sources(conn, scope, start, end, *, cap, work=None, calendar=UTC_CALENDAR):
-    """Return (node id, header, summary, own ids) of a calendar day's leaves, or None for unresolved lineage.
-
-    The own ids are the day's messages of a leaf that also holds messages of another day, else empty.
-    """
+    """Return rendered leaves for a calendar day, or None for unresolved lineage."""
     columns = (
         "node_id, session_id, summary, COALESCE(earliest_at, latest_at, created_at), "
         "COALESCE(latest_at, earliest_at, created_at), source_type, source_ids, depth"
@@ -192,13 +189,11 @@ def first_level_day_sources(conn, scope, start, end, *, cap, work=None, calendar
             if node.source_type == "messages" and depth == 0:
                 times = [timestamps.get(mid) for mid in ids]
                 if None not in times:
-                    own = sorted(in_day.intersection(ids))
-                    part = [timestamps[mid] for mid in own]
+                    part = [timestamps[mid] for mid in in_day.intersection(ids)]
                     if part:
                         zone = calendar.name
                         header = f"{zone} messages on this day: {utc_range(part)} ({len(part)}); whole {zone} range: {utc_range(times)}"
-                        crosses = not in_day.issuperset(ids)
-                        sources.append((node.node_id, header, node.content, own if crosses else []))
+                        sources.append((node.node_id, header, node.content))
                     continue
         # A readable parent contributes no gap of its own. Check each broken node's span.
         if node.overlaps(start, end):
