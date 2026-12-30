@@ -75,6 +75,77 @@ def test_clean_leaves_the_other_stores_files_in_the_shared_folder(tmp_path, firs
             e._store.close()
 
 
+@pytest.mark.parametrize("rotations", [1, 2])
+def test_rotated_chat_can_open_every_file_left_only_in_its_view(tmp_path, rotations):
+    from tests.harness import engine_context
+
+    with engine_context(tmp_path, window=60000, session_id="cron_S", conversation_id="thread",
+                        doctor_clean_apply_enabled=True, embeddings_enabled=False) as e:
+        view = [payload(e, f"fruit{i}", "cron_S") for i in range(32)]
+        e._store.append("cron_S", dict(role="user", content="old question"))
+        for successor in ("S2", "S3")[:rotations]:
+            e.on_session_start(successor, platform="cli", conversation_id="thread", context_length=60000,
+                               boundary_reason="compression", old_session_id=e.current_session_id)
+        e._store.append(successor, dict(role="user", content="continue"))
+        e._compiled_ignore_session_patterns = compile_session_patterns(["cron_S"])
+
+        def opened():
+            return sum(f"fruit{i}" in json.loads(e.handle_tool_call(
+                "lcm_expand", {"externalized_ref": path.name})).get("content", "") for i, (path, _) in enumerate(view))
+
+        assert opened() == 32
+        answer = command._doctor_clean_apply_text(e)
+        backup(answer)
+        assert e._store.get_session_count("cron_S") == 0
+        assert opened() == 32
+        assert "Kept 32 shared files" in answer
+
+
+def test_reference_queries_do_not_grow_with_the_number_of_files(tmp_path, monkeypatch):
+    connect = command.sqlite3.connect
+
+    def queries(count):
+        e = make_engine(tmp_path / str(count))
+        try:
+            e._store.append("gone", dict(role="user", content="old question"))
+            e._store.append("kept", dict(role="user", content="still here"))
+            for i in range(count):
+                payload(e, f"fruit{i}")
+            statements = []
+
+            def traced(*args, **kwargs):
+                conn = connect(*args, **kwargs)
+                conn.set_trace_callback(statements.append)
+                return conn
+
+            e._store.connection.set_trace_callback(statements.append)
+            with monkeypatch.context() as patch:
+                patch.setattr(command.sqlite3, "connect", traced)
+                answer = command._doctor_clean_apply_text(e)
+            assert f"Moved {count} files" in answer, answer
+            return sum(sql.lstrip().startswith("SELECT") for sql in statements)
+        finally:
+            e._dag.close()
+            e._store.close()
+
+    assert queries(1) == queries(100)
+
+
+def test_reference_appended_after_the_scan_keeps_the_file(engine, monkeypatch):
+    path, stub = payload(engine, "latefruit")
+    engine._store.append("gone", dict(role="user", content="old question"))
+    scan = command._still_named
+
+    def append_after_read(conn, *args):
+        scan(conn, *args)
+        if conn is not engine._store.connection:
+            engine._store.append("kept", dict(role="user", content=stub))
+
+    monkeypatch.setattr(command, "_still_named", append_after_read)
+    answer = command._doctor_clean_apply_text(engine)
+    assert "Kept 1 shared files" in answer and path.exists()
+
+
 @pytest.mark.parametrize("call_id", ["ordinary", 'a"b', "c\\d"])
 def test_branch_keeps_file_named_after_a_session_in_tool_arguments(engine, call_id):
     parent = "20261229_101500_ab12cd"
@@ -479,6 +550,10 @@ def test_clean_removes_private_names_and_keeps_shared_rollback_marks(engine):
     c.executemany("INSERT INTO lineage_marks(lineage,max_store_id) VALUES(?,9)",
                   [("provisional:" + sid,), ("0123456789abcdef:gone",)])
     c.execute("INSERT INTO ledger_meta VALUES('session_lineage:kept','0123456789abcdef:gone')")
+    c.executemany("INSERT INTO ledger_meta VALUES(?, '9')",
+                  [("emission_recovered:" + tag + ":" + sid,) for tag in ("provisional", "0123456789abcdef")])
+    other = "emission_recovered:0123456789abcdef:prefix:gone"
+    c.execute("INSERT INTO ledger_meta VALUES(?, '9')", (other,))
     keep = [("compaction_telemetry:active", "{}"), ("retained_user_anchor:prefix:gone", "{}"),
             ("rotation_predecessor_session:kept", '"gone"'), ("rotation_predecessor_session:gone", '"older"')]
     c.executemany("INSERT INTO metadata VALUES(?,?)", keep + [
@@ -486,6 +561,7 @@ def test_clean_removes_private_names_and_keeps_shared_rollback_marks(engine):
     c.commit()
     backup(command._doctor_clean_apply_text(engine))
     assert set(keep) <= set(c.execute("SELECT key,value FROM metadata"))
+    assert c.execute("SELECT value FROM ledger_meta WHERE key=?", (other,)).fetchone() == ("9",)
     assert c.execute("SELECT lineage FROM lineage_marks").fetchall() == [("0123456789abcdef:gone",)]
     assert not {p: hits for p, hits in remaining(Path(s.db_path).parent, [sid, conv]).items()
                 if p.startswith("lcm.db")}

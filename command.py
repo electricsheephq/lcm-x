@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from contextlib import nullcontext, suppress
+from contextlib import closing, nullcontext, suppress
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from enum import Enum
@@ -1603,24 +1603,20 @@ def _clean_files(engine, scan):
                               "They stay in place because another database may use them.")
 
 
-def _still_named(store, name):
+def _file_forms(name):
     # A call id may contain quotes or backslashes. Arguments are JSON inside the tool_calls JSON.
     forms = {name}
     for _ in range(2):
         forms |= {json.dumps(n, ensure_ascii=a)[1:-1] for n in forms for a in (False, True)}
-    conn = store.connection
-    for table, fields in (("messages", ("content", "tool_calls")), ("summary_nodes", ("summary", "expand_hint")),
-                          ("lcm_rollups", ("summary",))):
-        if get_existing_table_names(conn, [table]):
-            where = " OR ".join(f"instr({field},:name)" for field in fields)
-            if any(conn.execute(f"SELECT 1 FROM {table} WHERE {where} LIMIT 1", {"name": n}).fetchone() for n in forms):
-                return True
-    for path in prep_file.folder(store.db_path).glob("*.json"):
-        if prep_file._OUR_NAMES.fullmatch(path.name):
-            text = path.read_text(encoding="utf-8", errors="surrogatepass")
-            if any(n in text for n in forms):
-                return True
-    return False
+    return forms
+
+
+def _still_named(conn, table, fields, scan, after=0):
+    where = " OR ".join(f"instr({field},'.json')" for field in fields)
+    for row in conn.execute(f"SELECT {','.join(fields)} FROM {table} WHERE rowid>? AND ({where})", (after,)):
+        for text in row:
+            if text:
+                scan(text)
 
 
 def _finish_clean(engine, directory, backup, files):
@@ -1628,16 +1624,48 @@ def _finish_clean(engine, directory, backup, files):
     store, folder = engine._store, Path(str(backup) + ".files")
     moved = kept = 0
     failed = {}
+    # The generated suffix survives JSON quoting. Check the full name only for a matching suffix.
+    by_suffix = {}
+    if isinstance(files, dict):
+        for name in files:
+            by_suffix.setdefault(name.rsplit("_", 1)[-1], []).append((name, tuple(_file_forms(name))))
+    found = set()
+
+    def scan(text):
+        for match in re.finditer(r"_([0-9a-f]+\.json)", text):
+            for name, forms in by_suffix.get(match[1], ()):
+                if text.endswith(forms, 0, match.end()):
+                    found.add(name)
+
+    if by_suffix:
+        # A separate reader leaves ingest free to append. Catch up after BEGIN IMMEDIATE.
+        with closing(sqlite3.connect(Path(store.db_path).resolve().as_uri() + "?mode=ro", uri=True)) as reader:
+            reader.execute("BEGIN")
+            high = reader.execute("SELECT coalesce(max(store_id),0) FROM messages").fetchone()[0]
+            _still_named(reader, "messages", ("content", "tool_calls"), scan)
     with store.atomic(immediate=True):
+        conn = store.connection
         if not folder.is_dir() or not isinstance(files, dict):
-            store.connection.execute("DELETE FROM metadata WHERE key='clean_files_pending'")
+            conn.execute("DELETE FROM metadata WHERE key='clean_files_pending'")
             return f"Backup folder {folder} or ownership details missing. Dropped pending moves. Files left in place."
+        if by_suffix:
+            _still_named(conn, "messages", ("content", "tool_calls"), scan, high)
+            # Repairs and dated summaries can change existing rows, as can prepared files.
+            _still_named(conn, "summary_nodes", ("summary", "expand_hint"), scan)
+            if get_existing_table_names(conn, ["lcm_rollups"]):
+                _still_named(conn, "lcm_rollups", ("summary",), scan)
+            for path in prep_file.folder(store.db_path).glob("*.json"):
+                if prep_file._OUR_NAMES.fullmatch(path.name):
+                    scan(path.read_text(encoding="utf-8", errors="surrogatepass"))
+            # _clean_names left only the links needed by surviving chats, including on retry.
+            parents = {row[0] for row in conn.execute("SELECT json_extract(value,'$') FROM metadata "
+                       "WHERE key GLOB 'rotation_predecessor_session:*' AND json_valid(value)")}
         for name, owner in files.items():
             path = directory / name
             current = _file_owner(path) if path.name == name else None
             if not current or hashlib.sha256(current.encode()).hexdigest() != owner:
                 continue
-            if _still_named(store, name):
+            if current in parents or name in found:
                 kept += 1
                 continue
             try:
@@ -1650,8 +1678,9 @@ def _finish_clean(engine, directory, backup, files):
                                      (json.dumps([backup.name, failed]),))
         else:
             store.connection.execute("DELETE FROM metadata WHERE key='clean_files_pending'")
-    store.connection.execute("VACUUM")
-    session_purges_committed(store.connection, doctor=True)
+    with store._write_lock:
+        conn.execute("VACUUM")
+        session_purges_committed(conn, doctor=True)
     return (f"Moved {moved} files to {folder}. Kept {kept} shared files. "
             f"{len(failed)} could not be moved and stayed in place.")
 
@@ -1690,6 +1719,8 @@ def _clean_names(conn, sessions, conversations):
         # A rotated session can still need the root's high-water mark to distinguish rollback from replay.
         for prefix in ("session_lineage:", "adopted_from:provisional:", "emission_recovered:provisional:"):
             conn.execute(f"DELETE FROM ledger_meta WHERE key IN (SELECT ? || session_id FROM ({sessions}))", (prefix,))
+        conn.execute(f"""DELETE FROM ledger_meta WHERE key GLOB 'emission_recovered:????????????????:*'
+            AND substr(key,20,16) NOT GLOB '*[^0-9a-f]*' AND substr(key,37) IN ({sessions})""")
         conn.execute(f"""DELETE FROM lineage_marks WHERE (substr(lineage,1,12)='provisional:'
             OR (substr(lineage,17,1)=':' AND substr(lineage,1,16) NOT GLOB '*[^0-9a-f]*'))
             AND substr(lineage,instr(lineage,':')+1) IN ({sessions})
@@ -1826,8 +1857,7 @@ def _doctor_clean_apply_text(engine) -> str:
         pending = conn.execute("SELECT value FROM metadata WHERE key='clean_files_pending'").fetchone()
         if pending:
             name, names = json.loads(pending[0])
-            with store._write_lock:
-                resumed = _finish_clean(engine, directory, engine.backup_dir() / Path(name).name, names)
+            resumed = _finish_clean(engine, directory, engine.backup_dir() / Path(name).name, names)
             if conn.execute("SELECT 1 FROM metadata WHERE key='clean_files_pending'").fetchone():
                 return "LCM doctor clean apply\nstatus: error\n" + resumed
             directory, files, report = _clean_files(engine, scan)
@@ -1862,8 +1892,7 @@ def _doctor_clean_apply_text(engine) -> str:
         ])
 
     try:
-        with store._write_lock:
-            result = _finish_clean(engine, directory, backup["backup_path"], backup["files"])
+        result = _finish_clean(engine, directory, backup["backup_path"], backup["files"])
     except (sqlite3.Error, OSError) as exc:
         return f"Cleanup committed. Run clean apply again to finish. Backup: {backup['backup_path']}. {exc}"
     return "\n".join([
