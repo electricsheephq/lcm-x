@@ -4750,7 +4750,10 @@ class CompactionMixin:
                 if not owed:
                     above = state.estimated_active_tokens + state.depth_load_addend >= self.threshold_tokens
                     ceiling = self._survival_fit_budget(state.host_messages, state.observed_prompt_tokens)
-                    estimate = self._survival_measure(state.working_messages) + self._summary_frontier_tokens()
+                    rows = state.working_messages
+                    estimate = self._survival_measure(rows) + self._rendered_summary_frontier_tokens()
+                    if not self.compression_count and rows and rows[0].get("role") == "system":
+                        estimate += count_message_tokens({"content": self._append_lcm_note_to_content("")})
                     if ceiling is not None and estimate > ceiling:
                         # No trial can save the next call above the trigger. Below it, check the
                         # assembled list before spending time on a leaf the user may not need.

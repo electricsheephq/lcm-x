@@ -237,6 +237,9 @@ def test_two_overtaken_pieces_pause_only_this_chat_until_a_longer_pause(engine, 
     _turn_end(engine, view)
     assert not provider.calls
     now[0] += 45
+    with _isolated._condition:  # Wake the timer without starting another turn.
+        _isolated._condition.notify_all()
+    assert _isolated.wait_idle(10) and provider.calls
     engine.note_turn_started()
     _turn_end(engine, view)
     assert provider.calls and _isolated.has_cached_leaf(*key, None)

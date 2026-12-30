@@ -280,7 +280,7 @@ def pytest_sessionstart(session):
 
 @pytest.fixture(autouse=True)
 def _isolate_product_environment(monkeypatch, request, tmp_path_factory):
-    for key in product_env_keys(plugin_dir):
+    for key in product_env_keys(plugin_dir).union(k for k in os.environ if k.endswith("_BASE_URL")):
         monkeypatch.delenv(key, raising=False)
     # A unique, not-yet-created home per test; requesting tmp_path here would create ~7,600 directories.
     test_id = hashlib.sha1(request.node.nodeid.encode()).hexdigest()[:16]

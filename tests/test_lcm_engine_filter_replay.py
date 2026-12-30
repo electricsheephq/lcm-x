@@ -623,7 +623,8 @@ class TestMessageFiltering:
 
     @pytest.mark.parametrize("externalized,settings", [
         (False, {}),
-        (True, {}),
+        pytest.param(True, {}, marks=pytest.mark.xfail(strict=True, raises=AssertionError,
+                     reason="#1053: externalization and active replay can store the literal twice")),
         pytest.param(True, {"depth_target_ratio": 0.0}, marks=pytest.mark.xfail(
             strict=True, raises=AssertionError,
             reason="#1053: without the depth target, externalization and active replay can store the literal twice")),

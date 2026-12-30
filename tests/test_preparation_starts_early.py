@@ -476,7 +476,7 @@ def test_the_chat_that_runs_into_the_quota_goes_on_too(sweep, provider, later, k
 
 def test_an_early_chat_does_not_give_way_to_a_job_that_waits_for_calls():
     prep = leaf_prep._LeafPrep()
-    early = SimpleNamespace(key=("db", "early"), early=True, interrupted=False)
+    early = SimpleNamespace(key=("db", "early"), early=True, interrupted=False, dropped=False)
     near = SimpleNamespace(early=False, again_at=0.0)
     prep._jobs["near"] = near
     assert prep._gives_way(early)

@@ -584,6 +584,9 @@ class _LeafPrep:
         with self._condition:
             return self._generations.get(db_path, 0)
 
+    def _pause_seconds(self, key: tuple) -> float:
+        return min(600.0, max(1.0, self._idle_gaps[key] * 1.5))
+
     def turn_started(self, key: tuple) -> None:
         # Measure before the turn: time spent waiting for foreground calls cannot help preparation.
         with self._condition:
@@ -591,7 +594,7 @@ class _LeafPrep:
                 return
             gap = time.monotonic() - self._turn_ends[key]
             if self._overtaken.get(key, 0) >= _BRAKE_AFTER_PASSES:
-                if gap < min(600.0, max(1.0, self._idle_gaps[key] * 1.5)):
+                if gap < self._pause_seconds(key):
                     return
                 self._overtaken.pop(key)
             self._idle_gaps[key] = gap
@@ -1193,8 +1196,14 @@ class _LeafPrep:
         """To a turn in any chat, and an early job to a chat near its trigger."""
         with self._condition:
             # Looking up the chain in this job can itself discover the second late piece.
-            if job.dropped or self._overtaken.get(job.key, 0) >= _BRAKE_AFTER_PASSES:
+            if job.dropped:
                 return True
+            if self._overtaken.get(job.key, 0) >= _BRAKE_AFTER_PASSES:
+                until = self._turn_ends[job.key] + self._pause_seconds(job.key)
+                if time.monotonic() < until:
+                    job.again_at = until  # The chat may stay quiet past the pause.
+                    return True
+                self._overtaken.pop(job.key)
             if self._foreground_active() or job.early and any(not other.early for other in self._jobs_due()):
                 job.interrupted = True  # only the dispatcher takes it back, so the merges don't begin after interrupted leaves
             return job.interrupted

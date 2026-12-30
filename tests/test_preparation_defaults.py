@@ -43,6 +43,7 @@ def test_summary_route_defaults(tmp_path, monkeypatch, main, aux, settings, leaf
 
 @pytest.mark.parametrize("endpoint", [
     "http://localhost:8000", "127.1.2.3", "http://[::1]:11434", "https://[::ffff:10.1.2.3]",
+    "127.1", "0177.0.0.1", "2130706433", "0x7f000001", "0x7f.1",
     "10.0.0.1", "172.16.0.1", "172.31.255.254", "192.168.10.1", "[fc00::1]", "[fd12::2]",
     "169.254.1.2", "http://[fe80::a%25en0]", "https://Office.LOCAL.:9000/v1", "worker:8080",
     "host.docker.internal", "host.containers.internal", "host.lima.internal", "gpu.internal",

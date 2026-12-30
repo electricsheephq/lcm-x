@@ -897,6 +897,8 @@ def _address_hold(address: str) -> str:
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
+        if all(re.fullmatch(r"0x[0-9a-f]+|[0-9]+", part) for part in host.split(".")):
+            return _LOCAL_ROUTE  # Numeric aliases such as 127.1 can reach loopback without DNS.
         private = (".local", ".localhost", ".internal", ".lan", ".home.arpa", ".ts.net")
         return _LOCAL_ROUTE if "." not in host or host.endswith(private) else ""
     ip = getattr(ip, "ipv4_mapped", None) or ip
