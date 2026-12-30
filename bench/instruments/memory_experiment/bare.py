@@ -53,7 +53,7 @@ def names():
     from hermes_lcm.store import _OWN_TOOL_NAMES
 
     known = sorted(_OWN_TOOL_NAMES, key=lambda name: (-len(name), name))
-    return re.compile(rf"{START}(?:mcp__\w+?__)?(?:{'|'.join(known)})(?![A-Za-z0-9_])")
+    return re.compile(rf"{START}(?:mcp_[\w-]+?_)?(?:{'|'.join(known)})(?![A-Za-z0-9_])")
 
 
 def _cut(text, rules):

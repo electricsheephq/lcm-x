@@ -870,7 +870,7 @@ def _cloud_rows(mod, state_root, registered, missing, *, expect_365_fixed):
             if default_control_error is not None:
                 raise AssertionError(f"shipped default recall failed: {_safe_detail(default_control_error)}")
             _misconfiguration(mod, Path(tempfile.mkdtemp(prefix="cloud-misconfiguration-", dir=state_root)))
-            batteries.append(("misconfiguration", "PASS", "default recall success plus raise, counter, status, assembly checks passed"))
+            batteries.append(("misconfiguration", "PASS", "lcm_recall raised EmbeddingPrivacyPolicyError"))
         except Exception as exc:
             batteries.append(("misconfiguration", "FAIL", _safe_detail(exc)))
 

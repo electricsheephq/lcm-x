@@ -20,7 +20,10 @@ from .day_sources import day_coverage, day_sources, first_level_day_sources, sco
 from .escalation import (
     SummarySpendGuard, _deterministic_truncate, summarize_with_escalation, summary_route_available,
 )
-from .rollup_periods import UTC_CALENDAR, RollupCalendar, CoverageNode, canonical_frontier, load_source_lineage, store_calendar
+from .rollup_periods import (
+    SET_MOVE, UTC_CALENDAR, WAITS_FINGERPRINT, CoverageNode, RollupCalendar, canonical_frontier,
+    load_source_lineage, store_calendar, stored_day_move,
+)
 from .rollup_store import (
     CATCHUP_FINGERPRINT_GLOB, CATCHUP_FINGERPRINT_PREFIX, RollupBuildToken, RollupStore, read_rollup_retry,
 )
@@ -73,6 +76,7 @@ _PENDING_ROLLUPS_SQL = """
     FROM lcm_rollups
     WHERE scope = ?
       AND status = 'stale'
+      AND source_fingerprint IS NOT 'waits:'
       AND period_kind = 'day'
       AND period_start < ?
       AND (built_at IS NULL OR built_at <= ?)
@@ -85,6 +89,7 @@ _CATCHUP_ROLLUPS_SQL = """
     FROM lcm_rollups
     WHERE scope = ?
       AND status = 'stale'
+      AND source_fingerprint IS NOT 'waits:'
       AND {period_filter}
       AND period_start < ?
       AND built_at > ?
@@ -102,6 +107,7 @@ _PENDING_AGGREGATES_SQL = """
     FROM lcm_rollups
     WHERE scope = ?
       AND status = 'stale'
+      AND source_fingerprint IS NOT 'waits:'
       AND period_kind IN ('week', 'month')
       AND period_start < ?
       AND (built_at IS NULL OR built_at <= ?)
@@ -1332,7 +1338,14 @@ def _build_first_aggregate(store, dag, config, token, kind, start, end, scope,
     (source_ids, fingerprint, text), blocked, missing, building = snapshot
     if blocked:
         now = datetime.now(timezone.utc)
-        store.seed_missing([target for target in missing if _period_end(*target[:2], store.calendar) <= now])
+        # After a store's move to its own days the older ones wait for a question, or one week would bring them all.
+        moved = (stored_day_move(store.connection) or "").removesuffix(SET_MOVE)
+        cutoff = store.calendar.day(datetime.fromisoformat(moved)) if moved else None
+        store.seed_missing([
+            target for target in missing
+            if (cutoff is None or _period_window(*target[:2])[1] >= cutoff)
+            and _period_end(*target[:2], store.calendar) <= now
+        ])
         store.defer_incomplete(token, "incomplete: " + ", ".join(blocked), wait_for_change=not building)
         return None
     if not text:
@@ -1600,10 +1613,13 @@ def _rollup_route_available(config: LCMConfig, circuit_breaker: object | None) -
     )
 
 
-def _seed_closed_periods(connection, store, scope, seed, now, within_budget, *, day_candidate=None, wrong=None) -> None:
+def _seed_closed_periods(connection, store, scope, seed, now, within_budget, *, day_candidate=None, wrong=None,
+                         remaining=None) -> None:
     targets = []
-    for kind, period_start in sorted(seed, key=lambda period: period[1], reverse=True):
+    ordered, left = sorted(seed, key=lambda period: period[1], reverse=True), []
+    for index, (kind, period_start) in enumerate(ordered):
         if not within_budget():
+            left = ordered[index:]
             break
         try:
             start, last = _period_window(kind, period_start)
@@ -1614,7 +1630,9 @@ def _seed_closed_periods(connection, store, scope, seed, now, within_budget, *, 
         if end > now:
             continue
         if (row := store.get_rollup(kind, start_key, scope)) is not None:
-            if wrong is not None and kind == "day" and row["status"] == "ready" and wrong(row):
+            if row["source_fingerprint"] == WAITS_FINGERPRINT:
+                store.end_wait(kind, start_key, scope)
+            elif wrong is not None and kind == "day" and row["status"] == "ready" and wrong(row):
                 store.mark_stale_for_day(start, scope)
             continue
         start_ts = datetime.combine(start, datetime.min.time(), tzinfo=store.calendar.zone).timestamp()
@@ -1625,6 +1643,8 @@ def _seed_closed_periods(connection, store, scope, seed, now, within_budget, *, 
         if has_content:
             targets.append((kind, start_key, scope))
     store.seed_missing(targets)
+    if remaining is not None:
+        remaining[:] = left  # Only now: a write that fails before leaves every day for the next pass.
 
 
 def _day_due(connection, config, scope, day, end, now, calendar) -> bool:
@@ -1648,7 +1668,7 @@ def _first_candidates(dag, config, scope, now, cap, window, within_budget, build
                 rows = dag.connection.execute(
                     """SELECT period_start, error, COALESCE(built_at, '') FROM lcm_rollups
                        WHERE scope=? AND period_kind=? AND period_start>=? AND period_start<?
-                         AND status IN ('stale', 'failed')
+                         AND status IN ('stale', 'failed') AND source_fingerprint IS NOT 'waits:'
                          AND (COALESCE(error, '') NOT LIKE 'rollup-wait ' || generation || ' %'
                               OR (COALESCE(built_at, '') <= ? AND COALESCE(error, '') NOT LIKE
                                   'rollup-wait ' || generation || ' ' || ? || char(10) || '%'))
@@ -1702,6 +1722,7 @@ def run_rollup_maintenance(
     scope: str,
     *,
     seed: Sequence[tuple[str, str]] = (),
+    seed_remaining: list[tuple[str, str]] | None = None,
     after_compaction: bool = False,
     continuation: bool = False,
     circuit_breaker: object | None = None,
@@ -1743,7 +1764,8 @@ def run_rollup_maintenance(
             # In a store with a zone note, closed rows never built (since a change of zone) ask
             # for follow-up passes, also outside compaction.
             return noted and connection.execute(
-                "SELECT 1 FROM lcm_rollups WHERE scope = ? AND status = 'stale' AND built_at IS NULL AND CASE "
+                "SELECT 1 FROM lcm_rollups WHERE scope = ? AND status = 'stale' AND built_at IS NULL "
+                "AND source_fingerprint IS NOT 'waits:' AND CASE "
                 "period_kind WHEN 'day' THEN period_start WHEN 'week' THEN date(period_start, '+6 days') "
                 "ELSE date(period_start, '+1 month', '-1 day') END < ? LIMIT 1", (scope, today),
             ).fetchone() is not None
@@ -1769,19 +1791,23 @@ def run_rollup_maintenance(
         def time_budget_reached() -> bool:
             if within_budget():
                 return False
-            if made_progress or not continuation:
+            if made_progress or not continuation or seed and not seed_remaining:
                 request_follow_up()
             return True
 
+        if seed_remaining is not None:
+            seed_remaining.extend(seed)  # Before the store is opened: another process can hold it.
         store = RollupStore(dag.db_path, moves_zone=not continuation or bool(seed))
         # The one place a pass turns the configuration into its calendar.
         calendar = store.calendar = store_calendar(store.connection, config)
         config = store.resolve_first_level(config)
         noted = store.reconcile_calendar()
         if store.zone_lost:
+            if seed_remaining is not None:
+                seed_remaining.clear()  # The texts belong to another zone for up to a day: no use in trying again now.
             return 0
-        # A change of zone that used up the budget leaves a follow-up to build.
-        rebuilding = store.zone_moved
+        # A move or a dated request in a moved store can be a finished chat's only pass.
+        rebuilding = store.zone_moved or bool(seed and noted and stored_day_move(store.connection))
         if time_budget_reached():
             return 0
         store.drain_invalidations(event_limit=256, day_budget=256)
@@ -1805,7 +1831,7 @@ def run_rollup_maintenance(
                     return True
             options["day_candidate"] = day_candidate
         # A day that ``lcm_recent`` was asked for is written anew if its text holds another day's words.
-        _seed_closed_periods(connection, store, scope, seed, now, within_budget, **options, wrong=(
+        _seed_closed_periods(connection, store, scope, seed, now, within_budget, **options, remaining=seed_remaining, wrong=(
             lambda row: day_text_messages(connection, config, scope, row["period_start"], row["rollup_id"],
                                           row["source_fingerprint"], calendar) is None) if first else None)
         if one_slot():

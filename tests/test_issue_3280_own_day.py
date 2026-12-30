@@ -1,4 +1,4 @@
-"""#3280: a new store counts in the days Hermes tells the agent; a store that exists already stays as it is.
+"""#3280: a new store counts in the days Hermes tells the agent. test_issue_3280_existing_stores.py has the others.
 
 ``host_zone`` is the real one here (conftest.py pins it elsewhere). Hermes is a stand-in ``hermes_time``; "another
 process" is another set of opened stores, which is all a process remembers about them.
@@ -210,7 +210,7 @@ def test_the_zone_is_noted_before_the_tables(host, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("why", ["messages", "tables", "switch on", "switch off", "rollups off"])
-def test_every_other_store_gets_no_zone(host, opened, tmp_path, why):
+def test_only_a_setting_keeps_a_store_without_a_zone(host, opened, tmp_path, why):
     host.process(hermes=BKK, machine=BKK)
     path, settings = tmp_path / "home" / "lcm.db", {}
     if why == "messages":  # An older release with rollups off leaves messages and no rollup tables.
@@ -224,13 +224,11 @@ def test_every_other_store_gets_no_zone(host, opened, tmp_path, why):
         settings = {"local_days": why == "switch on", "summary_time_zone": TYO}
     host.process(hermes=BKK, machine=BKK)
     engine = opened(path, **settings)
+    if why in ("messages", "tables"):
+        assert _metadata(path)[NOTE] == engine.tool_calendar().noted == BKK
+        return
     assert NOTE not in _metadata(path)
     assert engine.tool_calendar() == (RollupCalendar(TYO, True) if why == "switch on" else UTC_CALENDAR)
-    # Later starts do not make it a new store either.
-    host.process(hermes=BKK, machine=BKK)
-    opened(path)
-    if why in ("messages", "tables"):
-        assert NOTE not in _metadata(path)
 
 
 @pytest.mark.parametrize(("then", "expected"), [
@@ -281,12 +279,12 @@ def test_an_engine_in_memory_opens_and_counts_in_utc(host):
         engine.shutdown()
 
 
-def test_a_store_that_exists_already_never_asks_hermes(host, opened, tmp_path):
+def test_a_store_whose_way_of_building_is_set_never_asks_hermes(host, opened, tmp_path):
     path = tmp_path / "home" / "lcm.db"
     path.parent.mkdir()
     RollupStore(path).close()
     host.process(hermes=BKK, machine=BKK)
-    engine = opened(path, use=False)
+    engine = opened(path, use=False, rollup_from_first_level=False)
     before = json.dumps(engine.get_tool_schemas())
     engine._ensure_storage()
     assert json.dumps(engine.get_tool_schemas()) == before == json.dumps(
@@ -480,8 +478,7 @@ def test_the_descriptions_know_the_zone_before_the_store_is_open(host, opened, t
 
 
 @pytest.mark.parametrize("then", ["empty", "a message", "rollups on"])
-def test_an_empty_store_is_described_as_it_will_count_once_it_is_open(host, opened, tmp_path, then):
-    """Made with rollups off and never used. It counts as new when it is opened with rollups on, so its text says so."""
+def test_a_store_made_without_rollups_is_described_as_it_will_count_once_it_is_open(host, opened, tmp_path, then):
     path = tmp_path / "home" / "lcm.db"
     maker = opened(path, temporal_rollups_enabled=False)
     if then == "a message":
@@ -493,7 +490,7 @@ def test_an_empty_store_is_described_as_it_will_count_once_it_is_open(host, open
     engine = opened(path, use=False)
     before = engine.tool_calendar()
     engine._ensure_storage()
-    assert before == engine.tool_calendar() and before.noted == (BKK if then == "empty" else "")
+    assert before == engine.tool_calendar() and before.noted == BKK
 
 
 def test_a_look_that_fails_gives_the_old_text(host, opened, tmp_path):
@@ -763,19 +760,19 @@ def test_weeks_that_always_fail_cost_no_more_in_a_store_with_its_own_zone(host, 
     ({"hermes": "UTC"}, {"hermes": "UTC"}, "days: UTC (from Hermes' `timezone`)"),
     ({"machine": ""}, {"machine": ""}, "note: Days are UTC days. To use your own: set `timezone` in Hermes' config.yaml "
      "(for example Asia/Bangkok) and restart Hermes"),
-    (None, {"hermes": BKK}, "note: Days are UTC days. To use your own: set LCM_LOCAL_DAYS=true and LCM_SUMMARY_TIME_ZONE "
+    ("chosen", {"hermes": BKK}, "note: Days are UTC days. To use your own: set LCM_LOCAL_DAYS=true and LCM_SUMMARY_TIME_ZONE "
      "(for example Asia/Bangkok) in the profile's .env and restart Hermes"),
 ])
 def test_the_operator_sees_the_zone_and_its_source(host, opened, tmp_path, made, now, line):
     path = tmp_path / "home" / "lcm.db"
-    if made is None:
+    if made == "chosen":
         path.parent.mkdir()
         RollupStore(path).close()
     else:
         host.process(**made)
         opened(path)
     host.process(**now)
-    engine = opened(path)
+    engine = opened(path, **({"rollup_from_first_level": False} if made == "chosen" else {}))
     engine._session_id = "s"
     lines = _rollups_status_text(engine).splitlines()
     assert [text for text in lines if text.startswith("days: ") or "Days are UTC" in text] == [line]

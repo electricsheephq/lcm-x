@@ -26,8 +26,10 @@ from .db_bootstrap import (
     verify_temporal_rollup_schema,
 )
 from .message_content import canonical_text
-from .rollup_periods import FIRST_LEVEL_STORE_KEY, ROLLUP_ZONE_KEY, UTC_CALENDAR, RollupCalendar, \
-    note_day_zone, resolve_first_level, stored_day_zone, stored_rollup_zone
+from .rollup_periods import (
+    DAY_MOVE_KEY, FIRST_LEVEL_STORE_KEY, ROLLUP_ZONE_KEY, SET_MOVE, UTC_CALENDAR, WAITS_FINGERPRINT,
+    RollupCalendar, note_day_zone, resolve_first_level, stored_day_move, stored_day_zone, stored_rollup_zone,
+)
 from .sqlite_session import ConnectionPolicy, open_connection
 from .sqlite_util import _is_sqlite_locked_error, _sqlite_savepoint
 from .store import register_session_purge
@@ -43,6 +45,13 @@ logger = logging.getLogger(__name__)
 _BUILD_LEASE_SECONDS = 1500
 # Store the one post-compaction retry alongside the opaque source digest.
 CATCHUP_FINGERPRINT_PREFIX = "catchup:"
+# A store that moves to its own days by itself does so once in this time: an older version beside it knows
+# no such days and moves it back, and both would throw away each other's texts for ever.
+DAY_MOVE_PAUSE = timedelta(hours=24)
+_DAY_MOVE_OUTBOX_KEY = "local_day_move_outbox"
+# So many days, weeks and months such a move writes anew by itself, in the whole store.
+_DAY_MOVE_PERIODS = 45
+_waits_logged: set[tuple[Path, str]] = set()
 CATCHUP_FINGERPRINT_GLOB = CATCHUP_FINGERPRINT_PREFIX + "*"
 
 
@@ -184,25 +193,57 @@ class RollupStore:
 
     def _calendar_settled(self, noted: str | None) -> bool:
         # No note means UTC days. A store gets a note only once local days are on.
-        return (noted or "UTC") == self.calendar.name and (noted is not None or not self.calendar.enabled)
+        return ((noted or "UTC") == self.calendar.name and (noted is not None or not self.calendar.enabled)
+                and not self._move_is_due())
+
+    def _move_is_due(self) -> bool:
+        """A store that had the person's days by the setting moves, too: its texts have the older form."""
+        return self.calendar.noted and stored_day_move(self._conn) == ""
+
+    def _move_waits(self, *, repair_clock: bool = False) -> bool:
+        note = (stored_day_move(self._conn) or "") if self.calendar.noted else ""
+        moved = note.removesuffix(SET_MOVE)
+        if not moved:
+            return False
+        now, since = datetime.now(timezone.utc), datetime.fromisoformat(moved)
+        if since > now:
+            if not repair_clock:
+                return False  # Recheck and anchor the wait under the writer lock.
+            moved = now.isoformat()
+            suffix = SET_MOVE if note.endswith(SET_MOVE) else ""
+            self._conn.execute("UPDATE metadata SET value=? WHERE key=?", (moved + suffix, DAY_MOVE_KEY))
+            since = now
+        if now - since >= DAY_MOVE_PAUSE:
+            return False
+        if (self.db_path, moved) not in _waits_logged:
+            _waits_logged.add((self.db_path, moved))
+            logger.warning("LCM day texts stay in days of another zone for up to 24 hours after their last move (%s): an older "
+                           "LCM-X or another setting uses this store, too. Restart every Hermes process of this profile.", moved)
+        return True
 
     def reconcile_calendar(self) -> bool:
         """Move the store's rollups to this calendar; report whether the store has a zone note."""
         noted = stored_rollup_zone(self._conn)
         self.noted = noted is not None
-        if self._calendar_settled(noted) or not self.moves_zone:
+        if self._calendar_settled(noted) or not self.moves_zone or self._move_waits():
             self.zone_lost |= not self._calendar_settled(noted)
             return noted is not None
         with self._write_transaction():
             self._conn.execute("BEGIN IMMEDIATE")
             noted = stored_rollup_zone(self._conn)
-            if self._calendar_settled(noted) or self._own_zone_differs():
+            if self._calendar_settled(noted) or self._own_zone_differs() or self._move_waits(repair_clock=True):
                 self.zone_lost |= not self._calendar_settled(noted)
                 return noted is not None
             old = noted or "UTC"
-            if old != self.calendar.name:
-                self._reset_calendar_rows(RollupCalendar(old))
+            if old != self.calendar.name or self._move_is_due():
+                moves = stored_day_move(self._conn) is not None
+                self._reset_calendar_rows(RollupCalendar(old), park=moves)
                 self.zone_moved = True
+                if moves:
+                    self._limit_move()
+                if moves and self.calendar.noted:
+                    self._conn.execute("UPDATE metadata SET value=? || CASE WHEN value LIKE '%set' THEN 'set' ELSE '' END "
+                                       "WHERE key=?", (self._now(), DAY_MOVE_KEY))
             self._conn.execute(
                 "INSERT OR REPLACE INTO metadata(key, value) VALUES (?, ?)",
                 (ROLLUP_ZONE_KEY, self.calendar.name),
@@ -214,7 +255,7 @@ class RollupStore:
             )
         return True
 
-    def _reset_calendar_rows(self, previous: RollupCalendar) -> None:
+    def _reset_calendar_rows(self, previous: RollupCalendar, *, park: bool = False) -> None:
         conn = self._conn
         stamped = all(
             any(row[1] == "access_scope" for row in conn.execute(f"PRAGMA table_info({table})"))
@@ -236,8 +277,8 @@ class RollupStore:
         # generation and the cleared lease stop a build under way from publishing.
         conn.execute("""
             UPDATE lcm_rollups SET status='stale', generation=generation+1, lease_expires_at=NULL,
-                lease_nonce='', source_fingerprint=NULL, error=NULL, failed_at=NULL, built_at=NULL
-        """)
+                lease_nonce='', source_fingerprint=?, error=NULL, failed_at=NULL, built_at=NULL
+        """, (WAITS_FINGERPRINT if park else None,))
         # A half-drained invalidation resumes at a date of the old zone; start it again.
         conn.execute("UPDATE lcm_rollup_invalidations SET next_day=NULL WHERE next_day IS NOT NULL")
         try:
@@ -245,8 +286,9 @@ class RollupStore:
         except (KeyError, ValueError):
             previous = None  # A zone this machine does not know: seed the old date and two on either side.
         owners = ", access_scope" if stamped else ""
-        insert = ("INSERT OR IGNORE INTO lcm_rollups(period_kind, period_start, scope, status"
-                  f"{owners}) VALUES (?, ?, ?, 'stale'{', ?' if stamped else ''})")
+        insert = ("INSERT OR IGNORE INTO lcm_rollups(period_kind, period_start, scope, status, source_fingerprint"
+                  f"{owners}) VALUES (?, ?, ?, 'stale', ?{', ?' if stamped else ''})")
+        fingerprint = WAITS_FINGERPRINT if park else None
         # Content on an old day can fall on other dates in the new zone, and
         # so in other weeks and months. Seed every new day the old window touches.
         for key, scope, *owner in conn.execute(
@@ -264,10 +306,58 @@ class RollupStore:
             while current <= last:
                 if self.calendar.has_day(current):
                     conn.executemany(insert, (
-                        (kind, period_start, scope, *owner)
+                        (kind, period_start, scope, fingerprint, *owner)
                         for kind, period_start in zip(("day", "week", "month"), self._period_starts_for_day(current))
                     ))
                 current += timedelta(days=1)
+
+    def _limit_move(self) -> None:
+        """Queue at most 45 periods across the store, counting each day's parents."""
+        conn, keep, queued = self._conn, set(), set()
+        # A day that so far stands only in the queue of changes has no row yet. In a chat with day texts it counts, too;
+        # a finished chat that never had any gets none here, so it must not take the place of others.
+        for scope, first, last in conn.execute(
+            "SELECT scope, MIN(covered_start, covered_end), MAX(covered_start, covered_end) FROM lcm_rollup_invalidations "
+            "WHERE scope IN (SELECT scope FROM lcm_rollups WHERE summary <> '') ORDER BY 3 DESC LIMIT 256",
+        ).fetchall():
+            day, first = self.calendar.day(float(last)), self.calendar.day(float(first))
+            while day >= first and len(queued) < _DAY_MOVE_PERIODS:
+                queued.add((day, scope))
+                day -= timedelta(days=1)
+        conn.executemany(
+            "INSERT OR IGNORE INTO lcm_rollups(period_kind, period_start, scope, status, source_fingerprint) "
+            "VALUES (?, ?, ?, 'stale', ?)", (
+                (kind, start, scope, WAITS_FINGERPRINT) for day, scope in queued
+                for kind, start in zip(("day", "week", "month"), self._period_starts_for_day(day))),
+        )
+        rows = conn.execute("""
+            SELECT period_start, scope FROM lcm_rollups
+            WHERE period_kind='day' ORDER BY period_start DESC, scope
+        """)
+        for day, scope in rows:
+            periods = set(zip(("day", "week", "month"), self._period_starts_for_day(day), (scope,) * 3))
+            if len(keep | periods) <= _DAY_MOVE_PERIODS:
+                keep.update(periods)
+            if len(keep) == _DAY_MOVE_PERIODS:
+                break
+        rows.close()
+        self._release_waiting(sorted(keep))
+        conn.execute(
+            "INSERT OR REPLACE INTO metadata(key, value) "
+            "SELECT ?, COALESCE(MAX(event_id), 0) FROM lcm_rollup_invalidations", (_DAY_MOVE_OUTBOX_KEY,),
+        )
+
+    def _release_waiting(self, targets: Sequence[tuple[str, str, str]]) -> None:
+        self._conn.executemany(
+            "UPDATE lcm_rollups SET source_fingerprint=NULL WHERE period_kind=? AND period_start=? "
+            "AND scope=? AND source_fingerprint=?", ((*target, WAITS_FINGERPRINT) for target in targets),
+        )
+
+    def end_wait(self, kind: str, start: str, scope: str) -> None:
+        """A question requested this period. Its parents can build once their inputs exist."""
+        with self._zone_checked_write() as matches:
+            if matches:
+                self._release_waiting(self._expand_stale_targets([(kind, start, scope)]))
 
     @property
     def connection(self) -> sqlite3.Connection | None:
@@ -965,7 +1055,7 @@ class RollupStore:
             return 0
         # Every drain, from any caller, first moves the store to this calendar.
         # An empty outbox then still takes no writer lock.
-        self.reconcile_calendar()
+        noted = self.reconcile_calendar()
         if not self.has_pending_invalidations():
             return 0
         with self._zone_checked_write() as matches:
@@ -982,8 +1072,15 @@ class RollupStore:
             ).fetchall()
             if not rows:
                 return 0
+            pending = self._conn.execute(
+                "SELECT value FROM metadata WHERE key=?", (_DAY_MOVE_OUTBOX_KEY,),
+            ).fetchone() if noted else None
+            before_move = int(pending[0]) if pending else 0
             processed_days = 0
             for row in rows:
+                # Pending history must share the migration's budget. Coverage published
+                # after it can create new periods through the normal invalidation path.
+                parked = WAITS_FINGERPRINT if row["event_id"] <= before_move else None
                 start = self.calendar.day(float(row["covered_start"]))
                 end = self.calendar.day(float(row["covered_end"]))
                 if end < start:
@@ -1000,19 +1097,22 @@ class RollupStore:
                     self._conn.execute(
                         """
                         INSERT INTO lcm_rollups(
-                            period_kind, period_start, scope, status
+                            period_kind, period_start, scope, status, source_fingerprint
                         ) VALUES
-                            ('day', ?, ?, 'stale'),
-                            ('week', ?, ?, 'stale'),
-                            ('month', ?, ?, 'stale')
+                            ('day', ?, ?, 'stale', ?),
+                            ('week', ?, ?, 'stale', ?),
+                            ('month', ?, ?, 'stale', ?)
                         ON CONFLICT(period_kind, period_start, scope) DO UPDATE SET
                             status='stale', generation=lcm_rollups.generation + 1,
-                            lease_expires_at=NULL, lease_nonce=''
+                            lease_expires_at=NULL, lease_nonce='',
+                            source_fingerprint=CASE WHEN excluded.source_fingerprint IS NULL
+                                AND lcm_rollups.source_fingerprint='waits:'
+                                THEN NULL ELSE lcm_rollups.source_fingerprint END
                         """,
                         (
-                            day_start, str(row["scope"]),
-                            week_start, str(row["scope"]),
-                            month_start, str(row["scope"]),
+                            day_start, str(row["scope"]), parked,
+                            week_start, str(row["scope"]), parked,
+                            month_start, str(row["scope"]), parked,
                         ),
                     )
                     current += timedelta(days=1)
