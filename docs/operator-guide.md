@@ -4,8 +4,6 @@ This page holds the detailed install, activation, configuration, diagnostics,
 and slash-command reference for LCM-X. The README stays focused on first-run
 adoption; this file is the operator reference.
 
-`LCM_NATIVE_RECOVERY`: removed in v0.25.0; ignored if set (`true` logs one WARNING each time the plugin loads)
-
 Removed in v0.36.0 (#1246) and ignored. Each non-default or invalid value logs one warning per process.
 
 - `LCM_EXTRACTION_ENABLED`, `LCM_EXTRACTION_MODEL`, `LCM_EXTRACTION_OUTPUT_PATH`: daily Markdown notes of decisions,
@@ -692,9 +690,6 @@ keep the default and appear in `config_source_warnings` in `lcm_status` JSON, in
 raw value limited to 40 characters, and the value used. Empty or whitespace-only
 values in that loader keep the default without a warning.
 Range warnings (`LCM_CONTEXT_THRESHOLD`, `LCM_SURVIVAL_RESERVE`, `LCM_LEAF_CHUNK_TOKENS`, `LCM_SUMMARY_TIMEOUT_MS`), choice warnings (`LCM_EMBEDDING_PROVIDER`, `LCM_PREANSWER_EVIDENCE_MODE`, `LCM_EMBEDDING_STORAGE_DTYPE`, `LCM_SURVIVAL_FIT_NOTICE`), and dropped-input warnings (`LCM_EMPTY_LIFECYCLE_GC_MAX_AGE_HOURS`, `LCM_RECALL_ARM_WEIGHTS`, `LCM_MODEL_THRESHOLDS`) use the same channel without changing values or consumer fallbacks.
-The cache-friendly condensation and transcript GC keys were removed in
-v0.30.0; they are parsed and ignored, with one logger warning per process when
-each flag is true and no deprecation entry in `config_source_warnings`.
 LCM-X still reads settings removed in v0.36.0 or later and ignores their values.
 It logs each removed setting once per process if its value differs from the shipped default or is invalid.
 
@@ -746,7 +741,6 @@ Useful environment variables:
 | `LCM_LARGE_OUTPUT_ACTIVE_REPLAY_STUB_THRESHOLD_TOKENS` | `10000` | First-sight threshold: a new tool result over this many tokens is stubbed at ingest |
 | `LCM_LARGE_OUTPUT_ACTIVE_REPLAY_STUB_AGED_THRESHOLD_TOKENS` | `2000` | Aged tier: at a compaction, a tool result outside the fresh tail is stubbed from this many tokens (`0` = the first-sight threshold; never above it) |
 | `LCM_DEPTH_TARGET_RATIO` | `0.60` | Whole-prompt target as a share of the model window for automatic threshold sweeps. Defaults to `0` with either preparation switch off. Env only, off at `0`, and active only below the compaction trigger. The default target applies when preparation has helped this chat. While a pass has summarized only messages already out of view, bounded catch-up stays open until a summary covers visible messages (#4026). Otherwise, with the foreground settings at their defaults, an active target enables bounded catch-up: once the pass has stored progress, it may keep admitting summary calls up to about 210 s from `compress()` entry, minus the finalization reserve (at least 20 s); an enabled Hermes idle limit caps that window, and turns catch-up off when it leaves less than the 120 s hard bound; forced, overflow and recovery passes are not lengthened. Known issue with catch-up: a pass can make more leaf calls, so each pass has more chances to meet [#2869](https://github.com/electricsheephq/lcm-x/issues/2869) (see the v0.31.0 release notes). |
-| `LCM_LARGE_OUTPUT_TRANSCRIPT_GC_ENABLED` | `false` | Removed in v0.30.0; parsed and ignored (#1246). Setting it true logs one warning per process; summarized tool rows are no longer rewritten |
 | `LCM_SURVIVAL_FIT` | `true` | When compaction cannot bring the returned list under the model window (a publication failure, a sweep deadline, a lock), drop the oldest whole user turns from live context until it fits; an oversized newest turn gets a bounded projection. After the provider has rejected a request, finished tool steps of the newest turn can leave it too, oldest first. They also leave from the second compaction of one turn on that stored no summary while the request is over the threshold, because Hermes allows a turn three compactions and can close the chat after that (#3448). Nothing is deleted: the rows stay stored and reachable with `lcm_grep` / `lcm_load_session`. Logs `LCM survival fit applied`, warns the user once until summaries cover the messages that left, and `/lcm doctor` reports `survival_fit` |
 | `LCM_SURVIVAL_FIT_NOTICE` | `chat` | Where the warning about messages that a survival fit took out of the prompt goes. `chat` posts it into the conversation; `log` leaves it out of the chat, also in unattended runs. Either way every shortening fit is logged (`LCM survival fit applied`) and counted by `/lcm doctor`. An unsupported value warns and uses `chat` |
 | `LCM_SURVIVAL_RESERVE` | `0.15` | Share of the model window the survival fit keeps free for the response and host overhead (the fit target is window x (1 - reserve), minus the observed host overhead) |
@@ -1511,10 +1505,6 @@ catalog requirements as Voyage. Set `LCM_EMBEDDING_BASE_URL` and the configured
 API-key environment name.
 
 ### Cache policy boundary
-
-`LCM_CACHE_FRIENDLY_CONDENSATION_ENABLED` and
-`LCM_CACHE_FRIENDLY_MIN_DEBT_GROUPS` were removed in v0.30.0 (#1246); both are
-parsed and ignored. Setting the flag true logs one warning per process.
 
 LCM is not fully cache-aware. Current cache usage counters are retrospective
 status data only; they do not tell the plugin whether the next prompt mutation will

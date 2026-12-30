@@ -3272,11 +3272,6 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
     # Hermes outside the current session: one search of the saved outputs per call, as in the reader.
     wide_payloads = _reader_any_session(engine) or str(args.get("session_scope", "current")).lower() in {"all", "session"}
     if mode == "full_text":
-        if getattr(engine._config, "recall_grep_stemmed", False):
-            # MessageStore.search owns the same readiness/failure fallback as recall.
-            parsed_args["_stemmed"] = True
-            if "sort" not in args and "OR" in agent_grep_operands(_coerce_query_arg(args.get("query")))[1]:
-                parsed_args["sort"] = "relevance"
         retry_sort = parsed_args.get("sort")
         if not str(retry_sort or "").strip():
             # No order was asked for (absent, null or blank): rank the wider retry by relevance.
@@ -6863,8 +6858,6 @@ def _lcm_status_config(engine) -> dict[str, Any]:
             engine._config, "leaf_target_max_tokens", LCMConfig.leaf_target_max_tokens
         ),
         "dynamic_leaf_chunk_max": engine._config.dynamic_leaf_chunk_max,
-        "cache_friendly_condensation_enabled": engine._config.cache_friendly_condensation_enabled,
-        "cache_friendly_min_debt_groups": engine._config.cache_friendly_min_debt_groups,
         "threshold_full_sweep_enabled": engine._config.threshold_full_sweep_enabled,
         "depth_target_ratio": engine._config.depth_target_ratio,
         "summary_prefix_target_tokens": engine._config.summary_prefix_target_tokens,
