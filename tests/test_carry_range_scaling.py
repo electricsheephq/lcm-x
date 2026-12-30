@@ -79,6 +79,7 @@ def test_dynamic_40k_leaf_chunk_publishes_three_in_place_cycles(
     engine = _engine(
         tmp_path,
         monkeypatch,
+        dynamic_leaf_chunk_enabled=True,
         leaf_chunk_tokens=40_000,
         context_length=120_000,
     )
