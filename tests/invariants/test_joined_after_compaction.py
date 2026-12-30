@@ -13,7 +13,9 @@ from hermes_lcm.compaction import CompactionMixin
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
 from tests.test_host_uid_shadow import _counts, _state_db
-from tests.test_issue_581_582_store_complete_survival import _covered, _rows, _stage, summaries as summaries
+from tests.test_issue_581_582_store_complete_survival import (
+    _assert_contiguous, _covered, _rows, _stage, summaries as summaries,
+)
 from tests.test_issue_2989_picture_message_once import FORMS, asked, saved
 
 
@@ -92,6 +94,30 @@ def check_restarts(tmp_path, cut, before, head, expected, stamps):
             assert engine._get_store_id_map_for_messages(read)[id(read[head])] == expected
             if expected == 5 and restart == 0:
                 assert _counts(engine)["generated.agree.remainder"] == 1
+
+
+@pytest.mark.parametrize("mode", ["shadow", "on"])
+@pytest.mark.parametrize("system", [False, True])
+def test_the_turns_a_cut_left_out_are_summarised_after_the_restart(tmp_path, monkeypatch, summaries, mode, system):
+    """Finding the picture behind them must not count them as seen: every stored row ends in a summary or in the list."""
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+    cut, before = cut_media(tmp_path, *FORMS["one picture"], system=system, gap=True)
+    chat = deepcopy(cut)
+    for n in range(20, 32, 2):
+        chat += [row(n, f"question {n} " * 150), row(n + 1, f"answer {n + 1} " * 150, "assistant")]
+    with opened(tmp_path, fresh_tail_count=2, leaf_chunk_tokens=400, context_threshold=0.001,
+                threshold_full_sweep_enabled=False) as engine:
+        engine.ingest(chat)
+        rows = _rows(engine)
+        assert rows[:len(before)] == before and len(rows) == len(before) + 12
+        for _ in range(12):
+            chat = engine.compress(chat, current_tokens=150_000)
+            engine.note_turn_complete()
+        assert _rows(engine) == rows
+        _assert_contiguous(engine)
+        covered, text = set(_covered(engine)), str(chat)
+        left = [r["store_id"] for r in rows if r["store_id"] not in covered and str(r["content"])[:40] not in text]
+        assert not left and {3, 4, 5} <= covered, (left, sorted(covered))
 
 
 @pytest.mark.parametrize("system", [False, True])
