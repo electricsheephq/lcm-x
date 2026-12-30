@@ -1,4 +1,5 @@
 import json
+import sqlite3
 from datetime import timedelta
 from time import perf_counter
 from types import SimpleNamespace
@@ -241,6 +242,78 @@ def test_drain_finishes_closed_days_after_a_pass_spends_its_time_budget(tmp_path
         assert states[newer.date().isoformat()] == "ready"
         result = json.loads(engine.handle_tool_call("lcm_recent", {"period": f"date:{older.date()}"}))
         assert result["mode"] == "rollup", (states, result.get("fallback_reason"))
+
+
+@pytest.mark.parametrize("expire_before_seeding", [True, False], ids=["before-seeding", "during-seeding"])
+def test_requested_dates_survive_the_pass_deadline(tmp_path, monkeypatch, drain_clock, expire_before_seeding):
+    session = "rollup-request-timeout"
+    requested = tuple(("day", (drain_clock - timedelta(days=n)).date().isoformat()) for n in (3, 4))
+    elapsed, passes = 0.0, []
+    run_maintenance = engine_module.run_rollup_maintenance
+    reclaim = rollup_builder.RollupStore.reclaim_stale_building
+    get_rollup = rollup_builder.RollupStore.get_rollup
+
+    def observe_pass(*args, seed, **kwargs):
+        passes.append(seed)
+        return run_maintenance(*args, seed=seed, **kwargs)
+
+    def reclaim_then_expire(*args, **kwargs):
+        nonlocal elapsed
+        if expire_before_seeding and len(passes) == 1:
+            elapsed = 5.0
+        return reclaim(*args, **kwargs)
+
+    def read_then_expire(store, kind, day, scope):
+        nonlocal elapsed
+        if not expire_before_seeding and len(passes) == 1 and (kind, day) == requested[0]:
+            elapsed = 5.0
+        return get_rollup(store, kind, day, scope)
+
+    monkeypatch.setattr(engine_module, "run_rollup_maintenance", observe_pass)
+    monkeypatch.setattr(rollup_builder.RollupStore, "reclaim_stale_building", reclaim_then_expire)
+    monkeypatch.setattr(rollup_builder.RollupStore, "get_rollup", read_then_expire)
+    monkeypatch.setattr(rollup_builder, "monotonic", lambda: elapsed)
+
+    with engine_context(tmp_path, embeddings_enabled=False, rollup_maintenance_budget_ms=5_000) as engine:
+        engine._schedule_rollup_maintenance(session, seed=requested)
+        assert engine.drain_rollup_maintenance(10)
+
+    assert passes == [requested, requested if expire_before_seeding else requested[1:]]
+
+
+@pytest.mark.parametrize("why", ["time over before the days", "store cannot be opened", "store cannot be written",
+                                 "the days cannot be written"])
+def test_requested_dates_are_given_up_when_no_pass_gets_to_them(tmp_path, monkeypatch, drain_clock, why):
+    """Without an end the same pass would run again every second for as long as the process lives."""
+    requested = (("day", (drain_clock - timedelta(days=3)).date().isoformat()),)
+    elapsed, passes = 0.0, []
+    run_maintenance = engine_module.run_rollup_maintenance
+
+    def observe_pass(*args, seed, **kwargs):
+        nonlocal elapsed
+        elapsed = 0.0
+        passes.append(seed)
+        return run_maintenance(*args, seed=seed, **kwargs)
+
+    def fail(*args, **kwargs):
+        nonlocal elapsed
+        elapsed = 5.0
+        if why != "time over before the days":
+            raise sqlite3.OperationalError("database or disk is full")
+
+    monkeypatch.setattr(engine_module, "run_rollup_maintenance", observe_pass)
+    monkeypatch.setattr(engine_module, "_SEED_RETRY_SECONDS", 0.01)
+    step = {"store cannot be opened": "reconcile_calendar", "the days cannot be written": "seed_missing"}.get(why, "drain_invalidations")
+    monkeypatch.setattr(rollup_builder.RollupStore, step, fail)
+    monkeypatch.setattr(rollup_builder, "monotonic", lambda: elapsed)
+
+    with engine_context(tmp_path, embeddings_enabled=False, rollup_maintenance_budget_ms=5_000) as engine:
+        engine._schedule_rollup_maintenance("rollup-request-hopeless", seed=requested)
+        assert engine.drain_rollup_maintenance(8), len(passes)
+        assert passes == [requested] * 4
+        engine._schedule_rollup_maintenance("rollup-request-hopeless", seed=requested)  # a new question tries anew
+        assert engine.drain_rollup_maintenance(8)
+    assert passes == [requested] * 8
 
 
 def test_post_compaction_timeout_goes_on_with_the_pending_week(tmp_path, monkeypatch, drain_clock):

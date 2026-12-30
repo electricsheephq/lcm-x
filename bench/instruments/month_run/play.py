@@ -167,7 +167,11 @@ class Month:
     def __init__(self, cell, tree, folder, stretch):
         self.cell, self.folder, self.zone = cell, folder, ZoneInfo(cell.zone)
         starts = (0, *people.RESTARTS, people.DAYS)
-        self.begin, self.end = (self.midnight(day) for day in starts[stretch:stretch + 2])
+        # Update at 06:45 in Bangkok, after two of today's facts and before UTC midnight.
+        self.begin, self.end = (self.midnight(day) + (405 * 60 if cell.older and day == people.RESTARTS[0] else 0)
+                                for day in starts[stretch:stretch + 2])
+        self.upgrading = cell.older and stretch == 1
+        self.upgrade = {}
         self.clock = Clock(self.begin)
         self.model, self.log = Model(cell, self.clock), Log()
         logger = logging.getLogger("hermes_lcm")
@@ -292,6 +296,8 @@ class Month:
                                          conversation_id=self.conversation)
             self.engine.last_prompt_tokens, self.engine.last_completion_tokens, self.engine.awaiting_real_usage_after_compression = -1, 0, True
             self.write_system_prompt()
+        if self.upgrading and self.compactions == 1:
+            self.read_upgrade("after one compaction")
 
     def start_of_turn(self):
         """Up to three compactions, as long as each one made progress (agent/turn_context_compaction.py)."""
@@ -368,6 +374,27 @@ class Month:
             self.active = self.clock.now if self.cell.asks else active  # reading isn't a message: it keeps no agent alive
         if datetime.fromtimestamp(self.clock.now, self.zone).hour == 13:
             self.search()
+
+    def read_upgrade(self, when):
+        """Read the exact windows and catch facts from the wrong day, including in last week."""
+        today = self.day(self.clock.now)
+        monday = today - timedelta(days=today.weekday() + 7)
+        year, week, _ = monday.isocalendar()
+        facts = {match[0]: self.day(at) for role, content, at in self.said
+                 if role == "user" and (match := people.FACT.search(content))}
+        reads = self.upgrade[when] = {}
+        for period, first, last in (
+            ("today", today, today), ("yesterday", today - timedelta(days=1), today - timedelta(days=1)),
+            (f"week:{year}-W{week:02d}", monday, monday + timedelta(days=6)),
+        ):
+            text, answer = self.tool("lcm_recent", period=period)
+            shown = set(people.FACT.findall(text))
+            due = {fact for fact, day in facts.items() if first <= day <= last}
+            expected = (self.midnight((first - people.FIRST_DAY.date()).days),
+                        self.midnight((last - people.FIRST_DAY.date()).days + 1))
+            window = tuple(datetime.fromisoformat(answer["window"][edge]).timestamp() for edge in ("start", "end"))
+            reads[period] = {"right window": window == expected, "found": len(shown & due),
+                             "due": len(due), "other": sorted(shown - due)}
 
     def read_days(self):
         now, today = self.clock.now, self.day(self.clock.now)
@@ -463,6 +490,10 @@ class Month:
 
     def play(self):
         plan = [(turn.at, 0, self.turn, (turn,)) for turn in people.turns(self.cell)] + [(at, 1, self.ask, ()) for at in people.questions(self.cell)]
+        if self.upgrading:
+            self.clock.sleep_until(self.begin + 30)
+            self.read_upgrade("first minute")
+            plan.append((self.begin + 7 * 86400 + 30, 1, self.read_upgrade, ("a week later",)))
         for at, _, act, args in sorted((step for step in plan if self.begin <= step[0] < self.end), key=lambda step: step[:2]):
             faulthandler.dump_traceback_later(300, exit=True)  # a worker that waits for something real would stop the clock for good
             self.clock.sleep_until(at)
@@ -471,7 +502,8 @@ class Month:
         if not self.idle():  # a stop or restart ends each chat whose agent is still there (gateway/run_shutdown.py: _stop_finalize_agents_and_adapters)
             self.engine.on_session_end(self.session, self.view)
         result = {"at once": self.at_once, "of another day": self.of_another_day, "on time": self.on_time,
-                  "calls": dict(self.model.calls), "compactions": self.compactions, "busy": round(self.model.busy), "used": self.used}
+                  "calls": dict(self.model.calls), "compactions": self.compactions, "busy": round(self.model.busy), "used": self.used,
+                  "upgrade": self.upgrade}
         with closing(sqlite3.connect(self.database)) as db:
             result |= {"stored": self.stored(db), "periods": self.periods(db), "facts": self.periods(db, facts=True)}
             for kind, built in db.execute("SELECT period_kind, built_at FROM lcm_rollups WHERE status = 'ready'"):

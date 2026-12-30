@@ -48,7 +48,7 @@ class Cell:
 CELLS = {
     "bangkok-slow": Cell("Asia/Bangkok", "normal", "slow", why="#3953: a slow model; #3280: the day in Bangkok"),
     "new-york-quiet": Cell("America/New_York", "quiet", asks=True, why="a chat that never needs a compaction gets no texts; #3280: New York's evening"),
-    "utc-slow-older": Cell("UTC", "normal", "slow", older=True, why="#3863: months in a store of the last release; an update in the middle of a chat"),
+    "utc-slow-older": Cell("Asia/Bangkok", "normal", "slow", older=True, why="#3280: an older store with UTC days moves to Bangkok"),
     "bangkok-several": Cell("Asia/Bangkok", "several", why="#3864: facts of earlier chats are found; chats too short for a compaction get no texts"),
     "new-york-busy": Cell("America/New_York", "busy", "slow and away", stretches=2, why="tool steps, a compaction in the middle of a turn, and a night without the model"),
 }

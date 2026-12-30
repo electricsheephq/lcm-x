@@ -7,7 +7,7 @@ import os
 import re
 import sqlite3
 from calendar import monthrange
-from contextlib import closing, suppress
+from contextlib import closing, nullcontext, suppress
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from pathlib import Path
@@ -16,7 +16,7 @@ from typing import Any, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
 from .config import lcm_env_get
-from .sqlite_util import _sqlite_savepoint
+from .sqlite_util import _is_sqlite_locked_error, _sqlite_savepoint, _temporary_sqlite_busy_timeout
 
 
 @dataclass(frozen=True)
@@ -354,6 +354,11 @@ ROLLUP_ZONE_KEY = "rollup_time_zone"
 FIRST_LEVEL_STORE_KEY = "rollup_first_level_store"
 # The store's own time zone. ROLLUP_ZONE_KEY says what its rollups were built for.
 LOCAL_DAY_ZONE_KEY = "local_day_zone"
+# Only in a store that existed before it got its own zone: when its rollups last moved there; empty before that.
+# SET_MOVE at the end: a zone somebody set has had its one move without waiting.
+DAY_MOVE_KEY, SET_MOVE = "local_day_move", "set"
+# A period outside the automatic rebuild batch. It can be requested explicitly.
+WAITS_FINGERPRINT = "waits:"
 _UTC_NAMES = {"UTC", "UCT", "ZULU", "UNIVERSAL", "GREENWICH", "GMT", "GMT0", "GMT+0", "GMT-0"}
 SET_ZONE_SOURCES = ("LCM_SUMMARY_TIME_ZONE", "Hermes' `timezone`")
 # Stores this process has opened, and their zones then: a later open must not bring an old setting back.
@@ -382,6 +387,11 @@ def stored_day_zone(connection) -> str | None:
     return None if connection is None else _stored_note(connection, LOCAL_DAY_ZONE_KEY)
 
 
+def stored_day_move(connection) -> str | None:
+    """When this store moved to its own days by itself; empty if it has not yet, ``None`` if it never will."""
+    return _stored_note(connection, DAY_MOVE_KEY)
+
+
 def _machine_zone() -> str:
     """The name of the zone this process's clock runs in, or an empty string."""
     now = datetime.now(timezone.utc)
@@ -407,22 +417,53 @@ def host_zone(config) -> tuple[str, str]:
 
 
 def _own_zone(noted, config, path, *, new: bool) -> str | None:
-    """The store's own zone once this process has opened the store."""
+    """The store's own zone once this process has opened the store.
+
+    One that exists already gets a zone, too, unless somebody chose how its days are built.
+    """
+    moves = new or getattr(config, "rollup_from_first_level", False) is None
     if (getattr(config, "local_days", None) is not None or not getattr(config, "temporal_rollups_enabled", False)
-            or (os.path.realpath(path) in _opened_stores if noted else not new)):
+            or (os.path.realpath(path) in _opened_stores if noted else not moves)):
         return noted
     zone, source = host_zone(config)
+    if not new and not noted and zone == "UTC":
+        return None  # The old store already has these days. Leave its texts and builder alone.
     return zone if not noted or source in SET_ZONE_SOURCES else noted
 
 
 def note_day_zone(connection, config, path, *, new: bool) -> None:
-    """Give an empty store its own zone; a zone somebody set moves a store that has one, once per process."""
+    """Give a store its own zone; a zone somebody set moves a store that has one, once per process.
+
+    The rollups of a store that existed before move in the first pass, and from then on a day is built from its own
+    first-level summaries. Both notes are written together, so every text is written anew only once.
+    """
     noted = stored_day_zone(connection)
     zone = _own_zone(noted, config, path, new=new)
     if zone != noted:
         # An empty store has nothing to move: its rollups count as built for its zone. No note there means UTC.
-        for key in (LOCAL_DAY_ZONE_KEY, *([ROLLUP_ZONE_KEY] if not noted and zone != "UTC" else ())):
-            connection.execute("INSERT OR REPLACE INTO metadata(key, value) VALUES (?, ?)", (key, zone))
+        notes = [(LOCAL_DAY_ZONE_KEY, zone), *([(ROLLUP_ZONE_KEY, zone)] if new and not noted and zone != "UTC" else ())]
+        if not (new or noted):
+            notes += [(FIRST_LEVEL_STORE_KEY, "1"), (DAY_MOVE_KEY, "")]
+        elif (moved := stored_day_move(connection)) and not moved.endswith(SET_MOVE):
+            notes.append((DAY_MOVE_KEY, SET_MOVE))  # The first zone somebody sets does not wait for the next day.
+        wait = nullcontext() if new or noted else _temporary_sqlite_busy_timeout([connection], 1_000)
+        try:
+            with wait:
+                if not (new or noted):
+                    result = connection.execute(
+                        "INSERT OR IGNORE INTO metadata(key, value) VALUES (?, ?)", notes[0],
+                    )
+                    if not result.rowcount:
+                        _opened_stores[os.path.realpath(path)] = stored_day_zone(connection)
+                        return
+                    notes = notes[1:]
+                connection.executemany("INSERT OR REPLACE INTO metadata(key, value) VALUES (?, ?)", notes)
+        except sqlite3.OperationalError as exc:
+            if new or noted or not _is_sqlite_locked_error(exc):
+                raise
+            # Reads can already use the person's days. The next open retries the durable note.
+            _opened_stores[os.path.realpath(path)] = zone
+            return
     _opened_stores[os.path.realpath(path)] = zone
 
 

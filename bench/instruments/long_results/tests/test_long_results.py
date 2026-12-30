@@ -70,6 +70,32 @@ def test_inventory_and_draw(store, tmp_path):
     assert "session" not in dra["rows"][0]
 
 
+@pytest.mark.parametrize("name", ["mcp_lcm-x_lcm_retrieve", "mcp__lcm-x__lcm_retrieve"])
+def test_draw_excludes_a_saved_mcp_answer(store, tmp_path, name):
+    db, directory = store
+    with closing(sqlite3.connect(db)) as conn, conn:
+        row = conn.execute("SELECT store_id FROM messages WHERE role='tool' AND tool_call_id='synthetic-10'").fetchone()[0]
+        conn.execute("UPDATE messages SET tool_name=? WHERE store_id=?", (name, row))
+    out = tmp_path / "out"
+    out.mkdir()
+    run.draw(db, directory, out, records)
+    item = next(item for item in load(out / "draw.json")["rows"] if item["id"] == row)
+    assert item["reason"] == "LCM tool"
+
+
+def test_a_stored_call_whose_name_is_no_text_does_not_stop_the_draw(store, tmp_path):
+    db, directory = store
+    with closing(sqlite3.connect(db)) as conn, conn:
+        row, calls = conn.execute("SELECT store_id, tool_calls FROM messages WHERE tool_calls LIKE '%\"synthetic-10\"%'").fetchone()
+        calls = json.loads(calls)
+        next(call for call in calls if call["id"] == "synthetic-10")["function"]["name"] = 7
+        conn.execute("UPDATE messages SET tool_calls=? WHERE store_id=?", (json.dumps(calls), row))
+    out = tmp_path / "out"
+    out.mkdir()
+    run.draw(db, directory, out, records)
+    assert load(out / "draw.json")["rows"]
+
+
 def test_seed_and_caps():
     src = [{"id": i, "session": "same" if i < 80 else f"s{i}", "reason": "selected"} for i in range(160)]
     second = [dict(row) for row in src]

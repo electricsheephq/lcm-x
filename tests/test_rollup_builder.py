@@ -1469,7 +1469,8 @@ def test_in_memory_rollup_warning_occurs_once_per_bind(caplog):
         engine.shutdown()
 
 
-def test_rollup_scheduler_caps_seeds_across_calls(tmp_path, monkeypatch):
+@pytest.mark.parametrize("queue_full", [False, True], ids=["seed-overflow", "job-overflow"])
+def test_rollup_scheduler_carries_seed_overflow_in_newest_order(tmp_path, monkeypatch, queue_full):
     config = LCMConfig(
         database_path=str(tmp_path / "capped-seeds.db"),
         temporal_rollups_enabled=True, embeddings_enabled=False,
@@ -1485,18 +1486,23 @@ def test_rollup_scheduler_caps_seeds_across_calls(tmp_path, monkeypatch):
         assert release_blocker.wait(timeout=WAIT_SECONDS)
 
     def maintain(_dag, _config, _scope, *, seed, **_kwargs):
-        received.append(set(seed))
+        received.append(seed)
 
     monkeypatch.setattr(engine_module, "run_rollup_maintenance", maintain)
     starts = tuple(("day", (date(2026, 1, 1) + timedelta(days=n)).isoformat()) for n in range(100))
     try:
         assert scheduler.schedule(("seed-cap-test", "blocker"), blocker)
         assert blocker_started.wait(timeout=WAIT_SECONDS)
-        for offset in (0, 15, 30, 45, 60, 75):
+        if queue_full:
+            monkeypatch.setattr(scheduler, "_max_pending_jobs", 1)
+            assert scheduler.schedule(("seed-cap-test", "queued"), lambda: None)
+        engine._schedule_rollup_maintenance("seed-cap", seed=starts[:31])
+        for offset in (31, 46, 61, 76):
             engine._schedule_rollup_maintenance("seed-cap", seed=starts[offset:offset + 20])
         release_blocker.set()
         assert engine.drain_rollup_maintenance(timeout=WAIT_SECONDS)
-        assert received == [set(starts[:64])]
+        newest = tuple(reversed(starts[:96]))
+        assert received == [newest[:64], newest[64:]]
     finally:
         release_blocker.set()
         engine.shutdown()
