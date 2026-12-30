@@ -173,3 +173,19 @@ def test_quota_classifier_preserves_existing_shapes(message, status, legacy, quo
             summary_attempt.is_summary_context_length_error(error),
             summary_attempt.is_summary_content_filter_error(error)) == legacy
     assert summary_attempt.is_summary_quota_error(error) is quota
+
+
+def test_compression_rotation_moves_the_active_turn_mark(hooks):
+    ctx, engine, prep = hooks
+    engine._config.background_merge_prep_enabled = True
+    engine.on_session_start("S", platform="telegram", conversation_id="conv", context_length=240_000)
+    view = prep_cases._view(185)
+    ctx.hooks["pre_llm_call"][0](session_id="S", turn_id="first")
+    engine.ingest(view)
+    engine.compress(list(view), current_tokens=180_001)
+    engine.on_session_end("S", view)
+    engine.on_session_start("S2", old_session_id="S", boundary_reason="compression",
+                            platform="telegram", conversation_id="conv", context_length=240_000)
+    assert prep._LEAF_PREP._foreground_active()
+    ctx.hooks["post_llm_call"][0](session_id="S2", turn_id="first")
+    assert not prep._LEAF_PREP._foreground_active()

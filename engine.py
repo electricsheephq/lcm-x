@@ -6684,6 +6684,7 @@ class LCMEngine(
                 return
             self._clear_thread_context_stateless()
             self._continue_compression_boundary(session_id, old_session_id, kwargs)
+            leaf_prep._LEAF_PREP.rotate_turn(old_session_id, session_id)
             return
         if boundary_reason == "compression" and not (
                 old_session_id and old_session_id == session_id == previous_session_id):
@@ -8466,6 +8467,7 @@ class LCMEngine(
         self.api_key = str(api_key or "")
         self.provider = str(provider or "")
         self.api_mode = str(api_mode or "")
+        self._config.update_preparation_route(self.provider, self.base_url)
         self._set_context_length(context_length, source="update_model")
         self._warn_turn_start_defer_ceiling()
         self._update_model_pending_session_start = True

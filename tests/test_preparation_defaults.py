@@ -16,7 +16,7 @@ NAMED = {"desk": LOCAL, "remote": {"base_url": "https://api.example.org/v1"}}
     (CLOUD, {"max_concurrency": 1}, {}, False, False, 24_000),
     (LOCAL, {}, {"BACKGROUND_LEAF_PREP_ENABLED": "true"}, True, True, 40_000),
     (CLOUD, {}, {"BACKGROUND_LEAF_PREP_ENABLED": "false"}, False, False, 24_000),
-    (CLOUD, {}, {"BACKGROUND_MERGE_PREP_ENABLED": "false"}, True, False, 40_000),
+    (CLOUD, {}, {"BACKGROUND_MERGE_PREP_ENABLED": "false"}, True, False, 24_000),
     (CLOUD, {}, {"SUMMARY_MODEL": "custom:desk/small"}, False, False, 24_000),
     (LOCAL, {}, {"SUMMARY_MODEL": "remote/small"}, True, True, 40_000),
     (CLOUD, {}, {"SUMMARY_FALLBACK_MODELS": "openai-codex/fast,desk/small"}, False, False, 24_000),
@@ -34,7 +34,7 @@ def test_summary_route_defaults(tmp_path, monkeypatch, main, aux, settings, leaf
     cfg = LCMConfig.from_env()
     assert (cfg.background_leaf_prep_enabled, cfg.background_merge_prep_enabled) == (leaf, merge)
     assert cfg.leaf_chunk_tokens == size
-    assert cfg.depth_target_ratio == (0.6 if leaf else 0)
+    assert cfg.depth_target_ratio == (0.6 if leaf and merge else 0)
     assert cfg.background_leaf_prep_max_calls == (12 if leaf else 8)
 
 
@@ -42,6 +42,8 @@ def test_summary_route_defaults(tmp_path, monkeypatch, main, aux, settings, leaf
     "http://localhost:8000", "127.1.2.3", "http://[::1]:11434", "https://[::ffff:10.1.2.3]",
     "10.0.0.1", "172.16.0.1", "172.31.255.254", "192.168.10.1", "[fc00::1]", "[fd12::2]",
     "169.254.1.2", "http://[fe80::a%25en0]", "https://Office.LOCAL.:9000/v1", "worker:8080",
+    "host.docker.internal", "host.containers.internal", "host.lima.internal", "gpu.internal",
+    "http://gpu.lan:8000", "gpu.home.arpa", "https://gpu.tailnet.ts.net/v1",
     "unix:///run/model.sock", "/run/model.sock", "http+unix://%2Frun%2Fmodel.sock",
 ])
 def test_local_summary_addresses_never_require_a_lookup(endpoint, monkeypatch):
@@ -85,6 +87,37 @@ def test_inherited_or_unresolved_endpoint_stays_foreground(profile, monkeypatch)
     assert not LCMConfig.from_env().background_leaf_prep_enabled
 
 
+@pytest.mark.parametrize("provider,prefix", [
+    ("deepseek", "DEEPSEEK"), ("gemini", "GEMINI"), ("anthropic", "ANTHROPIC"), ("xai", "XAI"),
+    ("kimi-coding", "KIMI"), ("minimax", "MINIMAX"), ("zai", "GLM"), ("openai-api", "OPENAI"),
+    ("openrouter", "OPENROUTER"), ("nous", "NOUS_INFERENCE"),
+])
+@pytest.mark.parametrize("address,enabled", [
+    ("http://localhost:8000", False), ("https://api.example.org/v1", True), (None, True), ("", True),
+], ids=["local", "public", "unset", "empty"])
+def test_hosted_provider_follows_its_redirect(monkeypatch, provider, prefix, address, enabled):
+    monkeypatch.setattr("hermes_lcm.config._load_hermes_config_yaml", lambda: {"model": {"provider": provider}})
+    if address is None:
+        monkeypatch.delenv(prefix + "_BASE_URL", raising=False)
+    else:
+        monkeypatch.setenv(prefix + "_BASE_URL", address)
+    cfg = LCMConfig.from_env()
+    assert cfg.background_leaf_prep_enabled is enabled
+    assert cfg.background_merge_prep_enabled is enabled
+
+
+@pytest.mark.parametrize("field", ["provider", "base_url"])
+def test_non_text_runtime_route_is_unknown(monkeypatch, field):
+    import sys
+    from types import SimpleNamespace
+
+    route = {"provider": "deepseek", "base_url": "", field: b"bad.value"}
+    monkeypatch.setitem(sys.modules, "agent.auxiliary_client", SimpleNamespace(_runtime_main_value=route.get))
+    cfg = LCMConfig.from_env()
+    assert not cfg.background_leaf_prep_enabled
+    assert "unknown" in cfg._preparation_off_reason
+
+
 def test_local_runtime_overrides_cloud_profile(monkeypatch):
     import sys
     from types import SimpleNamespace
@@ -96,12 +129,14 @@ def test_local_runtime_overrides_cloud_profile(monkeypatch):
 
 @pytest.mark.parametrize("provider,reason", [
     (LOCAL, "runs on this computer"), ({}, "address is unknown"), (CLOUD, ""),
+    ({"provider": "deepseek"}, "runs on this computer"),
 ])
 def test_status_explains_only_an_automatic_hold(tmp_path, monkeypatch, provider, reason):
     from hermes_lcm.command import handle_lcm_command
     from hermes_lcm.engine import LCMEngine
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("DEEPSEEK_BASE_URL", "http://localhost:8000")
     monkeypatch.setattr("hermes_lcm.config._load_hermes_config_yaml", lambda *args: {"model": provider})
     cfg = LCMConfig.from_env()
     cfg.database_path = str(tmp_path / "lcm.db")
@@ -112,5 +147,39 @@ def test_status_explains_only_an_automatic_hold(tmp_path, monkeypatch, provider,
         assert len(lines) == int(bool(reason))
         if reason:
             assert reason in lines[0] and "LCM_BACKGROUND_LEAF_PREP_ENABLED=true" in lines[0]
+            assert "restart Hermes" in lines[0]
     finally:
         engine.shutdown()
+
+
+@pytest.mark.parametrize("start_local,opt_in", [(False, False), (True, False), (False, True)])
+def test_model_change_rechecks_the_inherited_route(tmp_path, monkeypatch, start_local, opt_in):
+    from hermes_lcm import leaf_prep
+    from hermes_lcm.engine import LCMEngine
+
+    monkeypatch.setattr("hermes_lcm.config._load_hermes_config_yaml",
+                        lambda *a: {"model": LOCAL if start_local else CLOUD})
+    if opt_in:
+        monkeypatch.setenv("LCM_BACKGROUND_LEAF_PREP_ENABLED", "true")
+    cfg = LCMConfig.from_env()
+    cfg.database_path = str(tmp_path / "lcm.db")
+    engine = LCMEngine(config=cfg, hermes_home=str(tmp_path))
+    queued = []
+    monkeypatch.setattr(leaf_prep, "enqueue_after_turn", lambda *args: queued.append(engine.provider))
+    try:
+        engine.on_session_start("S", context_length=200_000)
+        for route in (LOCAL, CLOUD):
+            engine.update_model("chat", 200_000, **route)
+            engine._prepare_leaves_after_turn([])
+        assert queued == (["custom", "openai-codex"] if opt_in else ["openai-codex"])
+        assert cfg.background_merge_prep_enabled and cfg.leaf_chunk_tokens == 40_000
+    finally:
+        engine.shutdown()
+
+
+def test_a_model_change_leaves_values_that_a_program_built_in(monkeypatch):
+    monkeypatch.setattr("hermes_lcm.config._load_hermes_config_yaml", lambda *a: {"model": CLOUD})
+    cfg = LCMConfig(leaf_chunk_tokens=1000, depth_target_ratio=.4, background_leaf_prep_max_calls=3)
+    for route in (LOCAL, CLOUD):
+        cfg.update_preparation_route(route.get("provider", ""), route.get("base_url", ""))
+        assert (cfg.leaf_chunk_tokens, cfg.depth_target_ratio, cfg.background_leaf_prep_max_calls) == (1000, .4, 3)

@@ -537,6 +537,13 @@ class _LeafPrep:
                 self._turns.pop((session_id, turn_id), None)
             self._condition.notify_all()
 
+    def rotate_turn(self, old_session_id, session_id):
+        # With in_place off, the matching post-call hook carries the new session id.
+        with self._condition:
+            for key in list(self._turns):
+                if key[0] == old_session_id:
+                    self._turns[session_id, key[1]] = self._turns.pop(key)
+
     def _prune_turns(self, now):
         for key in [key for key, deadline in self._turns.items() if deadline <= now]:
             del self._turns[key]
@@ -583,7 +590,7 @@ class _LeafPrep:
                 return
             gap = time.monotonic() - self._turn_ends[key]
             if self._overtaken.get(key, 0) >= _BRAKE_AFTER_PASSES:
-                if gap < max(1.0, self._idle_gaps[key] * 1.5):
+                if gap < min(600.0, max(1.0, self._idle_gaps[key] * 1.5)):
                     return
                 self._overtaken.pop(key)
             self._idle_gaps[key] = gap

@@ -872,8 +872,8 @@ def hermes_auxiliary_compression_max_concurrency(hermes_home: str = "") -> int |
         return None
 
 
-_UNKNOWN_ROUTE = "the summary model’s address is unknown"
-_LOCAL_ROUTE = "the summary model runs on this computer or its network"
+_UNKNOWN_ROUTE = "a summary or fallback address is unknown"
+_LOCAL_ROUTE = "a summary or fallback model runs on this computer or its network"
 
 
 def _address_hold(address: str) -> str:
@@ -889,15 +889,21 @@ def _address_hold(address: str) -> str:
         _ = url.port
     except ValueError:
         return _UNKNOWN_ROUTE
+    # Hermes may already know this endpoint. Standalone config readers must not start the host.
+    metadata = sys.modules.get("agent.model_metadata")
+    local = vars(metadata).get("is_local_endpoint") if metadata is not None else None
+    if callable(local) and local(address):
+        return _LOCAL_ROUTE
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
-        return _LOCAL_ROUTE if "." not in host or host.endswith((".local", ".localhost")) else ""
+        private = (".local", ".localhost", ".internal", ".lan", ".home.arpa", ".ts.net")
+        return _LOCAL_ROUTE if "." not in host or host.endswith(private) else ""
     ip = getattr(ip, "ipv4_mapped", None) or ip
     return "" if ip.is_global and not ip.is_multicast else _LOCAL_ROUTE
 
 
-def _preparation_hold(cfg: dict, model: str, fallbacks: list[str], env: Mapping[str, str]) -> str:
+def _preparation_hold(cfg: dict, model: str, fallbacks: list[str], env: Mapping[str, str], *, live=None) -> str:
     """Mirror Hermes 1.0.8/1.1.0's compression routes without opening clients or resolving credentials."""
     if _compression_slots(cfg) == 1:
         return "Hermes allows only one compression request at a time"
@@ -914,9 +920,13 @@ def _preparation_hold(cfg: dict, model: str, fallbacks: list[str], env: Mapping[
     # Hermes binds overrides to this context. Never start the host or construct a client to read them.
     auxiliary = sys.modules.get("agent.auxiliary_client")
     runtime = vars(auxiliary).get("_runtime_main_value") if auxiliary is not None else None
-    if callable(runtime):
+    if live is not None:
+        main = live
+    elif callable(runtime):
         provider, address = runtime("provider"), runtime("base_url")
-        if provider or address:
+        if any(value is not None and not isinstance(value, str) for value in (provider, address)):
+            main = {}
+        elif provider or address:
             main = {"provider": provider or main.get("provider"), "base_url": address}
     named = {}
     providers = block(cfg.get("providers"))
@@ -950,10 +960,17 @@ def _preparation_hold(cfg: dict, model: str, fallbacks: list[str], env: Mapping[
             return _address_hold(str(address))
         if provider in ("ollama", "vllm", "llamacpp", "llama.cpp", "llama-cpp"):
             return _LOCAL_ROUTE
-        # A known hosted provider has its own public endpoint even without a configured URL.
-        if provider in {"openai", "openai-codex", "openrouter", "anthropic", "nous", "gemini", "google",
-                        "deepseek", "cerebras", "xai", "groq", "mistral", "zai", "minimax", "kimi-coding"}:
+        # Hermes can redirect a hosted provider to a local server without changing the profile.
+        if provider == "openai-codex":  # Its override was checked before named routes.
             return ""
+        if provider in {"openai", "openai-api", "openrouter", "anthropic", "nous", "gemini", "google",
+                        "deepseek", "cerebras", "xai", "groq", "mistral", "zai", "minimax", "kimi-coding"}:
+            prefix = {"openai-api": "OPENAI", "kimi-coding": "KIMI",
+                      "zai": "GLM", "nous": "NOUS_INFERENCE"}.get(provider, provider.upper())
+            redirect = env.get(prefix + "_BASE_URL")
+            if redirect is not None and not isinstance(redirect, str):
+                return _UNKNOWN_ROUTE
+            return _address_hold(redirect) if redirect and redirect.strip() else ""
         return _UNKNOWN_ROUTE
 
     def resolves(provider):
@@ -1963,6 +1980,33 @@ class LCMConfig:
         if self.embeddings_enabled is None:
             self.embeddings_enabled = not model_only and embedding_provider_id(normalize_embedding_provider(self.embedding_provider)) in {"", "fastembed"}
 
+    def update_preparation_route(self, provider: str, address: str) -> None:
+        """A /model change can change the inherited summary route in either direction."""
+        if ("background_leaf_prep_enabled" in self.config_sources
+                or not (self.background_leaf_prep_enabled or getattr(self, "_preparation_off_reason", ""))):
+            return
+        env = lcm_env()
+        reason = _preparation_hold(
+            _load_hermes_config_yaml_for_env(env), self.summary_model, self.summary_fallback_models, env,
+            live={"provider": provider, "base_url": address},
+        )
+        self._preparation_off_reason = reason
+        if self.background_leaf_prep_enabled == (not reason):
+            return
+        self.background_leaf_prep_enabled = not reason
+        self.background_merge_prep_enabled = not reason and _PARSER_BY_TYPE[bool](
+            "LCM_BACKGROUND_MERGE_PREP_ENABLED", True)
+        # Only our own defaults follow the route. A value that a program built into its config stays.
+        if (self.config_sources.get("leaf_chunk_tokens", "default") == "default"
+                and self.leaf_chunk_tokens in (24_000, 40_000)):
+            self.leaf_chunk_tokens = 40_000 if self.background_merge_prep_enabled else 24_000
+        if (self.config_sources.get("depth_target_ratio", "default") == "default"
+                and self.depth_target_ratio in (0.0, .60)):
+            self.depth_target_ratio = .60 if self.background_merge_prep_enabled else 0.0
+        if (not env.get("LCM_BACKGROUND_LEAF_PREP_MAX_CALLS", "").strip()
+                and self.background_leaf_prep_max_calls in (8, 12)):
+            self.background_leaf_prep_max_calls = 8 if reason else 12
+
     @classmethod
     def from_env(cls) -> "LCMConfig":
         """Build config from environment variables (LCM_ prefix)."""
@@ -2016,9 +2060,10 @@ class LCMConfig:
             c.background_leaf_prep_enabled = not c._preparation_off_reason
         if not c.background_leaf_prep_enabled:
             c.background_merge_prep_enabled = False
+            c.background_leaf_prep_max_calls = 8
+        if not c.background_leaf_prep_enabled or merge is False:
             c.leaf_chunk_tokens = 24_000
             c.depth_target_ratio = 0.0
-            c.background_leaf_prep_max_calls = 8
 
         prefix_yaml = cfg_yaml.get("lcm", {}) if isinstance(cfg_yaml, dict) else {}
         raw_floor = env.get("LCM_RECALL_RECENCY_FLOOR", "").strip()

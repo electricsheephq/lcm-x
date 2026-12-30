@@ -257,3 +257,13 @@ def test_worker_discovers_the_second_late_piece_inside_the_job(engine, provider,
     _turn_end(engine, view)
     assert _isolated._overtaken[key] == 2
     assert not provider.calls
+
+
+def test_ten_minutes_always_releases_a_paused_chat(_isolated, monkeypatch):
+    key = ("db", "conversation")
+    _isolated._idle_gaps[key] = 3600
+    _isolated._overtaken[key] = 2
+    _isolated._turn_ends[key] = 100
+    monkeypatch.setattr("hermes_lcm.leaf_prep.time.monotonic", lambda: 700)
+    _isolated.turn_started(key)
+    assert key not in _isolated._overtaken

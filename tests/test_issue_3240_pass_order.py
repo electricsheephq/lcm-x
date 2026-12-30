@@ -316,9 +316,9 @@ def test_her_under_cap_before_promotion(scripted, monkeypatch):
     monkeypatch.setattr(engine_module.LCMEngine, "_run_threshold_sweep_condensation", run)
     row, = scripted(turns=(4,), prep=1, her=True)
     assert row["depth_target"] and row["before"] < CAP < before_cached_merges[0]
-    # Promotion crossed the prefix cap. The next visible leaf fits, so this pass owes no second leaf or merge.
-    assert row["order"] == "PL"
-    assert (row["leaves"], row["merges"], row["total"]) == (2, 0, 2)
+    # The observed prompt is still above the trigger after one leaf. Finish the ordinary pass before merging.
+    assert row["order"] == "PLLM"
+    assert (row["leaves"], row["merges"], row["total"]) == (3, 1, 4)
     assert row["output"][-2:] == _view(4)[-2:]
 
 

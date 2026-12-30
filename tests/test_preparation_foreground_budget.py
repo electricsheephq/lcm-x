@@ -395,7 +395,7 @@ def test_hidden_leaf_below_threshold_keeps_the_list(make_engine, clock, provider
     (1_000_000, 525, 1), (1_000_000, 560, 2), (1_000_000, 575, 3),
 ])
 @pytest.mark.parametrize("seconds", [1, 37])
-def test_another_leaf_only_to_keep_unsummarized_rows_visible(
+def test_assisted_pass_clears_the_trigger_within_the_ordinary_budget(
         make_engine, install_provider, system, window, turns, expected, seconds):
     view = _view(turns)[int(not system):]
     engine = make_engine(**PREP, leaf_chunk_tokens=40_000, depth_target_ratio=.60, temporal_rollups_enabled=False)
@@ -407,7 +407,12 @@ def test_another_leaf_only_to_keep_unsummarized_rows_visible(
     provider = install_provider(engine, *((seconds, SUMMARY),) * 12)
     result = _compress(engine, view)
     assert "_prepared_publication" not in vars(engine)
-    assert len(provider.calls) == expected
+    # Slow calls can only exceed the soft budget to keep raw rows visible. With time left,
+    # keep going to avoid sending the very next turn straight back to compaction.
+    if seconds == 1:
+        assert count_messages_tokens(result) < engine.threshold_tokens
+    else:
+        assert len(provider.calls) == expected
     assert max(deadline for _, _, deadline, _ in provider.calls) <= 120
     _check(engine, before, view, result)
     covered = [source for node in _leaves(engine) for source in node.source_ids]

@@ -4169,9 +4169,17 @@ class CompactionMixin:
                 insert_missing_tool_stubs=False,
             )
             if state.prepared_since_pass:
-                # The worker advanced the frontier behind the host's back. Include its nodes before fitting.
+                # Assembly regenerates the head. Keep the real user part of a joined carrier (#650).
+                leading = start = self._leading_anchor_count(sanitized_messages)
+                while (start < len(sanitized_messages)
+                       and self._is_regenerated_context_message(sanitized_messages[start])):
+                    start += 1
+                kept = sanitized_messages[start:]
+                remainder = self._generated_context_carrier_remainder(kept[0]) if kept else None
+                if remainder is not None:
+                    kept[0] = {**kept[0], "content": remainder}
                 sanitized_messages = self._assemble_committed_compaction_context(
-                    sanitized_messages, state.working_messages, sys.maxsize,
+                    sanitized_messages[:leading] + kept, state.working_messages, sys.maxsize,
                 )
             self._ingest_cursor = len(sanitized_messages)
             self._last_compression_status = "noop"
@@ -4588,7 +4596,8 @@ class CompactionMixin:
                     frontier_after = self._summary_frontier_tokens()
                 # Here the first promotion has either committed or been refused, and cached merges
                 # have been tried. A queued job or an unusable piece bought no foreground time.
-                if (state.prepared_depth_only and not state.promoted_leaves and not cached_passes
+                if ((state.prepared_depth_only or (prepared_first and not state.forced))
+                        and not state.promoted_leaves and not cached_passes
                         and not state.prepared_since_pass):
                     state.prepared_depth_only = False
                     # The worker's larger default piece must not postpone an ordinary prefix merge.
@@ -4715,7 +4724,10 @@ class CompactionMixin:
         budget = self._survival_fit_budget(messages, observed, request_cap=cap)
         carrier = getattr(self, "_survival_cut_carrier", None)
         read = getattr(self, "_survival_view_read", None)
+        cursor = self._ingest_cursor, self._ingest_cursor_needs_reconcile
         try:
+            # The real exit has already bound the cursor to its assembled list.
+            self._ingest_cursor, self._ingest_cursor_needs_reconcile = len(trial), False
             plan, _ = self._plan_survival_fit(
                 messages, trial, observed, size, budget, "compressed", exit_fit=True, request_cap=cap, log_skip=False,
             )
@@ -4723,21 +4735,31 @@ class CompactionMixin:
                 plan, _ = self._plan_survival_fit(
                     messages, trial, observed, size, ceiling, "compressed", exit_fit=False, log_skip=False,
                 )
-            return bool(plan and set(plan.ids) - self._store_complete_node_covered(plan.ids))
+            return (plan is None or plan.count > len(plan.ids)
+                    or bool(set(plan.ids) - self._store_complete_node_covered(plan.ids)))
         finally:
+            self._ingest_cursor, self._ingest_cursor_needs_reconcile = cursor
             self._survival_cut_carrier, self._survival_view_read = carrier, read
 
     def _admit_foreground_leaf_call(self, state: _CompressionState, leaf_passes: int) -> bool:
         if state.budget.progress:
             if state.prepared_depth_only and leaf_passes > state.promoted_leaves + state.cover_notes_written:
-                # A hidden prefix still owes the first visible leaf (#904). After that, only a cut
-                # through unsummarized rows justifies another call, even on a fast route.
-                if self._compress_host_rows_consumed:
-                    if (self._depth_target_reached(state, state.estimated_active_tokens - state.uncapped_leaf_savings)
-                            or not self._cut_would_hide_raw_rows(state)):
+                # A hidden prefix still owes the first visible leaf (#904). Above the trigger
+                # continue on the ordinary clock. Only a threatened cut can override its soft stop.
+                owed = not self._compress_host_rows_consumed
+                if not owed:
+                    above = state.estimated_active_tokens + state.depth_load_addend >= self.threshold_tokens
+                    ceiling = self._survival_fit_budget(state.host_messages, state.observed_prompt_tokens)
+                    estimate = self._survival_measure(state.working_messages) + self._summary_frontier_tokens()
+                    if ceiling is not None and estimate > ceiling:
+                        # No trial can save the next call above the trigger. Below it, check the
+                        # assembled list before spending time on a leaf the user may not need.
+                        owed = above or self._cut_would_hide_raw_rows(state)
+                    if (not above and not owed) or (owed and self._depth_target_reached(
+                            state, state.estimated_active_tokens - state.uncapped_leaf_savings)):
                         state.sweep_stop_reason = "soft_target_reached"
                         return False
-                if (state.budget.soft, state.budget.hard) == (60.0, 120.0):
+                if owed and (state.budget.soft, state.budget.hard) == (60.0, 120.0):
                     state.budget.first_leaf_owed = True
             if leaf_passes == 0:
                 # #2955: only a leaf takes messages out of the prompt. After merges alone the next turn would compact
@@ -6456,6 +6478,7 @@ class CompactionMixin:
                 leaf.ordinary_budget = _FREE_EXIT_CHUNK_TOKENS
         elif (not state.forced and not state.force_overflow and not state.preparing_promotion
                 and self._config.background_leaf_prep_enabled and self._config.background_merge_prep_enabled
+                and self._config.config_sources.get("leaf_chunk_tokens", "default") == "default"
                 and self._config.leaf_chunk_tokens > _FREE_EXIT_CHUNK_TOKENS
                 and (state.threshold_full_sweep_active
                      or self._foreground_leaf_minimum(self._config.leaf_chunk_tokens) == _FREE_EXIT_CHUNK_TOKENS)):
