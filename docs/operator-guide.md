@@ -2339,6 +2339,7 @@ All commands, once unlocked:
 - `/lcm doctor clean apply` - backup-first cleanup for safe pattern-matched candidates; requires `LCM_DOCTOR_CLEAN_APPLY_ENABLED=true`. **It doesn't remove every trace.** The messages and summaries of these chats are gone from the database, and LCM-X no longer shows them. What stays:
   - Words in the raw database file. SQLite doesn't blank the space at once, so they can still lie in the word index and in freed pages of `lcm.db` until something else is written there.
   - Large results and texts that LCM-X keeps as files of their own (`lcm-large-outputs`, or your `LCM_LARGE_OUTPUT_EXTERNALIZATION_PATH`). They hold the full text.
+  - The numbers for the search by meaning, if you have it on (vectors), with the message each one belonged to. They are marked as archived and no search uses them. They hold no text, but they say something about what it was about.
   - The backup made before the cleanup. It keeps these chats on purpose until you delete that file.
   - Whatever Hermes keeps in its own history. LCM-X never deletes anything there, and doesn't check whether Hermes still has the chat.
 - `/lcm doctor clean lifecycle` - read-only scan for lifecycle rows with zero messages/nodes
