@@ -147,3 +147,28 @@ def test_a_carried_time_cannot_put_a_hidden_vacation_outside_the_year(tmp_path, 
             assert result["reason_code"] == "uncertain_source_observation_time" and result["computation"] is None
         else:
             assert result["finite_coverage"] and result["computation"]["result_value"] == 1
+
+
+def test_a_denial_does_not_cover_the_event_in_the_missing_middle(tmp_path):
+    oslo = "I took a vacation to Oslo on 2023-09-03. "
+    pad = "blue sky " * 50
+    caption = "I never said " + oslo + pad + ". " + oslo + pad
+    with opened(tmp_path) as engine:
+        engine.ingest([{"role": "user", "content": asked(caption, 1), "timestamp": 1_700_000_000.0}, dict(BALI)])
+        result = compile_auto(SimpleNamespace(engine=engine), [], VACATIONS)
+        assert not result["finite_coverage"], result["computation"]
+
+
+def test_repeated_units_do_not_rescan_the_whole_caption():
+    from hermes_lcm.requirements_compiler import _material_clauses
+
+    class Caption(str):
+        searched = 0
+
+        def rfind(self, marker, start, end):
+            self.searched += end - start
+            return super().rfind(marker, start, end)
+
+    caption = Caption("trip. " * 500)
+    assert len(_material_clauses(caption, "trip")) == 500
+    assert caption.searched <= 4 * len(caption)

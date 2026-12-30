@@ -1738,25 +1738,16 @@ def _material_clauses(content: str, unit: str | None) -> list[tuple[int, int, st
         re.IGNORECASE,
     )
     clauses: list[tuple[int, int, str]] = []
-    for match in matcher.finditer(content):
-        start = max(
-            content.rfind(".", 0, match.start()),
-            content.rfind("!", 0, match.start()),
-            content.rfind("?", 0, match.start()),
-            content.rfind("\n", 0, match.start()),
-        ) + 1
-        endings = [
-            value
-            for marker in (".", "!", "?", "\n")
-            if (value := content.find(marker, match.end())) >= 0
-        ]
-        end = min(endings) + 1 if endings else len(content)
+    for sentence in re.finditer(r"[^.!?\n]+[.!?\n]?", content):
+        start, end = sentence.span()
+        if not matcher.search(content, start, end):
+            continue
         while start < end and content[start].isspace():
             start += 1
         while end > start and content[end - 1].isspace():
             end -= 1
         clause = content[start:end]
-        if clause and not any(existing[0] == start and existing[1] == end for existing in clauses):
+        if clause:
             clauses.append((start, end, clause))
     return clauses
 
@@ -1936,9 +1927,13 @@ def _finite_enumeration(
                 saved = _picture_caption(engine, row, content)
             if not saved or is_externalized_placeholder(saved):
                 saved = ""  # No evidence against the preview. Still count its visible events below.
+            visible = [part for _, _, part in _material_clauses(content, contract.requested_unit)
+                       if _source_event_clause(part, role="user", unit=contract.requested_unit, question=question)]
             for _, _, clause in _material_clauses(saved, contract.requested_unit):
-                if _raw_payload_preview_text(clause) in content or not _source_event_clause(
-                        clause, role="user", unit=contract.requested_unit, question=question):
+                if not _source_event_clause(clause, role="user", unit=contract.requested_unit, question=question):
+                    continue
+                preview = _raw_payload_preview_text(clause)
+                if any(preview in part for part in visible):
                     continue
                 session_date, source = _source_session_date(engine, row)
                 occurrence = resolve_occurrence_time(clause, observed_at=row.get("observed_at"),

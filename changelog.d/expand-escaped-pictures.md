@@ -1,0 +1,1 @@
+- Fix: opening an old tool call now replaces a long encoded picture with a short note even when JSON escaped its slashes.

@@ -600,6 +600,7 @@ def test_a_ready_day_text_is_used(chats, monkeypatch):
     chats.start()
     content = chats.ask()["other_chats"][0]["content"]
     assert "The day text about herons." in content and "a plain summary" not in content
+    assert "rawone" not in content and "rawtwo" not in content
 
 
 def test_two_sessions_of_one_chat_each_with_a_day_text_both_stand(chats, monkeypatch):
@@ -1258,6 +1259,31 @@ def test_a_closed_day_with_a_chat_that_was_not_read_is_not_called_whole(chats, s
     assert chats.ask()["coverage"] == "incomplete"
 
 
+def test_a_short_share_preserves_the_handle_and_as_many_quotes_as_fit():
+    text, shortened, missing = recent._fit_other_text([(NOON.date(), 1, '#7 user: ' + '"' * 500)], 101)
+    assert shortened and not missing and text == '#7 user: ' + '"' * 45
+
+
+def test_a_branch_summary_cannot_put_the_copied_prefix_back(chats):
+    chats.hermes(("first", None, "cli", None), ("fork", "first", "cli", '{"_branched_from":"first"}'))
+    chats.say("first", "old question", "old answer")
+    ids = chats.say("fork", "old question", "old answer", "new question", "new answer")
+    chats.summary("fork", "old question and new question", ids)
+    chats.start()
+    answer = json.dumps(chats.ask())
+    assert answer.count("old question") == 1 and "new question" in answer
+
+
+def test_a_predecessor_read_stops_after_the_overflow_row(chats, monkeypatch):
+    from hermes_lcm import day_sources
+    monkeypatch.setattr(day_sources, "_EXACT_MESSAGES_PER_SESSION", 3)
+    _fill(chats, "old", 50, NOON)
+    conn = recent._RecentDayQueries(chats.engine._dag.connection, 1)
+    own = day_sources.own_times(conn, recent.UTC_CALENDAR, "old", ["old"])
+    rows = day_sources.stored_rows(conn, ["old"], NOON.timestamp(), NOON.timestamp() + 60, own)
+    assert len(rows["old"]) == 4 and max(rows["old"])[1] == NOON.timestamp() + 49
+
+
 def test_a_command_line_chat_sees_every_profile_of_the_store(chats):
     chats.say("work", "workword", key="agent:work:local:dm:7", platform="desktop")
     chats.start()
@@ -1313,3 +1339,39 @@ def test_one_later_stored_message_does_not_open_its_whole_session(chats):
     chats.start()
     steps, answer = _steps(chats, f"date:{day.date()}")
     assert "said at night" in json.dumps(answer) and answer["other_chats"][0]["messages"] == 1 and steps < 100
+
+
+def test_a_local_row_cannot_vouch_for_the_platform_of_older_messages(chats):
+    old = chats.say("moved", "phone words", platform="telegram", at=NOON - timedelta(days=2))
+    new = chats.say("moved", "computer words")
+    chats.summary("moved", "mixed history", old + new)
+    chats.start()
+    answer = chats.ask()
+    assert "mixed history" not in json.dumps(answer) and not answer.get("other_chats")
+
+
+def test_other_chat_words_after_a_nul_are_kept(chats):
+    chats.say("old", "before\0behind")
+    chats.start()
+    chat, = chats.ask()["other_chats"]
+    assert "before\0behind" in chat["content"] and not chat["content_truncated"]
+
+
+def test_a_partial_other_chat_makes_a_composed_answer_incomplete(chats):
+    chats.say("old", *["tiny"] * 450)
+    chats.start()
+    chats.summary("new", "our day", chats.say("new", "one", "two"))
+    answer = chats.ask("7d")
+    assert answer["other_chats"][0]["left_out"] == 50
+    assert answer["coverage"] == "incomplete" and "other_chats" in answer["incomplete_reasons"]
+
+
+def test_newest_other_chats_and_their_calls_follow_the_displayed_time(chats):
+    for hour in (9, 12, 14, 16, 18):
+        chats.say(str(hour), "here", at=NOON + timedelta(hours=hour - 12),
+                  stored=NOON + timedelta(hours=14) if hour == 9 else None, **WINDOW)
+    chats.say("other", "there", at=NOON + timedelta(hours=7))
+    chats.start()
+    other, window = chats.ask("7d")["other_chats"]
+    assert other["end"] > window["end"]
+    assert [entry["session_id"] for entry in window["load_rest"]] == ["18", "16", "14", "12"]
