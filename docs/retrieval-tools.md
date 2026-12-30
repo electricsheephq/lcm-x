@@ -439,6 +439,7 @@ network, or deadline failures keep the incoming order and are reported under
 It is a choice, as a cloud provider for embeddings is, and off for everybody: it needs a Voyage key and sends the
 question and the snippets there. What it did in one of our search benchmarks (August 2026, the same window as today):
 the right message came first more often (+5.9 points) and stood among the first ten a little less often (-1.8 points).
+It was a part of the questions; because of the second figure the run with all of them wasn't started.
 
 When the embedding-privacy resolution is ON for the provider, the rerank query and every
 snippet are transformed with the provider-copy transform before transport and validated for

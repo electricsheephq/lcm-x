@@ -1,5 +1,5 @@
 - Removed: `LCM_RECALL_GREP_STEMMED` (let `lcm_grep` look for word forms in its first search). It was off by default and
-  no test showed a gain. `lcm_grep` looks for the words as typed and goes on with other forms by itself when that brings
+  has no measurement. `lcm_grep` looks for the words as typed and goes on with other forms by itself when that brings
   nothing useful. For an `OR` query with the best hits first, pass `sort: "relevance"`.
 - Removed: four settings whose function went earlier: `LCM_NATIVE_RECOVERY` (v0.25.0),
   `LCM_CACHE_FRIENDLY_CONDENSATION_ENABLED`, `LCM_CACHE_FRIENDLY_MIN_DEBT_GROUPS` and

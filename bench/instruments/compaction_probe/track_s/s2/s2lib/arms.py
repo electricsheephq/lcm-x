@@ -7,14 +7,14 @@ import re
 from pathlib import Path
 
 # The managed fleet policy (PCS scripts/rollout-lcm-x-profile.sh `desired`, lines 198-205 of pcs-golden-build-e528dd53),
-# minus temporal rollups (FLEET_EXCLUDED; labelled). Timeout 60 s = the engine default, set explicitly so config.json shows it.
+# minus temporal rollups (FLEET_EXCLUDED; labelled). LCM_NATIVE_RECOVERY=false matches the fleet default (S8). Timeout 60 s = the engine default, set explicitly so config.json shows it.
 FLEET = {
     "LCM_CONTEXT_THRESHOLD": "0.75", "LCM_FRESH_TAIL_COUNT": "24", "LCM_FRESH_TAIL_MAX_TOKENS": "24000",
     "LCM_LEAF_CHUNK_TOKENS": "8000", "LCM_THRESHOLD_FULL_SWEEP_ENABLED": "true",
     "LCM_LARGE_OUTPUT_EXTERNALIZATION_ENABLED": "true", "LCM_LARGE_OUTPUT_EXTERNALIZATION_THRESHOLD_CHARS": "12000",
     "LCM_LARGE_OUTPUT_ACTIVE_REPLAY_STUBBING_ENABLED": "true",
     "LCM_LARGE_OUTPUT_ACTIVE_REPLAY_STUB_THRESHOLD_TOKENS": "6000",
-    "LCM_SUMMARY_TIMEOUT_MS": "60000",
+    "LCM_SUMMARY_TIMEOUT_MS": "60000", "LCM_NATIVE_RECOVERY": "false",  # S8: fleet default false (PCS 8a98585)
     "LCM_SUMMARY_SPEND_MAX_CALLS": "0",  # S8 HARNESS OVERRIDE, see HARNESS_OVERRIDES
     "LCM_TEMPORAL_ROLLUPS_ENABLED": "false",  # FLEET_EXCLUDED, explicit: the product default is on (#1013)
 }
