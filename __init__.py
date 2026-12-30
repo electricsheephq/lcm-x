@@ -47,7 +47,8 @@ def lcm_system_prompt_note(disabled: set[str]) -> str:
     return note.rstrip()
 
 
-# Behind the note where the store counts in the person's own days, in the words that were measured (same test file).
+# Behind the note where the store counts in the person's own days, in the words that were measured
+# (tests/test_issue_900_note_prompt_section.py holds them).
 # In UTC days the sentence brought nothing: "yesterday" is then another day than the person's.
 LCM_ASK_THE_DAY_FIRST_NOTE = (
     "When the question is about a day or a stretch of time (today so far, yesterday, last week, since Monday), "

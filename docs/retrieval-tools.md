@@ -51,7 +51,7 @@ tool. The manifest declares the same 13 tools.
 Programmatic readers can call `lcm_load_session` with `anchor_store_id`, `before` (default 6)
 and `after` (default 12). The anchor must belong to the supplied `session_id`;
 otherwise the tool returns an error without rows. Each side clamps to 0..40,
-and rows come back in store order. Role and inclusive stored-write-time filters
+and rows come back in store order. Role and inclusive time filters (the same as below)
 apply within that window, followed by `after_store_id` and the page limit.
 When `has_more` is true, continue with `after_store_id=next_cursor` without the anchor to read onward
 through the session. `next_cursor` is null when `has_more` is false. Existing internal window callers retain their 12-row clamp per side.
@@ -91,7 +91,8 @@ A summary hit with `detail="snippets"` shows the 300 characters of the summary t
 In a store that counts in [local days](operator-guide.md#local-days), LCM-X's section of the system prompt ends with
 one more sentence: "When the question is about a day or a stretch of time (today so far, yesterday, last week, since
 Monday), call lcm_recent first: the messages you see can be from several days." It needs no setting and costs about 180
-characters in each prompt.
+characters in each prompt. All plugins together have 8,000 characters for such sections; Hermes leaves out a section that
+doesn't fit any more and writes a warning to its log.
 
 Measured on a made-up month with one model (Sonnet 5.6), for a person who lives three hours behind UTC and talks late:
 66 questions about today and yesterday, each answered twice. The table counts the answers that told a thing of another
