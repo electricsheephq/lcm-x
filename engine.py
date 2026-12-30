@@ -4925,15 +4925,18 @@ class LCMEngine(
         # clamps that further, so the two mechanisms compose rather than one
         # discarding the other.
         max_tokens = self._effective_fresh_tail_max_tokens()
+        count = self._config.fresh_tail_count
         if self._pressure_yield_tail_token_limit > 0:
             max_tokens = (
                 min(max_tokens, self._pressure_yield_tail_token_limit)
                 if max_tokens > 0
                 else self._pressure_yield_tail_token_limit
             )
+            # A finished exchange can fit the token cap but span more than 24 rows.
+            count = max(count, getattr(self._foreground_budget, "exchange_rows", 0))
         return resolve_fresh_tail_boundary(
             messages,
-            fresh_tail_count=self._config.fresh_tail_count,
+            fresh_tail_count=count,
             fresh_tail_max_tokens=max_tokens,
         )
 

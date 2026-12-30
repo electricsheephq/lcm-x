@@ -445,6 +445,7 @@ OBSERVED_ATTRIBUTES = (
     "_last_leaf_level_3_verbatim",
     "_last_leaf_summary_model",
     "_last_overflow_recovery_failed",
+    "_last_room_load",
     "_last_stub_first_exit",
     "_last_threshold_full_sweep",
     "_latest_user_context_anchor",
@@ -864,6 +865,8 @@ def state(engine: Any, canonical: Canonical) -> dict[str, Any]:
             continue
         if name in {"_recovery_floor_shortfall", "_recovery_streak"} and not getattr(engine, name, None):
             continue
+        if name == "_last_room_load" and getattr(engine, name, None) is None:
+            continue  # Only an unusually high fixed cost carries an observation to the next pass.
         if name in {"_store_complete_larger", "_store_complete_larger_stamp_charge"}:
             continue  # #3081: scratch of one choice. The larger leaf has its own regressions.
         value = observed_attribute(engine, name)
