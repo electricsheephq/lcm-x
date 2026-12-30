@@ -31,7 +31,7 @@ ARMS = dict(main={}, stamps=STAMP, cover=COVER, cite=CITE, span=SPAN,
 PLACES = ("summary", "search", "both")
 INSTRUCTION = (
     "Use no tools. Read only the supplied fictional log. Answer in {zone} local calendar days. "
-    "Timestamped summary entries and citation days use UTC. Literal booking dates are local. "
+    "Timestamped summary entries and citation days use {zone}. Literal booking dates are local. "
     "A range covers a whole summary. timestamp and stored indicate storage. "
     "A message date is when the statement was made, not necessarily when its subject happens. "
     "Return just a JSON array of six strings in order. Use ? for anything you cannot establish. "
@@ -126,7 +126,9 @@ def measure(tmp_path, monkeypatch, i, place, arm):
         return _summary_reply(nonce, extract(messages, i % 3 != 0))
 
     _stub_summary_provider(monkeypatch, provider)
-    with engine_context(tmp_path, window=16000, conversation_id="workshop", **ARMS[arm]) as e:
+    with engine_context(tmp_path, window=16000, conversation_id="workshop", **{**dict(summary_prompt_version=1,
+                        summary_input_stamps=False, summary_coverage_line=False, summary_citation_dates=False,
+                        recall_summary_event_time=False), **ARMS[arm]}) as e:
         ids = [e._store.append("previous", dict(role="user", content=text, timestamp=day.timestamp()))
                for day, text in archived]
         assert rollup_periods.engine_calendar(e).name == start.tzinfo.key

@@ -783,13 +783,13 @@ Useful environment variables:
 | `LCM_EXPANSION_MODEL` | summary model / auxiliary | Override `lcm_expand_query` synthesis model |
 | `LCM_EXPANSION_CONTEXT_TOKENS` | `32000` | Context budget used by the auxiliary LLM for `lcm_expand_query` |
 | `LCM_SUMMARY_TIMEOUT_MS` | `120000` | Timeout for one summarization call (inherits `auxiliary.compression.timeout` when that is set); the foreground time budget can cut a call shorter. While neither is set, a day rollup gets 300 seconds a call and a week or month rollup 600. For this, exactly 120 in the Hermes profile counts as not set, because older Hermes versions saved their default there. |
-| `LCM_SUMMARY_PROMPT_VERSION` | `1` | Selects version `1`, `2`, `3`, `4`, or `5`. Unsupported values fall back to `1` with a config warning. See [Summary prompt version](#summary-prompt-version). |
-| `LCM_SUMMARY_INPUT_STAMPS` | `false` | Add message IDs and times to leaf summary input and the current date and time to leaf and merge prompt policy. A tilde marks save times. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
+| `LCM_SUMMARY_PROMPT_VERSION` | `4` | Selects version `1`, `2`, `3`, `4`, or `5`. Unsupported values fall back to `4` with a config warning. See [Summary prompt version](#summary-prompt-version). |
+| `LCM_SUMMARY_INPUT_STAMPS` | `true` | Add message IDs and times to leaf summary input and the current date and time to leaf and merge prompt policy. A tilde marks save times. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
 | `LCM_SUMMARY_SENDER_PLATFORMS` | `telegram,discord,whatsapp,whatsapp_cloud,slack,signal,mattermost,matrix,sms,dingtalk,feishu,wecom,weixin,bluebubbles,qqbot,yuanbao,desktop,local` | Version `5` sender allowlist with stamps. Empty or invalid values warn and keep the default. Including `*` allows every platform. |
-| `LCM_SUMMARY_COVERAGE_LINE` | `false` | Prefix newly published leaf and condensed summaries with time and ID ranges computed from their stored source messages. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
+| `LCM_SUMMARY_COVERAGE_LINE` | `true` | Prefix newly published leaf and condensed summaries with time and ID ranges computed from their stored source messages. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
 | `LCM_SUMMARY_COVERAGE_LINE_LEGACY` | `false` | Show a `Covers:` line in the assembled prompt for summaries that lack one, using their stored source messages. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
-| `LCM_SUMMARY_CITATION_DATES` | `false` | In a new summary that covers more than one local day, write the day beside a cited message number where the line shows no date. Needs `LCM_SUMMARY_COVERAGE_LINE=true`, `LCM_SUMMARY_INPUT_STAMPS=true` and prompt version `4` or `5`. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
-| `LCM_SUMMARY_TIME_ZONE` | `UTC` | IANA display time zone for stamps, the prompt date and coverage lines. Unknown or unavailable zones fall back to UTC with a config warning. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. It is also the first source of a new store's own time zone, and with `LCM_LOCAL_DAYS=true` it sets the days of any store; a change of days rebuilds the rollups. See [Local days](#local-days). |
+| `LCM_SUMMARY_CITATION_DATES` | `true` | In a new summary that covers more than one local day, write the day beside a cited message number where the line shows no date. Needs `LCM_SUMMARY_COVERAGE_LINE=true`, `LCM_SUMMARY_INPUT_STAMPS=true` and prompt version `4` or `5`. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
+| `LCM_SUMMARY_TIME_ZONE` | `UTC` | New summaries follow the store’s days. This IANA setting supplies the clock where no store zone is recorded, otherwise UTC if unset. Unknown or unavailable zones fall back to UTC with a config warning. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. It is also the first source of a new store's own time zone, and with `LCM_LOCAL_DAYS=true` it sets the days of any store; a change of days rebuilds the rollups. See [Local days](#local-days). |
 | `LCM_TEMPORAL_ROLLUPS_ENABLED` | `true` | Build day, week and month summaries after compactions and in other background passes, as with the previous defaults. |
 | `LCM_ROLLUP_PAGED_READ_ENABLED` | `true` | Enables paged reads in day, week and month rollup builds. Pages hold 4,096 rows, plus one where needed to detect another page or overflow. The build fails above 65,536 scope or aggregate sources, lineage roots, nodes or edges. Set to `false` to use the 4,096-row work limit. Command inspection, recent retrieval and the maintenance existence check still read a rollup's sources in one statement. |
 | `LCM_ROLLUP_DAILY_TARGET_TOKENS` | `5000` | Target size for daily rollup summarization; for a day built the older way, the prompt names at most half of the day's input (#3778) |
@@ -829,8 +829,8 @@ Useful environment variables:
 | `LCM_RECALL_GUIDANCE` | `v1` | `recall_guidance` (YAML `lcm.recall_guidance`; environment wins). `look` keeps the tool descriptions of `v1` and adds one paragraph to LCM-X's section of the system prompt that says when to search the store; see [when to look something up](retrieval-tools.md#when-to-look-something-up). `v2` adds guidance for questions spanning sessions and advertises `lcm_load_session` anchor parameters. With `detail="answer_ready"`, `lcm_recall` reports `provenance.answer_ready.sessions_delivered` and `sessions_in_pool` (distinct sessions in the ranked pool). When fewer sessions were delivered than are in the pool, call again with `exclude_session_ids` set to the sessions already read. Values are stripped and lowercased; other values use `v1`. Internal recall is unchanged. See [retrieval tools](retrieval-tools.md). |
 | `LCM_RECALL_MIN_SESSIONS` | `0` | Removed in v0.36.0; still read, without effect, with one log line at start. The call's own `min_sessions` argument stays; the model is told about it with `LCM_RECALL_GUIDANCE=v2`. |
 | `LCM_RECALL_SESSION_HINTS` | `false` | Removed in v0.36.0; still read, without effect, with one log line at start. `expand_hint` opens a hit, and `lcm_load_session` with `after_store_id` reads on from it. |
-| `LCM_RECALL_SUMMARY_EVENT_TIME` | `false` | Config field `recall_summary_event_time` (also `lcm.recall_summary_event_time` in config.yaml; the environment wins). `true` gives model-called `lcm_recall` summary hits `event_time_start`/`event_time_end`: the earliest and latest host `observed_at` over all their source messages, never LCM's write time, omitted when no source has one. A late or failed read omits them for every summary and sets `provenance.summary_event_time_unavailable` (`deadline` or `read_error`). Internal recall keeps its existing output. |
-| `LCM_EVENT_TIME_DATES` | `true` | Config field `event_time_dates`. On: the raw-message date filters of `lcm_grep`, `lcm_recall` and `lcm_load_session`, and `lcm_recent`'s by-day event-time checks (which day a message counts for, and the empty-day check), use a message's host time when it is on or after January 1, 2000 UTC and at most five minutes after storage, else its stored time; for its day, `lcm_recent` also asks that the message was stored at least five minutes after that day had ended ([the rule](retrieval-tools.md)); before verifying an empty day, `lcm_recent` also checks the family's recorded predecessor sessions; in this check a row's host time counts only if its conversation ID is the current one or blank. `false` returns all of these to stored time, and by-day coverage checks only the current conversation family. With the switch off, the opt-in summary event-time display (`LCM_RECALL_SUMMARY_EVENT_TIME`) still shows event times read from host observed times, while a time-bounded search uses stored time. So a summary can show a day that a search bounded to that day does not return. |
+| `LCM_RECALL_SUMMARY_EVENT_TIME` | `true` | Config field `recall_summary_event_time` (also `lcm.recall_summary_event_time` in config.yaml; the environment wins). `true` gives model-called `lcm_recall` summary hits `event_time_start`/`event_time_end`: the earliest and latest host `observed_at` over all their source messages, never LCM's write time, omitted when no source has one. A late or failed read omits them for every summary and sets `provenance.summary_event_time_unavailable` (`deadline` or `read_error`). Internal recall keeps its existing output. |
+| `LCM_EVENT_TIME_DATES` | `true` | Config field `event_time_dates`. On: the raw-message date filters of `lcm_grep`, `lcm_recall` and `lcm_load_session`, and `lcm_recent`'s by-day event-time checks (which day a message counts for, and the empty-day check), use a message's host time when it is on or after January 1, 2000 UTC and at most five minutes after storage, else its stored time; for its day, `lcm_recent` also asks that the message was stored at least five minutes after that day had ended ([the rule](retrieval-tools.md)); before verifying an empty day, `lcm_recent` also checks the family's recorded predecessor sessions; in this check a row's host time counts only if its conversation ID is the current one or blank. `false` returns all of these to stored time, and by-day coverage checks only the current conversation family. With the switch off, the summary event-time display (`LCM_RECALL_SUMMARY_EVENT_TIME`) still shows event times read from host observed times, while a time-bounded search uses stored time. So a summary can show a day that a search bounded to that day does not return. |
 | `LCM_RECALL_ADJACENT_REPLY` | `false` | Removed in v0.36.0; still read, without effect, with one log line at start. `lcm_load_session` with `after_store_id` reads what came after a message. |
 | `LCM_RECALL_SNIPPET_WINDOW_HITS` | `0` | Removed in v0.36.0; still read, without effect, with one log line at start. `lcm_expand` with the `store_id` of a hit reads the whole message. |
 | `LCM_RECALL_LATER_STATEMENTS` | `0` | Removed in v0.36.0; still read, without effect, with one log line at start. Both statements stay findable; `event_time` and `stored` say which one is newer. |
@@ -846,7 +846,20 @@ Useful environment variables:
 
 ### Summary prompt version
 
-`LCM_SUMMARY_PROMPT_VERSION` (env only, default `1`) selects the summariser prompts for leaves, condensed nodes and
+The four switches are independent. To return to the previous defaults, use the following environment settings.
+
+```dotenv
+LCM_SUMMARY_PROMPT_VERSION=1
+LCM_SUMMARY_INPUT_STAMPS=false
+LCM_SUMMARY_COVERAGE_LINE=false
+LCM_SUMMARY_CITATION_DATES=false
+LCM_RECALL_SUMMARY_EVENT_TIME=false
+```
+
+The upgrade leaves stored summaries alone. The optional legacy line changes the cached prefix when
+an older summary first appears with that line. Later renders reuse it. Leave it off to avoid that change.
+
+`LCM_SUMMARY_PROMPT_VERSION` (env only, default `4`) selects the summariser prompts for leaves, condensed nodes and
 rollups. Version `1` is unchanged: the same prompts and the same output ceiling (2x the summary budget) as before.
 Version `2` is opt-in: level 1 asks for six fixed headings and exact values, the focus directives move from the
 untrusted topical data into the trusted policy (only the topic label stays in the transcript message, tagged
@@ -884,7 +897,10 @@ precedence. Enter a comma-separated list. Names are lowercased on load. Other ta
 `USER(NO SENDER)`. The tags appear when LCM-X finds sender evidence for the conversation and the call
 includes a tagged user line. A recorded sender identifies the account the host named, and establishing
 who typed the line requires separate evidence.
-Set `LCM_SUMMARY_TIME_ZONE=Asia/Tokyo` to display times in that zone. The default is UTC.
+The writer sees the zone name and current offset. Each end of a new `Covers:` line shows its own
+UTC offset, so a Los Angeles summary can start at `-08` in winter and end at `-07` in summer.
+Citation days follow those local days. Moving the store to Bangkok changes new summaries to `+07`.
+The move leaves the dates and offsets in earlier summaries as written.
 
 ### Local days
 
@@ -926,8 +942,8 @@ store that is made while it is set gets no zone of its own; without the setting 
 
 One store has one zone. If processes start with two different zones set, each start moves the store once. If this
 machine does not know the store's zone, `lcm_recent` answers in UTC days from summaries, says so in `time_zone_note`,
-and no rollup is built or changed. The zone of the store does not change the times that `LCM_SUMMARY_INPUT_STAMPS` and
-the coverage lines show; those follow `LCM_SUMMARY_TIME_ZONE`.
+and no rollup is built or changed. New summaries follow the stored day zone. Without a zone of its own,
+the store uses `LCM_SUMMARY_TIME_ZONE` for summary display, falling back to UTC.
 
 **What a local day is.** Weeks start on the local
 Monday and months on the local first. `today` and `yesterday` follow the zone, the response of
@@ -972,7 +988,7 @@ A leaf stored whole preserves source lines that look like the generated coverage
 Rollups strip any exact coverage lines copied to the start of their output.
 
 `LCM_SUMMARY_COVERAGE_LINE_LEGACY=true` derives the same time and ID range when a summary without a
-coverage line is assembled into the prompt. It uses `LCM_SUMMARY_TIME_ZONE` and stores the line in
+coverage line is assembled into the prompt. It uses the summary clock and stores the line in
 metadata for repeat renders. Summary text and message rows stay as written. Turning the setting off
 hides the derived line in newly assembled prompts. A derived line keeps the time zone it was written
 in: after a change to `LCM_SUMMARY_TIME_ZONE` only lines derived later use the new zone. A line is
@@ -998,7 +1014,9 @@ The year appears only when the summary covers more than one year.
 The setting has an effect only with the coverage line, input stamps and prompt version `4` or `5`:
 without stamps the messages reach the model without their numbers. For the same reason LCM-X adds no
 days to a summary rewritten by level-3 repair. Existing summaries keep their text.
-An issue or pull request number written as `(#12)` also gets a day when the summary covers message 12.
+An explicit `issue (#12)` or `PR (#12)` stays as written. A bare `(#12)` can still mean either a
+message or a ticket. It gets a day if message 12 belongs to the summary. If a leaf was made without
+numbered labels, it gains no citation dates when published after the update.
 
 Versions `4` and `5` use their own merge contracts in the first temporal rollup prompt and their level-2
 contracts on retry. Level-3 repair uses version `1` prompts at the node's depth. Both paths use plain input

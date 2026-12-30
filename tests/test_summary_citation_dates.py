@@ -28,6 +28,9 @@ BACKGROUND = "An invented observation about a bell and a door. " * 16
 
 @pytest.mark.parametrize(("line", "expected"), [
     ("- Ring the bell (#11).", "- Ring the bell (#11 on 04-01)."),
+    ("- See issue (#11).", "- See issue (#11)."),
+    ("- See PR (#11).", "- See PR (#11)."),
+    ("Covers: bells (#11).", "Covers: bells (#11 on 04-01)."),
     ("- Paint it (#15).", "- Paint it (#15 on ~04-02)."),
     ("- Both (#19, #11).", "- Both (#19, #11 on 04-01 to 04-03)."),
     ("- Both (#19, #15).", "- Both (#19, #15 on ~04-02 to 04-03)."),
@@ -510,10 +513,10 @@ def test_prepared_leaf_is_reused_after_enabling_citation_dates(tmp_path, monkeyp
 
 def test_citation_dates_config_is_env_only(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    assert not LCMConfig.from_env().summary_citation_dates
-    (tmp_path / "config.yaml").write_text("lcm:\n  summary_citation_dates: true\n", encoding="utf-8")
+    assert LCMConfig.from_env().summary_citation_dates
+    (tmp_path / "config.yaml").write_text("lcm:\n  summary_citation_dates: false\n", encoding="utf-8")
     yaml_only = LCMConfig.from_env()
-    assert not yaml_only.summary_citation_dates
+    assert yaml_only.summary_citation_dates
     assert "summary_citation_dates" in yaml_only.ignored_config_yaml_lcm_keys
 
     monkeypatch.setenv("LCM_SUMMARY_CITATION_DATES", "true")
@@ -536,3 +539,20 @@ def test_citation_dates_warn_once_when_requirements_are_missing(tmp_path, monkey
         "LCM_SUMMARY_CITATION_DATES has no effect unless LCM_SUMMARY_COVERAGE_LINE=true, "
         "LCM_SUMMARY_INPUT_STAMPS=true and LCM_SUMMARY_PROMPT_VERSION is 4 or 5",
     ] if warn else [])
+
+
+def test_missing_input_labels_do_not_turn_a_number_into_a_message_date(tmp_path, monkeypatch):
+    instance = _engine(tmp_path, **SETTINGS, background_leaf_prep_enabled=False)
+    try:
+        view = _dated_view(instance)[:32]
+        instance.ingest(view)
+        first = instance._store.connection.execute("SELECT MIN(store_id) FROM messages WHERE role='user'").fetchone()[0]
+        reply = f"- Ring (#{first})." + HINT
+        monkeypatch.setattr(instance, "_selected_leaf_stamps", lambda *a, **k: {})
+        monkeypatch.setattr(escalation, "_invoke_summary_llm", lambda *a, **k: reply)
+        _compress(instance, view)
+        leaf = _nodes(instance)[0]
+        assert first in leaf.source_ids
+        assert leaf.summary.startswith("Covers: ") and leaf.summary.endswith(reply)
+    finally:
+        instance.shutdown()

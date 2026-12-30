@@ -81,13 +81,13 @@ def test_policy_context_uses_one_clock_and_the_configured_zone(monkeypatch):
     assert summary_stamps.summary_policy_context(config, merge=True) == ""
 
 
-@pytest.mark.parametrize(("raw", "version"), [("4", 4), ("6", 1)])
+@pytest.mark.parametrize(("raw", "version"), [("4", 4), ("6", 4)])
 def test_config_accepts_4(monkeypatch, raw, version):
     monkeypatch.setenv("LCM_SUMMARY_PROMPT_VERSION", raw)
     config = LCMConfig.from_env()
     assert config.summary_prompt_version == version
     assert any(w.startswith("unsupported env LCM_SUMMARY_PROMPT_VERSION=")
-               for w in config.config_source_warnings) is (version == 1)
+               for w in config.config_source_warnings) is (raw == "6")
 
 
 def test_invalid_hand_built_zone_falls_back_to_utc_once(monkeypatch, caplog):
@@ -379,7 +379,8 @@ def test_main_prompts_and_route_fingerprint_are_unchanged(version, prompt_hash, 
         prompts.append(escalation._build_l1_prompt(TEXT, 80, depth, FOCUS, CUSTOM, version))
         prompts.append(escalation._build_l2_prompt(TEXT, 40, FOCUS, CUSTOM, version, depth=depth))
     assert sha256("\0".join(prompts).encode()).hexdigest() == prompt_hash
-    assert leaf_prep.route_fingerprint(LCMConfig(summary_prompt_version=version)) == route_hash
+    assert leaf_prep.route_fingerprint(LCMConfig(
+        summary_prompt_version=version, summary_input_stamps=False, summary_coverage_line=False)) == route_hash
 
 
 @pytest.mark.parametrize("version", [1, 2, 3, 4, 5])

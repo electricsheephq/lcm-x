@@ -420,6 +420,9 @@ def test_all_tools_after_compaction(tmp_path, monkeypatch):
         fresh_tail_count=2,  # Keep the latest turn fresh while allowing both days to compact.
         leaf_chunk_tokens=400,  # Produce enough small leaves to reach the default merge fan-in.
         l3_truncate_tokens=64,  # Put each leaf above the verbatim-source shortcut.
+        # The scripted matcher needs the original role headers, verbatim replies and three-level prefix.
+        summary_prompt_version=1, summary_input_stamps=False, summary_coverage_line=False,
+        summary_citation_dates=False, recall_summary_event_time=False,
         summary_prefix_target_tokens=75,  # Leave room for the condensed prefix to finish the sweep.
     ) as engine:
         # Finish the bind pass before any leaves are published. Each compaction

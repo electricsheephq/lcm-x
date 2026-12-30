@@ -620,6 +620,7 @@ def test_a_chain_whose_first_row_is_glued_into_the_summary_carrier_is_promoted(
 
 
 def test_prepared_chain_cannot_use_an_accounted_lookalike_for_a_glued_row(engine, provider, _isolated):
+    engine._config.summary_coverage_line = False  # Compare the exact provider text below.
     view = _crossing_view(engine)
     engine._config.background_leaf_prep_enabled = False
     result = engine.compress(view, current_tokens=tokens.count_messages_tokens(view))
@@ -1480,13 +1481,14 @@ def test_r5_changed_focus_would_require_a_new_foreground_summary(
     provider.result = lambda prompt: (
         new_summary if f"Primary focus: {new_focus}" in prompt else old_summary
     )
+    engine._config.summary_coverage_line = False  # Compare the exact provider text below.
     view = _crossing_view(engine)
     view[-2]["content"] = old_focus + PAD
     _turn_end(engine, view, tokens_now=engine.threshold_tokens + CHUNK)
     chain = leaf_prep.ready_chain(engine._store.db_path, "conv", 0)
     assert chain and chain[0].summary == old_summary
 
-    foreground = _engine(tmp_path / "foreground", background_leaf_prep_enabled=False)
+    foreground = _engine(tmp_path / "foreground", background_leaf_prep_enabled=False, summary_coverage_line=False)
     try:
         foreground.compress(
             view, current_tokens=foreground.threshold_tokens + CHUNK,

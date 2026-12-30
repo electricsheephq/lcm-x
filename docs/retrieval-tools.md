@@ -93,13 +93,9 @@ The setting leaves internal recall consumers unchanged, including pre-answer ret
 output and schemas. Agentic FMP runs must set it through `--recall-option`;
 FMP constructs its config explicitly and ignores environment overrides.
 
-Set `recall_summary_event_time: true` (or `LCM_RECALL_SUMMARY_EVENT_TIME=true`,
-which wins over the YAML key) to give model-called `lcm_recall` summary hits
-the span of their events:
-
-```bash
-hermes config set lcm.recall_summary_event_time true
-```
+By default, model-called `lcm_recall` shows the UTC range of known message times for summary hits.
+Set `lcm.recall_summary_event_time: false` in YAML or `LCM_RECALL_SUMMARY_EVENT_TIME=false` in the
+environment to turn it off. The environment wins.
 
 `event_time_start` and `event_time_end` are the earliest and latest host
 `observed_at` over the summary's stored source messages, through condensed nodes,

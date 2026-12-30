@@ -1613,10 +1613,10 @@ class LCMConfig:
     recall_delivery_unit: str = "hits"  # Removed in v0.36.0; read and ignored.
     recall_delivery_order: str = "score"  # Removed in v0.36.0; read and ignored.
     recall_hide_copies: str = "off"  # Removed in v0.36.0; read and ignored.
-    # Opt-in: model-called lcm_recall summary hits carry event_time_start/end,
+    # Model-called lcm_recall summary hits carry event_time_start/end,
     # the MIN/MAX host observed_at over all their source messages (never write
-    # time). Default-off keeps every response byte-identical.
-    recall_summary_event_time: bool = False
+    # time). False retains the old response.
+    recall_summary_event_time: bool = True
     recall_adjacent_reply: bool = False  # Removed in v0.36.0; read and ignored.
     recall_snippet_window_hits: int = 0  # Removed in v0.36.0; read and ignored.
     recall_extra_entries: int = 0  # Removed in v0.36.0; read and ignored.
@@ -1754,7 +1754,7 @@ class LCMConfig:
     # ceiling; 2 = v2 prompts, focus directives in the policy, 3x ceiling;
     # 3 = version 1 with name/value pairing rules at merge depths.
     # 4 and 5 record dated events and keep the original 2x ceiling.
-    summary_prompt_version: int = 1
+    summary_prompt_version: int = 4
     # #787 slice 1: prepare leaf summaries off-turn and publish them at the threshold crossing (default off).
     background_leaf_prep_enabled: bool = False
     # #787: the background preparation's own spend guard: at most this many summariser calls per window.
@@ -1783,15 +1783,15 @@ class LCMConfig:
     hermes_context_timeout_seconds: float = 0.0
     background_merge_prep_enabled: bool = False
 
-    summary_input_stamps: bool = False
-    summary_coverage_line: bool = False
+    summary_input_stamps: bool = True
+    summary_coverage_line: bool = True
     summary_time_zone: str = "UTC"
     summary_sender_platforms: str = DEFAULT_SUMMARY_SENDER_PLATFORMS
     # The history switches came after the summary fields; appended last for the same reason.
     recall_exact_rerun_enabled: bool = False  # Removed in v0.36.0; read and ignored.
     rollup_paged_read_enabled: bool = True
     # The citation-date switch came after the history switches; appended last for the same reason.
-    summary_citation_dates: bool = False
+    summary_citation_dates: bool = True
     rollup_builds_per_turn: int = 0  # Removed in v0.36.0; read and ignored.
     rollup_lookback_days: int = 90  # Removed in v0.36.0; read and ignored.
     summary_coverage_line_legacy: bool = False  # Appended for positional compatibility.
@@ -2074,8 +2074,8 @@ class LCMConfig:
             "LCM_SUMMARY_PROMPT_VERSION", c.summary_prompt_version
         )
         if c.summary_prompt_version not in (1, 2, 3, 4, 5):
-            warning = f"unsupported env LCM_SUMMARY_PROMPT_VERSION={c.summary_prompt_version!r} ignored; using 1"
-            c.summary_prompt_version, source = 1, "default"
+            warning = f"unsupported env LCM_SUMMARY_PROMPT_VERSION={c.summary_prompt_version!r} ignored; using 4"
+            c.summary_prompt_version, source = 4, "default"
         _record("summary_prompt_version", source, warning)
         # #671 stub-first exit target; an out-of-range value falls back to the built-in target with a warning.
         c.stub_first_exit_target_ratio, source, warning = _parse_float_env_with_source(
@@ -2184,7 +2184,7 @@ class LCMConfig:
                 _record("recall_summary_event_time", source)
             else:
                 _record("recall_summary_event_time", "default",
-                        f"invalid {source[len('config_yaml:'):]}={raw!r} ignored; using false")
+                        f"invalid {source[len('config_yaml:'):]}={raw!r} ignored; using true")
 
         # Pattern-list overrides carry a source sidecar and stay explicit.
         raw_sensitive_patterns = lcm_env_get("LCM_SENSITIVE_PATTERNS")

@@ -191,6 +191,11 @@ def committed_stamp_times(conn, source_ids) -> tuple[TimeStamp, ...]:
     return tuple(sorted((store_id, *best_row_time(saved, observed)) for store_id, saved, observed in rows))
 
 
+def summary_zone_name(config) -> str:
+    """The bound store's calendar. An unbound job keeps its configured clock."""
+    return getattr(config, "_summary_day_zone", None) or getattr(config, "summary_time_zone", "UTC")
+
+
 def summary_zone(name: str) -> tzinfo:
     try:
         return timezone.utc if name == "UTC" else ZoneInfo(name)
@@ -216,7 +221,7 @@ def summary_policy_context(config, *, merge: bool) -> str:
     try:
         if not getattr(config, "summary_input_stamps", False):
             return ""
-        name = getattr(config, "summary_time_zone", "UTC")
+        name = summary_zone_name(config)
         zone = summary_zone(name)
         if zone is timezone.utc:
             name = "UTC"
@@ -379,7 +384,7 @@ def stamped_leaf_cost(
     Reserve the most expensive possible sender variant so both selectors can
     size a prefix without changing which sender annotations are published.
     """
-    zone = summary_zone(getattr(config, "summary_time_zone", "UTC"))
+    zone = summary_zone(summary_zone_name(config))
     tag_origins = origin_tags_enabled(config)
     code_suffix = ""
     if getattr(config, "summary_input_stamps", False):
@@ -432,7 +437,7 @@ def stamped_leaf_transcript_cap(config, cap: int, *, focus_topic: str | None = N
     """Reserve the measured prompt policy, request envelope and focus brief."""
     from .escalation import _leaf_request_overhead_tokens, _normalized_focus_topic
 
-    name = getattr(config, "summary_time_zone", "UTC")
+    name = summary_zone_name(config)
     # The variable clock fields have the same widths as in a real request.
     context = _leaf_stamp_policy(f"Now: 2000-12-31 23:59 ({name}, UTC+00:00).")
     if origin_tags_enabled(config):
@@ -694,7 +699,7 @@ def _annotate_citation_dates(
     heading_days: set[tuple[int | None, int, int]] = set()
     original_lines = summary.split("\n")
     for line, visible in zip(original_lines, _citation_prose_lines(original_lines), strict=True):
-        if visible is None or line.startswith("Covers:") or line.lstrip().startswith("Expand for details about:"):
+        if visible is None or _COVERAGE_LINE.fullmatch(line.rstrip()) or line.lstrip().startswith("Expand for details about:"):
             lines.append(line)
             continue
         # A known citation like (#11-12) is a range, even if it looks like a date.
@@ -710,6 +715,9 @@ def _annotate_citation_dates(
 
         def annotate(match: re.Match[str]) -> str:
             if visible[match.start()] != "(":
+                return match[0]
+            # An explicitly named issue or pull request can share a number with a source row.
+            if re.search(r"\b(?:issue|PR|pull request)\s*$", visible[:match.start()], re.I):
                 return match[0]
             numbers = _citation_numbers(match)
             if not all(number in cited_days for number in numbers):

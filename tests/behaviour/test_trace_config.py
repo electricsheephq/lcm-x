@@ -44,6 +44,11 @@ def test_scenario_override_is_visible(canonical):
     assert canonical.value(LCMConfig(fresh_tail_count=2)) == {
         "__trace_config__": 1, "fresh_tail_count": 2,
         "local_days": None,
+        "recall_summary_event_time": True,
+        "summary_prompt_version": 4,
+        "summary_input_stamps": True,
+        "summary_coverage_line": True,
+        "summary_citation_dates": True,
         "ollama_base_url": "http://127.0.0.1:11434",
         "rollup_from_first_level": None,
         "rollup_paged_read_enabled": True,

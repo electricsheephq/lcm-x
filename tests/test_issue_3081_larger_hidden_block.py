@@ -31,7 +31,9 @@ def make_engine(tmp_path, monkeypatch):
     monkeypatch.setattr(summary_input_clip, "count_tokens", tokens.count_tokens)
     prompts = Mock(return_value=SUMMARY)
     monkeypatch.setattr(escalation, "_invoke_summary_llm", prompts)
+    # The byte and prefix-size controls count plain [USER] lines. The stamped cases opt in below.
     config = LCMConfig(
+        summary_input_stamps=False, summary_coverage_line=False, summary_prompt_version=1,
         database_path=str(tmp_path / "lcm.db"), context_threshold=0.001,
         fresh_tail_count=8, fresh_tail_max_tokens=0, leaf_chunk_tokens=N,
         dynamic_leaf_chunk_enabled=False, threshold_full_sweep_enabled=False,

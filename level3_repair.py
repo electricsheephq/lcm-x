@@ -18,7 +18,7 @@ from .escalation import (
 )
 from .maintenance import backup_database
 from .message_content import canonical_text
-from .summary_stamps import warn_summary_annotation, with_coverage_line
+from .summary_stamps import summary_zone_name, warn_summary_annotation, with_coverage_line
 from .tokens import count_messages_tokens, count_tokens
 from .vector_store import VectorStore
 
@@ -187,7 +187,7 @@ def _commit_group(engine, rows, group, new) -> str:
                 try:
                     source_ids, source_type = rows[node_id][5:7]
                     annotated = with_coverage_line(
-                        conn, json.loads(source_ids), source_type, text, getattr(cfg, "summary_time_zone", "UTC"),
+                        conn, json.loads(source_ids), source_type, text, summary_zone_name(cfg),
                     )
                     tokens = count_tokens(annotated)
                     text = annotated

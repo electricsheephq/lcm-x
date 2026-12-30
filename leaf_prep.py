@@ -52,6 +52,7 @@ from .summary_attempt import is_summary_quota_error
 from .summary_input_clip import share_previews
 from .summary_prefix import is_cover_note
 from .summary_stamps import (
+    summary_zone_name,
     DateAudit, SenderOrigins, TimeStamp, UserOriginTags, merge_append_source_ids, origin_tags_enabled,
     stamped_leaf_cost, stamped_leaf_transcript_cap, user_origin_flags, user_origin_snapshot, warn_summary_annotation,
 )
@@ -210,13 +211,27 @@ def route_fingerprint(config) -> str:
         )
     ]
     if getattr(config, "summary_input_stamps", False):
-        values.extend((True, getattr(config, "summary_time_zone", "UTC")))
+        values.extend((True, summary_zone_name(config)))
     if getattr(config, "summary_coverage_line", False):
         values.append("summary_coverage_line")
     if origin_tags_enabled(config):
         values.append(config.summary_sender_platforms)
     payload = json.dumps(values, ensure_ascii=False, separators=(",", ":"), default=str)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def route_matches(piece, config, fingerprint: str) -> bool:
+    """Keep the original fingerprint, including for a v1 piece carried across the date switch."""
+    if piece.route_fingerprint == fingerprint:
+        return True
+    if not (config.summary_prompt_version == 4 and config.summary_input_stamps and config.summary_coverage_line
+            and config.summary_citation_dates):
+        return False
+    # Change only the old date defaults. The model, sizing, policy, privacy settings and all source checks still apply.
+    previous = copy.copy(config)
+    previous.summary_prompt_version = 1
+    previous.summary_input_stamps = previous.summary_coverage_line = False
+    return piece.route_fingerprint == route_fingerprint(previous)
 
 
 def _decoded(calls):
@@ -706,7 +721,7 @@ class _LeafPrep:
             for ids, merge in list(merges.items()):
                 sources = [current.get(node_id) for node_id in ids]
                 if (
-                    merge.route_fingerprint != fingerprint
+                    not route_matches(merge, config, fingerprint)
                     or any(node is None or node.depth != merge.source_depth for node in sources)
                     or merge.source_digest != merge_source_digest(sources)
                     or (selected != ids and set(selected) == set(ids))
@@ -1198,7 +1213,7 @@ class _LeafPrep:
             return False
         bounds = levels(job.threshold_tokens, job.context_length, job.config.leaf_chunk_tokens)
         freed = sum(leaf.source_tokens - leaf.summary_tokens for leaf in self.peek_leaf_chain(job)
-                    if leaf.route_fingerprint == job.fingerprint)
+                    if route_matches(leaf, job.config, job.fingerprint))
         return bounds is not None and freed >= job.threshold_tokens - bounds[1]
 
     def _prepare_merges(self, job: _Job, conn: sqlite3.Connection) -> None:
@@ -1213,7 +1228,7 @@ class _LeafPrep:
             with self._condition:
                 merges = self._merges.get(job.key, {})
                 cached = merges.get(ids)
-                if cached and (cached.source_digest, cached.route_fingerprint) == signature:
+                if cached and cached.source_digest == digest and route_matches(cached, config, job.fingerprint):
                     if self._generations.get(job.db_path, 0) != job.generation:
                         return
                     merges[ids] = merges.pop(ids)
@@ -1434,7 +1449,7 @@ class _LeafPrep:
             if (
                 tuple(covered) != leaf.covered_store_ids
                 or current != leaf.coverage_digest
-                or leaf.route_fingerprint != job.fingerprint
+                or not route_matches(leaf, job.config, job.fingerprint)
             ):
                 with self._condition:
                     self.counters["wasted"] += len(chain) - index
@@ -2183,8 +2198,10 @@ def _cut_publisher(engine, job, cut):
                 return False
             text = leaf.summary
             if job.config.summary_coverage_line:
-                text = with_coverage_line(e._store.connection, ids, "messages", text, job.config.summary_time_zone,
-                                       deterministic=leaf.level == 3, citation_dates=citation_dates_enabled(job.config))
+                text = with_coverage_line(e._store.connection, ids, "messages", text, summary_zone_name(job.config),
+                                          deterministic=leaf.level == 3,
+                                          citation_dates=bool(getattr(leaf, "stamp_times", None))
+                                          and citation_dates_enabled(job.config))
             first, last = e._store.get_time_bounds(ids)
             node = SummaryNode(session_id=job.session_id, summary=text, source_ids=ids, token_count=count_tokens(text),
                                source_token_count=leaf.source_tokens, earliest_at=first, latest_at=last,
@@ -2263,7 +2280,7 @@ def restore(engine) -> bool:
             if leaf.covered_end <= cursor and not leaves:
                 continue  # used just before the process ended
             if (leaf.session_id != engine._session_id or leaf.start_frontier != cursor
-                    or leaf.route_fingerprint != fingerprint
+                    or not route_matches(leaf, engine._config, fingerprint)
                     or committed_coverage_digest(engine._store.connection, leaf.covered_store_ids) != leaf.coverage_digest):
                 break
             leaves.append(leaf)
@@ -2271,7 +2288,7 @@ def restore(engine) -> bool:
         frontier = {node.node_id: node for node in engine._summary_frontier_nodes()}
         for merge in (PreparedMerge(**fields) for fields in saved_merges):
             sources = [frontier.get(node_id) for node_id in merge.source_ids]
-            if merge.route_fingerprint == fingerprint and None not in sources and (
+            if route_matches(merge, engine._config, fingerprint) and None not in sources and (
                     merge.source_digest == merge_source_digest(sources)):
                 merges.append(merge)
     except sqlite3.Error as exc:

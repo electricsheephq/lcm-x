@@ -96,13 +96,13 @@ def test_version_5_static_contracts_and_ceiling(monkeypatch, depth):
     assert invoke.call_args_list[1].args == (legacy_l2.replace("End with:", L2_LINE + "End with:", 1), 80)
 
 
-@pytest.mark.parametrize(("raw", "expected"), [("5", 5), ("9", 1)])
+@pytest.mark.parametrize(("raw", "expected"), [("5", 5), ("9", 4)])
 def test_config_accepts_5(monkeypatch, raw, expected):
     monkeypatch.setenv("LCM_SUMMARY_PROMPT_VERSION", raw)
     config = LCMConfig.from_env()
     assert config.summary_prompt_version == expected
     assert any(w.startswith("unsupported env LCM_SUMMARY_PROMPT_VERSION=")
-               for w in config.config_source_warnings) is (expected == 1)
+               for w in config.config_source_warnings) is (raw == "9")
 
 
 def _plant_sender(instance, store_id, platform="telegram"):
@@ -215,7 +215,7 @@ def test_prepared_promotion_revalidates_origin(tmp_path, monkeypatch, initial_se
     case = tmp_path / f"initial-{initial_sender}-late-{late_sender}"
     case.mkdir()
     instance = _engine(case, summary_prompt_version=5, summary_input_stamps=True,
-                       leaf_chunk_tokens=3300, dynamic_leaf_chunk_enabled=False, embeddings_enabled=False)
+                       summary_coverage_line=False, leaf_chunk_tokens=3300, dynamic_leaf_chunk_enabled=False, embeddings_enabled=False)
     try:
         view = _crossing_view(instance)
         view[3]["content"] = "Latest user request. " + view[3]["content"]
@@ -340,7 +340,7 @@ def test_prepared_promotion_revalidates_stamp_times(tmp_path, monkeypatch, caplo
     provider = Mock(return_value="Prepared turns.")
     monkeypatch.setattr(escalation, "_invoke_summary_llm", provider)
     instance = _engine(tmp_path, summary_prompt_version=4 if stamps_on else 1, summary_input_stamps=stamps_on,
-                       leaf_chunk_tokens=3300, dynamic_leaf_chunk_enabled=False, embeddings_enabled=False)
+                       summary_coverage_line=False, leaf_chunk_tokens=3300, dynamic_leaf_chunk_enabled=False, embeddings_enabled=False)
     try:
         view = _crossing_view(instance)
         instance.ingest(view)
@@ -544,7 +544,7 @@ def test_failing_date_counter_does_not_block_leaf_publication(tmp_path, monkeypa
 
     monkeypatch.setattr(summary_stamps, "_source_date_keys", unavailable, raising=False)
     monkeypatch.setattr(escalation, "_invoke_summary_llm", lambda *_args, **_kwargs: "Earlier turns on 2026-03-02.")
-    instance = _engine(tmp_path, summary_prompt_version=5, background_leaf_prep_enabled=False)
+    instance = _engine(tmp_path, summary_coverage_line=False, summary_prompt_version=5, background_leaf_prep_enabled=False)
     try:
         view = _crossing_view(instance)[:32]
         instance.ingest(view)
@@ -567,7 +567,7 @@ def test_legacy_leaf_and_merge_leave_date_counter_silent(tmp_path, monkeypatch, 
     reply = "Earlier turns on 2026-03-02."
     monkeypatch.setattr(escalation, "_invoke_summary_llm", Mock(return_value=reply))
     instance = _engine(tmp_path, summary_prompt_version=version, summary_input_stamps=True,
-                       background_leaf_prep_enabled=False)
+                       summary_coverage_line=False, background_leaf_prep_enabled=False)
     try:
         view = _crossing_view(instance)[:32]
         instance.ingest(view)

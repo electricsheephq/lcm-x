@@ -107,6 +107,7 @@ from .extraction import (
     strip_injected_context_blocks,
 )
 from .summary_stamps import (
+    summary_zone_name,
     DateAudit,
     LeafPolicyContext,
     Stamp,
@@ -668,7 +669,7 @@ def _serialize_leaf_input(
 
     matched_tool_ids = _matched_tool_call_ids(messages)
     tool_result_names = _tool_result_names(messages)
-    zone = summary_zone(getattr(config, "summary_time_zone", "UTC")) if stamps is not None else None
+    zone = summary_zone(summary_zone_name(config)) if stamps is not None else None
     tag_origins = stamps is not None and origin_tags_enabled(config)
     stamps_enabled = getattr(config, "summary_input_stamps", False)
     track_labels = stamps_enabled and stamps is not None
@@ -2237,6 +2238,13 @@ class LCMEngine(
                     # Install the transaction-coupled summary mutation triggers before
                     # this engine can publish or delete a DAG node.
                     initialize_rollup_invalidation_outbox(self._dag, self._config)
+                # Jobs copy the config. Bind their clock without changing the configured zone
+                # that determines whether a future store should move on open.
+                calendar = engine_calendar(self)
+                if (calendar.noted and calendar.name != self._config.summary_time_zone
+                        or hasattr(self._config, "_summary_day_zone")):
+                    self._config = copy.copy(self._config)
+                    self._config._summary_day_zone = calendar.name if calendar.noted else None
                 self._lifecycle = LifecycleStateStore(bound_path, stuck_window_keys=self._store._stuck_window_keys)
             except BaseException:
                 self._close_storage()
@@ -2315,6 +2323,8 @@ class LCMEngine(
         # R6-4: survival-fit warnings belong to the store they were raised on.
         self._survival_fit_pending_warning, self._survival_fit_warned = None, set()
         self._survival_overhead_observation = None  # #1012 F4: an overhead peak never crosses profile homes
+        if hasattr(self._config, "_summary_day_zone"):
+            self._config._summary_day_zone = None
         self._day_zone = None  # #3280: the last reading of another profile's store
         self._largest_fresh_tail = ("", 0, 0)
         self._pending_after_pass_prompt = None
@@ -13115,11 +13125,12 @@ class LCMEngine(
         if getattr(self._config, "summary_coverage_line", False):
             try:
                 with self._dag._db_lock:
+                    numbered = prepared is None or prepared.route_fingerprint == leaf_prep.route_fingerprint(self._config)
                     summary_text = with_coverage_line(
                         self._dag.connection, source_ids, "nodes", summary_text,
-                        getattr(self._config, "summary_time_zone", "UTC"),
+                        summary_zone_name(self._config),
                         **({"deterministic": True} if level == 3 else {}),
-                        **({"citation_dates": True} if citation_dates_enabled(self._config) else {}),
+                        **({"citation_dates": True} if numbered and citation_dates_enabled(self._config) else {}),
                     )
             except Exception as exc:
                 warn_summary_annotation("merged coverage line", exc)
@@ -13156,7 +13167,7 @@ class LCMEngine(
             work_of(budget)["merges_made" if prepared is None else "merges_ready"] += 1
         if date_audit is not None:
             record_summary_dates(
-                date_audit, depth=condensed_node.depth, time_zone=getattr(self._config, "summary_time_zone", "UTC"),
+                date_audit, depth=condensed_node.depth, time_zone=summary_zone_name(self._config),
                 earliest_at=condensed_node.earliest_at, latest_at=condensed_node.latest_at,
             )
         self._invalidate_rollups_for_published_node(condensed_node)
@@ -13205,7 +13216,7 @@ class LCMEngine(
                                    and strip_leading_coverage_lines(node.summary) != node.summary)):
             return None
         store = self._store
-        zone = self._config.summary_time_zone
+        zone = summary_zone_name(self._config)
         budget = getattr(self._thread_context, "foreground_budget", None)
         try:
             conn = store.connection

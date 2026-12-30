@@ -282,7 +282,8 @@ def test_closed_route_store_whole_boundary_and_recovery(tmp_path, monkeypatch):
     # Calibrate with the same stored input and the switches off. It fits the
     # bound exactly, including with the fallback token counter.
     settings = dict(threshold_full_sweep_enabled=False, embeddings_enabled=False)
-    calibration = _small_engine(tmp_path, **settings, l3_truncate_tokens=10_000)
+    calibration = _small_engine(tmp_path, summary_input_stamps=False, summary_coverage_line=False,
+                                 **settings, l3_truncate_tokens=10_000)
     monkeypatch.setattr(escalation, "_invoke_summary_llm", lambda *a, **k: pytest.fail("unexpected provider call"))
     try:
         calibration.ingest(SMALL_VIEW)
@@ -378,7 +379,7 @@ def test_small_leaf_with_stamps_stores_whole(tmp_path, monkeypatch):
 def test_route_fingerprint_tracks_enabled_annotations():
     # git show 6bdb96445:leaf_prep.py, route_fingerprint(LCMConfig()).
     base = "fbf8169e9e9d63058d1ec85540724bd80e357b42428cb3c7fd148d9945b9967a"
-    config = LCMConfig()
+    config = LCMConfig(summary_prompt_version=1, summary_input_stamps=False, summary_coverage_line=False)
     assert leaf_prep.route_fingerprint(config) == base
     config.summary_time_zone = "Asia/Tokyo"
     assert leaf_prep.route_fingerprint(config) == base
@@ -411,7 +412,7 @@ def _seed_merge(instance, *, timestamp=EPOCH, text=LEAF):
 
 @pytest.mark.parametrize("target", ["leaf", "merge"])
 def test_coverage_failure_keeps_accepted_summary(tmp_path, monkeypatch, caplog, target):
-    instance = _engine(tmp_path, summary_coverage_line=True, background_leaf_prep_enabled=False)
+    instance = _engine(tmp_path, summary_input_stamps=False, summary_coverage_line=True, background_leaf_prep_enabled=False)
     monkeypatch.setattr(summary_stamps, "_warned_annotations", set())
     monkeypatch.setattr(escalation, "_invoke_summary_llm", lambda *a, **k: MERGE)
     query = "_COVERAGE_ROWS_BY_ID" if target == "leaf" else "_COVERAGE_ROWS_BY_NODE"
@@ -551,7 +552,7 @@ def test_coverage_is_added_after_accepting_reply_at_ceiling(tmp_path, monkeypatc
 @pytest.mark.parametrize("coverage_on", [False, True])
 def test_rejected_merge_preserves_sources_and_does_not_count_dates(tmp_path, monkeypatch, coverage_on):
     instance = _engine(
-        tmp_path, summary_coverage_line=coverage_on, summary_prompt_version=5 if coverage_on else 1,
+        tmp_path, summary_citation_dates=False, summary_coverage_line=coverage_on, summary_prompt_version=5 if coverage_on else 1,
         summary_input_stamps=coverage_on, background_leaf_prep_enabled=False,
     )
     draft = "On 2024-01-02 a synthetic turn ended."
@@ -591,7 +592,7 @@ def test_rejected_merge_preserves_sources_and_does_not_count_dates(tmp_path, mon
 
 
 def test_merge_with_switches_off_calls_summarizer_like_base(tmp_path, monkeypatch):
-    instance = _engine(tmp_path)
+    instance = _engine(tmp_path, summary_input_stamps=False, summary_coverage_line=False, summary_prompt_version=1)
     summarize = Mock(return_value=(MERGE, 1))
     monkeypatch.setattr(engine, "summarize_with_escalation", summarize)
     try:

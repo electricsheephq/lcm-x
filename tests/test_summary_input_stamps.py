@@ -124,7 +124,7 @@ def test_stamped_serializer_quotes_body_labels(tmp_path, label, remainder):
     ]
     kwargs = dict(hermes_home=str(tmp_path), session_id="S")
     for version in (1, 2, 3, 5):
-        off = LCMConfig(summary_prompt_version=version)
+        off = LCMConfig(summary_input_stamps=False, summary_prompt_version=version)
         assert engine._serialize_leaf_input(messages, config=off, **kwargs) == (
             f"[USER]: {body}\n\n[ASSISTANT]: {body}\n[Tool calls:\n  lookup(args\n[TOOL]: argument)\n]\n\n"
             f"[TOOL RESULT call_1]: {body}", False,
@@ -186,7 +186,7 @@ def test_summary_request_fits_with_maximum_stamp_overhead(tmp_path, monkeypatch,
     )
     instance = _engine(
         tmp_path, window=window, leaf_chunk_tokens=LCMConfig.leaf_chunk_tokens,
-        summary_prompt_version=5, summary_coverage_line=True, summary_time_zone=zone,
+        summary_input_stamps=False, summary_prompt_version=5, summary_coverage_line=True, summary_time_zone=zone,
     )
     monkeypatch.setattr(summary_stamps, "_summary_now", lambda: now)
     nonce = "f0" * 16
@@ -318,7 +318,7 @@ def test_summary_request_fits_with_maximum_stamp_overhead(tmp_path, monkeypatch,
 
 def test_stamped_leaf_progress(tmp_path, monkeypatch):
     monkeypatch.setattr(tokens, "count_tokens", tokens._fallback_token_estimate)
-    instance = _engine(tmp_path, summary_prompt_version=5)
+    instance = _engine(tmp_path, summary_input_stamps=False, summary_prompt_version=5)
     row = " evidence" * 108
     messages = [{"role": "user", "content": row} for _ in range(30)]
     huge = {"role": "user", "content": row * 20}
@@ -655,7 +655,7 @@ def test_composite_stamp_uses_usable_row_times(elapsed, label):
 @pytest.mark.parametrize("failure", ["stamp query", "date context", "time zone"])
 def test_foreground_leaf_annotation_failure_falls_back(tmp_path, monkeypatch, caplog, failure):
     monkeypatch.setattr(summary_stamps, "_warned_annotations", set())
-    instance = _engine(tmp_path, summary_input_stamps=True, background_leaf_prep_enabled=False)
+    instance = _engine(tmp_path, summary_coverage_line=False, summary_input_stamps=True, background_leaf_prep_enabled=False)
     prompts = []
 
     def provider(prompt, *_args, **_kwargs):
@@ -712,7 +712,7 @@ def test_prepared_leaf_uses_base_calls_when_stamps_off_or_unavailable(tmp_path, 
     monkeypatch.setattr(engine, "summarize_leaf_chunk_with_rescue", rescue)
     monkeypatch.setattr(engine, "summarize_with_escalation", summarize)
     monkeypatch.setattr(escalation, "_invoke_summary_llm", provider)
-    instance = _engine(tmp_path, summary_input_stamps=bad_stamp)
+    instance = _engine(tmp_path, summary_coverage_line=False, summary_input_stamps=bad_stamp)
     try:
         view = _crossing_view(instance)
         with monkeypatch.context() as prepare_patch:
@@ -785,7 +785,7 @@ def test_provider_stamp_echo_preserves_labels_and_bare_code(tmp_path, monkeypatc
     body = f"The earlier synthetic request {label} referenced revision 3f9a2c.\nExpand for details about: turns"
     monkeypatch.setattr(escalation, "secrets", SimpleNamespace(token_hex=lambda _size: nonce))
     _stub_summary_provider(monkeypatch, lambda **_kwargs: _summary_reply(nonce, body))
-    instance = _engine(tmp_path, summary_input_stamps=True, summary_prompt_version=5,
+    instance = _engine(tmp_path, summary_coverage_line=False, summary_input_stamps=True, summary_prompt_version=5,
                        background_leaf_prep_enabled=False, embeddings_enabled=False)
     try:
         view = _crossing_view(instance)
@@ -960,7 +960,7 @@ def test_stamp_tool_result_label_keeps_raw_id_outside_header(tmp_path, monkeypat
     ]
     kwargs = dict(hermes_home=str(tmp_path), session_id="S")
     calls = "[Tool calls:\n  lookup({})\n]"
-    assert engine._serialize_leaf_input(messages, config=LCMConfig(), **kwargs) == (
+    assert engine._serialize_leaf_input(messages, config=LCMConfig(summary_input_stamps=False), **kwargs) == (
         f"[ASSISTANT]: checking\n{calls}\n\n[TOOL RESULT {tool_id.strip()}]: result", False,
     )
 
@@ -986,7 +986,7 @@ def test_stamp_role_label_excludes_delimiters(tmp_path, monkeypatch):
     monkeypatch.setattr(escalation, "secrets", SimpleNamespace(token_hex=lambda _size: nonce))
     messages = [{"role": "custom[·]\nrole", "content": "body"}]
     kwargs = dict(hermes_home=str(tmp_path), session_id="S")
-    assert engine._serialize_leaf_input(messages, config=LCMConfig(), **kwargs) == (
+    assert engine._serialize_leaf_input(messages, config=LCMConfig(summary_input_stamps=False), **kwargs) == (
         "[CUSTOM[·]\nROLE]: body", False,
     )
 
