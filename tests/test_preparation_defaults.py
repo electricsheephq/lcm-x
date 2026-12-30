@@ -1,5 +1,7 @@
 """The summary route decides whether an idle call could hold up the next question."""
 
+from types import SimpleNamespace
+
 import pytest
 
 from hermes_lcm.config import LCMConfig
@@ -177,9 +179,41 @@ def test_model_change_rechecks_the_inherited_route(tmp_path, monkeypatch, start_
         engine.shutdown()
 
 
-def test_a_model_change_leaves_values_that_a_program_built_in(monkeypatch):
+@pytest.mark.parametrize("values", [(True, 1000, .4, 3), (False, 24_000, 0.0, 8), (True, 40_000, .60, 12)])
+def test_a_model_change_leaves_values_that_a_program_built_in(monkeypatch, values):
     monkeypatch.setattr("hermes_lcm.config._load_hermes_config_yaml", lambda *a: {"model": CLOUD})
-    cfg = LCMConfig(leaf_chunk_tokens=1000, depth_target_ratio=.4, background_leaf_prep_max_calls=3)
+    names = "background_merge_prep_enabled", "leaf_chunk_tokens", "depth_target_ratio", "background_leaf_prep_max_calls"
+    cfg = LCMConfig(**dict(zip(names, values)))
     for route in (LOCAL, CLOUD):
         cfg.update_preparation_route(route.get("provider", ""), route.get("base_url", ""))
-        assert (cfg.leaf_chunk_tokens, cfg.depth_target_ratio, cfg.background_leaf_prep_max_calls) == (1000, .4, 3)
+        assert tuple(getattr(cfg, name) for name in names) == values
+
+
+def test_a_named_entry_does_not_redirect_a_hosted_provider_in_a_model_name(monkeypatch):
+    # The summary call keeps "anthropic/model" as the name of the model and goes to the local main model.
+    monkeypatch.setattr("hermes_lcm.config._load_hermes_config_yaml", lambda *a: {
+        "model": LOCAL, "providers": {"anthropic": {"base_url": "https://api.example.org/v1"}}})
+    monkeypatch.setenv("LCM_SUMMARY_MODEL", "anthropic/model-a")
+    assert not LCMConfig.from_env().background_leaf_prep_enabled
+
+
+def test_a_chat_that_goes_local_leaves_the_files_of_the_others(tmp_path, monkeypatch):
+    from hermes_lcm import leaf_prep, prep_file
+    from hermes_lcm.engine import LCMEngine
+
+    monkeypatch.setattr("hermes_lcm.config._load_hermes_config_yaml", lambda *a: {"model": CLOUD})
+    cfg = LCMConfig.from_env()
+    cfg.database_path = str(tmp_path / "lcm.db")
+    engine = LCMEngine(config=cfg, hermes_home=str(tmp_path))
+    try:
+        engine.on_session_start("S", conversation_id="here", context_length=200_000)
+        folder = prep_file.folder(cfg.database_path)
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "another-chat.json").write_text("{}")
+        key = str(engine._store.db_path), "here"
+        leaf_prep._LEAF_PREP._jobs[key] = SimpleNamespace(owner=None, again_at=float("inf"))
+        engine.update_model("m", 200_000, **LOCAL)
+        assert key not in leaf_prep._LEAF_PREP._jobs
+        assert leaf_prep.restore(engine) and (folder / "another-chat.json").exists()
+    finally:
+        engine.shutdown()

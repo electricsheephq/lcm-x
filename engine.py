@@ -8483,6 +8483,8 @@ class LCMEngine(
         self.provider = str(provider or "")
         self.api_mode = str(api_mode or "")
         self._config.update_preparation_route(self.provider, self.base_url)
+        if not self._config.background_leaf_prep_enabled and self._store is not None:
+            leaf_prep._LEAF_PREP.drop_job((str(self._store.db_path), self._conversation_id))
         self._set_context_length(context_length, source="update_model")
         self._warn_turn_start_defer_ceiling()
         self._update_model_pending_session_start = True

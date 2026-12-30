@@ -983,6 +983,12 @@ class _LeafPrep:
                 lambda: not self._running and (not self._jobs_due() or self._foreground_active()), timeout
             )
 
+    def drop_job(self, key: tuple) -> None:
+        """This chat's route is gone: its waiting job goes, what is ready stays for the way back."""
+        with self._condition:
+            self._jobs.pop(key, None)
+            self._condition.notify_all()
+
     def discard_for_owner(self, owner: object) -> None:
         """Plugin unload: drop only queued jobs owned by ``owner`` without disturbing other registrations."""
         if owner is None:
@@ -2320,6 +2326,8 @@ def restore(engine) -> bool:
     db_path, conversation_id = str(engine._store.db_path), engine._conversation_id
     if not prep_file.folder(db_path).is_dir():
         return True
+    if getattr(engine._config, "_preparation_off_reason", ""):
+        return True  # off for this chat's model only: another chat of this database can still use its file
     if not engine._config.background_leaf_prep_enabled:
         try:
             prep_file.clear(db_path)  # switched off since: the files go

@@ -928,6 +928,8 @@ def _preparation_hold(cfg: dict, model: str, fallbacks: list[str], env: Mapping[
             main = {}
         elif provider or address:
             main = {"provider": provider or main.get("provider"), "base_url": address}
+    hosted = {"openai", "openai-api", "openrouter", "anthropic", "nous", "gemini", "google", "deepseek", "cerebras",
+              "xai", "groq", "mistral", "zai", "minimax", "kimi-coding"}
     named = {}
     providers = block(cfg.get("providers"))
     legacy = cfg.get("custom_providers")
@@ -963,8 +965,7 @@ def _preparation_hold(cfg: dict, model: str, fallbacks: list[str], env: Mapping[
         # Hermes can redirect a hosted provider to a local server without changing the profile.
         if provider == "openai-codex":  # Its override was checked before named routes.
             return ""
-        if provider in {"openai", "openai-api", "openrouter", "anthropic", "nous", "gemini", "google",
-                        "deepseek", "cerebras", "xai", "groq", "mistral", "zai", "minimax", "kimi-coding"}:
+        if provider in hosted:
             prefix = {"openai-api": "OPENAI", "kimi-coding": "KIMI",
                       "zai": "GLM", "nous": "NOUS_INFERENCE"}.get(provider, provider.upper())
             redirect = env.get(prefix + "_BASE_URL")
@@ -974,7 +975,8 @@ def _preparation_hold(cfg: dict, model: str, fallbacks: list[str], env: Mapping[
         return _UNKNOWN_ROUTE
 
     def resolves(provider):
-        return provider in named or provider in _PROVIDER_PREFIXES
+        # As the summary call does it: Hermes' own provider names stay part of the model's name ("anthropic/model").
+        return provider in _PROVIDER_PREFIXES or provider in named and provider not in hosted
 
     inherits_main = False
     for value in (model, *fallbacks):
@@ -1982,9 +1984,8 @@ class LCMConfig:
 
     def update_preparation_route(self, provider: str, address: str) -> None:
         """A /model change can change the inherited summary route in either direction."""
-        if ("background_leaf_prep_enabled" in self.config_sources
-                or not (self.background_leaf_prep_enabled or getattr(self, "_preparation_off_reason", ""))):
-            return
+        if not getattr(self, "_preparation_follows_route", False):
+            return  # switched by hand, or built by a program and not read from the environment
         env = lcm_env()
         reason = _preparation_hold(
             _load_hermes_config_yaml_for_env(env), self.summary_model, self.summary_fallback_models, env,
@@ -1996,7 +1997,7 @@ class LCMConfig:
         self.background_leaf_prep_enabled = not reason
         self.background_merge_prep_enabled = not reason and _PARSER_BY_TYPE[bool](
             "LCM_BACKGROUND_MERGE_PREP_ENABLED", True)
-        # Only our own defaults follow the route. A value that a program built into its config stays.
+        # Only our own defaults follow the route. A value that somebody set stays.
         if (self.config_sources.get("leaf_chunk_tokens", "default") == "default"
                 and self.leaf_chunk_tokens in (24_000, 40_000)):
             self.leaf_chunk_tokens = 40_000 if self.background_merge_prep_enabled else 24_000
@@ -2055,6 +2056,7 @@ class LCMConfig:
         elif leaf is False:
             c.background_leaf_prep_enabled = False
         elif c.background_leaf_prep_enabled:
+            c._preparation_follows_route = True
             model = env.get("LCM_SUMMARY_MODEL", c.summary_model)
             c._preparation_off_reason = _preparation_hold(cfg_yaml, model, c.summary_fallback_models, env)
             c.background_leaf_prep_enabled = not c._preparation_off_reason
