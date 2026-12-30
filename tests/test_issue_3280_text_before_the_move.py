@@ -6,6 +6,8 @@ import sqlite3
 from contextlib import closing
 from datetime import date
 
+import pytest
+
 from hermes_lcm import rollup_builder
 from hermes_lcm.rollup_periods import stored_rollup_zone
 from tests import test_issue_3280_local_days as days
@@ -29,18 +31,53 @@ def test_a_busy_old_day_uses_dated_evidence_and_is_written_on_request(older):  #
     assert "waits:" not in h.store.get_rollup("day", day, days.SCOPE)["source_fingerprint"]
 
 
-def test_a_question_can_queue_older_days_beyond_its_probe_limit(older):  # noqa: F811
-    h = older(120)
-    h.update()
-    h.settle()
+@pytest.mark.parametrize("settled", [False, True], ids=["before-move", "after-move"])
+def test_a_question_can_queue_older_days_beyond_its_probe_limit(older, settled):  # noqa: F811
+    h = older(120, summary_spend_max_calls=0)
+    engine = h.update()
+    if settled:
+        h.settle()
     h.patch.setattr(days.recent, "MAX_DAY_PROBES", 2)
-    answer = h.recent("month:2026-03")
+    engine._session_id = days.SCOPE
+    schedule = engine._schedule_rollup_maintenance
+
+    def observe(scope, seed=(), **kwargs):
+        if seed and not kwargs.get("continuation"):
+            h.seeds.append(seed)
+        schedule(scope, seed=seed, **kwargs)
+
+    engine._schedule_rollup_maintenance = observe
+    answer = json.loads(days.recent.lcm_recent({"period": "month:2026-03", "limit": 50}, engine=engine))
     assert answer["truncated"]
     seeds = h.seeds.pop()
     assert seeds == tuple(("day", f"2026-03-{day:02d}") for day in range(31, 0, -1))
-    h.run(seed=seeds)
-    h.settle()
+    assert engine.drain_rollup_maintenance(10)
     assert all(h.store.get_rollup("day", start, days.SCOPE)["status"] == "ready" for _, start in seeds)
+
+
+def test_a_finished_chat_without_old_day_texts_never_requests_a_build(older):  # noqa: F811
+    h = older(2)
+    closed = "no-old-day-texts"
+    h.leaf(days._ts(date(2026, 6, 11), 2), "Notebook entry from a finished chat.", scope=closed)
+    with h.dag.connection as conn:
+        conn.execute("UPDATE messages SET conversation_id=session_id, source='cli'")
+    with closing(sqlite3.connect(h.path.with_name("state.db"))) as conn, conn:
+        conn.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, parent_session_id TEXT, source TEXT, model_config TEXT)")
+        conn.execute("INSERT INTO sessions VALUES (?, NULL, 'cli', NULL)", (closed,))
+    h.patch.setattr(days.recent, "_person_asks", lambda _: True)
+    engine = h.update()
+    engine._session_id, engine._session_platform, engine._conversation_id = days.SCOPE, "cli", days.SCOPE
+    scheduled = []
+    engine._schedule_rollup_maintenance = lambda scope, *, seed: scheduled.append((scope, seed))
+
+    for fallback in (True, False):
+        answer = json.loads(days.recent.lcm_recent({"period": "yesterday"}, engine=engine))
+        assert "Notebook entry from a finished chat." in json.dumps(answer)
+        assert (answer.get("fallback_reason") == "time_zone") == fallback
+        assert not any(scope == closed for scope, _ in scheduled)
+        if fallback:
+            h.settle()
+            assert h.store.get_rollup("day", "2026-06-11", closed)["source_fingerprint"] == "waits:"
 
 
 def test_yesterday_recovers_all_60_facts_from_a_finished_computer_chat(older, opened):  # noqa: F811
@@ -90,11 +127,13 @@ def test_yesterday_recovers_all_60_facts_from_a_finished_computer_chat(older, op
     partial, answer = ask(engine)
     assert len(partial) == 48 and answer["truncated"]
     assert (closed, (("day", str(yesterday)),)) in scheduled
+    before = len(calls)
     for scope, seed in scheduled[:]:
         maintain(scope, seed=seed)
     scheduled.clear()
     restored, answer = ask(engine)
     assert restored == facts and "following-day-fact" not in json.dumps(answer)
+    assert len(calls) == before + 1
     assert not any(scope == closed for scope, _ in scheduled)
 
 

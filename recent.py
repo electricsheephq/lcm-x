@@ -1215,6 +1215,8 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline)
                     rollups, legacy, legacy_bytes, _ = without_wrong_texts(rollups, legacy_bytes, frontier_count)
                     legacy_sections = legacy["sections"]
                     failure = "deadline"
+                if moved and mismatch:
+                    waiting = tuple(("day", (newest - n * _DAY).isoformat()) for n in range(min(count, seed_limit)))
                 others = _read_other_chats(queries, engine, said_here, window, now, family, enabled, timed,
                                            source_times, sections and sections[:limit], refused, adds, finished)
                 if finished is not None:
@@ -1222,13 +1224,16 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline)
                         if session != scope:
                             finished.setdefault(session, days)
                     for session, reads in finished.items():
-                        queued = ()
-                        if not mismatch and monotonic() < deadline:
+                        if not _optional_select(conn, "SELECT 1 FROM lcm_rollups WHERE scope=? AND period_kind='day' "
+                                                "AND summary <> '' LIMIT 1", (session,)):
+                            continue
+                        queued = waiting if mismatch else ()
+                        if not mismatch:
                             try:
-                                queued = _moved_day_seeds(queries, session, window, seed_limit, include_queued=True)
-                            except (_RecentQueryDeadline, sqlite3.Error):
+                                queued = _moved_day_seeds(conn, session, window, seed_limit, include_queued=True)
+                            except sqlite3.Error:
                                 logger.debug("LCM recent could not read queued days", exc_info=True)
-                        finished_seeds[session] = reads, queued
+                        finished_seeds[session] = reads if mismatch else (), queued
             finally:
                 if owns_transaction and conn.in_transaction:
                     conn.rollback()

@@ -100,6 +100,7 @@ class _RollupMaintenanceScheduler:
         handoff: bool = False,
         gate: Any = None,
         allow_closing: bool = False,
+        defer: bool = False,
     ) -> bool:
         global _EMBEDDING_EXIT_QUIESCE_REGISTERED
         with self._condition:
@@ -142,7 +143,7 @@ class _RollupMaintenanceScheduler:
                 self._condition.notify_all()
                 return True
             if len(self._jobs) >= self._max_pending_jobs:
-                if self._kind == "incremental embedding" and len(self._deferred_jobs) < self._max_pending_jobs:
+                if (defer or self._kind == "incremental embedding") and len(self._deferred_jobs) < self._max_pending_jobs:
                     self._stop_worker_when_idle = False
                     self._deferred_jobs[key] = job
                     self._track_owner_locked(key, owner, job if handoff else None)

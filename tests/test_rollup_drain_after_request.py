@@ -243,6 +243,43 @@ def test_drain_finishes_closed_days_after_a_pass_spends_its_time_budget(tmp_path
         assert result["mode"] == "rollup", (states, result.get("fallback_reason"))
 
 
+@pytest.mark.parametrize("expire_before_seeding", [True, False], ids=["before-seeding", "during-seeding"])
+def test_requested_dates_survive_the_pass_deadline(tmp_path, monkeypatch, drain_clock, expire_before_seeding):
+    session = "rollup-request-timeout"
+    requested = tuple(("day", (drain_clock - timedelta(days=n)).date().isoformat()) for n in (3, 4))
+    elapsed, passes = 0.0, []
+    run_maintenance = engine_module.run_rollup_maintenance
+    reclaim = rollup_builder.RollupStore.reclaim_stale_building
+    get_rollup = rollup_builder.RollupStore.get_rollup
+
+    def observe_pass(*args, seed, **kwargs):
+        passes.append(seed)
+        return run_maintenance(*args, seed=seed, **kwargs)
+
+    def reclaim_then_expire(*args, **kwargs):
+        nonlocal elapsed
+        if expire_before_seeding and len(passes) == 1:
+            elapsed = 5.0
+        return reclaim(*args, **kwargs)
+
+    def read_then_expire(store, kind, day, scope):
+        nonlocal elapsed
+        if not expire_before_seeding and len(passes) == 1 and (kind, day) == requested[0]:
+            elapsed = 5.0
+        return get_rollup(store, kind, day, scope)
+
+    monkeypatch.setattr(engine_module, "run_rollup_maintenance", observe_pass)
+    monkeypatch.setattr(rollup_builder.RollupStore, "reclaim_stale_building", reclaim_then_expire)
+    monkeypatch.setattr(rollup_builder.RollupStore, "get_rollup", read_then_expire)
+    monkeypatch.setattr(rollup_builder, "monotonic", lambda: elapsed)
+
+    with engine_context(tmp_path, embeddings_enabled=False, rollup_maintenance_budget_ms=5_000) as engine:
+        engine._schedule_rollup_maintenance(session, seed=requested)
+        assert engine.drain_rollup_maintenance(10)
+
+    assert passes == [requested, requested if expire_before_seeding else requested[1:]]
+
+
 def test_post_compaction_timeout_goes_on_with_the_pending_week(tmp_path, monkeypatch, drain_clock):
     session = "rollup-week-timeout"
     closed_day = drain_clock - timedelta(weeks=2)

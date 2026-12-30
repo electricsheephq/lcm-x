@@ -971,6 +971,7 @@ or summaries with the usual reasons, such as `rollups_unavailable` or `stale`. S
 reason does not mean that the rebuild is done; `/lcm rollups` counts what is left for the current
 session. Except where Hermes allows [one compression call at a time](#rollups-one-compression-call), background passes
 do the rebuild under the usual build limits, with the [45-text batch](#existing-stores) on stores that moved automatically.
+For new stores and with `LCM_LOCAL_DAYS=true`, a zone change costs about one model call for each period with content.
 Periods without content are removed without a call. `/lcm rollups` shows `time_zone`, and a note while the rollups belong to another zone.
 `/lcm rollups rebuild` then takes a local date and prints the zone.
 

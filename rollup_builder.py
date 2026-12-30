@@ -1610,10 +1610,16 @@ def _rollup_route_available(config: LCMConfig, circuit_breaker: object | None) -
     )
 
 
-def _seed_closed_periods(connection, store, scope, seed, now, within_budget, *, day_candidate=None, wrong=None) -> None:
+def _seed_closed_periods(connection, store, scope, seed, now, within_budget, *, day_candidate=None, wrong=None,
+                         remaining=None) -> None:
     targets = []
-    for kind, period_start in sorted(seed, key=lambda period: period[1], reverse=True):
+    ordered = sorted(seed, key=lambda period: period[1], reverse=True)
+    if remaining is not None:
+        remaining.clear()
+    for index, (kind, period_start) in enumerate(ordered):
         if not within_budget():
+            if remaining is not None:
+                remaining.extend(ordered[index:])
             break
         try:
             start, last = _period_window(kind, period_start)
@@ -1714,6 +1720,7 @@ def run_rollup_maintenance(
     scope: str,
     *,
     seed: Sequence[tuple[str, str]] = (),
+    seed_remaining: list[tuple[str, str]] | None = None,
     after_compaction: bool = False,
     continuation: bool = False,
     circuit_breaker: object | None = None,
@@ -1782,7 +1789,7 @@ def run_rollup_maintenance(
         def time_budget_reached() -> bool:
             if within_budget():
                 return False
-            if made_progress or not continuation:
+            if made_progress or not continuation or seed and not seed_remaining:
                 request_follow_up()
             return True
 
@@ -1795,6 +1802,8 @@ def run_rollup_maintenance(
             return 0
         # A move or a dated request in a moved store can be a finished chat's only pass.
         rebuilding = store.zone_moved or bool(seed and noted and stored_day_move(store.connection))
+        if seed_remaining is not None:
+            seed_remaining.extend(seed)
         if time_budget_reached():
             return 0
         store.drain_invalidations(event_limit=256, day_budget=256)
@@ -1818,7 +1827,7 @@ def run_rollup_maintenance(
                     return True
             options["day_candidate"] = day_candidate
         # A day that ``lcm_recent`` was asked for is written anew if its text holds another day's words.
-        _seed_closed_periods(connection, store, scope, seed, now, within_budget, **options, wrong=(
+        _seed_closed_periods(connection, store, scope, seed, now, within_budget, **options, remaining=seed_remaining, wrong=(
             lambda row: day_text_messages(connection, config, scope, row["period_start"], row["rollup_id"],
                                           row["source_fingerprint"], calendar) is None) if first else None)
         if one_slot():
