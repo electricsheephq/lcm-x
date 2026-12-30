@@ -421,23 +421,6 @@ def test_no_stub_inside_a_protected_tool_group(make_engine, aged, tokens):
     assert not tool_content(result, "c0").startswith(STUB)
 
 
-def test_proactive_recall_runs_once_on_a_taken_exit_and_never_in_the_trial(make_engine, summaries, caplog, monkeypatch):
-    built = []
-    engine = exit_engine(make_engine, proactive_recall_enabled=True, l3_truncate_tokens=1)
-    monkeypatch.setattr(engine, "_build_proactive_recall_message", lambda *args: built.append(1))
-    run(engine, tool_view(), caplog)
-    assert engine._stub_first_exit_now is not None and built == [1]
-
-    built.clear()
-    missed = exit_engine(make_engine, proactive_recall_enabled=True, l3_truncate_tokens=1)
-    monkeypatch.setattr(missed, "_build_proactive_recall_message", lambda *args: built.append(1))
-    missed._summary_route_available = lambda: False
-    missed._summary_route_stop_applies = lambda *args, **kwargs: True
-    view = tool_view()
-    run(missed, view, caplog, current_tokens=count_messages_tokens(view) + 11_000)
-    assert missed._last_stub_first_exit is None and built == []
-
-
 def test_the_exit_record_describes_only_the_latest_compaction(make_engine, summaries, caplog):
     engine = exit_engine(make_engine)
     result = run(engine, tool_view(), caplog)

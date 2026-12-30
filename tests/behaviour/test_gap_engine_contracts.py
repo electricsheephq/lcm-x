@@ -68,26 +68,6 @@ def test_public_ingest_denies_and_audits_missing_teams_context(tmp_path: Path) -
         assert observed == ([], [(False, "write", "context_missing")])
 
 
-def test_abandon_retrieval_removes_handle_without_changing_history(tmp_path: Path) -> None:
-    with harness.engine_context(tmp_path, window=32000, adaptive_retrieval_enabled=True) as engine:
-        engine.ingest([harness.user("Keep the visit record.")])
-        before = harness.stored_rows(engine)
-        started = json.loads(engine.handle_tool_call("lcm_retrieve", {
-            "action": "start", "question": "Where did I travel?",
-            "identity": {"intent_type": "travel memory", "operation": "evidence_only",
-                         "subject_key": "user:self", "predicate_key": "travel.visit",
-                         "scope_key": "personal", "time_mode": "none", "policy_version": "adaptive-v1"},
-            "requirements": [{"slot_id": "visits", "description": "visited places", "minimum_refs": 1}],
-        }))
-        handle = started["retrieval_id"]
-        abandoned = json.loads(engine.handle_tool_call("lcm_retrieve", {"action": "abandon", "retrieval_id": handle}))
-        assert abandoned["status"] == "abandoned"
-        assert abandoned["termination_reason"] == "abandoned by answerer"
-        gone = json.loads(engine.handle_tool_call("lcm_retrieve", {"action": "status", "retrieval_id": handle}))
-        assert "error" in gone
-        assert harness.stored_rows(engine) == before
-
-
 def test_unknown_preset_names_available_choices_without_mutation(tmp_path: Path) -> None:
     with harness.engine_context(tmp_path) as engine:
         before = deepcopy(vars(engine._config))
@@ -212,29 +192,6 @@ def test_evidence_pack_falls_back_without_partial_computation(tmp_path: Path, mo
         assert result["retrieval"]["status"] == "truncated"
         assert harness.stored_rows(engine)[0]["content"] == text
         assert len(encoded) <= pack.RESPONSE_CHAR_CAP
-
-
-def test_recall_override_has_its_own_provider_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from types import SimpleNamespace
-
-    configurations: list[tuple[str, str]] = []
-    provider = SimpleNamespace(provider_id="fixture", model_id="fixture", embed_query=lambda _text: [1.0, 0.0])
-
-    def resolve(cfg: Any) -> Any:
-        configurations.append((cfg.embedding_provider, cfg.embedding_model))
-        return provider
-
-    with harness.engine_context(tmp_path, window=32000, embeddings_enabled=True, embedding_provider="original", embedding_model="fixture") as engine:
-        engine._store.append("old", harness.user("remember the invoice"))
-        monkeypatch.setattr(tools, "resolve_provider", resolve)
-        interactive_cache = ("interactive", object())
-        engine._lcm_embedding_provider_cache = interactive_cache
-        for _ in range(2):
-            response = json.loads(tools.lcm_recall({"query": "invoice", "include": "summaries"}, engine=engine, provider_override="fixture"))
-            assert "error" not in response
-        assert configurations == [("fixture", "fixture")]
-        assert engine._config.embedding_provider == "original"
-        assert engine._lcm_embedding_provider_cache is interactive_cache
 
 
 def test_unreferenced_standalone_chunk_archive_keeps_rows(tmp_path: Path) -> None:

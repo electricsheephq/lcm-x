@@ -125,7 +125,7 @@ def scripted(tmp_path, monkeypatch, clock, caplog):
                 background_merge_prep_enabled=switches[1], condensation_fanin=2,
                 survival_fit=False, embeddings_enabled=False, summary_prefix_target_tokens=CAP,
                 foreground_soft_seconds=soft, foreground_hard_seconds=hard, leaf_chunk_tokens=1200,
-                depth_target_ratio=0.70 if her or depth_target else 0, proactive_recall_enabled=False,
+                depth_target_ratio=0.70 if her or depth_target else 0,
             )
             engines.append(engine)
             return engine

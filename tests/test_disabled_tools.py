@@ -14,14 +14,13 @@ import hermes_lcm.embedding_provider  # noqa: F401  (module import side effects)
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
 
-DISABLED = "lcm_compute,lcm_compile_evidence,lcm_evidence_pack,lcm_retrieve"
+DISABLED = "lcm_compute,lcm_compile_evidence,lcm_evidence_pack"
 
 
 @pytest.fixture
 def engine(tmp_path):
     config = LCMConfig(
         database_path=str(tmp_path / "disabled_tools.db"),
-        adaptive_retrieval_enabled=True,
     )
     e = LCMEngine(config=config)
     e._session_id = "test-session"
@@ -34,7 +33,7 @@ def engine(tmp_path):
 def test_get_tool_schemas_full_without_env(engine, monkeypatch):
     monkeypatch.delenv("LCM_DISABLED_TOOLS", raising=False)
     names = {schema.get("name") for schema in engine.get_tool_schemas()}
-    assert len(names) == 14
+    assert len(names) == 13
     assert "lcm_compute" in names
     assert "lcm_grep" in names
 
@@ -44,7 +43,6 @@ def test_get_tool_schemas_excludes_disabled(engine, monkeypatch):
     names = {schema.get("name") for schema in engine.get_tool_schemas()}
     assert len(names) == 10
     assert "lcm_compute" not in names
-    assert "lcm_retrieve" not in names
     assert "lcm_grep" in names
     assert "lcm_recall" in names
     assert "lcm_status" in names
@@ -69,47 +67,11 @@ def test_handle_tool_call_allows_enabled_tools(engine, monkeypatch):
 
 
 def test_disabled_tool_names_parsing(monkeypatch):
-    monkeypatch.setenv("LCM_DISABLED_TOOLS", " lcm_compute ,, lcm_retrieve ")
-    assert LCMEngine._disabled_tool_names() == {"lcm_compute", "lcm_retrieve"}
+    monkeypatch.setenv("LCM_DISABLED_TOOLS", " lcm_compute ,, lcm_recall ")
+    assert LCMEngine._disabled_tool_names() == {"lcm_compute", "lcm_recall"}
 
     monkeypatch.setenv("LCM_DISABLED_TOOLS", "")
     assert LCMEngine._disabled_tool_names() == set()
 
     monkeypatch.delenv("LCM_DISABLED_TOOLS", raising=False)
     assert LCMEngine._disabled_tool_names() == set()
-
-
-@pytest.mark.parametrize("enabled", [False, True])
-def test_schema_exposure_uses_loaded_config_not_current_env(tmp_path, monkeypatch, enabled):
-    monkeypatch.delenv("LCM_DISABLED_TOOLS", raising=False)
-    # Deliberately disagree with the loaded config on all flags.
-    monkeypatch.setenv("LCM_ADAPTIVE_RETRIEVAL_ENABLED", str(not enabled).lower())
-    engine = LCMEngine(config=LCMConfig(
-        database_path=str(tmp_path / "loaded-config.db"),
-        adaptive_retrieval_enabled=enabled,
-    ))
-    try:
-        names = {schema["name"] for schema in engine.get_tool_schemas()}
-        assert ("lcm_retrieve" in names) is enabled
-        assert len(names) == (14 if enabled else 13)
-    finally:
-        engine.shutdown()
-
-
-@pytest.mark.parametrize(("name", "expected"), [
-    ("lcm_retrieve", {
-        "status": "disabled",
-        "reason": "adaptive retrieval is disabled",
-        "enable_with": "LCM_ADAPTIVE_RETRIEVAL_ENABLED=true",
-        "provenance": {"controller": {
-            "transport": "deterministic_local", "provider": "none", "model": "none",
-        }},
-    }),
-])
-def test_cached_dormant_tool_call_preserves_disabled_response(tmp_path, monkeypatch, name, expected):
-    monkeypatch.delenv("LCM_DISABLED_TOOLS", raising=False)
-    engine = LCMEngine(config=LCMConfig(database_path=str(tmp_path / "dormant.db")))
-    try:
-        assert json.loads(engine.handle_tool_call(name, {})) == expected
-    finally:
-        engine.shutdown()

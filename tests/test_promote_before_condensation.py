@@ -178,7 +178,7 @@ def test_refused_chain_preserves_foreground_fallback(sweep, monkeypatch, provide
 
 @pytest.mark.parametrize(("ratio", "stop_reason"), [(0.0, "prepared_leaves_promoted"), (0.74, "depth_target_reached")])
 def test_promotion_stop_points(sweep, monkeypatch, provider, clock, ratio, stop_reason, _isolated):
-    engine = sweep(leaves=8, depth_target_ratio=ratio, proactive_recall_enabled=False)
+    engine = sweep(leaves=8, depth_target_ratio=ratio)
     view = _view(110)
     chain = _prepare(engine, view, 8)
     events = _trace(monkeypatch, provider, clock, seconds=0)
@@ -234,7 +234,7 @@ def test_prioritized_leaves_keep_rc1_condensation_admission(
 
 @pytest.mark.parametrize("ratio", [0.3, 0.5])
 def test_promotions_do_not_open_pre_leaf_depth_catchup(sweep, monkeypatch, provider, clock, ratio):
-    engine = sweep(leaves=2, depth_target_ratio=ratio, proactive_recall_enabled=False)
+    engine = sweep(leaves=2, depth_target_ratio=ratio)
     view = _view(110)
     _prepare(engine, view, 2)
     events = _trace(monkeypatch, provider, clock, seconds=45)

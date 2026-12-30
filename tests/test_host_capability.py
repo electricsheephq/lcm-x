@@ -18,7 +18,6 @@ def _isolate_host_capability_storage(tmp_path, monkeypatch):
         "HERMES_PROFILE",
         "LCM_HERMES_BASE_DIR",
         "LCM_LARGE_OUTPUT_EXTERNALIZATION_PATH",
-        "LCM_ADAPTIVE_RETRIEVAL_ENABLED",
         "LCM_DISABLED_TOOLS",
     ):
         monkeypatch.delenv(name, raising=False)
@@ -145,16 +144,10 @@ class TestRegistrationGating:
         assert registered_tools == []
         assert {schema["name"] for schema in ctx.engine.get_tool_schemas()} == EXPECTED_LCM_TOOLS
 
-    @pytest.mark.parametrize(("adaptive", "disabled"), [
-        (False, ""),
-        (True, ""),
-        (False, "lcm_compute"),
-        (True, "lcm_compute,lcm_retrieve"),
-    ])
+    @pytest.mark.parametrize("disabled", ["", "lcm_compute"])
     def test_registers_tools_when_host_explicitly_supports_message_forwarding(
-        self, monkeypatch, adaptive, disabled
+        self, monkeypatch, disabled
     ):
-        monkeypatch.setenv("LCM_ADAPTIVE_RETRIEVAL_ENABLED", str(adaptive).lower())
         monkeypatch.setenv("LCM_DISABLED_TOOLS", disabled)
         module = _load_plugin_module("hermes_lcm_gating_register")
         registered_tools = []
@@ -176,8 +169,6 @@ class TestRegistrationGating:
 
         assert ctx.engine is not None
         expected = EXPECTED_LCM_TOOLS.copy()
-        if adaptive:
-            expected.add("lcm_retrieve")
         expected.difference_update(filter(None, disabled.split(",")))
         try:
             assert set(registered_tools) == expected

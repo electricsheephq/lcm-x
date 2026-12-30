@@ -7,7 +7,6 @@ from datetime import timedelta
 import pytest
 
 from hermes_lcm import day_sources, recent, rollup_builder, tools
-from hermes_lcm.adaptive_retrieval import _extract_search_leads
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.escalation import LargeSummaryInputRejected
 from hermes_lcm.rollup_builder import build_day, build_month, build_week, run_rollup_maintenance
@@ -834,21 +833,6 @@ def test_the_second_request_keeps_both_sides(world, first):
     world.build(TUESDAY)
     said = [world.requests[1].count(side) for side in ("[USER]", "[ASSISTANT]")]
     assert said[0] == said[1] > 3
-
-
-@pytest.mark.parametrize("built", [False, True], ids=["summaries", "texts"])
-@pytest.mark.parametrize("loose", [False, True], ids=["all-in-summaries", "one-loose"])
-def test_the_evidence_tool_still_gets_a_lead_to_a_shared_summary(world, built, loose):
-    """It follows summaries and calls, not the numbers of single messages."""
-    node = crossing(world)
-    if loose:
-        world.say(MONDAY + timedelta(hours=22), "Loose.")
-    if built:
-        world.build(MONDAY, TUESDAY)
-    for period in (label(MONDAY), label(TUESDAY), WEEK):
-        result = json.loads(tools.lcm_recent({"period": period}, engine=world.engine, require_summary_leads=True))
-        assert not {"2026-07-06", "2026-07-07"}.intersection(gap["start"] for gap in result.get("empty_ranges", []))
-        assert node in [lead.payload.get("node_id") for lead in _extract_search_leads(result, exact_store_ids=set())]
 
 
 def test_a_wrong_text_does_not_return_when_the_time_runs_out(world, monkeypatch):

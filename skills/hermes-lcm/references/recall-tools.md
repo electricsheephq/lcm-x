@@ -123,7 +123,7 @@ Use for semantic discovery across all conversations stored in the local LCM data
 - `indexed` as the first key, for example `search by meaning covers 12,400 of 50,000 messages so far`: the local index is still being built, newest messages first, and more than 200 messages (or more than are indexed) are missing. The messages it has reached are found by meaning and by words, the others by words only, so for those a question in the words of the old message finds more. With the default content policy, tool results are counted but have no vectors, also in a complete index: they are found by their words. It goes away when the index is complete; asking again right away changes nothing. Until then most of the page is what the words find, and its last quarter the messages closest in meaning that are not among the first three quarters, so a low place says little about how well a hit fits. `include='summaries'` uses words only until the index of the summaries is complete; it does not wait for the messages.
 - `detail='snippets'` is the default. Its 64,000-character `response_char_cap` covers the whole serialized JSON, including the query, envelope, provenance and escaping. Hits are dropped from the end in rank order when needed, setting `response_cap_truncated: true`. An over-cap response first cuts a query longer than 4,096 characters to its first 4,096 characters, then strips optional event-time fields, then drops hits. A query cut adds top-level `query_truncated: true` (absent otherwise). An optional `event_time_unavailable` marker is included only when it fits. Responses that already fit stay unchanged; no stored rows change.
 - With `detail='snippets'`, a summary hit shows the 300 characters of the summary with the most different words of the question, which need not be its beginning; `lcm_expand` with its `node_id` opens what it was made from.
-- With `detail='snippets'`, a message hit found by word search shows up to 300 characters around the match; a message of at most 300 characters is whole. `>>>` and `<<<` around the matches appear only where SQLite's 40-word piece already holds the whole message, or where the message itself holds such marks near the match. `lcm_grep` always shows the marked piece. Proactive recall shows the word search's short piece for a message found only by its words.
+- With `detail='snippets'`, a message hit found by word search shows up to 300 characters around the match; a message of at most 300 characters is whole. `>>>` and `<<<` around the matches appear only where SQLite's 40-word piece already holds the whole message, or where the message itself holds such marks near the match. `lcm_grep` always shows the marked piece.
 - With search by meaning on and `detail='snippets'`, the summary found closest to the question is on the page whenever any summary is. If its rank would leave it out, it changes places with the lowest summary shown, so a summary low on the page can be the closest one. Messages keep their places. This step is skipped with `min_sessions`.
 - `detail='answer_ready'` adds bounded per-session diversity and exact-ref hydration.
 - Stamped message copies (same session/conversation, source, role, tool-call id, assistant tool calls and full content, with one shared recorded occurrence time) count once against delivery, per-session, expansion and response budgets. By default unstamped rows and groups with multiple recorded times remain separate. The best-ranked member represents the group at its best-ranked position with the maximum fused score and union of arms. `duplicate_store_ids` lists the sorted other IDs when non-empty. Summaries are never grouped. Raw reads and expansion can still retrieve any ID.
@@ -186,7 +186,6 @@ A message sent at 23:59 and stored at 00:02 counts for the new day and is shown 
 A stored text and the summaries of a day hold only messages of that day. A summary that also holds others is not shown
 there: the day's own messages in it stand beside the text, and so does a message that was stored later. A copy is no
 news of the day it was stored again, and on its own day it is left out if the first row stands in that answer.
-`lcm_retrieve` still gets such a summary as a lead.
 Messages beside a text do not keep a week or month from its own text; they are named beside that, too.
 A text that turns out to hold another day's message (an older release wrote it, or a sending time was filled in later)
 is not served, and neither are its week and month: `rollup_miss` says `other_day`, the answer comes from the summaries,
@@ -344,8 +343,7 @@ Sessions from before this version have no such note. They are left out, except t
 The summaries of a day count only if that holds for all messages behind them; otherwise the day's own messages stand there,
 and there is no `load_rest`, which would open what is left out. There is none either if not everything of the period was
 looked at: more than 400 messages without a summary, or the time was over. What is not certain is left out, and the note says so. This
-also goes for the last finished session of the running chat, for the `lcm_recent` search that `lcm_retrieve` runs, and with
-`LCM_RECENT_OTHER_CHATS=false`; the last two leave such a session out as a whole. In the running session itself nothing changes. Ready day texts of
+also goes for the last finished session of the running chat. With `LCM_RECENT_OTHER_CHATS=false`, such a session is left out as a whole. In the running session itself nothing changes. Ready day texts of
 other sessions are used only at the computer. The note ends with one fixed sentence on what the
 answer covers (only an answer that is full to the last characters lacks it, and one with `LCM_RECENT_OTHER_CHATS=false`) and gives no hint of any other chat, so a day in
 `empty_ranges`, and `coverage`, speak only of this conversation.
@@ -420,16 +418,9 @@ these tools (`missing_source_row`). One stored as a file with a summary in front
 
 ### `lcm_compute`
 
-Use only over exact cited evidence validated by the compiler for supported date intervals/filters, distinct counts, compatible-unit sums, directed or absolute differences, ordering, and latest-state selection. Invalid spans, mixed units, ambiguity, or unsupported closure fail closed.
+Use only over exact cited evidence validated by the compiler for supported date intervals/filters, distinct counts, compatible-unit sums, directed or absolute differences, and ordering. Invalid spans, mixed units, ambiguity, or unsupported closure fail closed.
 
-## Default-off advanced paths
-
-- `lcm_retrieve` is hidden until `LCM_ADAPTIVE_RETRIEVAL_ENABLED=true`. It is the default-off bounded adaptive controller, is not required for ordinary recall, and must not replace the stable workflow above without measured benefit.
-- Its searches through `lcm_recent` answer with single summaries, which can be opened with `lcm_expand`, also when a ready day, week or month summary exists. A direct `lcm_recent` call still uses those.
-
-Both host paths advertise the other 13 schemas by default. `LCM_DISABLED_TOOLS`
-hides any named tool, including a flag-enabled one. Cached dormant calls still
-return their existing `status: disabled` responses.
+Both host paths advertise 13 schemas. `LCM_DISABLED_TOOLS` hides named tools and refuses direct calls.
 
 ## Operator tools
 

@@ -34,7 +34,7 @@ def prepared(sweep, provider):
     engines = []
 
     def ready(**config):
-        engine = sweep(leaves=128, background_merge_prep_enabled=True, depth_target_ratio=0.3, proactive_recall_enabled=False,
+        engine = sweep(leaves=128, background_merge_prep_enabled=True, depth_target_ratio=0.3,
                        **config)
         engine._config.summary_prefix_target_tokens = 200
         view = _crossing_view(engine)

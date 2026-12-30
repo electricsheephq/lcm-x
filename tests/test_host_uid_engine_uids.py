@@ -66,25 +66,6 @@ def _lineage(engine):
 
 # -- mint ---------------------------------------------------------------------------------------------------
 
-def test_recompress_with_carried_recall_has_unique_uids(tmp_path, monkeypatch):
-    _state_db(tmp_path, [("S", None, None)])
-    engine = _open(tmp_path)
-    recall = "<relevant-memories>\nEarlier context\n</relevant-memories>"
-    monkeypatch.setattr(engine, "_proactive_recall_eligible", lambda: True)
-    monkeypatch.setattr(engine, "_build_proactive_recall_message",
-                        lambda *a: {"role": "user", "content": recall})
-    try:
-        out = _compress(engine, _host())
-        for i, row in enumerate(out):
-            row.setdefault("message_uid", f"host-{i}")
-        again = engine.compress(copy.deepcopy(out), current_tokens=100_000, bypass_cooldown=True)
-        assert sum(row["content"] == recall for row in again) == 2
-        uids = [(row["role"], row["message_uid"]) for row in again if row.get("message_uid")]
-        assert len(set(uids)) == len(uids)
-    finally:
-        engine.shutdown()
-
-
 def test_repeated_fallback_marker_has_unique_uids(tmp_path):
     _state_db(tmp_path, [("S", None, None)])
     engine = _open(tmp_path)
@@ -96,22 +77,6 @@ def test_repeated_fallback_marker_has_unique_uids(tmp_path):
         again = engine._fallback_tail_compaction(copy.deepcopy(out))
         uids = [row["message_uid"] for row in again]
         assert len(set(uids)) == len(uids)
-    finally:
-        engine.shutdown()
-
-
-def test_recall_uid_stable_when_earlier_copy_is_absent(tmp_path, monkeypatch):
-    _state_db(tmp_path, [("S", None, None)])
-    engine = _open(tmp_path)
-    recall = "<relevant-memories>\nEarlier context\n</relevant-memories>"
-    monkeypatch.setattr(engine, "_build_proactive_recall_message",
-                        lambda *a: {"role": "user", "content": recall})
-    try:
-        out = _compress(engine, _host())
-        earlier = next(row for row in out if row["content"] == recall)
-        again = engine._assemble_context(None, copy.deepcopy(_host()[-4:]))
-        later = next(row for row in again if row["content"] == recall)
-        assert later["message_uid"] == earlier["message_uid"]
     finally:
         engine.shutdown()
 
@@ -220,7 +185,7 @@ def test_provider_bytes_equal_the_off_output(tmp_path, monkeypatch):
     assert _provider(outs[0]) == _provider(outs[1])
 
 
-def test_other_generated_rows_get_their_kind(tmp_path, monkeypatch):
+def test_other_generated_rows_get_their_kind(tmp_path):
     _state_db(tmp_path, [("S", None, None)])
     engine = _open(tmp_path)
     try:
@@ -239,12 +204,7 @@ def test_other_generated_rows_get_their_kind(tmp_path, monkeypatch):
         assert omitted["message_uid"] == engine_uid(
             lineage, "omitted_marker", hashlib.sha256(omitted["content"].encode()).hexdigest(), 0)
 
-        recall = {"role": "user", "content": "recalled memory"}
-        monkeypatch.setattr(engine, "_build_proactive_recall_message", lambda *a, **k: dict(recall))
         rows = engine._assemble_context({"role": "system", "content": "s"}, [_m("user", "now"), _m("assistant", "ok")])
-        recalled = next(row for row in rows if row["content"] == "recalled memory")
-        assert recalled["message_uid"] == engine_uid(
-            lineage, "recall", hashlib.sha256(b"recalled memory").hexdigest(), 0)
         assert [row for row in rows if row["content"] in {"now", "ok"} and "message_uid" in row] == []
     finally:
         engine.shutdown()

@@ -818,7 +818,7 @@ connection from another host."
   contract). It then builds that store's view without one of its sessions and runs the lane's independent scanner
   over it, so a new key family, a new value shape or a new session column also fails the test. After its deletes
   the build runs every condition again on the collected sets, because a delete trigger can write a row that names
-  the session (query_view_store.py:431-443), and puts back `metadata` rows that a trigger removed and that name no
+  the session (the legacy query-corpus triggers), and puts back `metadata` rows that a trigger removed and that name no
   session of R (db_bootstrap.py:1811-1816). Before the rename it requires zero matches, `integrity_check` ok, a
   rollback journal and no sidecar file. The merger runs as its own standard-library process and imports no sibling
   module, so it and the view module each read the forgotten set (the merger's query is cloud_reader.py:194-201

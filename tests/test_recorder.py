@@ -2553,8 +2553,7 @@ def test_2263_08_fresh_table_inventory(lab):
     compared = {"messages", "metadata", "summary_nodes", "summary_node_provenance", "node_message_links",
                 "node_parent_links", "session_graphs", "lcm_migration_state", "lcm_lifecycle_state",
                 "ledger_meta", "ledger_emissions", "occurrence_bindings", "stamp_observations", "lineage_marks", "ingest_views",
-                "host_uid_bindings", "session_lineage", "message_relations", "lcm_query_corpus_state",
-                "lcm_query_views", "lcm_query_view_sources", "lcm_query_view_versions"}
+                "host_uid_bindings", "session_lineage", "message_relations"}
     assert {t for t in tables if not t.startswith(EXCLUDED_TABLE_PREFIXES)} <= compared
     assert all(t.startswith(EXCLUDED_TABLE_PREFIXES) for t in tables if t.startswith("lcm_embedding_"))
 

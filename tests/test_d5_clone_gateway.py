@@ -422,14 +422,6 @@ def test_a_gateway_that_exits_by_itself_is_never_signalled_later(fake_gateway, m
     assert signals == []
 
 
-@pytest.mark.parametrize("value, passed", [("voyage", False), ("openai", False), ("fastembed", True), ("", True)])
-def test_build_env_drops_a_remote_recall_provider(tmp_path, value, passed):
-    env, declaration = g.build_env({"LCM_PROACTIVE_RECALL_PROVIDER": value}, home=tmp_path, provider_url=URL,
-                                   host_bin="/b", port_file=tmp_path / "p", lcm_tree=ROOT)
-    assert ("LCM_PROACTIVE_RECALL_PROVIDER" in env) is passed
-    assert ("LCM_PROACTIVE_RECALL_PROVIDER" in declaration["dropped_names"]) is not passed
-
-
 @pytest.mark.parametrize("lcm", [{}, {"LCM_SUMMARY_MODEL": "another-summary-model"}])
 def test_build_env_pins_the_summary_model(tmp_path, lcm):
     env, declaration = g.build_env(lcm, home=tmp_path, provider_url=URL, host_bin="/b", port_file=tmp_path / "p",

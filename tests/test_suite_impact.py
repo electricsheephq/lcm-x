@@ -88,6 +88,8 @@ def test_notes_only():
 
 def test_tracked_paths():
     paths = subprocess.check_output(["git", "ls-files"], cwd=ROOT, text=True).splitlines()
+    # Removed files can still be in the index while testing a working-tree change.
+    paths = [path for path in paths if (ROOT / path).exists()]
     result = decide(REAL, paths)
     assert not result.unmapped and selected(result, "RUN") == MAPPED and not selected(result, "SKIP")
     globs = literal_globs(REAL) | {glob for values in REAL["path_sets"].values() for glob in values}

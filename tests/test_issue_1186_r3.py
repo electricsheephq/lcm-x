@@ -104,26 +104,6 @@ def default_engine(tmp_path):
     engine.shutdown()
 
 
-@pytest.mark.parametrize("override", ["", " ", "voyage", " fastembed "])
-def test_cpu_limited_proactive_matches_off_unless_overridden(default_engine, monkeypatch, override):
-    engine = default_engine
-    engine._config.proactive_recall_enabled = True
-    engine._config.proactive_recall_provider = override
-    monkeypatch.setattr(tools, "effective_cpus", lambda: 1)
-    called = []
-    def recall(*args, **kwargs):
-        called.append(kwargs["provider_override"])
-        return json.dumps({"hits": [{"snippet": "older cobalt memory", "score": 0.5}]})
-    monkeypatch.setattr(tools, "lcm_recall", recall)
-    message = engine._build_proactive_recall_message([{"role": "user", "content": "cobalt"}], "user", set())
-    # R4: only a local override bypasses CPU limits without explicit cloud consent.
-    if override.strip() == "fastembed":
-        assert called and message is not None
-        assert "older cobalt memory" in message["content"]
-    else:
-        assert message is None and called == []
-
-
 @pytest.mark.parametrize("cpus", [2.01, 2.5, 3])
 def test_default_normal_host_retains_semantic(recall_engine, monkeypatch, ready_local, cpus):
     recall_engine._config = DefaultOnConfig.from_env()

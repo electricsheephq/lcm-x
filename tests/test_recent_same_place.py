@@ -17,7 +17,6 @@ from hermes_lcm import engine, recent
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.externalize import _build_externalized_placeholder
 from hermes_lcm.summary_prefix import summary_part_renderings
-from tests.test_adaptive_retrieval import _call as _call_retrieval, _start as _start_retrieval
 from tests.test_recent_other_chats import (  # noqa: F401
     DM, DM_TWO, GROUP, NOON, ONE, TWO, WINDOW, Chats, _never, _place, _sessions, _statements, chats, hermes, slow_clock,
     KINDS, PLATFORMS,
@@ -1489,38 +1488,28 @@ def test_the_switch_adds_nothing_and_the_check_stays_on(tmp_path):
     assert not any("other_chats" in answer for answer in seen.values()) and "other_chats_note" not in seen["fourth"]
 
 
-@pytest.mark.parametrize("reader", ["switched off", "lcm_retrieve"])
 @pytest.mark.parametrize("place, noted, shown", [
     (HERE, True, True), (HERE, False, False), (DIRECT, True, True), (DIRECT, False, True)],
     ids=["group", "group, no note", "direct chat", "direct chat, no note"])
-def test_every_reader_of_the_last_finished_session_asks_where_it_was_said(tmp_path, reader, place, noted, shown):
-    chats = Chats(tmp_path, temporal_rollups_enabled=False, recent_other_chats=reader == "lcm_retrieve", adaptive_retrieval_enabled=True)
+def test_every_reader_of_the_last_finished_session_asks_where_it_was_said(tmp_path, place, noted, shown):
+    chats = Chats(tmp_path, temporal_rollups_enabled=False, recent_other_chats=False)
     _begin(chats, place, "last")
     chats.summary("last", "The heron pump was repaired.", chats.say("last", "one", "two", **place))
-    node, = chats.engine._dag.get_session_nodes("last")
     chats.engine.on_session_end("last", [])
     _begin(chats, place, "current", parent="last", model_config='{"_reset_from":"last"}')
     if not noted:
         with chats.engine._store.connection as conn:
             conn.execute("DELETE FROM metadata WHERE key = 'session_began:last'")
             conn.execute("UPDATE metadata SET value = ? WHERE key = 'session_began_since'", (str(NOON.timestamp() + 3600),))
-    if reader == "switched off":
-        answer = chats.ask()
-        assert ("repaired" in json.dumps(answer["sections"])) is shown and answer.get("other_chats_note") == (None if shown else LEFT_OUT)
-        return
-    retrieval = _start_retrieval(chats.engine, identity_changes={"conversation_id": place["key"]})
-    answer = _call_retrieval(chats.engine, action="search", retrieval_id=retrieval["retrieval_id"], missing_slot="visits", tool="lcm_recent",
-                             tool_args={"period": "yesterday"})
-    assert (node.node_id in [lead.get("node_id") for lead in answer["leads"]]) is shown and answer.get("incomplete") == (None if shown else LEFT_OUT)
-    assert ("repaired" in json.dumps(answer)) <= shown
+    answer = chats.ask()
+    assert ("repaired" in json.dumps(answer["sections"])) is shown and answer.get("other_chats_note") == (None if shown else LEFT_OUT)
 
 
-@pytest.mark.parametrize("reader", ["own dates on", "own dates off", "switched off", "switched off, own dates off", "lcm_retrieve"])
+@pytest.mark.parametrize("reader", ["own dates on", "own dates off", "switched off", "switched off, own dates off"])
 @pytest.mark.parametrize("period", ["yesterday", "7d", "30d"])
 def test_every_summary_that_can_be_shown_is_proven(tmp_path, period, reader):
     """A summary of two others reaches over many days. Its younger part was said here, its older one was carried over from elsewhere."""
-    chats = Chats(tmp_path, temporal_rollups_enabled=False, recent_other_chats="switched" not in reader, event_time_dates="dates off" not in reader,
-                  adaptive_retrieval_enabled=True)
+    chats = Chats(tmp_path, temporal_rollups_enabled=False, recent_other_chats="switched" not in reader, event_time_dates="dates off" not in reader)
     computer, long_ago = dict(key="agent:main:local:dm:elsewhere", platform="cli"), NOON - timedelta(days=12)
     _begin(chats, computer, "elsewhere")
     old = _node(chats, "last", "PRIVATE summary", chats.say("elsewhere", "PRIVATE words", "PRIVATE answer", at=long_ago, **computer), at=long_ago)
@@ -1532,14 +1521,8 @@ def test_every_summary_that_can_be_shown_is_proven(tmp_path, period, reader):
         conn.execute("UPDATE summary_nodes SET earliest_at = ? WHERE node_id = ?", (long_ago.timestamp(), both))
     chats.engine.on_session_end("last", [])
     _begin(chats, HERE, "current", parent="last", model_config='{"_reset_from":"last"}')
-    if reader == "lcm_retrieve":
-        retrieval = _start_retrieval(chats.engine, identity_changes={"conversation_id": GROUP})
-        answer = _call_retrieval(chats.engine, action="search", retrieval_id=retrieval["retrieval_id"], missing_slot="visits", tool="lcm_recent",
-                                 tool_args={"period": period})
-        assert not {old, both} & {lead.get("node_id") for lead in answer["leads"]} and answer["incomplete"] == LEFT_OUT
-    else:
-        answer = json.dumps(chats.ask(period))
-        assert "PRIVATE" not in answer and (LEFT_OUT in answer or "The heron pump was repaired." in answer)
+    answer = json.dumps(chats.ask(period))
+    assert "PRIVATE" not in answer and (LEFT_OUT in answer or "The heron pump was repaired." in answer)
 
 
 @pytest.mark.parametrize("change", [{}, {"event_time_dates": False}, {"recent_other_chats": False}], ids=["defaults", "own dates off", "switched off"])
