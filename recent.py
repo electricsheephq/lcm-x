@@ -2191,6 +2191,12 @@ def _person_asks(session):
     return False
 
 
+def _one_person(engine):
+    app = getattr(engine, "current_session_platform", "")
+    key = str(getattr(engine, "current_conversation_id", None) or "")
+    return app == "api_server" or app in _ONE_PERSON_DMS and key.split(":")[2:4] == [app, "dm"]
+
+
 def _said_here(conn, engine):
     """Check the session's note and the stored message sources in case the note couldn't be written.
 
@@ -2221,10 +2227,12 @@ def _said_here(conn, engine):
         return held[session]
 
     @lru_cache(None)
-    def said_here(session, old=False):
+    def said_here(session, old=False, *, summary=False):
         if session in running:
             return True
         try:
+            if summary and not _one_person(engine) and not _snapshot_raw_sessions(conn, [session], engine)[1]:
+                return False  # The messages can still speak for themselves.
             began, moved, elsewhere = conn.execute(
                 "SELECT (SELECT json_extract(value, '$') FROM metadata WHERE key = ?), EXISTS (SELECT 1 FROM metadata WHERE key IN (?, ?)), "
                 "(SELECT count(*) FROM messages WHERE session_id = ?) > (SELECT count(*) FROM messages WHERE conversation_id = ? AND session_id = ?)",
@@ -2232,7 +2240,7 @@ def _said_here(conn, engine):
             # Older than the notes: it, or one that it goes on from by a compaction, was stored before the first of them. That counts
             # in one person's direct chat only: where others can read along, a note has to say it. A client of the API server often
             # gets no note at all, and nobody else reads its answers.
-            old = old and began is None and (app == "api_server" or app in _ONE_PERSON_DMS and key.split(":")[2:4] == [app, "dm"] and conn.execute(
+            old = old and began is None and (app == "api_server" or _one_person(engine) and conn.execute(
                 "SELECT 1 FROM json_each(?) CROSS JOIN messages ON session_id = json_each.value WHERE ifnull(ingested_at, timestamp) < "
                 "(SELECT json_extract(value, '$') FROM metadata WHERE key = ?) LIMIT 1",
                 (json.dumps(_snapshot_raw_sessions(conn, [session], engine)[0]), SESSION_BEGAN_SINCE_KEY)).fetchone())
@@ -2349,8 +2357,10 @@ def _texts_from_here(conn, engine, said_here, session, window, now, source_times
     where it is from. If not, the session is read like the earlier ones, without its summaries."""
     lo, hi, copied = window.start.timestamp(), min(window.end, now).timestamp(), set()
     try:
-        parts = _snapshot_raw_sessions(conn, [session], engine)[0]
-        if not all(said_here(part, True) for part in parts):  # Every part before a compaction, too.
+        parts, complete = _snapshot_raw_sessions(conn, [session], engine)
+        if not complete and not _one_person(engine):
+            return False  # A shared chat needs proof even for the parts beyond the lookback limit.
+        if not all(said_here(part, True) for part in parts):
             return False
         own = own_times(conn, window.calendar, conversation, parts, carried=source_times.carried) if timed else None
         sent = own.sent if own else "NULL"
@@ -2455,7 +2465,8 @@ def _read_other_chats(conn, engine, said_here, window, now, family, enabled, tim
             "JOIN summary_nodes n ON n.node_id = j.value WHERE s.kind = 'nodes' AND j.type = 'integer') "
             "SELECT 1 FROM sources s CROSS JOIN json_each(CASE WHEN json_valid(s.ids) THEN s.ids END) j "
             "JOIN messages m ON m.store_id = j.value WHERE s.kind = 'messages' AND j.type = 'integer' "
-            "AND m.conversation_id = ?)", (session, hi, lo, conversation))]
+            "AND (m.conversation_id = ? OR ? AND trim(ifnull(m.conversation_id, '')) = ''))",
+            (session, hi, lo, conversation, _one_person(engine)))]
         spans = {first + n * _DAY for first, last in reach for n in range((last - first).days + 1)}
         if not adds:
             for session in _snapshot_raw_sessions(conn, sorted(refused), engine)[0]:
@@ -2612,7 +2623,8 @@ def _read_chat_text(conn, others, said_here, parts, window, now, family, enabled
                 proof = day_sources(conn, sessions, read.start.timestamp(), read.end.timestamp(),
                                     cap=_tools._LCM_RECENT_FRONTIER_WORK_LIMIT, own=source_times,
                                     span=(float("-inf"), float("inf")), wide=True)
-            if said_here and not given and not _made_from_here(conn, said_here, proof):
+            if said_here and not given and (not _made_from_here(conn, said_here, proof) or
+                                            any(not said_here(node.session_id, summary=True) for node in read.sources.nodes)):
                 others.hidden.add(day)
                 partly = True
                 read.sources = DaySources((), frozenset())  # The day's messages stand here instead.
