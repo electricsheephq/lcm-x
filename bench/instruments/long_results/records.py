@@ -302,7 +302,7 @@ def scan(conn, directory, *, draw=False):
             reason = "hidden copy"
         elif helper:
             reason = "helper"
-        elif any(is_own_answer({"tool_name": tool_name}) for tool_name in (
+        elif any(is_own_answer({"tool_name": str(tool_name or "")}) for tool_name in (
             name, row["tool_name"], payload.get("tool_name") if payload else None,
         )):
             reason = "LCM tool"

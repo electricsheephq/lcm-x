@@ -31,9 +31,13 @@ def test_draw_excludes_named_and_inferred_mcp_answers(name):
             (3, "tool", None, None, name, "named echo"),
             (4, "tool", None, None, "mcp__lcm-x__external_lookup", "real output"),
         ])
+        broken = json.dumps([{"id": "broken", "function": {"name": 7}}])  # a model can write this, and the store keeps it
+        conn.executemany("INSERT INTO messages VALUES ('s', ?, ?, ?, ?, ?, ?)", [
+            (5, "assistant", None, broken, None, None), (6, "tool", "broken", None, None, "output of a broken call"),
+        ])
         excluded, unresolved = draw.unnamed_tool_exclusions(conn)
         assert excluded == {2} and unresolved == 0
-        assert list(draw.messages(conn, excluded)) == [(4, "real output")]
+        assert list(draw.messages(conn, excluded)) == [(4, "real output"), (6, "output of a broken call")]
 
 
 @pytest.fixture(scope="module")

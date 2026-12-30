@@ -90,7 +90,7 @@ def unnamed_tool_exclusions(conn):
                         latest[key] = function.get("name") if isinstance(function, dict) else None
                 continue
             name = latest.get((call_id or "").strip())
-            if not name or is_own_answer({"tool_name": name}):
+            if not name or is_own_answer({"tool_name": str(name)}):
                 excluded.add(store_id)
                 unresolved += not name
     return excluded, unresolved

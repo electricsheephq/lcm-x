@@ -83,6 +83,19 @@ def test_draw_excludes_a_saved_mcp_answer(store, tmp_path, name):
     assert item["reason"] == "LCM tool"
 
 
+def test_a_stored_call_whose_name_is_no_text_does_not_stop_the_draw(store, tmp_path):
+    db, directory = store
+    with closing(sqlite3.connect(db)) as conn, conn:
+        row, calls = conn.execute("SELECT store_id, tool_calls FROM messages WHERE tool_calls LIKE '%\"synthetic-10\"%'").fetchone()
+        calls = json.loads(calls)
+        next(call for call in calls if call["id"] == "synthetic-10")["function"]["name"] = 7
+        conn.execute("UPDATE messages SET tool_calls=? WHERE store_id=?", (json.dumps(calls), row))
+    out = tmp_path / "out"
+    out.mkdir()
+    run.draw(db, directory, out, records)
+    assert load(out / "draw.json")["rows"]
+
+
 def test_seed_and_caps():
     src = [{"id": i, "session": "same" if i < 80 else f"s{i}", "reason": "selected"} for i in range(160)]
     second = [dict(row) for row in src]
