@@ -4044,8 +4044,7 @@ class LCMEngine(
 
     def _on_turn_complete_impl(self, messages: List[Dict[str, Any]], usage=None, **meta) -> None:
         try:
-            if self._config.background_leaf_prep_enabled:
-                leaf_prep._LEAF_PREP.mark_turn(self._session_id, str(meta.get("turn_id") or ""))
+            leaf_prep._LEAF_PREP.mark_turn(self._session_id, str(meta.get("turn_id") or ""))
             # Stopped turns can skip post_llm_call and stopped-tail ingest.
             if not self._bypasses_lcm_context_management():
                 self._passes_over_threshold = 0
@@ -6836,13 +6835,12 @@ class LCMEngine(
     def on_session_end(self, session_id: str, messages: List[Dict[str, Any]]) -> None:
         proof = None
         try:
-            if self._config.background_leaf_prep_enabled:
-                # A host may end the old list to commit a compaction mid-turn. Don't wake the worker
-                # before the session-end classifier has matched that list (#3185).
-                proof = self._compress_commit_proof or getattr(self, "_replaced_list_proof", None)
-                if not proof or proof.get("session_id") != session_id or proof.get("end_consumed"):
-                    proof = None
-                    leaf_prep._LEAF_PREP.mark_turn(session_id)
+            # A host may end the old list to commit a compaction mid-turn. Don't wake the worker
+            # before the session-end classifier has matched that list (#3185).
+            proof = self._compress_commit_proof or getattr(self, "_replaced_list_proof", None)
+            if not proof or proof.get("session_id") != session_id or proof.get("end_consumed"):
+                proof = None
+                leaf_prep._LEAF_PREP.mark_turn(session_id)
             started = time.perf_counter()
             sender_capture.retire(self)
             admission_started = time.perf_counter()
@@ -8483,8 +8481,9 @@ class LCMEngine(
         self.provider = str(provider or "")
         self.api_mode = str(api_mode or "")
         self._config.update_preparation_route(self.provider, self.base_url)
-        if not self._config.background_leaf_prep_enabled and self._store is not None:
-            leaf_prep._LEAF_PREP.drop_job((str(self._store.db_path), self._conversation_id))
+        store = self.__dict__.get("_store")  # reading self._store would open the database here
+        if store is not None and not self._config.background_leaf_prep_enabled:
+            leaf_prep._LEAF_PREP.drop_job((str(store.db_path), self._conversation_id))
         self._set_context_length(context_length, source="update_model")
         self._warn_turn_start_defer_ceiling()
         self._update_model_pending_session_start = True

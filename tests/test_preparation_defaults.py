@@ -1,5 +1,6 @@
 """The summary route decides whether an idle call could hold up the next question."""
 
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -189,12 +190,43 @@ def test_a_model_change_leaves_values_that_a_program_built_in(monkeypatch, value
         assert tuple(getattr(cfg, name) for name in names) == values
 
 
-def test_a_named_entry_does_not_redirect_a_hosted_provider_in_a_model_name(monkeypatch):
-    # The summary call keeps "anthropic/model" as the name of the model and goes to the local main model.
-    monkeypatch.setattr("hermes_lcm.config._load_hermes_config_yaml", lambda *a: {
-        "model": LOCAL, "providers": {"anthropic": {"base_url": "https://api.example.org/v1"}}})
-    monkeypatch.setenv("LCM_SUMMARY_MODEL", "anthropic/model-a")
-    assert not LCMConfig.from_env().background_leaf_prep_enabled
+@pytest.mark.parametrize("registry, name, main, entry, on", [
+    # Hermes knows these two: "anthropic/model" is the name of a model, and the main model gets it.
+    (("anthropic",), "anthropic", LOCAL, "https://api.example.org/v1", False),
+    (("minimax-oauth",), "minimax-oauth", LOCAL, "https://api.example.org/v1", False),
+    # It has no "mistral" of its own: the entry of that name gets it.
+    (("anthropic",), "mistral", CLOUD, "http://127.0.0.1:8000/v1", False),
+    (("anthropic",), "mistral", LOCAL, "https://api.example.org/v1", True),
+    # Without the registry such a name can mean either, so both must be hosted.
+    (None, "anthropic", LOCAL, "https://api.example.org/v1", False),
+    (None, "mistral", CLOUD, "http://127.0.0.1:8000/v1", False),
+    (None, "mistral", CLOUD, "https://api.example.org/v1", True),
+])
+def test_a_name_in_front_of_the_model_is_read_as_the_summary_call_reads_it(monkeypatch, registry, name, main, entry, on):
+    if registry is None:
+        monkeypatch.delitem(sys.modules, "hermes_cli.auth", raising=False)
+    else:
+        monkeypatch.setitem(sys.modules, "hermes_cli.auth", SimpleNamespace(PROVIDER_REGISTRY=dict.fromkeys(registry)))
+    monkeypatch.setattr("hermes_lcm.config._load_hermes_config_yaml",
+                        lambda *a: {"model": main, "providers": {name: {"base_url": entry}}})
+    monkeypatch.setenv("LCM_SUMMARY_MODEL", name + "/model-a")
+    assert LCMConfig.from_env().background_leaf_prep_enabled == on
+
+
+def test_a_model_change_does_not_open_the_database(tmp_path, monkeypatch):
+    # Hermes doesn't catch an error of update_model: a database that can't be opened would keep the agent from starting.
+    from hermes_lcm.engine import LCMEngine
+
+    monkeypatch.setattr("hermes_lcm.config._load_hermes_config_yaml", lambda *a: {"model": LOCAL})
+    cfg = LCMConfig.from_env()
+    cfg.database_path = str(tmp_path / "lcm.db")
+    agent = LCMEngine(config=cfg, hermes_home=str(tmp_path)).clone_for_agent()
+    try:
+        assert "_store" not in agent.__dict__
+        agent.update_model("m", 200_000, **LOCAL)
+        assert "_store" not in agent.__dict__
+    finally:
+        agent.shutdown()
 
 
 def test_a_chat_that_goes_local_leaves_the_files_of_the_others(tmp_path, monkeypatch):

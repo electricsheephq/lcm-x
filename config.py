@@ -974,15 +974,20 @@ def _preparation_hold(cfg: dict, model: str, fallbacks: list[str], env: Mapping[
             return _address_hold(redirect) if redirect and redirect.strip() else ""
         return _UNKNOWN_ROUTE
 
+    # As the summary call does it: a name that Hermes' registry knows stays part of the model's name
+    # ("anthropic/model"), any other goes to the entry of that name. Never start the host to ask it.
+    registry = vars(sys.modules.get("hermes_cli.auth") or object).get("PROVIDER_REGISTRY")
+
     def resolves(provider):
-        # As the summary call does it: Hermes' own provider names stay part of the model's name ("anthropic/model").
-        return provider in _PROVIDER_PREFIXES or provider in named and provider not in hosted
+        return provider in _PROVIDER_PREFIXES or provider in named and provider not in (registry or ())
 
     inherits_main = False
     for value in (model, *fallbacks):
         route = parse_lcm_model_override(value, provider_resolver=resolves)
         if reason := check(aux, route.provider):
             return reason
+        if registry is None and route.provider in hosted - _PROVIDER_PREFIXES and (reason := check(aux)):
+            return reason  # without the registry this name can mean either: both must be hosted
         if not route.provider and str(aux.get("provider") or "").strip().lower() in ("", "auto"):
             inherits_main = True
     chains = [aux.get("fallback_chain")]

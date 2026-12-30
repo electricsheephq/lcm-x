@@ -214,3 +214,16 @@ def test_a_turn_is_marked_even_if_preparation_was_off_when_hermes_started(tmp_pa
     finally:
         agent.shutdown()
         ctx.offered.shutdown()
+
+
+@pytest.mark.parametrize("end", ["interrupted", "session"])
+def test_a_chat_without_preparation_ends_its_mark_too(engine, end):
+    # Every turn is marked, so every end must take the mark away, or all chats' background would wait for an hour.
+    engine._config.background_leaf_prep_enabled = False
+    leaf_prep._LEAF_PREP.mark_turn("S", "one", active=True)
+    assert leaf_prep._LEAF_PREP._foreground_active()
+    if end == "interrupted":
+        engine.on_turn_complete([], interrupted=True, turn_id="one")
+    else:
+        engine.on_session_end("S", [])
+    assert not leaf_prep._LEAF_PREP._foreground_active()
