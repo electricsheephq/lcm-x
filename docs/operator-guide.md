@@ -2336,10 +2336,10 @@ All commands, once unlocked:
 - `/lcm` or `/lcm status` - current runtime/session status
 - `/lcm doctor` - read-only health checks
 - `/lcm doctor clean` - read-only scan for obvious junk/noise session candidates
-- `/lcm doctor clean apply` - backup-first cleanup for safe pattern-matched candidates; requires `LCM_DOCTOR_CLEAN_APPLY_ENABLED=true`. **It doesn't remove every trace.** The messages and summaries of these chats are gone from the database, and LCM-X no longer shows them. What stays:
+- `/lcm doctor clean apply` - backup-first cleanup for safe pattern-matched candidates; requires `LCM_DOCTOR_CLEAN_APPLY_ENABLED=true`. **It doesn't remove every trace.** The messages and summaries of these chats are deleted from the database, and searches no longer find them. What stays:
   - Words in the raw database file. SQLite doesn't blank the space at once, so they can still lie in the word index and in freed pages of `lcm.db` until something else is written there.
-  - Large results and texts that LCM-X keeps as files of their own (`lcm-large-outputs`, or your `LCM_LARGE_OUTPUT_EXTERNALIZATION_PATH`). They hold the full text.
-  - The numbers for the search by meaning, if you have it on (vectors), with the message each one belonged to. They are marked as archived and no search uses them. They hold no text, but they say something about what it was about.
+  - Large results and texts that LCM-X keeps as files of their own (`lcm-large-outputs`, or your `LCM_LARGE_OUTPUT_EXTERNALIZATION_PATH`). They hold the full text. An agent that still knows the reference of such a file can open it with `lcm_expand`.
+  - Vectors of the messages, if you use the search by meaning: numbers without text, with the number of the message. While embeddings are on they are marked as archived and left out of the results. The vectors of the summaries are deleted then; with embeddings off, both stay.
   - The backup made before the cleanup. It keeps these chats on purpose until you delete that file.
   - Whatever Hermes keeps in its own history. LCM-X never deletes anything there, and doesn't check whether Hermes still has the chat.
 - `/lcm doctor clean lifecycle` - read-only scan for lifecycle rows with zero messages/nodes
