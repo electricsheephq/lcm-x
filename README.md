@@ -643,14 +643,15 @@ Until then, a read-only reader or a search with a larger backlog uses the
 previous search. An earlier answer from a recall tool leaves room for the
 original message. A common fragment can still push a better answer down.
 
-If an index update fails after an edit, the next background pass rebuilds
-from the saved messages. A crash between commits or an edit by an older
+If an index update fails after an edit, the next background pass normally
+rebuilds from the saved messages. If the index has lost its structure record,
+run `/lcm doctor repair apply` or restart. A crash between commits or an edit by an older
 writer can leave old entries. Recall checks the current text but may miss
 the replacement. Use `/lcm doctor repair apply` on a supported SQLite to rebuild.
 
 When a forgotten session must be removed from a replica, use this version
-with SQLite 3.42 or newer. SQLite 3.40 can refuse a filtered copy with
-`bad_database_block` if it cannot discard the index. Older LCM-X can refuse
+with SQLite 3.42 or newer. Older SQLite can refuse a filtered copy with
+`view_unsupported_table` if it cannot discard the index. Older LCM-X can refuse
 one with `view_unsupported_table` even for an English-only store. Retry on
 the newer reader. A full copy still contains the index.
 

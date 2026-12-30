@@ -330,9 +330,12 @@ def build(home, copy_id=None, *, seam=lambda _: None, free_space=lambda p: shuti
                 with closing(connect(database, sessions)) as conn:
                     tables, conditions, matches = plan(conn, sessions, removed['row_ids'])
                     kept, omitted = payload_plan(source, conn, sessions, set(removed['row_ids']))
+                    # An older writer can remove the last matching row and leave its postings behind.
+                    strip_index = bool(sessions or removed['row_ids']) and 'messages_fts_tri' in tables
+                    if (strip_index and sqlite3.sqlite_version_info < (3, 42)
+                            and conn.execute("SELECT 1 FROM messages_fts_tri_config WHERE k='version' AND v=5").fetchone()):
+                        raise Refused('view_unsupported_table')  # Even DROP needs a reader for format 5.
                     size = max(database.stat().st_size, conn.execute('PRAGMA page_count').fetchone()[0] * conn.execute('PRAGMA page_size').fetchone()[0])
-                # An older writer can remove the last matching row and leave its postings behind.
-                strip_index = bool(sessions or removed['row_ids']) and 'messages_fts_tri' in tables
                 key = [matches, omitted, strip_index]
                 identity = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()[:16]
                 name = f'view-{generation}-{RULES}-{identity}'

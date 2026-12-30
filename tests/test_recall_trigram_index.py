@@ -3,6 +3,7 @@ import json
 import random
 import re
 import sqlite3
+import threading
 from contextlib import closing
 
 import pytest
@@ -277,6 +278,55 @@ def test_repair_builds_the_index_anew(engine):
     command._doctor_repair_apply_text(engine)
     boot.join_background_stem_backfills(10)
     assert complete(conn)
+
+
+def test_repair_during_stem_backfill_keeps_the_reset(engine, monkeypatch):
+    store = engine._store
+    fill(store, *["servers running"] * 2001)
+    paused, resume = threading.Event(), threading.Event()
+    sleep, join = boot.time.sleep, boot.join_background_stem_backfills
+
+    def after_page(seconds):
+        if threading.current_thread().name == "_run_stem_backfill" and not paused.is_set():
+            paused.set()
+            resume.wait(10)
+        else:
+            sleep(seconds)
+
+    def finish_worker(*args):
+        if paused.is_set():
+            resume.set()
+        join(*args)
+
+    monkeypatch.setattr(boot.time, "sleep", after_page)
+    monkeypatch.setattr(boot, "join_background_stem_backfills", finish_worker)
+    try:
+        assert "status: ok" in command._doctor_repair_apply_text(engine)
+        assert paused.wait(5)
+        assert "status: ok" in command._doctor_repair_apply_text(engine)
+    finally:
+        finish_worker(10)
+    assert store._stem_state() == "ready"
+    assert ids(store, "server", limit=1)
+
+
+def test_repair_restores_deletions_on_the_same_handle(engine):
+    store = engine._store
+    first, second = fill(store, "昨日的消息", "今天的通知")
+    assert ids(store, "昨日的消息") == [first]
+    conn = store.connection
+    with conn:
+        conn.execute("DELETE FROM messages_fts_tri_data")
+    with store.atomic():
+        conn.execute("DELETE FROM messages WHERE store_id=?", (first,))
+    assert not store._trigram_usable
+    assert "status: ok" in command._doctor_repair_apply_text(engine)
+    boot.join_background_stem_backfills(10)
+    assert indexed(conn) == [second]
+    with store.atomic():
+        conn.execute("DELETE FROM messages WHERE store_id=?", (second,))
+    assert not indexed(conn) and store.db_identity not in boot._failed_trigrams
+    assert not conn.execute("SELECT rowid FROM messages_fts_tri WHERE messages_fts_tri MATCH '今天的通知'").fetchall()
 
 
 def test_grep_keeps_its_own_way(engine):
@@ -627,6 +677,11 @@ def test_a_quoted_phrase_minds_no_comma_between_whole_words(engine):
     assert [hit["store_id"] for hit in hits] == [1]
 
 
+def test_arabic_vowel_marks_keep_the_quoted_words_together(engine):
+    fill(engine._store, "الخَادم، القديم في الطابق السفلي", "القديم ثم الخَادم")
+    assert ids(engine._store, '"الخَادم القديم"') == [1]
+
+
 def test_an_interrupted_question_is_not_answered_another_way(engine, monkeypatch):
     fill(engine._store, *FACTS.values())
 
@@ -822,6 +877,16 @@ def test_an_outdated_hit_is_not_shown_even_before_reopening(tmp_path, monkeypatc
         boot.join_background_stem_backfills(10)
         # An older writer cannot tell us the old text. A stale posting must still never supply a hit.
         assert not ids(store, "昨日的消息")
+
+
+def test_an_outdated_hit_leaves_room_for_the_older_match(engine, monkeypatch):
+    store = engine._store
+    monkeypatch.setattr(MessageStore, "_index_is_quicker", lambda *a: True)
+    older, newer = fill(store, "昨日的消息", "昨日的消息")
+    assert ids(store, "昨日的消息", limit=1) == [newer]
+    with closing(sqlite3.connect(store.db_path)) as old, old:
+        old.execute("UPDATE messages SET content='今天的通知' WHERE store_id=?", (newer,))
+    assert ids(store, "昨日的消息", limit=1) == [older]
 
 
 @pytest.mark.parametrize("prefix", ["", "mcp_lcm-x_"])
@@ -1111,3 +1176,9 @@ def test_empty_selection_uses_the_previous_search(engine):
     row, = fill(engine._store, "昨日天気予報")
     assert ids(engine._store, f'{pasted} OR "昨日天気予報"') == [row]
     assert engine._store._last_fts_index != "trigram"
+
+
+def test_long_question_keeps_a_quoted_phrase(engine):
+    pasted = "".join(chr(0x5000 + i) for i in range(80))
+    phrase, other = fill(engine._store, "昨日天気予報", pasted[:3])
+    assert set(ids(engine._store, f'{pasted} OR "昨日天気予報"')) == {phrase, other}

@@ -314,6 +314,9 @@ def _without_trigram_index(main, candidate):
         added = {obj[:3] for obj in observed} & TRIGRAM_OBJECTS
         if added != TRIGRAM_OBJECTS or added & {obj[:3] for obj in main['schema'].get(path, ())}:
             continue
+        if not all(any(row[:len(prefix)] == prefix for row in tables.get(path, {}).get(name, ((), ()))[1])
+                   for name, prefix in TRIGRAM_ROWS.items()):
+            continue
         schema[path] = [obj for obj in observed if obj[:3] not in added]
         if path in tables:
             tables[path] = {name: (columns, [row for row in rows if TRIGRAM_ROWS.get(name) != row[:len(TRIGRAM_ROWS.get(name, ()))]])

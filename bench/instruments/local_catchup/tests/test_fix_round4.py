@@ -174,6 +174,7 @@ def test_store_changes_names_structure_without_message_content(mutation, diagnos
     assert "private" not in changes
 
 
+@pytest.mark.skipif(sqlite3.sqlite_version_info < (3, 42), reason="the snapshot holds the index of character groups")
 def test_corpus_reuses_reader_and_preserves_bytes(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path/"home"))
     reads, original = [], corpus.connect

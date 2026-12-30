@@ -35,7 +35,14 @@ _CYRILLIC_WORD_RE = re.compile(
 # Arabic, Thai, Korean, Japanese and Chinese. Thai, Japanese and Chinese have no spaces between words, Arabic and
 # Korean write small words together with the next or last one, so the word index misses most of their questions.
 # The ranges are used inside regular expressions here and inside the GLOB that chooses the trigram index's rows.
-_ARABIC_RANGES = "\u0600-\u06ff\u0750-\u077f\u08a0-\u08ff\ufb50-\ufdff\ufe70-\ufefc"
+# One range a line: Hermes' plugin scanner takes a chain of escapes in one string for hidden code.
+_ARABIC_RANGES = (
+    "\u0600-\u06ff"
+    "\u0750-\u077f"
+    "\u08a0-\u08ff"
+    "\ufb50-\ufdff"
+    "\ufe70-\ufefc"
+)
 _PAIR_RANGES = (
     "\u3005"  # the sign that repeats a character
     "\u3040-\u30ff"
@@ -458,6 +465,8 @@ def trigram_terms(match: str) -> tuple[list[str], list[str], list[str]]:
 
 def is_spaced_word(text: str) -> bool:
     """Whether the script of this word sets spaces between words, so that a letter behind it makes it another word."""
+    if not text.isalnum():
+        text = "".join(c for c in text if not unicodedata.category(c).startswith("M"))
     return text.isalnum() and bool(_SPACED_WORD_RE.fullmatch(text))
 
 

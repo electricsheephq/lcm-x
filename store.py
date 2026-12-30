@@ -3720,9 +3720,12 @@ class MessageStore:
             if not self._catch_up_for_search():
                 return None
             if len(pieces) > 48:
-                pieces = self._rarest_pieces(pieces)[:48 - len(pairs)]
+                # The vocabulary lists only triples. Reserve whole quoted phrases for the exact MATCH.
+                quoted = [p for p in pieces if len(p) > 3 and TRIGRAM_SCRIPT_RE.search(p)]
+                pieces = self._rarest_pieces(pieces)
                 if not (pieces or pairs or words):
                     return None
+                pieces = (quoted + pieces)[:48 - len(pairs)]
             indexed = self._index_is_quicker(pairs, count * (_SCAN_BASE + len(pieces) + len(pairs)))
             asked = _AskedPieces([*pieces, *pairs], words if len(words) <= 48 else words[:24] + words[-24:],
                                  first, last, indexed, by_places)
@@ -4232,7 +4235,7 @@ class MessageStore:
                      _include_excerpt: bool = False, _memory=None, hide_copies: bool = False,
                      hide_copies_same_observed_at: bool = False, _copy_ids=None,
                      term_notes: dict | None = None,
-                     _pieces: "_AskedPieces | None" = None) -> List[Dict[str, Any]]:
+                     _pieces: "_AskedPieces | None" = None) -> List[Dict[str, Any]] | None:
         # LIKE keeps every character the index cannot spell (emoji, punctuation)
         # because substring matching is the only way to find those rows.
         if _memory is not None:
@@ -4340,6 +4343,8 @@ class MessageStore:
                     hits[-1]["_fallback_score"] = float(sum(count_term_matches(found[store_id][4], term) for term in terms))
                     hits[-1]["search_rank"] = -hits[-1]["_fallback_score"]
                     hits[-1]["_directness_score"] = _message_directness_score(found[store_id][3], found[store_id][4], terms, phrases)
+            if len(hits) < limit and len(hits) < len(best):
+                return None  # A stale posting took a place. Let the previous search fill the page.
             if by_places:
                 hits.sort(key=lambda hit: _fallback_result_sort_key(hit, sort))
                 for hit in hits:

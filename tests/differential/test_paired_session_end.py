@@ -467,10 +467,14 @@ def test_schema_delta_allows_only_the_exact_tool_call_index(change, accepted):
 
 @pytest.mark.parametrize('change, error', (
     ('exact', None), ('persistent trigger', 'schema changed'), ('extra trigger', 'schema changed'),
-    ('unfinished', 'tables changed'), ('message changed', 'tables changed'),
+    ('unfinished', 'schema changed'), ('missing state', 'schema changed'),
+    ('missing step', 'schema changed'), ('message changed', 'tables changed'),
 ))
 def test_schema_delta_allows_only_the_whole_trigram_index(tmp_path, change, error):
+    from hermes_lcm.db_bootstrap import trigram_supported
     from hermes_lcm.store import MessageStore
+    if not trigram_supported():
+        pytest.skip('no trigram index')
     db = tmp_path / 'lcm.db'
     store = MessageStore(db)
     conn = store.connection
@@ -482,6 +486,10 @@ def test_schema_delta_allows_only_the_whole_trigram_index(tmp_path, change, erro
             conn.execute('CREATE TRIGGER msg_fts_tri_more AFTER INSERT ON messages BEGIN SELECT 1; END')
         if change == 'unfinished':
             conn.execute("UPDATE metadata SET value='backfilling' WHERE key='fts_tri_state'")
+        if change == 'missing state':
+            conn.execute("DELETE FROM metadata WHERE key='fts_tri_state'")
+        if change == 'missing step':
+            conn.execute("DELETE FROM lcm_migration_state WHERE step_name='fts_tri_v1'")
         conn.commit()
         after_schema, after_tables = session_end_contract.database(db)
         for trigger in ('insert', 'delete', 'update'):

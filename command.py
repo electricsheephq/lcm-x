@@ -46,7 +46,7 @@ from .db_bootstrap import (
     join_background_integrity_scans,
     dispatch_background_stem_backfill,
     stem_index_status as stem_index_status,
-    trigram_supported, drop_trigrams,
+    trigram_supported, drop_trigrams, _failed_trigrams,
     load_integrity_failed as load_integrity_failed,
     remediate_interim_schema_stamp,
     repair_external_content_fts,
@@ -994,8 +994,8 @@ def _doctor_repair_apply_text(engine) -> str:
     # mid-flight can error out (or re-check) after the repair commits and re-write
     # a fresh fts_integrity_failed marker, reproducing F1's stuck false-positive
     # via a race (F3).
-    # The shared backfill worker checks for a reset between pages. Only the integrity scans must finish first.
-    join_background_integrity_scans(include_backfills=False)
+    # A running stem worker has already read its reset flag. Join before taking the lock its next job may need.
+    join_background_integrity_scans()
 
     store = engine._store
     conn = store.connection
@@ -1015,8 +1015,10 @@ def _doctor_repair_apply_text(engine) -> str:
                     conn.execute("INSERT OR REPLACE INTO metadata VALUES(?, 'backfilling')", (spec.state_key + "_state",))
                     if not spec.partial:
                         conn.execute("INSERT OR REPLACE INTO metadata VALUES('fts_stem_reset','1')")
-        for spec in optional:
-            dispatch_background_stem_backfill(conn, spec)
+            dispatch_background_stem_backfill(conn, optional[0])
+            if trigram_supported():
+                _failed_trigrams.discard(store.db_identity)
+                store._setup_trigrams()  # Restore this writer's TEMP triggers and queue the new index.
     except sqlite3.Error as exc:
         return "\n".join([
             "LCM doctor repair apply",
@@ -1090,7 +1092,7 @@ def _doctor_repair_level3_text(engine) -> str:
 
 def _doctor_repair_level3_apply_text(engine) -> str:
     """Report in-place repair outcomes, totals, and a second scan."""
-    join_background_integrity_scans(include_backfills=False)
+    join_background_integrity_scans()
     result = repair_level3_fragments(engine)
     lines = ["LCM doctor repair level3 apply", f"status: {result['status']}"]
     if result["reason"]:
