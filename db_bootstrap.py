@@ -3459,6 +3459,10 @@ def trigram_tail(conn: sqlite3.Connection) -> bool:
             (SELECT CAST(value AS INTEGER) FROM metadata WHERE key='fts_tri_through'),0) LIMIT 64)""").fetchone()[0])
 
 
+# A page also ends after so many characters (about 50 ms): a turn, a session's end or a search can be waiting for it.
+_TRIGRAM_PAGE_CHARS = 200_000
+
+
 def catch_up_trigrams(conn: sqlite3.Connection, spec: ExternalContentFtsSpec, *, background=False) -> bool:
     """Advance the cursor and postings together. Competing processes resume from the last committed page."""
     with conn:
@@ -3467,8 +3471,10 @@ def catch_up_trigrams(conn: sqlite3.Connection, spec: ExternalContentFtsSpec, *,
             conn.execute("INSERT INTO messages_fts_tri(messages_fts_tri) VALUES('delete-all')")
             conn.execute("DELETE FROM metadata WHERE key='fts_tri_through'")
         last = int(_stem_metadata(conn, "fts_tri_through") or 0)
-        end = conn.execute("SELECT max(store_id) FROM (SELECT store_id FROM messages WHERE store_id > ? "
-                           "ORDER BY store_id LIMIT ?)", (last, 100 if background else 300)).fetchone()[0]
+        end = conn.execute("""SELECT max(store_id) FROM (SELECT store_id, sum(length(content)) OVER (ORDER BY store_id
+            ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS before FROM (SELECT store_id, content FROM messages
+            WHERE store_id > ? ORDER BY store_id LIMIT ?)) WHERE COALESCE(before, 0) < ?""",
+                           (last, 100 if background else 300, _TRIGRAM_PAGE_CHARS)).fetchone()[0]
         if end is not None:
             conn.execute("""INSERT INTO messages_fts_tri(rowid,content) SELECT store_id,content FROM messages_tri_text
                 WHERE store_id > ? AND store_id <= ? AND NOT EXISTS

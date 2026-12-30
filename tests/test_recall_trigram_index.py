@@ -979,3 +979,17 @@ def test_the_worker_waits_for_ingest_even_before_its_first_write(engine, monkeyp
         store._acquire_ingest_prelock()
     boot.join_background_stem_backfills(10)
     assert writing.is_set() and complete(store.connection)
+
+
+@pytest.mark.parametrize("background", [True, False])
+def test_a_page_of_long_messages_ends_early_but_always_moves_on(tmp_path, monkeypatch, background):
+    monkeypatch.setattr(boot, "dispatch_background_stem_backfill", lambda *a: None)
+    monkeypatch.setattr(boot, "_TRIGRAM_PAGE_CHARS", 20)
+    with closing(MessageStore(tmp_path / "lcm.db")) as store:
+        fill(store, *["北京今天天气很好吗"] * 5, *["今天的通知" * 10] * 2, "short")  # 9, 50 and 5 characters
+        conn, done, pages = store.connection, False, []
+        while not done:
+            done = boot.catch_up_trigrams(conn, build_message_trigram_fts_spec(), background=background)
+            pages.append(int(boot._stem_metadata(conn, "fts_tri_through")))
+        assert pages == [3, 6, 7]  # the row that passes the bound still belongs to the page, so one long row is a page
+        assert indexed(conn) == [1, 2, 3, 4, 5, 6, 7]
