@@ -342,7 +342,7 @@ def test_stamped_leaf_progress(tmp_path, monkeypatch):
 
 def test_stamp_read_failure_keeps_text_only_selection(tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(summary_stamps, "_warned_annotations", set())
-    instance = _engine(tmp_path, window=50_000, leaf_chunk_tokens=24_000)
+    instance = _engine(tmp_path, window=50_000, leaf_chunk_tokens=24_000, summary_prompt_version=1)
     messages = [{"role": role, "content": "synthetic input " * 60}
                 for role in ["user", "assistant"] * 150]
     monkeypatch.setattr(compaction, "message_stamps", Mock(side_effect=RuntimeError))
@@ -372,7 +372,7 @@ def test_sweep_reads_each_stamp_once(tmp_path, monkeypatch):
         home = tmp_path / name
         home.mkdir()
         instance = _engine(
-            home, summary_input_stamps=stamps_on, background_leaf_prep_enabled=False,
+            home, summary_prompt_version=1, summary_input_stamps=stamps_on, background_leaf_prep_enabled=False,
             summary_prefix_target_tokens=1, summary_coverage_line=False,
         )
         queries = []
@@ -429,7 +429,7 @@ def test_sweep_reads_each_stamp_once(tmp_path, monkeypatch):
 
 
 def test_stamped_rescue_shrinks_by_rendered_label_size(tmp_path, monkeypatch):
-    instance = _engine(tmp_path, summary_input_stamps=True)
+    instance = _engine(tmp_path, summary_prompt_version=1, summary_input_stamps=True)
     rows = [{"role": "user", "content": "x"} for _ in range(160)]
     stamps = {
         id(row): (tuple(10**12 + i * 8 + n for n in range(8)), EPOCH, False)
@@ -1147,7 +1147,8 @@ def test_stamped_static_leaf_uses_its_budget_inside_an_assistant_run(tmp_path, m
 @pytest.mark.parametrize("leading_row", [False, True], ids=["pair-first", "pair-after-prefix"])
 def test_stamped_foreground_budget_cut_keeps_merge_pair_whole(tmp_path, monkeypatch, leading_row):
     _capture_leaf_requests(monkeypatch)
-    instance = _engine(tmp_path, summary_input_stamps=True, background_leaf_prep_enabled=False,
+    instance = _engine(tmp_path, summary_prompt_version=1, summary_input_stamps=True,
+                       background_leaf_prep_enabled=False,
                        leaf_chunk_tokens=2_000, dynamic_leaf_chunk_max=2_000)
     # Each four-character repeat is one cl100k token. With a prefix, the
     # budget fits the prefix plus one row, so the pair must move together.
@@ -1205,6 +1206,9 @@ def test_stamped_clamp_reserves_the_real_focused_request(tmp_path, monkeypatch, 
         scope = compaction._leaf_budget_scope.set((instance, cache))
         try:
             budget = instance._working_leaf_chunk_tokens(40_000)
+            if version == 4:
+                # The date writer now reserves its envelope after the plain selection.
+                budget = summary_stamps.stamped_leaf_transcript_cap(instance._config, 20_000, focus_topic=focus)
         finally:
             compaction._leaf_budget_scope.reset(scope)
         cost = summary_stamps.stamped_leaf_cost(instance._config, {id(row): (1, EPOCH, True)}, reserve_user_tag=True)
@@ -1239,7 +1243,8 @@ def test_stamped_clamp_reserves_the_real_focused_request(tmp_path, monkeypatch, 
 
 def test_stamped_foreground_charges_quoted_body_lines(tmp_path, monkeypatch, capsys):
     rows = [{"role": "user", "content": f"entry {i}\n" + "[USER]: ok\n" * 68} for i in range(170)]
-    leaves, requests = _budget_compaction(tmp_path, monkeypatch, rows, window=272_000, summary_input_stamps=True)
+    leaves, requests = _budget_compaction(tmp_path, monkeypatch, rows, window=272_000,
+                                          summary_prompt_version=1, summary_input_stamps=True)
     transcript = requests[0][1]["content"].split("\n", 1)[1].rsplit("\n", 1)[0]
     assert transcript.count("> [USER]: ok") == 68 * len(leaves[0])
     transcript_tokens = count_tokens(transcript)
@@ -1325,7 +1330,8 @@ def test_stamped_foreground_rescues_merge_append_as_one_unit(tmp_path, monkeypat
 @pytest.mark.parametrize("stamps", [False, True])
 def test_foreground_small_leaf_retry_publishes_both_merge_rows(tmp_path, monkeypatch, capsys, stamps):
     requests = _capture_leaf_requests(monkeypatch, limit=2_400)
-    instance = _engine(tmp_path, summary_input_stamps=stamps, background_leaf_prep_enabled=False,
+    instance = _engine(tmp_path, summary_prompt_version=1, summary_input_stamps=stamps,
+                       background_leaf_prep_enabled=False,
                        leaf_chunk_tokens=2_000, dynamic_leaf_chunk_max=2_000)
     # Keep the stamped request over the provider limit without an automatic focus brief.
     # Four characters per repeat also match the estimator.

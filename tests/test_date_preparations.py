@@ -11,19 +11,26 @@ from tests.test_787_slice1_background_leaf_prep import _isolated as _isolated, p
 from tests.test_real_date_requests import MAIN
 
 
+@pytest.mark.parametrize("room", [False, True])
 @pytest.mark.parametrize("old", [False, True])
 @pytest.mark.parametrize("system", [False, True])
-def test_ready_pieces_do_not_cost_a_foreground_call(tmp_path, monkeypatch, provider, old, system):
+def test_ready_pieces_do_not_cost_a_foreground_call(tmp_path, monkeypatch, provider, old, system, room):
     settings = dict(window=160000, leaf_chunk_tokens=40000, background_leaf_prep_enabled=True,
                     background_merge_prep_enabled=True, embeddings_enabled=False, depth_target_ratio=0.3)
     view = _view(130)[0 if system else 1:]
+    if room:
+        # Fewer, longer turns leave room for every label before the next whole turn.
+        view = _view(28)[0 if system else 1:]
+        for row in view:
+            if row["role"] != "system":
+                row["content"] *= 6
     prompts = []
     provider.result = lambda prompt: prompts.append(prompt) or SUMMARY
     engine = _engine(tmp_path, **settings, **(MAIN if old else {}))
     try:
         _turn_end(engine, view)
         piece = leaf_prep.ready_chain(engine._store.db_path, "conv", 0)[0]
-        assert prompts and all(("Now:" in p) != old for p in prompts)
+        assert prompts and all(("Now:" in p) == (room and not old) for p in prompts)
         assert all(tokens.count_tokens(p) < 64000 for p in prompts)
         before = [r[0] for r in engine._store.connection.execute("SELECT content FROM messages ORDER BY store_id")]
         assert before == [r["content"] for r in view]

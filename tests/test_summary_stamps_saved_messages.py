@@ -148,8 +148,10 @@ def test_e_held_guard_and_cached_sizing(worker, monkeypatch):
     assert reads == first and not prompts
 
 
-def test_held_stamped_worker_counts_warm_media_and_labels(worker, monkeypatch):
+@pytest.mark.parametrize("version, held", [(1, 1), (4, 0)])
+def test_held_stamped_worker_counts_warm_media_and_labels(worker, monkeypatch, version, held):
     engine, state = worker
+    engine._config.summary_prompt_version = version
     view, prompts = _worker_case(monkeypatch, {})
     view[1:1] = _dated_picture_rows("user", [True, True])
     view = view[:12]
@@ -172,12 +174,15 @@ def test_held_stamped_worker_counts_warm_media_and_labels(worker, monkeypatch):
     reads.clear()
     _use_up_the_calls(engine)
     _turn_end(engine, view, tokens_now=46_000)
-    assert state.counters["held_by_spend_guard"] == 1
+    # Only the opt-in writer charges labels before deciding that a full piece is ready.
+    assert state.counters["held_by_spend_guard"] == held
     assert not reads and not prompts
 
 
-def test_f_merge_pair_next_to_saved_picture_is_not_split(worker, monkeypatch):
+@pytest.mark.parametrize("version", [1, 4])
+def test_f_merge_pair_next_to_saved_picture_is_not_split(worker, monkeypatch, version):
     engine, _ = worker
+    engine._config.summary_prompt_version = version
     view, prompts = _worker_case(monkeypatch, {})
     caption = _dated_picture_rows("user", [True])[0]
     base = {"role": "user", "content": PAD * 2}
@@ -190,7 +195,13 @@ def test_f_merge_pair_next_to_saved_picture_is_not_split(worker, monkeypatch):
     chunks = [leaf.covered_store_ids for leaf in _ready(engine)]
     assert chunks[0] == (picture_id,)
     assert any({base_id, merged_id} <= set(chunk) for chunk in chunks)
-    assert any(re.search(rf"#{base_id}[^\n]*#{merged_id}[^\n]*USER", prompt) for _, prompt in prompts)
+    if version == 1:
+        assert any(re.search(rf"#{base_id}[^\n]*#{merged_id}[^\n]*USER", prompt) for _, prompt in prompts)
+    else:
+        # The pair stays intact when the full plain piece leaves no room for labels.
+        paired, = [prompt for _, prompt in prompts if "Appended fixture." in prompt]
+        assert "Now:" not in paired
+        assert "[USER]: " + merged["content"] in paired
 
 
 @pytest.mark.parametrize("issue", [3548, 1555])

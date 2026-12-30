@@ -99,6 +99,8 @@ from .summary_stamps import (
     SenderOrigins,
     citation_dates_enabled,
     committed_stamp_times,
+    dates_by_default,
+    leaf_labels_fit,
     merge_append_source_ids,
     message_stamps,
     origin_tags_enabled,
@@ -1113,7 +1115,9 @@ class CompactionMixin:
         if not getattr(self._config, "summary_input_stamps", False):
             return False
         cache = self._active_leaf_budget_cache()
-        return cache is None or not cache.failed
+        # Choose and attribute the same rows as the plain writer, including hidden and retained rows.
+        # Only the finished input can tell us whether the labels fit too.
+        return not dates_by_default(self._config) and (cache is None or not cache.failed)
 
     def _stamped_selection_cost(self, messages):
         full_map = self._compress_run.store_ids_by_message_id or {}
@@ -5688,6 +5692,16 @@ class CompactionMixin:
                     policy_context = summary_policy_context(self._config, merge=False)
                     if not policy_context:
                         stamps = None
+            if state.no_call_only and leaf.prepared is None and dates_by_default(self._config):
+                cache = self._active_leaf_budget_cache()
+                cost = stamped_leaf_cost(
+                    self._config, stamps, reserve_user_tag=True,
+                    label_charges=cache.labels if cache else None, quote_charges=cache.quotes if cache else None,
+                ) if stamps else None
+                budget = leaf.hidden_summary_budget or leaf.ordinary_budget or self._config.leaf_chunk_tokens
+                if not leaf_labels_fit(self._config, leaf.summary_input_chunk, cost, budget,
+                                       self._context_aware_leaf_cap(), state.focus_topic):
+                    stamps, policy_context = None, ""
             if state.no_call_only:
                 batch = leaf.summary_input_chunk
                 order = leaf.summary_order

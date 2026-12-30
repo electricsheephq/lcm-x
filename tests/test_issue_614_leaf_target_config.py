@@ -10,6 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.date_settings import PLAIN_SUMMARIES
+
 import hermes_lcm.engine as lcm_engine
 import hermes_lcm.escalation as escalation
 import hermes_lcm.survival_fit as survival_fit
@@ -189,7 +191,7 @@ def _compaction_fixture(tmp_path: Path, monkeypatch) -> dict:
         # #1013 part B: fixture covers the feature-off mechanism
         large_output_externalization_enabled=False,
         large_output_active_replay_stubbing_enabled=False,
-        temporal_rollups_enabled=False,
+        temporal_rollups_enabled=False, **PLAIN_SUMMARIES,
     ))
     engine.on_session_start("S", platform="telegram", context_length=2_000_000, conversation_id="conv")
     try:

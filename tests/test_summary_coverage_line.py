@@ -148,7 +148,8 @@ def _run_replay(tmp_path, monkeypatch, stamps_on, path, *, coverage_on):
 def test_closed_route_store_whole_boundary_and_recovery(tmp_path, monkeypatch):
     # Calibrate with the same stored input and the switches off. It fits the
     # bound exactly, including with the fallback token counter.
-    settings = dict(threshold_full_sweep_enabled=False, embeddings_enabled=False)
+    # Keep the older opt-in writer at the exact original rejection boundary.
+    settings = dict(threshold_full_sweep_enabled=False, embeddings_enabled=False, summary_prompt_version=1)
     calibration = _small_engine(tmp_path, summary_input_stamps=False, summary_coverage_line=False,
                                  **settings, l3_truncate_tokens=10_000)
     monkeypatch.setattr(escalation, "_invoke_summary_llm", lambda *a, **k: pytest.fail("unexpected provider call"))
@@ -168,6 +169,22 @@ def test_closed_route_store_whole_boundary_and_recovery(tmp_path, monkeypatch):
         with monkeypatch.context() as patches:
             counts.append(_run_closed_route_boundary(cell, patches, settings, plain, bound, stamps_on, coverage_on))
     assert counts[1:] == [counts[0], counts[0]]
+
+    # With the new defaults the labels would cost a call on a closed route. Store the same plain leaf instead.
+    cell = tmp_path / "dates"
+    cell.mkdir()
+    instance = _small_engine(cell, threshold_full_sweep_enabled=False, embeddings_enabled=False,
+                             l3_truncate_tokens=bound)
+    try:
+        _open_circuit(instance)
+        instance.ingest(SMALL_VIEW)
+        _compress(instance, SMALL_VIEW)
+        leaf, = _nodes(instance)
+        assert leaf.summary == plain
+        assert instance._dag.get_node_provenance(leaf.node_id)["escalation_level"] == 3
+        assert _row_count(instance) == counts[0][1]
+    finally:
+        instance.shutdown()
 
 
 def _run_closed_route_boundary(cell, monkeypatch, settings, plain, bound, stamps_on, coverage_on):
@@ -223,8 +240,10 @@ def _run_closed_route_boundary(cell, monkeypatch, settings, plain, bound, stamps
         instance.shutdown()
 
 
-def test_small_leaf_with_stamps_stores_whole(tmp_path, monkeypatch):
+@pytest.mark.parametrize("version, budget", [(1, 400), (4, 2_000)])
+def test_small_leaf_with_stamps_stores_whole(tmp_path, monkeypatch, version, budget):
     instance = _small_engine(tmp_path, threshold_full_sweep_enabled=False, l3_truncate_tokens=10_000,
+                             summary_prompt_version=version, leaf_chunk_tokens=budget,
                              summary_input_stamps=True, summary_coverage_line=True)
     monkeypatch.setattr(escalation, "_invoke_summary_llm", lambda *a, **k: pytest.fail("unexpected provider call"))
     try:
@@ -355,8 +374,10 @@ def test_merge_with_switches_off_calls_summarizer_like_base(tmp_path, monkeypatc
 
 @pytest.mark.parametrize("stamps_on", [False, True])
 @pytest.mark.parametrize("coverage_on", [False, True])
-def test_whole_leaf_preserves_raw_coverage_lines(tmp_path, monkeypatch, stamps_on, coverage_on):
+@pytest.mark.parametrize("version, budget", [(1, 400), (4, 2_000)])
+def test_whole_leaf_preserves_raw_coverage_lines(tmp_path, monkeypatch, stamps_on, coverage_on, version, budget):
     instance = _small_engine(tmp_path, threshold_full_sweep_enabled=False, l3_truncate_tokens=10_000,
+                             summary_prompt_version=version, leaf_chunk_tokens=budget,
                              summary_input_stamps=stamps_on, summary_coverage_line=coverage_on)
     monkeypatch.setattr(escalation, "_invoke_summary_llm", lambda *a, **k: pytest.fail("unexpected provider call"))
     raw = "Notes:\nCovers: time unknown (#12 to #15).\nEnd."

@@ -7,6 +7,8 @@ from types import ModuleType
 
 import pytest
 
+from tests.date_settings import PLAIN_SUMMARIES
+
 from hermes_lcm import expand_query_tools
 
 import hermes_lcm.engine as lcm_engine
@@ -1587,7 +1589,7 @@ class TestEngineCompress:
             leaf_chunk_tokens=50,
             dynamic_leaf_chunk_enabled=True,
             dynamic_leaf_chunk_max=120,
-            database_path=str(tmp_path / "lcm_dynamic_leaf_retry.db"),
+            database_path=str(tmp_path / "lcm_dynamic_leaf_retry.db"), **PLAIN_SUMMARIES,
         )
         engine = LCMEngine(config=config)
         engine._session_id = "test-session"
@@ -1714,7 +1716,7 @@ class TestEngineCompress:
             token_pairs.append((last_pressure_tokens, count_messages_tokens(candidate_raw)))
             return candidate_raw[:1]
 
-        def fake_summary(chunk, focus_topic=None):
+        def fake_summary(chunk, focus_topic=None, *, stamps=None, policy_context=""):
             return chunk, count_messages_tokens(chunk), "Window summary.\nExpand for details about: current window", 1, 0
 
         monkeypatch.setattr(engine, "_working_leaf_chunk_tokens", record_working_leaf_chunk_tokens)
@@ -1822,7 +1824,7 @@ class TestEngineCompress:
             })
         calls: list[tuple[int, list[str]]] = []
 
-        def fake_leaf(chunk, focus_topic=None, deadline=None):
+        def fake_leaf(chunk, focus_topic=None, deadline=None, *, stamps=None, policy_context=""):
             del focus_topic, deadline
             source_tokens = count_messages_tokens(chunk)
             calls.append((source_tokens, [message["content"].split()[0] for message in chunk]))
@@ -1900,7 +1902,7 @@ class TestEngineCompress:
                 "content": f"budget-{index} " + ("token " * 20),
             })
 
-        def fake_leaf(chunk, focus_topic=None, deadline=None):
+        def fake_leaf(chunk, focus_topic=None, deadline=None, *, stamps=None, policy_context=""):
             del focus_topic, deadline
             return chunk, count_messages_tokens(chunk), "bounded", 1, 0
 
@@ -1949,7 +1951,7 @@ class TestEngineCompress:
             {"role": "assistant", "content": "fresh answer"},
         ]
 
-        def fake_leaf(chunk, focus_topic=None, deadline=None):
+        def fake_leaf(chunk, focus_topic=None, deadline=None, *, stamps=None, policy_context=""):
             del focus_topic, deadline
             return chunk, count_messages_tokens(chunk), "raw retained fact", 1, 0
 
@@ -1995,7 +1997,7 @@ class TestEngineCompress:
         def fake_monotonic():
             return 121.0 if leaf_called else 0.0
 
-        def fake_leaf(chunk, focus_topic=None, deadline=None):
+        def fake_leaf(chunk, focus_topic=None, deadline=None, *, stamps=None, policy_context=""):
             nonlocal leaf_called
             del focus_topic, deadline
             leaf_called = True
@@ -2035,7 +2037,7 @@ class TestEngineCompress:
         ]
         calls = 0
 
-        def flaky_leaf(chunk, focus_topic=None, deadline=None):
+        def flaky_leaf(chunk, focus_topic=None, deadline=None, *, stamps=None, policy_context=""):
             del focus_topic, deadline
             nonlocal calls
             calls += 1

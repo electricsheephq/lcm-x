@@ -137,7 +137,8 @@
     "codex_gpt55_autoraise_enabled": true,
     "condensation_fanin": 4,
     "config_source_warnings": [
-      "LCM_LEAF_TARGET_RATIO has no effect while the minimum equals the maximum; set LCM_LEAF_TARGET_MAX_TOKENS"
+      "LCM_LEAF_TARGET_RATIO has no effect while the minimum equals the maximum; set LCM_LEAF_TARGET_MAX_TOKENS",
+      "LCM_SUMMARY_CITATION_DATES has no effect unless LCM_SUMMARY_INPUT_STAMPS=true and LCM_SUMMARY_PROMPT_VERSION is 4 or 5"
     ],
     "config_sources": {
       "recall_snippet_window_hits": "default",
@@ -264,7 +265,7 @@
     "recall_scan_budget_s": 0.0,
     "recall_scan_max_rows": 0,
     "recall_scan_rows": 25000,
-    "recall_summary_event_time": false,
+    "recall_summary_event_time": true,
     "rerank_enabled": false,
     "rerank_model": "rerank-2.5-lite",
     "reserve_tokens_floor": 0,
@@ -290,14 +291,12 @@
     "summary_circuit_breaker_cooldown_seconds": 300,
     "summary_circuit_breaker_failure_threshold": 2,
     "summary_circuit_breaker_rejection_threshold": 6,
-    "summary_citation_dates": false,
-    "summary_coverage_line": false,
-    "summary_coverage_line_legacy": false,
+    "summary_citation_dates": true,
     "summary_fallback_models": [
       "fixture-a",
       "fixture-b"
     ],
-    "summary_input_stamps": false,
+    "summary_input_stamps": true,
     "summary_model": "",
     "summary_prefix_target_ratio": 0.0,
     "summary_prefix_target_tokens": 0,

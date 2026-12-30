@@ -15,14 +15,15 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from tests.date_settings import PLAIN_SUMMARIES
+
 from hermes_lcm import escalation, rollup_periods, summary_stamps
 from hermes_lcm.tokens import count_messages_tokens, count_tokens
 from tests.harness import engine_context, pin_char_counter
 from tests.test_summary_input_stamps import _stub_summary_provider, _summary_reply
 
 RUN = Path(__file__).resolve().parents[1] / "candidate-runs/CX-DATES/real"
-MAIN = dict(summary_prompt_version=1, summary_input_stamps=False, summary_coverage_line=False,
-            summary_citation_dates=False, recall_summary_event_time=False)
+MAIN = dict(PLAIN_SUMMARIES, summary_coverage_line=False)
 ON = dict(summary_prompt_version=4, summary_input_stamps=True, summary_coverage_line=False,
           summary_citation_dates=True, recall_summary_event_time=True)
 PROJECTS = ("book fair|ceramics market|sewing class|food drive|comedy night|puppet show|choir rehearsal|seed swap|"

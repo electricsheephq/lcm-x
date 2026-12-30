@@ -100,7 +100,7 @@ def test_invalid_hand_built_zone_falls_back_to_utc_once(monkeypatch, caplog):
 
 @pytest.mark.parametrize("version", [1, 2, 3, 4, 5])
 def test_off_preserves_builder_and_serializer_call_shapes(tmp_path, monkeypatch, version):
-    instance = _engine(tmp_path, summary_prompt_version=version)
+    instance = _engine(tmp_path, summary_prompt_version=version, summary_input_stamps=False)
     messages = [{"role": "user", "content": "text"}]
     serialize = Mock(return_value=(TEXT, False))
     summarize = Mock(wraps=escalation.summarize_with_escalation)

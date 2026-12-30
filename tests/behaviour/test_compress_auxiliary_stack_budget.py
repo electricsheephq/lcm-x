@@ -8,6 +8,8 @@ from typing import Any
 
 import pytest
 
+from tests.date_settings import PLAIN_SUMMARIES
+
 harness = importlib.import_module("tests.harness")
 
 # REALDEPTH C-r34.10-0.21.5-1405-delegate-G-1 has the maximum six host
@@ -811,7 +813,7 @@ def test_leaf_selection_and_input_callbacks_at_host_depth(
                     context_threshold=0.001, max_assembly_tokens=100000, summary_model="trace-model",
                     threshold_full_sweep_enabled=False, embeddings_enabled=False, temporal_rollups_enabled=False,
                     large_output_externalization_enabled=False,
-                    background_leaf_prep_enabled=path == "prepared")
+                    background_leaf_prep_enabled=path == "prepared", **PLAIN_SUMMARIES)
     if path == "prepared":
         settings.update(context_threshold=0.75, leaf_chunk_tokens=4000, dynamic_leaf_chunk_max=4000,
                         max_assembly_tokens=200000, background_leaf_prep_max_calls=64)

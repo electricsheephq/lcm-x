@@ -52,7 +52,7 @@ from .summary_attempt import is_summary_quota_error
 from .summary_input_clip import share_previews
 from .summary_prefix import is_cover_note
 from .summary_stamps import (
-    summary_zone_name,
+    dates_by_default, summary_zone_name,
     DateAudit, SenderOrigins, TimeStamp, UserOriginTags, merge_append_source_ids, origin_tags_enabled,
     stamped_leaf_cost, stamped_leaf_transcript_cap, user_origin_flags, user_origin_snapshot, warn_summary_annotation,
 )
@@ -290,7 +290,7 @@ def working_leaf_chunk_tokens(config, context_length: int, raw_tokens: int) -> i
     """The foreground's sweep chunk (compaction.py ``_working_leaf_chunk_tokens``) from a snapshot."""
     base = max(1, config.leaf_chunk_tokens)
     ctx_cap = max(1, int(context_length * 0.4)) if context_length >= 50_000 else None
-    if ctx_cap is not None and getattr(config, "summary_input_stamps", False):
+    if ctx_cap is not None and getattr(config, "summary_input_stamps", False) and not dates_by_default(config):
         ctx_cap = stamped_leaf_transcript_cap(config, ctx_cap)
     if ctx_cap is not None and base > ctx_cap:
         base = ctx_cap
@@ -1408,7 +1408,8 @@ class _LeafPrep:
                 warn_summary_annotation("prepared leaf stamps", exc)
             else:
                 cost = stamped_leaf_cost(config, budget_stamps, reserve_user_tag=True)
-                stored_charges = [cost(message, stamp_key=index) for index, message in enumerate(messages)]
+                if not dates_by_default(config):
+                    stored_charges = [cost(message, stamp_key=index) for index, message in enumerate(messages)]
         raw_tokens = count_messages_tokens(messages) if stored_charges is None else sum(stored_charges)
         sizing_config = (
             replace(config, summary_input_stamps=False)
@@ -1694,6 +1695,7 @@ class _LeafPrep:
                     if stored_charges is not None else None
                 )
                 rescue_cost = (lambda row: charges[id(row)]) if charges is not None else None
+                stamped_rescue = rescue_cost is not None or (dates_by_default(config) and bool(stamps))
 
                 def next_rescue_chunk(batch, tokens, final=False):
                     smaller = _next_leaf_rescue_chunk_for(
@@ -1707,7 +1709,7 @@ class _LeafPrep:
                     prefix = smaller[:stop]
                     return prefix if sum(map(rescue_cost or count_message_tokens, prefix)) >= least else smaller
 
-                def serialize(batch, budget_tokens=None, previews=True):
+                def serialize(batch, budget_tokens=None, previews=True, plain=False):
                     saved, budget = {}, budget_tokens or config.leaf_chunk_tokens
                     if saved_tools:
                         text = count_messages_tokens(batch) if rescue_cost is None else sum(map(rescue_cost, batch))
@@ -1723,7 +1725,7 @@ class _LeafPrep:
                         budget_tokens=budget_tokens,
                         **({"previews": False} if not previews else {}),
                         **saved,
-                        **({"stamps": [stamps.get(id(message)) for message in batch]} if stamps else {}),
+                        **({"stamps": [stamps.get(id(message)) for message in batch]} if stamps and not plain else {}),
                     )
 
                 with stamped_rescue_budget(config, stamps, cost=rescue_cost):
@@ -1736,6 +1738,8 @@ class _LeafPrep:
                                               job, kept=kept, first_id=first_id),
                         serialize=serialize,
                         leaf_paces=job.leaf_paces,
+                        **({"label_cap": int(job.context_length * 0.4)}
+                           if dates_by_default(config) and stamps and job.context_length >= 50_000 else {}),
                         **({"hidden_summary_budget": max(config.leaf_chunk_tokens, extended_budget),
                             "hidden_summary_route": route, "prepared_fallback": fallback - position}
                            if extended_budget is not None else {}),
@@ -1751,7 +1755,7 @@ class _LeafPrep:
                         **({"policy_context": policy_context} if policy_context else {}),
                         **({"date_audit_out": date_audits} if getattr(config, "summary_prompt_version", 1) == 5 else {}),
                         **({"starts_with_merge_pair": lambda _batch: starts_next_merge(rows[position], rows[position + 1])}
-                           if rescue_cost is not None and position + 1 < end else {}),
+                           if stamped_rescue and position + 1 < end else {}),
                     )
             except LeafPrepUnavailable:
                 if extended_budget is not None and not job.again_at:  # set by a quota stop: ask nothing more now
@@ -1771,7 +1775,7 @@ class _LeafPrep:
             # The stamped rescue can split a leading merge-append pair after a size refusal.
             # Its prefix must still end at a host boundary before it can be promoted.
             if not unit_end(
-                position + len(covered_rows), keep_merge_pair=stored_charges is None,
+                position + len(covered_rows), keep_merge_pair=not stamped_rescue,
             ):
                 return  # a rescue prefix that ends inside a host unit could never be promoted
             start = chain[-1].covered_end if chain else job.frontier

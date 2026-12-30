@@ -4,6 +4,8 @@ import re
 
 import pytest
 
+from tests.date_settings import PLAIN_SUMMARIES
+
 from hermes_lcm import engine as engine_module
 from hermes_lcm import escalation, summary_input_clip, tokens
 from hermes_lcm.config import LCMConfig
@@ -370,7 +372,7 @@ def test_a_wordy_reply_is_still_accepted(make_engine, monkeypatch, count, share)
 def test_a_small_turn_with_a_wordy_model_still_compacts(make_engine, monkeypatch, caplog, count, share, options):
     """With previews in the input the replies of both levels were as long as the rows, and the turn ended without a
     summary. A text of 2,001 tokens can stand for rows of 1,983; prompt version 2 lets the second level write more."""
-    engine = make_engine(**options)
+    engine = make_engine(**{**PLAIN_SUMMARIES, **options})
     rows = _small_source(engine, count)
     while count == 26 and count_tokens(engine._serialize_messages_with_clip(rows)[0]) <= 2_000:
         rows[0]["content"] += " x"

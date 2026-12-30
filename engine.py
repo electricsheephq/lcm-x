@@ -118,6 +118,8 @@ from .summary_stamps import (
     origin_tags_enabled,
     quote_summary_label_lines as _quote_summary_label_lines,
     record_summary_dates,
+    dates_by_default,
+    leaf_labels_fit,
     stamp_label,
     stamped_leaf_cost,
     summary_date_audit,
@@ -517,7 +519,7 @@ def _next_leaf_rescue_chunk_for(
     if len(current_chunk) <= 1:
         return []
 
-    cost = _stamped_rescue_cost.get() if boundary is not None else None
+    cost = _stamped_rescue_cost.get() if boundary is not None and not dates_by_default(config) else None
     if cost is not None:
         current_source_tokens = sum(cost(row) for row in current_chunk)
 
@@ -672,7 +674,9 @@ def _serialize_leaf_input(
     tool_result_names = _tool_result_names(messages)
     zone = summary_zone(summary_zone_name(config)) if stamps is not None else None
     tag_origins = stamps is not None and origin_tags_enabled(config)
-    stamps_enabled = getattr(config, "summary_input_stamps", False)
+    stamps_enabled = getattr(config, "summary_input_stamps", False) and (
+        stamps is not None or not dates_by_default(config)
+    )
     track_labels = stamps_enabled and stamps is not None
     externalized_label_ends = {}
     for index, msg in enumerate(messages):
@@ -884,6 +888,7 @@ def summarize_leaf_chunk_with_rescue(
     policy_context: LeafPolicyContext = "",
     date_audit_out: list[DateAudit] | None = None,
     starts_with_merge_pair: Callable[[list], bool] | None = None,
+    label_cap: int | None = None,
 ) -> LeafSummaryResult:
     """#787 D-2: the leaf summariser with its adaptive rescue (#751), every input explicit, the provenance and the
     level 3 flags returned. The foreground passes its live values; a background preparation passes a snapshot,
@@ -894,8 +899,10 @@ def summarize_leaf_chunk_with_rescue(
     normal_budget = ordinary_budget or config.leaf_chunk_tokens
     clip_budget = hidden_summary_budget if hidden_summary_budget is not None else normal_budget
     floor = min(normal_budget, _LEAF_RESCUE_FLOOR_TOKENS)
-    prompt_version = getattr(config, "summary_prompt_version", 1)
-    cost = _stamped_rescue_cost.get()
+    # Select every retry at plain prices too. Only then decide whether that exact prefix can carry dates.
+    dated = dates_by_default(config)
+    label_cost = _stamped_rescue_cost.get()
+    cost = None if dated else label_cost
     previews = True  # #3516: a try after a failed one carries no saved previews, so it sends what main sends
 
     while attempt_chunk and attempt_number < max_attempts:
@@ -903,6 +910,13 @@ def summarize_leaf_chunk_with_rescue(
         large_attempt = attempt_number == 1 and hidden_summary_budget is not None
         source_tokens = count_messages_tokens(attempt_chunk)
         options = {} if previews else {"previews": False}
+        # A floor clip of the same indivisible unit changes the text limit, not the selected rows.
+        piece_budget = (normal_budget if clip_budget == floor and len(attempt_chunk) == len(initial_chunk)
+                        else clip_budget)
+        plain = dated and not leaf_labels_fit(config, attempt_chunk, label_cost, piece_budget, label_cap, focus_topic)
+        if plain and label_cost is not None:
+            options["plain"] = True
+        prompt_version = 1 if plain else getattr(config, "summary_prompt_version", 1)
         serialized, clipped = (
             serialize(attempt_chunk, **options)
             if clip_budget == config.leaf_chunk_tokens else
@@ -920,6 +934,10 @@ def summarize_leaf_chunk_with_rescue(
             next_rescue_chunk(attempt_chunk, source_tokens, final=attempt_number + 1 >= max_attempts)
             if not large_attempt and attempt_number < max_attempts else []
         )
+        if (dated and not plain and len(rescue_chunk) == 1 and len(attempt_chunk) > 1
+                and starts_with_merge_pair is not None and starts_with_merge_pair(attempt_chunk)):
+            # An appended correction belongs to the first row. Try the intact pair at the clip floor first.
+            rescue_chunk = []
         can_rescue = bool(rescue_chunk) and len(rescue_chunk) < len(attempt_chunk)
         rescue_budget = clip_budget
         # #1132: an indivisible chunk, or an oversized final shrink, can still use #611's floor clip.
@@ -984,7 +1002,9 @@ def summarize_leaf_chunk_with_rescue(
                 leaf_paces = budget.estimates.leaf_seconds_per_token
             sample_pace = leaf_paces is not None and source_tokens * 2 >= normal_budget and source_tokens > 0
             started = time.monotonic() if sample_pace else 0.0
-            attempt_context = policy_context(attempt_chunk) if callable(policy_context) else policy_context
+            attempt_context = "" if plain else policy_context
+            if callable(attempt_context):
+                attempt_context = attempt_context(attempt_chunk)
             summary_text, level = summarize_with_escalation(
                 text=serialized,
                 source_tokens=source_tokens,
@@ -4337,7 +4357,7 @@ class LCMEngine(
     ) -> List[Dict[str, Any]]:
         # #2901: the plain charge; the rescue's rows are the summariser input, carriers already read as their remainder.
         boundary = {}
-        if _stamped_rescue_cost.get() is not None:
+        if _stamped_rescue_cost.get() is not None and not dates_by_default(self._config):
             boundary["boundary"] = lambda rows, end: not self._merged_pair_row(rows[end - 1], rows[end])
         return _next_leaf_rescue_chunk_for(
             self._config, select_oldest_leaf_chunk, current_chunk, current_source_tokens, final=final, **boundary)
@@ -4368,10 +4388,10 @@ class LCMEngine(
         order = getattr(self, "_leaf_summary_order", None)
         attempt_policy = leaf_policy_context(policy_context, stamps) if origin_tags_enabled(self._config) else policy_context
 
-        def serialize(batch, **budget):  # #2007: a host-reordered leaf, or its rescue prefix, is read in store order
+        def serialize(batch, plain=False, **budget):  # #2007: read reordered prefixes in store order
             if order and all(id(m) in order for m in batch):
                 batch = sorted(batch, key=lambda m: order[id(m)])
-            if stamps:
+            if stamps and not plain:
                 budget["stamps"] = [stamps.get(id(message)) for message in batch]
             return self._serialize_messages_with_clip(batch, **budget)
 
@@ -4398,6 +4418,7 @@ class LCMEngine(
                 hidden_summary_budget=hidden_summary_budget,
                 hidden_summary_route=hidden_summary_route,
                 **({"policy_context": attempt_policy} if attempt_policy else {}),
+                **({"label_cap": self._context_aware_leaf_cap()} if dates_by_default(self._config) and stamps else {}),
                 **({"date_audit_out": date_audit_out} if date_audit_out is not None else {}),
                 **({"starts_with_merge_pair": lambda rows: bool(self._merged_pair_row(rows[0], rows[1]))}
                    if stamps else {}),

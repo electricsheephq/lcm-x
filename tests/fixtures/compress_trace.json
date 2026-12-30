@@ -138,7 +138,7 @@
 "attr _pending_emission_candidates=[]",
 "attr _store=sha12/len=f8618c558404/25548",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=9e303cce9a90c880f9c796b7149ab01962ff2c7e215b1b52af26e868ed265786"
+"attrs count=153 sha256=73f5a7ae137e827eb8d898909540d1756a9182e8875dedf60dea6f8490faf8dc"
 ],
 "below-threshold-cleanup-only": [
 "compress attempt=1",
@@ -274,7 +274,7 @@
 "attr _pending_emission_candidates=[]",
 "attr _store=sha12/len=f8618c558404/25548",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=9edf67f5b645120c07294394a3326a02ad71402f923016384a97de9e3109b197"
+"attrs count=153 sha256=5eeaf0600254219b9854d95dc614fe79fe69339dcacd142891e88518fa854114"
 ],
 "boundary-cleanup-only": [
 "compress attempt=1",
@@ -410,7 +410,7 @@
 "attr _pending_emission_candidates=[]",
 "attr _store=sha12/len=f8618c558404/25548",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=8184b8c675c864aa13b33fd2d510314f82f15f46e92f31d11d75df3f6619ac55"
+"attrs count=153 sha256=5ed17b515297437104a7d10e3b36a7775657661092fa48c0b89a758e3546ae70"
 ],
 "budget-exhausted-before-leaf": [
 "compress attempt=1",
@@ -509,7 +509,7 @@
 "sql #11 sha12/len=52614d71143e/151",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=f1581316810d/2849",
+"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=155261d00f56/4008",
 "log hermes_lcm.escalation WARNING \"LLM summarization failed: %s\"",
 "log hermes_lcm.escalation WARNING \"LCM summary route circuit opened for %s: route used the whole window; cooldown=%ss\"",
 "log hermes_lcm.engine INFO \"LCM hung summary hold armed until turn end (cap %.0fs): %s\"",
@@ -570,7 +570,7 @@
 "attr _survival_pass_observed=true",
 "attr _sweep_budget_hold_turn_paced=true",
 "attr _sweep_budget_hold_until=1715.0",
-"attrs count=153 sha256=34760065f2e91d36cd7cd153f1210ec9f8819d612808390215d992ddd5b0370a"
+"attrs count=153 sha256=e700ba77c43b38f02e69d31fbc24a7f31ff8b640da009baf575210622aca28ee"
 ],
 "budget-partial-pass": [
 "compress attempt=1",
@@ -669,7 +669,7 @@
 "sql #11 sha12/len=52614d71143e/151",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=f1581316810d/2849",
+"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=155261d00f56/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql shape=19 conn=_dag INSERT INTO summary_nodes (session_id, depth, summary, token_count, source_token_count, source_ids, source_type, created_at, earliest_at, latest_at, expand_hint, event_earliest_at, event_latest_at, event_span_state) VALUES (?, ?,?, ?, ?,?,?, ?, ?, ?,?, ?, ?,?)",
@@ -680,7 +680,7 @@
 "sql #21 sha12/len=c259511d43e3/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 2 model=trace-model level=1 budget=4000 timeout=86.0 in=4a1e6fec31d3/2849",
+"call 2 model=trace-model level=1 budget=4000 timeout=86.0 in=5e06653692fb/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=08dbdb6ca0fa/403 x3",
@@ -751,7 +751,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=0e0c229747664fd62957de5622d4b260dfedab5245f2b521e5189204619db13e"
+"attrs count=153 sha256=f020380fab7f03ae805c075c4aaca7bd733b51d5df30518b5c578c5c14681e42"
 ],
 "child-session-bypass": [
 "compress attempt=1",
@@ -774,7 +774,7 @@
 "attr _last_compression_status=\"running\"",
 "attr _pending_emission_candidates=[]",
 "attr compression_count=1",
-"attrs count=153 sha256=0cc1c8bf403822f60d698c8f7f7615949dff7f00adb7ab98ed1d0160ae4d117d"
+"attrs count=153 sha256=dff14648d4d31dc3f3beb9938be6a3caa76fe2a608a6e9df66c3e0ec5295c3d2"
 ],
 "child-session-forced": [
 "compress attempt=1",
@@ -797,7 +797,7 @@
 "attr _last_compression_status=\"running\"",
 "attr _pending_emission_candidates=[]",
 "attr compression_count=1",
-"attrs count=153 sha256=0cc1c8bf403822f60d698c8f7f7615949dff7f00adb7ab98ed1d0160ae4d117d"
+"attrs count=153 sha256=dff14648d4d31dc3f3beb9938be6a3caa76fe2a608a6e9df66c3e0ec5295c3d2"
 ],
 "child-with-cached-usage": [
 "compress attempt=1",
@@ -820,7 +820,7 @@
 "attr _last_compression_status=\"running\"",
 "attr _pending_emission_candidates=[]",
 "attr compression_count=1",
-"attrs count=153 sha256=0cc1c8bf403822f60d698c8f7f7615949dff7f00adb7ab98ed1d0160ae4d117d"
+"attrs count=153 sha256=dff14648d4d31dc3f3beb9938be6a3caa76fe2a608a6e9df66c3e0ec5295c3d2"
 ],
 "child-without-usage": [
 "compress attempt=1",
@@ -843,7 +843,7 @@
 "attr _last_compression_status=\"running\"",
 "attr _pending_emission_candidates=[]",
 "attr compression_count=1",
-"attrs count=153 sha256=0cc1c8bf403822f60d698c8f7f7615949dff7f00adb7ab98ed1d0160ae4d117d"
+"attrs count=153 sha256=dff14648d4d31dc3f3beb9938be6a3caa76fe2a608a6e9df66c3e0ec5295c3d2"
 ],
 "condensation-levels": [
 "compress attempt=1",
@@ -958,7 +958,7 @@
 "sql BEGIN IMMEDIATE",
 "sql #11 sha12/len=ad3627d1ef18/237",
 "sql COMMIT",
-"call 2 model=trace-model level=1 budget=2000 timeout=115.0 in=f66e1acef850/2893",
+"call 2 model=trace-model level=1 budget=2000 timeout=115.0 in=6318f42a7714/3593",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql shape=22 conn=_dag INSERT INTO summary_nodes (session_id, depth, summary, token_count, source_token_count, source_ids, source_type, created_at, earliest_at, latest_at, expand_hint, event_earliest_at, event_latest_at, event_span_state) VALUES (?, ?,?, ?, ?,?,?, ?, ?, ?,?, NULL, NULL, NULL)",
@@ -966,7 +966,7 @@
 "sql #20 sha12/len=4954a2da89c3/135",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM condensation: d%d \u00d7 %d \u2192 d%d (L%d, %d\u2192%d tokens)\"",
-"call 3 model=trace-model level=1 budget=2000 timeout=115.0 in=6156dc0b23fe/1698",
+"call 3 model=trace-model level=1 budget=2000 timeout=115.0 in=e557e335f628/2374",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #22 sha12/len=e58e784fe63e/368 x3",
@@ -1032,7 +1032,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=8b182d2e19a4f9fef8c138f786f76a4c69690e4b86ebbee1e73725446cfd25a9"
+"attrs count=153 sha256=8a5c90103a92a15f0cad043047134fe84531dde14ad01f62845ef47a17807b75"
 ],
 "condensation-publication-locked": [
 "compress attempt=1",
@@ -1147,7 +1147,7 @@
 "sql BEGIN IMMEDIATE",
 "sql #11 sha12/len=ad3627d1ef18/237",
 "sql COMMIT",
-"call 2 model=trace-model level=1 budget=2000 timeout=115.0 in=f66e1acef850/2893",
+"call 2 model=trace-model level=1 budget=2000 timeout=115.0 in=6318f42a7714/3593",
 "sql shape=22 conn=_dag CREATE TEMP TRIGGER lock_summary BEFORE INSERT ON summary_nodes BEGIN SELECT RAISE(ABORT,?); END",
 "sql #22 sha12/len=88b7d3f53176/115",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
@@ -1209,7 +1209,7 @@
 "attr _store_complete_order={}",
 "attr _survival_fit_reason=\"sqlite_publication_locked\"",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=fbe093c26642c8c789f67cede340b85870fa35c5cff43ff57ff9fdd669d48e48"
+"attrs count=153 sha256=d72c134739d4595ce27b503cc0cd563bc4623beb520fd2c9b303e77468bebd7d"
 ],
 "condensation-spends-soft-budget": [
 "compress attempt=1",
@@ -1307,7 +1307,7 @@
 "sql BEGIN IMMEDIATE",
 "sql #11 sha12/len=52614d71143e/151",
 "sql COMMIT",
-"call 1 model=trace-model level=1 budget=2000 timeout=85.0 in=bb493f861030/4148",
+"call 1 model=trace-model level=1 budget=2000 timeout=85.0 in=42aa65987b52/4848",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql shape=19 conn=_dag INSERT INTO summary_nodes (session_id, depth, summary, token_count, source_token_count, source_ids, source_type, created_at, earliest_at, latest_at, expand_hint, event_earliest_at, event_latest_at, event_span_state) VALUES (?, ?,?, ?, ?,?,?, ?, ?, ?,?, NULL, NULL, NULL)",
@@ -1363,7 +1363,7 @@
 "attr _pending_emission_candidates=sha12/len=fc146730afef/464",
 "attr _store=sha12/len=f8618c558404/25548",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=20a58f16a68971df94f2111d532e17ea799c3b48f084ff20f3352a991161779b"
+"attrs count=153 sha256=15d11651991718a9c01e795fb485d28a07b90dbeeb8406afe41f069d038d7b9b"
 ],
 "context-length-rescue": [
 "compress attempt=1",
@@ -1542,7 +1542,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=25d676bd495cea77af216cf67cae315f09bce7a878bc01e61b9f9939d8d56111"
+"attrs count=153 sha256=54180fef976708332361b7a5fa15afa55457dec8e5d6e3009ecee98419e7e876"
 ],
 "cover-note-hidden-backlog": [
 "compress attempt=1",
@@ -1609,7 +1609,7 @@
 "attr _store_complete_cut=false",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=3cd485a802c09259fa9575f4d23f2c674cd2327bf9ed1eaa290341dd11de6b53"
+"attrs count=153 sha256=29f49de08fd269697a890e579683c3c673d79bc0a0cb69091b3180600aba1f8e"
 ],
 "deadline-checkpoint-10": [
 "compress attempt=1",
@@ -1761,7 +1761,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr _sweep_budget_hold_until=1721.0",
-"attrs count=153 sha256=10a31e0d6a2011cda5843088dfd3cb95499cdcee58229777e46c4fd67617603b"
+"attrs count=153 sha256=b02cc816b04269637f0d96b04f24d67d3b02af15487fbe892389ea03d3a18842"
 ],
 "deadline-checkpoint-4": [
 "compress attempt=1",
@@ -1904,7 +1904,7 @@
 "attr _store=sha12/len=f8618c558404/25548",
 "attr _survival_pass_observed=true",
 "attr _sweep_budget_hold_until=1721.0",
-"attrs count=153 sha256=dfd81183edaa1e7a7d66c369313abc8a22d80ac72208830478e1aa5bba83ee13"
+"attrs count=153 sha256=4e160b8ac04af8fabf4a486e055bda65e65cc1b1b0b783df0b3f5c11d41217e6"
 ],
 "deadline-checkpoint-6": [
 "compress attempt=1",
@@ -2047,7 +2047,7 @@
 "attr _store=sha12/len=f8618c558404/25548",
 "attr _survival_pass_observed=true",
 "attr _sweep_budget_hold_until=1721.0",
-"attrs count=153 sha256=dfd81183edaa1e7a7d66c369313abc8a22d80ac72208830478e1aa5bba83ee13"
+"attrs count=153 sha256=4e160b8ac04af8fabf4a486e055bda65e65cc1b1b0b783df0b3f5c11d41217e6"
 ],
 "deadline-checkpoint-8": [
 "compress attempt=1",
@@ -2191,7 +2191,7 @@
 "attr _store=sha12/len=f8618c558404/25548",
 "attr _survival_pass_observed=true",
 "attr _sweep_budget_hold_until=1721.0",
-"attrs count=153 sha256=fb2acc1f6ed41e6f2fa6bdd913c34914774b052acfd9e9e443bdffb1c84d5c05"
+"attrs count=153 sha256=def3f5c62215a9aab0538519c606f1a428274a16f54038b768647c50675e306c"
 ],
 "deadline-hidden-backlog-read": [
 "compress attempt=1",
@@ -2244,7 +2244,7 @@
 "attr _pending_emission_candidates=[]",
 "attr _survival_pass_observed=true",
 "attr _sweep_budget_hold_until=1721.0",
-"attrs count=153 sha256=b942e0369f830243295bdf5b779b22d8caaf58e7186a9c2caefd2229fceefd9a"
+"attrs count=153 sha256=6c55a4a7b0119fea195623d8ad99d9b63bde72717b5b0cd0fe6a1112718caa4f"
 ],
 "default-sweep-target": [
 "compress attempt=1",
@@ -2343,7 +2343,7 @@
 "sql #11 sha12/len=52614d71143e/151",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=f1581316810d/2849",
+"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=155261d00f56/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql shape=19 conn=_dag INSERT INTO summary_nodes (session_id, depth, summary, token_count, source_token_count, source_ids, source_type, created_at, earliest_at, latest_at, expand_hint, event_earliest_at, event_latest_at, event_span_state) VALUES (?, ?,?, ?, ?,?,?, ?, ?, ?,?, ?, ?,?)",
@@ -2354,7 +2354,7 @@
 "sql #21 sha12/len=1bd774943723/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 2 model=trace-model level=1 budget=4000 timeout=115.0 in=4a1e6fec31d3/2849",
+"call 2 model=trace-model level=1 budget=4000 timeout=115.0 in=5e06653692fb/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=62aad6cd6a2f/403 x3",
@@ -2362,7 +2362,7 @@
 "sql #21 sha12/len=6c62fbad5a83/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 3 model=trace-model level=1 budget=4000 timeout=115.0 in=e643d6555740/2849",
+"call 3 model=trace-model level=1 budget=4000 timeout=115.0 in=401058b29fe5/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=2d9a3eb93b77/403 x3",
@@ -2370,7 +2370,7 @@
 "sql #21 sha12/len=c379754fd14b/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 4 model=trace-model level=1 budget=4000 timeout=115.0 in=b4f752a2aeae/2849",
+"call 4 model=trace-model level=1 budget=4000 timeout=115.0 in=1974eb613914/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=7f0eec469b62/403 x3",
@@ -2378,7 +2378,7 @@
 "sql #21 sha12/len=50a74eeea386/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 5 model=trace-model level=1 budget=4000 timeout=115.0 in=86116aaf7071/2849",
+"call 5 model=trace-model level=1 budget=4000 timeout=115.0 in=30b57737c9c5/4010",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=365ff9dbc341/405 x3",
@@ -2386,7 +2386,7 @@
 "sql #21 sha12/len=cb761ba5758c/191",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 6 model=trace-model level=1 budget=4000 timeout=115.0 in=92ffe2aa1d66/2849",
+"call 6 model=trace-model level=1 budget=4000 timeout=115.0 in=dadfcbede0e1/4010",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=b2270c9cb491/405 x3",
@@ -2394,7 +2394,7 @@
 "sql #21 sha12/len=17402ad641c5/191",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 7 model=trace-model level=1 budget=4000 timeout=115.0 in=53427e26dba8/2849",
+"call 7 model=trace-model level=1 budget=4000 timeout=115.0 in=a9684c7fb42b/4010",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=27f9ec4cd8e4/405 x3",
@@ -2407,13 +2407,13 @@
 "sql BEGIN IMMEDIATE",
 "sql #11 sha12/len=e7116424b171/237",
 "sql COMMIT",
-"call 8 model=trace-model level=1 budget=2000 timeout=115.0 in=18e30d12aa7a/627",
+"call 8 model=trace-model level=1 budget=2000 timeout=115.0 in=7775b789c5c5/1327",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=bd8ded133ca7/405 x3",
 "sql #20 sha12/len=5fce598004f9/135",
 "sql COMMIT",
-"call 9 model=trace-model level=1 budget=2000 timeout=115.0 in=17b9c62c283a/566",
+"call 9 model=trace-model level=1 budget=2000 timeout=115.0 in=9d5c6d83eb49/1266",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=854a57d192c9/402 x3",
@@ -2470,7 +2470,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=f021c628974ff4eebc0875b61292d90364fe40cf096a3338a3855bd8b4bf79e2"
+"attrs count=153 sha256=928417ab9982e47c0608e28ea2cc40116887437eeea6f2cf5caf4f21a82e6c60"
 ],
 "deferred-critical-small-backlog": [
 "compress attempt=1",
@@ -2569,7 +2569,7 @@
 "sql #11 sha12/len=52614d71143e/151",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=fd40644bedde/18197",
+"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=f2dfb7ddce42/19662",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql shape=19 conn=_dag INSERT INTO summary_nodes (session_id, depth, summary, token_count, source_token_count, source_ids, source_type, created_at, earliest_at, latest_at, expand_hint, event_earliest_at, event_latest_at, event_span_state) VALUES (?, ?,?, ?, ?,?,?, ?, ?, ?,?, ?, ?,?)",
@@ -2635,7 +2635,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=fb39321c1ad9997e738673531ec54fcae72b6d253e6779a2b1d05f324d434e72"
+"attrs count=153 sha256=cbaa85b5f884bb4cdb30b730f97dbc1b0655ee06fc442f47b45d2be8fb7fb2d8"
 ],
 "deferred-maintenance": [
 "compress attempt=1",
@@ -2810,7 +2810,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=15eb08079400f13cda49c8862ca337b4926eb854ed25493c7961274e6ee73f51"
+"attrs count=153 sha256=20f249b344949e10bb3be3d89fd84beab2ebfe5ca4b592baf418ecfdd6b4c7d3"
 ],
 "dependent-nonreply-barrier": [
 "non-reply role: both fingerprints absent despite persisted ledger; generated=False",
@@ -2892,7 +2892,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=211c938d2dda273c04b7cbeffdea6a084ecfb01b90fa5b4790c65b0d0b2df8ac"
+"attrs count=153 sha256=2cbf28611e728c4ad007218bbf83cd04840e34117949c786f817e182918331c6"
 ],
 "dependent-only-leaf": [
 "compress attempt=1",
@@ -2969,7 +2969,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=b16b9872e5b2f924b0adbb22ec470925839a5d8f3c05c51cf518e0ada15afd2f"
+"attrs count=153 sha256=5f88792e79ac07d71ad9fb1faaa9fef9aaa8904976efb64db9ee0b77113dc555"
 ],
 "dynamic-below-minimum": [
 "compress attempt=1",
@@ -3110,7 +3110,7 @@
 "attr _pending_emission_candidates=[]",
 "attr _store=sha12/len=f8618c558404/25548",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=44d5e47f42456c8a2b85bf9fa04417141d86d4467da3be7c1337a4164f4f9185"
+"attrs count=153 sha256=c90a027d484e5f51f2a8b3d2759f75505786f57e65199f807bac37158a1145a3"
 ],
 "dynamic-below-minimum-no-fit": [
 "compress attempt=1",
@@ -3252,7 +3252,7 @@
 "attr _pending_emission_candidates=[]",
 "attr _store=sha12/len=f8618c558404/25548",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=10fb5ff172fd6df4173802bd07b314b530ec8d41098379c8791edc97ecd777f0"
+"attrs count=153 sha256=502e5700dd0498deccf64c725db2772c77cd3e3bc933158ef9c23ba67a48c635"
 ],
 "dynamic-forced-overflow": [
 "compress attempt=1",
@@ -3415,7 +3415,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=8a466c4f70f47bd0f06b4730765a73c83ff5515a2a01e3a647cd900acf21e142"
+"attrs count=153 sha256=d665e74d223c2285beea712d6e229c424b6c8ef1c896d2e6b2bd5a4a3d3bc7db"
 ],
 "dynamic-fresh-tail-yield": [
 "compress attempt=1",
@@ -3534,7 +3534,7 @@
 "sql #21 sha12/len=50a74eeea386/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 3 model=trace-model level=1 budget=4000 timeout=115.0 in=86116aaf7071/2849",
+"call 3 model=trace-model level=1 budget=4000 timeout=115.0 in=30b57737c9c5/4010",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=56db46f210d0/405 x3",
@@ -3597,7 +3597,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=6730ebf2d6444b4e6bd95dd22536b590b96f0cbbb90ffff5db52f37588407168"
+"attrs count=153 sha256=2614ac0e07ae0a72add6257544a26f7d876d1825e4b852e3ac5c39baac353796"
 ],
 "dynamic-leaf-passes": [
 "compress attempt=1",
@@ -3696,7 +3696,7 @@
 "sql #11 sha12/len=52614d71143e/151",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=f1581316810d/2849",
+"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=155261d00f56/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql shape=19 conn=_dag INSERT INTO summary_nodes (session_id, depth, summary, token_count, source_token_count, source_ids, source_type, created_at, earliest_at, latest_at, expand_hint, event_earliest_at, event_latest_at, event_span_state) VALUES (?, ?,?, ?, ?,?,?, ?, ?, ?,?, ?, ?,?)",
@@ -3707,7 +3707,7 @@
 "sql #21 sha12/len=1bd774943723/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 2 model=trace-model level=1 budget=4000 timeout=115.0 in=4a1e6fec31d3/2849",
+"call 2 model=trace-model level=1 budget=4000 timeout=115.0 in=5e06653692fb/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=62aad6cd6a2f/403 x3",
@@ -3715,7 +3715,7 @@
 "sql #21 sha12/len=6c62fbad5a83/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 3 model=trace-model level=1 budget=4000 timeout=115.0 in=e643d6555740/2849",
+"call 3 model=trace-model level=1 budget=4000 timeout=115.0 in=401058b29fe5/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=2d9a3eb93b77/403 x3",
@@ -3723,7 +3723,7 @@
 "sql #21 sha12/len=c379754fd14b/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 4 model=trace-model level=1 budget=4000 timeout=115.0 in=b4f752a2aeae/2849",
+"call 4 model=trace-model level=1 budget=4000 timeout=115.0 in=1974eb613914/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=7f0eec469b62/403 x3",
@@ -3736,7 +3736,7 @@
 "sql BEGIN IMMEDIATE",
 "sql #11 sha12/len=9c3a9b9d1d98/237",
 "sql COMMIT",
-"call 5 model=trace-model level=1 budget=2000 timeout=115.0 in=18e30d12aa7a/627",
+"call 5 model=trace-model level=1 budget=2000 timeout=115.0 in=7775b789c5c5/1327",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=e6c09974906e/405 x3",
@@ -3798,7 +3798,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=832f8b5847a332d6d66520f8c277db226191adae2d0910451fb2da34f12c6bc5"
+"attrs count=153 sha256=16872ae7cd2afd77c57632a7bdc333a9f65e99aefc347552b54f94f3b3c4d4ec"
 ],
 "dynamic-raw-drained": [
 "compress attempt=1",
@@ -3877,7 +3877,7 @@
 "sql #11 sha12/len=52614d71143e/151",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=f1581316810d/2849",
+"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=155261d00f56/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql shape=19 conn=_dag INSERT INTO summary_nodes (session_id, depth, summary, token_count, source_token_count, source_ids, source_type, created_at, earliest_at, latest_at, expand_hint, event_earliest_at, event_latest_at, event_span_state) VALUES (?, ?,?, ?, ?,?,?, ?, ?, ?,?, ?, ?,?)",
@@ -3941,7 +3941,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=750630a82bab50249e252941c72402dbc3585163643f06f1a8200d769475f8ae"
+"attrs count=153 sha256=1b41c5eebdca4dbb57dc611e47802457b6b0063929fa6051466598e24bb05b91"
 ],
 "dynamic-small-backlog-yields": [
 "compress attempt=1",
@@ -4041,7 +4041,7 @@
 "sql COMMIT",
 "log hermes_lcm.engine WARNING \"LCM fresh tail yielded under sustained pressure (%d blocked observation(s)): observed=%d >= threshold=%d with only %d eligible raw tokens outside a %d-message/%d-token tail (fresh_tail_count=%d); bounding tail to %d tokens so compaction can progress\"",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=26b80f33a7cd/19474",
+"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=0a431cdb37b8/20965",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql shape=19 conn=_dag INSERT INTO summary_nodes (session_id, depth, summary, token_count, source_token_count, source_ids, source_type, created_at, earliest_at, latest_at, expand_hint, event_earliest_at, event_latest_at, event_span_state) VALUES (?, ?,?, ?, ?,?,?, ?, ?, ?,?, ?, ?,?)",
@@ -4102,7 +4102,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=4ab1ab20bbe5d3a8ed5ee9f456e22860dfc54cabab003b6249675a5823dd7ee8"
+"attrs count=153 sha256=49f3e98ffd6319efa0948c5ed2d097ed612bfefd977828f542cca75c34263ea5"
 ],
 "dynamic-threshold-reached": [
 "compress attempt=1",
@@ -4273,7 +4273,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=aa6ea618bbf4152fb2d63ca35f5b9e9b886973748972f0f058389a35a59b4350"
+"attrs count=153 sha256=5c16844c981e7ff23910857718f01ebe259084059d020fd17cd5d0f466d778c2"
 ],
 "empty": [
 "compress attempt=1",
@@ -4292,7 +4292,7 @@
 "attr _last_compression_noop_reason=\"empty message list\"",
 "attr _last_compression_status=\"noop\"",
 "attr _pending_emission_candidates=[]",
-"attrs count=153 sha256=6ef84fa1741f1e77dc864796131f1320e71866ffffe89d963fa750b40a8d5be5"
+"attrs count=153 sha256=23a339d77659113f7aa8676f62a555787edfdb656ab420b22f6d6f3aa5b29927"
 ],
 "escalation-level-three": [
 "compress attempt=1",
@@ -4465,7 +4465,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=8d1e01697ea920513396e05172fbdfdc8bf5dee0169ca8b5df5fcc2f2d4612be"
+"attrs count=153 sha256=f8a5c3797278c60d3757ad8c1f4cb3c9fb1dce71d0b71d8823d2647fc509b36d"
 ],
 "escalation-level-two": [
 "compress attempt=1",
@@ -4638,7 +4638,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=5ea66bdc56b54fb76e6a8c3cc49d1ffa3f761213e4522f87ba815cde41b82971"
+"attrs count=153 sha256=d4798e8e2ced255f6be00049e3ab6e0d0b6e806df289f920118d9dcf55e01c0e"
 ],
 "escalation-rejected-keeps-backlog": [
 "compress attempt=1",
@@ -4795,7 +4795,7 @@
 "attr _store_complete_hole=null",
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=9b063895ed8d8c3db1e8f7ad0a151fdaae2af954e6a5f9cf4e4aeb3e0f9edaf1"
+"attrs count=153 sha256=f48b82ad71ff83619001c8cb847f0c0d4b70e1c47c8859932105327349148fa1"
 ],
 "explicit-focus": [
 "compress attempt=1",
@@ -4966,7 +4966,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=211c938d2dda273c04b7cbeffdea6a084ecfb01b90fa5b4790c65b0d0b2df8ac"
+"attrs count=153 sha256=2cbf28611e728c4ad007218bbf83cd04840e34117949c786f817e182918331c6"
 ],
 "externalized-payloads": [
 "compress attempt=1",
@@ -5162,7 +5162,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=b1f2eca54b02ad9dfbcd025591678f88fd2e0999e6102ed2d732db9eb5392063"
+"attrs count=153 sha256=0440467bd4e1e44d0e1cba64f117f80cfbb509bc677a9ee87c36d3210f85ac0c"
 ],
 "finish-callable-telemetry": [
 "compress attempt=1",
@@ -5261,7 +5261,7 @@
 "sql #11 sha12/len=52614d71143e/151",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=f1581316810d/2849",
+"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=155261d00f56/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql shape=19 conn=_dag INSERT INTO summary_nodes (session_id, depth, summary, token_count, source_token_count, source_ids, source_type, created_at, earliest_at, latest_at, expand_hint, event_earliest_at, event_latest_at, event_span_state) VALUES (?, ?,?, ?, ?,?,?, ?, ?, ?,?, ?, ?,?)",
@@ -5272,7 +5272,7 @@
 "sql #21 sha12/len=1bd774943723/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 2 model=trace-model level=1 budget=4000 timeout=115.0 in=4a1e6fec31d3/2849",
+"call 2 model=trace-model level=1 budget=4000 timeout=115.0 in=5e06653692fb/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=62aad6cd6a2f/403 x3",
@@ -5280,7 +5280,7 @@
 "sql #21 sha12/len=6c62fbad5a83/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 3 model=trace-model level=1 budget=4000 timeout=115.0 in=e643d6555740/2849",
+"call 3 model=trace-model level=1 budget=4000 timeout=115.0 in=401058b29fe5/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=2d9a3eb93b77/403 x3",
@@ -5288,7 +5288,7 @@
 "sql #21 sha12/len=c379754fd14b/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 4 model=trace-model level=1 budget=4000 timeout=115.0 in=b4f752a2aeae/2849",
+"call 4 model=trace-model level=1 budget=4000 timeout=115.0 in=1974eb613914/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=7f0eec469b62/403 x3",
@@ -5296,7 +5296,7 @@
 "sql #21 sha12/len=50a74eeea386/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 5 model=trace-model level=1 budget=4000 timeout=115.0 in=86116aaf7071/2849",
+"call 5 model=trace-model level=1 budget=4000 timeout=115.0 in=30b57737c9c5/4010",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=365ff9dbc341/405 x3",
@@ -5304,7 +5304,7 @@
 "sql #21 sha12/len=cb761ba5758c/191",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 6 model=trace-model level=1 budget=4000 timeout=115.0 in=92ffe2aa1d66/2849",
+"call 6 model=trace-model level=1 budget=4000 timeout=115.0 in=dadfcbede0e1/4010",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=b2270c9cb491/405 x3",
@@ -5312,7 +5312,7 @@
 "sql #21 sha12/len=17402ad641c5/191",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 7 model=trace-model level=1 budget=4000 timeout=115.0 in=53427e26dba8/2849",
+"call 7 model=trace-model level=1 budget=4000 timeout=115.0 in=a9684c7fb42b/4010",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=27f9ec4cd8e4/405 x3",
@@ -5376,7 +5376,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=57197240bdca8025d61874a63fff7183af90ecb03488483ec4dced2630acc84e"
+"attrs count=153 sha256=1622778a3248f030342b065fec847b35685f2124dda416b7343fdc44d6e29ee1"
 ],
 "finish-condensation-lock": [
 "compress attempt=1",
@@ -5491,7 +5491,7 @@
 "sql BEGIN IMMEDIATE",
 "sql #11 sha12/len=ad3627d1ef18/237",
 "sql COMMIT",
-"call 2 model=trace-model level=1 budget=2000 timeout=115.0 in=f66e1acef850/2893",
+"call 2 model=trace-model level=1 budget=2000 timeout=115.0 in=6318f42a7714/3593",
 "sql shape=22 conn=_dag CREATE TEMP TRIGGER lock_summary BEFORE INSERT ON summary_nodes BEGIN SELECT RAISE(ABORT,?); END",
 "sql #22 sha12/len=88b7d3f53176/115",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
@@ -5555,7 +5555,7 @@
 "attr _store_complete_order={}",
 "attr _survival_fit_reason=\"sqlite_publication_locked\"",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=fbe093c26642c8c789f67cede340b85870fa35c5cff43ff57ff9fdd669d48e48"
+"attrs count=153 sha256=d72c134739d4595ce27b503cc0cd563bc4623beb520fd2c9b303e77468bebd7d"
 ],
 "finish-condensation-nonlock-error": [
 "compress attempt=1",
@@ -5670,7 +5670,7 @@
 "sql BEGIN IMMEDIATE",
 "sql #11 sha12/len=ad3627d1ef18/237",
 "sql COMMIT",
-"call 2 model=trace-model level=1 budget=2000 timeout=115.0 in=f66e1acef850/2893",
+"call 2 model=trace-model level=1 budget=2000 timeout=115.0 in=6318f42a7714/3593",
 "sql shape=22 conn=_dag CREATE TEMP TRIGGER error_summary BEFORE INSERT ON summary_nodes BEGIN SELECT RAISE(ABORT,?); END",
 "sql #22 sha12/len=c735532ea29f/126",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
@@ -5733,7 +5733,7 @@
 "attr _store_complete_hole=null",
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=6977bca9e43cb79c9674a55f771884a8d2253b3529c61844c5baf25767752b0e"
+"attrs count=153 sha256=26c56bb0544bb941554e3cf2d4d7b861a386f906f00e86ca9ed072fdd9c0ee70"
 ],
 "finish-post-drain-read-error": [
 "compress attempt=1",
@@ -5832,7 +5832,7 @@
 "sql #11 sha12/len=52614d71143e/151",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=f1581316810d/2849",
+"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=155261d00f56/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql shape=19 conn=_dag INSERT INTO summary_nodes (session_id, depth, summary, token_count, source_token_count, source_ids, source_type, created_at, earliest_at, latest_at, expand_hint, event_earliest_at, event_latest_at, event_span_state) VALUES (?, ?,?, ?, ?,?,?, ?, ?, ?,?, ?, ?,?)",
@@ -5843,7 +5843,7 @@
 "sql #21 sha12/len=1bd774943723/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 2 model=trace-model level=1 budget=4000 timeout=115.0 in=4a1e6fec31d3/2849",
+"call 2 model=trace-model level=1 budget=4000 timeout=115.0 in=5e06653692fb/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=62aad6cd6a2f/403 x3",
@@ -5851,7 +5851,7 @@
 "sql #21 sha12/len=6c62fbad5a83/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 3 model=trace-model level=1 budget=4000 timeout=115.0 in=e643d6555740/2849",
+"call 3 model=trace-model level=1 budget=4000 timeout=115.0 in=401058b29fe5/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=2d9a3eb93b77/403 x3",
@@ -5859,7 +5859,7 @@
 "sql #21 sha12/len=c379754fd14b/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 4 model=trace-model level=1 budget=4000 timeout=115.0 in=b4f752a2aeae/2849",
+"call 4 model=trace-model level=1 budget=4000 timeout=115.0 in=1974eb613914/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=7f0eec469b62/403 x3",
@@ -5867,7 +5867,7 @@
 "sql #21 sha12/len=50a74eeea386/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 5 model=trace-model level=1 budget=4000 timeout=115.0 in=86116aaf7071/2849",
+"call 5 model=trace-model level=1 budget=4000 timeout=115.0 in=30b57737c9c5/4010",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=365ff9dbc341/405 x3",
@@ -5875,7 +5875,7 @@
 "sql #21 sha12/len=cb761ba5758c/191",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 6 model=trace-model level=1 budget=4000 timeout=115.0 in=92ffe2aa1d66/2849",
+"call 6 model=trace-model level=1 budget=4000 timeout=115.0 in=dadfcbede0e1/4010",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=b2270c9cb491/405 x3",
@@ -5883,7 +5883,7 @@
 "sql #21 sha12/len=17402ad641c5/191",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 7 model=trace-model level=1 budget=4000 timeout=115.0 in=53427e26dba8/2849",
+"call 7 model=trace-model level=1 budget=4000 timeout=115.0 in=a9684c7fb42b/4010",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=27f9ec4cd8e4/405 x3",
@@ -5896,7 +5896,7 @@
 "sql BEGIN IMMEDIATE",
 "sql #11 sha12/len=e7116424b171/237",
 "sql COMMIT",
-"call 8 model=trace-model level=1 budget=2000 timeout=115.0 in=18e30d12aa7a/627",
+"call 8 model=trace-model level=1 budget=2000 timeout=115.0 in=7775b789c5c5/1327",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=bd8ded133ca7/405 x3",
@@ -5960,11 +5960,11 @@
 "attr _store_complete_hole=null",
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=dc545faf8fe25004a6c81e1d8521a092db82410ae317dfebd5cad7717a9b9208"
+"attrs count=153 sha256=793204a2ac0734a9a25d325d8318d86f72faee8f967ae05f677aa57ac9b3bc48"
 ],
 "finish-promoted-keys": [
 "compress attempt=1",
-"leaf_prep before sha12/len=00ec9abaed29/2695",
+"leaf_prep before sha12/len=cbd1f3287ed9/3461",
 "log hermes_lcm.engine DEBUG \"Ingest: session=%s cursor=%d incoming=%d\"",
 "log hermes_lcm.engine DEBUG \"LCM attribution phase=ingest lock_hold_ms=%.3f rows_written=%d bytes_written=%d busy_snapshot_retry=%s\"",
 "sql BEGIN IMMEDIATE",
@@ -6005,7 +6005,7 @@
 "sql #4 sha12/len=17402ad641c5/191",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=53427e26dba8/2849",
+"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=a9684c7fb42b/4010",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #2 sha12/len=8061acfdac1e/405 x3",
@@ -6067,7 +6067,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=b80819c74ef267c4e9dafbe92dbe065a59029ea495d7bab0bb9ff6708cfa3e9f"
+"attrs count=153 sha256=eb964772d7e9f142c5b5433a89d7c617754fe70480ae3eed82670d297bbf77bb"
 ],
 "finish-repeat-condensation-skipped": [
 "compress attempt=1",
@@ -6165,13 +6165,13 @@
 "sql BEGIN IMMEDIATE",
 "sql #11 sha12/len=52614d71143e/151",
 "sql COMMIT",
-"call 1 model=trace-model level=1 budget=2000 timeout=85.0 in=bb493f861030/4148",
+"call 1 model=trace-model level=1 budget=2000 timeout=85.0 in=42aa65987b52/4848",
 "log hermes_lcm.escalation WARNING \"LCM summary result rejected (reason=%s, source_tokens=%s, result_tokens=%d, model=%s)\"",
-"call 2 model=trace-model level=2 budget=1000 timeout=85.0 in=8c44a0abfe08/4113",
+"call 2 model=trace-model level=2 budget=1000 timeout=85.0 in=e4a0b5e4958e/4244",
 "log hermes_lcm.escalation WARNING \"LCM summary result rejected (reason=%s, source_tokens=%s, result_tokens=%d, model=%s)\"",
 "log hermes_lcm.escalation DEBUG \"L3 deterministic truncation (%d tokens)\"",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 3 model=trace-model level=1 budget=4000 timeout=115.0 in=f1581316810d/2849",
+"call 3 model=trace-model level=1 budget=4000 timeout=115.0 in=155261d00f56/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql shape=19 conn=_dag INSERT INTO summary_nodes (session_id, depth, summary, token_count, source_token_count, source_ids, source_type, created_at, earliest_at, latest_at, expand_hint, event_earliest_at, event_latest_at, event_span_state) VALUES (?, ?,?, ?, ?,?,?, ?, ?, ?,?, ?, ?,?)",
@@ -6182,7 +6182,7 @@
 "sql #21 sha12/len=1bd774943723/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 4 model=trace-model level=1 budget=4000 timeout=115.0 in=4a1e6fec31d3/2849",
+"call 4 model=trace-model level=1 budget=4000 timeout=115.0 in=5e06653692fb/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=bd06b3f8b3fc/403 x3",
@@ -6190,7 +6190,7 @@
 "sql #21 sha12/len=6c62fbad5a83/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 5 model=trace-model level=1 budget=4000 timeout=115.0 in=e643d6555740/2849",
+"call 5 model=trace-model level=1 budget=4000 timeout=115.0 in=401058b29fe5/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=4e0db902003d/403 x3",
@@ -6198,7 +6198,7 @@
 "sql #21 sha12/len=c379754fd14b/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 6 model=trace-model level=1 budget=4000 timeout=115.0 in=b4f752a2aeae/2849",
+"call 6 model=trace-model level=1 budget=4000 timeout=115.0 in=1974eb613914/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=ac0dcd2de8ae/403 x3",
@@ -6206,7 +6206,7 @@
 "sql #21 sha12/len=50a74eeea386/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 7 model=trace-model level=1 budget=4000 timeout=115.0 in=86116aaf7071/2849",
+"call 7 model=trace-model level=1 budget=4000 timeout=115.0 in=30b57737c9c5/4010",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=ac32c0feb34a/405 x3",
@@ -6214,7 +6214,7 @@
 "sql #21 sha12/len=cb761ba5758c/191",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 8 model=trace-model level=1 budget=4000 timeout=115.0 in=92ffe2aa1d66/2849",
+"call 8 model=trace-model level=1 budget=4000 timeout=115.0 in=dadfcbede0e1/4010",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=6589730aebd3/405 x3",
@@ -6222,7 +6222,7 @@
 "sql #21 sha12/len=17402ad641c5/191",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 9 model=trace-model level=1 budget=4000 timeout=115.0 in=53427e26dba8/2849",
+"call 9 model=trace-model level=1 budget=4000 timeout=115.0 in=a9684c7fb42b/4010",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=d571343161a8/405 x3",
@@ -6286,7 +6286,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=452cfc10c51eac44b006075d47b52d7946ca9da60e3d1485c9459eae9eada72a"
+"attrs count=153 sha256=f1cc4ca8acc659803904fd66a82ebfd461e4d0502dc551c63776963719e66ee1"
 ],
 "forced-overflow": [
 "compress attempt=1",
@@ -6447,7 +6447,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=bd0fa27676b27407402e4cd9429bf9ad14c311dcf0c1afb15826862c50d2285a"
+"attrs count=153 sha256=79a0ffe5397385b4327fdf415d480fe0c45f91e221a804b463be66c24cf34c6b"
 ],
 "fresh-tail-protected": [
 "compress attempt=1",
@@ -6547,7 +6547,7 @@
 "attr _pending_emission_candidates=[]",
 "attr _store=sha12/len=ea1402633a11/3476",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=adbdc7baa4b0ee7b3c02cf4be46f9afec614bd4e49922ce333bd0e7c3d4727e0"
+"attrs count=153 sha256=1e9951e361a07ab4bea8434a338aad15443110664f9525359ad803847be41e4a"
 ],
 "fresh-tail-yield": [
 "compress attempt=1",
@@ -6647,7 +6647,7 @@
 "sql COMMIT",
 "log hermes_lcm.engine WARNING \"LCM fresh tail yielded under sustained pressure (%d blocked observation(s)): observed=%d >= threshold=%d with only %d eligible raw tokens outside a %d-message/%d-token tail (fresh_tail_count=%d); bounding tail to %d tokens so compaction can progress\"",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=f1581316810d/2849",
+"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=155261d00f56/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql shape=19 conn=_dag INSERT INTO summary_nodes (session_id, depth, summary, token_count, source_token_count, source_ids, source_type, created_at, earliest_at, latest_at, expand_hint, event_earliest_at, event_latest_at, event_span_state) VALUES (?, ?,?, ?, ?,?,?, ?, ?, ?,?, ?, ?,?)",
@@ -6721,7 +6721,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=43e26613941065ae303ce83cd158aabcb6169ce106542313f6991d620c8fd029"
+"attrs count=153 sha256=dffb8725a65de4b631df35e99ca1b101b3ff72d4ce9d00f13fef8ab5ce5800f7"
 ],
 "generated-dependent-replies": [
 "compress attempt=1",
@@ -6754,7 +6754,7 @@
 "sql #1 sha12/len=e0f39ef75719/628",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=240ab8afffe5/2845",
+"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=553f58da4d4d/4004",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql shape=2 conn=_dag INSERT INTO summary_nodes (session_id, depth, summary, token_count, source_token_count, source_ids, source_type, created_at, earliest_at, latest_at, expand_hint, event_earliest_at, event_latest_at, event_span_state) VALUES (?, ?,?, ?, ?,?,?, ?, ?, ?,?, ?, ?,?)",
@@ -6823,7 +6823,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=e8e80e3f7846001de874647fc100abce75db017efb5ae1aa785493b0123b4d6a"
+"attrs count=153 sha256=2c84d8571c89d465adfa8020d3c9bf5310d38140455b5893133d2a875b0378d2"
 ],
 "hidden-owned-backlog": [
 "compress attempt=1",
@@ -6849,7 +6849,7 @@
 "log hermes_lcm.engine INFO \"LCM fresh tail blocked under pressure (observation %d/%d): observed=%d >= threshold=%d with only %d eligible raw tokens outside a %d-message/%d-token tail; yielding once pressure is sustained\"",
 "log hermes_lcm.store_complete INFO \"LCM store-complete leaf: frontier=%d last=%d rows=%d host_rows=%d/%d hidden=%d excluded=%d copies=%d cut=%s\"",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=f1581316810d/2849",
+"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=155261d00f56/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql shape=7 conn=_dag INSERT INTO summary_nodes (session_id, depth, summary, token_count, source_token_count, source_ids, source_type, created_at, earliest_at, latest_at, expand_hint, event_earliest_at, event_latest_at, event_span_state) VALUES (?, ?,?, ?, ?,?,?, ?, ?, ?,?, ?, ?,?)",
@@ -6902,7 +6902,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=70922c00de37ffda53b3919fd2ac14638f4529a5ca01e8869f27a2de8aea24ed"
+"attrs count=153 sha256=e13c800c0653c5bf3c006b401506fe35890120a78f0a761591ce8ddcc93909b6"
 ],
 "hold-fit-only": [
 "compress attempt=1",
@@ -7040,7 +7040,7 @@
 "attr _pending_emission_candidates=[]",
 "attr _store=sha12/len=f8618c558404/25548",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=1b2baf9ff5d22155e6f23cdc4b7fa82e288bf1366377aedfa98bb0c24e73bb7d"
+"attrs count=153 sha256=2e07f1de6b90544ef8fe61eec74d8484797707bf0db6662d50dd0c4847b2f061"
 ],
 "hung-primary-leaves-fallback": [
 "compress attempt=1",
@@ -7139,7 +7139,7 @@
 "sql #11 sha12/len=52614d71143e/151",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=f1581316810d/2849",
+"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=155261d00f56/4008",
 "log hermes_lcm.escalation WARNING \"LLM summarization failed: %s\"",
 "log hermes_lcm.escalation WARNING \"LCM summary route circuit opened for %s: route used the whole window; cooldown=%ss\"",
 "log hermes_lcm.compaction INFO \"LCM skipping sweep budget hold: hung summary route %s opened its circuit; fallback route available\"",
@@ -7198,7 +7198,7 @@
 "attr _store_complete_hole=null",
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=950c5157e499c9e8efed3e48a8b2afce24c52443fd2a1a016e28315664d97fb0"
+"attrs count=153 sha256=f2343ae8410c6203a7af2e331596ebf77551ec13c298cebb535b83f1b142019d"
 ],
 "identity-anchor": [
 "compress attempt=1",
@@ -7369,7 +7369,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=c80ecb0e446f8bf936319950f44192d0e43be5cde7b3589bc47c6103c300714c"
+"attrs count=153 sha256=d1e6d9ee6cf11a44e0b20a78890fca4676bebecb7dde7c96aaae004d6561777a"
 ],
 "identity-anchor-disabled": [
 "compress attempt=1",
@@ -7520,7 +7520,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=211c938d2dda273c04b7cbeffdea6a084ecfb01b90fa5b4790c65b0d0b2df8ac"
+"attrs count=153 sha256=2cbf28611e728c4ad007218bbf83cd04840e34117949c786f817e182918331c6"
 ],
 "ignored-bypass-missing": [
 "compress attempt=1",
@@ -7583,7 +7583,7 @@
 "attr _last_compression_noop_reason=\"LCM bypassed below threshold: ignored session\"",
 "attr _last_compression_status=\"noop\"",
 "attr _pending_emission_candidates=[]",
-"attrs count=153 sha256=cd76df936dcc32a76eb25462143e22f5ffcf69216fb021e93febdb74ff5f7573"
+"attrs count=153 sha256=57661e0c0c468b8c209e2a644ac923842dc8cc4f4c5ee8517e6d487720ddb0c7"
 ],
 "ignored-bypass-negative": [
 "compress attempt=1",
@@ -7646,7 +7646,7 @@
 "attr _last_compression_noop_reason=\"LCM bypassed below threshold: ignored session\"",
 "attr _last_compression_status=\"noop\"",
 "attr _pending_emission_candidates=[]",
-"attrs count=153 sha256=cd76df936dcc32a76eb25462143e22f5ffcf69216fb021e93febdb74ff5f7573"
+"attrs count=153 sha256=57661e0c0c468b8c209e2a644ac923842dc8cc4f4c5ee8517e6d487720ddb0c7"
 ],
 "ignored-bypass-zero": [
 "compress attempt=1",
@@ -7709,7 +7709,7 @@
 "attr _last_compression_noop_reason=\"LCM bypassed below threshold: ignored session\"",
 "attr _last_compression_status=\"noop\"",
 "attr _pending_emission_candidates=[]",
-"attrs count=153 sha256=cd76df936dcc32a76eb25462143e22f5ffcf69216fb021e93febdb74ff5f7573"
+"attrs count=153 sha256=57661e0c0c468b8c209e2a644ac923842dc8cc4f4c5ee8517e6d487720ddb0c7"
 ],
 "ignored-dependent-tail-eof": [
 "compress attempt=1",
@@ -7779,7 +7779,7 @@
 "attr _no_progress_public_rows=sha12/len=a1311241116e/3987",
 "attr _pending_emission_candidates=[]",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=c89651514a639b6a39b922903a53c4b671a304701ec0f98db50b0e407e5e16c0"
+"attrs count=153 sha256=861e8217dfe7309853165c6f36130df52414188a3d2720f88149aabfabd023ae"
 ],
 "ignored-message-dependents": [
 "compress attempt=1",
@@ -7959,7 +7959,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=9c3429541e1a38285374ca7324162bff0c926440ac02274b456bedfd64a9a037"
+"attrs count=153 sha256=d4e0d7d3b8b63b89dcd9b8bb9f8823a98a5a402ee21c71ef2407dc92969be274"
 ],
 "ignored-tail-nondict-barrier": [
 "compress attempt=1",
@@ -7974,7 +7974,7 @@
 "attr _foreground_budget=sha12/len=bb85d5253ff6/372",
 "attr _last_compression_status=\"running\"",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=4a8b3e5351645058f6a24befa821d1dd2d8e249d2ae3bf4a38ef46b59fc7093a"
+"attrs count=153 sha256=3b5ff3f8df87a60171cca2fae6973ad1a5ea3c06b964d8bc1772de6ec4acc262"
 ],
 "ignored-tail-unanchored-eof": [
 "compress attempt=1",
@@ -8043,7 +8043,7 @@
 "attr _no_progress_public_rows=sha12/len=919971a2eae2/3917",
 "attr _pending_emission_candidates=[]",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=0fc2b3732305f59b9fef1376990db13e295f53e152443105a417b5cd9c6fe713"
+"attrs count=153 sha256=5969ea97e9843dcb64a56ad7611bde2013b4033358a26fc114afe92321e88615"
 ],
 "ignored-tail-unknown-role": [
 "compress attempt=1",
@@ -8173,7 +8173,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=d613de873821efff52c5bdebff307767943f802909356569b4d44c409a00e011"
+"attrs count=153 sha256=e1178a65a1434ae0d0f9858ca6b213033313bb4f5058fb44c1f166a6d2c98fd3"
 ],
 "ignored-unknown-role": [
 "compress attempt=1",
@@ -8298,7 +8298,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=f3af146a4b4f0a3717dccbc6dcba445b08610c961ef6355498f21e2190ff1884"
+"attrs count=153 sha256=2390ed7208ecc0269c6985a77900341be74dc94307f4cadd39e8d5a47b50c424"
 ],
 "leaf-automatic-no-sweep": [
 "compress attempt=1",
@@ -8469,7 +8469,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=383934c86f9410d7b5de88fe1d18749497c0d55a7faf79b46d990503486c17d8"
+"attrs count=153 sha256=f9c186f34ea37c3888312f1c9b7e11181d542fd03046b6da014b0118ab22c10c"
 ],
 "leaf-no-host-token-count": [
 "compress attempt=1",
@@ -8639,7 +8639,7 @@
 "attr _store_complete_hole=null",
 "attr _store_complete_order={}",
 "attr compression_count=1",
-"attrs count=153 sha256=c134465d26a6e2a7a5b6862652d7a44c1416609ce4df4ad6f3424bead995945a"
+"attrs count=153 sha256=6f36758a8232b293eafaecbfe492605c0cb6ca4c54d6dc2d9ca6070229a8aecf"
 ],
 "leaf-pass": [
 "compress attempt=1",
@@ -8810,7 +8810,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=211c938d2dda273c04b7cbeffdea6a084ecfb01b90fa5b4790c65b0d0b2df8ac"
+"attrs count=153 sha256=2cbf28611e728c4ad007218bbf83cd04840e34117949c786f817e182918331c6"
 ],
 "leaf-phase-budget-after-leaf": [
 "compress attempt=1",
@@ -8909,7 +8909,7 @@
 "sql #11 sha12/len=52614d71143e/151",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=f1581316810d/2849",
+"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=155261d00f56/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql shape=19 conn=_dag INSERT INTO summary_nodes (session_id, depth, summary, token_count, source_token_count, source_ids, source_type, created_at, earliest_at, latest_at, expand_hint, event_earliest_at, event_latest_at, event_span_state) VALUES (?, ?,?, ?, ?,?,?, ?, ?, ?,?, ?, ?,?)",
@@ -8920,7 +8920,7 @@
 "sql #21 sha12/len=1bd774943723/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 2 model=trace-model level=1 budget=4000 timeout=115.0 in=4a1e6fec31d3/2849",
+"call 2 model=trace-model level=1 budget=4000 timeout=115.0 in=5e06653692fb/4008",
 "log hermes_lcm.escalation WARNING \"LLM summarization failed: %s\"",
 "log hermes_lcm.escalation WARNING \"LCM summary route circuit opened for %s: route used the whole window; cooldown=%ss\"",
 "log hermes_lcm.engine INFO \"LCM hung summary hold armed until turn end (cap %.0fs): %s\"",
@@ -8994,7 +8994,7 @@
 "attr _sweep_budget_hold_turn_paced=true",
 "attr _sweep_budget_hold_until=1715.0",
 "attr compression_count=1",
-"attrs count=153 sha256=6cc08e6f847d9b0696e3a47c4878ba1054e0e41d501d169300e7618a299e3ea3"
+"attrs count=153 sha256=2296b2e740840cf2b4635916dc980ca0be9753615d6d0003b44a3a38dc4b60cb"
 ],
 "leaf-phase-data-error-after": [
 "compress attempt=1",
@@ -9093,7 +9093,7 @@
 "sql #11 sha12/len=52614d71143e/151",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=f1581316810d/2849",
+"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=155261d00f56/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql shape=19 conn=_dag INSERT INTO summary_nodes (session_id, depth, summary, token_count, source_token_count, source_ids, source_type, created_at, earliest_at, latest_at, expand_hint, event_earliest_at, event_latest_at, event_span_state) VALUES (?, ?,?, ?, ?,?,?, ?, ?, ?,?, ?, ?,?)",
@@ -9104,9 +9104,9 @@
 "sql #21 sha12/len=1bd774943723/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 2 model=trace-model level=1 budget=4000 timeout=115.0 in=4a1e6fec31d3/2849",
+"call 2 model=trace-model level=1 budget=4000 timeout=115.0 in=5e06653692fb/4008",
 "log hermes_lcm.escalation WARNING \"LLM summarization failed: %s\"",
-"call 3 model=trace-model level=2 budget=2000 timeout=115.0 in=a4c7500c3a30/2816",
+"call 3 model=trace-model level=2 budget=2000 timeout=115.0 in=e47e8a9b6912/3317",
 "log hermes_lcm.escalation WARNING \"LLM summarization failed: %s\"",
 "log hermes_lcm.escalation DEBUG \"L3 deterministic truncation (%d tokens)\"",
 "log hermes_lcm.compaction WARNING \"LCM threshold full sweep stopped after %d persisted leaf pass(es): %s\"",
@@ -9176,7 +9176,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=9a91a4e720b35ad1a2a4ddc3219655d156e920308a66d142d6e56905b2cbff5c"
+"attrs count=153 sha256=0dc2c5065b65f6aaf1a2a6575ce5c3f1318fdce4762062ff7fc5161741cf0fb4"
 ],
 "leaf-phase-data-error-before": [
 "compress attempt=1",
@@ -9329,7 +9329,7 @@
 "attr _store_complete_hole=null",
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=32c62348725f4a8a8ad7a56ba0db6607812a72e7d7f48708dbdfadf5a8634ff8"
+"attrs count=153 sha256=c6be37320601f6dd5329b04ded042ff82b1247afffe9d78e6c28326431c7c5d8"
 ],
 "leaf-phase-dependent": [
 "compress attempt=1",
@@ -9413,7 +9413,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=ac09e7cd62f1067516d0b99a922a4e9b787ab8c110c8f0bc7418b3f703940fa0"
+"attrs count=153 sha256=b03325b9e82882e062fd40ffaed3a6648eefb070090fcd88781917043dbda29f"
 ],
 "leaf-phase-lineage-moved": [
 "compress attempt=1",
@@ -9578,7 +9578,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr _unattributed_leaf_warned=[[\"trace-conversation\",0]]",
-"attrs count=153 sha256=3c271520d2b4316ed70b38ededb69e37ac3280c342f758f35b208194857bb002"
+"attrs count=153 sha256=539409584f36f0e9377c6704fd2965b434579468fd3a6bd0453a1b475aa323c3"
 ],
 "leaf-phase-no-call-stop": [
 "compress attempt=1",
@@ -9729,7 +9729,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr _sweep_budget_hold_until=1300.0",
-"attrs count=153 sha256=ef08fc03c50ffe266211010b95819ba8d207b9467fb2d9a1cee9864f3665d13a"
+"attrs count=153 sha256=a91b8233cf716bc3b1f77cb0aabe37c286db838e1f7351a955effa99ec047e31"
 ],
 "leaf-phase-raise-cleanup": [
 "compress attempt=1",
@@ -9878,7 +9878,7 @@
 "attr _store_complete_hole=null",
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=bf529db342381f0c0e5dcaef629708b450d4e3f28131da90ab5eae6206a725c8"
+"attrs count=153 sha256=824e29f1507d45a4032d6b2ea2cac5af58106bae21a63284c7fa0416a7352dc4"
 ],
 "leaf-phase-rescue-keeps": [
 "compress attempt=1",
@@ -9898,7 +9898,7 @@
 "log hermes_lcm.escalation DEBUG \"L3 deterministic truncation (%d tokens)\"",
 "log hermes_lcm.engine WARNING \"LCM leaf summarization retrying with smaller oldest chunk after a context-length refusal (attempt %d/%d, %d\u2192%d messages, clip budget %d\u2192%d tokens)\"",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 3 model=trace-model level=1 budget=4000 timeout=115.0 in=16c0065c79ad/58995",
+"call 3 model=trace-model level=1 budget=4000 timeout=115.0 in=80f3b9551971/61300",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql shape=2 conn=_dag INSERT INTO summary_nodes (session_id, depth, summary, token_count, source_token_count, source_ids, source_type, created_at, earliest_at, latest_at, expand_hint, event_earliest_at, event_latest_at, event_span_state) VALUES (?, ?,?, ?, ?,?,?, ?, ?, ?,?, ?, ?,?)",
@@ -9981,7 +9981,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=0661c95c0cb99f8595173c5b64e24383fddd547c8629961382cdade0a54635a4"
+"attrs count=153 sha256=57c97e465abdc0a59ac04dcb45d0c8e04e888551ce38619d22e8758204547757"
 ],
 "leaf-phase-rescue-loses": [
 "compress attempt=1",
@@ -10108,7 +10108,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr _unattributed_leaf_warned=[[\"trace-conversation\",52]]",
-"attrs count=153 sha256=6197576f5d2778aead69abd435f03c65de35299a33732bfe26d38c644aa53c1c"
+"attrs count=153 sha256=792b88fbdeb39f7b6e2560855d0a02eb2931ebaeffe419ab7db5ea6b2b0a3c1c"
 ],
 "legacy-filtered-backlog": [
 "compress attempt=1",
@@ -10237,7 +10237,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=3fef037c793264d2464839f7837eae3b3306b93173b84e1546d4f0ee44a2e082"
+"attrs count=153 sha256=940ba72d94abf23b8bfe853a3d94c8308320941fc7737c9fe20e1c3ba15664e1"
 ],
 "legacy-filtered-eof-dependents": [
 "compress attempt=1",
@@ -10363,7 +10363,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=75582989f31304cd4d4376fd48eda4a3d644108f445092d6f94d03841d102f43"
+"attrs count=153 sha256=c54cde7ad8a43c15e6b8c2c2973e54a032c9ed29d0e5ef9c1feda1564ff34196"
 ],
 "legacy-filtered-tail-dependents": [
 "compress attempt=1",
@@ -10489,7 +10489,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=5ebad948248e5fd7432129591877a4373fe3fb2bb2fc0558fec1b1d3878b898e"
+"attrs count=153 sha256=ba768295f9b415a8c5f65d982083f202fb4f80bb6172cf3599d5df224a2cbcf5"
 ],
 "lifecycle-publication-conflict": [
 "compress attempt=1",
@@ -10652,7 +10652,7 @@
 "attr _store_complete_order={}",
 "attr _survival_fit_reason=\"publication_invariant_conflict\"",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=b1e4756cfa393bffbed551caf55bed1631fd84f5ba3ad7bf910a354f12bc20a5"
+"attrs count=153 sha256=8bf2b20b5b98a78d020d6e9cbe57eba394b6a6ea1a32216258f62a860f15a91a"
 ],
 "no-system-prompt": [
 "compress attempt=1",
@@ -10812,7 +10812,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=f088f948cf86636445df002359b14a603f94a326a23809cce596e5a87b798f06"
+"attrs count=153 sha256=d67daba9f6263f659c45b7b767f6f74664b3a97ce89ff5fa6e50898787ce39a5"
 ],
 "objective-anchor": [
 "compress attempt=1",
@@ -10915,7 +10915,7 @@
 "attr _pending_emission_candidates=[]",
 "attr _store=sha12/len=25ee3a20c4e0/15841",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=60886ceb48ae4ae66ce6b450a2aa6b791433d78df106a6a9dff0a11e4320270a"
+"attrs count=153 sha256=de144d121acabf274330546d63dd3ca87e438072c88a60c2b45861f7a426773d"
 ],
 "objective-cap-too-small": [
 "compress attempt=1",
@@ -10984,7 +10984,7 @@
 "sql #7 sha12/len=52614d71143e/151",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=470fc17d7274/349",
+"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=8df3634ae80e/1483",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql shape=14 conn=_dag INSERT INTO summary_nodes (session_id, depth, summary, token_count, source_token_count, source_ids, source_type, created_at, earliest_at, latest_at, expand_hint, event_earliest_at, event_latest_at, event_span_state) VALUES (?, ?,?, ?, ?,?,?, ?, ?, ?,?, ?, ?,?)",
@@ -11044,7 +11044,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=154 sha256=8dfed9edc8c5e793e8dc84ac0fd573e6cceea611e29b4f28544cfc2ad4549a40"
+"attrs count=154 sha256=62d272bc8b775430ee868ddd1e7b9e0fe0e0927c1edeaada313020bf43290017"
 ],
 "objective-without-cap": [
 "compress attempt=1",
@@ -11147,7 +11147,7 @@
 "attr _pending_emission_candidates=[]",
 "attr _store=sha12/len=25ee3a20c4e0/15841",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=bbb7a146b2a150e26a81e7a297130d38d670364f46503a796159b38d3b2236ae"
+"attrs count=153 sha256=adc15e061156d96c970157c906a3858481cf1fd5234662ffce383fd92dbf9089"
 ],
 "persisted-volatile-no-pattern": [
 "compress attempt=1",
@@ -11273,7 +11273,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=a940c8136433092f9ee0522e5acb4611d01f93582e4dd1198f7f35a14d6b02c4"
+"attrs count=153 sha256=e50f15dafb2e8f82a782f189193451823cef9236de132eb778c71411effec709"
 ],
 "post-leaf-condensation-rejected": [
 "compress attempt=1",
@@ -11372,7 +11372,7 @@
 "sql #11 sha12/len=52614d71143e/151",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=f1581316810d/2849",
+"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=155261d00f56/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql shape=19 conn=_dag INSERT INTO summary_nodes (session_id, depth, summary, token_count, source_token_count, source_ids, source_type, created_at, earliest_at, latest_at, expand_hint, event_earliest_at, event_latest_at, event_span_state) VALUES (?, ?,?, ?, ?,?,?, ?, ?, ?,?, ?, ?,?)",
@@ -11383,7 +11383,7 @@
 "sql #21 sha12/len=1bd774943723/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 2 model=trace-model level=1 budget=4000 timeout=115.0 in=4a1e6fec31d3/2849",
+"call 2 model=trace-model level=1 budget=4000 timeout=115.0 in=5e06653692fb/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=62aad6cd6a2f/403 x3",
@@ -11391,7 +11391,7 @@
 "sql #21 sha12/len=6c62fbad5a83/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 3 model=trace-model level=1 budget=4000 timeout=115.0 in=e643d6555740/2849",
+"call 3 model=trace-model level=1 budget=4000 timeout=115.0 in=401058b29fe5/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=2d9a3eb93b77/403 x3",
@@ -11399,7 +11399,7 @@
 "sql #21 sha12/len=c379754fd14b/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 4 model=trace-model level=1 budget=4000 timeout=115.0 in=b4f752a2aeae/2849",
+"call 4 model=trace-model level=1 budget=4000 timeout=115.0 in=1974eb613914/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=7f0eec469b62/403 x3",
@@ -11407,7 +11407,7 @@
 "sql #21 sha12/len=50a74eeea386/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 5 model=trace-model level=1 budget=4000 timeout=115.0 in=86116aaf7071/2849",
+"call 5 model=trace-model level=1 budget=4000 timeout=115.0 in=30b57737c9c5/4010",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=365ff9dbc341/405 x3",
@@ -11415,7 +11415,7 @@
 "sql #21 sha12/len=cb761ba5758c/191",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 6 model=trace-model level=1 budget=4000 timeout=115.0 in=92ffe2aa1d66/2849",
+"call 6 model=trace-model level=1 budget=4000 timeout=115.0 in=dadfcbede0e1/4010",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=b2270c9cb491/405 x3",
@@ -11423,7 +11423,7 @@
 "sql #21 sha12/len=17402ad641c5/191",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 7 model=trace-model level=1 budget=4000 timeout=115.0 in=53427e26dba8/2849",
+"call 7 model=trace-model level=1 budget=4000 timeout=115.0 in=a9684c7fb42b/4010",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=27f9ec4cd8e4/405 x3",
@@ -11436,8 +11436,8 @@
 "sql BEGIN IMMEDIATE",
 "sql #11 sha12/len=e7116424b171/237",
 "sql COMMIT",
-"call 8 model=trace-model level=1 budget=2000 timeout=115.0 in=18e30d12aa7a/627",
-"call 9 model=trace-model level=2 budget=1000 timeout=115.0 in=5205111c73f6/592",
+"call 8 model=trace-model level=1 budget=2000 timeout=115.0 in=7775b789c5c5/1327",
+"call 9 model=trace-model level=2 budget=1000 timeout=115.0 in=97ed6bb3c903/723",
 "log hermes_lcm.escalation WARNING \"LCM summary route circuit opened for %s after %d failure(s); cooldown=%ss\"",
 "log hermes_lcm.escalation DEBUG \"L3 deterministic truncation (%d tokens)\"",
 "log hermes_lcm.compaction WARNING \"LCM compaction stopped: summary result rejected at level 3; %d leaves written, backlog kept\"",
@@ -11489,7 +11489,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=cde6658b18c09feb3d519c02e27dc10e96d4d00ada0e427fb2069fa31a14eb85"
+"attrs count=153 sha256=be2d99dfb9cf90d699873e271fd9d0a34c40623575bc3ecb192861dca2f07931"
 ],
 "post-leaf-publication-conflict": [
 "compress attempt=1",
@@ -11588,7 +11588,7 @@
 "sql #11 sha12/len=52614d71143e/151",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=f1581316810d/2849",
+"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=155261d00f56/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql shape=19 conn=_dag INSERT INTO summary_nodes (session_id, depth, summary, token_count, source_token_count, source_ids, source_type, created_at, earliest_at, latest_at, expand_hint, event_earliest_at, event_latest_at, event_span_state) VALUES (?, ?,?, ?, ?,?,?, ?, ?, ?,?, ?, ?,?)",
@@ -11599,7 +11599,7 @@
 "sql #21 sha12/len=1bd774943723/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 2 model=trace-model level=1 budget=4000 timeout=115.0 in=4a1e6fec31d3/2849",
+"call 2 model=trace-model level=1 budget=4000 timeout=115.0 in=5e06653692fb/4008",
 "sql BEGIN IMMEDIATE",
 "sql shape=22 conn=_legacy_conversation_ids_store UPDATE messages SET conversation_id =?WHERE store_id = ?",
 "sql #22 sha12/len=21c68c2e91f0/75",
@@ -11611,7 +11611,7 @@
 "sql #21 sha12/len=6c62fbad5a83/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 3 model=trace-model level=1 budget=4000 timeout=115.0 in=e643d6555740/2849",
+"call 3 model=trace-model level=1 budget=4000 timeout=115.0 in=401058b29fe5/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=2d9a3eb93b77/403 x3",
@@ -11677,7 +11677,7 @@
 "attr _store_complete_order={}",
 "attr _survival_fit_reason=\"publication_invariant_conflict\"",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=7d3d7e597985f25b17d0a397f52f0491465ae082d74b842020b3c8ddad8dbdf3"
+"attrs count=153 sha256=f9adbef74ab222f306ce87cb9c71b7ee09446ca2bd3053a94a73a9019e95cfe1"
 ],
 "pre-leaf-condensation-rejected": [
 "compress attempt=1",
@@ -11775,8 +11775,8 @@
 "sql BEGIN IMMEDIATE",
 "sql #11 sha12/len=52614d71143e/151",
 "sql COMMIT",
-"call 1 model=trace-model level=1 budget=2000 timeout=85.0 in=bb493f861030/4148",
-"call 2 model=trace-model level=2 budget=1000 timeout=85.0 in=8c44a0abfe08/4113",
+"call 1 model=trace-model level=1 budget=2000 timeout=85.0 in=42aa65987b52/4848",
+"call 2 model=trace-model level=2 budget=1000 timeout=85.0 in=e4a0b5e4958e/4244",
 "log hermes_lcm.escalation WARNING \"LCM summary route circuit opened for %s after %d failure(s); cooldown=%ss\"",
 "log hermes_lcm.escalation DEBUG \"L3 deterministic truncation (%d tokens)\"",
 "log hermes_lcm.compaction WARNING \"LCM compaction stopped: summary route unavailable (circuit open, %ds left); %d leaves written, backlog kept\"",
@@ -11837,7 +11837,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr _sweep_budget_hold_until=1300.0",
-"attrs count=153 sha256=9b31c18abb822bfa995ba52427c7d0b9f7274b6ab3a74d41466f421b449322fb"
+"attrs count=153 sha256=276014245aaa68a35fca55246de2837d872a28193dc79160e05a60dd69c912cf"
 ],
 "pre-leaf-frontier-read-error": [
 "compress attempt=1",
@@ -11935,7 +11935,7 @@
 "sql BEGIN IMMEDIATE",
 "sql #11 sha12/len=52614d71143e/151",
 "sql COMMIT",
-"call 1 model=trace-model level=1 budget=2000 timeout=85.0 in=bb493f861030/4148",
+"call 1 model=trace-model level=1 budget=2000 timeout=85.0 in=42aa65987b52/4848",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql shape=19 conn=_dag INSERT INTO summary_nodes (session_id, depth, summary, token_count, source_token_count, source_ids, source_type, created_at, earliest_at, latest_at, expand_hint, event_earliest_at, event_latest_at, event_span_state) VALUES (?, ?,?, ?, ?,?,?, ?, ?, ?,?, NULL, NULL, NULL)",
@@ -11988,7 +11988,7 @@
 "attr _pending_emission_candidates=sha12/len=fc146730afef/464",
 "attr _store=sha12/len=f8618c558404/25548",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=782a476d68f999081b9c94aec69f278bc5c1acdd6ee27430f351983fd1b0d479"
+"attrs count=153 sha256=f33c4b98e006a6c814270be8c6f46650e1225027fc4f039a7e075271df520f51"
 ],
 "pre-leaf-publication-locked": [
 "compress attempt=1",
@@ -12086,7 +12086,7 @@
 "sql BEGIN IMMEDIATE",
 "sql #11 sha12/len=52614d71143e/151",
 "sql COMMIT",
-"call 1 model=trace-model level=1 budget=2000 timeout=85.0 in=bb493f861030/4148",
+"call 1 model=trace-model level=1 budget=2000 timeout=85.0 in=42aa65987b52/4848",
 "sql shape=19 conn=_dag CREATE TEMP TRIGGER lock_summary BEFORE INSERT ON summary_nodes BEGIN SELECT RAISE(ABORT,?); END",
 "sql #19 sha12/len=88b7d3f53176/115",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
@@ -12140,11 +12140,11 @@
 "attr _store=sha12/len=f8618c558404/25548",
 "attr _survival_fit_reason=\"sqlite_publication_locked\"",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=d0dcc06ac94db6d4ee75c5d7def40a6c61cc826a64d4b656a31911db3093e75e"
+"attrs count=153 sha256=6740dc3ded3ccaac813443cb1d770bb39853f9bed4db31731d22d2264b5af06b"
 ],
 "prepared-leaf-promotion": [
 "compress attempt=1",
-"leaf_prep before sha12/len=00ec9abaed29/2695",
+"leaf_prep before sha12/len=cbd1f3287ed9/3461",
 "log hermes_lcm.engine DEBUG \"Ingest: session=%s cursor=%d incoming=%d\"",
 "log hermes_lcm.engine DEBUG \"LCM attribution phase=ingest lock_hold_ms=%.3f rows_written=%d bytes_written=%d busy_snapshot_retry=%s\"",
 "sql BEGIN IMMEDIATE",
@@ -12185,7 +12185,7 @@
 "sql #4 sha12/len=17402ad641c5/191",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=53427e26dba8/2849",
+"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=a9684c7fb42b/4010",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #2 sha12/len=8061acfdac1e/405 x3",
@@ -12244,11 +12244,11 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=b80819c74ef267c4e9dafbe92dbe065a59029ea495d7bab0bb9ff6708cfa3e9f"
+"attrs count=153 sha256=eb964772d7e9f142c5b5433a89d7c617754fe70480ae3eed82670d297bbf77bb"
 ],
 "prepared-leaf-route-rejected": [
 "compress attempt=1",
-"leaf_prep before sha12/len=00ec9abaed29/2695",
+"leaf_prep before sha12/len=cbd1f3287ed9/3461",
 "log hermes_lcm.engine DEBUG \"Ingest: session=%s cursor=%d incoming=%d\"",
 "log hermes_lcm.engine DEBUG \"LCM attribution phase=ingest lock_hold_ms=%.3f rows_written=%d bytes_written=%d busy_snapshot_retry=%s\"",
 "sql BEGIN IMMEDIATE",
@@ -12326,7 +12326,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=f0305b571d832a0aafcfd4ec61d970f46e97e91d265893673f58a169621904c5"
+"attrs count=153 sha256=e188b3aeed34b9e0ad6e2babf9fd76246bb61a77b7eb8e43e84b02592e481aad"
 ],
 "provider-aborted": [
 "compress attempt=1",
@@ -12474,7 +12474,7 @@
 "attr _store_complete_hole=null",
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=bf529db342381f0c0e5dcaef629708b450d4e3f28131da90ab5eae6206a725c8"
+"attrs count=153 sha256=824e29f1507d45a4032d6b2ea2cac5af58106bae21a63284c7fa0416a7352dc4"
 ],
 "publish-advance-deferred-short": [
 "compress attempt=1",
@@ -12488,7 +12488,7 @@
 "sql shape=2 conn=_lifecycle UPDATE lcm_lifecycle_state SET last_maintenance_attempt_at = ?, updated_at = ? WHERE conversation_id =?",
 "sql #2 sha12/len=d862403c20a6/144",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=be84f5ef365b/9242",
+"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=61ae3701b757/10526",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql shape=3 conn=_dag INSERT INTO summary_nodes (session_id, depth, summary, token_count, source_token_count, source_ids, source_type, created_at, earliest_at, latest_at, expand_hint, event_earliest_at, event_latest_at, event_span_state) VALUES (?, ?,?, ?, ?,?,?, ?, ?, ?,?, ?, ?,?)",
@@ -12499,7 +12499,7 @@
 "sql #5 sha12/len=5aa2bc41273a/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 2 model=trace-model level=1 budget=4000 timeout=115.0 in=c960154a7e3d/9246",
+"call 2 model=trace-model level=1 budget=4000 timeout=115.0 in=580852e8234f/10536",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #3 sha12/len=dda0bb0f8eeb/425 x3",
@@ -12559,7 +12559,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=ddc879a5f1b5ba731edd6a012a1896130ad10eb50db07452e517d5a17ebbe1b6"
+"attrs count=153 sha256=1c73fdfaa27042ee0271748127f2dbf228f519c02c4f5f5d7c891c6456992821"
 ],
 "publish-advance-dynamic-empty": [
 "compress attempt=1",
@@ -12706,7 +12706,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=bd17aff23c1704e0ba902ee535e4bf3166e5bbbf8a40e6d9a7cfb739afe5fef1"
+"attrs count=153 sha256=43b226ec6c660f5ff085a31f0791cf4a31f4907ef2b3bce86af32607f16c813e"
 ],
 "publish-advance-hidden-drain": [
 "compress attempt=1",
@@ -12732,7 +12732,7 @@
 "log hermes_lcm.engine INFO \"LCM fresh tail blocked under pressure (observation %d/%d): observed=%d >= threshold=%d with only %d eligible raw tokens outside a %d-message/%d-token tail; yielding once pressure is sustained\"",
 "log hermes_lcm.store_complete INFO \"LCM store-complete leaf: frontier=%d last=%d rows=%d host_rows=%d/%d hidden=%d excluded=%d copies=%d cut=%s\"",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=f1581316810d/2849",
+"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=155261d00f56/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql shape=7 conn=_dag INSERT INTO summary_nodes (session_id, depth, summary, token_count, source_token_count, source_ids, source_type, created_at, earliest_at, latest_at, expand_hint, event_earliest_at, event_latest_at, event_span_state) VALUES (?, ?,?, ?, ?,?,?, ?, ?, ?,?, ?, ?,?)",
@@ -12755,7 +12755,7 @@
 "log hermes_lcm.engine INFO \"LCM fresh tail blocked under pressure (observation %d/%d): observed=%d >= threshold=%d with only %d eligible raw tokens outside a %d-message/%d-token tail; yielding once pressure is sustained\"",
 "log hermes_lcm.store_complete INFO \"LCM store-complete leaf: frontier=%d last=%d rows=%d host_rows=%d/%d hidden=%d excluded=%d copies=%d cut=%s\"",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 3 model=trace-model level=1 budget=4000 timeout=115.0 in=bb490090cff6/5407",
+"call 3 model=trace-model level=1 budget=4000 timeout=115.0 in=8a0dea7cfcaa/6620",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #7 sha12/len=6fca17efbefb/411 x3",
@@ -12808,7 +12808,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=17579f398b47b3baae71fc2dd58f48e0fed59d891cf1de5e5b193d4236178cd9"
+"attrs count=153 sha256=15acb6d4f3275ba694909ec48fd8bb0a288c552154a3b953d43e85cbf2aa5211"
 ],
 "publish-advance-nonlock": [
 "compress attempt=1",
@@ -12966,11 +12966,11 @@
 "attr _store_complete_hole=null",
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=bcbd5bf0ceb3c2823b071347c3b16e46768dbf73cb4a1ee560e79200588d5f16"
+"attrs count=153 sha256=6e4294c85f02147e98fe86f580fe10e5b3e0fd360579ba706dfe3ed208931f1a"
 ],
 "publish-advance-promote-continue": [
 "compress attempt=1",
-"leaf_prep before sha12/len=00ec9abaed29/2695",
+"leaf_prep before sha12/len=cbd1f3287ed9/3461",
 "log hermes_lcm.engine DEBUG \"Ingest: session=%s cursor=%d incoming=%d\"",
 "log hermes_lcm.engine DEBUG \"LCM attribution phase=ingest lock_hold_ms=%.3f rows_written=%d bytes_written=%d busy_snapshot_retry=%s\"",
 "sql BEGIN IMMEDIATE",
@@ -13011,7 +13011,7 @@
 "sql #4 sha12/len=17402ad641c5/191",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=53427e26dba8/2849",
+"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=a9684c7fb42b/4010",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #2 sha12/len=8061acfdac1e/405 x3",
@@ -13025,7 +13025,7 @@
 "sql BEGIN IMMEDIATE",
 "sql #1 sha12/len=ec63b9b6c33c/237",
 "sql COMMIT",
-"call 2 model=trace-model level=1 budget=2000 timeout=115.0 in=18e30d12aa7a/627",
+"call 2 model=trace-model level=1 budget=2000 timeout=115.0 in=7775b789c5c5/1327",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #2 sha12/len=cba00898255b/405 x3",
@@ -13080,11 +13080,11 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=035d2b61e4184a91a02e6863378f0860eee689998692075f467859ef439076ff"
+"attrs count=153 sha256=37f59a635c083e93cdf93daea09ff2242389a6f724baf16ab88a168725af2716"
 ],
 "publish-advance-promote-low": [
 "compress attempt=1",
-"leaf_prep before sha12/len=f0f820f488d4/934",
+"leaf_prep before sha12/len=bf01c71bbc3c/1188",
 "log hermes_lcm.engine DEBUG \"Ingest: session=%s cursor=%d incoming=%d\"",
 "log hermes_lcm.engine DEBUG \"LCM attribution phase=ingest lock_hold_ms=%.3f rows_written=%d bytes_written=%d busy_snapshot_retry=%s\"",
 "sql BEGIN IMMEDIATE",
@@ -13114,7 +13114,7 @@
 "return sha12/len=4be54ff90880/18983",
 "publication probes {\"finish\":{\"estimated_active_tokens\":129373,\"leaf_passes\":1,\"max_leaf_passes\":2,\"prep_low_water\":130000.0,\"sweep_stop_reason\":\"prepared_leaves_promoted\"},\"insert\":1,\"order\":[\"revalidate\",\"stage\"],\"promoted\":1,\"publish\":1,\"rejected\":[],\"revalidate\":1,\"stage\":1,\"summaries\":0}",
 "publication pass limits [[0,1,0]]",
-"leaf_prep after sha12/len=bfe309c4f156/507",
+"leaf_prep after sha12/len=d695844f38c2/634",
 "sql BEGIN IMMEDIATE",
 "sql #1 sha12/len=310b1fa03bf1/305",
 "sql COMMIT",
@@ -13163,11 +13163,11 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=81580a0712303a911b333c6934b55b5e8bae18111b6be87e6ace476d0406337d"
+"attrs count=153 sha256=3e2ed91288d017a231477e5338b095d88579296fefbc905938aa43ed0ed2dd12"
 ],
 "publish-advance-publish-binding": [
 "compress attempt=1",
-"leaf_prep before sha12/len=00ec9abaed29/2695",
+"leaf_prep before sha12/len=cbd1f3287ed9/3461",
 "log hermes_lcm.engine DEBUG \"Ingest: session=%s cursor=%d incoming=%d\"",
 "log hermes_lcm.engine DEBUG \"LCM attribution phase=ingest lock_hold_ms=%.3f rows_written=%d bytes_written=%d busy_snapshot_retry=%s\"",
 "sql BEGIN IMMEDIATE",
@@ -13232,11 +13232,11 @@
 "attr _store_complete_order={}",
 "attr _survival_fit_reason=\"lifecycle_binding_changed\"",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=beef0455f1bfd9298ace331bb02bf19f979aef5fbe4164cb9d65f731a0fba938"
+"attrs count=153 sha256=df48fd5e3a59564fc5b74da53aa3cdbc54d5db7b7462aaf411a39fcba235f4e0"
 ],
 "publish-advance-publish-coverage": [
 "compress attempt=1",
-"leaf_prep before sha12/len=00ec9abaed29/2695",
+"leaf_prep before sha12/len=cbd1f3287ed9/3461",
 "log hermes_lcm.engine DEBUG \"Ingest: session=%s cursor=%d incoming=%d\"",
 "log hermes_lcm.engine DEBUG \"LCM attribution phase=ingest lock_hold_ms=%.3f rows_written=%d bytes_written=%d busy_snapshot_retry=%s\"",
 "sql BEGIN IMMEDIATE",
@@ -13320,11 +13320,11 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=cbf979e48118bd42842bc75d5f4f7b1c96be638222fae66311ab63ac4ce530cf"
+"attrs count=153 sha256=915b57857013e4bce957947990b36ab9e9b61ae93c5a000bed4c15902d51b225"
 ],
 "publish-advance-publish-fence": [
 "compress attempt=1",
-"leaf_prep before sha12/len=00ec9abaed29/2695",
+"leaf_prep before sha12/len=cbd1f3287ed9/3461",
 "log hermes_lcm.engine DEBUG \"Ingest: session=%s cursor=%d incoming=%d\"",
 "log hermes_lcm.engine DEBUG \"LCM attribution phase=ingest lock_hold_ms=%.3f rows_written=%d bytes_written=%d busy_snapshot_retry=%s\"",
 "sql BEGIN IMMEDIATE",
@@ -13389,11 +13389,11 @@
 "attr _store_complete_order={}",
 "attr _survival_fit_reason=\"publication_invariant_conflict\"",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=35b987cbdc4ce979e5463099e96c7ca949576d300fe48255656aa39c87b2067d"
+"attrs count=153 sha256=6c1678d032a8f6605feebcd9ed973eb57035ef8cf4564b253abb32a4d3ba949a"
 ],
 "publish-advance-publish-frontier": [
 "compress attempt=1",
-"leaf_prep before sha12/len=00ec9abaed29/2695",
+"leaf_prep before sha12/len=cbd1f3287ed9/3461",
 "log hermes_lcm.engine DEBUG \"Ingest: session=%s cursor=%d incoming=%d\"",
 "log hermes_lcm.engine DEBUG \"LCM attribution phase=ingest lock_hold_ms=%.3f rows_written=%d bytes_written=%d busy_snapshot_retry=%s\"",
 "sql BEGIN IMMEDIATE",
@@ -13458,11 +13458,11 @@
 "attr _store_complete_order={}",
 "attr _survival_fit_reason=\"publication_invariant_conflict\"",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=35b987cbdc4ce979e5463099e96c7ca949576d300fe48255656aa39c87b2067d"
+"attrs count=153 sha256=6c1678d032a8f6605feebcd9ed973eb57035ef8cf4564b253abb32a4d3ba949a"
 ],
 "publish-advance-publish-retry": [
 "compress attempt=1",
-"leaf_prep before sha12/len=00ec9abaed29/2695",
+"leaf_prep before sha12/len=cbd1f3287ed9/3461",
 "log hermes_lcm.engine DEBUG \"Ingest: session=%s cursor=%d incoming=%d\"",
 "log hermes_lcm.engine DEBUG \"LCM attribution phase=ingest lock_hold_ms=%.3f rows_written=%d bytes_written=%d busy_snapshot_retry=%s\"",
 "sql BEGIN IMMEDIATE",
@@ -13510,7 +13510,7 @@
 "sql #5 sha12/len=17402ad641c5/191",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=53427e26dba8/2849",
+"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=a9684c7fb42b/4010",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #3 sha12/len=8061acfdac1e/405 x3",
@@ -13524,7 +13524,7 @@
 "sql BEGIN IMMEDIATE",
 "sql #1 sha12/len=ec63b9b6c33c/237",
 "sql COMMIT",
-"call 2 model=trace-model level=1 budget=2000 timeout=115.0 in=18e30d12aa7a/627",
+"call 2 model=trace-model level=1 budget=2000 timeout=115.0 in=7775b789c5c5/1327",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #3 sha12/len=cba00898255b/405 x3",
@@ -13579,11 +13579,11 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=035d2b61e4184a91a02e6863378f0860eee689998692075f467859ef439076ff"
+"attrs count=153 sha256=37f59a635c083e93cdf93daea09ff2242389a6f724baf16ab88a168725af2716"
 ],
 "publish-advance-publish-route": [
 "compress attempt=1",
-"leaf_prep before sha12/len=00ec9abaed29/2695",
+"leaf_prep before sha12/len=cbd1f3287ed9/3461",
 "log hermes_lcm.engine DEBUG \"Ingest: session=%s cursor=%d incoming=%d\"",
 "log hermes_lcm.engine DEBUG \"LCM attribution phase=ingest lock_hold_ms=%.3f rows_written=%d bytes_written=%d busy_snapshot_retry=%s\"",
 "sql BEGIN IMMEDIATE",
@@ -13646,7 +13646,7 @@
 "attr _compress_host_rows_consumed=4",
 "attr _compress_occurrences=null",
 "attr _compress_run=sha12/len=a24b4be2c166/300",
-"attr _config=sha12/len=00017160308b/675",
+"attr _config=sha12/len=3ca398afa996/793",
 "attr _dag=sha12/len=e9089ed1d2e5/344",
 "attr _foreground_budget=sha12/len=d869c2b4e5d7/444",
 "attr _ingest_cursor=14",
@@ -13668,7 +13668,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=f0305b571d832a0aafcfd4ec61d970f46e97e91d265893673f58a169621904c5"
+"attrs count=153 sha256=e188b3aeed34b9e0ad6e2babf9fd76246bb61a77b7eb8e43e84b02592e481aad"
 ],
 "replayed-summary-scaffold": [
 "compress attempt=1",
@@ -13883,7 +13883,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=2",
-"attrs count=153 sha256=1a9fa1cc1dfd8698015483ff7fc27bede3235ef2db8bc11ba853f983abb8e5d3"
+"attrs count=153 sha256=ab36cd042a9fcf1a7925c24116ca7bf4f9a4822f33c3b9c3d18d6f6379fc73da"
 ],
 "resume-after-interruption": [
 "compress attempt=1",
@@ -13982,7 +13982,7 @@
 "sql #11 sha12/len=52614d71143e/151",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=f1581316810d/2849",
+"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=155261d00f56/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql shape=19 conn=_dag INSERT INTO summary_nodes (session_id, depth, summary, token_count, source_token_count, source_ids, source_type, created_at, earliest_at, latest_at, expand_hint, event_earliest_at, event_latest_at, event_span_state) VALUES (?, ?,?, ?, ?,?,?, ?, ?, ?,?, ?, ?,?)",
@@ -13993,7 +13993,7 @@
 "sql #21 sha12/len=1bd774943723/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 2 model=trace-model level=1 budget=4000 timeout=115.0 in=4a1e6fec31d3/2849",
+"call 2 model=trace-model level=1 budget=4000 timeout=115.0 in=5e06653692fb/4008",
 "raise HostInterrupted message=\"\"",
 "leaf_prep after {\"chain\":[],\"counters\":{}}",
 "sql BEGIN IMMEDIATE",
@@ -14026,7 +14026,7 @@
 "log hermes_lcm.engine DEBUG \"Ingest: session=%s cursor=%d incoming=%d\"",
 "log hermes_lcm.engine DEBUG \"LCM attribution phase=ingest lock_hold_ms=%.3f rows_written=%d bytes_written=%d busy_snapshot_retry=%s\"",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 3 model=trace-model level=1 budget=4000 timeout=115.0 in=4a1e6fec31d3/2849",
+"call 3 model=trace-model level=1 budget=4000 timeout=115.0 in=5e06653692fb/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=e456d1489064/403 x3",
@@ -14034,7 +14034,7 @@
 "sql #21 sha12/len=6c62fbad5a83/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 4 model=trace-model level=1 budget=4000 timeout=115.0 in=e643d6555740/2849",
+"call 4 model=trace-model level=1 budget=4000 timeout=115.0 in=401058b29fe5/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=e238a92df48c/403 x3",
@@ -14042,7 +14042,7 @@
 "sql #21 sha12/len=c379754fd14b/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 5 model=trace-model level=1 budget=4000 timeout=115.0 in=b4f752a2aeae/2849",
+"call 5 model=trace-model level=1 budget=4000 timeout=115.0 in=1974eb613914/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=9c417a6982ed/403 x3",
@@ -14050,7 +14050,7 @@
 "sql #21 sha12/len=50a74eeea386/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 6 model=trace-model level=1 budget=4000 timeout=115.0 in=86116aaf7071/2849",
+"call 6 model=trace-model level=1 budget=4000 timeout=115.0 in=30b57737c9c5/4010",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=3786fc69e9f5/405 x3",
@@ -14058,7 +14058,7 @@
 "sql #21 sha12/len=cb761ba5758c/191",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 7 model=trace-model level=1 budget=4000 timeout=115.0 in=92ffe2aa1d66/2849",
+"call 7 model=trace-model level=1 budget=4000 timeout=115.0 in=dadfcbede0e1/4010",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=c3dbb8201cea/405 x3",
@@ -14066,7 +14066,7 @@
 "sql #21 sha12/len=17402ad641c5/191",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 8 model=trace-model level=1 budget=4000 timeout=115.0 in=53427e26dba8/2849",
+"call 8 model=trace-model level=1 budget=4000 timeout=115.0 in=a9684c7fb42b/4010",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=40a2a708f124/405 x3",
@@ -14124,7 +14124,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=7b7318c2094b1832478abae2e66b2ea379de1954a5906bc9e419d3775d2937c9"
+"attrs count=153 sha256=cc8365eaa41aef45743b0b11287e88caed1fcd89415ef2771507899b002b7cd1"
 ],
 "resume-commit-wide-tail": [
 "compress attempt=1",
@@ -14171,7 +14171,7 @@
 "attr _no_progress_proof_fingerprint=null",
 "attr _pending_emission_candidates=sha12/len=5e3b75194375/2995",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=f278d91f9717b41be7b19a0386069a7ea3e17fc90804a8e78eb50c66afba9cfe"
+"attrs count=153 sha256=908545ea4fa970c4c862febdf428c71de3147af83da1ebf50e6dfb3a981a5576"
 ],
 "resume-unadopted-commit": [
 "compress attempt=1",
@@ -14402,7 +14402,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=2",
-"attrs count=153 sha256=4d45d835920a43e2d47d465d2009ff8748c9580a0c621482306756ca34011a54"
+"attrs count=153 sha256=a44a04a3575cc6d91f0dd6289b2005f3199d8e2a521ad649dbe887a78675a7b6"
 ],
 "retained-tail-occurrence": [
 "compress attempt=1",
@@ -14495,7 +14495,7 @@
 "attr _store_complete_hole=null",
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=f837a9c0cf862f52b5f8d96a6ff534c0987b55f9fd31d0bdc914b83a44df656f"
+"attrs count=153 sha256=6d7973b3f31da938866ce5b8c84b86dab9147f3eb263f553143b60bf8cc1196e"
 ],
 "retained-tail-occurrence-escape": [
 "compress attempt=1",
@@ -14650,7 +14650,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=2",
-"attrs count=153 sha256=dc761a600073b388be040f45c774508f0661cb5dbf785abe5a99d6c8fae03f30"
+"attrs count=153 sha256=04a6ead70fc5645a8671310d509c79e0a4777474636b5bff9a1454c63fe591e4"
 ],
 "route-unavailable": [
 "compress attempt=1",
@@ -14800,7 +14800,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr _sweep_budget_hold_until=1300.0",
-"attrs count=153 sha256=ef08fc03c50ffe266211010b95819ba8d207b9467fb2d9a1cee9864f3665d13a"
+"attrs count=153 sha256=a91b8233cf716bc3b1f77cb0aabe37c286db838e1f7351a955effa99ec047e31"
 ],
 "route-unavailable-adopt-commit": [
 "compress attempt=1",
@@ -15028,7 +15028,7 @@
 "attr _survival_pass_observed=true",
 "attr _sweep_budget_hold_until=1300.0",
 "attr compression_count=1",
-"attrs count=153 sha256=7f4ef61333c9b0ac67db96b79503d87ede8262021534737c6a3a637bc1c40a72"
+"attrs count=153 sha256=756e5bcc23471ed27009602279f03e32813be59d386000c40924a79c53ffe866"
 ],
 "route-unavailable-full-tail": [
 "compress attempt=1",
@@ -15127,7 +15127,7 @@
 "attr _store=sha12/len=ea1402633a11/3476",
 "attr _survival_pass_observed=true",
 "attr _sweep_budget_hold_until=1300.0",
-"attrs count=153 sha256=bf47369b6a4606fe8d32cde47da6c89560498146c248cddd9598678575839ddd"
+"attrs count=153 sha256=400472b930a1e53a460d7baa5dfc72a2bb5039754d911c19d4291b572a3dda37"
 ],
 "selection-deferred-critical-False": [
 "compress attempt=1",
@@ -15228,7 +15228,7 @@
 "sql shape=19 conn=_lifecycle UPDATE lcm_lifecycle_state SET last_maintenance_attempt_at = ?, updated_at = ? WHERE conversation_id =?",
 "sql #19 sha12/len=d862403c20a6/144",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=fd40644bedde/18197",
+"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=f2dfb7ddce42/19662",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql shape=20 conn=_dag INSERT INTO summary_nodes (session_id, depth, summary, token_count, source_token_count, source_ids, source_type, created_at, earliest_at, latest_at, expand_hint, event_earliest_at, event_latest_at, event_span_state) VALUES (?, ?,?, ?, ?,?,?, ?, ?, ?,?, ?, ?,?)",
@@ -15293,7 +15293,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=f677d08794fba28983465e427eee24f186372fa825480357b5fbb249359f5f26"
+"attrs count=153 sha256=14f165d44d1823fd5cf81de1dba364a54e506138b501e2907211718794057ec2"
 ],
 "selection-deferred-critical-True": [
 "compress attempt=1",
@@ -15394,7 +15394,7 @@
 "sql shape=19 conn=_lifecycle UPDATE lcm_lifecycle_state SET last_maintenance_attempt_at = ?, updated_at = ? WHERE conversation_id =?",
 "sql #19 sha12/len=d862403c20a6/144",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=fd40644bedde/18197",
+"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=f2dfb7ddce42/19662",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql shape=20 conn=_dag INSERT INTO summary_nodes (session_id, depth, summary, token_count, source_token_count, source_ids, source_type, created_at, earliest_at, latest_at, expand_hint, event_earliest_at, event_latest_at, event_span_state) VALUES (?, ?,?, ?, ?,?,?, ?, ?, ?,?, ?, ?,?)",
@@ -15459,7 +15459,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=366f8a86d1450a301a96e08bb023da45a483d300d9f4d38b6addd3c40bc3fe96"
+"attrs count=153 sha256=e4c60ab2afa6b487c85f7c8e68236abf50144e490b1c42fd68e7bf2211e549cf"
 ],
 "selection-empty-filtered": [
 "compress attempt=1",
@@ -15526,7 +15526,7 @@
 "attr _no_progress_public_rows=sha12/len=d6453683c669/1491",
 "attr _pending_emission_candidates=[]",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=913a49153e3154b9cac2cd20b0af1a11fe0fed93a2b12bcc8c6dbbfeba18c540"
+"attrs count=153 sha256=3dedc54f82a05035893956f2e3c5cac0c580650673cc902f780cbcde89b54ac1"
 ],
 "selection-objective-sweep": [
 "compress attempt=1",
@@ -15632,11 +15632,11 @@
 "attr _pending_emission_candidates=[]",
 "attr _store=sha12/len=25ee3a20c4e0/15841",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=2f0b441506086fc6e7480d618dad6ecff78cb9c1de1353f4a568455349c683dd"
+"attrs count=153 sha256=26dd347843e04e835e306cc756b39769bd1ced73e0b0c77d01ddaa145535003e"
 ],
 "selection-prepared-hidden": [
 "compress attempt=1",
-"leaf_prep before sha12/len=00ec9abaed29/2695",
+"leaf_prep before sha12/len=cbd1f3287ed9/3461",
 "log hermes_lcm.engine DEBUG \"Ingest: session=%s cursor=%d incoming=%d\"",
 "sql BEGIN IMMEDIATE",
 "sql shape=1 conn=_host_rewrite_store UPDATE ledger_meta SET value=CAST(value AS INTEGER)+? WHERE key=?",
@@ -15678,7 +15678,7 @@
 "sql COMMIT",
 "selection probes {\"chunks\":1,\"match\":0,\"matched\":0,\"matched_input\":0,\"refused\":0,\"rerun\":0,\"selected\":1,\"split_input\":0} rejections=[]",
 "return sha12/len=0787588d6d06/2758",
-"leaf_prep after sha12/len=00ec9abaed29/2695",
+"leaf_prep after sha12/len=cbd1f3287ed9/3461",
 "assemble",
 "message user e2d650caf507/226",
 "message user a036540eca3b/1267",
@@ -15712,11 +15712,11 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=72dfe27d1a4c771719a61845bfeb180f119c9331870ea353b9e976478a4af0a6"
+"attrs count=153 sha256=40e03acabdc4a31ff15f962eac41f7f55f707c282f0b89d064c2e062d0b57594"
 ],
 "selection-prepared-input-price-change": [
 "compress attempt=1",
-"leaf_prep before sha12/len=187316c4a2bd/514",
+"leaf_prep before sha12/len=22eba80deb3a/827",
 "log hermes_lcm.engine DEBUG \"Ingest: session=%s cursor=%d incoming=%d\"",
 "log hermes_lcm.engine DEBUG \"LCM attribution phase=ingest lock_hold_ms=%.3f rows_written=%d bytes_written=%d busy_snapshot_retry=%s\"",
 "sql BEGIN IMMEDIATE",
@@ -15733,7 +15733,7 @@
 "sql #4 sha12/len=cb761ba5758c/191",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=85aed1cdcc81/2897",
+"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=920f6a11c85e/4058",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #2 sha12/len=13107e112351/406 x3",
@@ -15793,11 +15793,11 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=2d3e264fbdf60882ecda66a95dc979b3442973114f5959c3ba833bb77239fa44"
+"attrs count=153 sha256=5ab3242e226df55e883e66813a3bf7ac7faf3ecf81947cd9d2c37cbff83649a5"
 ],
 "selection-prepared-match": [
 "compress attempt=1",
-"leaf_prep before sha12/len=00ec9abaed29/2695",
+"leaf_prep before sha12/len=cbd1f3287ed9/3461",
 "log hermes_lcm.engine DEBUG \"Ingest: session=%s cursor=%d incoming=%d\"",
 "log hermes_lcm.engine DEBUG \"LCM attribution phase=ingest lock_hold_ms=%.3f rows_written=%d bytes_written=%d busy_snapshot_retry=%s\"",
 "sql BEGIN IMMEDIATE",
@@ -15838,7 +15838,7 @@
 "sql #4 sha12/len=17402ad641c5/191",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=53427e26dba8/2849",
+"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=a9684c7fb42b/4010",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #2 sha12/len=8061acfdac1e/405 x3",
@@ -15852,7 +15852,7 @@
 "sql BEGIN IMMEDIATE",
 "sql #1 sha12/len=ec63b9b6c33c/237",
 "sql COMMIT",
-"call 2 model=trace-model level=1 budget=2000 timeout=115.0 in=18e30d12aa7a/627",
+"call 2 model=trace-model level=1 budget=2000 timeout=115.0 in=7775b789c5c5/1327",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #2 sha12/len=cba00898255b/405 x3",
@@ -15906,11 +15906,11 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=035d2b61e4184a91a02e6863378f0860eee689998692075f467859ef439076ff"
+"attrs count=153 sha256=37f59a635c083e93cdf93daea09ff2242389a6f724baf16ab88a168725af2716"
 ],
 "selection-prepared-no-call": [
 "compress attempt=1",
-"leaf_prep before sha12/len=00ec9abaed29/2695",
+"leaf_prep before sha12/len=cbd1f3287ed9/3461",
 "log hermes_lcm.engine DEBUG \"Ingest: session=%s cursor=%d incoming=%d\"",
 "log hermes_lcm.engine DEBUG \"LCM attribution phase=ingest lock_hold_ms=%.3f rows_written=%d bytes_written=%d busy_snapshot_retry=%s\"",
 "sql BEGIN IMMEDIATE",
@@ -15921,7 +15921,7 @@
 "log hermes_lcm.compaction INFO \"LCM compression no-op: %s%s\"",
 "selection probes {\"chunks\":1,\"match\":0,\"matched\":0,\"matched_input\":0,\"refused\":0,\"rerun\":0,\"selected\":1,\"split_input\":0} rejections=[]",
 "return sha12/len=dd9925fdd7f3/20961",
-"leaf_prep after sha12/len=00ec9abaed29/2695",
+"leaf_prep after sha12/len=cbd1f3287ed9/3461",
 "sql BEGIN IMMEDIATE",
 "sql #1 sha12/len=4702b2b116a4/157",
 "sql COMMIT",
@@ -15967,11 +15967,11 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr _sweep_budget_hold_until=1300.0",
-"attrs count=153 sha256=d09290d83ebf18779816f398dba7f24dfedf1e9ff9839787d163f9da305e44e7"
+"attrs count=153 sha256=aed04fa8feaee2c498f13d8fb2dc779e784845d910c5e2cd59ab4ed17498dbdf"
 ],
 "selection-prepared-overflow": [
 "compress attempt=1",
-"leaf_prep before sha12/len=00ec9abaed29/2695",
+"leaf_prep before sha12/len=cbd1f3287ed9/3461",
 "log hermes_lcm.engine DEBUG \"Ingest: session=%s cursor=%d incoming=%d\"",
 "log hermes_lcm.engine DEBUG \"LCM attribution phase=ingest lock_hold_ms=%.3f rows_written=%d bytes_written=%d busy_snapshot_retry=%s\"",
 "sql BEGIN IMMEDIATE",
@@ -16002,7 +16002,7 @@
 "sql COMMIT",
 "selection probes {\"chunks\":1,\"match\":0,\"matched\":0,\"matched_input\":0,\"refused\":0,\"rerun\":0,\"selected\":1,\"split_input\":0} rejections=[]",
 "return sha12/len=e438b7897e34/3305",
-"leaf_prep after sha12/len=00ec9abaed29/2695",
+"leaf_prep after sha12/len=cbd1f3287ed9/3461",
 "sql BEGIN IMMEDIATE",
 "sql #1 sha12/len=26606bf1db22/305",
 "sql COMMIT",
@@ -16039,11 +16039,11 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=9672febd74b9b1c26723808954f13fe1565d5070a8586389e4531ca05f732f5d"
+"attrs count=153 sha256=d24baac140578c800444a8c590ee3b7b16d5ab6f6bff2a80054d276999a4f8e5"
 ],
 "selection-prepared-split": [
 "compress attempt=1",
-"leaf_prep before sha12/len=00ec9abaed29/2695",
+"leaf_prep before sha12/len=cbd1f3287ed9/3461",
 "log hermes_lcm.engine DEBUG \"Ingest: session=%s cursor=%d incoming=%d\"",
 "log hermes_lcm.engine DEBUG \"LCM attribution phase=ingest lock_hold_ms=%.3f rows_written=%d bytes_written=%d busy_snapshot_retry=%s\"",
 "sql BEGIN IMMEDIATE",
@@ -16126,7 +16126,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=d0b5d5d9d7a909249f3b676f948b9d87de48b79389e4ac28ac1341c7c176c9b3"
+"attrs count=153 sha256=2ce018c3ed4d0ffff6ea2cb520af6d1eae070ad74ce692661f8456a4d36a278b"
 ],
 "selection-pressure-sweep": [
 "compress attempt=1",
@@ -16226,7 +16226,7 @@
 "sql COMMIT",
 "log hermes_lcm.engine WARNING \"LCM fresh tail yielded under sustained pressure (%d blocked observation(s)): observed=%d >= threshold=%d with only %d eligible raw tokens outside a %d-message/%d-token tail (fresh_tail_count=%d); bounding tail to %d tokens so compaction can progress\"",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=f1581316810d/2849",
+"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=155261d00f56/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql shape=19 conn=_dag INSERT INTO summary_nodes (session_id, depth, summary, token_count, source_token_count, source_ids, source_type, created_at, earliest_at, latest_at, expand_hint, event_earliest_at, event_latest_at, event_span_state) VALUES (?, ?,?, ?, ?,?,?, ?, ?, ?,?, ?, ?,?)",
@@ -16237,7 +16237,7 @@
 "sql #21 sha12/len=1bd774943723/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 2 model=trace-model level=1 budget=4000 timeout=115.0 in=4a1e6fec31d3/2849",
+"call 2 model=trace-model level=1 budget=4000 timeout=115.0 in=5e06653692fb/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=62aad6cd6a2f/403 x3",
@@ -16245,7 +16245,7 @@
 "sql #21 sha12/len=6c62fbad5a83/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 3 model=trace-model level=1 budget=4000 timeout=115.0 in=e643d6555740/2849",
+"call 3 model=trace-model level=1 budget=4000 timeout=115.0 in=401058b29fe5/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=2d9a3eb93b77/403 x3",
@@ -16253,7 +16253,7 @@
 "sql #21 sha12/len=c379754fd14b/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 4 model=trace-model level=1 budget=4000 timeout=115.0 in=b4f752a2aeae/2849",
+"call 4 model=trace-model level=1 budget=4000 timeout=115.0 in=1974eb613914/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=7f0eec469b62/403 x3",
@@ -16261,7 +16261,7 @@
 "sql #21 sha12/len=50a74eeea386/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 5 model=trace-model level=1 budget=4000 timeout=115.0 in=86116aaf7071/2849",
+"call 5 model=trace-model level=1 budget=4000 timeout=115.0 in=30b57737c9c5/4010",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=365ff9dbc341/405 x3",
@@ -16269,7 +16269,7 @@
 "sql #21 sha12/len=cb761ba5758c/191",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 6 model=trace-model level=1 budget=4000 timeout=115.0 in=92ffe2aa1d66/2849",
+"call 6 model=trace-model level=1 budget=4000 timeout=115.0 in=dadfcbede0e1/4010",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=b2270c9cb491/405 x3",
@@ -16333,7 +16333,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=c808c9830f8b5618f4fbd99aea9d3e80975da637a25a93673b8135872d8bece5"
+"attrs count=153 sha256=f2e90d2078b384315d0d912031aa0479ec06f0d811dcb1b5dd6010bdf40c5d44"
 ],
 "selection-unattributed": [
 "compress attempt=1",
@@ -16489,7 +16489,7 @@
 "attr _survival_pass_observed=true",
 "attr _unattributed_leaf_warned=[[\"trace-conversation\",15]]",
 "attr compression_count=1",
-"attrs count=153 sha256=16c49fa027534ab234791600b9660edbff26483c18a1f697760b1f0b636ee357"
+"attrs count=153 sha256=def0b0ffc393c6e7ebec58e6bd9b6215174c5a1b453138acb7f7a1fba32e1691"
 ],
 "single-below-minimum-no-fit": [
 "compress attempt=1",
@@ -16631,7 +16631,7 @@
 "attr _pending_emission_candidates=[]",
 "attr _store=sha12/len=f8618c558404/25548",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=2f98fd43ff26c6e74104557ead8bddaf6f1b3792ac9cb6da07eed73b5b2ee2f0"
+"attrs count=153 sha256=ca90a335860e7d8197652fe4eb7b3d505bff303cbcd9572e64c1ce334161963c"
 ],
 "single-small-backlog-yields": [
 "compress attempt=1",
@@ -16731,7 +16731,7 @@
 "sql COMMIT",
 "log hermes_lcm.engine WARNING \"LCM fresh tail yielded under sustained pressure (%d blocked observation(s)): observed=%d >= threshold=%d with only %d eligible raw tokens outside a %d-message/%d-token tail (fresh_tail_count=%d); bounding tail to %d tokens so compaction can progress\"",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=26b80f33a7cd/19474",
+"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=0a431cdb37b8/20965",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql shape=19 conn=_dag INSERT INTO summary_nodes (session_id, depth, summary, token_count, source_token_count, source_ids, source_type, created_at, earliest_at, latest_at, expand_hint, event_earliest_at, event_latest_at, event_span_state) VALUES (?, ?,?, ?, ?,?,?, ?, ?, ?,?, ?, ?,?)",
@@ -16792,7 +16792,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=3282fb8f9b8fc26a694e0922f28a485aacdaf02a354a8234d34da84b7c57054b"
+"attrs count=153 sha256=0371f37e926fd49e4b086d3e8c0b3c565c29ed86d4535a71ae44e0b36e9d6d44"
 ],
 "stateless-bypass-missing": [
 "compress attempt=1",
@@ -16855,7 +16855,7 @@
 "attr _last_compression_noop_reason=\"LCM bypassed below threshold: stateless session\"",
 "attr _last_compression_status=\"noop\"",
 "attr _pending_emission_candidates=[]",
-"attrs count=153 sha256=773a459973832ae9290b8f83ed861ac32106ea5e09f3256b59308fb33abd6ab7"
+"attrs count=153 sha256=50b5a1922d85eb3a80680471dffe9e5cd9a11da6770193056e1c6f79ad29e16b"
 ],
 "stateless-bypass-negative": [
 "compress attempt=1",
@@ -16918,7 +16918,7 @@
 "attr _last_compression_noop_reason=\"LCM bypassed below threshold: stateless session\"",
 "attr _last_compression_status=\"noop\"",
 "attr _pending_emission_candidates=[]",
-"attrs count=153 sha256=773a459973832ae9290b8f83ed861ac32106ea5e09f3256b59308fb33abd6ab7"
+"attrs count=153 sha256=50b5a1922d85eb3a80680471dffe9e5cd9a11da6770193056e1c6f79ad29e16b"
 ],
 "stateless-bypass-zero": [
 "compress attempt=1",
@@ -16981,7 +16981,7 @@
 "attr _last_compression_noop_reason=\"LCM bypassed below threshold: stateless session\"",
 "attr _last_compression_status=\"noop\"",
 "attr _pending_emission_candidates=[]",
-"attrs count=153 sha256=773a459973832ae9290b8f83ed861ac32106ea5e09f3256b59308fb33abd6ab7"
+"attrs count=153 sha256=50b5a1922d85eb3a80680471dffe9e5cd9a11da6770193056e1c6f79ad29e16b"
 ],
 "stop-hang-False-False-False": [
 "compress attempt=1",
@@ -17080,7 +17080,7 @@
 "sql #11 sha12/len=52614d71143e/151",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=f1581316810d/2849",
+"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=155261d00f56/4008",
 "log hermes_lcm.escalation WARNING \"LLM summarization failed: %s\"",
 "log hermes_lcm.escalation WARNING \"LCM summary route circuit opened for %s: route used the whole window; cooldown=%ss\"",
 "log hermes_lcm.engine INFO \"LCM hung summary hold armed until turn end (cap %.0fs): %s\"",
@@ -17142,7 +17142,7 @@
 "attr _survival_pass_observed=true",
 "attr _sweep_budget_hold_turn_paced=true",
 "attr _sweep_budget_hold_until=1715.0",
-"attrs count=153 sha256=34760065f2e91d36cd7cd153f1210ec9f8819d612808390215d992ddd5b0370a"
+"attrs count=153 sha256=e700ba77c43b38f02e69d31fbc24a7f31ff8b640da009baf575210622aca28ee"
 ],
 "stop-hang-False-False-True": [
 "compress attempt=1",
@@ -17241,7 +17241,7 @@
 "sql #11 sha12/len=52614d71143e/151",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=f1581316810d/2849",
+"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=155261d00f56/4008",
 "log hermes_lcm.escalation WARNING \"LLM summarization failed: %s\"",
 "log hermes_lcm.escalation WARNING \"LCM summary route circuit opened for %s: route used the whole window; cooldown=%ss\"",
 "log hermes_lcm.compaction INFO \"LCM skipping sweep budget hold: hung summary route %s opened its circuit; fallback route available\"",
@@ -17301,7 +17301,7 @@
 "attr _store_complete_hole=null",
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=950c5157e499c9e8efed3e48a8b2afce24c52443fd2a1a016e28315664d97fb0"
+"attrs count=153 sha256=f2343ae8410c6203a7af2e331596ebf77551ec13c298cebb535b83f1b142019d"
 ],
 "stop-hang-False-True-False": [
 "compress attempt=1",
@@ -17454,7 +17454,7 @@
 "attr _store_complete_hole=null",
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=fa41914abec69329b28a2b2b33064b7c2373717cc7e2652916ff7d12c857436d"
+"attrs count=153 sha256=a8b739f39f456565f9b58210cccb46b236f73e48da217951b18ed47e74aa5d5b"
 ],
 "stop-hang-False-True-True": [
 "compress attempt=1",
@@ -17607,7 +17607,7 @@
 "attr _store_complete_hole=null",
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=255d0ed4fd6d3f714b924deaa89a5c81731c2ac6bc7ace88f641f9fe60478e96"
+"attrs count=153 sha256=11bf711777870117314643ebfa39ec36f05030b98b9b3caf84ba4403126f3187"
 ],
 "stop-hang-True-False-False": [
 "compress attempt=1",
@@ -17615,7 +17615,7 @@
 "log hermes_lcm.engine DEBUG \"Ingest: session=%s cursor=%d incoming=%d\"",
 "log hermes_lcm.engine DEBUG \"LCM attribution phase=ingest lock_hold_ms=%.3f rows_written=%d bytes_written=%d busy_snapshot_retry=%s\"",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=f1581316810d/2849",
+"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=e92f6af4b809/4008",
 "log hermes_lcm.escalation WARNING \"LLM summarization failed: %s\"",
 "log hermes_lcm.escalation WARNING \"LCM summary route circuit opened for %s: route used the whole window; cooldown=%ss\"",
 "log hermes_lcm.compaction WARNING \"LCM threshold sweep spent its time budget before the first leaf: %.1fs (budget %.0fs); steps: %s\"",
@@ -17650,7 +17650,7 @@
 "attr _pending_emission_candidates=[]",
 "attr _sweep_budget_hold_turn_paced=false",
 "attr _sweep_budget_hold_until=2131.0",
-"attrs count=153 sha256=fd775853fe45fccb504cda2d0626c3ceace675d6e3ea57c166b3b49e32fba2f9"
+"attrs count=153 sha256=8c2ddcd4d50920fad50ec55f1566e27e16d31fc8b78d2a7d2481222151d14cc6"
 ],
 "stop-hang-True-False-True": [
 "compress attempt=1",
@@ -17658,7 +17658,7 @@
 "log hermes_lcm.engine DEBUG \"Ingest: session=%s cursor=%d incoming=%d\"",
 "log hermes_lcm.engine DEBUG \"LCM attribution phase=ingest lock_hold_ms=%.3f rows_written=%d bytes_written=%d busy_snapshot_retry=%s\"",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=f1581316810d/2849",
+"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=e92f6af4b809/4008",
 "log hermes_lcm.escalation WARNING \"LLM summarization failed: %s\"",
 "log hermes_lcm.escalation WARNING \"LCM summary route circuit opened for %s: route used the whole window; cooldown=%ss\"",
 "log hermes_lcm.compaction INFO \"LCM skipping sweep budget hold: hung summary route %s opened its circuit; fallback route available\"",
@@ -17691,7 +17691,7 @@
 "message assistant 5af94fa49bf3/1266",
 "attr _foreground_budget=sha12/len=3abffe589c3a/478",
 "attr _pending_emission_candidates=[]",
-"attrs count=153 sha256=8a95f21f65b8605ad95bfa73c0002751ba26f28ec2fc55e1fd5ee936bd3888ac"
+"attrs count=153 sha256=b0e9ca21f9e00a2d708cdb87a5938261519f8c621f1ff1b6aaf73a4ba68bbda7"
 ],
 "stop-hang-True-True-False": [
 "compress attempt=1",
@@ -17734,7 +17734,7 @@
 "attr _no_progress_observed_tokens=250000",
 "attr _pending_emission_candidates=[]",
 "attr _sweep_budget_hold_turn_paced=false",
-"attrs count=153 sha256=ea613c5b73d78e75c2e65c9eddf6e1b2c2b13dc3b8d1a6f5639234ceae559ff7"
+"attrs count=153 sha256=9db9dd4a5d22d48e0ad3b6571c5f9b046c6a428913ea70e7d814950b51d0ee35"
 ],
 "stop-hang-True-True-True": [
 "compress attempt=1",
@@ -17776,7 +17776,7 @@
 "attr _last_compression_noop_reason=\"forced overflow recovery found no droppable active-context messages\"",
 "attr _no_progress_observed_tokens=250000",
 "attr _pending_emission_candidates=[]",
-"attrs count=153 sha256=59dab11435c02ae020e57f984934f4a36411e7cc561dca6998e527b2e6e59e1c"
+"attrs count=153 sha256=60d4c18fe16dc54601e815242776cc0c33bce2dad901d59b881f24e14e1884e6"
 ],
 "stop-overflow-no-leaf": [
 "compress attempt=1",
@@ -17871,7 +17871,7 @@
 "attr _pending_emission_candidates=[]",
 "attr _store=sha12/len=ea1402633a11/3476",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=0c1953c7fc0736f51f4f91d3917b33506a6d048f5ae91ea790370f7982230217"
+"attrs count=153 sha256=ee3bc270b925b6dc9115e16fa8b5a446c23eca6117f613b7d5a990f4e7421083"
 ],
 "stop-overflow-no-leaf-trim": [
 "compress attempt=1",
@@ -17965,7 +17965,7 @@
 "attr _pending_emission_candidates=[]",
 "attr _store=sha12/len=ea1402633a11/3476",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=2adc6d319a30211ace972ad16e0f5e709e021ec43d964261464b352fc14708db"
+"attrs count=153 sha256=17625f1cbeb9064e4ae04c23e022d3fbdf9f5263d43d8c09dc470dbac7418654"
 ],
 "stop-reason-cleared": [
 "compress attempt=1",
@@ -18062,7 +18062,7 @@
 "attr _no_progress_public_rows=sha12/len=3dace5636f07/21060",
 "attr _pending_emission_candidates=[]",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=8e89de87f7c36951604e4ee9c776d9754057823f43601a9c86995d14fff92d5f"
+"attrs count=153 sha256=3083499c37aafc0ab5695c1dacbab2cb07470f94ebd2dba3ffafc89c22489de2"
 ],
 "stop-reason-retained": [
 "compress attempt=1",
@@ -18211,7 +18211,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr _walk_seconds=0.0",
-"attrs count=153 sha256=5f76692383dd4588d096eb0ec8a24b0f3f7bccdb0275f4d5174cba2d8e88170d"
+"attrs count=153 sha256=fae084f4faca5f12b8a6e2c1618b360f21ebd68f0708c22501fb3f63de08c966"
 ],
 "stop-reason-retained-escape": [
 "compress attempt=1",
@@ -18423,7 +18423,7 @@
 "attr _survival_pass_observed=true",
 "attr _walk_seconds=0.0",
 "attr compression_count=2",
-"attrs count=153 sha256=6fd1c2b190f97b7606afe57559536149166fa0ef46a324136bc36b5ab2be4575"
+"attrs count=153 sha256=7b13ef35cbaf429fff44e9f342cfe36a628e23467b28232c44df5bd85b293025"
 ],
 "stop-reason-unattributed": [
 "compress attempt=1",
@@ -18582,7 +18582,7 @@
 "attr _survival_pass_observed=true",
 "attr _unattributed_leaf_warned=[[\"trace-conversation\",15]]",
 "attr compression_count=1",
-"attrs count=153 sha256=311dccc45620ab7405ec4433b3e34934de6dceb9daef77847299c711d7d22607"
+"attrs count=153 sha256=7e3c45dae6be30178d28ab2503ddf2d667ecb2d65140f4dd1d7f876e44b4e757"
 ],
 "stop-refused-restore": [
 "compress attempt=1",
@@ -18691,7 +18691,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr _sweep_budget_hold_until=1300.0",
-"attrs count=153 sha256=4229fcb7da154722994c312ca0c4626aa85a69c44e41ba4ce11a39c3596a1866"
+"attrs count=153 sha256=55701385a0b65eeb22e08a235ac15d0fcbe272dac4fc297f7e1a1d082bea3b2c"
 ],
 "stop-rejection-after-leaf": [
 "compress attempt=1",
@@ -18790,7 +18790,7 @@
 "sql #11 sha12/len=52614d71143e/151",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=f1581316810d/2849",
+"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=155261d00f56/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql shape=19 conn=_dag INSERT INTO summary_nodes (session_id, depth, summary, token_count, source_token_count, source_ids, source_type, created_at, earliest_at, latest_at, expand_hint, event_earliest_at, event_latest_at, event_span_state) VALUES (?, ?,?, ?, ?,?,?, ?, ?, ?,?, ?, ?,?)",
@@ -18801,9 +18801,9 @@
 "sql #21 sha12/len=1bd774943723/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 2 model=trace-model level=1 budget=4000 timeout=115.0 in=4a1e6fec31d3/2849",
+"call 2 model=trace-model level=1 budget=4000 timeout=115.0 in=5e06653692fb/4008",
 "log hermes_lcm.escalation WARNING \"LCM summary result rejected (reason=%s, source_tokens=%s, result_tokens=%d, model=%s)\"",
-"call 3 model=trace-model level=2 budget=2000 timeout=115.0 in=a4c7500c3a30/2816",
+"call 3 model=trace-model level=2 budget=2000 timeout=115.0 in=e47e8a9b6912/3317",
 "log hermes_lcm.escalation WARNING \"LCM summary result rejected (reason=%s, source_tokens=%s, result_tokens=%d, model=%s)\"",
 "log hermes_lcm.escalation DEBUG \"L3 deterministic truncation (%d tokens)\"",
 "log hermes_lcm.compaction WARNING \"LCM compaction stopped: summary result rejected at level 3; %d leaves written, backlog kept\"",
@@ -18873,7 +18873,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=cd06f00490b088a2fc1e88dbd53fefc3cde0539fa3a242b07fb2888dff9e4059"
+"attrs count=153 sha256=67f62add4beaddbcfbb5991c271eff397a0ce631f004f6b94dd387cba70072af"
 ],
 "stop-resumed-anchor": [
 "compress attempt=1",
@@ -18930,7 +18930,7 @@
 "attr _no_progress_proof_fingerprint=null",
 "attr _pending_emission_candidates=sha12/len=7d75449c34c6/416",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=00f57c9d39e0aa8537b0e7a9a6440af1d1e958bba088312daa884b7077db7c4a"
+"attrs count=153 sha256=b6667255a58366958561e134fa2b8c3ceb447b3ff414f6a591ec26e5bd6cb288"
 ],
 "stop-route-after-leaf": [
 "compress attempt=1",
@@ -19029,7 +19029,7 @@
 "sql #11 sha12/len=52614d71143e/151",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=f1581316810d/2849",
+"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=155261d00f56/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql shape=19 conn=_dag INSERT INTO summary_nodes (session_id, depth, summary, token_count, source_token_count, source_ids, source_type, created_at, earliest_at, latest_at, expand_hint, event_earliest_at, event_latest_at, event_span_state) VALUES (?, ?,?, ?, ?,?,?, ?, ?, ?,?, ?, ?,?)",
@@ -19108,7 +19108,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=fb47186f63eaccd7ee61608a5c228b50d03b6de21b64c34ea2910d7093bc1745"
+"attrs count=153 sha256=de86c95dab2c4cc6db1781e592b136f4320ffffadb14dfdce78cb704fe742859"
 ],
 "stop-scaffold-equal": [
 "compress attempt=1",
@@ -19203,7 +19203,7 @@
 "attr _no_progress_public_rows=sha12/len=cfd1777acbed/20979",
 "attr _pending_emission_candidates=[]",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=f68e489f269260e99c1196cac1efceb50d6fde049b879a0b5f8917f3c72738f1"
+"attrs count=153 sha256=5bbc1b7ae343499513c03c13b14b104a2e30e06d6b54e9387068e0c69ab56180"
 ],
 "stub-first-exit": [
 "compress attempt=1",
@@ -19366,7 +19366,7 @@
 "attr _store=sha12/len=acd66f87830b/35604",
 "attr _stub_first_exit_now=sha12/len=7733f420c79b/84",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=bb6c2f531db471bd345e889e8223aafa52873f883b99b69b66b54937decca0df"
+"attrs count=153 sha256=1622937f2cd9f106617683899bf65e9fe4cf3fec5d4adb17dfd9fa6201ef32a0"
 ],
 "sweep-budget-entry": [
 "compress attempt=1",
@@ -19509,7 +19509,7 @@
 "attr _store=sha12/len=78abcdec3f42/25548",
 "attr _survival_pass_observed=true",
 "attr _sweep_budget_hold_until=1721.0",
-"attrs count=153 sha256=775555589b17c2c847e3935563da8a2b54a525864308b2d5d064ec36a736b3dd"
+"attrs count=153 sha256=166459544380e0f15297b19c20ee2bf14e5780bbf18b1bd728101fb5358c4256"
 ],
 "sweep-drain-condense": [
 "compress attempt=1",
@@ -19608,7 +19608,7 @@
 "sql #11 sha12/len=52614d71143e/151",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=f1581316810d/2849",
+"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=155261d00f56/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql shape=19 conn=_dag INSERT INTO summary_nodes (session_id, depth, summary, token_count, source_token_count, source_ids, source_type, created_at, earliest_at, latest_at, expand_hint, event_earliest_at, event_latest_at, event_span_state) VALUES (?, ?,?, ?, ?,?,?, ?, ?, ?,?, ?, ?,?)",
@@ -19619,7 +19619,7 @@
 "sql #21 sha12/len=1bd774943723/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 2 model=trace-model level=1 budget=4000 timeout=115.0 in=4a1e6fec31d3/2849",
+"call 2 model=trace-model level=1 budget=4000 timeout=115.0 in=5e06653692fb/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=62aad6cd6a2f/403 x3",
@@ -19627,7 +19627,7 @@
 "sql #21 sha12/len=6c62fbad5a83/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 3 model=trace-model level=1 budget=4000 timeout=115.0 in=e643d6555740/2849",
+"call 3 model=trace-model level=1 budget=4000 timeout=115.0 in=401058b29fe5/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=2d9a3eb93b77/403 x3",
@@ -19635,7 +19635,7 @@
 "sql #21 sha12/len=c379754fd14b/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 4 model=trace-model level=1 budget=4000 timeout=115.0 in=b4f752a2aeae/2849",
+"call 4 model=trace-model level=1 budget=4000 timeout=115.0 in=1974eb613914/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=7f0eec469b62/403 x3",
@@ -19643,7 +19643,7 @@
 "sql #21 sha12/len=50a74eeea386/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 5 model=trace-model level=1 budget=4000 timeout=115.0 in=86116aaf7071/2849",
+"call 5 model=trace-model level=1 budget=4000 timeout=115.0 in=30b57737c9c5/4010",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=365ff9dbc341/405 x3",
@@ -19651,7 +19651,7 @@
 "sql #21 sha12/len=cb761ba5758c/191",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 6 model=trace-model level=1 budget=4000 timeout=115.0 in=92ffe2aa1d66/2849",
+"call 6 model=trace-model level=1 budget=4000 timeout=115.0 in=dadfcbede0e1/4010",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=b2270c9cb491/405 x3",
@@ -19659,7 +19659,7 @@
 "sql #21 sha12/len=17402ad641c5/191",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 7 model=trace-model level=1 budget=4000 timeout=115.0 in=53427e26dba8/2849",
+"call 7 model=trace-model level=1 budget=4000 timeout=115.0 in=a9684c7fb42b/4010",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=27f9ec4cd8e4/405 x3",
@@ -19720,7 +19720,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=0a42e8ca1b0556a4159830572e323d522bad4a69a241ad74c242aa9a799bee76"
+"attrs count=153 sha256=1cbc2c07e6e6992750827de868ac077675fe77f9d570ae7900d08b031cb5b62f"
 ],
 "sweep-fresh-tail-yield": [
 "compress attempt=1",
@@ -19820,7 +19820,7 @@
 "sql COMMIT",
 "log hermes_lcm.engine WARNING \"LCM fresh tail yielded under sustained pressure (%d blocked observation(s)): observed=%d >= threshold=%d with only %d eligible raw tokens outside a %d-message/%d-token tail (fresh_tail_count=%d); bounding tail to %d tokens so compaction can progress\"",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=f1581316810d/2849",
+"call 1 model=trace-model level=1 budget=4000 timeout=115.0 in=155261d00f56/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql shape=19 conn=_dag INSERT INTO summary_nodes (session_id, depth, summary, token_count, source_token_count, source_ids, source_type, created_at, earliest_at, latest_at, expand_hint, event_earliest_at, event_latest_at, event_span_state) VALUES (?, ?,?, ?, ?,?,?, ?, ?, ?,?, ?, ?,?)",
@@ -19831,7 +19831,7 @@
 "sql #21 sha12/len=1bd774943723/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 2 model=trace-model level=1 budget=4000 timeout=115.0 in=4a1e6fec31d3/2849",
+"call 2 model=trace-model level=1 budget=4000 timeout=115.0 in=5e06653692fb/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=62aad6cd6a2f/403 x3",
@@ -19839,7 +19839,7 @@
 "sql #21 sha12/len=6c62fbad5a83/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 3 model=trace-model level=1 budget=4000 timeout=115.0 in=e643d6555740/2849",
+"call 3 model=trace-model level=1 budget=4000 timeout=115.0 in=401058b29fe5/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=2d9a3eb93b77/403 x3",
@@ -19847,7 +19847,7 @@
 "sql #21 sha12/len=c379754fd14b/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 4 model=trace-model level=1 budget=4000 timeout=115.0 in=b4f752a2aeae/2849",
+"call 4 model=trace-model level=1 budget=4000 timeout=115.0 in=1974eb613914/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=7f0eec469b62/403 x3",
@@ -19855,7 +19855,7 @@
 "sql #21 sha12/len=50a74eeea386/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 5 model=trace-model level=1 budget=4000 timeout=115.0 in=86116aaf7071/2849",
+"call 5 model=trace-model level=1 budget=4000 timeout=115.0 in=30b57737c9c5/4010",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=365ff9dbc341/405 x3",
@@ -19863,7 +19863,7 @@
 "sql #21 sha12/len=cb761ba5758c/191",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 6 model=trace-model level=1 budget=4000 timeout=115.0 in=92ffe2aa1d66/2849",
+"call 6 model=trace-model level=1 budget=4000 timeout=115.0 in=dadfcbede0e1/4010",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #19 sha12/len=b2270c9cb491/405 x3",
@@ -19926,7 +19926,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=c808c9830f8b5618f4fbd99aea9d3e80975da637a25a93673b8135872d8bece5"
+"attrs count=153 sha256=f2e90d2078b384315d0d912031aa0479ec06f0d811dcb1b5dd6010bdf40c5d44"
 ],
 "sweep-pass-budget": [
 "compress attempt=1",
@@ -20370,7 +20370,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=10175872fb9f2d4882682a28aad95504e3a4fcf14ee5a94adaef461f42193ace"
+"attrs count=153 sha256=ec7886a13466d5a8627be877cbcbe0ee6914943363f63ef15f254681f6c44b08"
 ],
 "sweep-pre-leaf-condensation": [
 "compress attempt=1",
@@ -20468,7 +20468,7 @@
 "sql BEGIN IMMEDIATE",
 "sql #11 sha12/len=52614d71143e/151",
 "sql COMMIT",
-"call 1 model=trace-model level=1 budget=2000 timeout=85.0 in=bb493f861030/4148",
+"call 1 model=trace-model level=1 budget=2000 timeout=85.0 in=42aa65987b52/4848",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql shape=19 conn=_dag INSERT INTO summary_nodes (session_id, depth, summary, token_count, source_token_count, source_ids, source_type, created_at, earliest_at, latest_at, expand_hint, event_earliest_at, event_latest_at, event_span_state) VALUES (?, ?,?, ?, ?,?,?, ?, ?, ?,?, NULL, NULL, NULL)",
@@ -20477,7 +20477,7 @@
 "sql #20 sha12/len=1f9690aab816/135",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 2 model=trace-model level=1 budget=4000 timeout=115.0 in=f1581316810d/2849",
+"call 2 model=trace-model level=1 budget=4000 timeout=115.0 in=155261d00f56/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql shape=21 conn=_dag INSERT INTO summary_nodes (session_id, depth, summary, token_count, source_token_count, source_ids, source_type, created_at, earliest_at, latest_at, expand_hint, event_earliest_at, event_latest_at, event_span_state) VALUES (?, ?,?, ?, ?,?,?, ?, ?, ?,?, ?, ?,?)",
@@ -20487,7 +20487,7 @@
 "sql #22 sha12/len=1bd774943723/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 3 model=trace-model level=1 budget=4000 timeout=115.0 in=4a1e6fec31d3/2849",
+"call 3 model=trace-model level=1 budget=4000 timeout=115.0 in=5e06653692fb/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #21 sha12/len=e456d1489064/403 x3",
@@ -20495,7 +20495,7 @@
 "sql #22 sha12/len=6c62fbad5a83/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 4 model=trace-model level=1 budget=4000 timeout=115.0 in=e643d6555740/2849",
+"call 4 model=trace-model level=1 budget=4000 timeout=115.0 in=401058b29fe5/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #21 sha12/len=e238a92df48c/403 x3",
@@ -20503,7 +20503,7 @@
 "sql #22 sha12/len=c379754fd14b/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 5 model=trace-model level=1 budget=4000 timeout=115.0 in=b4f752a2aeae/2849",
+"call 5 model=trace-model level=1 budget=4000 timeout=115.0 in=1974eb613914/4008",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #21 sha12/len=9c417a6982ed/403 x3",
@@ -20511,7 +20511,7 @@
 "sql #22 sha12/len=50a74eeea386/190",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 6 model=trace-model level=1 budget=4000 timeout=115.0 in=86116aaf7071/2849",
+"call 6 model=trace-model level=1 budget=4000 timeout=115.0 in=30b57737c9c5/4010",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #21 sha12/len=3786fc69e9f5/405 x3",
@@ -20519,7 +20519,7 @@
 "sql #22 sha12/len=cb761ba5758c/191",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 7 model=trace-model level=1 budget=4000 timeout=115.0 in=92ffe2aa1d66/2849",
+"call 7 model=trace-model level=1 budget=4000 timeout=115.0 in=dadfcbede0e1/4010",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #21 sha12/len=c3dbb8201cea/405 x3",
@@ -20527,7 +20527,7 @@
 "sql #22 sha12/len=17402ad641c5/191",
 "sql COMMIT",
 "log hermes_lcm.engine INFO \"LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d\"",
-"call 8 model=trace-model level=1 budget=4000 timeout=115.0 in=53427e26dba8/2849",
+"call 8 model=trace-model level=1 budget=4000 timeout=115.0 in=a9684c7fb42b/4010",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #21 sha12/len=40a2a708f124/405 x3",
@@ -20540,7 +20540,7 @@
 "sql BEGIN IMMEDIATE",
 "sql #11 sha12/len=b352fb9eee89/237",
 "sql COMMIT",
-"call 9 model=trace-model level=1 budget=2000 timeout=115.0 in=b5edbd7f8520/627",
+"call 9 model=trace-model level=1 budget=2000 timeout=115.0 in=7741b80eb369/1327",
 "log hermes_lcm.escalation DEBUG \"L1 summarization succeeded (%d tokens)\"",
 "sql BEGIN IMMEDIATE",
 "sql #21 sha12/len=3a82cd4e5bd5/405 x3",
@@ -20597,7 +20597,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=46404b5f36e70ba45fd7ccba092485ede9ed431ef901560a32535c855235a0d2"
+"attrs count=153 sha256=c6fece0502aad3a1ceb2badd2f9ba1d64f27526b32336bd51bcdbb2301f8d5dc"
 ],
 "sweep-stub-first-exit": [
 "compress attempt=1",
@@ -20761,7 +20761,7 @@
 "attr _store=sha12/len=acd66f87830b/35604",
 "attr _stub_first_exit_now=sha12/len=7733f420c79b/84",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=9efd76711f315cf1d42db9c452a7fc22ffe8f61d07899241c48958afd4ff5f5c"
+"attrs count=153 sha256=f2a57e0ad5af550cc1349cdcf17f4dbe2a66ae31f7f50c04d5803f02f51432e5"
 ],
 "sweep-tail-drained": [
 "compress attempt=1",
@@ -20862,7 +20862,7 @@
 "attr _pending_emission_candidates=[]",
 "attr _store=sha12/len=ea1402633a11/3476",
 "attr _survival_pass_observed=true",
-"attrs count=153 sha256=a8580251fd0317526354ec433488738430c963edace265602325ce6818d0b5c8"
+"attrs count=153 sha256=1f318bdfbfbd12525e399a8940b0ca1452b3916b4e2d9b248281a2ed1f7a18ba"
 ],
 "tool-pair-groups": [
 "compress attempt=1",
@@ -21058,7 +21058,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=98ead32d212234433a18c52bc10d5b48d313ba5619a5181b84ff5b627d6ba383"
+"attrs count=153 sha256=e6ccb310b6e970084f9f24c1b9192f88df69e7c77df36bbcb9931a14c317d411"
 ],
 "unattributed-rotated-history": [
 "compress attempt=1",
@@ -21212,7 +21212,7 @@
 "attr _survival_pass_observed=true",
 "attr _unattributed_leaf_warned=[[\"trace-conversation\",15]]",
 "attr compression_count=1",
-"attrs count=153 sha256=16c49fa027534ab234791600b9660edbff26483c18a1f697760b1f0b636ee357"
+"attrs count=153 sha256=def0b0ffc393c6e7ebec58e6bd9b6215174c5a1b453138acb7f7a1fba32e1691"
 ],
 "unknown-window-default-target": [
 "compress attempt=1",
@@ -21384,7 +21384,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=b326132448a64514dfe5775dc256c0d76783ff1d5b85f38f3591df89246902d8"
+"attrs count=153 sha256=58d5b2e329d42d54be2525135aa89bd424b1ea9b55bd5950cf968073e6c19341"
 ],
 "unthresholded-default-target": [
 "compress attempt=1",
@@ -21555,6 +21555,6 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=153 sha256=2fab7aa0b4a56da72252386efb691a659dbe41cefbc747a923cffbcfbc895fac"
+"attrs count=153 sha256=99b133028983ed3a5463649b78f10f4abf41194e774a39ab6b36f5fb891264e9"
 ]
 }

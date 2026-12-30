@@ -427,6 +427,17 @@ def _leaf_label_tokens(role, tool_id, stamp, zone, variants):
     return max(max(tokens.count_tokens(label), tokens.count_tokens(label + "\n\n")) for label in labels)
 
 
+def dates_by_default(config):
+    return getattr(config, "summary_prompt_version", 1) == 4 and getattr(config, "summary_input_stamps", False)
+
+
+def leaf_labels_fit(config, chunk, cost, budget, context_cap, focus_topic=None):
+    """Price the complete plain piece. Never trade its last source for a date label (#1555)."""
+    if context_cap is not None:
+        budget = min(budget, stamped_leaf_transcript_cap(config, context_cap, focus_topic=focus_topic))
+    return cost is not None and sum(map(cost, chunk)) <= budget
+
+
 def stamped_leaf_transcript_cap(config, cap: int, *, focus_topic: str | None = None) -> int:
     """Reserve the measured prompt policy, request envelope and focus brief."""
     from .escalation import _leaf_request_overhead_tokens, _normalized_focus_topic

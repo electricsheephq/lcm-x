@@ -5,6 +5,8 @@ from dataclasses import replace
 
 import pytest
 
+from tests.date_settings import PLAIN_SUMMARIES
+
 from hermes_lcm import escalation, leaf_prep, level3_repair, rollup_builder
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryNode
@@ -118,7 +120,8 @@ def test_a_first_summary_asks_as_before(make_engine, model):
 def test_a_day_a_week_and_a_month_ask_as_before(model, kind):
     text = "\n\n---\n\n".join(["The valve was checked, ordered and changed. " * 40] * 3)
     rollup_builder._summarize_capped(
-        text, kind=kind, target_tokens=900, max_tokens=2000, config=LCMConfig(rollup_from_first_level=True),
+        text, kind=kind, target_tokens=900, max_tokens=2000,
+        config=LCMConfig(rollup_from_first_level=True, **PLAIN_SUMMARIES),
         summarizer=escalation.summarize_with_escalation, circuit_breaker=None, spend_guard=None)
     dated = f'compressed>"\n\n{rollup_builder._FIRST_DATE_POLICY}\n'
     assert _prompts(model)[0] == _level_1(0, 900).replace('compressed>"\n', dated) + text
