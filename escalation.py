@@ -1478,6 +1478,8 @@ def _invoke_summary_llm_routes(
                 budget.end_catchup()
             raise budget.stop("summariser call cut by the foreground budget")
         # A refused larger input says nothing about the health of the route.
+        if one_try and provenance is not None and is_summary_context_length_error(error):
+            provenance["context_length_error"] = True
         if attempt_outcomes is None and one_try and (error is not None or not accepted):
             break
         outcome = classify_summary_outcome(attempt, SummaryOutcomeFacts(

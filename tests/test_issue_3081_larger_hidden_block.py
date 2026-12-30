@@ -21,6 +21,7 @@ from tests.test_issue_904_hidden_only_no_growth import _compress
 N = 24_000
 B = 80_000
 ROW = 1000
+DATED_SUMMARIES = dict(summary_prompt_version=4, summary_input_stamps=True)
 SUMMARY = "Earlier synthetic turns.\nExpand for details about: turns"
 
 
@@ -82,7 +83,7 @@ def _sources(engine):
 
 
 def _prompt_sizes(prompts):
-    return [len(re.findall(r"^\[USER\]: BEGIN-\d{4}", call.args[0], re.MULTILINE))
+    return [len(re.findall(r"^\[[^\n\]]*USER[^\n\]]*\]: BEGIN-\d{4}", call.args[0], re.MULTILINE))
             for call in prompts.call_args_list]
 
 
@@ -145,11 +146,14 @@ def test_stamped_overshoot_reselects_before_the_call(make_engine, clock):
     assert engine._primary_summary_route() in escalation.larger_input_paused_until
 
 
-@pytest.mark.parametrize("settings", [PLAIN_SUMMARIES, {}], ids=["plain", "dated"])
+@pytest.mark.parametrize("settings", [PLAIN_SUMMARIES, DATED_SUMMARIES], ids=["plain", "dated"])
 @pytest.mark.parametrize("hidden", [3, 10])
 def test_dates_keep_the_plain_hidden_prefix_on_retry(make_engine, clock, settings, hidden):
     make, prompts = make_engine
     engine = make(n=310, summary_model="synthetic", **settings)
+    assert (engine._config.summary_prompt_version, engine._config.summary_input_stamps) == (
+        (1, False) if settings is PLAIN_SUMMARIES else (4, True)
+    )
     host, ids = _seed(engine, _rows(hidden + 8, size=100), hidden=hidden)
     prompts.side_effect = [TimeoutError("timed out"), SUMMARY]
 
@@ -157,15 +161,18 @@ def test_dates_keep_the_plain_hidden_prefix_on_retry(make_engine, clock, setting
 
     # Three rows fit without labels. Only ten rows need a larger first try and a route pause.
     assert _prompt_sizes(prompts) == [hidden, 3]
-    assert all("Now:" not in call.args[0] for call in prompts.call_args_list)
+    assert all(("Now:" in call.args[0]) == (settings is DATED_SUMMARIES) for call in prompts.call_args_list)
     assert _sources(engine) == [ids[:3]]
     assert (engine._primary_summary_route() in escalation.larger_input_paused_until) == (hidden > 3)
 
 
-@pytest.mark.parametrize("settings", [PLAIN_SUMMARIES, {}], ids=["plain", "dated"])
+@pytest.mark.parametrize("settings", [PLAIN_SUMMARIES, DATED_SUMMARIES], ids=["plain", "dated"])
 def test_dates_do_not_push_the_large_hidden_tool_out_of_the_first_call(make_engine, clock, settings):
     make, prompts = make_engine
     engine = make(n=310, summary_model="synthetic", **settings)
+    assert (engine._config.summary_prompt_version, engine._config.summary_input_stamps) == (
+        (1, False) if settings is PLAIN_SUMMARIES else (4, True)
+    )
     history = _rows(18, size=100)
     history[5].update(role="tool", tool_call_id="synthetic-call", content=_rows(1, size=510)[0]["content"])
     host, ids = _seed(engine, history, hidden=10)
@@ -174,7 +181,23 @@ def test_dates_do_not_push_the_large_hidden_tool_out_of_the_first_call(make_engi
 
     assert _sources(engine) == [ids[:6]]
     assert _prompt_sizes(prompts) == [5]
-    assert "Now:" not in prompts.call_args.args[0]
+    assert ("Now:" in prompts.call_args.args[0]) == (settings is DATED_SUMMARIES)
+    assert engine._primary_summary_route() not in escalation.larger_input_paused_until
+
+
+def test_large_label_refusal_retries_same_rows_and_releases_pause(make_engine, clock):
+    make, prompts = make_engine
+    engine = make(n=3000, summary_model="synthetic", **DATED_SUMMARIES)
+    history = _rows(18)
+    host, ids = _seed(engine, history, hidden=10)
+    prompts.side_effect = [RuntimeError("context_length_exceeded"), SUMMARY]
+
+    _compress(engine, host)
+
+    labelled, plain = [call.args[0] for call in prompts.call_args_list]
+    assert "Now:" in labelled and "Now:" not in plain
+    assert all(row["content"] in labelled and row["content"] in plain for row in history[:10])
+    assert _sources(engine) == [ids[:10]]
     assert engine._primary_summary_route() not in escalation.larger_input_paused_until
 
 

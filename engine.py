@@ -2464,7 +2464,10 @@ class LCMEngine(
             store = getattr(self, "_store", None)
             if store is not None:
                 store._hermes_home = hermes_home
+            zone = getattr(self._config, "_summary_day_zone", None)
             self._reset_profile_runtime_state()
+            if zone is not None:  # The same store stays open, so its zone won't be read again.
+                self._config._summary_day_zone = zone
             logger.info("LCM rebound Hermes home for configured database path %s", hermes_home)
             return True
 
@@ -12999,7 +13002,8 @@ class LCMEngine(
             summary_date_audit(summary_text, combined_text)
             if getattr(self._config, "summary_prompt_version", 1) == 5 else None
         )
-        summary_text = without_coverage_lines(summary_text)
+        if level in (1, 2):
+            summary_text = without_coverage_lines(summary_text)
         summary_tokens = count_tokens(summary_text)
         condensed_node = SummaryNode(
             session_id=self._session_id,

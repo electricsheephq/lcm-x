@@ -987,9 +987,11 @@ and such a chat can still store those messages twice. The same can happen after 
 database backup that is older than the derived line while Hermes still holds the newer prompt.
 
 A number like `(#12)` can identify a ticket or a message. LCM-X leaves it as written.
-If the model refuses a labelled piece for size, prompt 4 retries the same messages without labels
-before shortening the piece. When merging summaries, the writer gets no current clock and is
-asked to write “date unknown” where a source has no date. New merges omit copied coverage lines.
+If the model refuses a labelled piece for size, LCM-X retries the same messages without labels
+using prompt version 1, even if you explicitly selected version 4. Only then can it shorten the piece.
+When merging summaries, the writer gets no current clock and is asked to write “date unknown”
+where a source has no date. LCM-X removes copied coverage lines from model-written merges.
+Verbatim merges keep every line.
 
 Versions `4` and `5` use their own merge contracts in the first temporal rollup prompt and their level-2
 contracts on retry. Level-3 repair uses version `1` prompts at the node's depth. Both paths use plain input

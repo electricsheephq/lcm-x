@@ -393,3 +393,32 @@ def test_whole_leaf_preserves_raw_coverage_lines(tmp_path, monkeypatch, stamps_o
         assert not leaf.summary.startswith("Covers: ")
     finally:
         instance.shutdown()
+
+
+def test_verbatim_merge_preserves_a_users_coverage_line(tmp_path, monkeypatch):
+    instance = _engine(tmp_path, l3_truncate_tokens=10_000)
+    monkeypatch.setattr(escalation, "_invoke_summary_llm", lambda *a, **k: pytest.fail("unexpected provider call"))
+    try:
+        children = _seed_merge(instance, text="Notes:\nCovers: time unknown (#12 to #15).\nEnd.")
+        assert instance._condense_summary_nodes(children) is not None
+        merged = _nodes(instance)[-1]
+        assert instance._dag.get_node_provenance(merged.node_id)["escalation_level"] == 3
+        assert merged.summary == "\n\n---\n\n".join(child.summary for child in children)
+    finally:
+        instance.shutdown()
+
+
+def test_closed_route_drops_only_labels_that_prevent_a_whole_leaf(tmp_path, monkeypatch):
+    instance = _small_engine(tmp_path, threshold_full_sweep_enabled=False, leaf_chunk_tokens=2000)
+    monkeypatch.setattr(escalation, "_invoke_summary_llm", lambda *a, **k: pytest.fail("unexpected provider call"))
+    try:
+        view = SMALL_VIEW[:5]
+        plain, clipped = instance._serialize_messages_with_clip(view[1:3])
+        assert not clipped
+        instance._config.l3_truncate_tokens = count_tokens(plain)
+        _open_circuit(instance)
+        instance.ingest(view)
+        _compress(instance, view)
+        assert [node.summary for node in _nodes(instance)] == [plain]
+    finally:
+        instance.shutdown()

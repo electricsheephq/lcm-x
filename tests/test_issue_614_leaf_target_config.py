@@ -161,7 +161,7 @@ def test_t4_l1_max_tokens_is_twice_the_configured_target(tmp_path, monkeypatch):
 
 # -- T5: a default compaction uses the fixed target --------------------------------------------------------
 
-def _compaction_fixture(tmp_path: Path, monkeypatch) -> dict:
+def _compaction_fixture(tmp_path: Path, monkeypatch, dated) -> dict:
     budgets: list[list[int]] = []
     max_tokens_seen: list[int] = []
     real = escalation.summarize_with_escalation
@@ -191,10 +191,13 @@ def _compaction_fixture(tmp_path: Path, monkeypatch) -> dict:
         # #1013 part B: fixture covers the feature-off mechanism
         large_output_externalization_enabled=False,
         large_output_active_replay_stubbing_enabled=False,
-        temporal_rollups_enabled=False, **PLAIN_SUMMARIES,
+        temporal_rollups_enabled=False, **({} if dated else PLAIN_SUMMARIES),
     ))
     engine.on_session_start("S", platform="telegram", context_length=2_000_000, conversation_id="conv")
     try:
+        assert (engine._config.summary_prompt_version, engine._config.summary_input_stamps) == (
+            (4, True) if dated else (1, False)
+        )
         engine.ingest(view)
         engine.compress(view, current_tokens=engine.threshold_tokens + 1)
         leaves = sorted(
@@ -205,11 +208,14 @@ def _compaction_fixture(tmp_path: Path, monkeypatch) -> dict:
     return {"budgets": budgets, "l1_max_tokens": max_tokens_seen, "leaf_nodes": leaves}
 
 
-def test_t5_default_compaction_uses_fixed_targets(tmp_path, monkeypatch):
-    got = _compaction_fixture(tmp_path, monkeypatch)
+@pytest.mark.parametrize("dated", [False, True], ids=["plain", "dated"])
+def test_t5_default_compaction_uses_fixed_targets(tmp_path, monkeypatch, dated):
+    got = _compaction_fixture(tmp_path, monkeypatch, dated)
     assert got["budgets"] == DEFAULT_LEAF_BUDGETS
     assert got["l1_max_tokens"] == DEFAULT_MAX_TOKENS
-    assert got["leaf_nodes"] == BASE_LEAF_NODES
+    # The three short replies are stored whole, including their labels at the new default.
+    expected = [(7, 13)] * 3 + BASE_LEAF_NODES[3:] if dated else BASE_LEAF_NODES
+    assert got["leaf_nodes"] == expected
 
 
 def test_t5_default_env_config_equals_the_constructor_defaults():

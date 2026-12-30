@@ -7,6 +7,7 @@ spend guards run on both the worker and the turn thread. Every test uses its own
 from __future__ import annotations
 
 import contextvars
+from datetime import datetime, timezone
 import importlib
 import os
 import sys
@@ -19,6 +20,7 @@ import pytest
 
 import hermes_lcm.escalation as escalation
 import hermes_lcm.leaf_prep as leaf_prep
+import hermes_lcm.summary_stamps as summary_stamps
 import hermes_lcm.survival_fit as survival_fit
 import hermes_lcm.tokens as tokens
 from hermes_lcm.compaction import select_oldest_leaf_chunk
@@ -1519,6 +1521,8 @@ def test_explicit_topic_matches_both_preparation_switches_off(
     tmp_path, provider, _isolated, monkeypatch, sweep, target, turns, topic,
 ):
     monkeypatch.setattr(time, "time", lambda: 1_800_000_000.0)
+    # Leaf prompts read datetime.now independently of the store clock.
+    monkeypatch.setattr(summary_stamps, "_summary_now", lambda: datetime.fromtimestamp(time.time(), timezone.utc))
     calls = []
 
     def summarize(prompt):

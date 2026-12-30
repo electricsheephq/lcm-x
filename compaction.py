@@ -5689,6 +5689,10 @@ class CompactionMixin:
                 serialized, clipped = self._serialize_messages_with_clip(
                     batch, **({"stamps": [stamps.get(id(message)) for message in batch]} if stamps else {}),
                 )
+                if (stamps and dates_by_default(self._config)
+                        and (clipped or count_tokens(serialized) > self._config.l3_truncate_tokens)):
+                    stamps, policy_context = None, ""
+                    serialized, clipped = self._serialize_messages_with_clip(batch)
                 if self._summary_route_stop_applies(state.force_overflow, None if clipped else serialized):
                     state.sweep_stop_reason = "summary_route_unavailable"
                     return "break", None

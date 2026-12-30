@@ -35,6 +35,20 @@ def test_stamps_follow_the_store_across_summer_and_a_move(tmp_path, monkeypatch)
                 assert f"({zone}, UTC{offset})" in summary_stamps.summary_policy_context(engine._config, merge=False)
 
 
+def test_shared_store_keeps_its_summary_zone_across_homes(tmp_path, monkeypatch):
+    zone = "Asia/Bangkok"
+    monkeypatch.setattr(rollup_periods, "host_zone", lambda config: (zone, rollup_periods.SET_ZONE_SOURCES[1]))
+    with engine_context(tmp_path, window=64000, allow_shared_database=True) as engine:
+        engine._ensure_storage()
+        assert engine._config._summary_day_zone == zone
+        assert engine._rebind_storage_for_home(str(tmp_path / "other"))
+        assert summary_stamps.summary_zone_name(engine._config) == zone
+        engine._config.database_path = ""
+        zone = "America/Los_Angeles"
+        assert engine._rebind_storage_for_home(str(tmp_path / "separate"))
+        assert summary_stamps.summary_zone_name(engine._config) == zone
+
+
 def test_full_leaf_adds_labels_only_within_both_limits():
     config = LCMConfig()
     fit = summary_stamps.leaf_labels_fit
