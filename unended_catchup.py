@@ -184,16 +184,18 @@ class UnendedCatchupMixin:
         """#3805. Check only the preceding binding of this exact route, before bind_session replaces it."""
         try:
             if (not conversation or not self._session_id or self._bypasses_lcm_context_management()
-                    or self._config.allow_shared_database or not (path := self._state_db_path()).is_file()):
+                    or self._config.allow_shared_database):
                 return
             state = self._lifecycle.get_by_conversation(conversation)
             if not state or not (sid := state.current_session_id or state.last_finalized_session_id):
                 return
+            if sid == self._session_id or not (path := self._state_db_path()).is_file():
+                return  # A continuing session brings its own active rows, including joined questions.
             keys = build_session_match_keys(sid, platform=self._session_platform)
             if any(matches_session_pattern(keys, p) for p in (
                     self._compiled_ignore_session_patterns, self._compiled_stateless_session_patterns)):
                 return
-            deadline = time.monotonic() + 0.035
+            deadline = time.monotonic() + 0.200
             with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=0)) as host:
                 host.set_progress_handler(lambda: int(time.monotonic() >= deadline), 500)
                 host.row_factory = sqlite3.Row
@@ -204,39 +206,49 @@ class UnendedCatchupMixin:
                         "SELECT 1 FROM sessions WHERE id=? AND session_key=? AND source=?",
                         (self._session_id, conversation, self._session_platform)).fetchone():
                     return
-                cursor = host.execute(
-                    "SELECT role, content, timestamp, message_uid, tool_calls, tool_name, tool_call_id, active, "
-                    "compacted, display_kind, _compressed_summary FROM messages WHERE session_id=? "
-                    "AND role IN ('user','assistant','tool') ORDER BY id DESC LIMIT 96", (sid,))
-                rows = []
-                for i, item in enumerate(cursor):
-                    if sid == self._session_id and item['active']:
-                        if not i and item['role'] == 'user':
-                            continue  # Hermes may already have written the next question.
-                        return  # A continuing session brings its own active rows, including joined questions.
-                    rows.append(dict(item))
-                    if item['role'] == 'user':
-                        break
-                else:
+
+                def answered(row):
+                    # Stop and restart can both leave an assistant notice between unanswered questions.
+                    return (row and row['role'] == 'assistant' and not row['tool_calls'] and row['content']
+                            and row['display_kind'] != 'failed_turn' and not row['content'].startswith((
+                                'Operation interrupted:', 'Gateway restarting:', 'Gateway shutting down:',
+                                'Your request was not processed.', 'Hermes restarted before it finished')))
+
+                active = "FROM messages WHERE session_id=? AND active=1 AND role IN ('user','assistant','tool') "
+                edge = "SELECT role, content, tool_calls, display_kind " + active
+                if answered(host.execute(edge + "ORDER BY id DESC LIMIT 1", (sid,)).fetchone()):
                     return
-                previous = next(cursor, None)
-            tail = rows[::-1]
-            if any(r['compacted'] or r['_compressed_summary'] or r['active'] != tail[0]['active']
-                   or not _valid_uid(r['message_uid']) or r['display_kind'] == 'content_refused' for r in tail):
+                questions = host.execute(
+                    "SELECT id " + active + "AND role='user' ORDER BY id DESC LIMIT 2", (sid,)).fetchall()
+                if not questions:
+                    return
+                for (start,) in questions:
+                    previous = host.execute(edge + "AND id<? ORDER BY id DESC LIMIT 1", (sid, start)).fetchone()
+                    if not previous or answered(previous):
+                        break
+                lineage = None
+                if host_message_uid_mode() != 'off':
+                    lineage = self._host_uid_lineage_key(sid, host=host)[0]
+                    if not lineage:
+                        return
+                tail = []
+                try:
+                    tail.extend(map(dict, host.execute(
+                        "SELECT role, content, timestamp, message_uid, tool_calls, tool_name, tool_call_id, "
+                        "compacted, display_kind, _compressed_summary " + active + "AND id>=? ORDER BY id LIMIT 400",
+                        (sid, start))))
+                except sqlite3.OperationalError as exc:
+                    if exc.sqlite_errorcode != sqlite3.SQLITE_INTERRUPT:
+                        raise
+            if any(r['compacted'] or r['_compressed_summary'] or not _valid_uid(r['message_uid'])
+                   or r['display_kind'] == 'content_refused' for r in tail):
                 return
             if len({r['message_uid'] for r in tail}) != len(tail):
                 return
-            last = tail[-1]
-            if last['role'] == 'assistant' and not last['tool_calls'] and last['content'] and not (
-                    last['display_kind'] == 'failed_turn' or last['content'].startswith((
-                        'Operation interrupted:', 'Gateway restarting:', 'Gateway shutting down:',
-                        'Your request was not processed.', 'Hermes restarted before it finished'))):
-                return
-            # /resume reconstructs this notice without its UID or time. Let normal ingest own it.
-            if (last['role'] == 'assistant' and not last['tool_calls'] and last['display_kind'] == 'failed_turn'
-                    and (last['content'] or '').startswith(('An earlier request in this chat was interrupted',
-                                                            'Hermes restarted before it finished'))):
-                tail.pop()
+            # /resume reconstructs crash notices without their UID or time. Normal ingest owns them.
+            tail = [r for r in tail if not (r['role'] == 'assistant' and r['display_kind'] == 'failed_turn'
+                    and (r['content'] or '').startswith(('An earlier request in this chat was interrupted',
+                                                         'Hermes restarted before it finished')))]
             for row in tail:
                 if row['tool_calls']:
                     row['tool_calls'] = json.loads(row['tool_calls'])
@@ -249,17 +261,12 @@ class UnendedCatchupMixin:
             if (not tail or not _complete_groups(tail)
                     or any(self._matches_ignore_message_patterns(row) for row in tail)):
                 return
-            self._append_cut_suffix(sid, conversation, tail, previous, deadline)
+            self._append_cut_suffix(sid, conversation, tail, previous, lineage)
         except Exception as exc:
             logger.debug("LCM could not recover a cut turn (%s)", type(exc).__name__)
 
-    def _append_cut_suffix(self, sid, conversation, tail, previous, deadline):
+    def _append_cut_suffix(self, sid, conversation, tail, previous, lineage):
         store = self._store
-        lineage = None
-        if host_message_uid_mode() != 'off':
-            lineage = self._host_uid_lineage_key(sid, timeout=0)[0]
-            if not lineage:
-                return
         stored = store.get_session_tail(sid, limit=len(tail) + 1)
         if any(row['conversation_id'] != conversation for row in stored):
             return
@@ -290,15 +297,15 @@ class UnendedCatchupMixin:
             return
         missing = tail[n:]
         names = _tool_result_names(missing)
-        protected = protect_messages_for_ingest(
-            missing, config=self._config, hermes_home=self._hermes_home, session_id=sid,
-            tool_name_hints=[names.get(i, '') for i in range(len(missing))], context_window_tokens=self.context_length)
-        tokens = [count_message_tokens(m) for m in protected]
-        if time.monotonic() >= deadline:
-            return
         with store._write_lock, _temporary_sqlite_busy_timeout([store.connection], 0), store.atomic(immediate=True):
             if store.get_session_tail(sid, limit=1) != stored[-1:]:
                 return
+            # Protection can create payload files. Claim the write and verify the tail first.
+            protected = protect_messages_for_ingest(
+                missing, config=self._config, hermes_home=self._hermes_home, session_id=sid,
+                tool_name_hints=[names.get(i, '') for i in range(len(missing))],
+                context_window_tokens=self.context_length)
+            tokens = [count_message_tokens(m) for m in protected]
             ids = store._append_protected_batch(
                 sid, protected, tokens, source=self._session_platform, conversation_id=conversation,
                 metadata_messages=missing, metadata_factory=lambda m, i: self._real_user_scaffold_metadata_rows(
@@ -307,10 +314,6 @@ class UnendedCatchupMixin:
                 store.add_host_uid_bindings(lineage, [(i, m['message_uid'], 'version' if m['message_uid'] in bound
                                                       else 'canonical', 'cut_turn')
                                                       for i, m in zip(ids, missing)])
-            if not tail[0]['active']:
-                ids += [old['store_id'] for row, old in zip(reversed(tail[:n]), reversed(stored)) if same(row, old)]
-                store.connection.executemany("INSERT OR IGNORE INTO metadata(key,value) VALUES (?, '1')",
-                    [(f'cut_withdrawn:{i}',) for i in ids])
 
     def _enqueue_unended_catchup(self, session_id, kwargs):
         try:

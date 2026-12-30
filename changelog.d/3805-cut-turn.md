@@ -1,2 +1,2 @@
-- Fix: when you start a new chat before the answer arrives, history search can now find the question and completed
-  tool rounds that Hermes saved. A question taken back with `/undo` stays out of new summaries (#3805).
+- Fix: when you start a new chat before an answer arrives, history search can find the question and completed
+  tool rounds that Hermes saved. Questions withdrawn with `/undo` are skipped during recovery (#3805).
