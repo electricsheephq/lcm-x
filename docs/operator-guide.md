@@ -23,9 +23,9 @@ Removed in v0.36.0 (#1246) and ignored. Each non-default or invalid value logs o
   `lcm_recall` instead. Blocks of this kind in stored messages are still recognized.
 - `LCM_ADAPTIVE_RETRIEVAL_ENABLED`: the tool `lcm_retrieve`, which chose between the other searches. The agent calls
   `lcm_recall`, `lcm_expand` and `lcm_compile_evidence` itself. Its stored answers still count as the agent's own.
-- `LCM_QUERY_VIEWS_ENABLED`: the evidence for a question, kept in the store for seven days. `lcm_evidence_pack` and
+- `LCM_QUERY_VIEWS_ENABLED`: a saved view of a question's evidence could be reused for seven days. `lcm_evidence_pack` and
   `lcm_compile_evidence` read the messages each time. The five `lcm_query_*` tables stay in the database, with the
-  exact quotes in them, also when a message is deleted. Three triggers go on adding a small row for each message (ids,
+  exact quotes in them after those seven days and even if a message is deleted. Three triggers add a small row for each message (ids,
   role, source and times, no text), so that an older version finds its tables complete.
 
 ## Requirements
