@@ -3,6 +3,7 @@ import pytest
 
 from hermes_lcm import leaf_prep
 from hermes_lcm.config import LCMConfig
+from hermes_lcm.dag import SummaryNode
 from hermes_lcm.tokens import count_messages_tokens
 from tests.test_787_slice1_background_leaf_prep import (
     _crossing_view, _engine, _frontier, _isolated as _isolated, _turn_end, provider as provider,
@@ -36,7 +37,7 @@ def _check(engine, before, view, result):
 
 @pytest.mark.parametrize("system", [True, False])
 @pytest.mark.parametrize("seconds", [37, 25])
-def test_only_both_preparations_limit_a_fitting_pass_to_one_leaf(
+def test_only_an_assisted_pass_with_both_preparations_limits_a_fitting_pass(
         make_engine, monkeypatch, install_provider, system, seconds):
     view = _view(8, with_tools=True)[0 if system else 1:]
     calls = []
@@ -44,6 +45,8 @@ def test_only_both_preparations_limit_a_fitting_pass_to_one_leaf(
         engine, _ = _case(make_engine, monkeypatch, "depth" if leaf and merge else None, view=view,
                           background_leaf_prep_enabled=leaf, background_merge_prep_enabled=merge)
         before = _stored_row_hashes(engine)
+        if leaf and merge:
+            engine._prepared_publication = engine._emission_binding()
         provider = install_provider(engine, *((seconds, SUMMARY),) * 8)
         result = _compress(engine, view)
         _check(engine, before, view, result)
@@ -334,8 +337,18 @@ def test_hidden_gap_publishes_in_the_job_that_closes_it_only_if_current(
         assert _isolated.wait_idle(60)
         assert provider.calls == ["lcm-leaf-prep"]
         assert published == ([] if late else [first.covered_store_ids])
+        assert getattr(engine, "_prepared_publication", None) == (None if late else engine._emission_binding())
         assert _frontier(engine) == (frontier if late else first.covered_end)
         assert leaf_prep.ready_chain(*key, _frontier(engine)) == ([first] if late else []) + saved
+        if not late:
+            # A held pass gets the old list from the host, without the node published during idle time.
+            monkeypatch.setattr(engine, "_hold_fit_only_applies", lambda *_: True)
+            shown = history[:int(system)] + history[int(system) + len(first.covered_store_ids):]
+            provider.calls.clear()
+            result = engine.compress(shown, current_tokens=175_000)
+            assert not provider.calls and engine._last_compression_noop_reason == "held"
+            assert result[-2:] == shown[-2:]
+            assert all(f"node {node.node_id})]" in str(result) for node in engine._summary_frontier_nodes())
     finally:
         engine.shutdown()
 
@@ -349,21 +362,13 @@ def test_hidden_leaves_do_not_spend_the_visible_leaf(make_engine, clock, provide
     engine.threshold_tokens = 150_000
     engine.ingest(history)
     before = _stored_row_hashes(engine)
+    engine._prepared_publication = engine._emission_binding()
     provider.hook = lambda: setattr(clock, "offset", clock.offset + 37)
 
     result = _compress(engine, view)
 
-    assert len(provider.calls) <= min(3, main_calls)
-    if hidden >= 130:
-        # The old extended clock could buy a fourth call. The hard bound leaves
-        # the list intact until the next turn, which resumes from the stored prefix.
-        assert len(provider.calls) == 3 and result == view
-        assert _leaves(engine) and engine.get_status()["no_progress_hold"]["reason"] == "hidden_only"
-        engine.note_turn_complete()
-        engine.note_turn_started()
-        provider.calls.clear()
-        result = _compress(engine, view)
-        assert len(provider.calls) <= 3
+    # #4026 grants the fourth call only while the host list has not yet moved.
+    assert len(provider.calls) <= main_calls
     assert engine._compress_host_rows_consumed > 0
     assert not engine._no_progress_hold
     assert count_messages_tokens(result) < count_messages_tokens(view)
@@ -398,8 +403,11 @@ def test_another_leaf_only_to_keep_unsummarized_rows_visible(
     engine.context_length, engine.threshold_tokens = window, window * 3 // 4
     engine.ingest(view)
     before = _stored_row_hashes(engine)
+    # The worker already published a hidden piece. The separate publication test checks this handoff.
+    engine._prepared_publication = engine._emission_binding()
     provider = install_provider(engine, *((seconds, SUMMARY),) * 12)
     result = _compress(engine, view)
+    assert "_prepared_publication" not in vars(engine)
     assert len(provider.calls) == expected
     assert max(deadline for _, _, deadline, _ in provider.calls) <= 120
     _check(engine, before, view, result)
@@ -420,6 +428,8 @@ def test_a_cut_cannot_extend_the_deadline_or_exceed_the_uncapped_sweep(
     engine = make_engine(**PREP, leaf_chunk_tokens=40_000, depth_target_ratio=.60, temporal_rollups_enabled=False)
     engine.threshold_tokens = 150_000
     engine.ingest(view)
+    # The worker already published a hidden piece. The separate publication test checks this handoff.
+    engine._prepared_publication = engine._emission_binding()
     provider = install_provider(engine, *((seconds, SUMMARY),) * 12)
     result = _compress(engine, view)
     assert len(provider.calls) == limit
@@ -427,3 +437,49 @@ def test_a_cut_cannot_extend_the_deadline_or_exceed_the_uncapped_sweep(
     assert result and result[-2:] == view[-2:]
     assert all(f"node {node.node_id})]" in str(result) for node in _leaves(engine))
     assert engine._prep_cut
+
+
+@pytest.mark.parametrize("system", [False, True])
+@pytest.mark.parametrize("condition", ["empty", "refused", "held", "failed", "other_chat", "prefix", "focus"])
+def test_without_a_usable_piece_the_pass_matches_preparation_off(
+        make_engine, clock, monkeypatch, provider, system, condition):
+    view = _view(72, with_tools=True)[int(not system):]
+    outcomes = []
+    for enabled in (False, True):
+        engine = make_engine(background_leaf_prep_enabled=enabled, background_merge_prep_enabled=enabled,
+                             leaf_chunk_tokens=40_000 if enabled else 24_000, depth_target_ratio=.60 if enabled else 0,
+                             temporal_rollups_enabled=False, proactive_recall_enabled=False)
+        engine.threshold_tokens = 150_000
+        if condition == "prefix":
+            # 30k is above the ordinary merge threshold but below the worker's 40k piece.
+            for i in range(6):
+                engine._dag.add_node(SummaryNode(session_id=engine._session_id, summary=f"group {i}",
+                                                 token_count=5_000, source_token_count=20_000, created_at=i))
+        engine.ingest(view)
+        if enabled and condition == "other_chat":
+            engine._prepared_publication = {**engine._emission_binding(), "conversation_id": "other"}
+        elif enabled and condition not in ("empty", "prefix", "focus"):
+            if condition == "held":
+                monkeypatch.setattr(leaf_prep, "_single_slot_hold", lambda job: True)
+            if condition == "failed":
+                provider.result = TimeoutError("timed out")
+            _turn_end(engine, view)
+            if condition == "refused":
+                assert provider.calls
+                monkeypatch.setattr(engine, "_prepared_chunk_consumption", lambda *a, **k: ([], []))
+            elif condition == "held":
+                assert not provider.calls
+            else:
+                assert provider.calls
+        before = _stored_row_hashes(engine)
+        provider.calls.clear()
+        prompts = []
+        provider.result = lambda prompt: prompts.append(prompt) or SUMMARY
+        provider.hook = lambda: setattr(clock, "offset", clock.offset + 10)
+        result = _compress(engine, view, focus_topic="topic" if condition == "focus" else None)
+        _check(engine, before, view, result)
+        outcomes.append((len(prompts), [node.source_ids for node in _leaves(engine)], result))
+        provider.calls.clear()
+        provider.hook = None
+    assert outcomes[0][0] > 1
+    assert outcomes[1] == outcomes[0]

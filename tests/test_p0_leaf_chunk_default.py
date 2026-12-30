@@ -30,7 +30,8 @@ def threshold_sweep(tmp_path, monkeypatch, request):
         for i in range(48)
     ] + [{"role": "user" if i % 2 == 0 else "assistant", "content": f"tail {i}"} for i in range(24)]
 
-    def fake_leaf(chunk, focus_topic=None, deadline=None):
+    def fake_leaf(chunk, focus_topic=None, deadline=None, *, ordinary_budget=None):
+        assert ordinary_budget == 24_000
         return chunk, count_messages_tokens(chunk), "Earlier facts.\nExpand for details about: facts", 1, 0
 
     monkeypatch.setattr(engine, "_summarize_leaf_chunk_with_rescue", fake_leaf)
@@ -64,7 +65,7 @@ def test_p0_sweep_prefix_target_capped_by_threshold(threshold_sweep):
     engine.compress(messages, current_tokens=max(engine.threshold_tokens, count_messages_tokens(messages)))
     telemetry = engine.get_status()["threshold_full_sweep"]
     assert engine._config.leaf_chunk_tokens == 40_000
-    assert telemetry["summary_prefix_target_tokens"] == min(40_000, int(0.25 * engine.threshold_tokens))
+    assert telemetry["summary_prefix_target_tokens"] == min(24_000, int(0.25 * engine.threshold_tokens))
 
 
 @pytest.mark.parametrize("threshold_sweep", [32_000], indirect=True)
@@ -89,7 +90,7 @@ def test_p0_small_window_sweep_condenses_to_a_quarter_of_threshold(threshold_swe
     telemetry = engine.get_status()["threshold_full_sweep"]
     assert telemetry["condensation_passes"] >= 1
     assert telemetry["summary_prefix_tokens_after"] <= 6_000
-    assert telemetry["stop_reason"] == "depth_target_reached"
+    assert telemetry["stop_reason"] == "summary_prefix_target_reached"
 
 
 def test_p0_default_leaf_rescue_shrinks_below_the_chunk_for_a_small_context_summariser(tmp_path, monkeypatch, caplog):

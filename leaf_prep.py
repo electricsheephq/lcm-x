@@ -502,6 +502,9 @@ class _LeafPrep:
         self._pass = threading.local()
         # times in a row that a chat's leaves were lost unused; kept by discard(), or any engine's shutdown would end a brake
         self._refused_passes: OrderedDict[tuple, int] = OrderedDict()
+        # Last idle gap, and consecutive pieces overtaken by this chat's foreground.
+        self._idle_gaps: dict[tuple, float] = {}
+        self._overtaken: dict[tuple, int] = {}
         # one worker spend guard per profile (Hermes home, store), kept across other profiles' jobs
         self._spend_guards: "OrderedDict[tuple, tuple]" = OrderedDict()
         self._piece_limits: OrderedDict[tuple, int] = OrderedDict()  # only the worker reads and writes these
@@ -574,12 +577,31 @@ class _LeafPrep:
         with self._condition:
             return self._generations.get(db_path, 0)
 
+    def turn_started(self, key: tuple) -> None:
+        # Measure before the turn: time spent waiting for foreground calls cannot help preparation.
+        with self._condition:
+            if key not in self._turn_ends:
+                return
+            gap = time.monotonic() - self._turn_ends[key]
+            if self._overtaken.get(key, 0) >= _BRAKE_AFTER_PASSES:
+                if gap < max(1.0, self._idle_gaps[key] * 1.5):
+                    return
+                self._overtaken.pop(key)
+            self._idle_gaps[key] = gap
+
+    def _passed_over(self, key: tuple) -> None:
+        with self._condition:
+            if key in self._idle_gaps:
+                self._overtaken[key] = self._overtaken.get(key, 0) + 1
+
     def turn_ended(self, key: tuple) -> None:
         with self._condition:
             self._turn_ends[key] = time.monotonic()
             self._turn_ends.move_to_end(key)
             if len(self._turn_ends) > _PER_PROCESS:
-                self._turn_ends.popitem(last=False)
+                old, _ = self._turn_ends.popitem(last=False)
+                self._idle_gaps.pop(old, None)
+                self._overtaken.pop(old, None)
 
     @contextmanager
     def expects_a_job(self, key: tuple):
@@ -778,6 +800,7 @@ class _LeafPrep:
             if stale:
                 self._remove_locked(key, stale, "frontier_moved")
                 if not chain:  # passes went over the whole chain without looking at it: as useless as a refusal
+                    self._passed_over(key)
                     self._note_refused(key)
             return chain
 
@@ -809,6 +832,7 @@ class _LeafPrep:
         key = (str(db_path), conversation_id)
         with self._condition:
             self._remove_locked(key, [leaf], None)
+            self._overtaken.pop(key, None)
             self.counters["promoted"] += 1
         if (used := getattr(self._pass, "used", None)) is not None:
             used[key] = True
@@ -1088,6 +1112,7 @@ class _LeafPrep:
             chain = self.peek_leaf_chain(job, frontier)
             if work.start_frontier != (chain[-1].covered_end if chain else frontier):
                 reason = "compaction_went_past"
+                self._passed_over(job.key)
         self._count(f"late_{kind}_{'dropped' if reason else 'kept'}")
         logger.info("LCM background %s preparation ended after a compaction: conversation=%s outcome=%s",
                     kind, job.conversation_id, reason or "kept")
@@ -1152,6 +1177,9 @@ class _LeafPrep:
     def _gives_way(self, job: _Job) -> bool:
         """To a turn in any chat, and an early job to a chat near its trigger."""
         with self._condition:
+            # Looking up the chain in this job can itself discover the second late piece.
+            if self._overtaken.get(job.key, 0) >= _BRAKE_AFTER_PASSES:
+                return True
             if self._foreground_active() or job.early and any(not other.early for other in self._jobs_due()):
                 job.interrupted = True  # only the dispatcher takes it back, so the merges don't begin after interrupted leaves
             return job.interrupted
@@ -2268,6 +2296,7 @@ def _cut_publisher(engine, job, cut):
             finally:
                 dag._db_lock.release()
             e._last_compacted_store_id = job.frontier = leaf.covered_end
+            e._prepared_publication = cut[0]
             _LEAF_PREP.promoted(*job.key, cached)
             e._schedule_embedding_maintenance()
             # The insert committed the days and scope to the outbox. Let maintenance take the writer.

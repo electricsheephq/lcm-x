@@ -279,6 +279,7 @@ class _CompressionState:
     started_oversized: bool = False
     depth_target_tokens: int = 0
     prepared_depth_only: bool = False
+    prepared_since_pass: bool = False
     uncapped_leaf_savings: int = 0
     depth_load_addend: int = 0
     depth_token_scale: float = 1.0
@@ -1041,7 +1042,7 @@ class CompactionMixin:
         if self._config.dynamic_leaf_chunk_enabled:
             working_leaf_chunk_tokens = self._working_leaf_chunk_tokens(raw_tokens_outside_tail)
         else:
-            working_leaf_chunk_tokens = self._config.leaf_chunk_tokens
+            working_leaf_chunk_tokens = self._foreground_leaf_minimum(self._config.leaf_chunk_tokens)
             ctx_cap = self._context_aware_leaf_cap()
             if ctx_cap is not None and working_leaf_chunk_tokens > ctx_cap:
                 working_leaf_chunk_tokens = ctx_cap
@@ -1055,6 +1056,13 @@ class CompactionMixin:
                 raw_tokens_outside_tail,
             )
         return True, "eligible raw backlog outside fresh tail", raw_tokens_outside_tail
+
+    def _foreground_leaf_minimum(self, minimum: int) -> int:
+        # The worker's piece size must not block a smaller follow-up pass, including its preflight.
+        if (not self._config.dynamic_leaf_chunk_enabled and self._config.leaf_chunk_tokens == 40_000
+                and self._config.config_sources.get("leaf_chunk_tokens", "default") == "default"):
+            return min(minimum, _FREE_EXIT_CHUNK_TOKENS)
+        return minimum
 
     def _context_aware_leaf_cap(self) -> int | None:
         """Return a context-proportional cap for leaf chunk sizing.
@@ -3899,6 +3907,8 @@ class CompactionMixin:
         self._compaction_request.below_threshold_cleanup_only = False
         self._compaction_request.automatic_request = False
         self._compaction_request.hold_fit_only_requested = False
+        published = self.__dict__.pop("_prepared_publication", None)
+        state.prepared_since_pass = published is not None and published == self._emission_binding()
 
         if not messages:
             self._last_compression_status = "noop"
@@ -4163,6 +4173,11 @@ class CompactionMixin:
                 state.working_messages,
                 insert_missing_tool_stubs=False,
             )
+            if state.prepared_since_pass:
+                # The worker advanced the frontier behind the host's back. Include its nodes before fitting.
+                sanitized_messages = self._assemble_committed_compaction_context(
+                    sanitized_messages, state.working_messages, sys.maxsize,
+                )
             self._ingest_cursor = len(sanitized_messages)
             self._last_compression_status = "noop"
             self._last_compression_noop_reason = "held"
@@ -4311,9 +4326,13 @@ class CompactionMixin:
                 or budget.catchup_ended):
             return
         if state.prepared_depth_only:
-            # Even a cut that would hide raw rows cannot extend the hard deadline.
-            budget.end_catchup()
-            return
+            # #4026: hidden leaves advance the store but leave the list unchanged. Keep catch-up
+            # open only from the first hidden publication to the first visible saving.
+            if self._compress_host_rows_consumed:
+                budget.end_catchup()
+                return
+            if not self._compress_hidden_rows_consumed:
+                return
         strike = self._hung_summary_strike
         if strike is not None and strike[0] == self._hold_conversation_key():
             budget.end_catchup()
@@ -4539,7 +4558,8 @@ class CompactionMixin:
             and (state.promoted_leaves or state.sweep_summary_prefix_before > state.sweep_target_tokens)
             and self._summary_route_available()
         )
-        if prepared_first or legacy_admitted:
+        # A focus topic bypasses the caches, but still needs the ordinary schedule below.
+        if prepared_first or legacy_admitted or state.prepared_depth_only:
             if legacy_admitted:
                 state.budget.leaf_reserve = self._time_kept_for_leaf(state)
 
@@ -4573,6 +4593,27 @@ class CompactionMixin:
                     if self._compress_binding_changed() or self._compaction_is_closing():
                         return "return", state.host_messages
                     frontier_after = self._summary_frontier_tokens()
+                # Here the first promotion has either committed or been refused, and cached merges
+                # have been tried. A queued job or an unusable piece bought no foreground time.
+                if (state.prepared_depth_only and not state.promoted_leaves and not cached_passes
+                        and not state.prepared_since_pass):
+                    state.prepared_depth_only = False
+                    # The worker's larger default piece must not postpone an ordinary prefix merge.
+                    if (self._config.leaf_chunk_tokens == 40_000
+                            and self._config.config_sources.get("leaf_chunk_tokens", "default") == "default"):
+                        state.sweep_target_tokens = self._summary_sweep_target_tokens(
+                            state.working_messages, leaf_chunk_tokens=24_000,
+                        )
+                        state.started_oversized = state.sweep_summary_prefix_before > state.sweep_target_tokens
+                        self._last_threshold_full_sweep["summary_prefix_target_tokens"] = state.sweep_target_tokens
+                    if (self._config.depth_target_ratio == .60
+                            and self._config.config_sources.get("depth_target_ratio", "default") == "default"):
+                        state.depth_target_tokens = 0
+                        state.depth_token_scale = 1.0
+                        state.depth_load_addend = 0
+                        for key in ("depth_target_tokens", "fixed_load_tokens", "whole_prompt_tokens_after",
+                                    "depth_target_met", "depth_token_scale"):
+                            self._last_threshold_full_sweep.pop(key, None)
                 # A typed /compress that is still on prepared leaves here had no call to make: it asks for no merge either.
                 merge_waits = prepared_first and (self._prepared_work_is_enough(
                     state, saved=frontier_before - frontier_after,
@@ -6396,7 +6437,8 @@ class CompactionMixin:
                 return list(rows[:end])
 
         def enough_for_a_leaf(waiting):
-            return (waiting >= self._working_leaf_chunk_tokens(waiting) or self._pressure_yield_tail_token_limit > 0
+            minimum = self._foreground_leaf_minimum(self._working_leaf_chunk_tokens(waiting))
+            return (waiting >= minimum or self._pressure_yield_tail_token_limit > 0
                     or state.fit_would_strand or state.critical_budget_pressure and (
                         state.deferred_maintenance_active or state.typed_on_prepared and state.typed_passes > 0))
 
@@ -6422,9 +6464,11 @@ class CompactionMixin:
                 waiting = waiting_tokens(len(candidate_raw) - len(rest))
 
         # Ready pieces keep their own boundaries. Cap the call, including stored rows and saved previews.
-        if (state.threshold_full_sweep_active and not state.forced and not state.preparing_promotion
+        if (not state.forced and not state.force_overflow and not state.preparing_promotion
                 and self._config.background_leaf_prep_enabled and self._config.background_merge_prep_enabled
-                and self._config.leaf_chunk_tokens > _FREE_EXIT_CHUNK_TOKENS):
+                and self._config.leaf_chunk_tokens > _FREE_EXIT_CHUNK_TOKENS
+                and (state.threshold_full_sweep_active
+                     or self._foreground_leaf_minimum(self._config.leaf_chunk_tokens) == _FREE_EXIT_CHUNK_TOKENS)):
             leaf.ordinary_budget = _FREE_EXIT_CHUNK_TOKENS
         if leaf.hidden_backlog:
             leaf.to_compact = []
@@ -6882,7 +6926,6 @@ class CompactionMixin:
         threshold_full_sweep_active = state.threshold_full_sweep_active
         budget = state.budget
         sweep_deadline = state.sweep_deadline
-        sweep_target_tokens = state.sweep_target_tokens
         sweep_summary_prefix_before = state.sweep_summary_prefix_before
         critical_budget_pressure = state.critical_budget_pressure
         deferred_maintenance_active = state.deferred_maintenance_active
@@ -7368,7 +7411,6 @@ class CompactionMixin:
         state.sweep_deadline = sweep_deadline
         state.sweep_raw_drained = sweep_raw_drained
         state.sweep_stop_reason = sweep_stop_reason
-        state.sweep_target_tokens = sweep_target_tokens
         state.threshold_full_sweep_active = threshold_full_sweep_active
         state.working_messages = working_messages
         transfer, returned = self._condense_after_leaves(state, focus_topic, warn_rejected)
@@ -7390,7 +7432,6 @@ class CompactionMixin:
         state.promoted_leaves = promoted_leaves
         state.recovery_assembly_cap = recovery_assembly_cap
         state.sweep_summary_prefix_before = sweep_summary_prefix_before
-        state.sweep_target_tokens = sweep_target_tokens
         state.threshold_full_sweep_active = threshold_full_sweep_active
         state.working_messages = working_messages
         return self._finish_with_leaf(state, messages, current_tokens)

@@ -3719,6 +3719,8 @@ class LCMEngine(
         """#3448: the host counts its compactions per turn. A turn that ended in an error reached no turn-end call."""
         if not self._bypasses_lcm_context_management():
             self._passes_over_threshold = 0
+            if self._config.background_leaf_prep_enabled and self._conversation_id:
+                leaf_prep._LEAF_PREP.turn_started((str(self._store.db_path), self._conversation_id))
 
     def note_turn_complete(self) -> None:
         """#597/#922/#904: end turn-paced holds at the end of a foreground turn of this engine (never a
@@ -13380,13 +13382,13 @@ class LCMEngine(
             self._largest_fresh_tail = (self._conversation_id, tail, turn)
         return tail, turn
 
-    def _summary_sweep_target_tokens(self, messages=None) -> int:
+    def _summary_sweep_target_tokens(self, messages=None, *, leaf_chunk_tokens=None) -> int:
         target = int(self._config.summary_prefix_target_tokens)
         if target <= 0:
             if self._config.summary_prefix_target_ratio > 0 and self.context_length > 0:
                 target = int(self._config.summary_prefix_target_ratio * self.context_length)
             else:
-                target = int(self._config.leaf_chunk_tokens)
+                target = int(leaf_chunk_tokens or self._config.leaf_chunk_tokens)
                 if self.threshold_tokens > 0:
                     # Keep a small window's summary prefix from filling the threshold (rc3).
                     target = min(target, int(self.threshold_tokens * compaction._DEFAULT_SWEEP_TARGET_THRESHOLD_SHARE))

@@ -97,14 +97,14 @@ def test_carrier_first_sweep_decisions_at_defaults(make_engine, advances):
         "summary_nodes": engine._dag.get_session_node_count("S"),
         "stored_rows_unchanged": engine._store.get_session_messages("S", limit=1_000) == stored,
     }
-    # The 60% depth target stops the sweep before the pass budget.
+    # No prepared work was used. Keep the unassisted sweep measured on main at 347b7f5fe.
     assert decisions == {
-        "leaf_passes": 9,
+        "leaf_passes": 12,
         "promoted_leaves": 0,
-        "stop_reason": "depth_target_reached",
-        "returned_rows": 36,
-        "returned_tokens": 34_778,
-        "summary_nodes": 10,
+        "stop_reason": "pass_budget_exhausted",
+        "returned_rows": 26,
+        "returned_tokens": 30_322,
+        "summary_nodes": 13,
         "stored_rows_unchanged": True,
     }
 
