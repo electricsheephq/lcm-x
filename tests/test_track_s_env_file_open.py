@@ -262,14 +262,12 @@ def test_schema_engine_serves_the_current_engine(load, monkeypatch):
 
     default = listed()
     assert set(runner.R.PUBLIC_TOOLS) <= set(default)
-    # The env applied before the lookup reaches the shell: disabled tools and guidance v2.
+    # The env applied before the lookup reaches the shell: disabled tools reach the schema lookup.
     monkeypatch.setenv("LCM_DISABLED_TOOLS", "lcm_describe")
     assert "lcm_describe" not in listed() and set(runner.R.PUBLIC_TOOLS) - {"lcm_describe"} <= set(listed())
     monkeypatch.delenv("LCM_DISABLED_TOOLS")
-    monkeypatch.setenv("LCM_RECALL_GUIDANCE", "v2")
     bare = lcm_engine.LCMEngine.get_tool_schemas(lcm_engine.LCMEngine.__new__(lcm_engine.LCMEngine))
-    assert {schema["name"]: schema for schema in bare} != listed()
-    assert listed()["lcm_recall"]["description"].startswith(default["lcm_recall"]["description"] + " ")
+    assert {schema["name"]: schema for schema in bare} == listed() == default
     # main() builds the lookup shell through the helper, not a bare shell (probe() is stubbed in the main() tests).
     source = inspect.getsource(runner.main)
     assert "schema_engine(m)" in source and "LCMEngine.__new__" not in source

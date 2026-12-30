@@ -1,13 +1,10 @@
-"""#1188 unit 1: read-only anchor windows and opt-in recall guidance."""
-import ast
-import importlib.util
+"""#1188 unit 1: read-only anchor windows and recall continuation."""
 import json
 from pathlib import Path
 
 import pytest
 
-from hermes_lcm import schemas, tools
-from hermes_lcm.config import LCMConfig
+from hermes_lcm import tools
 from tests import test_lcm_recall
 
 recall_engine = test_lcm_recall.recall_engine
@@ -31,15 +28,9 @@ def outputs(e):
             'load_session': tools.lcm_load_session({'session_id': 'a'}, engine=e)}
 
 
-def test_config_and_default_output_bytes(orchard, monkeypatch):
+def test_default_output_bytes(orchard):
     # This control is captured on b1768887 before product edits.
     assert outputs(orchard) == json.loads(GOLDEN.read_text())['outputs']
-    assert LCMConfig().recall_guidance == 'v1'
-    monkeypatch.setenv('LCM_RECALL_GUIDANCE', 'v2')
-    cfg = LCMConfig.from_env()
-    assert cfg.recall_guidance == 'v2'
-    monkeypatch.setenv('LCM_RECALL_GUIDANCE', 'invalid')
-    assert LCMConfig.from_env().recall_guidance == 'v1'
 
 
 def test_anchor_window_clamps_ownership_and_cursor(orchard, monkeypatch):
@@ -146,9 +137,8 @@ def test_anchor_continuation_keeps_scanned_boundary(orchard, monkeypatch, mode):
 
 
 @pytest.mark.parametrize('strict', [False, True])
-def test_v2_delta_seen_tail_session_counts(orchard, strict):
+def test_delta_seen_tail_keeps_novel_reference(orchard, strict):
     e = orchard
-    e._config.recall_guidance = 'v2'
     e._config.recall_reference_strict = strict
     args = {'query': 'orchard', 'detail': 'answer_ready', 'limit': 3, 'seen_refs': []}
     initial = json.loads(tools.lcm_recall(args, engine=e))
@@ -156,14 +146,10 @@ def test_v2_delta_seen_tail_session_counts(orchard, strict):
     seen = [h['exact_ref'] for h in initial['hits'][1:]]
     result = json.loads(tools.lcm_recall({**args, 'limit': 1, 'seen_refs': seen}, engine=e))
     assert result['delta']['novel_ref_count'] == 1
-    assert result['provenance']['answer_ready']['sessions_delivered'] == 1
-    assert result['provenance']['answer_ready']['sessions_in_pool'] == 3
-    assert 'more_available' not in result['provenance']['answer_ready']
 
 
-def test_v2_strict_delta_session_cap_reports_continuation(orchard):
+def test_strict_delta_session_cap_reports_continuation(orchard):
     e = orchard
-    e._config.recall_guidance = 'v2'
     e._config.recall_reference_strict = True
     ids = [e._store.append('cap', {'role': 'user', 'content': f'needle row {i}'})
            for i in range(7)]
@@ -177,9 +163,8 @@ def test_v2_strict_delta_session_cap_reports_continuation(orchard):
     assert e._store.connection.total_changes == changes
 
 
-def test_v2_strict_delta_post_budget_rejection_reports_continuation(orchard, monkeypatch):
+def test_strict_delta_post_budget_rejection_reports_continuation(orchard, monkeypatch):
     e = orchard
-    e._config.recall_guidance = 'v2'
     e._config.recall_reference_strict = True
     ids = [e._store.append(f'deferred-{i}', {'role': 'user', 'content': f'needle row {i}'})
            for i in range(26)]
@@ -201,9 +186,8 @@ def test_v2_strict_delta_post_budget_rejection_reports_continuation(orchard, mon
     assert e._store.connection.total_changes == changes
 
 
-def test_v2_strict_delta_refill_keeps_session_blocked_tail(orchard, monkeypatch):
+def test_strict_delta_refill_keeps_session_blocked_tail(orchard, monkeypatch):
     e = orchard
-    e._config.recall_guidance = 'v2'
     e._config.recall_reference_strict = True
     ids = [e._store.append(sid, {'role': 'user', 'content': f'needle row {i}'})
            for i, sid in enumerate(['A'] * 5 + ['B', 'A'])]
@@ -219,82 +203,6 @@ def test_v2_strict_delta_refill_keeps_session_blocked_tail(orchard, monkeypatch)
     second = json.loads(tools.lcm_recall(
         {**args, 'seen_refs': args['seen_refs'] + first['delta']['novel_refs']}, engine=e))
     assert [h['store_id'] for h in second['hits']] == ids[6:]
-
-
-@pytest.mark.parametrize('strict', [False, True])
-def test_v2_delta_adds_no_hydration_or_store_reads(orchard, monkeypatch, strict):
-    from hermes_lcm import recall_delivery
-    e = orchard
-    e._config.recall_reference_strict = strict
-    for i in range(8):
-        e._store.append(f'reads-{i}', {'role': 'user', 'content': f'needle row {i}'})
-    counts = [0, 0]
-    original, get_batch = recall_delivery.deliver_recall, e._store.get_batch
-    def deliver(ordered, **kw):
-        hydrate = kw['hydrate']
-        def counted(*a, **options):
-            counts[0] += 1
-            return hydrate(*a, **options)
-        kw['hydrate'] = counted
-        return original(ordered, **kw)
-    def batch(*a, **kw):
-        counts[1] += 1
-        return get_batch(*a, **kw)
-    monkeypatch.setattr(recall_delivery, 'deliver_recall', deliver)
-    monkeypatch.setattr(e._store, 'get_batch', batch)
-    args = {'query': 'needle', 'detail': 'answer_ready', 'limit': 1, 'seen_refs': []}
-    tools.lcm_recall(args, engine=e)
-    baseline = counts[:]
-    counts[:] = [0, 0]
-    e._config.recall_guidance = 'v2'
-    tools.lcm_recall(args, engine=e)
-    assert counts == baseline
-
-
-@pytest.mark.parametrize('strict', [True, False])
-@pytest.mark.parametrize('count,limit', [(0, 8), (2, 2), (3, 2), (20, 10)])
-def test_v2_continuation_and_hydration_budget(orchard, strict, count, limit):
-    e = orchard
-    for i in range(count):
-        e._store.append(f'pool-{i}', {'role': 'user', 'content': 'pear orchard', 'timestamp': 1})
-    e._config.recall_guidance = 'v2'
-    e._config.recall_reference_strict = strict
-    args = {'query': 'pear', 'detail': 'answer_ready', 'limit': limit}
-    result = json.loads(tools.lcm_recall(args, engine=e))
-    signal = result['provenance']['answer_ready']
-    assert signal['sessions_delivered'] == len({h['session_id'] for h in result['hits']})
-    assert signal['sessions_in_pool'] == count
-    assert 'more_available' not in signal
-    e._config.recall_guidance = 'v1'
-    old = json.loads(tools.lcm_recall(args, engine=e))['provenance']['answer_ready']
-    assert not {'sessions_delivered', 'sessions_in_pool', 'more_available'} & old.keys()
-
-
-def test_v2_response_cap_counts_delivered_sessions(orchard, monkeypatch):
-    for sid in ('a', 'b', 'c'):
-        orchard._store.append(sid, {'role': 'user', 'content': 'pear ' + 'x' * 2000})
-    orchard._config.recall_guidance = 'v2'
-    monkeypatch.setattr(tools, '_LCM_RECALL_RESPONSE_CHAR_CAP', 4700)
-    raw = tools.lcm_recall({'query': 'pear', 'detail': 'answer_ready'}, engine=orchard)
-    result = json.loads(raw)
-    signal = result['provenance']['answer_ready']
-    assert signal['sessions_delivered'] == len({h['session_id'] for h in result['hits']}) < 3
-    assert signal['sessions_in_pool'] == 3
-    assert 'more_available' not in signal
-    assert len(raw) <= 4700
-
-
-def test_guidance_selector_is_import_free_and_preserves_inputs():
-    spec = importlib.util.spec_from_file_location('standalone_1188', schemas.__file__)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    before = json.dumps([schemas.LCM_RECALL, schemas.LCM_LOAD_SESSION])
-    selected = module.recall_guidance_schemas([schemas.LCM_RECALL, schemas.LCM_LOAD_SESSION], 'v2')
-    assert selected[0]['parameters']['properties']['min_sessions']['maximum'] == 10
-    assert 'anchor_store_id' in json.dumps(selected)
-    assert json.dumps([schemas.LCM_RECALL, schemas.LCM_LOAD_SESSION]) == before
-    assert not any(isinstance(n, (ast.Import, ast.ImportFrom))
-                   for n in ast.walk(ast.parse(Path(schemas.__file__).read_text())))
 
 
 @pytest.fixture
@@ -319,7 +227,7 @@ def internal_recall(recall_engine, monkeypatch):
 
 
 @pytest.mark.parametrize("consumer", ["pack", "proposal", "auto", "requirements"])
-def test_internal_evidence_ignores_guidance(internal_recall, monkeypatch, consumer):
+def test_internal_evidence_reads_ranked_recall(internal_recall, monkeypatch, consumer):
     from types import SimpleNamespace
     from hermes_lcm import answer_contract, evidence_compiler, evidence_pack
     e, plugin = internal_recall
@@ -341,30 +249,4 @@ def test_internal_evidence_ignores_guidance(internal_recall, monkeypatch, consum
             return tools.lcm_evidence_pack({}, engine=e)
         return json.loads(tools.lcm_compile_evidence(
             {"question": "needle", "mode": consumer}, engine=e))
-    expected = invoke()
-    assert len(json.loads(expected["context"])["hits"]) == 1
-    e._config.recall_guidance = "v2"
-    assert invoke() == expected
-    external = json.loads(e.handle_tool_call("lcm_recall", args))
-    assert external["provenance"]["answer_ready"]["sessions_delivered"] == 1
-    assert "more_available" not in external["provenance"]["answer_ready"]
-
-
-def test_baseline_disables_guidance(orchard, monkeypatch):
-    from hermes_lcm.engine import LCMEngine
-    e = orchard
-    e._config.recall_guidance = 'v2'
-    e._config.embeddings_enabled = True
-    captured = []
-    monkeypatch.setattr(tools, 'lcm_recall', lambda args, **kw:
-                        captured.append(kw) or '{"hits": []}')
-    spec = importlib.util.spec_from_file_location('hermes_lcm.anchor_hook',
-                                                 Path(tools.__file__).with_name('__init__.py'))
-    plugin = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(plugin)
-    e._disabled_tool_names = lambda: set()
-    e.handle_tool_call = lambda *a, **kw: LCMEngine.handle_tool_call(e, *a, **kw)
-    plugin._answer_ready_baseline(e, 'orchard', {})
-    assert len(captured) == 1
-    assert all('min_sessions' not in kw and kw.get('recall_guidance') == 'v1'
-               for kw in captured)
+    assert len(json.loads(invoke()["context"])["hits"]) == 1
