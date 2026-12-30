@@ -3576,7 +3576,9 @@ class LCMEngine(
         if not self._bypasses_lcm_context_management():
             self._passes_over_threshold = 0
             if self._config.background_leaf_prep_enabled and self._conversation_id:
-                leaf_prep._LEAF_PREP.turn_started((str(self._store.db_path), self._conversation_id))
+                leaf_prep._LEAF_PREP.turn_started(
+                    (str(self._store.db_path), self._conversation_id),
+                    hosted=getattr(self._config, "_preparation_hosted", False))
 
     def note_turn_complete(self) -> None:
         """#597/#922/#904: end turn-paced holds at the end of a foreground turn of this engine (never a

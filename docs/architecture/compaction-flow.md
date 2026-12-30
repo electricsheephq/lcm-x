@@ -194,7 +194,9 @@ A typed `/compress` makes no call for it and leaves the place to the next compac
 
 Nothing that happens in another chat ends a job for good. A turn in any chat
 holds back local, unknown and single-slot routes, even after an explicit opt-in.
-Hosted routes can use the single worker during turns. The worker reads only
+Both the chat model and the summary route must be hosted because Hermes
+can fall back to the chat model. The worker checks the profile at enqueue
+and before each call, reusing the parsed file until it changes. It reads only
 through the last stored ID at enqueue, then excludes the fresh tail. Jobs that
 can publish a survival cut still wait for quiet. The queue, each piece and
 each attempt check the same rule (`_blocked`). Compaction blocks new calls. A job that finds no background call left waits until enough of them

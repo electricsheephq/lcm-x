@@ -552,7 +552,8 @@ class _LeafPrep:
         # A survival cut can take the writer. Only read-only jobs may overlap a turn.
         return self._foreground_active() and (
             self._compressing or getattr(job, "end_store_id", None) is None or job.publisher is not None
-            or job.route_identity[0] in self._idle_only
+            or not job.config._preparation_hosted
+            or (job.db_path, job.config._preparation_route) in self._idle_only
         )
 
     def _jobs_due(self) -> list[_Job]:
@@ -589,10 +590,11 @@ class _LeafPrep:
     def _pause_seconds(self, key: tuple) -> float:
         return min(600.0, max(1.0, self._idle_gaps[key] * 1.5))
 
-    def turn_started(self, key: tuple) -> None:
+    def turn_started(self, key: tuple, *, hosted=False) -> None:
         # Local jobs can use only the gap. Hosted jobs also check elapsed time at turn end.
         with self._condition:
-            if key not in self._turn_ends:
+            # Keep the last complete interval until we know the length of this hosted turn.
+            if key not in self._turn_ends or (hosted and key in self._idle_gaps):
                 return
             gap = time.monotonic() - self._turn_ends[key]
             if self._overtaken.get(key, 0) >= _BRAKE_AFTER_PASSES:
@@ -1984,8 +1986,10 @@ class _PrepCall:
     def try_record_call(self):
         from .engine import LeafPrepUnavailable
 
+        job = self.job
+        if job.end_store_id is not None:
+            job.config._preparation_hosted = job.config.preparation_during_turn(job.hermes_home)
         with self.state._condition:
-            job = self.job
             if job.dropped or self.state._blocked(job):
                 job.interrupted = True
                 job.tries[self.sources > 0, self.leaf if self.sources else self.first_id] -= not self.asked
@@ -2043,7 +2047,7 @@ class _PrepCall:
                 with self.state._condition:
                     if self.job.end_store_id is not None and (self.during_turn or self.state._turns):
                         routes = self.state._idle_only
-                        routes[self.job.route_identity[0]] = None
+                        routes[self.job.db_path, self.job.config._preparation_route] = None
                         if len(routes) > _PER_PROCESS:
                             routes.popitem(last=False)
                 backoff = max(0.0, self.guard.backoff_seconds)
@@ -2190,6 +2194,8 @@ def enqueue_after_turn(engine, history) -> bool:
         threshold, window, engine._config.leaf_chunk_tokens, start_early=engine._config.background_merge_prep_enabled,
         depth_target_ratio=engine._config.depth_target_ratio if engine._config.threshold_full_sweep_enabled else 0.0)
     key = str(engine._store.db_path), engine._conversation_id
+    if hasattr(engine._config, "_preparation_hosted"):
+        engine._config._preparation_hosted = engine._config.preparation_during_turn(engine._hermes_home)
     if getattr(engine._config, "_preparation_hosted", False):
         _LEAF_PREP.turn_started(key)  # count the turn before resetting the clock for this chat
     _LEAF_PREP.turn_ended(key)

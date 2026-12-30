@@ -14,13 +14,21 @@ from tests.test_787_slice1_background_leaf_prep import provider as provider
 from tests.test_preparation_defaults import CLOUD, LOCAL
 
 
+def _profile(home, main, compression):
+    model = "".join(f"  {k}: {v}\n" for k, v in main.items())
+    aux = "".join(f"    {k}: {v}\n" for k, v in compression.items())
+    (home / "config.yaml").write_text(f"model:\n{model}auxiliary:\n  compression:\n{aux}")
+
+
 @pytest.fixture
 def chat(tmp_path, monkeypatch, _isolated, provider):
     engines = []
 
-    def start(route=CLOUD, *, opt_in=False, **settings):
+    def start(route=CLOUD, *, opt_in=False, compression=None, **settings):
         home = tmp_path / str(len(engines))
-        monkeypatch.setattr("hermes_lcm.config._load_hermes_config_yaml", lambda *a: {"model": route})
+        home.mkdir()
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        _profile(home, route, compression or {})
         if opt_in:
             monkeypatch.setenv("LCM_BACKGROUND_LEAF_PREP_ENABLED", "true")
         else:
@@ -153,3 +161,92 @@ def test_withdrawn_messages_never_publish_the_inflight_answer(chat, provider, _i
     assert result and "Withdrawn work" not in str(result)
     assert all("Withdrawn work" not in node.summary for node in engine._dag.get_session_nodes("S"))
     assert not leaf_prep.has_cached_leaf(engine._store.db_path, "conv", 0)
+
+
+HOSTED = {"provider": "openrouter", "model": "x/y"}
+
+
+@pytest.mark.parametrize("switch", [False, True], ids=["profile", "model-switch"])
+def test_local_main_fallback_waits_out_a_ten_minute_turn(chat, provider, _isolated, monkeypatch, switch):
+    now = SimpleNamespace(value=100.)
+    monkeypatch.setattr(leaf_prep, "time", SimpleNamespace(monotonic=lambda: now.value))
+    engine = chat(CLOUD if switch else LOCAL, compression=HOSTED)
+    if switch:
+        engine.update_model("local-main", WINDOW, **LOCAL)
+    assert engine._config.background_leaf_prep_enabled
+    landed = []
+
+    def fallback(prompt):
+        # Hermes tries the main agent after the hosted provider refuses.
+        route = getattr(escalation._summary_call, "route", None)
+        if isinstance(route, dict):
+            route.update(provider="custom", model="local-main", fallback_label="main-agent(custom)", failure="429")
+        landed.append(bool(_isolated._turns))
+        return SUMMARY
+
+    provider.result = fallback
+    _isolated.mark_turn("S", "busy", active=True)
+    _turn_end(engine, _crossing_view(engine))
+    now.value += 600
+    assert _isolated.wait_idle(10) and not landed
+    _isolated.mark_turn("S")
+    assert _isolated.wait_idle(10) and len(landed) == 12 and not any(landed)
+
+
+@pytest.mark.parametrize("change", [LOCAL, {"max_concurrency": 1}, None], ids=["local", "one-slot", "unreadable"])
+@pytest.mark.parametrize("after", [0, 1], ids=["before-queue", "after-first-call"])
+def test_live_edit_defers_the_next_call(chat, provider, _isolated, change, after):
+    engine = chat(opt_in=True, compression=HOSTED)
+
+    def edit():
+        home = engine._store.db_path.parent
+        if change:
+            _profile(home, CLOUD, HOSTED | change)
+        else:
+            (home / "config.yaml").write_text("model: [")
+
+    if after:
+        provider.hook = edit
+    else:
+        edit()
+    _isolated.mark_turn("S", "busy", active=True)
+    _turn_end(engine, _crossing_view(engine))
+    assert len(provider.calls) == after
+    _isolated.mark_turn("S")
+    assert _isolated.wait_idle(10) and len(provider.calls) > after
+
+
+def test_equal_hosted_turns_do_not_release_the_pause(chat, provider, _isolated, monkeypatch):
+    now = SimpleNamespace(value=100.)
+    monkeypatch.setattr(leaf_prep, "time", SimpleNamespace(monotonic=lambda: now.value))
+    engine = chat()
+    key = str(engine._store.db_path), "conv"
+    view = _crossing_view(engine)
+    _isolated.turn_ended(key)
+    for elapsed, should_prepare in ((80, True), (80, True), (80, False), (119, False), (120, True)):
+        now.value += 20
+        engine.note_turn_started()
+        now.value += elapsed - 20
+        _isolated.ready_chain(*key, 99999)
+        before = len(provider.calls)
+        _turn_end(engine, view)
+        assert (len(provider.calls) > before) == should_prepare
+
+
+def test_refusal_follows_summary_route_across_model_switch(chat, provider, _isolated, monkeypatch):
+    now = SimpleNamespace(value=100.)
+    for module in (leaf_prep, escalation):
+        monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: now.value))
+    engine = chat(compression=HOSTED)
+    view = _crossing_view(engine)
+    provider.result = RuntimeError("429 too many requests")
+    _isolated.mark_turn("other", "busy", active=True)
+    _turn_end(engine, view)
+    assert len(provider.calls) == 1
+    provider.result = SUMMARY
+    now.value += 1801
+    engine.update_model("other", WINDOW, provider="anthropic")
+    _turn_end(engine, view)
+    assert len(provider.calls) == 1
+    _isolated.mark_turn("other")
+    assert _isolated.wait_idle(10) and len(provider.calls) > 1

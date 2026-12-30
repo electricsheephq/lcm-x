@@ -222,8 +222,10 @@ Releases are cut from a `release/*` branch, so the version a `main` checkout rep
 (`plugin.yaml`) can be older than the latest release. Verify a release by its tag and commit.
 The manifest and runtime discovery list 13 tools. `LCM_DISABLED_TOOLS` can hide any of them.
 
-On known hosted models, LCM-X can prepare summaries and merges while you
-or a helper are working. One background request at a time can run in each
+LCM-X can prepare summaries and merges while you or a helper are working
+if both the chat model and the summary route are hosted. Hermes can fall
+back to the chat model if a summary request fails.
+One background request at a time can run in each
 process. It uses older messages stored before the turn and leaves the recent
 end of the chat alone. Compaction still takes priority.
 A provider with a shared limit can delay your request. If a background call
