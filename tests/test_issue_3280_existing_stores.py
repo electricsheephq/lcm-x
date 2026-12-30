@@ -46,12 +46,12 @@ def older(host, opened, tmp_path, monkeypatch):  # noqa: F811
         for key, value in settings.items():
             setattr(h.config, key, value)
 
-        def update(**zones):
+        def update_as(zones=None, **chosen):
             host.process(**(zones or {"hermes": BKK}))
-            engine = opened(path, **settings)
+            engine = opened(path, **chosen)
             h.calls.clear()
             return engine
-        h.update = update
+        h.update_as, h.update = update_as, lambda **zones: update_as(zones, **settings)
         return h
 
     yield make
@@ -103,6 +103,25 @@ def test_whoever_has_chosen_keeps_the_store_as_it_is(older, settings):
         h.settle()
         assert stored_rollup_zone(h.dag.connection) is None and not h.calls
     assert not {NOTE, MOVE, FIRST} & set(_metadata(h.path))
+
+
+def test_a_store_that_had_the_persons_days_by_the_switch_moves_when_the_switch_goes(older):
+    """Its days have the right borders and the older form, which the newer weeks cannot be made of."""
+    h = older(12, local_days=True, summary_time_zone=BKK)
+    h.update()
+    h.settle()
+    assert _metadata(h.path)["rollup_time_zone"] == BKK and not _texts(h) and NOTE not in _metadata(h.path)
+    h.config.local_days, h.config.summary_time_zone = None, "UTC"
+    h.update_as(local_days=None, summary_time_zone="UTC")
+    h.settle()
+    noted = _metadata(h.path)
+    assert (noted[NOTE], noted[FIRST]) == (BKK, "1") and noted[MOVE]
+    assert {("day", "2026-06-11"), ("day", "2026-06-10"), ("week", "2026-06-01")} <= _texts(h)
+    assert not [row for row in _rows(h) if row[3] == "failed"]
+    # Once, as in every other store.
+    h.update_as(local_days=None, summary_time_zone="UTC")
+    h.settle()
+    assert _only_the_new_day(h) and _metadata(h.path) == noted
 
 
 def test_readers_move_nothing_and_the_descriptions_say_what_the_opening_will_do(older, host, opened):  # noqa: F811

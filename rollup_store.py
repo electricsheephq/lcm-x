@@ -193,7 +193,12 @@ class RollupStore:
 
     def _calendar_settled(self, noted: str | None) -> bool:
         # No note means UTC days. A store gets a note only once local days are on.
-        return (noted or "UTC") == self.calendar.name and (noted is not None or not self.calendar.enabled)
+        return ((noted or "UTC") == self.calendar.name and (noted is not None or not self.calendar.enabled)
+                and not self._move_is_due())
+
+    def _move_is_due(self) -> bool:
+        """A store that had the person's days by the setting moves, too: its texts have the older form."""
+        return self.calendar.noted and stored_day_move(self._conn) == ""
 
     def _move_waits(self, *, repair_clock: bool = False) -> bool:
         note = (stored_day_move(self._conn) or "") if self.calendar.noted else ""
@@ -230,7 +235,7 @@ class RollupStore:
                 self.zone_lost |= not self._calendar_settled(noted)
                 return noted is not None
             old = noted or "UTC"
-            if old != self.calendar.name:
+            if old != self.calendar.name or self._move_is_due():
                 moves = stored_day_move(self._conn) is not None
                 self._reset_calendar_rows(RollupCalendar(old), park=moves)
                 self.zone_moved = True

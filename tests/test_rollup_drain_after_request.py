@@ -281,7 +281,7 @@ def test_requested_dates_survive_the_pass_deadline(tmp_path, monkeypatch, drain_
     assert passes == [requested, requested if expire_before_seeding else requested[1:]]
 
 
-@pytest.mark.parametrize("why", ["time over before the days", "store cannot be written"])
+@pytest.mark.parametrize("why", ["time over before the days", "store cannot be written", "the days cannot be written"])
 def test_requested_dates_are_given_up_when_no_pass_gets_to_them(tmp_path, monkeypatch, drain_clock, why):
     """Without an end the same pass would run again every second for as long as the process lives."""
     requested = (("day", (drain_clock - timedelta(days=3)).date().isoformat()),)
@@ -297,12 +297,12 @@ def test_requested_dates_are_given_up_when_no_pass_gets_to_them(tmp_path, monkey
     def fail(*args, **kwargs):
         nonlocal elapsed
         elapsed = 5.0
-        if why == "store cannot be written":
+        if why != "time over before the days":
             raise sqlite3.OperationalError("database or disk is full")
 
     monkeypatch.setattr(engine_module, "run_rollup_maintenance", observe_pass)
     monkeypatch.setattr(engine_module, "_SEED_RETRY_SECONDS", 0.01)
-    monkeypatch.setattr(rollup_builder.RollupStore, "drain_invalidations", fail)
+    monkeypatch.setattr(rollup_builder.RollupStore, "seed_missing" if why == "the days cannot be written" else "drain_invalidations", fail)
     monkeypatch.setattr(rollup_builder, "monotonic", lambda: elapsed)
 
     with engine_context(tmp_path, embeddings_enabled=False, rollup_maintenance_budget_ms=5_000) as engine:

@@ -1613,13 +1613,10 @@ def _rollup_route_available(config: LCMConfig, circuit_breaker: object | None) -
 def _seed_closed_periods(connection, store, scope, seed, now, within_budget, *, day_candidate=None, wrong=None,
                          remaining=None) -> None:
     targets = []
-    ordered = sorted(seed, key=lambda period: period[1], reverse=True)
-    if remaining is not None:
-        remaining.clear()
+    ordered, left = sorted(seed, key=lambda period: period[1], reverse=True), []
     for index, (kind, period_start) in enumerate(ordered):
         if not within_budget():
-            if remaining is not None:
-                remaining.extend(ordered[index:])
+            left = ordered[index:]
             break
         try:
             start, last = _period_window(kind, period_start)
@@ -1643,6 +1640,8 @@ def _seed_closed_periods(connection, store, scope, seed, now, within_budget, *, 
         if has_content:
             targets.append((kind, start_key, scope))
     store.seed_missing(targets)
+    if remaining is not None:
+        remaining[:] = left  # Only now: a write that fails before leaves every day for the next pass.
 
 
 def _day_due(connection, config, scope, day, end, now, calendar) -> bool:
