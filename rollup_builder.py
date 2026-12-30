@@ -1792,17 +1792,19 @@ def run_rollup_maintenance(
                 request_follow_up()
             return True
 
+        if seed_remaining is not None:
+            seed_remaining.extend(seed)  # Before the store is opened: another process can hold it.
         store = RollupStore(dag.db_path, moves_zone=not continuation or bool(seed))
         # The one place a pass turns the configuration into its calendar.
         calendar = store.calendar = store_calendar(store.connection, config)
         config = store.resolve_first_level(config)
         noted = store.reconcile_calendar()
         if store.zone_lost:
+            if seed_remaining is not None:
+                seed_remaining.clear()  # The texts belong to another zone for up to a day: no use in trying again now.
             return 0
         # A move or a dated request in a moved store can be a finished chat's only pass.
         rebuilding = store.zone_moved or bool(seed and noted and stored_day_move(store.connection))
-        if seed_remaining is not None:
-            seed_remaining.extend(seed)
         if time_budget_reached():
             return 0
         store.drain_invalidations(event_limit=256, day_budget=256)

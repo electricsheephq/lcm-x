@@ -113,6 +113,8 @@ def test_a_store_that_had_the_persons_days_by_the_switch_moves_when_the_switch_g
     assert _metadata(h.path)["rollup_time_zone"] == BKK and not _texts(h) and NOTE not in _metadata(h.path)
     h.config.local_days, h.config.summary_time_zone = None, "UTC"
     h.update_as(local_days=None, summary_time_zone="UTC")
+    answer = h.recent("yesterday")  # Before the first pass the messages and summaries of the day answer, not the old text.
+    assert answer["fallback_reason"] == "time_zone" and answer["window"]["start"] == "2026-06-10T17:00:00Z"
     h.settle()
     noted = _metadata(h.path)
     assert (noted[NOTE], noted[FIRST]) == (BKK, "1") and noted[MOVE]

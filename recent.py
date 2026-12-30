@@ -1103,10 +1103,12 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline)
                     return here
                 from_here = said_here and proven
                 family, rollup_family_error = _snapshot_family(store, engine, scope, from_here) if enabled else ([scope], None)
-                moved = enabled and not calendar.unknown and stored_day_move(conn) is not None
+                move = stored_day_move(conn) if enabled and not calendar.unknown else None
+                moved = move is not None
                 # Read the zone note in the rollups' snapshot. Rollups of another
                 # zone are missing for every path below, the legacy one included.
-                mismatch = enabled and (calendar.unknown or (stored_rollup_zone(conn) or "UTC") != calendar.name)
+                mismatch = enabled and (calendar.unknown or (stored_rollup_zone(conn) or "UTC") != calendar.name
+                                        or calendar.noted and move == "")  # The texts of the older form go with the first pass.
                 if mismatch:
                     rollups, reason = [], "time_zone"
                     enabled = False
