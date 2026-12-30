@@ -1492,7 +1492,8 @@ def test_rollup_scheduler_caps_seeds_across_calls(tmp_path, monkeypatch):
     try:
         assert scheduler.schedule(("seed-cap-test", "blocker"), blocker)
         assert blocker_started.wait(timeout=WAIT_SECONDS)
-        for offset in (0, 15, 30, 45, 60, 75):
+        engine._schedule_rollup_maintenance("seed-cap", seed=starts[:31])
+        for offset in (31, 46, 61, 76):
             engine._schedule_rollup_maintenance("seed-cap", seed=starts[offset:offset + 20])
         release_blocker.set()
         assert engine.drain_rollup_maintenance(timeout=WAIT_SECONDS)

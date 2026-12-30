@@ -697,6 +697,8 @@ or stale, the reader can request a background build. The current response uses
 the evidence already available.
 When an [existing store moves to its own days](operator-guide.md#existing-stores), the first question already uses
 the local window. The same dated evidence answers while the new day, week and month texts are being built.
+Older weeks and months can have less detail until you ask. The answer marks incomplete coverage, and a month question
+requests all its waiting days in the chats it reads.
 Each newly composed section names its `source` and can report a `rollup_miss`.
 `empty_ranges` lists days without messages in the chats looked at, with the open day checked up to now.
 The reader checks the conversation family by stored time first, then checks the

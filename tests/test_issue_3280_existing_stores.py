@@ -7,7 +7,7 @@ off, which is what a release without the store's own zone does. The real v0.34.2
 import json
 import sqlite3
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import date, datetime, timedelta
 
 import pytest
@@ -152,22 +152,30 @@ def test_a_move_costs_at_most_45_texts_and_older_days_come_when_asked_for(older)
     assert len(h.calls) == 7 and ("week", "2026-04-06") in _texts(h)
 
 
-def test_a_day_that_never_had_a_row_waits_for_a_question_too(older):
+def test_periods_from_an_invalidation_already_queued_wait_while_new_events_release_them(older):
     """Rollups were turned on late: without this an old week would bring its days, they the next week, and so on."""
     h = older(60)
     with h.store.connection as conn:
         conn.execute("DELETE FROM lcm_rollups WHERE period_kind='day' AND period_start<'2026-05-27'")
-    h.leaf(days._ts(date(2026, 5, 10), 4), "An invalidation pending at the update.")
+        conn.execute("DELETE FROM lcm_rollups WHERE (period_kind, period_start) IN "
+                     "(('week', '2026-04-06'), ('month', '2026-04-01'))")
+    pending_day = date(2026, 4, 8)
+    h.leaf(days._ts(pending_day, 4), "An invalidation pending at the update.")
     h.update()
     h.settle()
     assert min(start for kind, start in _texts(h) if kind == "day") == "2026-05-27" and len(h.calls) < 20
-    assert h.store.get_rollup("day", "2026-05-10", days.SCOPE)["source_fingerprint"] == "waits:"
-    h.recent("date:2026-05-10")
-    h.run(seed=h.seeds.pop())
-    assert ("day", "2026-05-10") in _texts(h)
-    h.leaf(days._ts(date(2026, 4, 8), 4), "Coverage first published after the update.")
+    targets = (("day", str(pending_day)), ("week", "2026-04-06"), ("month", "2026-04-01"))
+
+    def fingerprints():
+        return [h.store.get_rollup(kind, start, days.SCOPE)["source_fingerprint"] for kind, start in targets]
+
+    assert fingerprints() == ["waits:"] * 3
+    h.leaf(days._ts(pending_day, 5), "Coverage first published after the update.")
+    h.store.calendar = store_calendar(h.dag.connection, h.config)
+    assert h.store.drain_invalidations() == 1
+    assert fingerprints() == [None] * 3
     h.settle()
-    assert ("day", "2026-04-08") in _texts(h)
+    assert ("day", str(pending_day)) in _texts(h)
 
 
 def test_going_back_to_utc_days_costs_no_more_than_the_way_there(older):
@@ -181,16 +189,21 @@ def test_going_back_to_utc_days_costs_no_more_than_the_way_there(older):
     assert set(h.served(days.PERIODS)) == {"UTC"}
 
 
-def test_the_limit_is_one_of_the_store_and_the_busiest_chat_comes_first(older):
-    h = older(4, scopes=[f"a-short-one-{n}" for n in range(30)])
-    for n in range(20):
-        h.leaf(days._ts(LAST - timedelta(days=n + 1)), "Entry.", scope=days.SCOPE)
+def test_exactly_45_periods_by_newest_day_across_chats(older):
+    h = older(80)
+    other_day = LAST + timedelta(days=1)
+    h.leaf(days._ts(other_day, 2), "Newer day.", scope="short-chat")
+    h.leaf(days._ts(LAST, 2), "Another day in the same week.", scope="short-chat")
     h.settle()
     h.update()
-    h.run()
-    kept = dict(h.store.connection.execute(
-        "SELECT scope, COUNT(*) FROM lcm_rollups WHERE period_kind='day' AND COALESCE(source_fingerprint, '') NOT GLOB 'waits:*' GROUP BY 1").fetchall())
-    assert kept[days.SCOPE] == 20 and 0 < sum(kept.values()) - 20 < 15
+    h.store.calendar = store_calendar(h.dag.connection, h.config)
+    h.store.reconcile_calendar()
+    kept = {(kind, start, scope) for kind, start, scope, _, _, fingerprint, _ in _rows(h) if fingerprint is None}
+    assert len(kept) == 45
+    assert {("day", str(other_day), "short-chat"), ("week", "2026-06-08", "short-chat"),
+            ("month", "2026-06-01", "short-chat")} <= kept
+    kept_days = sorted(start for kind, start, scope in kept if kind == "day" and scope == days.SCOPE)
+    assert kept_days == [str(other_day - timedelta(days=n)) for n in reversed(range(len(kept_days)))]
 
 
 def test_beside_an_older_version_a_store_moves_once_in_24_hours(older):
@@ -291,12 +304,72 @@ def test_a_store_that_is_being_written_gets_its_zone_at_the_next_opening(older, 
         started = time.monotonic()
         rollup_periods.note_day_zone(conn, LCMConfig(), h.path, new=False)
         conn.commit()
+        assert rollup_periods.engine_calendar(h.engine()).name == BKK
         assert time.monotonic() - started < 2
         assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5_000
         other.rollback()
     assert NOTE not in _metadata(h.path)
     h.update()
     assert _metadata(h.path)[NOTE] == BKK
+
+
+def test_a_first_open_that_loses_the_insert_race_uses_the_winning_zone(older, host):  # noqa: F811
+    h = older(3)
+    host.process(hermes=BKK)
+    choose = rollup_periods._own_zone
+    conn = h.dag.connection
+
+    def other_process(*args, **kwargs):
+        zone = choose(*args, **kwargs)
+        conn.execute("INSERT INTO metadata VALUES (?, ?)", (NOTE, TYO))
+        return zone
+
+    h.patch.setattr(rollup_periods, "_own_zone", other_process)
+    rollup_periods.note_day_zone(conn, LCMConfig(), h.path, new=False)
+    conn.commit()
+    metadata = _metadata(h.path)
+    assert metadata[NOTE] == TYO and not {MOVE, FIRST} & metadata.keys()
+    assert rollup_periods._opened_stores[str(h.path.resolve())] == TYO
+
+
+def test_move_rechecks_the_wait_after_getting_the_writer_lock(older):
+    h = older(3)
+    h.update()
+    store = h.store
+    store.calendar = store_calendar(h.dag.connection, h.config)
+    real_write = store._write_transaction
+    mark = h.clock.current.isoformat()
+
+    @contextmanager
+    def other_process():
+        with h.dag.connection as conn:
+            conn.execute("UPDATE metadata SET value=? WHERE key=?", (mark, MOVE))
+        with real_write():
+            yield
+
+    h.patch.setattr(store, "_write_transaction", other_process)
+    store.reconcile_calendar()
+    assert store.zone_lost and not store.zone_moved
+    assert stored_rollup_zone(store.connection) is None and _metadata(h.path)[MOVE] == mark
+
+
+def test_a_future_move_time_waits_24_hours_from_the_corrected_clock(older):
+    h = older(3)
+    engine = h.update()
+    h.settle()
+    h.config.local_days = False
+    h.run()
+    h.config.local_days = None
+    h.clock.current -= timedelta(days=4)
+    corrected = h.clock.current
+    deadline = corrected + timedelta(hours=24)
+    assert f"after {deadline:%Y-%m-%d %H:%M} UTC" in _own_days_line(engine)
+    assert h.run() == 0 and _metadata(h.path)[MOVE] == corrected.isoformat()
+    h.clock.current = deadline - timedelta(seconds=1)
+    assert h.run() == 0 and stored_rollup_zone(h.store.connection) == "UTC"
+    h.clock.current = deadline
+    h.run()
+    assert stored_rollup_zone(h.store.connection) == BKK
 
 
 def test_the_operator_sees_how_far_the_move_is(older):

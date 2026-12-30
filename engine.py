@@ -4519,7 +4519,8 @@ class LCMEngine(
                     pending.after_compaction |= after_compaction
                     # A fresh compaction coalesced with a continuation still gets its initial retry.
                     pending.initial_catchup |= after_compaction and not continuation
-                    for target in seed[:16]:
+                    # A month question can request all its days in one pass.
+                    for target in seed[:31]:
                         if len(pending.seeds) >= 64:
                             break
                         pending.seeds.add(target)

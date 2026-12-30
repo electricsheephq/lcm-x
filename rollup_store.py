@@ -195,9 +195,20 @@ class RollupStore:
         # No note means UTC days. A store gets a note only once local days are on.
         return (noted or "UTC") == self.calendar.name and (noted is not None or not self.calendar.enabled)
 
-    def _move_waits(self) -> bool:
-        moved = (stored_day_move(self._conn) or "").removesuffix(SET_MOVE) if self.calendar.noted else ""
-        if not moved or datetime.now(timezone.utc) - datetime.fromisoformat(moved) >= DAY_MOVE_PAUSE:
+    def _move_waits(self, *, repair_clock: bool = False) -> bool:
+        note = (stored_day_move(self._conn) or "") if self.calendar.noted else ""
+        moved = note.removesuffix(SET_MOVE)
+        if not moved:
+            return False
+        now, since = datetime.now(timezone.utc), datetime.fromisoformat(moved)
+        if since > now:
+            if not repair_clock:
+                return False  # Recheck and anchor the wait under the writer lock.
+            moved = now.isoformat()
+            suffix = SET_MOVE if note.endswith(SET_MOVE) else ""
+            self._conn.execute("UPDATE metadata SET value=? WHERE key=?", (moved + suffix, DAY_MOVE_KEY))
+            since = now
+        if now - since >= DAY_MOVE_PAUSE:
             return False
         if (self.db_path, moved) not in _waits_logged:
             _waits_logged.add((self.db_path, moved))
@@ -215,7 +226,7 @@ class RollupStore:
         with self._write_transaction():
             self._conn.execute("BEGIN IMMEDIATE")
             noted = stored_rollup_zone(self._conn)
-            if self._calendar_settled(noted) or self._own_zone_differs() or self._move_waits():
+            if self._calendar_settled(noted) or self._own_zone_differs() or self._move_waits(repair_clock=True):
                 self.zone_lost |= not self._calendar_settled(noted)
                 return noted is not None
             old = noted or "UTC"
@@ -299,11 +310,8 @@ class RollupStore:
         """Queue at most 45 periods across the store, counting each day's parents."""
         conn, keep = self._conn, set()
         rows = conn.execute("""
-            SELECT d.period_start, d.scope FROM lcm_rollups d JOIN (
-                SELECT scope, COUNT(*) AS days, MAX(period_start) >= (SELECT date(MAX(period_start), '-7 days')
-                    FROM lcm_rollups WHERE period_kind='day') AS recent
-                FROM lcm_rollups WHERE period_kind='day' GROUP BY scope) chat ON chat.scope = d.scope
-            WHERE d.period_kind='day' ORDER BY chat.recent DESC, chat.days DESC, d.scope, d.period_start DESC
+            SELECT period_start, scope FROM lcm_rollups
+            WHERE period_kind='day' ORDER BY period_start DESC, scope
         """)
         for day, scope in rows:
             periods = set(zip(("day", "week", "month"), self._period_starts_for_day(day), (scope,) * 3))
@@ -1026,7 +1034,7 @@ class RollupStore:
             return 0
         # Every drain, from any caller, first moves the store to this calendar.
         # An empty outbox then still takes no writer lock.
-        self.reconcile_calendar()
+        noted = self.reconcile_calendar()
         if not self.has_pending_invalidations():
             return 0
         with self._zone_checked_write() as matches:
@@ -1043,15 +1051,15 @@ class RollupStore:
             ).fetchall()
             if not rows:
                 return 0
-            moved = (stored_day_move(self._conn) or "").removesuffix(SET_MOVE) if self.calendar.noted else ""
-            cutoff = self.calendar.day(datetime.fromisoformat(moved)).isoformat() if moved else ""
-            pending = self._conn.execute("SELECT value FROM metadata WHERE key=?", (_DAY_MOVE_OUTBOX_KEY,)).fetchone() if cutoff else None
+            pending = self._conn.execute(
+                "SELECT value FROM metadata WHERE key=?", (_DAY_MOVE_OUTBOX_KEY,),
+            ).fetchone() if noted else None
             before_move = int(pending[0]) if pending else 0
             processed_days = 0
             for row in rows:
                 # Pending history must share the migration's budget. Coverage published
                 # after it can create new periods through the normal invalidation path.
-                before = cutoff if row["event_id"] <= before_move else ""
+                parked = WAITS_FINGERPRINT if row["event_id"] <= before_move else None
                 start = self.calendar.day(float(row["covered_start"]))
                 end = self.calendar.day(float(row["covered_end"]))
                 if end < start:
@@ -1070,17 +1078,20 @@ class RollupStore:
                         INSERT INTO lcm_rollups(
                             period_kind, period_start, scope, status, source_fingerprint
                         ) VALUES
-                            ('day', ?, ?, 'stale', CASE WHEN ? < ? THEN 'waits:' END),
-                            ('week', ?, ?, 'stale', CASE WHEN date(?, '+6 days') < ? THEN 'waits:' END),
-                            ('month', ?, ?, 'stale', CASE WHEN date(?, '+1 month', '-1 day') < ? THEN 'waits:' END)
+                            ('day', ?, ?, 'stale', ?),
+                            ('week', ?, ?, 'stale', ?),
+                            ('month', ?, ?, 'stale', ?)
                         ON CONFLICT(period_kind, period_start, scope) DO UPDATE SET
                             status='stale', generation=lcm_rollups.generation + 1,
-                            lease_expires_at=NULL, lease_nonce=''
+                            lease_expires_at=NULL, lease_nonce='',
+                            source_fingerprint=CASE WHEN excluded.source_fingerprint IS NULL
+                                AND lcm_rollups.source_fingerprint='waits:'
+                                THEN NULL ELSE lcm_rollups.source_fingerprint END
                         """,
                         (
-                            day_start, str(row["scope"]), day_start, before,
-                            week_start, str(row["scope"]), week_start, before,
-                            month_start, str(row["scope"]), month_start, before,
+                            day_start, str(row["scope"]), parked,
+                            week_start, str(row["scope"]), parked,
+                            month_start, str(row["scope"]), parked,
                         ),
                     )
                     current += timedelta(days=1)

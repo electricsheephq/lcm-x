@@ -1793,8 +1793,8 @@ def run_rollup_maintenance(
         noted = store.reconcile_calendar()
         if store.zone_lost:
             return 0
-        # A change of zone that used up the budget leaves a follow-up to build.
-        rebuilding = store.zone_moved
+        # A move or a dated request in a moved store can be a finished chat's only pass.
+        rebuilding = store.zone_moved or bool(seed and noted and stored_day_move(store.connection))
         if time_budget_reached():
             return 0
         store.drain_invalidations(event_limit=256, day_budget=256)

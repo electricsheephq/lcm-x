@@ -1,8 +1,12 @@
 """A store moving to its own days answers from the evidence in those days."""
 
 import json
+import re
+import sqlite3
+from contextlib import closing
 from datetime import date
 
+from hermes_lcm import rollup_builder
 from hermes_lcm.rollup_periods import stored_rollup_zone
 from tests import test_issue_3280_local_days as days
 from tests.test_issue_3280_existing_stores import older  # noqa: F401
@@ -30,12 +34,92 @@ def test_a_question_can_queue_older_days_beyond_its_probe_limit(older):  # noqa:
     h.update()
     h.settle()
     h.patch.setattr(days.recent, "MAX_DAY_PROBES", 2)
-    h.recent("month:2026-03")
+    answer = h.recent("month:2026-03")
+    assert answer["truncated"]
     seeds = h.seeds.pop()
-    assert len(seeds) == 16 and seeds[0] == ("day", "2026-03-31") and seeds[-1] == ("day", "2026-03-16")
+    assert seeds == tuple(("day", f"2026-03-{day:02d}") for day in range(31, 0, -1))
     h.run(seed=seeds)
-    h.recent("month:2026-03")
-    assert h.seeds.pop()[0] == ("day", "2026-03-15")
+    h.settle()
+    assert all(h.store.get_rollup("day", start, days.SCOPE)["status"] == "ready" for _, start in seeds)
+
+
+def test_yesterday_recovers_all_60_facts_from_a_finished_computer_chat(older, opened):  # noqa: F811
+    h = older(2)
+    closed, yesterday = "finished", date(2026, 6, 11)
+    facts = {f"fact-{n:02}" for n in range(60)}
+    for n, fact in enumerate(sorted(facts)):
+        details = "background detail " * 56
+        h.leaf(days._ts(yesterday, 2) + n, fact + " " + details if n < 48 else details + fact, scope=closed)
+    h.leaf(days._ts(yesterday, 20), "following-day-fact", scope=closed)
+    with h.dag.connection as conn:
+        conn.execute("UPDATE messages SET conversation_id=session_id, source='cli'")
+    with closing(sqlite3.connect(h.path.with_name("state.db"))) as conn, conn:
+        conn.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, parent_session_id TEXT, source TEXT, model_config TEXT)")
+        conn.execute("INSERT INTO sessions VALUES (?, NULL, 'cli', NULL)", (closed,))
+    h.patch.setattr(days.recent, "_person_asks", lambda _: True)
+    calls = []
+
+    def model(text, **_kwargs):
+        calls.append(text)
+        return " ".join(sorted(set(re.findall(r"fact-\d\d|following-day-fact", text)))) or "Entry.", 1
+
+    h.patch.setattr(rollup_builder, "summarize_with_escalation", model)
+
+    def maintain(scope, **kwargs):
+        return rollup_builder.run_rollup_maintenance(h.dag, h.config, scope, **kwargs)
+
+    scheduled = []
+
+    def ask(engine):
+        engine._session_id, engine._session_platform, engine._conversation_id = days.SCOPE, "cli", days.SCOPE
+        engine._schedule_rollup_maintenance = lambda scope, *, seed: scheduled.append((scope, seed))
+        answer = days.recent.lcm_recent({"period": "yesterday"}, engine=engine)
+        return set(re.findall(r"fact-\d\d", answer)), json.loads(answer)
+
+    maintain(closed)
+    assert ask(opened(h.path))[0] == facts and not scheduled
+    with h.store.connection as conn:
+        conn.execute("UPDATE lcm_rollups SET status='stale', built_at=NULL WHERE scope=? AND period_kind='day'", (closed,))
+    assert len(ask(opened(h.path))[0]) < 60 and not scheduled
+    engine = h.update()
+    _, first = ask(engine)
+    assert first["fallback_reason"] == "time_zone"
+    assert (closed, (("day", str(yesterday)),)) in scheduled
+    scheduled.clear()
+    maintain(days.SCOPE)
+    partial, answer = ask(engine)
+    assert len(partial) == 48 and answer["truncated"]
+    assert (closed, (("day", str(yesterday)),)) in scheduled
+    for scope, seed in scheduled[:]:
+        maintain(scope, seed=seed)
+    scheduled.clear()
+    restored, answer = ask(engine)
+    assert restored == facts and "following-day-fact" not in json.dumps(answer)
+    assert not any(scope == closed for scope, _ in scheduled)
+
+
+def test_parked_history_alone_does_not_schedule_a_follow_up(older):  # noqa: F811
+    h = older(120)
+    h.update()
+    h.config.rollup_builds_per_pass = 100
+    following = []
+    assert h.run(on_catchup_remaining=lambda: following.append(True)) > 0
+    assert not following
+
+
+def test_empty_old_day_text_goes_away_and_a_day_with_messages_gets_new_text(older):  # noqa: F811
+    h = older(0)
+    shifts, stays = date(2026, 6, 8), date(2026, 6, 10)
+    h.leaf(days._ts(shifts, 20), "Moves to the next day.")
+    h.leaf(days._ts(stays, 2), "Stays on this day.")
+    h.settle()
+    before = [h.store.get_rollup("day", str(day), days.SCOPE)["summary"] for day in (shifts, stays)]
+    assert all(before)
+    h.update()
+    h.settle()
+    assert h.store.get_rollup("day", str(shifts), days.SCOPE) is None
+    new = h.store.get_rollup("day", str(stays), days.SCOPE)
+    assert new["status"] == "ready" and new["summary"] != before[1]
 
 
 def test_a_week_answers_from_its_own_days_until_the_new_text_is_ready(older):  # noqa: F811

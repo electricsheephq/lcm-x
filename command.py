@@ -2086,6 +2086,7 @@ def _day_move_text(engine, calendar) -> str:
             return "; moving there with the next background pass"
         since = datetime.fromisoformat(moved)
         if (stored_rollup_zone(conn) or "UTC") != calendar.name:
+            since = min(since, datetime.now(timezone.utc))
             return ("; an older LCM-X or another setting beside this one moved the texts to other days, they come back "
                     f"after {since + DAY_MOVE_PAUSE:%Y-%m-%d %H:%M} UTC. Restart every Hermes process of this profile")
         ready, days = conn.execute(
