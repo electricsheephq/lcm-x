@@ -991,7 +991,7 @@ def _moved_day_seeds(conn, scope, window, limit, *, include_queued=False):
     rows = _optional_select(conn, """
         SELECT period_kind, period_start FROM lcm_rollups
         WHERE scope=? AND period_kind='day' AND period_start BETWEEN ? AND ?
-        AND (source_fingerprint='waits:' OR (? AND (status='failed' OR status='stale' AND built_at IS NULL)))
+        AND (source_fingerprint='waits:' OR (? AND status IN ('stale', 'failed')))
         ORDER BY period_start DESC LIMIT ?
     """, (scope, window.calendar.day(window.start).isoformat(),
           window.calendar.day(window.end - timedelta(microseconds=1)).isoformat(), include_queued, limit))

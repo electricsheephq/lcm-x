@@ -138,13 +138,15 @@ def test_yesterday_recovers_all_60_facts_from_a_finished_computer_chat(older, op
     assert not any(scope == closed for scope, _ in scheduled)
 
 
-def test_a_question_asks_again_for_a_day_of_a_finished_chat_whose_text_failed(older):  # noqa: F811
+@pytest.mark.parametrize("status", ["failed", "stale"])  # A text the model refused for now stays "stale", with the time of the try.
+def test_a_question_asks_again_for_a_day_of_a_finished_chat_whose_text_failed(older, status):  # noqa: F811
     h = older(3)
     h.update()
     h.settle()
     conn = h.store.connection
     with conn:
-        conn.execute("UPDATE lcm_rollups SET status='failed', failed_at=built_at WHERE period_kind='day' AND period_start='2026-06-10'")
+        conn.execute("UPDATE lcm_rollups SET status=?, failed_at=built_at WHERE period_kind='day' AND period_start='2026-06-10' "
+                     "AND built_at IS NOT NULL", (status,))
     window = SimpleNamespace(calendar=RollupCalendar(BKK), start=datetime(2026, 6, 9, 17, tzinfo=timezone.utc),
                              end=datetime(2026, 6, 11, 17, tzinfo=timezone.utc))
     assert ("day", "2026-06-10") in recent._moved_day_seeds(conn, days.SCOPE, window, 16, include_queued=True)
