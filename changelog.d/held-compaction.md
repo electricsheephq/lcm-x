@@ -1,4 +1,4 @@
-- Fixed: while summaries pause after a timeout, LCM-X keeps unsummarised turns in view when
-  the request fits with room for the reply. It tries references to stored tool results first,
-  avoids repeating an unchanged fit and recognises the old list if Hermes keeps it.
-  A busy model now delays preparation on its own route, including after a model switch.
+- Fixed: between turns, when a timeout pauses summaries, LCM-X makes room by removing
+  turns already summarised and using references to stored tool results. It keeps the other
+  turns in view when they fit with the configured reserve. Switching to a smaller window
+  lets it try the same prompt again. A busy model delays preparation on its own route.

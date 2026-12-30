@@ -1426,10 +1426,11 @@ class CompactionMixin:
                 returned = messages
                 return messages
             exit_capture = self._record_compress_commit_proof(messages, result)
-            if self._last_compression_noop_reason == "held":
+            if self._last_compression_noop_reason == "held" and not self._in_tool_turn(messages):
                 if self._compress_commit_proof is not None:
                     self._compress_commit_proof["held_input"] = self._last_active_replay_source_identities
-                self._held_noop = (self._sweep_budget_hold_until, current_tokens) if result is messages else None
+                self._held_noop = (
+                    self._sweep_budget_hold_until, self.context_length, current_tokens) if result is messages else None
             if self._compress_commit_proof is None:  # #1000: no proof recorded the fit's carrier
                 exit_capture = self._bind_survival_fit_emission(messages, result) or exit_capture
             self._host_uid_record_engine(result)
@@ -3821,8 +3822,7 @@ class CompactionMixin:
         self._compaction_request.hold_fit_only_requested = False
         published = self.__dict__.get("_prepared_publication")
         state.prepared_since_pass = published is not None and published == self._emission_binding()
-        # A summary-only addition may not shorten the list. Offer it again if Hermes kept the old list.
-        if not (state.hold_fit_only_requested and state.prepared_since_pass):
+        if not (state.hold_fit_only_requested and state.prepared_since_pass):  # Hermes may keep the old list.
             self.__dict__.pop("_prepared_publication", None)
 
         if not messages:

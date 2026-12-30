@@ -335,6 +335,10 @@ def _older_step_ends(body, start):
 class SurvivalFitMixin:
     """Mixed into LCMEngine; reads ``self._store``, ``self._config`` and ``self.context_length``."""
 
+    def _in_tool_turn(self, messages):
+        return next((row.get("role") != "user" for row in reversed(messages)
+                     if row.get("role") in ("user", "tool") or row.get("tool_calls")), False)
+
     def _survival_measure(self, messages, budget=None) -> int:
         messages = self._as_the_host_shows(messages, budget)
         host, counted = _host_estimate(messages), count_messages_tokens(messages)
@@ -460,25 +464,22 @@ class SurvivalFitMixin:
                 retry[1] is not None and self._survival_measure(result[_survival_list_start(result):]) <= retry[1])):
             return result
         at_risk, plan = exit_fit and window_budget is not None and before > window_budget, None
-        # #4095: a held pass cannot replace a turn with a summary. The survival budget
-        # already reserves the answer and subtracts the host's share of the request.
-        held = fit_cause == "held" and window_budget is not None
-        if held and before <= window_budget:
-            return result
         doubt = retry or refit_without_omission or after_exception or self._last_compression_status == "error"
         lighter = result if doubt or not any(isinstance(row, dict) and row.get("role") == "tool" for row in result) else (
             self._stub_large_tool_results_for_active_replay(result))
-        if held:
-            # Try the covered prefix at the ceiling before the ordinary emergency cut.
+        if fit_cause == "held" and window_budget is not None and not self._in_tool_turn(messages):
             size = before if lighter is result else self._survival_measure(lighter)
-            if size <= window_budget:
-                budget = window_budget
-            elif self._summary_frontier_nodes():
+            if size > budget and self._summary_frontier_nodes():
                 plan, persisted = self._plan_survival_fit(
-                    messages, lighter, observed_tokens, size, window_budget, reason, exit_fit=True, log_skip=False)
-                if plan is not None:
-                    result, before, budget = lighter, size, window_budget
-                    reason, exit_fit = reason.removeprefix("exit_fit:"), False
+                    messages, lighter, observed_tokens, size, budget, "exit_fit:held", exit_fit=True, log_skip=False)
+            if plan and self._survival_measure(plan.fitted) <= window_budget:
+                result, before, budget = lighter, size, window_budget
+                reason, exit_fit = reason.removeprefix("exit_fit:"), False
+            elif size <= window_budget:
+                self._last_compression_status = "sanitized" if size < before else "noop"
+                return lighter if size < before else result
+            else:
+                plan = None
         if any(row is not old for row, old in zip(lighter, result)) and (size := self._survival_measure(lighter)) < before:
             # Before messages leave: the old large tool outputs as references (#671); a cut starts from that list. Never
             # alone at or over the threshold (during a hold no pass would come back to it), nor when they save 5 % or
@@ -492,7 +493,7 @@ class SurvivalFitMixin:
                     window_cap=window_cap, request_cap=request_cap, log_skip=False)
                 if plan is not None and self._survival_measure(plan.fitted) >= size:
                     plan = None  # nothing left the list: these are references alone
-            if plan is None and (enough or held and size <= budget):
+            if plan is None and enough:
                 count = sum(row is not old for row, old in zip(lighter, result))
                 logger.info("LCM survival fit: %d old tool outputs became references, no message left (reason=%s, "
                             "tokens=%d->%d, budget=%d)", count, reason, before, size, budget)
@@ -826,6 +827,7 @@ class SurvivalFitMixin:
             except Exception:  # unknown coverage drops nothing
                 logger.debug("LCM exit fit: the coverage read failed; no cut", exc_info=True)
                 covered = set()
+        last_covered = None
         shorter_fit = None
         shorter_parts = shorter_carrier = None  # bound with shorter_fit, read only once it is set
         cumulative_fits = False
@@ -861,6 +863,8 @@ class SurvivalFitMixin:
                     return accepted(fitted, count, ids, kept, notice)
                 cumulative_fits = True
                 break
+            if reason == "exit_fit:held":  # Prefer the usual target, then the longest covered prefix.
+                last_covered = fitted, count, ids, kept, notice, formed
             # T1-345: shorten the notice without changing its cumulative count or store-id span.
             # Give a later cumulative fit the preference while it keeps every one of those parts.
             header, calls, _ = notice.partition(_NOTICE_CALLS)
@@ -876,6 +880,9 @@ class SurvivalFitMixin:
         if shorter_fit is not None and (covered is None or cumulative_fits):
             formed = shorter_carrier
             return accepted(*shorter_fit)
+        if last_covered:
+            *parts, formed = last_covered
+            return accepted(*parts)
         retained = reply = None
         if retry:
             kept = body[cut:]

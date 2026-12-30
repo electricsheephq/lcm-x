@@ -3691,9 +3691,8 @@ class LCMEngine(
         if ceiling is None or tokens is None:
             return True
         if tokens >= ceiling:
-            # #4095: a post-tool no-op costs Hermes one of three attempts. Growth gets a fresh fit.
-            if (tokens < self.context_length and self._sweep_budget_hold_active()
-                    and self.__dict__.get("_held_noop") == (self._sweep_budget_hold_until, tokens)):
+            if (tokens < self.context_length and self._sweep_budget_hold_active() and
+                    self.__dict__.get("_held_noop") == (self._sweep_budget_hold_until, self.context_length, tokens)):
                 return True
             logger.debug("LCM sweep budget hold not applied: %d tokens >= survival ceiling %d", tokens, ceiling)
             return False

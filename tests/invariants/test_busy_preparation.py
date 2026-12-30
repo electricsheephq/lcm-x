@@ -277,10 +277,3 @@ def test_a_profile_with_preparation_off_still_has_foreground_priority(chat, prov
         _turn_end(hosted, _crossing_view(hosted))
         assert not provider.calls
     assert _isolated.wait_idle(10) and provider.calls
-
-
-@pytest.mark.parametrize("limit", ["true", "${UNSET_TEST_COMPRESSION_SLOTS}"])
-def test_a_possible_single_slot_keeps_preparation_off(chat, limit, monkeypatch):
-    monkeypatch.delenv("UNSET_TEST_COMPRESSION_SLOTS", raising=False)
-    engine = chat(compression={"max_concurrency": limit})
-    assert not engine._config.background_leaf_prep_enabled

@@ -857,9 +857,7 @@ def _hermes_context_timeout_seconds_with_source(*, env: Mapping[str, str] | None
 def _compression_slots(cfg: dict) -> int | None:
     try:
         value = cfg["auxiliary"]["compression"]["max_concurrency"]
-        if isinstance(value, str) and (variable := re.fullmatch(r"\$\{(\w+)\}", value)):
-            value = lcm_env_get(variable[1], 1)
-        return int(value)
+        return None if isinstance(value, bool) else int(value)
     except (KeyError, TypeError, ValueError, OverflowError):
         return None
 
