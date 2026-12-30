@@ -126,7 +126,9 @@ from .summary_stamps import (
     summary_date_audit,
     summary_policy_context,
     summary_zone,
+    with_span,
     without_coverage_lines,
+    without_span,
 )
 from .summary_input_clip import (
     clip_to_budget,
@@ -410,7 +412,7 @@ class SummaryResultRejected(RuntimeError):
 
 def _condensation_source_text(nodes) -> str:
     """The summariser source of one same-depth condensation."""
-    return "\n\n---\n\n".join(node.summary for node in nodes)
+    return "\n\n---\n\n".join(without_span(node.summary) for node in nodes)
 
 
 def _condensation_source(nodes) -> tuple[str, int]:
@@ -13004,6 +13006,9 @@ class LCMEngine(
         )
         if level in (1, 2):
             summary_text = without_coverage_lines(summary_text)
+        if prepared is None:
+            with self._dag._db_lock:
+                summary_text = with_span(self._dag.connection, source_ids, "nodes", summary_text, self._config)
         summary_tokens = count_tokens(summary_text)
         condensed_node = SummaryNode(
             session_id=self._session_id,
@@ -13057,7 +13062,9 @@ class LCMEngine(
         return [node for node in all_nodes if node.node_id not in referenced]
 
     def _summary_frontier_tokens(self) -> int:
-        return sum(node.token_count for node in self._summary_frontier_nodes())
+        # A merge cannot shorten the source lines. Charge them to the rendered prompt only.
+        return sum(count_tokens(body) if (body := without_span(n.summary)) != n.summary else n.token_count
+                   for n in self._summary_frontier_nodes())
 
     def _rendered_summary_frontier_tokens(self, nodes: Optional[List[SummaryNode]] = None) -> int:
         """#977: the frontier as assembly renders it (headers, expand hints, separators, message framing)."""

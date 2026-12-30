@@ -897,8 +897,8 @@ time or a time carried over from an earlier message. The writer can still omit o
 `lcm_recall` shows the earliest and latest known message times for a summary in UTC.
 Those times describe the messages. An event they discuss can fall outside that range.
 The writer supplies dates. LCM-X leaves citations and ticket numbers as written.
-If the model rejects a labelled piece for size, LCM-X retries the same messages without labels
-using prompt version 1, even if you explicitly selected version 4. Only then can it shorten the piece.
+If the model rejects a labelled piece for size, prompt version 4 retries the same messages without labels
+using prompt version 1, even if you selected version 4 yourself. Only then can it shorten the piece.
 
 LCM-X still reads `LCM_SUMMARY_CITATION_DATES`, `LCM_SUMMARY_COVERAGE_LINE` and `LCM_SUMMARY_COVERAGE_LINE_LEGACY`.
 Enabling a retired setting logs one warning per setting at startup and has no effect.

@@ -257,11 +257,11 @@ def test_prepared_promotion_revalidates_origin(tmp_path, monkeypatch, initial_se
             assert prep.status()["rejected"]["origin_changed"] == len(chain)
             assert prep.counters["promoted"] == 0
             assert f"#{latest_id} · USER(SENDER RECORDED)]: Latest user request." in provider.call_args_list[0].args[0]
-            assert latest_node.summary == "Foreground turns."
+            assert summary_stamps.without_span(latest_node.summary) == "Foreground turns."
         else:
             assert not any(prep.status()["rejected"].values())
             assert prep.counters["promoted"] > 0
-            assert latest_node.summary == "Prepared turns."
+            assert summary_stamps.without_span(latest_node.summary) == "Prepared turns."
     finally:
         assert prep.wait_idle(10)
         instance.shutdown()
@@ -370,12 +370,12 @@ def test_prepared_promotion_revalidates_stamp_times(tmp_path, monkeypatch, caplo
         if stamps_on:
             assert prep.status()["rejected"].get("stamps_changed", 0) == len(chain)
             assert "LCM prepared leaf promotion rejected: reason=stamps_changed" in caplog.text
-            assert node.summary == "Foreground turns."
+            assert summary_stamps.without_span(node.summary) == "Foreground turns."
             expected_date = "2026-11-24" if late_time == EPOCH else "2026-11-23"
             assert f"[{expected_date} 07:05 · #{first_id} · USER]:" in provider.call_args_list[0].args[0]
         else:
             assert not any(prep.status()["rejected"].values())
-            assert node.summary == "Prepared turns."
+            assert summary_stamps.without_span(node.summary) == "Prepared turns."
             assert not any("SELECT store_id, timestamp, observed_at FROM messages" in query for query in queries)
             assert instance.get_status()["background_leaf_prep"]["rejected"].keys() == {
                 "frontier_moved", "binding_changed", "coverage_digest_mismatch", "route_fingerprint_mismatch",
@@ -555,7 +555,7 @@ def test_failing_date_counter_does_not_block_leaf_publication(tmp_path, monkeypa
         instance.ingest(view)
         instance.compress(view, current_tokens=instance.threshold_tokens + 1)
         nodes = instance._dag.get_session_nodes("S")
-        assert nodes and all(node.summary == "Earlier turns on 2026-03-02." for node in nodes)
+        assert nodes and all(summary_stamps.without_span(n.summary) == "Earlier turns on 2026-03-02." for n in nodes)
         assert caplog.messages.count("LCM summary annotation fallback (date counter): ValueError") == 1
         assert all("private diagnostic detail" not in line for line in caplog.messages)
     finally:
@@ -577,9 +577,11 @@ def test_legacy_leaf_and_merge_leave_date_counter_silent(tmp_path, monkeypatch, 
         view = _crossing_view(instance)[:32]
         instance.ingest(view)
         instance.compress(view, current_tokens=instance.threshold_tokens + 1)
-        assert any(node.depth == 0 and node.summary == reply for node in instance._dag.get_session_nodes("S"))
+        nodes = instance._dag.get_session_nodes("S")
+        assert any(node.depth == 0 and summary_stamps.without_span(node.summary) == reply for node in nodes)
         assert instance._condense_summary_nodes(_seed_merge(instance)) is not None
-        assert any(node.depth == 1 and node.summary == reply for node in instance._dag.get_session_nodes("S"))
+        nodes = instance._dag.get_session_nodes("S")
+        assert any(node.depth == 1 and summary_stamps.without_span(node.summary) == reply for node in nodes)
         audit.assert_not_called()
         assert summary_stamps._summary_dates_seen == summary_stamps._summary_dates_without_source == 0
         assert not any("LCM summary dates:" in line for line in caplog.messages)
@@ -611,7 +613,7 @@ def test_date_counter_once_on_publication(tmp_path, monkeypatch, caplog, kind):
         else:
             assert instance._condense_summary_nodes(_seed_merge(instance)) is not None
             nodes = [node for node in instance._dag.get_session_nodes("S") if node.depth == 1]
-        assert nodes and all(node.summary == reply for node in nodes)
+        assert nodes and all(summary_stamps.without_span(node.summary) == reply for node in nodes)
         assert summary_stamps._summary_dates_seen == summary_stamps._summary_dates_without_source == len(nodes)
         assert [line for line in caplog.messages if "LCM summary dates:" in line] == [
             f"LCM summary dates: depth={node.depth} seen=1 without_source=1" for node in nodes

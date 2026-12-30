@@ -25,6 +25,7 @@ def _dated_view(instance):
 
 
 def _assert_stored(node, expected):
+    expected = expected.removesuffix(HINT) + f"\n#{min(node.source_ids)}-{max(node.source_ids)}, 2026-11-24/25" + HINT
     assert node.summary == expected
     assert node.token_count == count_tokens(expected)
 
@@ -73,7 +74,7 @@ def test_missing_input_labels_do_not_turn_a_number_into_a_message_date(tmp_path,
         _compress(instance, view)
         leaf = _nodes(instance)[0]
         assert first in leaf.source_ids
-        assert leaf.summary == reply
+        _assert_stored(leaf, reply)
     finally:
         instance.shutdown()
 
