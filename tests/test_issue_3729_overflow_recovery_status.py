@@ -15,7 +15,7 @@ from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
 from tests.test_command_status import status_engine
 
-# Hermes 1.0.8 and later has a setting of its own that the doctor also reports on.
+# Hermes has a setting of its own that the doctor also reports on.
 pytestmark = pytest.mark.usefixtures("no_native_compaction_setting")
 
 
