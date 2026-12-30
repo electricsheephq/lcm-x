@@ -532,6 +532,8 @@ def test_ingest_ends_only_unowned_transactions(ingest_case, owned, shape):
                 assert replay_fields(engine._ingest_messages(host)) == replay_fields(host)
         finally:
             store._conn.set_trace_callback(None)
+        # One read by key comes before it: which home the ids belong to. From an old snapshot it is only asked again.
+        trace = [sql for sql in trace if "'host_uid:origin:" not in sql]
         # #2293 M5: the unowned transaction still ends first; BEGIN IMMEDIATE now comes at the attempt's first write.
         assert ("COMMIT" not in trace) if owned else (
             trace[0] == "COMMIT" and "BEGIN IMMEDIATE" in trace and "COMMIT" not in trace[1:trace.index("BEGIN IMMEDIATE")])

@@ -256,6 +256,9 @@ def copy_home(src, dst):
 
 def run_scenario(lab, home, *, record):
     lab.mp.setattr(time, "time", lambda: FROZEN)
+    # update_model's dotted host enables preparation, but replay knows only that a URL was set.
+    # Pin the same decision in both legs so the full status and its counters stay comparable.
+    lab.mp.setenv("LCM_BACKGROUND_LEAF_PREP_ENABLED", "true")
     module, ctx = lab.load(home, record=record)
     out = scenario(lab, module, ctx, home)
     status = normalize(ctx.offered.get_status())

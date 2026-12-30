@@ -233,8 +233,18 @@ def _grow(engine, view, turns):
 CHATS = {28: (10, 10), 31: (29, 58), 3: (24, 23), 14: (10, 12), 15: (15, 9), 24: (0, 0), 32: (13, 12), 39: (9, 12), 0: (0, 0)}
 
 
+def test_late_call_never_publishes_an_empty_summary(prepare, provider, monkeypatch, shipped_defaults):
+    _five_passes(prepare, provider, 32, monkeypatch)
+
+
 @pytest.mark.parametrize("chat", CHATS)
 def test_five_compactions_keep_every_row(prepare, provider, chat, monkeypatch):
+    refused, waiting = _five_passes(prepare, provider, chat, monkeypatch)
+    most_refused, most_waiting = CHATS[chat]
+    assert refused <= most_refused and waiting <= most_waiting
+
+
+def _five_passes(prepare, provider, chat, monkeypatch):
     monkeypatch.setattr(tokens, "count_tokens", lru_cache(maxsize=2048)(tokens.count_tokens))
     chunk = random.Random(chat).choice([8_000, 20_000, 24_000])
     engine = prepare(chat, chunk, summary_prefix_target_tokens=200_000)
@@ -259,9 +269,7 @@ def test_five_compactions_keep_every_row(prepare, provider, chat, monkeypatch):
             assert any(176 in source for source in _leaf_sources(engine))
         engine.note_turn_complete()
 
-    # Each chat has its own bound, so that it holds on every shard of the CI.
-    most_refused, most_waiting = CHATS[chat]
-    assert refused <= most_refused and provider.on("MainThread") <= most_waiting
+    return refused, provider.on("MainThread")
 
 
 @pytest.mark.parametrize(("chunk", "window", "size"), [

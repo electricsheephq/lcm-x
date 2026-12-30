@@ -195,13 +195,9 @@ def test_f_merge_pair_next_to_saved_picture_is_not_split(worker, monkeypatch, ve
     chunks = [leaf.covered_store_ids for leaf in _ready(engine)]
     assert chunks[0] == (picture_id,)
     assert any({base_id, merged_id} <= set(chunk) for chunk in chunks)
-    if version == 1:
-        assert any(re.search(rf"#{base_id}[^\n]*#{merged_id}[^\n]*USER", prompt) for _, prompt in prompts)
-    else:
-        # The pair stays intact when the full plain piece leaves no room for labels.
-        paired, = [prompt for _, prompt in prompts if "Appended fixture." in prompt]
-        assert "Now:" not in paired
-        assert "[USER]: " + merged["content"] in paired
+    paired, = [prompt for _, prompt in prompts if "Appended fixture." in prompt]
+    assert re.search(rf"#{base_id}[^\n]*#{merged_id}[^\n]*USER", paired)
+    assert merged["content"] in paired
 
 
 @pytest.mark.parametrize("issue", [3548, 1555])

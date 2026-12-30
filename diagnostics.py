@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import closing
 import logging
+import time
 from sqlite3 import connect
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,23 @@ logger = logging.getLogger(__name__)
 DOCTOR_ACTION_SAFE_IGNORE = "safe/ignore"
 DOCTOR_ACTION_INSPECT = "inspect"
 DOCTOR_ACTION_BACKUP_FIRST_CLEANUP = "backup-first cleanup"
+
+
+def compaction_stalled(streak: dict | None) -> bool:
+    return bool(streak and streak.get("passes", 0) >= 3)
+
+
+def compaction_progress_lines(streak: dict | None, hold: dict | None):
+    if compaction_stalled(streak):
+        yield (f"compaction_progress: warn — compaction stalled for {streak['passes']} passes without a summary. "
+               "A busy or limited summary model passes by itself. If it stays, start a fresh chat with /new.")
+        # The reason can contain store IDs or error text. Only the full commands show this line.
+        yield f"zero_leaf_streak last reason: {streak.get('last_reason') or 'unknown'}"
+    if hold:
+        until = time.strftime("%H:%M:%S UTC", time.gmtime(hold["until"]))
+        # These three end with the turn; the clock is only their upper bound.
+        early = hold["reason"] in ("host_rejected_progress", "objective_only", "hidden_only")
+        yield f"no_progress_hold: {hold['reason']} until {'the turn ends, at the latest ' if early else ''}{until}"
 
 
 def hidden_rows_left_estimate(rows: int | None) -> str:
@@ -422,7 +440,7 @@ def doctor_guidance_for_check(check: dict[str, Any]) -> dict[str, Any] | None:
                 " The remaining stored message count is unknown." if remaining is None
                 else f" There are {hidden_rows_left_estimate(remaining)} stored messages left."
             )
-            if detail.get("passes", 0) >= 3:
+            if compaction_stalled(detail):
                 command = f"{hidden_command}. Also {command}"
                 rationale = f"{hidden_rationale} Also, {rationale}"
             else:

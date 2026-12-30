@@ -18,6 +18,7 @@ import os
 import re
 import sqlite3
 from collections import Counter, defaultdict
+from contextlib import closing
 from contextvars import ContextVar
 from decimal import Decimal
 from functools import wraps
@@ -35,7 +36,7 @@ from .reconcile import (
     _HERMES_PRUNED_TOOL_PLACEHOLDER, _OOB_MESSAGE_BLOCK_RE, _PRESERVED_OBJECTIVE_CONTEXT_PREFIX,
     _PRESERVED_TODO_CONTEXT_PREFIX, _todo_annotation_span,
 )
-from .reconcile import _EXTERNALIZED_PLACEHOLDER_PREFIX
+from .reconcile import _COMPACTION_COMMIT_PROOF_METADATA_PREFIX, _EXTERNALIZED_PLACEHOLDER_PREFIX
 from .reconcile import _has_lossy_redacted_identity as _lossy_identity
 
 logger = logging.getLogger(__name__)
@@ -158,12 +159,16 @@ class HostUidShadowMixin:
         """R3-4: ``("<home_tag>:<root>", None)``, the root by Hermes' own walk (``_session_turn_lease_key_on_conn``:
         up while the parent ended by compression and the row is no fork child), else ``(None, "read_error" |
         "unresolved")`` (no state.db, missing row, cycle, over 256 hops). ``home_tag`` (#836) = 16 hex of the
-        sha256 of the resolved state.db path. Cached per (state.db, session id): a key, or a missing state.db."""
+        sha256 of the original resolved state.db path. Only an unshared home can carry its tag to a new path."""
         session_id = str(self._session_id if session_id is None else session_id or "")
         cache = {} if require_complete else self.__dict__.setdefault("_host_uid_lineage_cache", {})
         try:
             path = Path(self._state_db_path(**(dict(hermes_home=hermes_home,
                 db_path=store.db_path if store is not None else None) if hermes_home is not None else {})))
+            store = self.__dict__.get("_store") if store is None else store
+            shared = getattr(getattr(self, "_config", None), "allow_shared_database", False)
+            if store is not self.__dict__.get("_store"):
+                cache = {}  # Detached recovery must never reuse the foreground store's tag.
             key = (str(path), session_id)  # keyed by the home too: a profile switch changes the state.db
             if key in cache:
                 return cache[key]
@@ -171,6 +176,19 @@ class HostUidShadowMixin:
                      else self._host_uid_read_lineage(path, session_id))
             if found[0] is not None:  # a resolve error is a read error below, never an exception into ingest
                 tag = hashlib.sha256(str(path.resolve()).encode()).hexdigest()[:16]
+                if store is not None and not shared:
+                    home = self._hermes_home if hermes_home is None else hermes_home
+                    if home and store.db_identity == str(Path(home).resolve() / "lcm.db"):
+                        try:
+                            tag, record = self._host_uid_home_tag(store, found[0], tag, *found[2:])
+                        except (TypeError, ValueError):  # A damaged note says nothing; the place still does.
+                            record = None
+                        # By lineage: another root can be read before this one binds. Kept after the write, because
+                        # its transaction can still be rolled back; the next look takes it out.
+                        origins = store.__dict__.setdefault("_host_uid_origins", {})
+                        origins.pop(f"{tag}:{found[0]}", None)
+                        if record:
+                            origins[f"{tag}:{found[0]}"] = record
                 found = (f"{tag}:{found[0]}", None)
         except Exception as exc:  # host DB drift: no root, no binding; counted as an error
             if require_complete:
@@ -211,9 +229,64 @@ class HostUidShadowMixin:
                     break
                 seen.add(parent_id)
                 current = parent
+            if root is not None:
+                try:
+                    row = conn.execute("SELECT value FROM state_meta WHERE key='store_instance_id'").fetchone()
+                    if row and row[0]:
+                        return root, None, hashlib.sha256(row[0].encode()).hexdigest()
+                except sqlite3.OperationalError as exc:
+                    if str(exc) != "no such table: state_meta":
+                        raise
+                # Upgraded stores can lack an instance id. The first user row can prove a move, but can change.
+                try:
+                    first = conn.execute("SELECT message_uid, content FROM messages WHERE session_id=? "
+                                         "AND role='user' ORDER BY id LIMIT 1", (root,)).fetchone()
+                except sqlite3.OperationalError as exc:
+                    if not str(exc).startswith("no such "):
+                        raise  # A busy database says nothing about whose it is.
+                    first = None
+                if first and _valid_uid(first[0]) and first[1]:
+                    return root, None, hashlib.sha256(json.dumps(list(first)).encode()).hexdigest()
         finally:
             conn.close()
         return (root, None) if root is not None else (None, "unresolved")
+
+    def _host_uid_home_tag(self, store, root, at, instance=None):
+        """A repair in place keeps the namespace. Only a move needs matching evidence."""
+        key = "host_uid:origin:" + root
+        saved = store.read_metadata_json(key)
+        tag = at
+        if saved is not None:
+            if not isinstance(saved, dict) or not re.fullmatch("[0-9a-f]{16}", saved.get("tag") or ""):
+                return at, None
+            if saved.get("at") != at and (not instance or saved.get("instance") != instance):
+                return at, None
+            tag = saved["tag"]
+        elif not instance:
+            return at, None
+
+        # A pre-marker #3972 proof also needs a canonical occurrence in this host.
+        proof = None if saved else store.read_metadata_json(f"{_COMPACTION_COMMIT_PROOF_METADATA_PREFIX}:{root}")
+        if (isinstance(proof, dict) and proof.get("own_store") is True and proof.get("session_id") == root
+                and isinstance(proof.get("hermes_home"), str) and proof["hermes_home"]):
+            previous = hashlib.sha256(str(Path(proof["hermes_home"]) / "state.db").encode()).hexdigest()[:16]
+            # Ids that were stored here since the move stay the ones to use.
+            if previous != tag and store._host_uid_table_exists() and not store.connection.execute(
+                    "SELECT 1 FROM host_uid_bindings WHERE lineage_key=? AND kind='canonical' LIMIT 1",
+                    (f"{tag}:{root}",)).fetchone():
+                match = store.connection.execute(
+                    "SELECT b.uid, m.content FROM messages m JOIN host_uid_bindings b USING(store_id) "
+                    "WHERE m.session_id=? AND m.role='user' AND b.lineage_key=? AND b.kind='canonical' "
+                    "ORDER BY m.store_id LIMIT 1", (root, f"{previous}:{root}")).fetchone()
+                if match and match[1]:
+                    path = Path(store.db_identity).with_name("state.db")
+                    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1.0)) as host:
+                        if host.execute("SELECT 1 FROM messages WHERE session_id=? AND role='user' AND "
+                                        "message_uid=? AND content=? LIMIT 1", (root, *match)).fetchone():
+                            tag = previous
+        # Save only alongside a real binding, never from a read or a failed ingest.
+        record = dict(instance=instance, tag=tag, at=at)
+        return tag, None if record == saved else (key, record)
 
     def _mint_engine_uids(self, generated, taken=()) -> None:
         """R4-1 (B1's gate, a resolved lineage): ``[(row, kind, basis | None, proof_kind)]`` in emitted order gets
@@ -863,6 +936,9 @@ class HostUidShadowMixin:
             else:
                 delta["replay.skipped.unmapped_replay" if unmapped else "skipped.not_stored"] += 1
         store.add_host_uid_bindings(lineage, writes)
+        origin = store.__dict__.get("_host_uid_origins", {}).get(lineage) if writes else None
+        if origin and store.read_metadata_json(origin[0]) != origin[1]:
+            store.write_metadata_json([origin[0]], json.dumps(origin[1]))
         store.record_host_uid_checks(lineage, checks)
         if aliases:
             self._host_uid_alias_candidates(lineage, capture, stored_at, matched, bindings, fetched, aliases, delta)

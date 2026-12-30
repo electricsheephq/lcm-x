@@ -161,8 +161,9 @@ def host_view_cases():
     return [
         public_case("i3482_prepared_host_view", [], steps=host_turns(80, 2, 5000, mid_turn=True), promotes=True,
                     **dict(settings, turn_ends=list(range(2, 240, 3))),
+                    # Same pieces in both versions: the case compares what the host sees, not the default size.
                     overrides=dict(background_leaf_prep_enabled=True, background_merge_prep_enabled=True,
-                                   background_leaf_prep_max_calls=16)),
+                                   background_leaf_prep_max_calls=16, leaf_chunk_tokens=24_000, depth_target_ratio=0.0)),
         public_case("i3482_foreground_host_view", [], steps=host_turns(80, 2, 6000), **settings,
                     overrides=dict(background_leaf_prep_enabled=False, background_merge_prep_enabled=False)),
         assembly,

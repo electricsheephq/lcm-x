@@ -110,12 +110,13 @@ def test_rebound_b_matches_fresh_b(tmp_path, monkeypatch, caplog, boundary):
             assert any(row[1] for row in expected[1:]), "B must exercise compaction decisions"
             assert any(row[2] != row[3] for row in expected[1:]), "B must exercise survival fitting"
             assert expected[0] == ("initial-warning", None)
-            assert expected[1][5] and all(row[6] is None for row in expected[1:])
-            assert all(row[5] is None for row in expected[2:]), "B warns only once"
+            # Fresh B loses only a generated summary prefix, never a counted message (#4055).
+            assert all(row[5:7] == (None, None) for row in expected[1:])
             if boundary == "conversation":
                 # Deliberate policy, not equivalence (test_issue_597_progress_hold.py): a same-session
                 # conversation rebind keeps A's hold until B's first turn ends (engine.py:4186 resets only
                 # counters). B's first compaction is suppressed; later decisions match, later bytes do not.
+                assert actual[1][5] and actual[1][6] is None  # The held pass cuts three real messages.
                 assert (actual[1][:2], expected[1][:2]) == ((False, False), (True, True))
                 assert [row[:2] for row in actual[2:]] == [row[:2] for row in expected[2:]]
                 return

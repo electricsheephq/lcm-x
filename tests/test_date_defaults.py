@@ -33,3 +33,21 @@ def test_stamps_follow_the_store_across_summer_and_a_move(tmp_path, monkeypatch)
             for day, offset in zip((winter, summer), offsets):
                 monkeypatch.setattr(summary_stamps, "_summary_now", lambda: day)
                 assert f"({zone}, UTC{offset})" in summary_stamps.summary_policy_context(engine._config, merge=False)
+
+
+def test_full_leaf_adds_labels_only_within_both_limits():
+    config = LCMConfig()
+    fit = summary_stamps.leaf_labels_fit
+    for budget in (24_000, 40_000):
+        assert fit(config, [budget, budget // 2], int, budget, 80_000)
+        assert not fit(config, [budget, budget // 2 + 1], int, budget, 80_000)
+    cap = summary_stamps.stamped_leaf_transcript_cap(config, 51_200)
+    assert fit(config, [cap], int, 40_000, 51_200)
+    assert not fit(config, [cap + 1], int, 40_000, 51_200)
+
+
+def test_labels_respect_small_windows_and_a_smaller_known_model_limit():
+    assert summary_stamps.leaf_label_cap(32_000) == 12_800
+    assert summary_stamps.leaf_label_cap(128_000, 28_000) == 28_000
+    assert summary_stamps.leaf_label_cap(64_000, 40_000) == 25_600
+    assert summary_stamps.leaf_label_cap(0, 28_000) == 28_000

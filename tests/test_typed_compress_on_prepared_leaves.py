@@ -597,3 +597,43 @@ def test_from_a_quiet_pause_to_the_next_question(tmp_path, monkeypatch, provider
     finally:
         for engine in engines:
             engine.shutdown()
+
+
+@pytest.mark.parametrize("topic", [None, "travel"])
+@pytest.mark.parametrize("stamps", [False, True])
+@pytest.mark.parametrize("explicit", [None, 40_000, 18_000])
+def test_typed_call_keeps_its_input_budget_with_larger_prepared_pieces(
+        tmp_path, monkeypatch, provider, shipped_defaults, topic, stamps, explicit):
+    from tests.test_787_slice1_background_leaf_prep import _engine
+
+    monkeypatch.setattr("hermes_lcm.config._load_hermes_config_yaml", lambda *args: {
+        "model": {"provider": "openai-codex"},
+    })
+    if explicit:
+        monkeypatch.setenv("LCM_LEAF_CHUNK_TOKENS", str(explicit))
+    view = _view(18)
+    for row in view[1:]:
+        row["content"] *= 4
+    outcomes = []
+    for enabled in (False, True):
+        monkeypatch.setenv("LCM_BACKGROUND_LEAF_PREP_ENABLED", str(enabled))
+        config = LCMConfig.from_env()
+        assert config.leaf_chunk_tokens == (explicit or (40_000 if enabled else 24_000))
+        engine = _engine(tmp_path / str(enabled), window=128_000, summary_input_stamps=stamps,
+                         leaf_chunk_tokens=config.leaf_chunk_tokens, config_sources=config.config_sources,
+                         background_leaf_prep_enabled=enabled, background_merge_prep_enabled=enabled,
+                         depth_target_ratio=config.depth_target_ratio)
+        try:
+            engine.ingest(view)
+            before = _rows(engine)
+            sizes = []
+            provider.result = lambda prompt: sizes.append(tokens.count_tokens(prompt)) or SUMMARY
+            result = _compress(engine, view, force=True, focus_topic=topic)
+            assert result[-2:] == view[-2:] and _rows(engine) == before
+            assert len(sizes) == 1 and _covered_contents(engine)
+            outcomes.append((sizes, result))
+        finally:
+            engine.shutdown()
+    assert outcomes[0][0][0] > (explicit or 24_000) - 5_000
+    assert outcomes[1][0] == outcomes[0][0]
+    assert outcomes[1][1] == outcomes[0][1]

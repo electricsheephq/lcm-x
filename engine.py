@@ -119,6 +119,8 @@ from .summary_stamps import (
     quote_summary_label_lines as _quote_summary_label_lines,
     record_summary_dates,
     dates_by_default,
+    leaf_label_cap,
+    labelled_leaf_limit,
     leaf_labels_fit,
     stamp_label,
     stamped_leaf_cost,
@@ -524,8 +526,8 @@ def _next_leaf_rescue_chunk_for(
         current_source_tokens = sum(cost(row) for row in current_chunk)
 
     # #1123: the rescue may shrink to the pre-v0.27.0 8,000-token chunk, and the last attempt goes straight to it,
-    # so a 24,000-token default leaf reaches a small-context summariser within its three attempts
-    # (24k -> 18k -> 8k); at or below 8,000 nothing changes.
+    # so a 40,000-token default leaf reaches a small-context summariser within its three attempts
+    # (40k -> 30k -> 8k); at or below 8,000 nothing changes.
     floor_tokens = max(1, min(config.leaf_chunk_tokens, _LEAF_RESCUE_FLOOR_TOKENS))
     if final and floor_tokens < config.leaf_chunk_tokens:
         shrink_targets = [floor_tokens]
@@ -678,6 +680,9 @@ def _serialize_leaf_input(
         stamps is not None or not dates_by_default(config)
     )
     track_labels = stamps_enabled and stamps is not None
+    # For default dates, clip and share previews using exactly the headers the plain writer sees.
+    # A saved result can have its placeholder attached to the header, outside the body budget.
+    plain_headers = {} if track_labels and dates_by_default(config) else None
     externalized_label_ends = {}
     for index, msg in enumerate(messages):
         stamp = stamps[index] if stamps is not None else None
@@ -686,6 +691,8 @@ def _serialize_leaf_input(
         prefix = stamp_label(stamp, zone) if zone is not None else ""
         sender = stamp[3] if tag_origins and stamp is not None and len(stamp) == 4 else None
         label = leaf_input_label(role, raw_tool_id, prefix, sender, stamped=stamps_enabled)
+        if plain_headers is not None:
+            plain_headers[len(parts)] = (len(label), leaf_input_label(role, raw_tool_id, "", None))
         content = msg.get("content") or ""
         content = redact_sensitive_value(
             content,
@@ -827,6 +834,11 @@ def _serialize_leaf_input(
     larger_try = budget > config.leaf_chunk_tokens
 
     def count_rendered(values):
+        if plain_headers is not None:
+            def plain_part(index, part):
+                length, label = plain_headers[index]
+                return label + part[0][length:] + "".join(values[x] if isinstance(x, int) else x for x in part[1:])
+            return count_tokens("\n\n".join(plain_part(i, part) for i, part in enumerate(parts)))
         if not (larger_try and track_labels):
             return count_tokens(render(values))
         label_ends = []
@@ -888,7 +900,7 @@ def summarize_leaf_chunk_with_rescue(
     policy_context: LeafPolicyContext = "",
     date_audit_out: list[DateAudit] | None = None,
     starts_with_merge_pair: Callable[[list], bool] | None = None,
-    label_cap: int | None = None,
+    label_cap: Callable[[], int | None] | None = None,
 ) -> LeafSummaryResult:
     """#787 D-2: the leaf summariser with its adaptive rescue (#751), every input explicit, the provenance and the
     level 3 flags returned. The foreground passes its live values; a background preparation passes a snapshot,
@@ -910,19 +922,25 @@ def summarize_leaf_chunk_with_rescue(
         large_attempt = attempt_number == 1 and hidden_summary_budget is not None
         source_tokens = count_messages_tokens(attempt_chunk)
         options = {} if previews else {"previews": False}
-        # A floor clip of the same indivisible unit changes the text limit, not the selected rows.
-        piece_budget = (normal_budget if clip_budget == floor and len(attempt_chunk) == len(initial_chunk)
-                        else clip_budget)
-        plain = dated and not leaf_labels_fit(config, attempt_chunk, label_cost, piece_budget, label_cap, focus_topic)
+        if clip_budget != config.leaf_chunk_tokens:
+            options["budget_tokens"] = clip_budget
+        cap = label_cap() if label_cap else None
+        plain = dated and not leaf_labels_fit(config, attempt_chunk, label_cost, clip_budget, cap, focus_topic)
         if plain and label_cost is not None:
             options["plain"] = True
+        serialized, clipped = serialize(attempt_chunk, **options)
+        if dated and not plain and isinstance(serialized, StampedLeafText):
+            # Stored row prices omit restored previews. Drop the labels, never part of a preview.
+            coded = _add_stamp_codes(serialized, serialized.label_ends, 0, _STAMP_CODE_BUDGET_TAG)
+            if count_tokens(coded) > labelled_leaf_limit(config, clip_budget, cap, focus_topic):
+                plain = True
+                serialized, clipped = serialize(attempt_chunk, plain=True, **options)
         prompt_version = 1 if plain else getattr(config, "summary_prompt_version", 1)
-        serialized, clipped = (
-            serialize(attempt_chunk, **options)
-            if clip_budget == config.leaf_chunk_tokens else
-            serialize(attempt_chunk, budget_tokens=clip_budget, **options)
-        )
         source_text = str(serialized) if isinstance(serialized, StampedLeafText) else serialized
+        # A late result can leave just its call in this piece. The serializer omits unmatched calls.
+        # Keep a nonempty expansion pointer without inventing a result or asking the model about blank input.
+        if not source_text.strip() and any(row.get("tool_calls") for row in attempt_chunk):
+            serialized = source_text = "[Tool call. Expand for details.]"
         token_budget = leaf_target_tokens(source_tokens)
         logger.info(  # #611 recorder: the serialized summariser input of this leaf call
             "LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d",
@@ -1417,8 +1435,8 @@ class LCMEngine(
         self._largest_fresh_tail = ("", 0, 0)  # #2854: (conversation id, tokens, tokens a turn)
         self._survival_pass_observed = False  # #1107: this compress() recorded the host's figure for its own list
         self._last_survival_fit: Optional[Dict[str, Any]] = None
-        self._survival_fit_pending_warning: Optional[tuple[str, str]] = None  # (conversation key, text)
-        self._survival_fit_warned: set = set()
+        self._survival_fit_pending_warning: Optional[tuple[str, str, set[int]]] = None
+        self._survival_fit_warned: dict[str, set[int]] = {}
         self.quiet_mode = True
         self.summary_model = self._config.summary_model
         self._summary_circuit_breaker = SummaryCircuitBreaker(
@@ -2342,7 +2360,7 @@ class LCMEngine(
         if store is not None:
             store.clear_context_windows()
         # R6-4: survival-fit warnings belong to the store they were raised on.
-        self._survival_fit_pending_warning, self._survival_fit_warned = None, set()
+        self._survival_fit_pending_warning, self._survival_fit_warned = None, {}
         self._survival_overhead_observation = None  # #1012 F4: an overhead peak never crosses profile homes
         if hasattr(self._config, "_summary_day_zone"):
             self._config._summary_day_zone = None
@@ -3685,7 +3703,7 @@ class LCMEngine(
             leaf_prep.engine_left(self, store.db_path)
 
     def _prepare_leaves_after_turn(self, history) -> None:
-        """Enqueue background preparation after ingest (#787, default off).
+        """Enqueue background preparation after ingest (#787).
 
         With merge planning enabled, read the frontier once per enqueue and select only
         when the frontier, cached leaves or sweep target changed.
@@ -3705,6 +3723,8 @@ class LCMEngine(
         """#3448: the host counts its compactions per turn. A turn that ended in an error reached no turn-end call."""
         if not self._bypasses_lcm_context_management():
             self._passes_over_threshold = 0
+            if self._config.background_leaf_prep_enabled and self._conversation_id:
+                leaf_prep._LEAF_PREP.turn_started((str(self._store.db_path), self._conversation_id))
 
     def note_turn_complete(self) -> None:
         """#597/#922/#904: end turn-paced holds at the end of a foreground turn of this engine (never a
@@ -3728,6 +3748,7 @@ class LCMEngine(
                     and not self._bypasses_lcm_context_management()):
                 self._no_progress_hold = None
                 logger.info("LCM automatic compaction hold ended at turn end: %s", hold[1])
+            self._store._index_after_turn()
         except Exception:
             pass  # a notification must never break a completed turn
 
@@ -4066,8 +4087,7 @@ class LCMEngine(
 
     def _on_turn_complete_impl(self, messages: List[Dict[str, Any]], usage=None, **meta) -> None:
         try:
-            if self._config.background_leaf_prep_enabled:
-                leaf_prep._LEAF_PREP.mark_turn(self._session_id, str(meta.get("turn_id") or ""))
+            leaf_prep._LEAF_PREP.mark_turn(self._session_id, str(meta.get("turn_id") or ""))
             # Stopped turns can skip post_llm_call and stopped-tail ingest.
             if not self._bypasses_lcm_context_management():
                 self._passes_over_threshold = 0
@@ -4418,7 +4438,8 @@ class LCMEngine(
                 hidden_summary_budget=hidden_summary_budget,
                 hidden_summary_route=hidden_summary_route,
                 **({"policy_context": attempt_policy} if attempt_policy else {}),
-                **({"label_cap": self._context_aware_leaf_cap()} if dates_by_default(self._config) and stamps else {}),
+                **({"label_cap": lambda: leaf_label_cap(self.context_length)}
+                   if dates_by_default(self._config) and stamps else {}),
                 **({"date_audit_out": date_audit_out} if date_audit_out is not None else {}),
                 **({"starts_with_merge_pair": lambda rows: bool(self._merged_pair_row(rows[0], rows[1]))}
                    if stamps else {}),
@@ -6722,6 +6743,7 @@ class LCMEngine(
                 return
             self._clear_thread_context_stateless()
             self._continue_compression_boundary(session_id, old_session_id, kwargs)
+            leaf_prep._LEAF_PREP.rotate_turn(old_session_id, session_id)
             return
         if boundary_reason == "compression" and not (
                 old_session_id and old_session_id == session_id == previous_session_id):
@@ -6856,8 +6878,13 @@ class LCMEngine(
                 pass
 
     def on_session_end(self, session_id: str, messages: List[Dict[str, Any]]) -> None:
+        proof = None
         try:
-            if self._config.background_leaf_prep_enabled:
+            # A host may end the old list to commit a compaction mid-turn. Don't wake the worker
+            # before the session-end classifier has matched that list (#3185).
+            proof = self._compress_commit_proof or getattr(self, "_replaced_list_proof", None)
+            if not proof or proof.get("session_id") != session_id or proof.get("end_consumed"):
+                proof = None
                 leaf_prep._LEAF_PREP.mark_turn(session_id)
             started = time.perf_counter()
             sender_capture.retire(self)
@@ -6880,6 +6907,10 @@ class LCMEngine(
                             self._session_end_flush_active = False
         except _UnloadedDatabaseMissingError:
             logger.debug("LCM on_session_end skipped: database removed after unload")
+        finally:
+            # Only a newly consumed proof leaves the mark for the turn's own completion hook.
+            if proof and not proof.get("end_consumed"):
+                leaf_prep._LEAF_PREP.mark_turn(session_id)
 
     def _on_session_end_unlocked(
         self,
@@ -7234,7 +7265,8 @@ class LCMEngine(
             return None, "gate 1: missing or provisional lineage"
         path = self._state_db_path(hermes_home=tail["hermes_home"], db_path=store.db_path)
         home_tag = hashlib.sha256(str(path.resolve()).encode()).hexdigest()[:16]
-        if lineage.split(":", 1)[0] != home_tag:
+        if (lineage.split(":", 1)[0] != home_tag and
+                self._host_uid_lineage_key(session, hermes_home=tail["hermes_home"], store=store)[0] != lineage):
             return None, "gate 1: foreign home"
         if tail.get("fallback_lineage", lineage) != lineage:
             return None, "gate 1: changed lineage"
@@ -8494,6 +8526,10 @@ class LCMEngine(
         self.api_key = str(api_key or "")
         self.provider = str(provider or "")
         self.api_mode = str(api_mode or "")
+        self._config.update_preparation_route(self.provider, self.base_url)
+        store = self.__dict__.get("_store")  # reading self._store would open the database here
+        if store is not None and not self._config.background_leaf_prep_enabled:
+            leaf_prep._LEAF_PREP.drop_job((str(store.db_path), self._conversation_id))
         self._set_context_length(context_length, source="update_model")
         self._warn_turn_start_defer_ceiling()
         self._update_model_pending_session_start = True
@@ -13294,13 +13330,13 @@ class LCMEngine(
             self._largest_fresh_tail = (self._conversation_id, tail, turn)
         return tail, turn
 
-    def _summary_sweep_target_tokens(self, messages=None) -> int:
+    def _summary_sweep_target_tokens(self, messages=None, *, leaf_chunk_tokens=None) -> int:
         target = int(self._config.summary_prefix_target_tokens)
         if target <= 0:
             if self._config.summary_prefix_target_ratio > 0 and self.context_length > 0:
                 target = int(self._config.summary_prefix_target_ratio * self.context_length)
             else:
-                target = int(self._config.leaf_chunk_tokens)
+                target = int(leaf_chunk_tokens or self._config.leaf_chunk_tokens)
                 if self.threshold_tokens > 0:
                     # Keep a small window's summary prefix from filling the threshold (rc3).
                     target = min(target, int(self.threshold_tokens * compaction._DEFAULT_SWEEP_TARGET_THRESHOLD_SHARE))

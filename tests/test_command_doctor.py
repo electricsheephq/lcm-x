@@ -508,6 +508,9 @@ def test_doctor_read_order(
 ) -> None:
     file = "command_doctor.json" if surface == "text" else "lcm_doctor.json"
     expected = json.loads((FIXTURES / file).read_text())["traces"][case]
+    if surface == "text":  # #4057: the active hold may have been saved by an earlier engine.
+        expected.extend(["call: read_metadata_json",
+                         "sql: SELECT value FROM metadata WHERE key = 'compaction_no_progress:v1:session'"])
     with doctor_engine(tmp_path, case, monkeypatch, trace=True) as engine:
         events = collect_trace(engine, surface, monkeypatch)
         assert normalize(events, tmp_path) == expected
@@ -550,9 +553,11 @@ def test_doctor_helper_exceptions(
         monkeypatch.setattr(owner, helper, fail)
         text = command._doctor_text(engine)
         assert expected in text.splitlines()
-        assert len(calls) == (2 if helper in {
-            "load_integrity_failed", "check_external_content_fts_integrity", "read_metadata_json"
-        } else 1)
+        assert len(calls) == {
+            "load_integrity_failed": 2,
+            "check_external_content_fts_integrity": 2,
+            "read_metadata_json": 3,  # survival fit, host UID and no-progress hold
+        }.get(helper, 1)
 
 
 def test_doctor_compound_exception_issue_order(

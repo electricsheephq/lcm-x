@@ -917,7 +917,19 @@ def test_multiple_detached_pending_tails_sharing_store_flush_after_unload(unload
         except sqlite3.Error:
             pass
         blocker.close()
+    checked = []
+    if db_bootstrap.trigram_supported():
+        from tests.test_recall_trigram_index import assert_edits_reach_index
+        reopen = old_store._reopen_connection
+
+        def check_writer(**kwargs):
+            reopen(**kwargs)
+            assert_edits_reach_index(old_store)
+            checked.append(True)
+
+        monkeypatch.setattr(old_store, "_reopen_connection", check_writer)
     engine.shutdown()
+    assert checked or not db_bootstrap.trigram_supported()
     contents = {row[3] for row in _read_rows(db_a)}
     assert {"m1", "tail1", "tail2"}.issubset(contents)
     db_a.unlink()
@@ -1040,6 +1052,12 @@ def test_post_unload_recall_hybrid_grep_and_sender_provenance_across_reload(unlo
     )
     ctx1.unload_callbacks[0]()
     clone.ingest([msg1])
+
+    if db_bootstrap.trigram_supported():
+        from tests.test_recall_trigram_index import assert_edits_reach_index
+        with clone._storage_lease():
+            clone._ensure_storage()
+            assert_edits_reach_index(clone._store)
 
     recall = json.loads(clone.handle_tool_call("lcm_recall", {"query": "xylophone"}))
     assert recall["total_results"] >= 1

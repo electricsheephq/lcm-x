@@ -92,6 +92,60 @@ import pytest  # noqa: E402
 from tests.leftover_guard import nothing_left_behind  # noqa: E402
 
 
+# These tests isolate a particular pass, budget, or cut measured before background preparation.
+# Keep that input stable without changing explicit arguments. Other files (including new tests and
+# shipped-default invariants) get the real constructor. Ask for shipped_defaults inside a historical file.
+_FOREGROUND_CASES = {
+    "test_outage_catchup", "test_issue_3802_cut_after_undo", "test_issue_3802_known_by_id", "test_prepared_piece_ends",
+    "test_issue_1162_rootcause", "test_issue_1162_reply_put_back", "test_issue_1250_port_interactions",
+    "test_issue_1511_cold_later_stamp", "test_issue_1805_retired_proof_restore",
+    "test_issue_3061_repeated_remainder", "test_issue_3211_stuck_window_reset",
+    "test_issue_3450_merge_and_leaf_take_turns", "test_issue_3574_words_behind_a_marker",
+    "test_issue_3761_result_stored_twice", "test_stub_exit_head_restore",
+    "test_787_slice1_background_leaf_prep", "test_depth_catchup",
+    "test_depth_target_ratio", "test_hidden_rows_get_a_summary",
+    "test_issue_1116_stub_first_exit_commit_proof", "test_issue_1286_joined_summary",
+    "test_issue_1409_background_previews", "test_issue_2055_emission_pipeline",
+    "test_issue_2055_emission_restart", "test_issue_2110_no_proof_quoted_scaffold",
+    "test_issue_2854_summaries_fit_the_room", "test_issue_2877_cumulative_notice",
+    "test_issue_3081_cover_note_lifecycle", "test_issue_3405_merge_prep_process_bound",
+    "test_issue_3516_previews_in_the_turn", "test_issue_671_stub_first_exit",
+    "test_issue_904_hidden_only_no_growth", "test_lcm_engine_compaction",
+    "test_port_2851_guards_depth_target", "test_port_depth_uid_fallback",
+    "test_prep_preserved_context", "test_prep_to_depth_target",
+    "test_prepared_merges_pass_side", "test_prepared_merges_with_depth_target",
+    "test_prepared_merges_worker", "test_prepared_pieces_joined_rows",
+    "test_prepared_refusal_detail", "test_promote_before_condensation",
+    "test_refused_compaction_rollback", "test_summary_coverage_line",
+    "test_summary_input_stamps", "test_summary_prompt_v4",
+    "test_typed_compress_on_prepared_leaves",
+}
+
+
+@pytest.fixture
+def shipped_defaults():
+    """Use the product defaults even in a file with historical pass fixtures."""
+
+
+@pytest.fixture(autouse=True)
+def _foreground_cases(request, monkeypatch):
+    if request.node.path.stem not in _FOREGROUND_CASES or "shipped_defaults" in request.fixturenames:
+        return
+    from hermes_lcm.config import LCMConfig
+    from tests.harness.engine import FOREGROUND_DEFAULTS
+
+    init = LCMConfig.__init__
+    names = init.__code__.co_varnames[1:init.__code__.co_argcount]
+
+    def foreground(self, *args, **kwargs):
+        for name, value in FOREGROUND_DEFAULTS.items():
+            if name not in names[:len(args)]:
+                kwargs.setdefault(name, value)
+        init(self, *args, **kwargs)
+
+    monkeypatch.setattr(LCMConfig, "__init__", foreground)
+
+
 # pytest sets up the fixtures of this file in the order of their names, so these two come first and end last.
 @pytest.fixture(autouse=True, scope="module")
 def _a_file_leaves_nothing_replaced(request):
@@ -226,7 +280,7 @@ def pytest_sessionstart(session):
 
 @pytest.fixture(autouse=True)
 def _isolate_product_environment(monkeypatch, request, tmp_path_factory):
-    for key in product_env_keys(plugin_dir):
+    for key in product_env_keys(plugin_dir).union(k for k in os.environ if k.endswith("_BASE_URL")):
         monkeypatch.delenv(key, raising=False)
     # A unique, not-yet-created home per test; requesting tmp_path here would create ~7,600 directories.
     test_id = hashlib.sha1(request.node.nodeid.encode()).hexdigest()[:16]

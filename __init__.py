@@ -1133,7 +1133,8 @@ def _finish_register_plugin(
                 from .sender_capture import create_pending
 
                 session_id = str(payload.get("session_id") or "")
-                if active and config.background_leaf_prep_enabled and session_id:
+                # Always: an agent's own copy of the config can turn preparation on later (/model).
+                if active and session_id:
                     leaf_prep._LEAF_PREP.mark_turn(session_id, str(payload.get("turn_id") or ""), active=True)
                 _on_live_delegate_child_list(**payload)  # #2482; returns None, never raises
                 conversation_id = str(
@@ -1277,7 +1278,7 @@ def _finish_register_plugin(
             if not active:
                 return
             session_id = str(kwargs.get("session_id") or "")
-            if config.background_leaf_prep_enabled and session_id:
+            if session_id:
                 leaf_prep._LEAF_PREP.mark_turn(session_id, str(kwargs.get("turn_id") or ""))
             history = kwargs.get("conversation_history")
             if not history:
@@ -1311,7 +1312,7 @@ def _finish_register_plugin(
                 if (turn_ingest is not prior_ingest and turn_ingest and turn_ingest.get("rows_written")
                         and _turn_catchup_ready(active_engine)):
                     active_engine._schedule_embedding_maintenance()
-                # #787 (default off): only an enqueue runs here; the preparation runs off-turn.
+                # #787: only an enqueue runs here; the preparation runs off-turn.
                 prepare = getattr(active_engine, "_prepare_leaves_after_turn", None)
                 if callable(prepare) and not kwargs.get("interrupted"):
                     prepare(history)

@@ -13472,7 +13472,7 @@
 "sql BEGIN",
 "sql BEGIN IMMEDIATE",
 "sql shape=2 conn=_host_rewrite_store UPDATE messages SET content = content WHERE store_id = ?",
-"sql #2 sha12/len=85ae60324d84/56 x7",
+"sql #2 sha12/len=85ae60324d84/56 x8",
 "sql COMMIT",
 "sql shape=3 conn=_dag INSERT INTO summary_nodes (session_id, depth, summary, token_count, source_token_count, source_ids, source_type, created_at, earliest_at, latest_at, expand_hint, event_earliest_at, event_latest_at, event_span_state) VALUES (?, ?,?, ?, ?,?,?, ?, ?, ?,?, ?, ?,?)",
 "sql #3 sha12/len=aebe5699530c/403",

@@ -431,11 +431,25 @@ def dates_by_default(config):
     return getattr(config, "summary_prompt_version", 1) == 4 and getattr(config, "summary_input_stamps", False)
 
 
+def leaf_label_cap(window, model_limit=None):
+    """The request may use at most 40% of a known window, even on a small model."""
+    if not window or window <= 0:
+        return model_limit
+    cap = max(1, int(window * 0.4))
+    return min(cap, model_limit) if model_limit is not None else cap
+
+
+def labelled_leaf_limit(config, budget, context_cap, focus_topic=None):
+    """Labels can add half a piece. The policy and envelope must still fit beside the transcript."""
+    limit = budget * 3 // 2
+    if context_cap is not None:
+        limit = min(limit, stamped_leaf_transcript_cap(config, context_cap, focus_topic=focus_topic))
+    return limit
+
+
 def leaf_labels_fit(config, chunk, cost, budget, context_cap, focus_topic=None):
     """Price the complete plain piece. Never trade its last source for a date label (#1555)."""
-    if context_cap is not None:
-        budget = min(budget, stamped_leaf_transcript_cap(config, context_cap, focus_topic=focus_topic))
-    return cost is not None and sum(map(cost, chunk)) <= budget
+    return cost is not None and sum(map(cost, chunk)) <= labelled_leaf_limit(config, budget, context_cap, focus_topic)
 
 
 def stamped_leaf_transcript_cap(config, cap: int, *, focus_topic: str | None = None) -> int:

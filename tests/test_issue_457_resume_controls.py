@@ -211,6 +211,10 @@ def test_operator_rotate_frontier_without_summary_is_not_resumed(tmp_path, monke
                 if restart:
                     engine = _restart(engine, tmp_path / str(resume))
                     assert _frontier(engine) == int(engine._last_compacted_store_id or 0)
+                from hermes_lcm.db_bootstrap import trigram_supported
+                if trigram_supported():
+                    from tests.test_recall_trigram_index import assert_edits_reach_index
+                    assert_edits_reach_index(engine._store)
                 if resume:
                     found = _spy_resumes(patch)
                 else:

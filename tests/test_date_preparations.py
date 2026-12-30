@@ -19,7 +19,7 @@ def test_ready_pieces_do_not_cost_a_foreground_call(tmp_path, monkeypatch, provi
                     background_merge_prep_enabled=True, embeddings_enabled=False, depth_target_ratio=0.3)
     view = _view(130)[0 if system else 1:]
     if room:
-        # Fewer, longer turns leave room for every label before the next whole turn.
+        # Exercise both densely packed messages and longer turns.
         view = _view(28)[0 if system else 1:]
         for row in view:
             if row["role"] != "system":
@@ -30,7 +30,7 @@ def test_ready_pieces_do_not_cost_a_foreground_call(tmp_path, monkeypatch, provi
     try:
         _turn_end(engine, view)
         piece = leaf_prep.ready_chain(engine._store.db_path, "conv", 0)[0]
-        assert prompts and all(("Now:" in p) == (room and not old) for p in prompts)
+        assert prompts and all(("Now:" in p) == (not old) for p in prompts)
         assert all(tokens.count_tokens(p) < 64000 for p in prompts)
         before = [r[0] for r in engine._store.connection.execute("SELECT content FROM messages ORDER BY store_id")]
         assert before == [r["content"] for r in view]
