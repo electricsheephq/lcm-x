@@ -26,7 +26,7 @@ def found(engine, query):
     return {TEXTS[hit["store_id"] - 1] for hit in page["results"] if hit["type"] == "message"}
 
 
-@pytest.mark.parametrize("query", ["Kit's", "Kit\u2019s", "KIT'S", "(Kit's)", "Kit's OR Marten's"])
+@pytest.mark.parametrize("query", ["Kit's", "Kit\u2019s", "KIT'S", "(Kit's)", "Kit's OR Marten's", "\"Kit's"])
 def test_a_name_with_an_s_finds_every_message_about_it(engine, query):
     assert found(engine, query) == {TEXTS[0], TEXTS[1]}
 
@@ -51,9 +51,10 @@ def test_a_summary_is_found_the_same_way(engine):
 
 @pytest.mark.parametrize("query, operands", [
     ("Tess' key", ["Tess", "key"]), ("Mary-Ann's", ["Mary", "Ann"]), ("O'Brien's", ["O", "Brien"]),
+    ("IT's laptop", ["IT", "laptop"]), ("\u0418\u043b\u044c\u044f\u0301's", ["\u0418\u043b\u044c\u044f\u0301"]),
     # as before
     ("it's", ["it", "s"]), ("That\u2019s", ["That", "s"]), ("l'ami", ["l", "ami"]), ("user's_id", ["user", "s", "id"]),
-    ("don't call", ["don", "t", "call"]), ("the kids' room", ["the", "kids", "room"]), ("'s", ["s"]),
+    ("don't call", ["don", "t", "call"]), ("the kids' room", ["the", "kids", "room"]), ("'s", ["s"]), ("IT'S", ["IT", "S"]),
     ('"Kit\'s bag" Raj\'s', ['"Kit\'s bag"', "Raj"]), ("Kit's\"", ["Kit"]), ("Kit's* bag", ["Kit*", "bag"])])
 def test_what_is_searched_for(query, operands):
     assert agent_grep_operands(query)[2] == operands

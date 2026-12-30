@@ -65,8 +65,8 @@ _PAIR_RE = re.compile("(?![\u3040-\u309f]{2})" f"(?=([{_PAIR_RANGES}]{{2}}))")
 _SPACED_WORD_RE = re.compile(f"[A-Za-z0-9{_ARABIC_RANGES}]+")
 SPACED_WORD_END = rf"(?![A-Za-z0-9]|(?=\w)[{_ARABIC_RANGES}])"  # no such letter or digit follows
 _QUOTED_PHRASE_RE = re.compile(r'"([^"]+)"')
-_POSSESSIVE_RE = re.compile(r"(?<!\w)(\w+)['\u2019][sS](?!\w)")
-# In "it's" the s stands for a word, so it stays one.
+_POSSESSIVE_RE = re.compile(r"(?<![\w\u0300-\u036f])([\w\u0300-\u036f]+)['\u2019]([sS])(?!\w)")  # with stress marks
+# In "it's" the s stands for a word, so it stays one. "IT's" is a department.
 _CONTRACTED = frozenset("it that what who where when why how there here he she let".split())
 _BOOLEAN_OPERATORS = {"AND", "OR", "NOT", "NEAR"}
 _ASCII_CASE_FOLD = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
@@ -153,7 +153,8 @@ def _neutralize_bare_operators(sanitized: str) -> str:
 
 
 def _without_s(match: re.Match[str]) -> str:
-    return match[0] if match[1].lower() in _CONTRACTED else match[1]
+    word, s = match.groups()
+    return match[0] if word.lower() in _CONTRACTED and not (word.isupper() and s == "s") else word
 
 
 def sanitize_fts5_query(query: str, *, allow_operators: bool = False,
@@ -178,8 +179,8 @@ def sanitize_fts5_query(query: str, *, allow_operators: bool = False,
     if agent_operators:
         # The index splits "Kit's" into two words. As a word to be found, the "s" would leave out every message that
         # says just "Kit", and match any "it's". A quoted phrase stays as typed.
-        composed = "".join(part if part.startswith('"') else _POSSESSIVE_RE.sub(_without_s, part)
-                           for part in re.split(r'("[^"]*")', composed))
+        composed = "".join(part if i % 2 else _POSSESSIVE_RE.sub(_without_s, part)
+                           for i, part in enumerate(re.split(r'("[^"]*")', composed)))
     sanitized = _sanitize_query(composed, _fts5_safe_char)
     if agent_operators:
         return _sanitize_agent_fts5_query(composed, sanitized)
