@@ -40,6 +40,7 @@ from .db_bootstrap import (
     _failed_trigrams,
     existing_sqlite_target,
     held_checkpoint,
+    writer_connection,
     require_existing_db,
     mark_migration_step_complete,
     hold_store_locks,
@@ -887,17 +888,152 @@ def register_session_purge(name: str, purge: Callable[[sqlite3.Connection, str, 
     _SESSION_PURGES[name] = purge  # keyed by name: a reloaded module replaces its purge
 
 
-def session_purges_committed(conn: sqlite3.Connection) -> None:
+_DELETED_WORDS = "deleted_words_pending"
+
+
+@contextmanager
+def session_deletion(store):
+    """Keep row scrubbing inside the owner's transaction. Merge search segments only after it commits."""
+    with store._write_lock:
+        conn = store.connection
+        previous = conn.execute("PRAGMA main.secure_delete").fetchone()[0]
+        try:
+            conn.execute("PRAGMA main.secure_delete=ON")
+            # A caller may catch a failed deletion inside its own atomic block. It must never
+            # commit blank text in place of a message that the DELETE failed to remove.
+            nested = TransactionOwner.owns_connection(conn)
+            isolate = _sqlite_savepoint(conn, abort_on_cleanup_failure=True) if nested else nullcontext()
+            with store.atomic(immediate=True), isolate:
+                yield
+                if getattr(store, "_trigram_usable", False):
+                    _delete_trigrams(conn)
+                if (conn.execute("PRAGMA database_list").fetchone()[2]
+                        and _records_has_table(conn, "metadata") and _records_has_table(conn, "messages_fts")):
+                    # A second deletion during a merge must keep its own retry. No session text in this marker.
+                    conn.execute("INSERT OR REPLACE INTO metadata(key,value) VALUES(?,?)",
+                                 (_DELETED_WORDS, secrets.token_hex(16)))
+        finally:
+            conn.execute("PRAGMA main.secure_delete=" + ("FAST" if previous == 2 else str(previous)))
+
+
+def delete_message_rows(conn, predicate, args=()):
+    # SQLite 3.45.1 can move rows through the free area of a live leaf while rebalancing, even with
+    # secure_delete. Blank their text at the same byte lengths before any row leaves the tree. The
+    # original text reaches the index triggers and the records purge has already captured its owners.
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
+    # Keep the exact row ids for both statements. Blanking the owner invalidates the session predicate.
+    ids = conn.execute(f"SELECT json_group_array(store_id) FROM messages WHERE {predicate}", args).fetchone()[0]
+    predicate, args = "store_id IN (SELECT value FROM json_each(?))", (ids,)
+    fields = ("session_id", "conversation_id", "content", "tool_calls", "tool_call_id",
+              "tool_name", "sender_id", "sender_source")
+    blank = ", ".join(f"{key}=CAST(zeroblob(length(CAST({key} AS BLOB))) AS TEXT)"
+                      for key in fields if key in columns)
+    if blank:
+        blanked = conn.execute(f"UPDATE messages SET {blank} WHERE {predicate}", args).rowcount
+    cur = conn.execute(f"DELETE FROM messages WHERE {predicate}", args)
+    if _records_has_table(conn, "lcm_chunk_meta"):
+        gone = "SELECT chunk_id,identity_hash FROM lcm_chunk_meta WHERE store_id NOT IN (SELECT store_id FROM messages)"
+        for table in ("lcm_chunk_vectors", "lcm_chunk_binary", "lcm_chunk_meta"):
+            if _records_has_table(conn, table):
+                conn.execute(f"DELETE FROM {table} WHERE (chunk_id,identity_hash) IN ({gone})")
+        conn.execute("UPDATE lcm_embedding_profile SET data_version=data_version+1")
+    if blank and blanked != cur.rowcount:
+        raise sqlite3.IntegrityError("incomplete session deletion")
+    return cur
+
+
+def _delete_trigrams(conn):
+    # The normal queue is connection-local. Losing it between commits would leave orphaned postings.
+    deleted = "SELECT id FROM tri_changes WHERE NOT EXISTS (SELECT 1 FROM messages WHERE store_id=id)"
+    if not conn.execute(deleted + " LIMIT 1").fetchone():
+        return
+    # SQLite 3.45.1 reports a malformed external index after secure-delete of its last trigram row.
+    # Use ordinary delete records here and merge them like the other indexes. Restore the writer option.
+    conn.execute("INSERT INTO messages_fts_tri(messages_fts_tri, rank) VALUES('secure-delete',0)")
+    conn.execute(f"""INSERT INTO messages_fts_tri(messages_fts_tri,rowid,content)
+        SELECT 'delete', id, prior || '  ' FROM tri_changes WHERE id IN ({deleted})
+        AND id IN (SELECT id FROM messages_fts_tri_docsize)""")
+    conn.execute(f"DELETE FROM tri_changes WHERE id IN ({deleted})")
+    conn.execute("INSERT INTO messages_fts_tri(messages_fts_tri, rank) VALUES('secure-delete',1)")
+
+
+def _finish_deleted_words(path):
+    """No changes to the ordinary FTS5 file format, including on rollback to an older reader."""
+    database, uri = existing_sqlite_target(path)
+    with closing(writer_connection(database, uri=uri, timeout=0.05, isolation_level="IMMEDIATE")) as conn:
+        marker = conn.execute("SELECT value FROM metadata WHERE key=?", (_DELETED_WORDS,)).fetchone()
+        if not marker:
+            return
+        conn.execute("PRAGMA main.secure_delete=ON")
+        for name in ("messages_fts", "messages_fts_stem", "nodes_fts", "messages_fts_tri"):
+            if not _records_has_table(conn, name):
+                continue
+            # FTS5 incremental optimize. The negative first chunk includes every existing segment.
+            # Give another writer time to acquire the lock between chunks, even with SQLite's busy backoff.
+            pages = -16
+            while True:
+                before = conn.total_changes
+                with conn:
+                    conn.execute(f"INSERT INTO {name}({name},rank) VALUES('merge',?)", (pages,))
+                if conn.total_changes - before < 2:
+                    break
+                pages = 16
+                time.sleep(0.002)
+        # On SQLite with the WAL-reset bug only a guarded PASSIVE checkpoint is safe. Recycle the
+        # copied frames with the next write, just as _flush_trigrams does. A pinned reader defers cleanup.
+        if not held_checkpoint(conn, wait=0, mode="TRUNCATE"):
+            logger.warning("LCM deletion committed. A busy journal needs cleanup on the next open.")
+            return
+        conn.execute("PRAGMA journal_size_limit=0")
+        with conn:
+            conn.execute("DELETE FROM metadata WHERE key=? AND value=?", (_DELETED_WORDS, marker[0]))
+        held_checkpoint(conn, wait=0, mode="TRUNCATE")
+
+
+def _resume_deleted_words(conn):
+    try:
+        if not _records_has_table(conn, "metadata") or not conn.execute(
+                "SELECT 1 FROM metadata WHERE key=?", (_DELETED_WORDS,)).fetchone():
+            return
+        path = conn.execute("PRAGMA database_list").fetchone()[2]
+        if path and not conn.in_transaction:
+            _finish_deleted_words(path)
+            # On SQLite 3.45.1 integrity_check reads stale segment data after a merge on another
+            # connection until FTS5 sees the new data version through its normal query path.
+            for name in ("messages_fts", "messages_fts_stem", "nodes_fts", "messages_fts_tri"):
+                if _records_has_table(conn, name):
+                    conn.execute(f"SELECT rowid FROM {name} WHERE {name} MATCH 'x' LIMIT 1").fetchone()
+    except (sqlite3.Error, OSError) as exc:
+        logger.warning("LCM deletion committed. Word cleanup deferred (%s).", type(exc).__name__)
+
+
+def session_purges_committed(conn: sqlite3.Connection, *, doctor=False) -> None:
     """Both delete paths call this once the deletion is stored: only now does no other process see the rows any more.
     A purge with something left to do then has it as its ``after_commit``."""
-    for purge in tuple(_SESSION_PURGES.values()):
+    if TransactionOwner.owns_connection(conn):
+        owner = next(item for item in TransactionOwner._active_owners.get() if item.owns(conn))
+        owner.on_commit.append(lambda: session_purges_committed(conn))
+        return
+    for name, purge in tuple(_SESSION_PURGES.items()):
+        if doctor and name == "prepared_summaries":
+            continue
         getattr(purge, "after_commit", lambda _conn: None)(conn)
+    _resume_deleted_words(conn)
 
 
 def run_session_purges(
-    conn: sqlite3.Connection, sessions_sql: str, args: tuple = (), *, preserve_summary_nodes: bool = False,
+    conn: sqlite3.Connection, sessions_sql: str, args: tuple = (), *, preserve_summary_nodes: bool = False, doctor=False
 ) -> None:
+    if not preserve_summary_nodes and _records_has_table(conn, "lcm_rollups"):
+        # Invalidating a rollup alone leaves its full text in the live row.
+        if _records_has_table(conn, "lcm_rollup_sources"):
+            conn.execute("DELETE FROM lcm_rollup_sources WHERE rollup_id IN "
+                         f"(SELECT rollup_id FROM lcm_rollups WHERE scope IN ({sessions_sql}))", args)
+        conn.execute(f"DELETE FROM lcm_rollups WHERE scope IN ({sessions_sql})", args)
     for name, purge in tuple(_SESSION_PURGES.items()):
+        # Doctor deletes coverage with each node and checks prepared pieces against the surviving rows.
+        if doctor and name in ("legacy_coverage_line", "prepared_summaries"):
+            continue
         if preserve_summary_nodes and name == "legacy_coverage_line":
             continue
         purge(conn, sessions_sql, args)
@@ -1051,6 +1187,7 @@ class RecordsWriter:
         return None
 
     def _complete(self, canonical, token=None):
+        self.connection.execute("PRAGMA main.secure_delete=ON")
         # Absence of a matching owner only completes an explicit purge intent.
         # An unattached record with no intent is NEVER swept.
         query = "SELECT * FROM _records_purge_intents" + (" WHERE token=?" if token is not None else "")
@@ -1214,6 +1351,7 @@ def _purge_records(conn, sessions_sql, args):
                 raise RecordsFormatError(version)
         with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True,
                                      timeout=RECORDS_PURGE_BUSY_MS / 1000)) as side:
+            side.execute("PRAGMA main.secure_delete=ON")
             side.execute("BEGIN IMMEDIATE")
             try:
                 version = side.execute("PRAGMA user_version").fetchone()[0]
@@ -1406,6 +1544,7 @@ class MessageStore:
         # False: a busy writer deferred stem init, so this handle reads only the plain index.
         self._stem_usable = ensure_message_stem_fts(self._conn, build_message_stem_fts_spec())
         self._setup_trigrams()
+        _resume_deleted_words(self._conn)
 
     def _setup_trigrams(self):
         # The change queue and both triggers belong to this connection, even on an existing store.
@@ -1763,7 +1902,7 @@ class MessageStore:
 
     def delete_session_messages(self, session_id: str) -> int:
         """Delete all messages for a session. Returns count deleted."""
-        with self.atomic(immediate=True):
+        with session_deletion(self):
             delete_ingest_ledger_rows(self._conn, "SELECT store_id FROM messages WHERE session_id = ?", (session_id,))
             delete_message_relations(self._conn, "SELECT store_id FROM messages WHERE session_id = ?", (session_id,))
             delete_host_uid_bindings(self._conn, "SELECT store_id FROM messages WHERE session_id = ?", (session_id,))
@@ -1771,10 +1910,7 @@ class MessageStore:
             delete_chunk_inflight(self._conn, "SELECT store_id FROM messages WHERE session_id = ?", (session_id,))
             delete_session_lineage(self._conn, "SELECT ?", (session_id,))
             run_session_purges(self._conn, "SELECT ?", (session_id,), preserve_summary_nodes=True)
-            cur = self._conn.execute(
-                "DELETE FROM messages WHERE session_id = ?",
-                (session_id,),
-            )
+            cur = delete_message_rows(self._conn, "session_id = ?", (session_id,))
             deleted = cur.rowcount if cur.rowcount is not None else 0
         session_purges_committed(self._conn)
         return deleted

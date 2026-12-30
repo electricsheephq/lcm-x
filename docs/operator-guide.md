@@ -2308,14 +2308,13 @@ All commands, once unlocked:
 
 - `/lcm` or `/lcm status` - current runtime/session status
 - `/lcm doctor` - read-only health checks
-- `/lcm doctor clean` - read-only scan for obvious junk/noise session candidates
-- `/lcm doctor clean apply` - backup-first cleanup for safe pattern-matched candidates; requires `LCM_DOCTOR_CLEAN_APPLY_ENABLED=true`. **It doesn't remove every trace.** The messages of these chats and their own summaries are deleted from the database. This can stay:
-  - Summaries of days, weeks and months in which these chats took part. They keep their text until LCM-X builds them anew.
-  - Words in the raw database file: in the word index and, depending on SQLite's version and settings, in freed pages of `lcm.db` and its `-wal` file, until something else is written there.
-  - Large results and texts that LCM-X keeps as files of their own (`lcm-large-outputs`, or your `LCM_LARGE_OUTPUT_EXTERNALIZATION_PATH`). They hold the full text. In some cases an agent that still knows the reference and the session of such a file can open it with `lcm_expand`.
-  - Vectors, if you use the search by meaning: numbers without text, with the number of the message or summary. LCM-X tries to delete those of the summaries and to mark those of the messages as archived, but only while embeddings are on, and it only logs it if that fails.
-  - The backup made before the cleanup, with its `.records` file if there is one. They keep these chats on purpose until you delete them.
-  - Whatever Hermes keeps in its own history. LCM-X never deletes anything there, and doesn't check whether Hermes still has the chat.
+- `/lcm doctor clean` previews chats that match your ignore or stateless patterns. Both preview and apply report the count, total size and folder of saved files whose chat is absent from this database. They stay in place, including files from earlier deletions. Another database may use them.
+- `/lcm doctor clean apply` requires `LCM_DOCTOR_CLEAN_APPLY_ENABLED=true`. Run it while the agent is quiet, with three times the database size free. In a test with 600,000 messages and 100 files, cleanup paused saving new messages for up to 10 seconds while it rebuilt search.
+  - After a backup, it deletes eligible chats’ messages, their own summaries and search vectors, dated summaries for those sessions, and private session and conversation records. It rebuilds search even if no chat matches. A busy reader can leave text in the journal until the database reopens.
+  - A saved result moves from `lcm-large-outputs` (or `LCM_LARGE_OUTPUT_EXTERNALIZATION_PATH`) to `<backup_path>.files/` only if its header names a session being deleted, no chat continues from that session and no remaining message, tool call, summary, expansion hint or prepared summary names the file. Shared summaries can still quote the chat. A surviving chat can also keep its parent links, conversation records and replay history, including session names.
+  - If two databases share a folder and the same session ID, as after a copy, cleaning one can move a file the other still needs.
+  - If a move fails, the file stays in place. Run apply again to retry. If you have removed the backup folder, apply reports the missing folder, drops the pending moves and continues.
+  - **The backup still holds chat data.** To restore it, restore the database and its `.records` copy if present, then copy the files from `.files/` back into the output folder. To discard this backup, remove all three together. Older backups and Hermes’ own history are separate copies.
 - `/lcm doctor clean lifecycle` - read-only scan for lifecycle rows with zero messages/nodes
 - `/lcm doctor clean lifecycle apply` - backup-first cleanup of empty lifecycle rows; requires `LCM_DOCTOR_CLEAN_APPLY_ENABLED=true`
 - `/lcm doctor dedupe` - read-only report of exact-copy markers: rows, rows hashed and not yet hashed, marked copies by role, and markers no longer in effect.
