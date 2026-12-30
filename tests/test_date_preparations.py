@@ -56,3 +56,23 @@ def test_ready_pieces_do_not_cost_a_foreground_call(tmp_path, monkeypatch, provi
         assert leaf_prep.status()["promoted"]
     finally:
         engine.shutdown()
+
+
+def test_dates_leave_the_prepared_piece_intact(tmp_path, provider):
+    # With many short turns, charging the labels against the piece would push whole turns into the next call.
+    view = [{"role": role, "content": f"Turn {i} " + "ferry " * 40, "timestamp": 1_750_000_000 + i}
+            for i in range(250) for role in ("user", "assistant")]
+    pieces = []
+    for name, settings in (("plain", MAIN), ("default", {})):
+        prompts = []
+        provider.result = lambda prompt: prompts.append(prompt) or SUMMARY
+        engine = _engine(tmp_path / name, window=128_000, leaf_chunk_tokens=24_000, embeddings_enabled=False, **settings)
+        try:
+            _turn_end(engine, deepcopy(view), tokens_now=engine.threshold_tokens)
+            chain = leaf_prep.ready_chain(engine._store.db_path, "conv", 0)
+            assert len(prompts) == len(chain) == 1
+            assert ("Now:" in prompts[0]) == (name == "default")
+            pieces.append(chain[0].covered_store_ids)
+        finally:
+            engine.shutdown()
+    assert pieces[0] == pieces[1]

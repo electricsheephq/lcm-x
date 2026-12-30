@@ -22,7 +22,7 @@ def _old_store(home, seed, log, calls, settings):
     _state_db(home, [("S", None, None)])
     n = rng.randint(8, 70)
     engine = _engine(home, False, fresh_tail_count=n + 2, leaf_chunk_tokens=200_000,
-                     dynamic_leaf_chunk_max=200_000, dynamic_leaf_chunk_enabled=False, **settings)
+                     dynamic_leaf_chunk_max=200_000, **settings)
     try:
         retained = [_retained(i) for i in range(1, n + 1)]
         for row in rng.sample(retained, n // 5):
@@ -90,7 +90,7 @@ def test_full_leaf_uses_the_plain_request_before_spending_a_call(tmp_path, monke
         with engine_context(home, window=64000, conversation_id="conv", fresh_tail_count=2,
                             leaf_chunk_tokens=300, context_threshold=0.001,
                             dynamic_leaf_chunk_max=300, threshold_full_sweep_enabled=False,
-                            dynamic_leaf_chunk_enabled=False, **options) as engine:
+                            **options) as engine:
             view = list(map(dict, rows))
             engine.ingest(view)
             result = engine.compress(view, current_tokens=engine.threshold_tokens + 1)

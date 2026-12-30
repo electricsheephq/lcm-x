@@ -814,14 +814,6 @@
       "outcome_sha": "3407bbe68ea6bddbf93c5b3dbf8abf720f804ae8f8a00fb7b18c115ae0b56773",
       "reason": "#3081: opt-in hidden backlog above the threshold publishes a cover note with stored source IDs and level-0 provenance."
     },
-    "externalized-transcript-gc": {
-      "outcome_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-      "reason": "#1246 v0.30.0 removes transcript GC behavior and its writer/lock scenario."
-    },
-    "finish-gc-lock": {
-      "outcome_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-      "reason": "#1246 v0.30.0 removes transcript GC behavior and its writer/lock scenario."
-    },
     "ignored-tail-unanchored-eof": {
       "outcome_sha": "32baae88ecaa76e7c6596ce444443156c5dd71b4fdb98a8bc3c893e547cbcdeb",
       "reason": "#4009: Dropping the reply and continuation to the ignored question would empty the chat. They stay as one assistant row, so the ingest cursor follows the returned length from 0 to 1."
@@ -833,10 +825,6 @@
     "no-system-prompt": {
       "outcome_sha": "0c04f94f5af44939dade808d7f533d1adcd421c421f71b0762f40e98e36a6477",
       "reason": "#2895: head no longer nests the summary prefix: the re-assembled head carries the summary prefix once, not twice; no other outcome changed. R3a: event-span columns written at publication (#3333)"
-    },
-    "publish-advance-gc-nonlock": {
-      "outcome_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-      "reason": "#1246 v0.30.0 removes transcript GC behavior and its writer/lock scenario."
     },
     "resume-commit-wide-tail": {
       "outcome_sha": "952c03e3aa69e7712b205b8cfd179a3aeb132773e56d37b7adab2f145c5b6744",
@@ -857,10 +845,6 @@
     "sweep-stub-first-exit": {
       "outcome_sha": "53a294c5cd980bb9f375840fbd0f627ca0ebc1608c347334088bbb5a864e6bec",
       "reason": "Fix (a) preserves the host head and stubs eligible tool results. The ingest cursor follows the returned rows."
-    },
-    "transcript-gc-locked": {
-      "outcome_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-      "reason": "#1246 v0.30.0 removes transcript GC behavior and its writer/lock scenario."
     },
     "budget-partial-pass": {
       "outcome_sha": "2fe95f2489c82591d991b077baef769160f5eb85d12f351a6f3d7180e4cfe0a7",
@@ -886,44 +870,12 @@
       "outcome_sha": "8fbd0f97c1b609cbf9179c73a39d8fb619b415173a3f6f5f2b1bc862960a0ab9",
       "reason": "R3a: event-span columns written at publication (#3333)"
     },
-    "deferred-critical-small-backlog": {
-      "outcome_sha": "a4f4573660cdd7701dc659757b59e4ebc49f1f14831f869b82471b776af4e774",
-      "reason": "#3072. The observed 190,000 exceeds the effective 100,000 cap even though the list counts 5,147. B2 raises recovery cap 1 → 50,000, so committed assembly writes replay metadata before debt clears."
-    },
-    "deferred-maintenance": {
-      "outcome_sha": "a1707609cf02871cfaef0afb00698151007077615adf5703a0fd8a684236221f",
-      "reason": "R3a: event-span columns written at publication (#3333)"
-    },
     "dependent-nonreply-barrier": {
       "outcome_sha": "a8a3290d35b009d5cb4f109c49bff03f7f4739840b32dcfd160de6a3799d4682",
       "reason": "R3a: event-span columns written at publication (#3333)"
     },
     "dependent-only-leaf": {
       "outcome_sha": "5ff208e29125b7465c931f470d245c6fcb2df4fac215746052891e8395013933",
-      "reason": "R3a: event-span columns written at publication (#3333)"
-    },
-    "dynamic-forced-overflow": {
-      "outcome_sha": "88574cb23b5c93ca7c4d7db85f996e26cb858362264238bbd452f7af58991e69",
-      "reason": "#3072. B2 raises recovery cap 1 → 1,000, allowing the committed view and its replay metadata to precede the leaf-finish log."
-    },
-    "dynamic-fresh-tail-yield": {
-      "outcome_sha": "51fb168979a37bc564500038a8d65d6a02bf482bc71dc0fd5fe07b151548fdfc",
-      "reason": "R3a: event-span columns written at publication (#3333)"
-    },
-    "dynamic-leaf-passes": {
-      "outcome_sha": "b60ef2ade9c621881e6b061cd347b27a14c8a8346dc4b242a4bb8033b87f531b",
-      "reason": "R3a: event-span columns written at publication (#3333)"
-    },
-    "dynamic-raw-drained": {
-      "outcome_sha": "93dae49821c93eff7cf972e37ff7d45395da4f3769e74de8d55367fea40e29aa",
-      "reason": "R3a: event-span columns written at publication (#3333)"
-    },
-    "dynamic-small-backlog-yields": {
-      "outcome_sha": "96d6fca59733a1fdc1e07d084f1c24b360b4d3da13f5da605c05dc84804bed36",
-      "reason": "R3a: event-span columns written at publication (#3333); #3586: generated rows carry display_metadata.model_only, as on Hermes >=1.0.3"
-    },
-    "dynamic-threshold-reached": {
-      "outcome_sha": "4a8d35bd9eef593387eba2471aac071344409f7ea1cfdef77ae671f7160592ab",
       "reason": "R3a: event-span columns written at publication (#3333)"
     },
     "escalation-level-three": {
@@ -1026,10 +978,6 @@
       "outcome_sha": "b92e261d88c50de68326220ec0899717b2530687beebd387a999bed7dbc6c1cc",
       "reason": "R3a: event-span columns written at publication (#3333)"
     },
-    "leaf-phase-soft-extraction": {
-      "outcome_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-      "reason": "#1246: the Markdown notes before a compaction were removed in v0.36.0, and this scenario ran them"
-    },
     "legacy-filtered-backlog": {
       "outcome_sha": "037a8b55e717036ee6ad4cd7eba41c546df02468f2601be929ef8c08212f6e4a",
       "reason": "R3a: event-span columns written at publication (#3333); #3586: generated rows carry display_metadata.model_only, as on Hermes >=1.0.3"
@@ -1049,10 +997,6 @@
     "objective-cap-too-small": {
       "outcome_sha": "50d190112bd69930ae7f32acabda669c1180205093437f0b78c159a67637df45",
       "reason": "#3072. The cap still cannot fit the newest user in the committed view. The floor logs a shortfall and returns recovery context."
-    },
-    "optional-extraction-host-unavailable": {
-      "outcome_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-      "reason": "#1246: the Markdown notes before a compaction were removed in v0.36.0, and this scenario ran them"
     },
     "persisted-volatile-no-pattern": {
       "outcome_sha": "5a85d6b0b0dd1b15a5d3ec1f27faab7faa13f5c0191e3bed486182571e7a99d8",
@@ -1080,14 +1024,6 @@
     },
     "prepared-leaf-route-rejected": {
       "outcome_sha": "a8a3290d35b009d5cb4f109c49bff03f7f4739840b32dcfd160de6a3799d4682",
-      "reason": "R3a: event-span columns written at publication (#3333)"
-    },
-    "publish-advance-deferred-short": {
-      "outcome_sha": "06dd3e176762c6f2066a9a3bbfd1f87586a9fa54a81e49ab416183a926136a31",
-      "reason": "R3a: event-span columns written at publication (#3333)"
-    },
-    "publish-advance-dynamic-empty": {
-      "outcome_sha": "12c96cc6768ca9e6cbb667acfba3d486855bf55f220960d98356f555536d6d16",
       "reason": "R3a: event-span columns written at publication (#3333)"
     },
     "publish-advance-hidden-drain": {
@@ -1144,14 +1080,6 @@
     },
     "route-unavailable-adopt-commit": {
       "outcome_sha": "2fd2c49ab5aa308c194b74341807d2f094558e986fd54e839fc536be1755922c",
-      "reason": "R3a: event-span columns written at publication (#3333)"
-    },
-    "selection-deferred-critical-False": {
-      "outcome_sha": "4e5a77643bd2a9327b32581670b8420e5d77f567f7c3c0ccdb8b0d9401a2c7bd",
-      "reason": "R3a: event-span columns written at publication (#3333)"
-    },
-    "selection-deferred-critical-True": {
-      "outcome_sha": "4e5a77643bd2a9327b32581670b8420e5d77f567f7c3c0ccdb8b0d9401a2c7bd",
       "reason": "R3a: event-span columns written at publication (#3333)"
     },
     "selection-prepared-hidden": {
@@ -1877,26 +1805,6 @@
     "leading-reply-kept": {
       "outcome_sha": "7ba0351daf12560da70ebc450c2b30beb3d5d1c186f82ab88ee8a442e0860c9e",
       "reason": "#4009: The uncut chat now keeps the original assistant reply before the next request. No ignore pattern excluded its question. #3892: the index for five more languages adds its table, its view, its state and one migration step to every new store; no message, summary, return value or model call changed."
-    },
-    "leading-strip": {
-      "outcome_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-      "reason": "#4009: Renamed to leading-reply-kept because assembly now preserves the opening reply in this uncut chat."
-    },
-    "objective-trim-generated": {
-      "outcome_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-      "reason": "#1246: the block of unasked memories was removed in v0.36.0, and this scenario switched it on"
-    },
-    "recall-on": {
-      "outcome_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-      "reason": "#1246: the block of unasked memories was removed in v0.36.0, and this scenario switched it on"
-    },
-    "recall-retained": {
-      "outcome_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-      "reason": "#1246: the block of unasked memories was removed in v0.36.0, and this scenario switched it on"
-    },
-    "recall-trial": {
-      "outcome_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-      "reason": "#1246: the block of unasked memories was removed in v0.36.0, and this scenario switched it on"
     },
     "anchor-choice-100": {
       "outcome_sha": "7bcb666104ca293de43c3709bd7078f2ba5ff80e5164f5300ebdbaa20d288b56",

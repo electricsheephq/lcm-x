@@ -55,7 +55,7 @@ PLAIN = set('''active_session_only best_rank byte_position candidate_files char_
     remaining_sources requested requested_seed_limit rerank response_char_cap response_char_limit
     response_chars response_policy response_tokens response_truncated returned_messages returned_sources
     role scan_truncated scanned_files scope_bias score searched seed_limit seen_ref_count session_count
-    session_scope sessions_delivered sessions_in_pool snippet_char_cap sort source source_index
+    session_scope snippet_char_cap sort source source_index
     source_limit source_offset source_token_count source_type store_message_count summary_in_front summary_truncated
     termination_reason time_zone timestamp token_budget token_count tool_call_id tool_name total_messages
     total_results total_source_tokens total_sources total_tokens truncated type unit

@@ -1,8 +1,7 @@
-"""Offline contracts for the opt-in recency floor and stemmed grep options."""
+"""Offline contracts for the opt-in recency floor and grep ordering."""
 import importlib.util
 import json
 from pathlib import Path
-import sqlite3
 import sys
 from types import SimpleNamespace
 
@@ -144,7 +143,7 @@ def answers(engine):
 def test_1_defaults_byte_identical(engine):
     absent = answers(engine)
     engine._config = LCMConfig(database_path=engine._config.database_path, embeddings_enabled=False,
-                               recall_recency_floor=0.5, recall_grep_stemmed=False)
+                               recall_recency_floor=0.5)
     assert absent == answers(engine) == BASELINE
     assert all(isinstance(value, str) for value in absent.values())
 
@@ -187,51 +186,11 @@ def test_3_recency_floor_validation(monkeypatch, source, value):
     assert config.config_sources["recall_recency_floor"] == "default"
 
 
-@pytest.mark.parametrize("state", ["ready", "backfilling", "absent", "error"])
-def test_4_grep_stemmed(engine, monkeypatch, state):
-    args = {"query": "cake", "session_scope": "session", "session_id": "plural"}
-    engine._config.recall_grep_stemmed = False
-    off = json.loads(tools.lcm_grep({**args, "_stemmed": True}, engine=engine))
-    assert (off["retried"], [hit["store_id"] for hit in off["results"]]) == ("any_term", [engine.plural])
-    engine._config.recall_grep_stemmed = True
-    result = json.loads(tools.lcm_grep(args, engine=engine))
-    assert [hit["store_id"] for hit in result["results"]] == [engine.plural]
-    assert result["fts_index"] == "stem"
-    if state == "backfilling":
-        engine._store.connection.execute("UPDATE metadata SET value='backfilling' WHERE key='fts_stem_state'")
-    elif state == "absent":
-        engine._store.connection.execute("DELETE FROM metadata WHERE key='fts_stem_state'")
-    elif state == "error":
-        # A broken stem index uses the same plain-index fallback as recall.
-        connection = engine._store.connection
-
-        class ErrorConnection:
-            def execute(self, sql, *args):
-                if "messages_fts_stem MATCH" in sql:
-                    raise sqlite3.OperationalError("injected stem failure")
-                return connection.execute(sql, *args)
-
-            def __getattr__(self, name):
-                return getattr(connection, name)
-
-        monkeypatch.setattr(engine._store, "_conn", ErrorConnection())
-    engine._store.connection.commit()
-    if state != "ready":
-        result = json.loads(tools.lcm_grep(args, engine=engine))
-        assert result["results"] == []
-        assert result["fts_index"] == "plain"
-
-
 def test_5_grep_or_relevance_and_explicit_sort(engine):
     args = {"query": "cake OR orchard", "session_scope": "all", "limit": 2}
-    engine._config.recall_grep_stemmed = False
     off = json.loads(tools.lcm_grep(args, engine=engine))
     assert off["sort"] == "recency"
     assert off["results"][0]["store_id"] == engine.fresh
-    engine._config.recall_grep_stemmed = True
-    on = json.loads(tools.lcm_grep(args, engine=engine))
-    assert on["sort"] == "relevance"
-    assert on["results"][0]["store_id"] == engine.old
     for sort in ("recency", None, ""):
         explicit = json.loads(tools.lcm_grep({**args, "sort": sort}, engine=engine))
         assert explicit["sort"] == "recency"
@@ -253,53 +212,19 @@ def test_6_fmp_options_reach_engine(tmp_path, monkeypatch):
     with monkeypatch.context() as imports:
         imports.setitem(sys.modules, "bench.fmp.delivery", SimpleNamespace(question_clock=None))
         spec.loader.exec_module(stores)
-    options = stores.parse_recall_options(["recall_recency_floor=1.0", "recall_grep_stemmed=true"])
-    assert options == {"recall_grep_stemmed": True, "recall_recency_floor": 1.0}
+    options = stores.parse_recall_options(["recall_recency_floor=1.0"])
+    assert options == {"recall_recency_floor": 1.0}
+    with pytest.raises(stores.RecallOptionError, match="requires a known recall_ field"):
+        stores.parse_recall_options(["recall_grep_stemmed=true"])
     monkeypatch.setattr(stores, "commit", lambda _: "62a8137a2c46b0dd4bfa51102238d1c96e9523cd")
     product = stores.Stores(tmp_path / "stores", "off", root,
                             "synthetic", None, recall_options=options)
     question = SimpleNamespace(qid="l1l2")
     with product.engine(question, path=tmp_path) as (engine, _vectors):
         assert engine._config.recall_recency_floor == 1.0
-        assert engine._config.recall_grep_stemmed is True
     for value in ("-0.1", "1.1", "x"):
         with pytest.raises(stores.RecallOptionError, match="invalid --recall-option"):
             stores.parse_recall_options([f"recall_recency_floor={value}"])
-    for floor, stemmed in ((0.0, False), (0.25, True), (0.5, False), (1.0, True)):
-        assert stores.parse_recall_options([
-            f"recall_recency_floor={floor}", f"recall_grep_stemmed={stemmed}",
-        ]) == {"recall_recency_floor": floor, "recall_grep_stemmed": stemmed}
-        monkeypatch.setattr(config_module, "lcm_env", lambda: {})
-        monkeypatch.setattr(config_module, "_load_hermes_config_yaml_for_env", _stub_loader({
-            "lcm": {"recall_recency_floor": floor, "recall_grep_stemmed": stemmed},
-        }))
-        config = LCMConfig.from_env()
-        assert (config.recall_recency_floor, config.recall_grep_stemmed) == (floor, stemmed)
-        assert config.config_sources["recall_recency_floor"] == "config_yaml:lcm.recall_recency_floor"
-        assert config.config_sources["recall_grep_stemmed"] == "config_yaml:lcm.recall_grep_stemmed"
-        assert config.config_source_warnings == []
-        assert config.ignored_config_yaml_lcm_keys == []
-        monkeypatch.setattr(config_module, "lcm_env", lambda: {
-            "LCM_RECALL_RECENCY_FLOOR": "0.5", "LCM_RECALL_GREP_STEMMED": "false",
-        })
-        config = LCMConfig.from_env()
-        assert (config.recall_recency_floor, config.recall_grep_stemmed) == (0.5, False)
-        assert config.config_sources["recall_recency_floor"] == "env:LCM_RECALL_RECENCY_FLOOR"
-        assert config.config_sources["recall_grep_stemmed"] == "env:LCM_RECALL_GREP_STEMMED"
-
-
-@pytest.mark.parametrize("raw", ["", "   ", "maybe"])
-def test_r2_stemmed_env_source(monkeypatch, raw):
-    monkeypatch.setattr(config_module, "lcm_env", lambda: {"LCM_RECALL_GREP_STEMMED": raw})
-    monkeypatch.setattr(config_module, "_load_hermes_config_yaml_for_env", _stub_loader({
-        "lcm": {"recall_grep_stemmed": True},
-    }))
-    config = LCMConfig.from_env()
-    assert config.recall_grep_stemmed is (raw != "maybe")
-    assert config.config_sources["recall_grep_stemmed"] == (
-        "default" if raw == "maybe" else "config_yaml:lcm.recall_grep_stemmed")
-    assert config.config_source_warnings == (
-        ["invalid env LCM_RECALL_GREP_STEMMED ignored; expected bool"] if raw == "maybe" else [])
 
 
 @pytest.mark.parametrize("consumer", ["baseline", "requirements", "pack", "proposal", "auto"])
@@ -357,9 +282,12 @@ def test_r2_internal_callers_keep_recency_floor(engine, monkeypatch, consumer):
 
 
 def test_r2_externalized_scope_omits_stale_fts_index(engine, monkeypatch):
-    engine._config.recall_grep_stemmed = True
-    history = json.loads(tools.lcm_grep({"query": "cake", "session_scope": "all"}, engine=engine))
-    assert history["fts_index"] == engine._store._last_fts_index == "stem"
+    history = json.loads(tools.lcm_grep({
+        "query": "cake", "session_scope": "session", "session_id": "plural",
+    }, engine=engine))
+    assert history["fts_index"] == "stem"
+    assert engine._store.search("cake", session_id="plural", stemmed=True)
+    assert engine._store._last_fts_index == "stem"
 
     def unexpected_search(*a, **kw):
         pytest.fail("externalized-only scope searched history")

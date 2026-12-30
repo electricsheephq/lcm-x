@@ -72,7 +72,6 @@ def _sweep_engine(make_engine, view, **overrides):
     settings = {
         # One whole turn per leaf, including its time and message labels.
         "leaf_chunk_tokens": _leaf_tokens(view) + 128,
-        "dynamic_leaf_chunk_enabled": False,
         "fresh_tail_pressure_yield_enabled": False,
         "large_output_externalization_enabled": False,
         "large_output_active_replay_stubbing_enabled": False,

@@ -374,7 +374,9 @@ def build(home, copy_id=None, *, seam=lambda _: None, free_space=lambda p: shuti
                                 raise Refused('view_busy')
                         if not linking or copying:
                             extra = sum((source / 'lcm-large-outputs' / item).stat().st_size for item in kept) if copying else 0
-                            if free_space(folder) < FLOOR + 2 * size + extra:
+                            # Filtered copies run VACUUM, which can hold the copy, its temp copy, and its rollback journal.
+                            copies = 3 if filtering else 2
+                            if free_space(folder) < FLOOR + copies * size + extra:
                                 raise Refused('view_disk_floor')
                         if retirement:
                             retirement()

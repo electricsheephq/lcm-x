@@ -38,7 +38,7 @@ def row(n):
 
 def build(path, ctx=1_000_000, **overrides):
     settings = dict(fresh_tail_count=3, leaf_chunk_tokens=378, dynamic_leaf_chunk_max=378,
-                    dynamic_leaf_chunk_enabled=False, context_threshold=0.001,
+                    context_threshold=0.001,
                     threshold_full_sweep_enabled=False, temporal_rollups_enabled=False,
                     empty_lifecycle_gc_enabled=False, fresh_tail_pressure_yield_enabled=False)
     settings.update(overrides)

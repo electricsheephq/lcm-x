@@ -87,20 +87,6 @@ def test_fts_default_bytes_match_base():
     d.hydrate.assert_not_called()
 
 
-def test_session_floor_delivered_refreshed_during_envelope_fitting():
-    d = make_delivery(lengths=(2150,) * 25)
-    for entry in d.entries:
-        entry["hit"]["snippet"] = d.rows[entry["hit"]["store_id"]]["content"]
-    raw = d.invoke(snippet_chars=2400, response_char_cap=60_000, session_floor_info=dict(
-        requested=10, achieved=25, promoted=0, delivered=None))
-    result = json.loads(raw)
-    assert result["response_cap_truncated"] is True
-    delivered = len({hit["session_id"] for hit in result["hits"]})
-    assert 0 < delivered < 25
-    assert result["provenance"]["session_floor"]["delivered"] == delivered
-    assert len(raw) <= 60_000
-
-
 def shaped(name):
     limit = 25 if name == "locomo" else 20
     d = make_delivery((1300 if name == "lme" else 80,) * 55)

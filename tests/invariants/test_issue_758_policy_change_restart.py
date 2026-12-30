@@ -26,8 +26,7 @@ def _history():
 def _engine(tmp_path, enabled, patterns):
     engine = LCMEngine(config=LCMConfig(
         database_path=str(tmp_path / "lcm.db"), sensitive_patterns_enabled=enabled,
-        sensitive_patterns=list(patterns), temporal_rollups_enabled=False, embeddings_enabled=False,
-        deferred_maintenance_enabled=False))
+        sensitive_patterns=list(patterns), temporal_rollups_enabled=False, embeddings_enabled=False))
     engine.on_session_start("S", platform="cli", conversation_id="conv", context_length=200_000)
     return engine
 

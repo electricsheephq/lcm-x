@@ -34,7 +34,7 @@ def parse_recall_options(raw):
     removed = {spec.name for spec in module.ENV_FIELD_SPECS if getattr(spec, "removed", "")}
     allowed = {f.name for f in fields(module.LCMConfig) if f.name.startswith("recall_")} - removed
     # --delivery-unit owns the delivery unit (session_mode would silently override an option).
-    allowed.discard("recall_delivery_unit")
+    allowed.difference_update({"recall_delivery_unit", "recall_guidance"})
     options = {}
     for item in raw:
         key, sep, value = item.partition("=")
@@ -57,8 +57,6 @@ def parse_recall_options(raw):
     if config.config_source_warnings:
         raise RecallOptionError("invalid --recall-option value")
     parsed = {key: getattr(config, key) for key in sorted(options)}
-    if parsed.get("recall_guidance") == "look":
-        raise RecallOptionError("--recall-option recall_guidance=look changes only the host's system prompt, not FMP's")
     # NaN or infinity cannot round-trip a manifest identity check (nan != nan).
     if any(isinstance(v, float) and not math.isfinite(v) for v in parsed.values()):
         raise RecallOptionError("invalid --recall-option value")

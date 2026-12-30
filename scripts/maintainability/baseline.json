@@ -17700,13 +17700,6 @@
       "loc": 49,
       "statements": 20
     },
-    "engine.py::LCMEngine._budget_pressure_ratio": {
-      "branches": 5,
-      "cc": 6,
-      "line": 3234,
-      "loc": 18,
-      "statements": 9
-    },
     "engine.py::LCMEngine._build_preserved_objective_summary_part": {
       "branches": 0,
       "cc": 1,
@@ -17860,13 +17853,6 @@
       "line": 5409,
       "loc": 17,
       "statements": 7
-    },
-    "engine.py::LCMEngine._critical_budget_pressure_reached": {
-      "branches": 1,
-      "cc": 2,
-      "line": 3253,
-      "loc": 14,
-      "statements": 3
     },
     "engine.py::LCMEngine._database_path_source": {
       "branches": 2,
@@ -18063,13 +18049,6 @@
       "line": 5367,
       "loc": 20,
       "statements": 10
-    },
-    "engine.py::LCMEngine._has_raw_backlog_debt": {
-      "branches": 1,
-      "cc": 2,
-      "line": 3228,
-      "loc": 5,
-      "statements": 2
     },
     "engine.py::LCMEngine._has_real_user_scaffold_provenance": {
       "branches": 1,
@@ -18491,13 +18470,6 @@
       "loc": 6,
       "statements": 3
     },
-    "engine.py::LCMEngine._raw_backlog_threshold": {
-      "branches": 1,
-      "cc": 2,
-      "line": 3223,
-      "loc": 4,
-      "statements": 1
-    },
     "engine.py::LCMEngine._raw_backlog_tokens": {
       "branches": 1,
       "cc": 2,
@@ -18588,13 +18560,6 @@
       "line": 5427,
       "loc": 13,
       "statements": 4
-    },
-    "engine.py::LCMEngine._refresh_raw_backlog_debt": {
-      "branches": 3,
-      "cc": 4,
-      "line": 3286,
-      "loc": 27,
-      "statements": 8
     },
     "engine.py::LCMEngine._refresh_session_filters": {
       "branches": 3,
@@ -18881,13 +18846,6 @@
       "cc": 3,
       "line": 8584,
       "loc": 16,
-      "statements": 4
-    },
-    "engine.py::LCMEngine._should_run_deferred_maintenance": {
-      "branches": 3,
-      "cc": 4,
-      "line": 3268,
-      "loc": 17,
       "statements": 4
     },
     "engine.py::LCMEngine._shutdown_unlocked": {
@@ -22495,13 +22453,6 @@
       "loc": 115,
       "statements": 31
     },
-    "lifecycle_state.py::LifecycleStateStore.clear_debt": {
-      "branches": 2,
-      "cc": 3,
-      "line": 710,
-      "loc": 20,
-      "statements": 6
-    },
     "lifecycle_state.py::LifecycleStateStore.close": {
       "branches": 2,
       "cc": 3,
@@ -22585,20 +22536,6 @@
       "line": 315,
       "loc": 23,
       "statements": 4
-    },
-    "lifecycle_state.py::LifecycleStateStore.record_debt": {
-      "branches": 2,
-      "cc": 3,
-      "line": 683,
-      "loc": 26,
-      "statements": 6
-    },
-    "lifecycle_state.py::LifecycleStateStore.record_maintenance_attempt": {
-      "branches": 2,
-      "cc": 3,
-      "line": 732,
-      "loc": 18,
-      "statements": 6
     },
     "lifecycle_state.py::LifecycleStateStore.record_reset": {
       "branches": 2,
@@ -34624,13 +34561,6 @@
       "cc": 1,
       "line": 116,
       "loc": 8,
-      "statements": 8
-    },
-    "tests/test_context_aware_clamping.py::TestWorkingLeafChunkClamping.test_dynamic_ceiling_clamped_on_small_model": {
-      "branches": 1,
-      "cc": 1,
-      "line": 125,
-      "loc": 10,
       "statements": 8
     },
     "tests/test_context_aware_clamping.py::TestWorkingLeafChunkClamping.test_no_context_length_no_clamping": {
@@ -63592,13 +63522,6 @@
       "loc": 10,
       "statements": 8
     },
-    "tests/test_lcm_core.py::TestLifecycleStateStore.test_record_debt_and_clear_debt": {
-      "branches": 0,
-      "cc": 1,
-      "line": 3517,
-      "loc": 20,
-      "statements": 15
-    },
     "tests/test_lcm_core.py::TestLifecycleStateStore.test_record_reset_clears_pending_debt": {
       "branches": 0,
       "cc": 1,
@@ -65692,13 +65615,6 @@
       "loc": 32,
       "statements": 15
     },
-    "tests/test_lcm_engine.py::TestEngineABC.test_preflight_requests_compaction_for_deferred_maintenance_under_critical_pressure": {
-      "branches": 1,
-      "cc": 1,
-      "line": 2291,
-      "loc": 39,
-      "statements": 19
-    },
     "tests/test_lcm_engine.py::TestEngineABC.test_preflight_requests_compaction_when_old_backlog_has_leaf_chunk": {
       "branches": 1,
       "cc": 1,
@@ -67491,48 +67407,6 @@
       "loc": 7,
       "statements": 1
     },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt._make_backlog_messages": {
-      "branches": 1,
-      "cc": 2,
-      "line": 21701,
-      "loc": 6,
-      "statements": 3
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_bounded_catchup_reduces_then_clears_debt_only_after_backlog_shrinks": {
-      "branches": 0,
-      "cc": 1,
-      "line": 21736,
-      "loc": 34,
-      "statements": 25
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_critical_budget_pressure_continues_dynamic_catchup_after_first_pass": {
-      "branches": 0,
-      "cc": 1,
-      "line": 21828,
-      "loc": 37,
-      "statements": 21
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_critical_budget_pressure_drains_under_threshold_deferred_debt": {
-      "branches": 0,
-      "cc": 1,
-      "line": 21797,
-      "loc": 30,
-      "statements": 16
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_critical_budget_pressure_needs_context_telemetry_for_under_threshold_debt": {
-      "branches": 0,
-      "cc": 1,
-      "line": 21866,
-      "loc": 21,
-      "statements": 13
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_debt_persists_when_bounded_leaf_passes_leave_raw_backlog": {
-      "branches": 0,
-      "cc": 1,
-      "line": 21708,
-      "loc": 27,
-      "statements": 19
-    },
     "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_status_and_lcm_status_surface_debt_state": {
       "branches": 0,
       "cc": 1,
@@ -67911,34 +67785,6 @@
       "loc": 2,
       "statements": 0
     },
-    "tests/test_lcm_engine_compaction.py::TestEngineCompress.test_dynamic_leaf_chunk_pressure_uses_current_working_window_after_each_pass": {
-      "branches": 1,
-      "cc": 5,
-      "line": 12243,
-      "loc": 44,
-      "statements": 22
-    },
-    "tests/test_lcm_engine_compaction.py::TestEngineCompress.test_dynamic_leaf_chunk_pressure_uses_current_working_window_after_each_pass.fake_summary": {
-      "branches": 0,
-      "cc": 1,
-      "line": 12276,
-      "loc": 2,
-      "statements": 0
-    },
-    "tests/test_lcm_engine_compaction.py::TestEngineCompress.test_dynamic_leaf_chunk_pressure_uses_current_working_window_after_each_pass.record_working_leaf_chunk_tokens": {
-      "branches": 0,
-      "cc": 1,
-      "line": 12267,
-      "loc": 4,
-      "statements": 2
-    },
-    "tests/test_lcm_engine_compaction.py::TestEngineCompress.test_dynamic_leaf_chunk_pressure_uses_current_working_window_after_each_pass.select_one": {
-      "branches": 0,
-      "cc": 1,
-      "line": 12272,
-      "loc": 3,
-      "statements": 1
-    },
     "tests/test_lcm_engine_compaction.py::TestEngineCompress.test_dynamic_leaf_chunk_sizing_compacts_only_oldest_bounded_raw_chunk": {
       "branches": 1,
       "cc": 3,
@@ -67950,20 +67796,6 @@
       "branches": 0,
       "cc": 1,
       "line": 12117,
-      "loc": 2,
-      "statements": 0
-    },
-    "tests/test_lcm_engine_compaction.py::TestEngineCompress.test_dynamic_leaf_chunk_sizing_runs_bounded_catchup_passes_when_pressure_remains_high": {
-      "branches": 1,
-      "cc": 3,
-      "line": 12202,
-      "loc": 40,
-      "statements": 17
-    },
-    "tests/test_lcm_engine_compaction.py::TestEngineCompress.test_dynamic_leaf_chunk_sizing_runs_bounded_catchup_passes_when_pressure_remains_high.mock_summary": {
-      "branches": 0,
-      "cc": 1,
-      "line": 12228,
       "loc": 2,
       "statements": 0
     },
@@ -94016,7 +93848,7 @@
     "engine_attributes": 207,
     "engine_loc": 9232,
     "import_violations": 0,
-    "private_refs": 7668
+    "private_refs": 7599
   },
   "imports": {},
   "private_refs": {
@@ -96231,10 +96063,6 @@
     "tests/test_context_aware_clamping.py::TestWorkingLeafChunkClamping.test_250k_leaf_not_clamped_on_1m_model::engine._working_leaf_chunk_tokens#1": {
       "detail": "engine._working_leaf_chunk_tokens",
       "line": 120
-    },
-    "tests/test_context_aware_clamping.py::TestWorkingLeafChunkClamping.test_dynamic_ceiling_clamped_on_small_model::engine._working_leaf_chunk_tokens#1": {
-      "detail": "engine._working_leaf_chunk_tokens",
-      "line": 131
     },
     "tests/test_context_aware_clamping.py::TestWorkingLeafChunkClamping.test_no_context_length_no_clamping::engine._working_leaf_chunk_tokens#1": {
       "detail": "engine._working_leaf_chunk_tokens",
@@ -115696,254 +115524,6 @@
       "detail": "engine._thread_context_session_id",
       "line": 14521
     },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_bounded_catchup_reduces_then_clears_debt_only_after_backlog_shrinks::engine._config#1": {
-      "detail": "engine._config",
-      "line": 21737
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_bounded_catchup_reduces_then_clears_debt_only_after_backlog_shrinks::engine._config#2": {
-      "detail": "engine._config",
-      "line": 21738
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_bounded_catchup_reduces_then_clears_debt_only_after_backlog_shrinks::engine._config#3": {
-      "detail": "engine._config",
-      "line": 21739
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_bounded_catchup_reduces_then_clears_debt_only_after_backlog_shrinks::engine._config#4": {
-      "detail": "engine._config",
-      "line": 21740
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_bounded_catchup_reduces_then_clears_debt_only_after_backlog_shrinks::engine._config#5": {
-      "detail": "engine._config",
-      "line": 21741
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_bounded_catchup_reduces_then_clears_debt_only_after_backlog_shrinks::engine._config#6": {
-      "detail": "engine._config",
-      "line": 21756
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_bounded_catchup_reduces_then_clears_debt_only_after_backlog_shrinks::engine._config#7": {
-      "detail": "engine._config",
-      "line": 21763
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_bounded_catchup_reduces_then_clears_debt_only_after_backlog_shrinks::engine._conversation_id#1": {
-      "detail": "engine._conversation_id",
-      "line": 21753
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_bounded_catchup_reduces_then_clears_debt_only_after_backlog_shrinks::engine._conversation_id#2": {
-      "detail": "engine._conversation_id",
-      "line": 21758
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_bounded_catchup_reduces_then_clears_debt_only_after_backlog_shrinks::engine._conversation_id#3": {
-      "detail": "engine._conversation_id",
-      "line": 21765
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_bounded_catchup_reduces_then_clears_debt_only_after_backlog_shrinks::engine._lifecycle#1": {
-      "detail": "engine._lifecycle",
-      "line": 21753
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_bounded_catchup_reduces_then_clears_debt_only_after_backlog_shrinks::engine._lifecycle#2": {
-      "detail": "engine._lifecycle",
-      "line": 21758
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_bounded_catchup_reduces_then_clears_debt_only_after_backlog_shrinks::engine._lifecycle#3": {
-      "detail": "engine._lifecycle",
-      "line": 21765
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_critical_budget_pressure_continues_dynamic_catchup_after_first_pass::engine._config#1": {
-      "detail": "engine._config",
-      "line": 21830
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_critical_budget_pressure_continues_dynamic_catchup_after_first_pass::engine._config#10": {
-      "detail": "engine._config",
-      "line": 21839
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_critical_budget_pressure_continues_dynamic_catchup_after_first_pass::engine._config#2": {
-      "detail": "engine._config",
-      "line": 21831
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_critical_budget_pressure_continues_dynamic_catchup_after_first_pass::engine._config#3": {
-      "detail": "engine._config",
-      "line": 21832
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_critical_budget_pressure_continues_dynamic_catchup_after_first_pass::engine._config#4": {
-      "detail": "engine._config",
-      "line": 21833
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_critical_budget_pressure_continues_dynamic_catchup_after_first_pass::engine._config#5": {
-      "detail": "engine._config",
-      "line": 21834
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_critical_budget_pressure_continues_dynamic_catchup_after_first_pass::engine._config#6": {
-      "detail": "engine._config",
-      "line": 21835
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_critical_budget_pressure_continues_dynamic_catchup_after_first_pass::engine._config#7": {
-      "detail": "engine._config",
-      "line": 21836
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_critical_budget_pressure_continues_dynamic_catchup_after_first_pass::engine._config#8": {
-      "detail": "engine._config",
-      "line": 21837
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_critical_budget_pressure_continues_dynamic_catchup_after_first_pass::engine._config#9": {
-      "detail": "engine._config",
-      "line": 21838
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_critical_budget_pressure_continues_dynamic_catchup_after_first_pass::engine._conversation_id#1": {
-      "detail": "engine._conversation_id",
-      "line": 21841
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_critical_budget_pressure_continues_dynamic_catchup_after_first_pass::engine._conversation_id#2": {
-      "detail": "engine._conversation_id",
-      "line": 21859
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_critical_budget_pressure_continues_dynamic_catchup_after_first_pass::engine._dag#1": {
-      "detail": "engine._dag",
-      "line": 21861
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_critical_budget_pressure_continues_dynamic_catchup_after_first_pass::engine._lifecycle#1": {
-      "detail": "engine._lifecycle",
-      "line": 21841
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_critical_budget_pressure_continues_dynamic_catchup_after_first_pass::engine._lifecycle#2": {
-      "detail": "engine._lifecycle",
-      "line": 21859
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_critical_budget_pressure_drains_under_threshold_deferred_debt::engine._config#1": {
-      "detail": "engine._config",
-      "line": 21798
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_critical_budget_pressure_drains_under_threshold_deferred_debt::engine._config#2": {
-      "detail": "engine._config",
-      "line": 21799
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_critical_budget_pressure_drains_under_threshold_deferred_debt::engine._config#3": {
-      "detail": "engine._config",
-      "line": 21800
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_critical_budget_pressure_drains_under_threshold_deferred_debt::engine._config#4": {
-      "detail": "engine._config",
-      "line": 21801
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_critical_budget_pressure_drains_under_threshold_deferred_debt::engine._conversation_id#1": {
-      "detail": "engine._conversation_id",
-      "line": 21803
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_critical_budget_pressure_drains_under_threshold_deferred_debt::engine._conversation_id#2": {
-      "detail": "engine._conversation_id",
-      "line": 21820
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_critical_budget_pressure_drains_under_threshold_deferred_debt::engine._dag#1": {
-      "detail": "engine._dag",
-      "line": 21825
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_critical_budget_pressure_drains_under_threshold_deferred_debt::engine._lifecycle#1": {
-      "detail": "engine._lifecycle",
-      "line": 21803
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_critical_budget_pressure_drains_under_threshold_deferred_debt::engine._lifecycle#2": {
-      "detail": "engine._lifecycle",
-      "line": 21820
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_critical_budget_pressure_needs_context_telemetry_for_under_threshold_debt::engine._config#1": {
-      "detail": "engine._config",
-      "line": 21867
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_critical_budget_pressure_needs_context_telemetry_for_under_threshold_debt::engine._config#2": {
-      "detail": "engine._config",
-      "line": 21868
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_critical_budget_pressure_needs_context_telemetry_for_under_threshold_debt::engine._config#3": {
-      "detail": "engine._config",
-      "line": 21869
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_critical_budget_pressure_needs_context_telemetry_for_under_threshold_debt::engine._config#4": {
-      "detail": "engine._config",
-      "line": 21870
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_critical_budget_pressure_needs_context_telemetry_for_under_threshold_debt::engine._conversation_id#1": {
-      "detail": "engine._conversation_id",
-      "line": 21872
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_critical_budget_pressure_needs_context_telemetry_for_under_threshold_debt::engine._conversation_id#2": {
-      "detail": "engine._conversation_id",
-      "line": 21883
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_critical_budget_pressure_needs_context_telemetry_for_under_threshold_debt::engine._lifecycle#1": {
-      "detail": "engine._lifecycle",
-      "line": 21872
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_critical_budget_pressure_needs_context_telemetry_for_under_threshold_debt::engine._lifecycle#2": {
-      "detail": "engine._lifecycle",
-      "line": 21883
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_critical_budget_pressure_needs_context_telemetry_for_under_threshold_debt::engine._refresh_raw_backlog_debt#1": {
-      "detail": "engine._refresh_raw_backlog_debt",
-      "line": 21882
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_critical_budget_pressure_needs_context_telemetry_for_under_threshold_debt::engine._should_run_deferred_maintenance#1": {
-      "detail": "engine._should_run_deferred_maintenance",
-      "line": 21881
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_debt_persists_when_bounded_leaf_passes_leave_raw_backlog::engine._config#1": {
-      "detail": "engine._config",
-      "line": 21709
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_debt_persists_when_bounded_leaf_passes_leave_raw_backlog::engine._config#2": {
-      "detail": "engine._config",
-      "line": 21710
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_debt_persists_when_bounded_leaf_passes_leave_raw_backlog::engine._config#3": {
-      "detail": "engine._config",
-      "line": 21711
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_debt_persists_when_bounded_leaf_passes_leave_raw_backlog::engine._config#4": {
-      "detail": "engine._config",
-      "line": 21712
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_debt_persists_when_bounded_leaf_passes_leave_raw_backlog::engine._config#5": {
-      "detail": "engine._config",
-      "line": 21713
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_debt_persists_when_bounded_leaf_passes_leave_raw_backlog::engine._config#6": {
-      "detail": "engine._config",
-      "line": 21714
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_debt_persists_when_bounded_leaf_passes_leave_raw_backlog::engine._conversation_id#1": {
-      "detail": "engine._conversation_id",
-      "line": 21726
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_debt_persists_when_bounded_leaf_passes_leave_raw_backlog::engine._conversation_id#2": {
-      "detail": "engine._conversation_id",
-      "line": 21732
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_debt_persists_when_bounded_leaf_passes_leave_raw_backlog::engine._lifecycle#1": {
-      "detail": "engine._lifecycle",
-      "line": 21726
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_debt_persists_when_bounded_leaf_passes_leave_raw_backlog::engine._lifecycle#2": {
-      "detail": "engine._lifecycle",
-      "line": 21732
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_status_and_lcm_status_surface_debt_state::engine._config#1": {
-      "detail": "engine._config",
-      "line": 21772
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_status_and_lcm_status_surface_debt_state::engine._config#2": {
-      "detail": "engine._config",
-      "line": 21773
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_status_and_lcm_status_surface_debt_state::engine._config#3": {
-      "detail": "engine._config",
-      "line": 21774
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_status_and_lcm_status_surface_debt_state::engine._config#4": {
-      "detail": "engine._config",
-      "line": 21775
-    },
-    "tests/test_lcm_engine_compaction.py::TestDeferredMaintenanceDebt.test_status_and_lcm_status_surface_debt_state::engine._config#5": {
-      "detail": "engine._config",
-      "line": 21776
-    },
     "tests/test_lcm_engine_compaction.py::TestEngineCompress.test_adaptive_leaf_rescue_does_not_retry_non_retry_worthy_errors::engine._dag#1": {
       "detail": "engine._dag",
       "line": 12362
@@ -115967,10 +115547,6 @@
     "tests/test_lcm_engine_compaction.py::TestEngineCompress.test_adaptive_leaf_rescue_retries_with_smaller_oldest_chunk::engine._store#1": {
       "detail": "engine._store",
       "line": 12193
-    },
-    "tests/test_lcm_engine_compaction.py::TestEngineCompress.test_adaptive_leaf_rescue_retries_with_smaller_oldest_chunk::engine._working_leaf_chunk_tokens#1": {
-      "detail": "engine._working_leaf_chunk_tokens",
-      "line": 12167
     },
     "tests/test_lcm_engine_compaction.py::TestEngineCompress.test_adaptive_leaf_rescue_stops_after_bounded_retry_worthy_failures::engine._dag#1": {
       "detail": "engine._dag",
@@ -116128,10 +115704,6 @@
       "detail": "engine._maybe_condense",
       "line": 12058
     },
-    "tests/test_lcm_engine_compaction.py::TestEngineCompress.test_dynamic_leaf_chunk_pressure_uses_current_working_window_after_each_pass::engine._session_id#1": {
-      "detail": "engine._session_id",
-      "line": 12252
-    },
     "tests/test_lcm_engine_compaction.py::TestEngineCompress.test_dynamic_leaf_chunk_sizing_compacts_only_oldest_bounded_raw_chunk::engine._dag#1": {
       "detail": "engine._dag",
       "line": 12124
@@ -116147,14 +115719,6 @@
     "tests/test_lcm_engine_compaction.py::TestEngineCompress.test_dynamic_leaf_chunk_sizing_compacts_only_oldest_bounded_raw_chunk::engine._store#2": {
       "detail": "engine._store",
       "line": 12130
-    },
-    "tests/test_lcm_engine_compaction.py::TestEngineCompress.test_dynamic_leaf_chunk_sizing_runs_bounded_catchup_passes_when_pressure_remains_high::engine._dag#1": {
-      "detail": "engine._dag",
-      "line": 12235
-    },
-    "tests/test_lcm_engine_compaction.py::TestEngineCompress.test_dynamic_leaf_chunk_sizing_runs_bounded_catchup_passes_when_pressure_remains_high::engine._session_id#1": {
-      "detail": "engine._session_id",
-      "line": 12211
     },
     "tests/test_lcm_engine_compaction.py::TestEscalationStripReasoning.test_sanitize_reasoning_summary_discards_unclosed_and_reasoning_only::from hermes_lcm.escalation import _sanitize_reasoning_summary#1": {
       "detail": "from hermes_lcm.escalation import _sanitize_reasoning_summary",
@@ -119744,10 +119308,6 @@
       "detail": "engine._config",
       "line": 14111
     },
-    "tests/test_lcm_engine_rollover.py::TestSessionRollover.test_compression_boundary_skip_preflight_cooldown_is_lossless::engine._config#3": {
-      "detail": "engine._config",
-      "line": 14112
-    },
     "tests/test_lcm_engine_rollover.py::TestSessionRollover.test_compression_boundary_skip_preflight_cooldown_is_lossless::engine._ingest_cursor#1": {
       "detail": "engine._ingest_cursor",
       "line": 14101
@@ -120863,10 +120423,6 @@
     "tests/test_lcm_engine_runtime.py::test_session_start_clears_previous_session_context_window_when_new_window_is_missing::engine._context_length_source#1": {
       "detail": "engine._context_length_source",
       "line": 1246
-    },
-    "tests/test_lcm_engine_runtime.py::test_session_start_clears_previous_session_context_window_when_new_window_is_missing::engine._critical_budget_pressure_reached#1": {
-      "detail": "engine._critical_budget_pressure_reached",
-      "line": 1248
     },
     "tests/test_lcm_engine_runtime.py::test_session_start_does_not_overwrite_update_model_context_length_with_stale_metadata::engine._config#1": {
       "detail": "engine._config",

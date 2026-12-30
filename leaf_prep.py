@@ -288,7 +288,7 @@ def committed_user_origins(
     return user_origin_snapshot(user_groups, flags)
 
 
-def working_leaf_chunk_tokens(config, context_length: int, raw_tokens: int) -> int:
+def working_leaf_chunk_tokens(config, context_length: int) -> int:
     """The foreground's sweep chunk (compaction.py ``_working_leaf_chunk_tokens``) from a snapshot."""
     base = max(1, config.leaf_chunk_tokens)
     ctx_cap = max(1, int(context_length * 0.4)) if context_length >= 50_000 else None
@@ -296,15 +296,7 @@ def working_leaf_chunk_tokens(config, context_length: int, raw_tokens: int) -> i
         ctx_cap = stamped_leaf_transcript_cap(config, ctx_cap)
     if ctx_cap is not None and base > ctx_cap:
         base = ctx_cap
-    if not config.dynamic_leaf_chunk_enabled:
-        return base
-    ceiling = max(base, config.dynamic_leaf_chunk_max)
-    if ctx_cap is not None and ceiling > ctx_cap:
-        ceiling = ctx_cap
-    working = base
-    while working < ceiling and raw_tokens > working * 2:
-        working = min(ceiling, working * 2)
-    return working
+    return base
 
 
 def stamped_static_leaf_ceiling(config, context_cap: int | None, *, focus_topic=None) -> int:
@@ -1469,12 +1461,11 @@ class _LeafPrep:
                 cost = stamped_leaf_cost(config, budget_stamps, reserve_user_tag=True)
                 if not dates_by_default(config):
                     stored_charges = [cost(message, stamp_key=index) for index, message in enumerate(messages)]
-        raw_tokens = count_messages_tokens(messages) if stored_charges is None else sum(stored_charges)
         sizing_config = (
             replace(config, summary_input_stamps=False)
             if config.summary_input_stamps and stored_charges is None else config
         )
-        chunk_tokens = working_leaf_chunk_tokens(sizing_config, job.context_length, raw_tokens)
+        chunk_tokens = working_leaf_chunk_tokens(sizing_config, job.context_length)
         bounds = levels(
             job.threshold_tokens, job.context_length, chunk_tokens,
             depth_target_ratio=config.depth_target_ratio if config.threshold_full_sweep_enabled else 0.0,
@@ -1602,10 +1593,8 @@ class _LeafPrep:
             extended_budget = None
             minimum = limit = chunk_tokens
             if stored_charges is not None:
-                minimum = limit = working_leaf_chunk_tokens(
-                    config, job.context_length, sum(stored_charges[position:]),
-                )
-                if not (config.dynamic_leaf_chunk_enabled or config.threshold_full_sweep_enabled):
+                minimum = limit = working_leaf_chunk_tokens(config, job.context_length)
+                if not config.threshold_full_sweep_enabled:
                     context_cap = int(job.context_length * 0.4) if job.context_length >= 50_000 else None
                     limit = stamped_static_leaf_ceiling(config, context_cap)
             minimum, limit = min(minimum, piece_limit), min(limit, piece_limit)

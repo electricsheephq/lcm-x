@@ -300,7 +300,7 @@ def lcm_evidence_pack(args: Dict[str, Any], **kwargs: Any) -> str:
     return build_evidence_pack(
         args,
         engine=engine,
-        retrieve=lambda recall_args: _tools.lcm_recall(recall_args, engine=engine, recall_guidance="v1", recency_floor=0.5, summary_event_time=False),
+        retrieve=lambda recall_args: _tools.lcm_recall(recall_args, engine=engine, recency_floor=0.5, summary_event_time=False),
     )
 
 
@@ -334,7 +334,7 @@ def lcm_compile_evidence(args: Dict[str, Any], **kwargs: Any) -> str:
                 engine=engine,
                 baseline_refs=args.get("baseline_refs") or (),
                 question_as_of=args.get("question_date"),
-                retrieve=_noting_cuts(lambda recall_args: _tools.lcm_recall(recall_args, engine=engine, recall_guidance="v1", recency_floor=0.5, summary_event_time=False), cuts),
+                retrieve=_noting_cuts(lambda recall_args: _tools.lcm_recall(recall_args, engine=engine, recency_floor=0.5, summary_event_time=False), cuts),
                 enabled=True,
                 budgets=args.get("budgets"),
             )
@@ -354,7 +354,7 @@ def lcm_compile_evidence(args: Dict[str, Any], **kwargs: Any) -> str:
             baseline_refs=args.get("baseline_refs") or (),
             question_date=args.get("question_date"),
             selector=lambda _request: proposal,
-            retrieve=_noting_cuts(lambda recall_args: _tools.lcm_recall(recall_args, engine=engine, recall_guidance="v1", recency_floor=0.5, summary_event_time=False), cuts),
+            retrieve=_noting_cuts(lambda recall_args: _tools.lcm_recall(recall_args, engine=engine, recency_floor=0.5, summary_event_time=False), cuts),
             enabled=True,
             budgets=args.get("budgets"),
         )

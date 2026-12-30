@@ -36,7 +36,7 @@ def test_retained_escape_compaction_counts(tmp_path, monkeypatch, caplog, capsys
     engine = make_engine(
         tmp_path, context_threshold=0.75, fresh_tail_count=998,
         fresh_tail_max_tokens=280_000, leaf_chunk_tokens=200,
-        dynamic_leaf_chunk_enabled=True, dynamic_leaf_chunk_max=200,
+        dynamic_leaf_chunk_max=200,
         temporal_rollups_enabled=False, incremental_max_depth=0,
         summary_prefix_target_tokens=1_537, l3_truncate_tokens=80,
     )

@@ -444,7 +444,10 @@ def test_reset_with_nonempty_evidence_keeps_live_binding(engine, monkeypatch, ev
         engine.on_session_end("old", [])
         engine.on_session_start("old", platform="cli")
     else:
-        engine._lifecycle.record_maintenance_attempt("old")
+        engine._lifecycle.connection.execute(
+            "UPDATE lcm_lifecycle_state SET last_maintenance_attempt_at=1 WHERE conversation_id='old'"
+        )
+        engine._lifecycle.connection.commit()
     engine.on_session_reset()
     assert engine._store.get_session_count("old") == 0
     before = binding_snapshot(engine)

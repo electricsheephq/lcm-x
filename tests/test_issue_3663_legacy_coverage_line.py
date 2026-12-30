@@ -25,7 +25,7 @@ EPOCH = 1795503900  # 2026-11-24 07:05 UTC
 def _open(home, *, enabled=True, zone="UTC", **settings):
     settings.setdefault("summary_coverage_line", False)  # Simulate summaries made before the switch.
     engine = _engine(home, embeddings_enabled=False, temporal_rollups_enabled=False,
-                     dynamic_leaf_chunk_enabled=False, survival_fit=False,
+                     survival_fit=False,
                      incremental_max_depth=0, summary_time_zone=zone, **settings)
     engine._hermes_home = engine._store._hermes_home = str(home)
     engine._config.summary_coverage_line_legacy = enabled

@@ -127,7 +127,7 @@ class World:
         extra = {"allow_shared_database": shared} if self.candidate else {}
         config = self.config(database_path=str(path) if path else "", embeddings_enabled=False,
                              summary_model="synthetic", fresh_tail_count=2, leaf_chunk_tokens=400,
-                             deferred_maintenance_enabled=False, **extra)
+                             **extra)
         return self.engine(config=config, hermes_home=str(home) if home else "")
 
     def attempt(self, engine, name, *, home=None, compact=True, warm=False, view=None):
