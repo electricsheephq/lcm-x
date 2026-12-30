@@ -179,6 +179,7 @@ class _Job:
     merges_first: bool = False
     early: bool = False  # more than 15 % of the window below the trigger
     interrupted: bool = False  # by a turn, or an early job by a chat near its trigger; it goes on afterwards
+    dropped: bool = False  # its chat's route is gone: the piece it is on is the last
     again_at: float = 0.0  # it found no background call left; it goes on at this time
     tries: Counter = field(default_factory=Counter)  # how often a leaf or merge was begun, unless a turn stopped it before its first call
     owner: object | None = None
@@ -984,9 +985,11 @@ class _LeafPrep:
             )
 
     def drop_job(self, key: tuple) -> None:
-        """This chat's route is gone: its waiting job goes, what is ready stays for the way back."""
+        """This chat's route is gone: its waiting job goes, a running one ends with its piece, what is ready stays."""
         with self._condition:
             self._jobs.pop(key, None)
+            if self._job is not None and self._job.key == key:
+                self._job.dropped = True
             self._condition.notify_all()
 
     def discard_for_owner(self, owner: object) -> None:
@@ -1069,7 +1072,7 @@ class _LeafPrep:
                     exc_info=True,
                 )
             self.save_changed()
-            if job.interrupted or job.again_at:
+            if (job.interrupted or job.again_at) and not job.dropped:
                 job.interrupted = False
                 with self._condition:  # it goes on after that, unless its own next turn has asked meanwhile
                     if (self._generations.get(job.db_path, 0) == job.generation
@@ -1190,7 +1193,7 @@ class _LeafPrep:
         """To a turn in any chat, and an early job to a chat near its trigger."""
         with self._condition:
             # Looking up the chain in this job can itself discover the second late piece.
-            if self._overtaken.get(job.key, 0) >= _BRAKE_AFTER_PASSES:
+            if job.dropped or self._overtaken.get(job.key, 0) >= _BRAKE_AFTER_PASSES:
                 return True
             if self._foreground_active() or job.early and any(not other.early for other in self._jobs_due()):
                 job.interrupted = True  # only the dispatcher takes it back, so the merges don't begin after interrupted leaves

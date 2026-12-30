@@ -189,3 +189,20 @@ def test_a_held_return_keeps_a_picture_joined_to_a_summary(make_engine, provider
     result = str(engine.compress(more, current_tokens=count_messages_tokens(more)))
     assert engine._last_compression_noop_reason == "held"
     assert result.count("keep the blue door") == 1 and "image_url" in result
+
+
+@pytest.mark.parametrize("dropped", [True, False])
+def test_a_job_whose_route_goes_ends_with_its_piece(tmp_path, provider, _isolated, dropped):
+    view = [{"role": "system", "content": "system prompt"}]
+    for i in range(96):
+        view += [{"role": role, "content": f"[{i:03d}{role[0]}] " + payload_of(780)} for role in ("user", "assistant")]
+    engine = _engine(tmp_path, window=200_000, **ON, incremental_max_depth=3)
+    try:
+        if dropped:
+            provider.hook = lambda: leaf_prep._LEAF_PREP.drop_job((str(engine._store.db_path), "conv"))
+        _turn_end(engine, view, tokens_now=149_000)
+        assert leaf_prep._LEAF_PREP.wait_idle(10)
+        ready = leaf_prep.ready_chain(engine._store.db_path, "conv", _frontier(engine))
+        assert (len(ready) == provider.on("lcm-leaf-prep") == 1) if dropped else len(ready) > 1
+    finally:
+        engine.shutdown()
