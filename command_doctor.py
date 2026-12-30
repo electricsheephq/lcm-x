@@ -12,7 +12,15 @@ from typing import Any
 from .config import companion_command
 from .command_status import cover_note_observation
 from .db_bootstrap import SQLITE_WAL_RESET_ACTION, check_external_content_fts_structure, sqlite_wal_reset_warning
-from .diagnostics import cover_note_opportunity, fresh_sqlite_check, hidden_rows_left_observation, sqlite_wal_reset_check
+from .diagnostics import (
+    OVERFLOW_RECOVERY_ACTION,
+    OVERFLOW_RECOVERY_REASON,
+    cover_note_opportunity,
+    format_utc_iso_timestamp,
+    fresh_sqlite_check,
+    hidden_rows_left_observation,
+    sqlite_wal_reset_check,
+)
 from .lifecycle_state import LifecycleOtherWindowConflictError
 from .native_compaction import ADVICE as NATIVE_COMPACTION_ADVICE, status as native_compaction_status
 from .store import _MESSAGE_SELECT_COLUMNS
@@ -176,6 +184,8 @@ class DoctorFacts:
     cover_notes: str = ""
     cover_note_opportunity: str = ""
     native_compaction: tuple[str, str] = ("pass", "")
+    overflow_recovery_failed: bool = False
+    overflow_recovery_failed_at: float | None = None
 
 
 def collect_doctor(engine: Any) -> DoctorFacts:
@@ -477,6 +487,8 @@ def collect_doctor(engine: Any) -> DoctorFacts:
     sqlite_version = command.sqlite3.sqlite_version
     if wal_reset_affected:
         triage_checks.append(sqlite_wal_reset_check(sqlite_version))
+    overflow_recovery_failed = bool(getattr(engine, "_last_overflow_recovery_failed", False))
+    overflow_recovery_failed_at = getattr(engine, "_last_overflow_recovery_failed_at", None)
     triage_guidance = command.doctor_guidance_for_checks(triage_checks)
 
     # Keep these P4 reads after guidance, in their original order.
@@ -531,6 +543,8 @@ def collect_doctor(engine: Any) -> DoctorFacts:
         cover_notes=cover_note_observation(engine) if isinstance(total_nodes, int) and total_nodes else "",
         cover_note_opportunity=cover_note_opportunity(engine, hidden_only.get("hidden_only_last_pass") or {})
         if hidden_only.get("hidden_only_streak", 0) >= 3 else "",
+        overflow_recovery_failed=overflow_recovery_failed,
+        overflow_recovery_failed_at=overflow_recovery_failed_at,
         inactive_process=inactive_process,
         inactive_action=inactive_action,
         native_compaction=native_compaction_status(),
@@ -828,7 +842,7 @@ def render_doctor(facts: DoctorFacts) -> str:
         recommended_actions.append(NATIVE_COMPACTION_ADVICE)
 
     doctor_status = "issues-found" if not facts.integrity_ok or issues else (
-        "action-recommended" if recommended_actions else "ok"
+        "action-recommended" if recommended_actions or facts.overflow_recovery_failed else "ok"
     )
     lines = [
         "LCM doctor",
@@ -934,10 +948,12 @@ def render_doctor(facts: DoctorFacts) -> str:
     for item in observations:
         lines.append(f"- {item}")
     lines.append("recommended_actions:")
-    if recommended_actions:
-        for item in recommended_actions:
-            lines.append(f"- {item}")
-    else:
+    if facts.overflow_recovery_failed:
+        when = format_utc_iso_timestamp(facts.overflow_recovery_failed_at) or "(unknown)"
+        lines.append(f"overflow_recovery: warn — At {when} {OVERFLOW_RECOVERY_REASON} {OVERFLOW_RECOVERY_ACTION}")
+    for item in recommended_actions:
+        lines.append(f"- {item}")
+    if not recommended_actions and not facts.overflow_recovery_failed:
         lines.append("- none")
     lines.append("triage_guidance:")
     if facts.triage_guidance:

@@ -1,0 +1,1 @@
+- Fix: surface `overflow_recovery_failed` and `overflow_recovery_failed_at` in `lcm_status` and `/lcm status`, and report an `overflow_recovery` warning in `lcm_doctor` and `/lcm doctor` while set (#3729).
