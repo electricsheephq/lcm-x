@@ -275,6 +275,8 @@ class _CompressionState:
     deadline_eligible: bool = False  # #2924: an automatic pre-API pass may yield at the ingest deadline
     walk_before: tuple = (0.0, 0)  # #2924: restart-walk seconds and reruns before this pass's ingest
     sweep_target_tokens: int = 0
+    room_tokens: int = 0
+    prompt_overhead: int = 0
     sweep_summary_prefix_before: int = 0
     started_oversized: bool = False
     depth_target_tokens: int = 0
@@ -3327,6 +3329,10 @@ class CompactionMixin:
         # writes nothing; a taken exit assembles once more with the writes.
         override = None if cap is None else sys.maxsize
         overhead = self._survival_host_overhead(messages, observed_tokens)
+        if fallback_state is not None and fallback_state.prompt_overhead:
+            # The survival ceiling distrusts very large observations. A free exit must still pay
+            # for everything the host actually added or even an unchanged list can appear to fit.
+            overhead = max(overhead, fallback_state.prompt_overhead)
         # Prefer a splice that fits the depth target. If the regular rendering fits there instead,
         # it can exit now. Otherwise keep the existing, less restrictive zero-leaf fallback.
         trial_target = min(target, depth_target_tokens) if fallback_state is not None else target
@@ -4198,6 +4204,59 @@ class CompactionMixin:
             return "return", sanitized_messages
         return "next", None
 
+    def _allow_for_fixed_text(self, state: _CompressionState) -> None:
+        """#2879: leave half the space below the trigger for new turns, including on a cold pass."""
+        config = self._config
+        if (state.forced or not self._survival_pass_observed or config.depth_target_ratio != .60
+                or config.config_sources.get("depth_target_ratio", "default") != "default"):
+            return
+        # A custom cut can be smaller than the work left after a refused summary.
+        # Preserve its existing replay and depth policy.
+        if (config.fresh_tail_count, config.fresh_tail_max_tokens, config.leaf_chunk_tokens) != (24, 24_000, 40_000):
+            return
+        # If the tail already fills the trigger without any fixed text, keep the small
+        # window's existing summary and user-row assembly (#2895).
+        if self.threshold_tokens <= config.fresh_tail_max_tokens:
+            return
+        rows = state.host_messages
+        # Use this request, not the peak of an earlier request with different tools.
+        overhead = max(0, state.observed_prompt_tokens - self._survival_measure(rows))
+        # If the observation leaves no room even for an empty list, keep the existing
+        # capped estimate. A stale host count must not turn a free exit into paid work.
+        if overhead >= self.threshold_tokens:
+            return
+        state.prompt_overhead = overhead
+        system = sum(count_message_tokens(row) for row in rows if row.get("role") == "system")
+        fixed = state.prompt_overhead + system
+        room = self.threshold_tokens - fixed
+        if (not fixed or not 0 < room < config.fresh_tail_max_tokens + config.leaf_chunk_tokens
+                or not config.fresh_tail_pressure_yield_enabled):
+            return
+        live = state.working_messages
+        running_tool = bool(live and live[-1].get("role") == "tool")
+        question = next((i for i in reversed(range(len(live))) if live[i].get("role") == "user"), None)
+        limit = max(1, room // 4)
+        # Keep normal tool replay if the full tail fits (#2863) or the question alone
+        # would exceed its new share (#1221). Rewriting the objective cannot buy that space.
+        if running_tool and (room > config.fresh_tail_max_tokens
+                             or question is not None and count_message_tokens(live[question]) > limit):
+            return
+        state.room_tokens = room
+        state.depth_target_tokens = fixed + room // 2
+        # Share the landing space between summaries and recent messages. The existing per-pass
+        # bound retreats to the opening call if it lands between results. During a long tool turn
+        # assembly also carries the active objective, so earlier completed steps can be summarized.
+        if not running_tool and question is not None:
+            limit = max(limit, count_messages_tokens(live[question:]))
+        self._pressure_yield_tail_token_limit = min(config.fresh_tail_max_tokens, limit)
+
+    def _sweep_prefix_limit(self, state: _CompressionState, **kwargs) -> int:
+        target = self._summary_sweep_target_tokens(state.working_messages, **kwargs)
+        if (state.room_tokens and not self._config.summary_prefix_target_tokens
+                and not self._config.summary_prefix_target_ratio):
+            return min(target, max(1, state.room_tokens // 4))
+        return target
+
     def _resolve_depth_target(self, state: _CompressionState, *, force: bool, recovery_attempt: bool) -> int:
         ratio = self._config.depth_target_ratio
         if (not 0 < ratio < 1 or self.context_length <= 0 or self.threshold_tokens <= 0
@@ -4394,6 +4453,9 @@ class CompactionMixin:
         depth_status = {}
         if state.depth_target_tokens:
             fixed_load = self._survival_host_overhead(state.host_messages, state.observed_prompt_tokens)
+            self._allow_for_fixed_text(state)
+            if state.room_tokens:
+                fixed_load = state.prompt_overhead
             # A host observation already includes the fixed load. The list-only fallback needs it added.
             state.depth_load_addend = 0 if self._survival_pass_observed else fixed_load
             if state.observed_prompt_tokens > 0 and self._survival_pass_observed:
@@ -4424,7 +4486,7 @@ class CompactionMixin:
         if force or state.force_overflow:  # #605: the soft target is for automatic compactions; these keep the hard bound
             state.budget.soft = 0.0
         self._update_depth_catchup(state)
-        state.sweep_target_tokens = self._summary_sweep_target_tokens(state.working_messages)
+        state.sweep_target_tokens = self._sweep_prefix_limit(state)
         state.sweep_summary_prefix_before = (
             self._summary_frontier_tokens() if state.threshold_full_sweep_active else 0
         )
@@ -4607,12 +4669,10 @@ class CompactionMixin:
                     # The worker's larger default piece must not postpone an ordinary prefix merge.
                     if (self._config.leaf_chunk_tokens == 40_000
                             and self._config.config_sources.get("leaf_chunk_tokens", "default") == "default"):
-                        state.sweep_target_tokens = self._summary_sweep_target_tokens(
-                            state.working_messages, leaf_chunk_tokens=24_000,
-                        )
+                        state.sweep_target_tokens = self._sweep_prefix_limit(state, leaf_chunk_tokens=24_000)
                         state.started_oversized = state.sweep_summary_prefix_before > state.sweep_target_tokens
                         self._last_threshold_full_sweep["summary_prefix_target_tokens"] = state.sweep_target_tokens
-                    if (self._config.depth_target_ratio == .60
+                    if (not state.room_tokens and self._config.depth_target_ratio == .60
                             and self._config.config_sources.get("depth_target_ratio", "default") == "default"):
                         state.depth_target_tokens = 0
                         state.depth_token_scale = 1.0
