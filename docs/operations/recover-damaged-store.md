@@ -16,6 +16,27 @@ Your messages are in `lcm.db`.
 
 Hermes keeps its own history in `state.db`. That is another file, and a damaged LCM-X store does not touch it.
 
+## Moving or restoring a whole Hermes profile
+
+If you still have the original profile, upgrade there first. Resume the chat and let it save a new turn with
+message ids before moving it. Older backups can lack the evidence that identifies the original folder. Shared
+databases still keep each profile's ids separate. Missing result files can cause a call and its result to be
+stored again when Hermes supplies the text.
+
+Stop all writers at both ends before copying. Keep the original until you have checked the restored chat. A backup from
+`/lcm backup` alone does not include Hermes' history or the files holding large results.
+
+1. Copy the profile's `lcm.db` first, with its matching `.records` file if present.
+2. Copy the same profile's `state.db` next. It holds the sessions and the message ids. If the snapshots cannot be
+   simultaneous, take this one last among the databases so it includes the messages LCM-X has already seen.
+3. Copy `lcm-large-outputs/` (or your configured output directory), preserving the filenames. Without it, a reference
+   can be all that remains of a tool result. The prepared summaries in `lcm.db.prepared/` are optional.
+
+Use a fresh destination. For each database use a SQLite backup or a cleanly closed, checkpointed copy. A live
+database file alone can be missing committed writes still in its WAL. Never pair a replacement with an old WAL.
+Check both copies with `PRAGMA integrity_check` before restarting. Keep two working copies separate after they
+resume. Never mix files from different profiles or merge the histories of copies that have diverged.
+
 ## 1. Stop Hermes and put the damaged files aside
 
 Stop every Hermes process that uses the store: Desktop, gateway, dashboard, terminal chats and backfills. Go to the
