@@ -68,6 +68,8 @@ def _session(engine_module, config_module, home, arm):
         conn.execute("INSERT OR REPLACE INTO sessions (id) VALUES (?)", (SESSION,))
     config = config_module.LCMConfig(
         database_path=str(db), background_leaf_prep_max_calls=64, fresh_tail_count=2,
+        # This card reads which rows each single summary covers; a prepared merge would hide that.
+        background_merge_prep_enabled=False, depth_target_ratio=0.0,
         leaf_chunk_tokens=300, dynamic_leaf_chunk_enabled=False, context_threshold=0.75,
         threshold_full_sweep_enabled=True, embeddings_enabled=False, large_output_externalization_enabled=True,
         large_output_active_replay_stubbing_enabled=False, temporal_rollups_enabled=False,
