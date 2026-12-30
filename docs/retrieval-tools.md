@@ -147,7 +147,7 @@ hermes config set lcm.recall_guidance v1
 
 Restart Hermes after a change; new sessions then get it. A running chat keeps the text it
 began with until Hermes builds its prompt again: when the chat's own agent compacts it, after
-a change of model, or with the next message after `hermes sessions refresh-prompts`. `/compress`
+some changes of model, or with the next message after `hermes sessions refresh-prompts`. `/compress`
 in a messenger and a compaction that the gateway runs before a turn keep the old text (up to
 Hermes 1.1.0). A value that LCM-X doesn't know means
 `v1`, and a warning says so; an empty value in `config.yaml` is such a value.
@@ -182,8 +182,9 @@ Real chats haven't been measured.
 
 It needs a Hermes version with plugin sections in the system prompt, and both
 `lcm_recall` and `lcm_grep`: if `LCM_DISABLED_TOOLS` names one of them, the paragraph is
-left out. It is also left out in a chat that Hermes gives none of LCM-X's tools, for example
-with `platform_toolsets: {telegram: []}`; for a delegated agent; and in a session that LCM-X
+left out. It is also left out in a chat that begins without LCM-X's tools, for example
+with `platform_toolsets: {telegram: []}` (if you give a running chat these tools or take them away, its
+prompt can keep the old text: restart Hermes and run `hermes sessions refresh-prompts`); for a delegated agent; and in a session that LCM-X
 ignores or doesn't manage. Up to Hermes 1.0.8 all plugins together have 8,000 characters for such
 sections; one that doesn't fit is left out, with a warning in Hermes' log. From 1.1.0 they have
 20,000 or more, unless you set a lower limit, and a pointer to a file with the text stands in place of

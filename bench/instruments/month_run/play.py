@@ -182,7 +182,8 @@ class Month:
         self.on_time, self.compactions, self.database = [0, 0], 0, folder / "home" / "lcm.db"
         if stretch:
             self.note("restart")
-        self.session, self.chat, self.prompt = self.read("chat.json", ["", [], ""])
+        # What the prompt had to hold is stored with it: a chat of an older version rightly has no such paragraph.
+        self.session, self.chat, self.prompt, self.look = self.read("chat.json", ["", [], "", ""])
         if self.session:
             self.new_agent()
         else:
@@ -219,9 +220,9 @@ class Month:
     def new_agent(self):
         """After a start, after /new and after an hour of silence: an agent of its own, with a copy of the engine that was registered."""
         self.engine, self.active = self.hermes._manager._context_engine.clone_for_agent(), self.clock.now
+        self.engine.get_tool_schemas()  # Hermes asks for the tools when it builds the agent, before it writes the prompt
         self.engine.on_session_start(self.session, platform="telegram", model="made-up", context_length=WINDOW,
                                      conversation_id=self.conversation, hermes_home=str(self.folder / "home"))
-        self.engine.get_tool_schemas()  # Hermes asks for the tools when it builds the agent, before it writes the prompt
         self.load_chat()
 
     def open_chat(self):
@@ -484,7 +485,7 @@ class Month:
             for kind, built in db.execute("SELECT period_kind, built_at FROM lcm_rollups WHERE status = 'ready'"):
                 self.note(f"text of a {kind}", day=datetime.fromisoformat(built).astimezone(self.zone).date())
         (self.folder / "said.json").write_text(json.dumps(self.said))
-        (self.folder / "chat.json").write_text(json.dumps([self.session, self.chat, self.prompt]))
+        (self.folder / "chat.json").write_text(json.dumps([self.session, self.chat, self.prompt, self.look]))
         return result | {"errors": dict(self.log.errors), "broken": self.model.broken}
 
 
