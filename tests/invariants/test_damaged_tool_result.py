@@ -178,7 +178,9 @@ def test_doctor_counts_damage(damaged):
     for damaged_files, harmless in ((0, True), (1, False)):
         detail = {"heartbeat_noise_rows": [1], "externalized_payload_damaged": damaged_files}
         assert ("safe to ignore" in str(doctor_guidance_for_check({**check, "detail": detail}))) is harmless
-    assert "externalized_payload_damaged: 1" in command._doctor_text(engine)
+    text = command._doctor_text(engine)
+    assert "externalized_payload_damaged: 1" in text and "payload_storage: 1 saved file(s) damaged" in text
+    assert "status: ok" not in text and "issues: none" not in text
 
 
 def test_damage_supplies_no_identity_or_reuse_evidence(damaged):

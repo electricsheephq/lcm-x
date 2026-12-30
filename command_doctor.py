@@ -669,6 +669,11 @@ def render_doctor(facts: DoctorFacts) -> str:
         recommended_actions.append(
             "inspect missing externalized payload refs and restore from backups if needed"
         )
+    if damaged := facts.externalized_stats.get("externalized_payload_damaged"):
+        if "payload_storage" not in issues:
+            issues.append("payload_storage")
+        observations.append(f"payload_storage: {damaged} saved file(s) damaged or unreadable; the chat goes on without them")
+        recommended_actions.append("restore damaged payload files from a backup if one has them; nothing else needs a repair")
     if suspicious_payload_rows:
         observations.append(
             f"payload_storage: {suspicious_payload_rows} suspicious inline/base64 payload row(s) need review"
