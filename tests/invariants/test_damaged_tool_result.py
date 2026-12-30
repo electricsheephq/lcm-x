@@ -127,6 +127,30 @@ def test_new_messages_are_stored_after_a_restart_beside_a_damaged_file(tmp_path,
                 (r["role"], r["content"]) for r in later[:turns]]
 
 
+def test_a_chat_is_stored_after_a_kill_while_its_large_result_was_written(tmp_path):
+    """The cut lies inside a character, and no message names the file yet. The same result comes again at the start."""
+    log = "".join(f"Zeile {i}: sch\u00f6nes Wetter\n" for i in range(2000))
+    chat = [dict(row, timestamp=1_790_000_000.0 + i) for i, row in enumerate(
+        [user("look at the log"), assistant("looking", [call("read")]), tool("read", log), assistant("done")])]
+    options = dict(window=200_000, embeddings_enabled=False)
+    for home in ("whole", "killed"):
+        (tmp_path / home).mkdir()
+    with engine_context(tmp_path / "whole", **options) as engine:
+        engine.ingest(deepcopy(chat))
+        folder = externalize.get_large_output_storage_dir(engine._config, hermes_home=engine._hermes_home, create=False)
+        whole, = folder.glob("*.json")
+        data = whole.read_bytes()
+    with engine_context(tmp_path / "killed", **options) as engine:
+        folder = externalize.get_large_output_storage_dir(engine._config, hermes_home=engine._hermes_home, create=True)
+        (folder / whole.name).write_bytes(data[:data.index("\u00f6".encode(), 20_000) + 1])
+        engine.ingest(deepcopy(chat))
+        rows = stored_rows(engine)
+        assert [r["role"] for r in rows] == [r["role"] for r in chat]
+        result = json.loads(engine.handle_tool_call("lcm_expand", {
+            "externalized_ref": externalize.extract_externalized_ref(rows[2]["content"])}))
+        assert result["content"].startswith("Zeile 0")
+
+
 def test_expand_explains_damage(damaged):
     engine, ref, _ = damaged
     for extra in ({}, {"session_id": "S"}):
