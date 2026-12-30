@@ -904,7 +904,8 @@ def _address_hold(address: str) -> str:
     return "" if ip.is_global and not ip.is_multicast else _LOCAL_ROUTE
 
 
-def _preparation_hold(cfg: dict, model: str, fallbacks: list[str], env: Mapping[str, str], *, live=None) -> str:
+def _preparation_hold(cfg: dict, model: str, fallbacks: list[str], env: Mapping[str, str], *,
+                      live=None, during_turn=False) -> str:
     """Mirror Hermes 1.0.8/1.1.0's compression routes without opening clients or resolving credentials."""
     if _compression_slots(cfg) == 1:
         return "Hermes allows only one compression request at a time"
@@ -982,6 +983,9 @@ def _preparation_hold(cfg: dict, model: str, fallbacks: list[str], env: Mapping[
     def resolves(provider):
         return provider in _PROVIDER_PREFIXES or provider in named and provider not in (registry or ())
 
+    # Hermes can try the main agent after even an explicitly hosted compression chain refuses.
+    if during_turn and (reason := check(main)):
+        return reason
     inherits_main = False
     for value in (model, *fallbacks):
         route = parse_lcm_model_override(value, provider_resolver=resolves)
@@ -1949,15 +1953,30 @@ class LCMConfig:
         if self.embeddings_enabled is None:
             self.embeddings_enabled = not model_only and embedding_provider_id(normalize_embedding_provider(self.embedding_provider)) in {"", "fastembed"}
 
+    def preparation_during_turn(self, home: str) -> bool:
+        """Hermes reads compression settings per call. The YAML loader stats before reusing a parsed file."""
+        try:
+            cfg = _load_hermes_config_yaml(Path(home) / "config.yaml" if home else None)
+            aux = (cfg.get("auxiliary") or {}).get("compression") or {}
+            self._preparation_route = (self.summary_model, tuple(self.summary_fallback_models or ()),
+                                       *(str(aux.get(k) or "") for k in ("provider", "model", "base_url")))
+            return bool(cfg) and not _preparation_hold(
+                cfg, self.summary_model, self.summary_fallback_models, lcm_env(),
+                live=getattr(self, "_preparation_main", None), during_turn=True)
+        except Exception:
+            return False
+
     def update_preparation_route(self, provider: str, address: str) -> None:
         """A /model change can change the inherited summary route in either direction."""
-        if not getattr(self, "_preparation_follows_route", False):
-            return  # switched by hand, or built by a program and not read from the environment
+        if not hasattr(self, "_preparation_hosted"):
+            return  # disabled or built without route information
         env = lcm_env()
-        reason = _preparation_hold(
-            _load_hermes_config_yaml_for_env(env), self.summary_model, self.summary_fallback_models, env,
-            live={"provider": provider, "base_url": address},
-        )
+        self._preparation_main = {"provider": provider, "base_url": address}
+        args = _load_hermes_config_yaml_for_env(env), self.summary_model, self.summary_fallback_models, env
+        reason = _preparation_hold(*args, live=self._preparation_main)
+        self._preparation_hosted = not _preparation_hold(*args, live=self._preparation_main, during_turn=True)
+        if not getattr(self, "_preparation_follows_route", False):
+            return  # an opt-in stays on, even if the worker must now wait for quiet
         self._preparation_off_reason = reason
         if self.background_leaf_prep_enabled == (not reason):
             return
@@ -2016,6 +2035,11 @@ class LCMConfig:
         # describe the settings actually used. Merge preparation needs the leaf worker.
         leaf = _PARSER_BY_TYPE[bool]("LCM_BACKGROUND_LEAF_PREP_ENABLED", None)
         merge = _PARSER_BY_TYPE[bool]("LCM_BACKGROUND_MERGE_PREP_ENABLED", None)
+        if leaf is not False:
+            model = env.get("LCM_SUMMARY_MODEL", c.summary_model)
+            reason = _preparation_hold(cfg_yaml, model, c.summary_fallback_models, env)
+            c._preparation_hosted = not reason and not _preparation_hold(
+                cfg_yaml, model, c.summary_fallback_models, env, during_turn=True)
         if leaf is True or (leaf is None and merge is True):
             c.background_leaf_prep_enabled = True
             config_sources["background_leaf_prep_enabled"] = "env:LCM_" + (
@@ -2024,9 +2048,8 @@ class LCMConfig:
             c.background_leaf_prep_enabled = False
         elif c.background_leaf_prep_enabled:
             c._preparation_follows_route = True
-            model = env.get("LCM_SUMMARY_MODEL", c.summary_model)
-            c._preparation_off_reason = _preparation_hold(cfg_yaml, model, c.summary_fallback_models, env)
-            c.background_leaf_prep_enabled = not c._preparation_off_reason
+            c._preparation_off_reason = reason
+            c.background_leaf_prep_enabled = not reason
         if not c.background_leaf_prep_enabled:
             c.background_merge_prep_enabled = False
             c.background_leaf_prep_max_calls = 8

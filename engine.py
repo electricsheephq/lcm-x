@@ -3638,7 +3638,9 @@ class LCMEngine(
         if not self._bypasses_lcm_context_management():
             self._passes_over_threshold = 0
             if self._config.background_leaf_prep_enabled and self._conversation_id:
-                leaf_prep._LEAF_PREP.turn_started((str(self._store.db_path), self._conversation_id))
+                leaf_prep._LEAF_PREP.turn_started(
+                    (str(self._store.db_path), self._conversation_id),
+                    hosted=getattr(self._config, "_preparation_hosted", False))
 
     def note_turn_complete(self) -> None:
         """#597/#922/#904: end turn-paced holds at the end of a foreground turn of this engine (never a
@@ -8331,9 +8333,11 @@ class LCMEngine(
         self.api_key = str(api_key or "")
         self.provider = str(provider or "")
         self.api_mode = str(api_mode or "")
+        was_hosted = getattr(self._config, "_preparation_hosted", False)
         self._config.update_preparation_route(self.provider, self.base_url)
         store = self.__dict__.get("_store")  # reading self._store would open the database here
-        if store is not None and not self._config.background_leaf_prep_enabled:
+        if store is not None and (not self._config.background_leaf_prep_enabled
+                                  or was_hosted and not self._config._preparation_hosted):
             leaf_prep._LEAF_PREP.drop_job((str(store.db_path), self._conversation_id))
         self._set_context_length(context_length, source="update_model")
         self._update_model_pending_session_start = True
