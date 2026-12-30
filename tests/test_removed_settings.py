@@ -36,6 +36,12 @@ ONCE = {
     "recall_snippet_window_hits": "3",
     "rollup_builds_per_turn": "3",
     "rollup_lookback_days": "1",
+    "dynamic_leaf_chunk_enabled": "true",
+    "deferred_maintenance_enabled": "true",
+    "deferred_maintenance_max_passes": "2",
+    "critical_budget_pressure_ratio": "0.9",
+    "stub_first_exit_target_ratio": "0.5",
+    "turn_start_defer_ceiling": "0.8",
     "extraction_enabled": "true",
     "extraction_model": "test-model",
     "extraction_output_path": "test-notes",
@@ -83,6 +89,14 @@ def test_a_removed_setting_is_read_and_named(monkeypatch, caplog, name):
 
 
 @pytest.mark.parametrize("name", sorted(ONCE))
+def test_a_removed_setting_at_its_shipped_value_is_quiet(monkeypatch, caplog, name):
+    default = getattr(LCMConfig(), name)
+    monkeypatch.setenv(f"LCM_{name.upper()}", str(default))
+    warn_removed_settings(LCMConfig.from_env())
+    assert said(caplog) == []
+
+
+@pytest.mark.parametrize("name", sorted(ONCE))
 def test_invalid_removed_env_value_gets_only_the_removal_warning(monkeypatch, caplog, name):
     key = f"LCM_{name.upper()}"
     monkeypatch.setenv(key, "abc")
@@ -120,6 +134,11 @@ def test_the_engine_says_it_once_and_every_answer_stays_the_same(monkeypatch, tm
                 engine._store.append(session, {"role": role, "content": text}, conversation_id=session)
             raw = [engine.handle_tool_call("lcm_recall", {"query": "kiln glaze", "detail": detail, "limit": 2})
                    for detail in ("snippets", "answer_ready")]
+            status = json.loads(engine.handle_tool_call("lcm_status", {}))
+            assert status["config"].keys().isdisjoint({
+                "dynamic_leaf_chunk_enabled", "deferred_maintenance_enabled", "deferred_maintenance_max_passes",
+                "critical_budget_pressure_ratio", "stub_first_exit_target_ratio", "turn_start_defer_ceiling",
+            })
             assert all(json.loads(answer)["hits"] for answer in raw)
             return raw, engine.get_tool_schemas()
 

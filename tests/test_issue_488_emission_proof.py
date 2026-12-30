@@ -177,13 +177,12 @@ def _summary_block(engine, compressed):
     raise AssertionError("compress() returned no verified LCM summary block")
 
 
-def _restart(engine, tmp_path, session_id, *, tail, dynamic=False):
+def _restart(engine, tmp_path, session_id, *, tail):
     engine.shutdown()
     resumed = LCMEngine(
         config=_config(
             tmp_path,
             fresh_tail_count=tail,
-            dynamic_leaf_chunk_enabled=dynamic,
         ),
         hermes_home=str(tmp_path / "home"),
     )
@@ -486,7 +485,7 @@ def test_unproven_summary_shapes_remain_full_identity(tmp_path, monkeypatch, kin
 def test_dynamic_leaf_subset_keeps_authored_carrier_store_id(tmp_path, monkeypatch):
     monkeypatch.setattr(lcm_engine_module, "summarize_with_escalation", _stub_summarizer())
     engine = LCMEngine(
-        config=_config(tmp_path, fresh_tail_count=9, dynamic_leaf_chunk_enabled=True),
+        config=_config(tmp_path, fresh_tail_count=9),
         hermes_home=str(tmp_path / "home"),
     )
     engine.on_session_start("S0", platform="acp", context_length=200_000)

@@ -558,31 +558,32 @@ def test_frontier_on_a_user_row_outside_lineage_is_not_resumed(tmp_path, monkeyp
 
 
 def test_resumed_rows_are_discounted_from_the_token_estimate(tmp_path, monkeypatch):
-    """T2: with dynamic leaf chunking the retry stops where an uninterrupted run stops: the
+    """T2: with an active depth target the retry stops where an uninterrupted run stops: the
     committed summary, not the dropped rows, counts toward the continuation estimate."""
-    dynamic = {"dynamic_leaf_chunk_enabled": True, "leaf_chunk_tokens": 4_000}
+    sweep = dict(threshold_full_sweep_enabled=True, leaf_chunk_tokens=24_000, depth_target_ratio=0.24,
+                 background_leaf_prep_enabled=False, background_merge_prep_enabled=False)
     messages = _transcript(80_000)
     tokens = count_messages_tokens(messages)
 
     with monkeypatch.context() as patch:
         control = _Provider()
         patch.setattr(lcm_engine_module, "summarize_with_escalation", control)
-        engine = _engine(tmp_path / "control", **dynamic)
+        engine = _engine(tmp_path / "control", **sweep)
         try:
-            engine.threshold_tokens = 40_000
+            engine.threshold_tokens = 60_000
             engine.ingest(messages)
             engine.compress(messages, current_tokens=tokens)
             control_leaves = [len(n.source_ids) for n in _leaves(engine)]
             raw_left = engine._store.get_session_count(SID) - _frontier(engine) - 32
         finally:
             engine.shutdown()
-    assert control.calls == len(control_leaves) == 2 and raw_left > 0, "stopped by the threshold"
+    assert control.calls == len(control_leaves) == 2 and raw_left > 0, "stopped by the depth target"
 
     provider = _Provider(cancel_on={2})
     monkeypatch.setattr(lcm_engine_module, "summarize_with_escalation", provider)
-    engine = _engine(tmp_path / "retry", **dynamic)
+    engine = _engine(tmp_path / "retry", **sweep)
     try:
-        engine.threshold_tokens = 40_000
+        engine.threshold_tokens = 60_000
         engine.ingest(messages)
         with pytest.raises(_HostCancel):
             engine.compress(messages, current_tokens=tokens)

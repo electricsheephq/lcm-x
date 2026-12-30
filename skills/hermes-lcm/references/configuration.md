@@ -164,43 +164,6 @@ adds `outer_batches`, the number of outer batches the run built.
 Use [docs/operator-guide.md](https://github.com/electricsheephq/lcm-x/blob/main/docs/operator-guide.md) as the complete current source. Start with:
 
 - `LCM_CONTEXT_THRESHOLD` (default `0.75`): when normal context pressure triggers compaction;
-- `LCM_TURN_START_DEFER_CEILING` (default `0`, env only) defers otherwise threshold-eligible
-  automatic passes during tool turns while prompt pressure is below this share of the active model
-  window. A nonzero setting must be finite, positive and below `1 - LCM_SURVIVAL_RESERVE`.
-  Invalid values disable deferral and appear once in `config_source_warnings`. The tool-turn
-  phase comes from the Hermes `post_api_request` hook: a `finish_reason` of `tool_use` or
-  `tool_calls` for the host's current turn arms it. Each response that reports usage clears it
-  until the hook re-arms it, so without that signal (a dropped or refused hook) the gate uses
-  normal trigger behavior. Hermes skips that usage call for a response without usage (unless a
-  compaction verdict is pending), so such a response does not clear the phase. Its
-  `post_api_request` hook still runs: a `tool_use` or `tool_calls` reason keeps the phase armed,
-  any other reason for the host's current turn clears it and ends the deferral episode. If no hook
-  observation for the current turn reaches LCM-X (the hook was dropped, carried no session or turn
-  id, or named another turn), the phase the previous tool response armed stays.
-  The usual gates apply at turn start,
-  at or above the ceiling and during forced overflow.
-  Starting a foreground compaction pass clears the tool-use phase until the next tool-use response.
-  So if a foreground pass at or above the ceiling, or on forced overflow, leaves the prompt above the
-  trigger, the host's next
-  pre-API check in the same turn can start another pass, as with the setting off. The host's progress
-  latch and attempt cap bound it; that pass logs no deferral line and does not move
-  `turn_start_deferred_checks`.
-
-  LCM-X checks the ceiling against the live trigger, including after Hermes or
-  the LCM assembly cap lowers it. The effective ceiling is the lower of the
-  configured ceiling and any assembly cap, where forced overflow takes over.
-  LCM-X warns when the effective ceiling is at or below the trigger (inert) or
-  above an absolute or lowered trigger (unanchored). Both warnings include the
-  token values and name the cap when it limits deferral. Global and per-model
-  ratio triggers below the effective ceiling are quiet while they retain their
-  window-derived value. The first deferral in each episode logs at INFO and
-  subsequent deferrals log at DEBUG. An episode runs from its first deferral until a foreground gate
-  check that does not defer, the turn's final response, the turn end, a foreground pass or a session
-  reset. When enabled, `/lcm status` shows the
-  configured ceiling as a share and in tokens beside the trigger, plus
-  `turn_start_deferred_checks`, the number of gate checks deferred since the
-  last session bind or reset (a side-channel session's bind resets it too).
-
 - `LCM_FRESH_TAIL_COUNT` (default `24`) and `LCM_FRESH_TAIL_MAX_TOKENS` (default `24000`): newest messages kept raw, and their token cap;
 - `LCM_LEAF_CHUNK_TOKENS` (default `40000`, `24000` when either preparation switch is off): maximum raw material per leaf compaction group, except that a summary covering only stored messages the chat no longer shows may read up to 10/3 of it (at most 80,000 tokens, never above 40% of a known window, never below this value; see the operator guide);
 - `LCM_THRESHOLD_FULL_SWEEP_ENABLED` (default `true`) runs the automatic sweep. Ordinary foreground leaves default to 24,000 tokens. An explicit `LCM_LEAF_CHUNK_TOKENS` applies with or without prepared work. The worker can prepare 40,000 at a time and adapts to the model's speed and input limit. Without a prepared publication for this chat since the last pass or in this one, the ordinary foreground sweep runs as with preparation off. With that help and the default depth target, after one visible leaf, the sweep can continue on its ordinary budget while the prompt reaches the trigger. If a cut would hide unsummarized messages, it can pass the 60-second soft target. The 120-second deadline applies after the first visible saving. Preparation can send more text to the summary model.
@@ -264,9 +227,7 @@ Range warnings (`LCM_CONTEXT_THRESHOLD`, `LCM_SURVIVAL_RESERVE`, `LCM_LEAF_CHUNK
 
 `LCM_CACHE_FRIENDLY_CONDENSATION_ENABLED`, `LCM_CACHE_FRIENDLY_MIN_DEBT_GROUPS`, and `LCM_LARGE_OUTPUT_TRANSCRIPT_GC_ENABLED` were removed in v0.30.0 (#1246); they are parsed and ignored. Each true flag logs one warning per process; summarized tool rows are no longer rewritten. They add no deprecation entry to `config_source_warnings`, and existing GC placeholders remain readable.
 
-`LCM_DEFERRED_MAINTENANCE_ENABLED` is deprecated in v0.30.0 and will be removed in v0.36.0 (#1246); `LCM_DEFERRED_MAINTENANCE_MAX_PASSES` only applies while it is on. Enabling it adds one `config_source_warnings` entry without changing behavior; false or unset values and direct `LCMConfig(...)` construction add no deprecation warning. These flags are environment-only; their `lcm.*` YAML keys are ignored and shipped presets do not set them.
-
-A setting marked "Removed v0.36.0; ignored" in the table below is still read and changes nothing. A non-default or invalid value is logged once per process as `LCM_... was removed in v0.36.0 and has no effect`. Take it out of the environment or `config.yaml`. Settings that were environment-only appear as ignored keys in `/lcm status` if they are in `config.yaml`.
+A setting marked "Removed v0.36.0; ignored" in the table below is still read and changes nothing. LCM-X logs each setting once per process if its value differs from the shipped default or is invalid. The line appears as `LCM_... was removed in v0.36.0 and has no effect`. Take it out of the environment or `config.yaml`. Settings that were environment-only appear as ignored keys in `/lcm status` if they are in `config.yaml`.
 
 Before rolling back to v0.35.0 or older with an index built under `LCM_EMBEDDING_BINARY_PRESCREEN`, set it again to keep using that index.
 
@@ -326,7 +287,6 @@ A published retained-occurrence escape logs one WARNING per pass naming the stor
 - `LCM_LARGE_OUTPUT_ACTIVE_REPLAY_STUBBING_ENABLED` (default `true` from v0.27.0): ingest durably externalizes a large tool result, per the two thresholds below; below-threshold size-only host adoption waits for a real compression boundary; needs externalization on; `false` opts out;
 - `LCM_LARGE_OUTPUT_ACTIVE_REPLAY_STUB_THRESHOLD_TOKENS` (default `10000`) and `LCM_LARGE_OUTPUT_ACTIVE_REPLAY_STUB_AGED_THRESHOLD_TOKENS` (default `2000`; `0` = the first-sight value, never above it) (#671): with `LCM_LARGE_OUTPUT_EXTERNALIZATION_ENABLED` and `LCM_LARGE_OUTPUT_ACTIVE_REPLAY_STUBBING_ENABLED` both on (the default from v0.27.0), a new tool result over the first value is replaced by its externalized-ref stub at ingest, and at a compaction a tool result outside the fresh tail is stubbed from the aged value. The stub keeps the call row; `lcm_expand(externalized_ref=...)` returns the original. An automatic compaction at or over the threshold first tries these free cuts without a model call and returns them when the host-measured list is at or under min(threshold - min(`LCM_LEAF_CHUNK_TOKENS`, 24,000), 0.95 x threshold): stop reason `stub_first_exit` (partial; `lcm_status` `last_stub_first_exit`, the doctor, the `LCM compaction stop:` line); the rows no leaf summarised stay stored as backlog.
 - Durable ingest and host adoption are separate: if both original and replay estimates stay below the compaction threshold, a size-only replay change waits for the next threshold, overflow or independently required maintenance boundary. The host may keep carrying the original payload until then. Quarantine, ignore and sensitive-redaction cleanup still request immediate adoption; direct `compress()` callers still receive the cleaned replay.
-- `LCM_STUB_FIRST_EXIT_TARGET_RATIO` (default `0`; env only): lowers the stub-first exit's target to min(threshold - min(`LCM_LEAF_CHUNK_TOKENS`, 24,000), 0.95 x threshold, int(ratio x threshold)); cuts over it take the leaf path. `0` keeps the built-in target; a negative value, a value over `1` or a non-number keeps it with a config warning. The applied target is the one in `last_stub_first_exit` and on the stop line. Use it on a large window where an exit leaves a long live list (with a 750,000-token threshold, `0.2` exits only at 150,000 tokens or under); the share follows the active model's threshold.
 - `LCM_SUMMARY_PROMPT_VERSION` (default `1`; env only): `1` keeps the original summariser prompts and 2x output ceiling; `2` opts in to the v2 prompts (six fixed headings, focus directives in the trusted policy, topic label tagged in the transcript message) and a 3x ceiling. Opt-in `3` uses version `1` with three rules when summaries are merged into a condensed node (leaves and rollups keep version `1` unchanged: a rollup is summarised at depth 0, like a leaf): keep each name with its value, keep different names separate and use the newer value for the same name, and omit whole pairs only when needed and list their names on the closing line. The merge prompt has been measured only on synthetic conversations with a stand-in model; its tighter retry has not been measured. Versions `4` and `5` keep the 2× ceiling and record rules and requests as dated events. Version `5` adds terse wording, sender-origin guidance with input stamps, a rule's end when the source states or implies one, and log-only counts of dates without a source. Each uses its own merge contract for temporal rollups and version `1` prompts for level-3 repair. Both paths omit stamps and policy context. Unsupported values fall back to `1` with a config warning. (#646)
 - `LCM_SUMMARY_INPUT_STAMPS` (default `false`; env only): adds stored row IDs and times to leaf input and the current date and time to leaf and merge prompt policy. A tilde marks save time. Versions `4` and `5` warn when stamps are off because the summariser is missing the current date. Each provider call marks real leaf labels with a fresh code. LCM-X also quotes body lines that match a label pattern. A merged message shows every source ID joined by `+` and the earliest usable time. If the earliest and latest usable times are at least one minute apart, the stamp shows both. The version `5` date audit reads only `YYYY-MM-DD` dates in a reply. Its unsourced-date count excludes today and dates within one day of the node's time window. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`.
 - `LCM_SUMMARY_SENDER_PLATFORMS` (default `telegram,discord,whatsapp,whatsapp_cloud,slack,signal,mattermost,matrix,sms,dingtalk,feishu,wecom,weixin,bluebubbles,qqbot,yuanbao,desktop,local`): comma-separated sender platforms, lowercased on load. Also `lcm.summary_sender_platforms` in config.yaml. The environment takes precedence. With version `5` and input stamps, sender tags appear only when LCM-X finds sender evidence for the conversation. A tag is `USER(SENDER RECORDED)` when every covered user row has a recorded sender from a listed platform, and `USER(NO SENDER)` otherwise. Empty or invalid values warn and keep the default. Including `*` allows every platform. A recorded sender identifies the account the host named, and establishing who typed the line requires separate evidence.
@@ -366,8 +326,6 @@ their existing clamping, fallback, and normalization rules. `—` means no metad
 in that column, not that every input is valid or that a removed option is active.
 `LCM_NATIVE_RECOVERY` was removed in v0.25.0; it is parsed and ignored.
 The operator guide and the prose above explain behavior and coupled settings.
-The deprecation release describes deferred maintenance; enabling it still warns
-without changing its behavior until removal.
 
 <!-- BEGIN GENERATED CONFIG REFERENCE -->
 | Environment key | Type | Default | Diagnostic range / choices | Deprecation |
@@ -383,13 +341,13 @@ without changing its behavior until removal.
 | `LCM_CONTEXT_THRESHOLD` | `float` | `0.75` | `> 0.0`, `<= 1.0` | — |
 | `LCM_INCREMENTAL_MAX_DEPTH` | `int` | `3` | — | — |
 | `LCM_CONDENSATION_FANIN` | `int` | `4` | — | — |
-| `LCM_DYNAMIC_LEAF_CHUNK_ENABLED` | `bool` | `false` | — | — |
+| `LCM_DYNAMIC_LEAF_CHUNK_ENABLED` | `bool` | `false` | — | Removed v0.36.0; ignored |
 | `LCM_DYNAMIC_LEAF_CHUNK_MAX` | `int` | `40000` | — | — |
 | `LCM_CACHE_FRIENDLY_CONDENSATION_ENABLED` | `bool` | `false` | — | — |
 | `LCM_CACHE_FRIENDLY_MIN_DEBT_GROUPS` | `int` | `2` | — | — |
-| `LCM_DEFERRED_MAINTENANCE_ENABLED` | `bool` | `false` | — | Deprecated v0.30.0; removed v0.36.0 |
-| `LCM_DEFERRED_MAINTENANCE_MAX_PASSES` | `int` | `4` | — | — |
-| `LCM_CRITICAL_BUDGET_PRESSURE_RATIO` | `float` | `0.0` | — | — |
+| `LCM_DEFERRED_MAINTENANCE_ENABLED` | `bool` | `false` | — | Removed v0.36.0; ignored |
+| `LCM_DEFERRED_MAINTENANCE_MAX_PASSES` | `int` | `4` | — | Removed v0.36.0; ignored |
+| `LCM_CRITICAL_BUDGET_PRESSURE_RATIO` | `float` | `0.0` | — | Removed v0.36.0; ignored |
 | `LCM_THRESHOLD_FULL_SWEEP_ENABLED` | `bool` | `true` | — | — |
 | `LCM_SUMMARY_PREFIX_TARGET_TOKENS` | `int` | `0` | — | — |
 | `LCM_FOREGROUND_SOFT_SECONDS` | `float` | `60.0` | — | — |
@@ -427,7 +385,7 @@ without changing its behavior until removal.
 | `LCM_LARGE_OUTPUT_ACTIVE_REPLAY_STUB_THRESHOLD_TOKENS` | `int` | `10000` | — | — |
 | `LCM_LARGE_OUTPUT_ACTIVE_REPLAY_STUB_AGED_THRESHOLD_TOKENS` | `int` | `2000` | — | — |
 | `LCM_LARGE_OUTPUT_TRANSCRIPT_GC_ENABLED` | `bool` | `false` | — | — |
-| `LCM_STUB_FIRST_EXIT_TARGET_RATIO` | `float` | `0.0` | — | — |
+| `LCM_STUB_FIRST_EXIT_TARGET_RATIO` | `float` | `0.0` | — | Removed v0.36.0; ignored |
 | `LCM_DEPTH_TARGET_RATIO` | `float` | `0.6` | — | — |
 | `LCM_SUMMARY_PREFIX_TARGET_RATIO` | `float` | `0.0` | — | — |
 | `LCM_SUMMARY_MODEL` | `str` | `""` | — | — |
@@ -435,7 +393,7 @@ without changing its behavior until removal.
 | `LCM_SURVIVAL_FIT` | `bool` | `true` | — | — |
 | `LCM_SURVIVAL_FIT_NOTICE` | `str` | `"chat"` | `"chat"`, `"log"` | — |
 | `LCM_SURVIVAL_RESERVE` | `float` | `0.15` | `>= 0.0`, `<= 0.9` | — |
-| `LCM_TURN_START_DEFER_CEILING` | `float` | `0.0` | — | — |
+| `LCM_TURN_START_DEFER_CEILING` | `float` | `0.0` | — | Removed v0.36.0; ignored |
 | `LCM_SUMMARY_CIRCUIT_BREAKER_FAILURE_THRESHOLD` | `int` | `2` | — | — |
 | `LCM_SUMMARY_CIRCUIT_BREAKER_COOLDOWN_SECONDS` | `int` | `300` | — | — |
 | `LCM_SUMMARY_CIRCUIT_BREAKER_REJECTION_THRESHOLD` | `int` | `6` | — | — |

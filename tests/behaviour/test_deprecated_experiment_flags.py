@@ -7,12 +7,9 @@ from hermes_lcm import config, presets
 
 FLAGS = (
     ("cache_friendly_condensation_enabled", "LCM_CACHE_FRIENDLY_CONDENSATION_ENABLED"),
-    ("deferred_maintenance_enabled", "LCM_DEFERRED_MAINTENANCE_ENABLED"),
     ("large_output_transcript_gc_enabled", "LCM_LARGE_OUTPUT_TRANSCRIPT_GC_ENABLED"),
 )
-REMOVED_FLAGS = (FLAGS[0], FLAGS[2])
-DEPRECATED_FLAGS = (FLAGS[1],)
-REMOVED_IN = {"LCM_DEFERRED_MAINTENANCE_ENABLED": "v0.36.0"}
+REMOVED_FLAGS = FLAGS
 
 
 @pytest.fixture(autouse=True)
@@ -54,13 +51,6 @@ def test_presets_do_not_enable_retiring_flags():
             assert field not in presets._PRESET_FIELDS
 
 
-def _warning(key):
-    return (
-        f"deprecated: {key} is set; this experiment is removed in {REMOVED_IN[key]} (#1246). "
-        "Until then it behaves as before."
-    )
-
-
 @pytest.mark.parametrize("field,key", FLAGS)
 @pytest.mark.parametrize("raw,enabled", [
     (None, False), ("", False), ("false", False), ("0", False), ("no", False),
@@ -72,15 +62,7 @@ def test_deprecation_warning_table(monkeypatch, field, key, raw, enabled):
         monkeypatch.setenv(key, raw)
     c = config.LCMConfig.from_env()
     assert getattr(c, field) is enabled
-    assert c.config_source_warnings == ([_warning(key)] if enabled and key in REMOVED_IN else [])
-
-
-def test_each_flag_warns_once_per_loaded_config(monkeypatch):
-    for field, key in FLAGS:
-        monkeypatch.setenv(key, "true")
-    for _ in range(2):
-        c = config.LCMConfig.from_env()
-        assert c.config_source_warnings == [_warning(key) for field, key in DEPRECATED_FLAGS]
+    assert c.config_source_warnings == []
 
 
 @pytest.mark.parametrize("field,key", FLAGS)
@@ -98,22 +80,18 @@ def test_deprecation_warning_consumers(monkeypatch, tmp_path, caplog, field, key
     monkeypatch.setenv("LCM_TEMPORAL_ROLLUPS_ENABLED", "false")
     c = config.LCMConfig.from_env()
     c.database_path = str(tmp_path / "lcm.db")
-    expected = [_warning(key)] if raw == "true" and key in REMOVED_IN else []
     engine = LCMEngine(config=c, hermes_home=str(tmp_path))
     try:
         engine.on_session_start("experiment-warning", context_length=200000)
-        assert engine.get_status()["config_source_warnings"] == expected
-        assert json.loads(tools.lcm_status({}, engine=engine))["config_source_warnings"] == expected
+        assert engine.get_status()["config_source_warnings"] == []
+        assert json.loads(tools.lcm_status({}, engine=engine))["config_source_warnings"] == []
         text = handle_lcm_command("status", engine)
-        if expected:
-            assert "config_source_warnings: " + expected[0] in text
-        else:
-            assert "config_source_warnings:" not in text
+        assert "config_source_warnings:" not in text
         doctor = json.loads(tools.lcm_doctor({}, engine=engine))
         check = next(row for row in doctor["checks"] if row["check"] == "config_validation")
         assert check == {
-            "check": "config_validation", "status": "warn" if expected else "pass",
-            "detail": expected if expected else "all settings within normal ranges",
+            "check": "config_validation", "status": "pass",
+            "detail": "all settings within normal ranges",
         }
     finally:
         engine.shutdown()
@@ -174,7 +152,7 @@ def test_removed_flag_true_matches_unset_compaction(monkeypatch, tmp_path, field
         assert loaded.config_source_warnings == []
         with engine_context(
             tmp_path / str(raw), window=200000, session_id="experiment-parity",
-            fresh_tail_count=2, leaf_chunk_tokens=100, dynamic_leaf_chunk_enabled=True,
+            fresh_tail_count=2, leaf_chunk_tokens=100,
             dynamic_leaf_chunk_max=200, condensation_fanin=2, threshold_full_sweep_enabled=False,
             embeddings_enabled=False, temporal_rollups_enabled=False,
             large_output_externalization_enabled=True, large_output_externalization_threshold_chars=200,

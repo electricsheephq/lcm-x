@@ -3902,7 +3902,10 @@ def test_release_checkpoints_shared_wal_once(unload_lab, monkeypatch, case, chec
     with closing(sqlite3.connect(path)) as peer:
         clone.ingest([{"role": "user", "content": "WAL_ROW"}])
         clone._dag.add_node(dag.SummaryNode(session_id="wal-s", summary="WAL_NODE", source_ids=[1]))
-        clone._lifecycle.record_debt("wal-c", kind="raw_backlog", size_estimate=7)
+        clone._lifecycle.connection.execute(
+            "UPDATE lcm_lifecycle_state SET debt_kind='raw_backlog', debt_size_estimate=7 WHERE conversation_id='wal-c'"
+        )
+        clone._lifecycle.connection.commit()
         assert peer.execute("SELECT count(*) FROM messages").fetchone() == (1,)
         if case == "relative_path":
             monkeypatch.chdir(unload_lab.home)

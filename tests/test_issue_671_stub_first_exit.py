@@ -193,7 +193,7 @@ def stop_line(caplog):
 
 
 def test_free_cuts_that_reach_the_target_exit_with_no_model_call(make_engine, summaries, caplog):
-    engine = exit_engine(make_engine, deferred_maintenance_enabled=True)
+    engine = exit_engine(make_engine)
     view = tool_view()
     assert count_messages_tokens(view) >= THRESHOLD
 
@@ -210,7 +210,7 @@ def test_free_cuts_that_reach_the_target_exit_with_no_model_call(make_engine, su
     assert record["target_tokens"] == target and record["tokens_after"] <= target
     assert record["tokens_before"] == count_messages_tokens(view) and record["backlog_rows"] > 0
     state = engine._lifecycle.get_by_conversation(engine._conversation_id)
-    assert state.debt_kind == "raw_backlog" and state.debt_size_estimate > 0  # the backlog is recorded
+    assert state.debt_kind is None and state.debt_size_estimate == 0
     line = stop_line(caplog)
     assert line.group(1) == "stub_first_exit" and line.group(2) == "0"
     assert int(line.group(4)) == record["tokens_after"] and int(line.group(5)) == target
@@ -308,6 +308,16 @@ def _trial(engine, view, current_tokens):
     working = engine._ingest_messages(view)
     engine._compress_occurrences = None
     return engine._stub_first_exit(view, working, list(working), working, current_tokens)
+
+
+@pytest.mark.parametrize("threshold", [THRESHOLD, 20_000, 100_000])
+def test_uses_the_built_in_target(make_engine, threshold):
+    engine = exit_engine(make_engine)
+    engine.threshold_tokens = threshold
+    view = tool_view()
+
+    assert _trial(engine, view, count_messages_tokens(view)) is not None
+    assert engine._last_stub_first_exit["target_tokens"] == min(threshold - 1_000, int(threshold * 0.95))
 
 
 def test_a_trial_that_misses_leaves_no_emission_candidates_behind(make_engine):
