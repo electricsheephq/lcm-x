@@ -900,6 +900,14 @@ class HostUidShadowMixin:
                     delta["bound.disagree.stored_despite_match" if hit is not None else "bound.version_new"] += 1
                     if hit is not None:
                         checks.append((uid, hit, False))
+                        # After a carry edit the child owns the copied suffix instead of
+                        # the parent rows. A cold bind needs the child's own occurrence
+                        # (#3304). Keep the parent binding for reads of the original chat.
+                        if (host_uid_recognition_enabled() and not absorbed(messages[idx])
+                                and fetched[hit]["session_id"] != capture["session_id"]
+                                and not any((fetched.get(sid) or {}).get("session_id") == capture["session_id"]
+                                            for sid in bound)):
+                            bind(stored, uid, "version", "version_new")
                     else:
                         bind(stored, uid, "version", "version_new")
                 elif rows:  # #436 replayed onto one row: AGREE when it is a row bound to this uid
