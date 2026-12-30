@@ -47,15 +47,16 @@ def test_hook_yields_to_turn_and_resumes_after_interruption(hooks, provider, mon
         engine._prepare_leaves_after_turn(view)
         assert prep._LEAF_PREP.wait_idle(10)
 
+    with monkeypatch.context() as patch:
+        patch.setattr(prep, "_TURN_MARK_MAX_SECONDS", 0)
+        pre(session_id="OTHER", turn_id="missing-end")  # an expired mark cannot strand preparation
     pre(session_id="S", turn_id="one")
     run_job()
     assert not provider.calls
-    post(session_id="S", turn_id="one")  # even a post hook without history balances pre
-    with monkeypatch.context() as patch:
-        patch.setattr(prep, "_TURN_MARK_MAX_SECONDS", 0)
-        pre(session_id="S", turn_id="missing-end")  # an expired mark cannot strand preparation
+    # Set before the turn ends: the waiting job starts at that moment, not with the next one.
     provider.hook = lambda: pre(session_id="S", turn_id="two")
-    run_job()
+    post(session_id="S", turn_id="one")  # even a post hook without history balances pre
+    assert prep._LEAF_PREP.wait_idle(10)
     assert provider.on("lcm-leaf-prep") == 1  # the admitted call finished, its successors yielded
     provider.hook = None
     engine.on_turn_complete(view, interrupted=True, turn_id="two")  # Hermes omits post here
