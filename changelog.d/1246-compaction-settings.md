@@ -12,3 +12,4 @@
 - Removed: `LCM_TURN_START_DEFER_CEILING` (postponed eligible compaction during tool turns below a configured
   share of the window). It was off by default and no test showed a gain. The normal threshold, budget hold
   and forced-overflow gates determine when compaction runs.
+- Each of these six settings logs once at start that it was removed in v0.36.0 and has no effect, if its value isn't the default or is invalid. `lcm_status` no longer lists them, and `/lcm doctor` no longer asks for an action because of an old debt note.

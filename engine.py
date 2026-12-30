@@ -3285,7 +3285,7 @@ class LCMEngine(
             config_values = [getattr(self._config, name) for name in names]
             # Preserve v1 holds recorded with the shipped defaults of removed settings.
             for name, defaults in reversed((
-                ("embeddings_enabled", [False, 500, 0.0]),
+                ("embeddings_enabled", [0.0, False, 500]),
                 ("dynamic_leaf_chunk_max", [False]),
                 ("foreground_soft_seconds", [False, 4, 0.0]),
             )):

@@ -2019,6 +2019,7 @@ def test_post_llm_hook_registers_through_ctx_register_hook(monkeypatch, tmp_path
             if line.strip().startswith("- ")
         )
         assert declared == set(ctx.hooks)
+        assert "post_api_request" not in ctx.hooks
     finally:
         ctx.engine.shutdown()
 
