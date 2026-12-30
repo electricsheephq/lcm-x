@@ -99,13 +99,12 @@ def test_u1_registers_one_callable_section(plugin):
     assert "Earlier turns have been compacted into hierarchical summaries below." not in text
 
 
-@pytest.mark.parametrize("guidance,disabled", [("v1", "lcm_recall"), ("look", "lcm_expand")])
-def test_prompt_callback_survives_package_eviction(plugin, monkeypatch, guidance, disabled):
+@pytest.mark.parametrize("disabled", ["lcm_recall", "lcm_expand"])
+def test_prompt_callback_survives_package_eviction(plugin, monkeypatch, disabled):
     from pathlib import Path
     import sys
 
     module, register = plugin
-    monkeypatch.setenv("LCM_RECALL_GUIDANCE", guidance)
     ctx = register(SectionContext())
     ctx.engine.on_session_start("bound", platform="cli")
     content = ctx.sections[0][1]
@@ -117,8 +116,7 @@ def test_prompt_callback_survives_package_eviction(plugin, monkeypatch, guidance
     monkeypatch.delitem(sys.modules, "config", raising=False)
     monkeypatch.setenv("LCM_DISABLED_TOOLS", disabled)
     note = module.lcm_system_prompt_note({disabled})
-    assert content({"session_id": "bound"}) == (
-        f"{note}\n\n{module.LCM_WHEN_TO_LOOK_NOTE}" if guidance == "look" else note)
+    assert content({"session_id": "bound"}) == note
 
 
 def test_u2_resolves_only_lcm_sessions_and_fails_empty(plugin, monkeypatch):
@@ -380,76 +378,13 @@ def test_engine_only_context_logs_each_missing_registration_and_continues(plugin
     assert "LCM could not register post_llm_call hook" in caplog.text
 
 
-def _section(plugin, monkeypatch, guidance, session_id="ordinary", **env):
+def _section(plugin, monkeypatch, session_id="ordinary", **env):
     module, register = plugin
-    if guidance is None:
-        monkeypatch.delenv("LCM_RECALL_GUIDANCE", raising=False)
-    else:
-        monkeypatch.setenv("LCM_RECALL_GUIDANCE", guidance)
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     ctx = register(SectionContext())
     ctx.engine.on_session_start(session_id, platform="cli")
     return module, ctx, ctx.sections[0][1]({"session_id": session_id})
-
-
-@pytest.mark.parametrize("guidance", ["", "v1", "v2", "nonsense"])
-def test_only_look_changes_the_section(plugin, monkeypatch, guidance):
-    module, _, text = _section(plugin, monkeypatch, guidance)
-    assert text == module.LCM_SYSTEM_PROMPT_NOTE
-
-
-@pytest.mark.parametrize("guidance", ["look", " Look "])
-def test_look_puts_the_measured_paragraph_behind_the_note(plugin, monkeypatch, guidance):
-    module, _, text = _section(plugin, monkeypatch, guidance)
-    note, paragraph = text.split("\n\n")
-    assert note == module.LCM_SYSTEM_PROMPT_NOTE
-    # The digest of the file that was measured (it ends in a newline). Another text needs another measurement.
-    assert hashlib.sha256(f"{paragraph}\n".encode()).hexdigest() == (
-        "4eac666d394574f6ab099e077a6604fbf3531d5ffbda2f6525d9327ed5385ba0")
-    assert len(text) <= 4000  # Hermes refuses a longer section, and the note would go with it
-
-
-def test_look_from_the_hermes_config_file(plugin, monkeypatch, tmp_path):
-    (tmp_path / "home").mkdir(exist_ok=True)
-    (tmp_path / "home" / "config.yaml").write_text("lcm:\n  recall_guidance: look\n", encoding="utf-8")
-    module, _, text = _section(plugin, monkeypatch, None)
-    assert text == f"{module.LCM_SYSTEM_PROMPT_NOTE}\n\n{module.LCM_WHEN_TO_LOOK_NOTE}"
-
-
-def test_each_session_gets_the_setting_of_its_own_engine(plugin, monkeypatch):
-    module, looking, text = _section(plugin, monkeypatch, "look", "looking")
-    _, plain, note = _section(plugin, monkeypatch, "v1", "plain")
-    assert (text, note) == (f"{note}\n\n{module.LCM_WHEN_TO_LOOK_NOTE}", module.LCM_SYSTEM_PROMPT_NOTE)
-    assert looking.sections[0][1]({"session_id": "plain"}) == note
-    assert plain.sections[0][1]({"session_id": "looking"}) == text
-
-
-@pytest.mark.parametrize("disabled,kept", [
-    ("lcm_recall", False), ("lcm_grep", False), ("lcm_describe,lcm_expand", True),
-])
-def test_look_needs_the_two_tools_it_names(plugin, monkeypatch, disabled, kept):
-    module, _, text = _section(plugin, monkeypatch, "look", LCM_DISABLED_TOOLS=disabled)
-    note = module.lcm_system_prompt_note(set(disabled.split(",")))
-    assert text == (f"{note}\n\n{module.LCM_WHEN_TO_LOOK_NOTE}" if kept else note)
-
-
-def test_look_says_nothing_in_a_session_lcm_leaves_alone(plugin, monkeypatch):
-    _, ctx, text = _section(plugin, monkeypatch, "look", "stateless", LCM_STATELESS_SESSION_PATTERNS="stateless")
-    assert text == ""
-    ctx.engine.on_session_start("auxiliary-child", platform="cli")
-    assert ctx.sections[0][1]({"session_id": "auxiliary-child"}) != ""
-    ctx.engine._mark_thread_context_stateless("auxiliary-child")
-    assert ctx.sections[0][1]({"session_id": "auxiliary-child"}) == ""
-
-
-def test_look_is_no_replay_scaffold_and_no_second_note(plugin, monkeypatch):
-    _, ctx, text = _section(plugin, monkeypatch, "look")
-    system = {"role": "system", "content": "Host prompt.\n\n## Plugin Context: lcm-x\n" + text}
-    assert not ctx.engine._is_replayed_context_scaffold_message(system)
-    assert not ctx.engine._is_lcm_emitted_head_row(system, 10**9)
-    assembled = ctx.engine._assemble_context(system, [{"role": "user", "content": "A fresh turn."}], persist=False)
-    assert assembled[0]["content"] == system["content"]
 
 
 # -- "ask the day first": one sentence where the store counts in the person's own days (#3280) ----------------------
@@ -481,11 +416,10 @@ def _older_store(home):
     engine.shutdown()
 
 
-@pytest.mark.parametrize("guidance", ["v1", "look"])
-def test_a_store_in_the_persons_own_days_asks_the_day_first(plugin, monkeypatch, host_zone, guidance):
-    module, ctx, text = _section(plugin, monkeypatch, guidance)
+def test_a_store_in_the_persons_own_days_asks_the_day_first(plugin, monkeypatch, host_zone):
+    module, ctx, text = _section(plugin, monkeypatch)
     *before, sentence = text.split("\n\n")
-    assert before == [module.LCM_SYSTEM_PROMPT_NOTE, *([module.LCM_WHEN_TO_LOOK_NOTE] if guidance == "look" else [])]
+    assert before == [module.LCM_SYSTEM_PROMPT_NOTE]
     # The digest of the file that was measured (it ends in a newline). Another text needs another measurement.
     assert hashlib.sha256(f"{sentence}\n".encode()).hexdigest() == (
         "b7c00f1ed91d4a68001a652706c29ead69c740baf803ad51f3a073ec2c8966af")
@@ -499,28 +433,26 @@ def test_a_store_in_the_persons_own_days_asks_the_day_first(plugin, monkeypatch,
     assert ctx.sections[0][1]({"session_id": "next"}) == text
 
 
-@pytest.mark.parametrize("guidance", ["v1", "look"])
 @pytest.mark.parametrize("why", ["UTC", "older store, UTC", "older store, switch off", "lcm_recent off", "rollups off", "switch off",
                                  "switch on, UTC"])
-def test_everywhere_else_the_section_stays_as_it_was(plugin, monkeypatch, tmp_path, host_zone, guidance, why):
+def test_everywhere_else_the_section_stays_as_it_was(plugin, monkeypatch, tmp_path, host_zone, why):
     env = {"lcm_recent off": {"LCM_DISABLED_TOOLS": "lcm_recent"}, "rollups off": {"LCM_TEMPORAL_ROLLUPS_ENABLED": "false"},
            "switch off": {"LCM_LOCAL_DAYS": "false"}, "older store, switch off": {"LCM_LOCAL_DAYS": "false"}, "switch on, UTC": {"LCM_LOCAL_DAYS": "true"}}.get(why, {})
     if why.endswith("UTC") and not env:
         host_zone("UTC")
     if why.startswith("older store"):
         _older_store(tmp_path / "home")
-    module, ctx, text = _section(plugin, monkeypatch, guidance, **env)
-    expected = module.LCM_SYSTEM_PROMPT_NOTE + (f"\n\n{module.LCM_WHEN_TO_LOOK_NOTE}" if guidance == "look" else "")
+    module, ctx, text = _section(plugin, monkeypatch, **env)
+    expected = module.LCM_SYSTEM_PROMPT_NOTE
     assert text == expected
     ctx.engine._ensure_storage()
     assert ctx.sections[0][1]({"session_id": "ordinary"}) == expected
 
 
-@pytest.mark.parametrize("guidance", ["v1", "look"])
-def test_an_older_store_that_moves_gets_the_sentence_at_once_and_keeps_it(plugin, monkeypatch, tmp_path, host_zone, guidance):
+def test_an_older_store_that_moves_gets_the_sentence_at_once_and_keeps_it(plugin, monkeypatch, tmp_path, host_zone):
     """The section must not change within a chat: the provider would read all of it again."""
     _older_store(tmp_path / "home")
-    module, ctx, text = _section(plugin, monkeypatch, guidance)
+    module, ctx, text = _section(plugin, monkeypatch)
     assert text.startswith(module.LCM_SYSTEM_PROMPT_NOTE) and text.endswith(f"\n\n{module.LCM_ASK_THE_DAY_FIRST_NOTE}")
     ctx.engine._ensure_storage()
     assert ctx.sections[0][1]({"session_id": "ordinary"}) == text
@@ -539,7 +471,7 @@ def test_a_file_that_is_no_store_gets_no_section_as_before(plugin, tmp_path, hos
 def test_a_zone_that_cannot_be_read_leaves_the_section_as_it_was(plugin, monkeypatch, tmp_path, host_zone, older):
     if older:
         _older_store(tmp_path / "home")
-    module, ctx, text = _section(plugin, monkeypatch, "v1")
+    module, ctx, text = _section(plugin, monkeypatch)
     periods, reads = importlib.import_module(f"{module.__name__}.rollup_periods"), []
 
     def unreadable(connection):
@@ -553,13 +485,13 @@ def test_a_zone_that_cannot_be_read_leaves_the_section_as_it_was(plugin, monkeyp
 
 def test_the_switch_for_local_days_brings_the_sentence_to_an_older_store(plugin, monkeypatch, tmp_path):
     _older_store(tmp_path / "home")
-    module, _, text = _section(plugin, monkeypatch, "v1", LCM_LOCAL_DAYS="true", LCM_SUMMARY_TIME_ZONE="Asia/Tokyo")
+    module, _, text = _section(plugin, monkeypatch, LCM_LOCAL_DAYS="true", LCM_SUMMARY_TIME_ZONE="Asia/Tokyo")
     assert text == f"{module.LCM_SYSTEM_PROMPT_NOTE}\n\n{module.LCM_ASK_THE_DAY_FIRST_NOTE}"
 
 
 @pytest.mark.parametrize("why", ["error", "zone this machine does not know"])
 def test_without_a_known_day_the_note_stays(plugin, monkeypatch, host_zone, why):
-    module, ctx, text = _section(plugin, monkeypatch, "v1")
+    module, ctx, text = _section(plugin, monkeypatch)
     assert text.endswith(module.LCM_ASK_THE_DAY_FIRST_NOTE)
 
     def calendar():
@@ -573,7 +505,7 @@ def test_without_a_known_day_the_note_stays(plugin, monkeypatch, host_zone, why)
 
 
 def test_a_session_lcm_leaves_alone_gets_no_day_sentence(plugin, monkeypatch, host_zone):
-    _, ctx, text = _section(plugin, monkeypatch, "v1", "stateless", LCM_STATELESS_SESSION_PATTERNS="stateless")
+    _, ctx, text = _section(plugin, monkeypatch, "stateless", LCM_STATELESS_SESSION_PATTERNS="stateless")
     assert text == ""
     ctx.engine.on_session_start("ordinary", platform="cli")
     assert ctx.sections[0][1]({"session_id": "ordinary"}) != ""

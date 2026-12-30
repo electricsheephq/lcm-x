@@ -621,20 +621,19 @@ def test_11_unknown_keys_and_inventory(tmp_path, corpus, clients):
         body = plain.body(tool, **args)
         paths.update(key_paths(body))
     # Profile modes run on the source fixture, never by adding a .env to a generation.
-    for guidance in ('v1', 'v2'):
-        for strict in ('true', 'false'):
-            (sources[0] / '.env').write_text(
-                'LCM_EMBEDDINGS_ENABLED=false\n'
-                f'LCM_RECALL_GUIDANCE={guidance}\nLCM_RECALL_REFERENCE_STRICT={strict}\n'
-                'LCM_RECALL_SUMMARY_EVENT_TIME=true\n')
-            profile = clients(tmp_path, sources[0], stock=True)
-            for detail in ('snippets', 'answer_ready'):
-                answer = profile.body('lcm_recall', query='marker', detail=detail, seen_refs=[])
-                assert 'hits' in answer, answer
-                paths.update(key_paths(answer))
-                rebuilt = cr.rebuild(answer, PREFIX)
-                list(scan(rebuilt))
-            profile.close()
+    for strict in ('true', 'false'):
+        (sources[0] / '.env').write_text(
+            'LCM_EMBEDDINGS_ENABLED=false\n'
+            f'LCM_RECALL_REFERENCE_STRICT={strict}\n'
+            'LCM_RECALL_SUMMARY_EVENT_TIME=true\n')
+        profile = clients(tmp_path, sources[0], stock=True)
+        for detail in ('snippets', 'answer_ready'):
+            answer = profile.body('lcm_recall', query='marker', detail=detail, seen_refs=[])
+            assert 'hits' in answer, answer
+            paths.update(key_paths(answer))
+            rebuilt = cr.rebuild(answer, PREFIX)
+            list(scan(rebuilt))
+        profile.close()
     print('INVENTORY_PATHS=' + json.dumps(sorted('.'.join(path) for path in paths)))
     temporal_dropped = {'reason', 'session_date', 'policy_version', 'support', 'quote',
                         'anchor_source', 'observation_is_not_occurrence'}

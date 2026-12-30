@@ -148,7 +148,7 @@ options when judging. Non-empty sorted `recall_options` appear in the manifest
 and `/opt:k=v,...` arm suffix (values JSON-encoded, so a string reads `"time"`); control
 and treatment pair on the same harness. `recall_delivery_unit` is refused: use `--delivery-unit`,
 whose `session` arm needs a checkout of v0.35.0 or older (v0.36.0 took session delivery out).
-So is `recall_guidance=look`: it only changes the host's system prompt, which FMP doesn't build.
+`recall_guidance` has been removed. Omit it from `--recall-option`.
 
 For [#995 step 1](https://github.com/electricsheephq/lcm-x/issues/995):
 A0 = `--store-text plain --hit-label role`; A1 = `--store-text plain --hit-label speaker`;

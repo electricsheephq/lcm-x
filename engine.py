@@ -7903,8 +7903,7 @@ class LCMEngine(
     def get_tool_schemas(self) -> List[Dict[str, Any]]:
         disabled = self._omitted_tool_names()
         schemas = [spec.schema for spec in TOOL_REGISTRY]
-        from .schemas import local_day_schemas, recall_guidance_schemas
-        schemas = recall_guidance_schemas(schemas, getattr(getattr(self, "_config", None), "recall_guidance", "v1"))
+        from .schemas import local_day_schemas
         schemas = local_day_schemas(schemas, LCMEngine.tool_calendar(self))
         if disabled:
             return [s for s in schemas if s.get("name") not in disabled]
@@ -7958,7 +7957,7 @@ class LCMEngine(
             if handler:
                 tool_args = canonical_value(args)
                 tool_kwargs = {k: v for k, v in kwargs.items() if k in {
-                    "summary_event_time", "min_sessions", "recall_guidance", "recency_floor",
+                    "summary_event_time", "recency_floor",
                 }}
                 if name in {"lcm_recall", "lcm_grep"} and (live_messages := native_compaction.behind_last_item(messages)):
                     tool_kwargs["live_messages"] = live_messages

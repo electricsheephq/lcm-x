@@ -5310,42 +5310,6 @@ def default_semantic_cpu_limited(config) -> bool:
             and effective_cpus() <= 2)
 
 
-def _lcm_recall_session_floor(
-    ordered: list[dict[str, Any]], limit: int, requested: int,
-    *, protected_entry: dict[str, Any] | None = None,
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Promote missing sessions; retain every entry and score (#1213)."""
-    result = list(ordered)
-    pool = {entry["hit"].get("session_id") for entry in ordered} - {None, ""}
-    target = min(requested, limit, len(pool))
-    promoted = 0
-    for candidate in ordered:
-        sessions = [entry["hit"].get("session_id") for entry in result[:limit]]
-        represented = set(sessions) - {None, ""}
-        if len(represented) >= target:
-            break
-        sid = candidate["hit"].get("session_id")
-        if not sid or sid in represented:
-            continue
-        seen = set()
-        cut = None
-        for i, session in enumerate(sessions):
-            if result[i] is not protected_entry and (not session or session in seen):
-                cut = i
-            seen.add(session)
-        if cut is None:
-            break
-        index = next(i for i, entry in enumerate(result) if entry is candidate)
-        result.pop(index)
-        displaced = result.pop(cut)
-        result.insert(limit - 1, candidate)
-        result.insert(limit, displaced)
-        promoted += 1
-    achieved = len({entry["hit"].get("session_id") for entry in result[:limit]} - {None, ""})
-    return result, {"requested": requested, "achieved": achieved,
-                    "promoted": promoted, "delivered": None}
-
-
 class _RecallTiming:
     """Collect wall time without changing any retrieval budget or result."""
 
@@ -5471,14 +5435,6 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     requested_limit = parsed_limit
     limit = min(requested_limit, _LCM_RECALL_LIMIT_CAP)
 
-    floor_arg = kwargs.get("min_sessions", args.get("min_sessions"))
-    try:
-        min_sessions = (0 if isinstance(floor_arg, bool) or (
-            isinstance(floor_arg, float) and not floor_arg.is_integer()) else
-                        max(0, min(10, _parse_int_value(floor_arg, 0))))
-    except OverflowError:
-        min_sessions = 0
-
     scope_bias, scope_bias_error = _parse_optional_float(args.get("scope_bias"), "scope_bias")
     if scope_bias_error:
         return json.dumps({"error": scope_bias_error})
@@ -5531,8 +5487,6 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         )
 
     candidate_limit = min(_LCM_GREP_HYBRID_CANDIDATE_CAP, max(50, limit * 4))
-    if min_sessions:
-        candidate_limit = min(_LCM_GREP_HYBRID_CANDIDATE_CAP, max(100, limit * 8))
     rerank_window = min(50, max(1, limit * 4))
 
     embeddings_enabled = bool(getattr(engine._config, "embeddings_enabled", False))
@@ -6084,21 +6038,10 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         if anchored is not None and fts_anchor_info["fired"]:
             fts_anchor_info["position"] = next(i for i, entry in enumerate(ordered, 1) if entry is anchored)
     # -- Best summary for the lowest other one; every message keeps its place, also the anchored one and those of the window.
-    #    Answer mode and the session floor choose messages by what is already
+    #    Answer mode chooses messages by what is already
     #    shown (a summary counts for its chat and its first source message), so there a swap could cost one. --
-    if detail == "snippets" and not min_sessions:
+    if detail == "snippets":
         ordered = swap_in_best_summary(ordered, arm_hits, limit)
-    anchor_index = (fts_anchor_info["position"] - 1 if fts_anchor_info["fired"] else
-                    fts_anchor_index(ordered, anchor_hits, arm_order, limit, arm_weights)) if min_sessions and fts_anchor_info is not None else None
-    protected_entry = ordered[anchor_index] if anchor_index is not None else None
-    session_floor_info = None
-    if min_sessions:
-        ordered, session_floor_info = _lcm_recall_session_floor(
-            ordered, limit, min_sessions, protected_entry=protected_entry)
-        if fts_anchor_info is not None and fts_anchor_info["fired"]:
-            fts_anchor_info["position"] = next(
-                i for i, entry in enumerate(ordered, 1) if entry is protected_entry)
-
     _annotate_subagent_lineage(engine, [entry["hit"] for entry in ordered if isinstance(entry.get("hit"), dict)])
     # Only the model's own call follows config; internal callers pin it off.
     read_summary_event_time = (
@@ -6132,10 +6075,8 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         timed_out=timed_out,
         elapsed_for_answer=timing.for_answer,
         fts_anchor_info=fts_anchor_info,
-        session_floor_info=session_floor_info,
         fts_rerun=fts_rerun,
         summary_leads=summary_leads,
-        guidance_v2=kwargs.get("recall_guidance", getattr(engine._config, "recall_guidance", "v1")) == "v2",
         limit_cap=_LCM_RECALL_LIMIT_CAP,
         snippet_chars=_LCM_RECALL_SNIPPET_CHARS,
         response_char_cap=_LCM_RECALL_RESPONSE_CHAR_CAP,
