@@ -55,7 +55,6 @@ CONFIG_ROWS = (
     ('recall_reference_strict', 'LCM_RECALL_REFERENCE_STRICT', 'bool', True),
     ('recall_recency_floor', 'LCM_RECALL_RECENCY_FLOOR', 'float', 0.5),
     ('recall_fts_anchor', 'LCM_RECALL_FTS_ANCHOR', 'bool', True),
-    ('recall_guidance', 'LCM_RECALL_GUIDANCE', 'str', 'v1'),
     ('recall_summary_event_time', 'LCM_RECALL_SUMMARY_EVENT_TIME', 'bool', False),
     ('preanswer_evidence_enabled', 'LCM_PREANSWER_EVIDENCE_ENABLED', 'bool', False),
     ('selective_compiler_enabled', 'LCM_SELECTIVE_COMPILER_ENABLED', 'bool', False),
@@ -177,7 +176,6 @@ SPECIAL = {
     "embeddings_enabled": FLAG,  # R3: unset local ON; invalid/blank stays OFF.
     "embedding_provider": (D, D, *VALUES[2:]),  # R4: blank provider follows unset local default.
     "survival_fit_notice": ("chat",) * 16,
-    "recall_guidance": ("v1",) * 16,
     "fresh_tail_max_tokens": (D, D, D, D, 1, 0, D, D, D, D, D, D, D, 0, D, HUGE),
     "leaf_target_ratio": (D, D, D, D, 1.0, D, D, D, D, D, D, D, D, D, 0.5, D),
     "leaf_target_min_tokens": (D, D, D, D, 1, D, D, D, D, D, D, D, D, D, D, D),
@@ -231,60 +229,6 @@ def isolated_environment(monkeypatch):
     monkeypatch.setattr(config, "_host_message_uid_mode_warned", False)
     monkeypatch.setattr(config, "_ingest_ledger_mode_warned", False)
     monkeypatch.setattr(config, "_sqlite_mmap_size_warned", False)
-
-
-@pytest.mark.parametrize("env", [False, True])
-def test_recall_guidance_yaml(monkeypatch, tmp_path, env):
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    monkeypatch.setattr(config, "_load_hermes_config_yaml", lambda *a: {
-        "lcm": {"recall_guidance": "v2"}})
-    if env:
-        monkeypatch.setenv("LCM_RECALL_GUIDANCE", "v1")
-    cfg = config.LCMConfig.from_env()
-    assert cfg.recall_guidance == ("v1" if env else "v2")
-    assert "recall_guidance" not in cfg.ignored_config_yaml_lcm_keys
-    assert cfg.config_sources["recall_guidance"] == ("env:LCM_RECALL_GUIDANCE" if env else "config_yaml:lcm.recall_guidance")
-
-
-@pytest.mark.parametrize("guidance", [2, "unknown", None])
-def test_invalid_recall_guidance_yaml(monkeypatch, guidance):
-    monkeypatch.setattr(config, "_load_hermes_config_yaml", lambda *a: {"lcm": {"recall_guidance": guidance}})
-    cfg = config.LCMConfig.from_env()
-    assert cfg.recall_guidance == "v1"
-    assert any("invalid config.yaml lcm.recall_guidance" in w for w in cfg.config_source_warnings)
-    assert cfg.config_sources["recall_guidance"] == "default"
-    assert "recall_guidance" not in cfg.ignored_config_yaml_lcm_keys
-
-
-@pytest.mark.parametrize("raw", ["V2", " v2 ", "look", " LOOK "])
-@pytest.mark.parametrize("yaml", [False, True])
-def test_recall_guidance_normalizes_case_and_spaces(monkeypatch, raw, yaml):
-    if yaml:
-        monkeypatch.setattr(config, "_load_hermes_config_yaml", lambda *a: {"lcm": {"recall_guidance": raw}})
-    else:
-        monkeypatch.setenv("LCM_RECALL_GUIDANCE", raw)
-    assert config.LCMConfig.from_env().recall_guidance == raw.strip().lower()
-
-
-@pytest.mark.parametrize("name,yaml_value,default", [
-    ("recall_guidance", "v2", "v1"),
-])
-@pytest.mark.parametrize("raw", ["", " \t", "invalid"])
-@pytest.mark.parametrize("yaml", [False, True])
-def test_recall_guidance_empty_invalid_env(monkeypatch, name, yaml_value, default, raw, yaml):
-    monkeypatch.setattr(config, "_load_hermes_config_yaml", lambda *a: {
-        "lcm": {name: yaml_value} if yaml else {}})
-    key = "LCM_" + name.upper()
-    monkeypatch.setenv(key, raw)
-    cfg = config.LCMConfig.from_env()
-    invalid = bool(raw.strip())
-    assert getattr(cfg, name) == (yaml_value if yaml and not invalid else default)
-    assert cfg.config_sources.get(name, "default") == (f"config_yaml:lcm.{name}" if yaml and not invalid else "default")
-    warnings = [w for w in cfg.config_source_warnings if key in w]
-    assert bool(warnings) is invalid
-    if invalid:
-        assert "invalid env " + key in warnings[0]
-        assert warnings[0].endswith("expected v1, v2 or look")
 
 
 @pytest.fixture(scope="module")

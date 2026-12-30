@@ -1363,7 +1363,7 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("recall_later_statements", "LCM_RECALL_LATER_STATEMENTS", int, "v0.36.0"),
     _EnvFieldSpec("recall_min_sessions", "LCM_RECALL_MIN_SESSIONS", int, "v0.36.0"),
     _EnvFieldSpec("recall_session_hints", "LCM_RECALL_SESSION_HINTS", bool, "v0.36.0"),
-    _EnvFieldSpec("recall_guidance", "LCM_RECALL_GUIDANCE", str),
+    _EnvFieldSpec("recall_guidance", "LCM_RECALL_GUIDANCE", str, removed="v0.36.0"),
     _EnvFieldSpec("recall_fts_anchor", "LCM_RECALL_FTS_ANCHOR", bool),
     _EnvFieldSpec("recall_recency_floor", "LCM_RECALL_RECENCY_FLOOR", float),
     _EnvFieldSpec("recall_grep_stemmed", "LCM_RECALL_GREP_STEMMED", bool, removed="v0.36.0"),
@@ -1437,7 +1437,6 @@ _PARSER_BY_TYPE = {
 # Fields whose env reading needs provenance tracking or a computed default;
 # ``from_env`` handles these explicitly, so the uniform loop skips them.
 _SOURCE_TRACKED_ENV_FIELDS = frozenset({
-    "recall_guidance",
     "recall_recency_floor",
     "large_output_active_replay_stub_threshold_tokens",
     "large_output_active_replay_stub_aged_threshold_tokens",
@@ -1753,7 +1752,7 @@ class LCMConfig:
     recall_fts_anchor: bool = True
     recall_min_sessions: int = 0  # Removed in v0.36.0; read and ignored.
     recall_session_hints: bool = False  # Removed in v0.36.0; read and ignored.
-    recall_guidance: str = "v1"
+    recall_guidance: str = "v1"  # Removed in v0.36.0; read and ignored.
     proactive_recall_enabled: bool = False  # Removed in v0.36.0; read and ignored.
     proactive_recall_min_score: float = 0.01  # Removed in v0.36.0; read and ignored.
     proactive_recall_budget_tokens: int = 500  # Removed in v0.36.0; read and ignored.
@@ -2091,21 +2090,6 @@ class LCMConfig:
             if isinstance(prefix_yaml, dict) and isinstance(prefix_yaml.get(name), str):
                 setattr(c, name, prefix_yaml[name])
 
-        raw_guidance = env.get("LCM_RECALL_GUIDANCE", "").strip()
-        guidance = raw_guidance or (prefix_yaml.get("recall_guidance", c.recall_guidance)
-                                    if isinstance(prefix_yaml, dict) else c.recall_guidance)
-        guidance_source = "env:LCM_RECALL_GUIDANCE" if raw_guidance else (
-            "config_yaml:lcm.recall_guidance" if isinstance(prefix_yaml, dict)
-            and "recall_guidance" in prefix_yaml else "default")
-        if isinstance(guidance, str):
-            guidance = guidance.strip().lower()
-        if guidance in ("v1", "v2", "look"):
-            c.recall_guidance = guidance
-            if guidance_source != "default":
-                _record("recall_guidance", guidance_source)
-        elif guidance_source != "default":
-            label = "env LCM_RECALL_GUIDANCE" if raw_guidance else "config.yaml lcm.recall_guidance"
-            _record("recall_guidance", "default", f"invalid {label} ignored; expected v1, v2 or look")
 
         # Parse removed settings without normal diagnostics. The engine reports removal once.
         invalid_removed = object()
