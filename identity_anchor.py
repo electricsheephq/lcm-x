@@ -1282,7 +1282,7 @@ class IdentityAnchorMixin:
             if any(len(callers.get(cid, ())) > 1 or len(results_of.get(cid, ())) > 1 for cid in ids):
                 continue  # repeated inside the live view itself: keep main's result
             uid = messages[idx].get("message_uid")
-            if _valid_uid(uid):
+            if _valid_uid(uid) and not messages[idx].get("_absorbed_message_uids"):
                 needs_uid_check[idx] = (wanted, ids, uid)
         if needs_uid_check and host_message_uid_mode() != "off":
             try:

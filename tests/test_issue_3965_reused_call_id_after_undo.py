@@ -58,9 +58,11 @@ def _stored(engine):
     ]
 
 
+@pytest.mark.parametrize("mode", ["shadow", "on"])
 @pytest.mark.parametrize("call_id", ["call_0_d3", "call_0_d4"], ids=["used-id", "new-id"])
-def test_new_call_after_undo_is_stored(tmp_path, monkeypatch, call_id):
+def test_new_call_after_undo_is_stored(tmp_path, monkeypatch, mode, call_id):
     engine = _make_engine(tmp_path, monkeypatch)
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
     turn = _turn_factory()
     try:
         kept = [*turn("one", "call_0", "Oslo", "rain"), *turn("two", "call_0_d2", "Rome", "sun")]
@@ -177,13 +179,17 @@ def test_reused_call_id_query_uses_idx_host_uid_store(tmp_path, monkeypatch):
         engine.ingest(turn("one", "call_0", "Oslo", "rain"))
         sql = []
         engine._store._conn.set_trace_callback(sql.append)
-        engine.ingest(turn("two", "call_0", "Lima", "fog"))
-        engine._store._conn.set_trace_callback(None)
-        proof_query, = [statement for statement in sql
-                        if statement.startswith("SELECT store_id, uid, kind, proof_kind, disagree_seen")]
-        plan = list(engine._store._conn.execute("EXPLAIN QUERY PLAN " + proof_query))
-        detail = " ".join(str(row[-1]) for row in plan)
-        assert "idx_host_uid_store" in detail, detail
+        try:
+            engine.ingest(turn("two", "call_0", "Lima", "fog"))
+        finally:
+            engine._store._conn.set_trace_callback(None)
+        proof_queries = [statement for statement in sql
+                         if statement.startswith("SELECT store_id, uid, kind, proof_kind, disagree_seen")]
+        assert proof_queries
+        for proof_query in dict.fromkeys(proof_queries):
+            plan = list(engine._store._conn.execute("EXPLAIN QUERY PLAN " + proof_query))
+            detail = " ".join(str(row[-1]) for row in plan)
+            assert "idx_host_uid_store" in detail, detail
     finally:
         engine.shutdown()
 
@@ -206,3 +212,68 @@ def test_reused_call_id_nonadjacent_old_result_at_cursor_does_not_split(tmp_path
         assert not calls, added
     finally:
         engine.shutdown()
+
+
+def test_reused_call_id_guards_absorbed_uid_asymmetric_pair_and_non_stored_new_proof(tmp_path, monkeypatch):
+    for case in ("absorbed", "call_only_distinct", "result_only_distinct", "anchor_replay", "version", "view_repeat"):
+        sub = tmp_path / case
+        sub.mkdir()
+        engine = _make_engine(sub, monkeypatch)
+        turn = _turn_factory()
+        try:
+            kept = [*turn("one", "call_0", "Oslo", "rain"), *turn("two", "call_0_d2", "Rome", "sun")]
+            engine.ingest(kept)
+            third = turn("three", "call_0_d3", "Lima", "fog")
+            engine.ingest([*kept, *third])
+            call_sid = next(
+                int(r["store_id"]) for r in engine._store.get_session_messages("S", limit=100)
+                if r.get("tool_calls") and r["tool_calls"][0]["id"] == "call_0_d3"
+            )
+            fourth = turn("four", "call_0_d3", "Cairo", "wind")
+            if case == "absorbed":
+                third_ws = [*third]
+                third_ws[1] = {**third[1], "content": "Checking weather "}
+                sub_ws = tmp_path / "absorbed_ws"
+                sub_ws.mkdir()
+                engine.shutdown()
+                engine = _make_engine(sub_ws, monkeypatch)
+                engine.ingest(kept)
+                engine.ingest([*kept, *third_ws[:2]])
+                joined = {**third_ws[1], "message_uid": "m_joined_new", "content": "Checking weather",
+                          "_absorbed_message_uids": [third_ws[1]["message_uid"]]}
+                incoming = [*kept, third_ws[0], joined]
+                expected = []
+            elif case == "call_only_distinct":
+                fourth[2].pop("message_uid")
+                incoming = [*kept, *fourth]
+                expected = ["user four", "assistant answer to four"]
+            elif case == "result_only_distinct":
+                fourth[1].pop("message_uid")
+                incoming = [*kept, *fourth]
+                expected = ["user four", "assistant answer to four"]
+            elif case == "anchor_replay":
+                engine._store._conn.execute(
+                    "UPDATE host_uid_bindings SET proof_kind = 'anchor_replay' WHERE store_id = ?",
+                    (call_sid,),
+                )
+                engine._store._conn.commit()
+                incoming = [*kept, *fourth]
+                expected = ["user four", "assistant answer to four"]
+            elif case == "version":
+                engine._store._conn.execute(
+                    "UPDATE host_uid_bindings SET kind = 'version' WHERE store_id = ?",
+                    (call_sid,),
+                )
+                engine._store._conn.commit()
+                incoming = [*kept, *fourth]
+                expected = ["user four", "assistant answer to four"]
+            else:
+                engine.ingest([*kept, *third, *turn("tail", "call_tail", "Bern", "snow")])
+                fifth = turn("five", "call_0_d3", "Oslo", "mist")
+                incoming = [*kept, *fourth, *fifth]
+                expected = ["user four", "assistant answer to four", "user five", "assistant answer to five"]
+            before = len(_stored(engine))
+            engine.ingest(incoming)
+            assert _stored(engine)[before:] == expected, case
+        finally:
+            engine.shutdown()
