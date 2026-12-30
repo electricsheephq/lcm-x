@@ -280,7 +280,6 @@ class _CompressionState:
     depth_target_tokens: int = 0
     prepared_depth_only: bool = False
     prepared_since_pass: bool = False
-    uncapped_leaf_savings: int = 0
     depth_load_addend: int = 0
     depth_token_scale: float = 1.0
     stub_first_fallback: Callable[[], Optional[List[Dict[str, Any]]]] | None = None
@@ -4169,9 +4168,10 @@ class CompactionMixin:
                 insert_missing_tool_stubs=False,
             )
             if state.prepared_since_pass:
-                # Assembly regenerates the head. Keep the real user part of a joined carrier (#650).
+                # Assembly regenerates the head. Keep the real user part of a joined carrier (#650). A row of
+                # parts can hold a picture and the person's words behind our summary: it stays as it is.
                 leading = start = self._leading_anchor_count(sanitized_messages)
-                while (start < len(sanitized_messages)
+                while (start < len(sanitized_messages) and isinstance(sanitized_messages[start].get("content"), str)
                        and self._is_regenerated_context_message(sanitized_messages[start])):
                     start += 1
                 kept = sanitized_messages[start:]
@@ -4754,9 +4754,9 @@ class CompactionMixin:
                     if ceiling is not None and estimate > ceiling:
                         # No trial can save the next call above the trigger. Below it, check the
                         # assembled list before spending time on a leaf the user may not need.
+                        # The depth target can't end it here: no message leaves without a summary while a call fits.
                         owed = above or self._cut_would_hide_raw_rows(state)
-                    if (not above and not owed) or (owed and self._depth_target_reached(
-                            state, state.estimated_active_tokens - state.uncapped_leaf_savings)):
+                    if not above and not owed:
                         state.sweep_stop_reason = "soft_target_reached"
                         return False
                 if owed and (state.budget.soft, state.budget.hard) == (60.0, 120.0):
@@ -6128,11 +6128,6 @@ class CompactionMixin:
             credited_rows.append(row if remainder is None else {**row, "content": remainder})
         credited = count_messages_tokens(credited_rows)
         freed = credited - leaf.summary_tokens
-        if state.prepared_depth_only and leaf.ordinary_budget and leaf.prepared is None and credited:
-            # The 24k cap must not buy more calls than the same sweep with full-sized chunks.
-            # Credit even unused room, so the comparison can stop early at a group boundary.
-            full = self._working_leaf_chunk_tokens(state.estimated_active_tokens)
-            state.uncapped_leaf_savings += round(max(0, full - credited) * state.depth_token_scale)
         if leaf.prepared is not None:  # #787: a promoted pass spends no summariser pass
             leaf_prep.promoted(str(self._store.db_path), self._conversation_id, leaf.prepared)
             state.promoted_leaves, state.max_leaf_passes = state.promoted_leaves + 1, state.max_leaf_passes + 1

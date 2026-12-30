@@ -424,10 +424,10 @@ def test_assisted_pass_clears_the_trigger_within_the_ordinary_budget(
 
 
 @pytest.mark.parametrize("system", [False, True])
-@pytest.mark.parametrize("seconds, turns, limit", [(37, 170, 3), (1, 216, 6)])
-def test_a_cut_cannot_extend_the_deadline_or_exceed_the_uncapped_sweep(
-        make_engine, install_provider, system, seconds, turns, limit):
-    # At 216 turns the same input on main needs six full-size leaves to reach 60%.
+@pytest.mark.parametrize("seconds, turns, limit", [(37, 170, 3), (1, 216, 9)])
+def test_a_cut_cannot_extend_the_deadline(make_engine, install_provider, system, seconds, turns, limit):
+    # On a slow route the clock ends the pass and the rest is cut. On a fast one the pass goes on until nothing
+    # would leave without a summary: nine pieces of 24,000 where main took six full-size ones.
     view = _view(turns)[int(not system):]
     engine = make_engine(**PREP, leaf_chunk_tokens=40_000, depth_target_ratio=.60, temporal_rollups_enabled=False)
     engine.threshold_tokens = 150_000
@@ -440,7 +440,7 @@ def test_a_cut_cannot_extend_the_deadline_or_exceed_the_uncapped_sweep(
     assert max(deadline for _, _, deadline, _ in provider.calls) <= 120
     assert result and result[-2:] == view[-2:]
     assert all(f"node {node.node_id})]" in str(result) for node in _leaves(engine))
-    assert engine._prep_cut
+    assert hasattr(engine, "_prep_cut") == (seconds == 37)  # set by the first cut
 
 
 @pytest.mark.parametrize("system", [False, True])

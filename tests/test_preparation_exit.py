@@ -147,3 +147,45 @@ def test_held_return_emits_each_summary_once(make_engine, provider, monkeypatch)
     assert engine._summary_frontier_nodes()
     for node in engine._summary_frontier_nodes():
         assert str(result).count(f"node {node.node_id})]") == 1
+
+
+@pytest.mark.parametrize("seconds", [3, 8])
+def test_credited_savings_do_not_end_a_pass_that_would_drop_messages(tmp_path, provider, _isolated, clock, seconds):
+    # 308,000 tokens on a window of 200,000, one ready piece: the depth target looked reached after four calls.
+    view = [{"role": "system", "content": "system prompt"}]
+    for i in range(196):
+        view += [{"role": role, "content": f"[{i:03d}{role[0]}] " + payload_of(780)} for role in ("user", "assistant")]
+    engine = _engine(tmp_path, window=200_000, **ON, background_leaf_prep_max_calls=1, incremental_max_depth=3)
+    try:
+        _turn_end(engine, view[:189], tokens_now=149_000)
+        assert len(leaf_prep.ready_chain(engine._store.db_path, "conv", _frontier(engine))) == 1
+        provider.hook = lambda: setattr(clock, "offset", clock.offset + seconds)
+        shown = str(engine.compress(view, current_tokens=count_messages_tokens(view)))
+        covered = {source for node in _leaves(engine) for source in node.source_ids}
+        stored = engine._store.connection.execute("SELECT store_id, content FROM messages").fetchall()
+        assert not [text[:6] for source, text in stored
+                    if text.startswith("[") and source not in covered and text[:6] not in shown]
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("published", [True, False])
+def test_a_held_return_keeps_a_picture_joined_to_a_summary(make_engine, provider, monkeypatch, published):
+    engine = make_engine(**ON)
+    engine.context_length, engine.threshold_tokens = 200_000, 150_000
+    history = _view(100)
+    engine.ingest(history)
+    first = engine.compress(history, current_tokens=151_000)
+    at = next(i for i, row in enumerate(first) if "Expand for details" in str(row.get("content")))
+    # Hermes joins the summary and the next message of the same role into one row of parts.
+    joined = {"role": "user", "content": [
+        {"type": "text", "text": first[at]["content"]}, {"type": "text", "text": "keep the blue door"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}]}
+    more = [*first[:at], joined, {"role": "assistant", "content": "about the door"}, *_view(145)[201:]]
+    engine.ingest(more)
+    if published:
+        engine._prepared_publication = engine._emission_binding()
+    monkeypatch.setattr(engine, "_hold_fit_only_applies", lambda *_: True)
+    result = str(engine.compress(more, current_tokens=count_messages_tokens(more)))
+    assert engine._last_compression_noop_reason == "held"
+    assert result.count("keep the blue door") == 1 and "image_url" in result
