@@ -520,6 +520,7 @@ def test_rotation_resume_replay_append_compress():
     pytest.param(2, id="repeated-fit", marks=pytest.mark.xfail(
         strict=True, reason=REPROJECTED_USER, raises=ReprojectedUserStored)),
 ])
+@pytest.mark.usefixtures("local_token_estimate")
 def test_repeated_recovery_preserves_user_source(recoveries):
     machine = RecoveryMachine()
     try:
@@ -550,6 +551,7 @@ def test_repeated_recovery_preserves_user_source(recoveries):
     # #1403: the accepted compaction prefix keeps the warm ingest from re-storing the projected user.
     pytest.param("βeta", id="equal-source-warm"),
 ])
+@pytest.mark.usefixtures("local_token_estimate")
 def test_recovery_reprojection_warm_ingest(first_text):
     machine = RecoveryMachine()
     try:

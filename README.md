@@ -171,9 +171,9 @@ Core capabilities:
 - **Summary DAG** - builds depth-aware summary nodes over compacted history
 - **Bounded recovery** - pages raw messages, child summaries, and externalized
   payloads instead of dumping everything into the prompt
-- **Agent tools** - `lcm_grep`, `lcm_recall`, `lcm_query_state`, `lcm_compute`, `lcm_compile_evidence`, `lcm_evidence_pack`, `lcm_retrieve`, `lcm_recent`, `lcm_load_session`,
+- **Agent tools** - `lcm_grep`, `lcm_recall`, `lcm_compute`, `lcm_compile_evidence`, `lcm_evidence_pack`, `lcm_retrieve`, `lcm_recent`, `lcm_load_session`,
   `lcm_describe`, `lcm_expand`, `lcm_expand_query`, `lcm_status`, `lcm_inspect`,
-  `lcm_doctor`, and the opt-in `lcm_memory`
+  and `lcm_doctor`
 - **Source-aware retrieval** - filters raw rows and summaries by descendant
   source lineage
 - **Session controls** - ignore noisy sessions or keep sessions read-only with
@@ -184,7 +184,7 @@ Core capabilities:
   keys, bearer tokens, passwords, and private keys before LCM stores or summarizes them
   and a separate experimental opt-in filter for copies sent to known cloud embedding
   providers. Both flags default to off
-- **Diagnostics** - runtime health, database checks, optional `/lcm` slash
+- **Diagnostics** - runtime health, database checks, `/lcm` slash
   commands, backup-first repair/rotate paths
 
 Beyond the core loop, three feature families extend LCM
@@ -220,9 +220,8 @@ installed stable product.
 
 Releases are cut from a `release/*` branch, so the version a `main` checkout reports
 (`plugin.yaml`) can be older than the latest release. Verify a release by its tag and commit.
-The manifest declares 16 tools; runtime discovery advertises 13 by default.
-`LCM_ASSERTIONS_ENABLED` adds `lcm_query_state`, `LCM_ADAPTIVE_RETRIEVAL_ENABLED`
-adds `lcm_retrieve`, and `LCM_ENTITIES_ENABLED` adds `lcm_memory`: 16 with all three on,
+The manifest declares 14 tools; runtime discovery advertises 13 by default.
+`LCM_ADAPTIVE_RETRIEVAL_ENABLED` adds `lcm_retrieve`: 14 with it on,
 unless `LCM_DISABLED_TOOLS` hides tools.
 
 Every compaction LCM-X starts today runs on the turn thread, so the user waits
@@ -363,7 +362,7 @@ export LCM_EMBEDDINGS_ENABLED=true
 export LCM_EMBEDDING_PROVIDER=voyage
 export LCM_EMBEDDING_MODEL=voyage-4-lite
 export VOYAGE_API_KEY=...
-export LCM_ENABLE_SLASH_COMMAND=1   # registers /lcm for the setup commands
+export LCM_ENABLE_SLASH_COMMAND=1   # unlocks every /lcm command, for everybody who may type commands
 ```
 
 Set these in Hermes' environment and restart. On session bind the worker registers
@@ -390,11 +389,11 @@ Expected signals:
 - the normal available-skills index includes `hermes-lcm`; current hosts can
   also resolve the explicit plugin-qualified skill `hermes-lcm-x:hermes-lcm`
 
-On the `main` line, output with all three opt-in flags enabled is:
+On the `main` line, output with `LCM_ADAPTIVE_RETRIEVAL_ENABLED=true` is:
 
 ```text
 Plugins (1):
-  ✓ hermes-lcm-x v0.30.0 (16 tools)
+  ✓ hermes-lcm-x v0.30.0 (14 tools)
 
 Provider Plugins:
   Context Engine: lcm-x
@@ -417,16 +416,21 @@ context-engine path; standalone plugin-registry registration is not required.
 
 ### Update it
 
+Stop Hermes first, every process that uses the profile: one that handles a turn while the files change
+mixes old and new modules. Then check out the release that the
+[releases page](https://github.com/electricsheephq/lcm-x/releases/latest) marks **Latest**, and start Hermes
+again. `git pull` would follow `main`, the development line, and it fails in a clone that stands on a release.
+
 If you cloned directly into the plugin directory:
 
 ```bash
-cd "${HOME}/.hermes/plugins/hermes-lcm-x" && git pull --ff-only
+cd "${HOME}/.hermes/plugins/hermes-lcm-x" && git fetch --tags && git checkout <tag>
 ```
 
 For a profile-specific install:
 
 ```bash
-cd "${HOME}/.hermes/profiles/myprofile/plugins/hermes-lcm-x" && git pull --ff-only
+cd "${HOME}/.hermes/profiles/myprofile/plugins/hermes-lcm-x" && git fetch --tags && git checkout <tag>
 ```
 
 A clone from v0.23.x or earlier still lives at `plugins/hermes-lcm`. Stop
@@ -436,16 +440,16 @@ directory), then make the config change in
 before you start Hermes again:
 
 ```bash
-cd "${HOME}/.hermes/plugins/hermes-lcm" && git pull --ff-only
+cd "${HOME}/.hermes/plugins/hermes-lcm" && git fetch --tags && git checkout <tag>
 # profile-specific:
-cd "${HOME}/.hermes/profiles/myprofile/plugins/hermes-lcm" && git pull --ff-only
+cd "${HOME}/.hermes/profiles/myprofile/plugins/hermes-lcm" && git fetch --tags && git checkout <tag>
 ```
 
 If you installed a symlink from a separate checkout, update that checkout and
 rerun the installer (it is idempotent):
 
 ```bash
-git -C /path/to/lcm-x pull --ff-only && /path/to/lcm-x/scripts/install.sh
+git -C /path/to/lcm-x fetch --tags && git -C /path/to/lcm-x checkout <tag> && /path/to/lcm-x/scripts/install.sh
 ```
 
 A catalog install (`hermes plugins install hermes-lcm-x`) updates only through
@@ -497,9 +501,9 @@ manifest name, not the install directory, so a config that enables only
 change the config while Hermes is stopped:
 
 1. **Stop Hermes** (every process that uses this profile).
-2. **Update the code:** `git pull --ff-only` in the existing clone (it may stay
-   at `plugins/hermes-lcm`; see [Update it](#update-it)), or install a new
-   checkout with `scripts/install.sh`.
+2. **Update the code:** `git fetch --tags && git checkout <tag>` in the existing
+   clone (it may stay at `plugins/hermes-lcm`; see [Update it](#update-it)), or
+   install a new checkout with `scripts/install.sh`.
 3. **Config:** in `plugins.enabled`, replace `hermes-lcm` with `hermes-lcm-x`,
    and set `context.engine: lcm-x`:
 
@@ -589,7 +593,7 @@ The scanner also lists these lower-severity (medium/low) findings:
   maintainer skills and config examples that reference `AGENTS.md`,
   `config.yaml`, or loopback endpoints.
 
-`hermes plugins validate` also warns that the 16 `provides_tools` are not
+`hermes plugins validate` also warns that the 14 `provides_tools` are not
 registered by `register()`: LCM-X serves its tools through the context-engine
 tool schemas (`ContextEngine.get_tool_schemas`), which is the intended path.
 
@@ -601,23 +605,20 @@ Use these tools for recall after compaction; their default scopes differ
 (see [Retrieval contract](#retrieval-contract)). Use Hermes `session_search`
 for cross-session history outside the LCM database.
 
-Both host paths hide `lcm_query_state` until `LCM_ASSERTIONS_ENABLED=true`
-and `lcm_retrieve` until `LCM_ADAPTIVE_RETRIEVAL_ENABLED=true`, plus
-`lcm_memory` until `LCM_ENTITIES_ENABLED=1`. The other 13
+Both host paths hide `lcm_retrieve` until `LCM_ADAPTIVE_RETRIEVAL_ENABLED=true`. The other 13
 schemas remain advertised by default. `LCM_DISABLED_TOOLS` hides any named
 tool, including a flag-enabled tool. Restart after changing the loaded flags.
-The manifest still declares all 16 tools.
+The manifest still declares all 14 tools.
 
 | Tool | Use |
 |------|-----|
 | `lcm_grep` | Search current-session raw messages and summaries. Opt into `content_scope='externalized'|'both'` for bounded payload search, or `session_scope='all'|'session'` for bounded archive recovery; broader scopes return raw-message hits and, when no message of another chat holds all the words, saved tool outputs. |
-| `lcm_recall` | Search the entire memory across ALL conversations and all time by meaning. Fuses full-text, summary-vector, and chunk-vector arms with RRF, then applies a soft current-conversation (`scope_bias`) and recency prior. Returns bounded summary and verbatim-excerpt hits with `lcm_expand` handles; uses full text with visible coverage/reason while local semantic recall prepares or is unavailable, and when embeddings are disabled. |
-| `lcm_query_state` | Query the opt-in V4 assertion sidecar for bounded current or historical facts, preferences, recommendations, commitments, actions, and status. Every result carries an exact message ref/span/quote; conflicts stay visible. |
-| `lcm_compute` | Execute supported dates, distinct counts, compatible-unit sums, directed/absolute differences, ordering, and latest-state operations over exact cited evidence. Planning, arithmetic, and trace verification are dependency-free and provider-neutral; ambiguous or incomplete inputs fail closed. |
+| `lcm_recall` | Search the entire memory across ALL conversations and all time by meaning. Fuses full-text, summary-vector, and chunk-vector arms with RRF, then applies a recency prior and a ranking bonus (`scope_bias`) for the running chat, its earlier parts before compression rotations, and its delegated subagents. Returns bounded summary and verbatim-excerpt hits with `lcm_expand` handles; uses the finished part of the local index while the rest is being built, and full text with visible coverage/reason while the local model prepares or is unavailable, and when embeddings are disabled. |
+| `lcm_compute` | Execute supported dates, distinct counts, compatible-unit sums, directed/absolute differences, and ordering over exact cited evidence. Planning, arithmetic, and trace verification are dependency-free and provider-neutral; ambiguous or incomplete inputs fail closed. |
 | `lcm_compile_evidence` | Validate one bounded provider-neutral semantic proposal against exact stored refs and return a compact evidence brief with explicit sufficiency state and an optional canonical computation. It never returns final prose or treats model claims as finite-coverage proof. |
 | `lcm_evidence_pack` | Hydrate and validate bounded baseline exact refs in the same `lcm.db`, repair only unique in-window quote spans, preserve occurrence/observation time separation, and optionally emit an immutable canonical computation trace without prose. |
 | `lcm_retrieve` | Opt-in bounded controller for one continuous answerer tool turn. It tracks typed evidence slots, permits at most three targeted calls to existing retrieval tools, accepts only exact observed refs, caps the evidence context, and can finish through `lcm_compute`. It persists evidence views and traces, never final prose. |
-| `lcm_recent` | Retrieve recent summaries by natural UTC period (or by days of `LCM_SUMMARY_TIME_ZONE` with `LCM_LOCAL_DAYS` on), preferring ready rollups and transparently falling back to time-bounded leaf summaries. |
+| `lcm_recent` | Retrieve recent summaries by day, week or month in the store's time zone (a store that Hermes opens empty has the zone of Hermes, every other one UTC), preferring ready rollups and transparently falling back to time-bounded leaf summaries. |
 | `lcm_load_session` | Load one ordered raw-message transcript page for an explicit `session_id`. Continues with `after_store_id` from `next_cursor`; opt into exact slice refs with `include_exact_ref=true`. |
 | `lcm_describe` | Inspect the current-session DAG or preview an `externalized_ref` without loading full content. |
 | `lcm_expand` | Recover source messages, child summaries, or externalized payloads with pagination. Use `store_id` to fetch a single raw message from a cross-session `lcm_grep` result and `include_exact_ref=true` when its returned slice must be cited or computed. |
@@ -625,9 +626,20 @@ The manifest still declares all 16 tools.
 | `lcm_status` | Show runtime health, context pressure, config, source lineage, and lifecycle stats. `hidden_only_streak` counts passes that publish summaries but free no host row. It clears on a session reset, a conversation change, a pass that consumes a host row, or when pressure falls under the trigger. While the streak is positive, `hidden_only_last_pass` shows the latest frontier store ID, leaves, hidden rows processed, and `hidden_rows_left`, an upper bound or null when unknown. |
 | `lcm_inspect` | Read-only operator inventory for current-session lineage, frontier/fresh-tail metadata, externalized refs/readability, compaction skip/no-op reasons, and matched ignore/stateless patterns. Returns metadata only; use retrieval tools for content. |
 | `lcm_doctor` | Run database, FTS, lifecycle, config, and context-pressure diagnostics. `compaction_progress` warns at three hidden-only passes because the host context can only shrink once compaction reaches rows the host still holds. |
-| `lcm_memory` | Default-off read-only `lookup`/`list` over this profile. Lookup accepts a name and up to 8 aliases; returns mention counts, event/write-labelled first/last times (carried times marked `time_uncertain: carried`) and sessions over all matching rows, plus capped cited snippets and compatible assertion facts. Optional question ranks up to 5 mentions across all entity matches, independently of the card limit. List groups assertion subjects by namespace; without assertions there is no registry until E2. No writes or model calls. |
 
 ## Recall skill and policy
+
+For a question such as `什么时候重启服务器的？`, the word search in `lcm_recall` can match
+`重启` and `服务器` inside a longer message. It uses overlapping groups of three
+characters for Chinese, Japanese, Korean, Thai and Arabic. This works even
+when search by meaning is unavailable. Try distinctive words if a paraphrase misses.
+
+With SQLite 3.34 or newer, the index fills in the background after an update.
+Only messages containing these scripts get entries. The first pass still reads
+the other messages. No setting is needed. Until the index is ready, or on older
+SQLite, recall uses the previous word search. If you also roll back LCM-X,
+keep SQLite at 3.34 or newer on a store that has the index. Older LCM-X versions
+cannot remove its triggers when the tokenizer is unavailable.
 
 LCM-X ships `skills/hermes-lcm/SKILL.md` plus progressive-disclosure
 references for configuration, architecture, diagnostics, recall routing, and
@@ -657,14 +669,25 @@ behavior.
 
 ### Slash commands
 
-Slash commands are disabled by default. Enable them only in trusted operator
-contexts:
+You can type `/lcm status`, `/lcm map`, `/lcm doctor` and `/lcm help` right after the install. They change
+nothing themselves. Typed in a chat app, status and doctor give a short form without folders, chat keys or other chats;
+Hermes' terminal and desktop app show the full one. The short doctor also leaves out two checks, because
+chats would wait for them: SQLite's check of the file, and the full check of the word index. The full doctor in the
+terminal or desktop app runs both. LCM-X also runs the full check of the word index by itself, when it opens
+the store at a start and the last one is at least a day old. `LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS` changes that
+time; a negative value means never.
+
+All other `/lcm` commands list, copy, change or delete stored data and are locked. Hermes lets everybody who may
+talk to the agent type them, also in a group, unless you list admins there (`group_allow_admin_from`). This
+setting unlocks them, and the full answers, for everybody who may type commands:
 
 ```bash
 export LCM_ENABLE_SLASH_COMMAND=1
 ```
 
-Available commands:
+`LCM_ENABLE_SLASH_COMMAND=0` takes `/lcm` away. Restart Hermes after either change.
+
+All commands, once unlocked:
 
 - `/lcm` or `/lcm status` - current runtime/session status
 - `/lcm doctor` - read-only health checks
@@ -746,17 +769,17 @@ use the default with one WARNING per process. `/lcm doctor` shows the effective
 | `LCM_THRESHOLD_FULL_SWEEP_ENABLED` | `true` | At threshold, run one synchronous bounded sweep that drains chunked raw history before publishing one new active context; `false` compacts only until pressure falls below the trigger |
 | `LCM_SUMMARY_PREFIX_TARGET_TOKENS` | `0` | Positive values override the ratio. When the tokens setting is not positive and the ratio is `0`, the sweep uses one leaf budget capped at a quarter of the compaction threshold. When the fixed part of the prompt (system prompt and tools, observed as the host's count minus the messages LCM-X counts) takes more than half of the threshold, and this budget and the fresh tail do not both fit into the rest, the cap is a quarter of the rest, and at least a twelfth of the threshold. If the fresh tail and two more turns do not fit beside that, the budget stays as it was. The largest fresh tail that a compaction met in the chat counts, and the largest size of a turn (fresh tail divided by the user messages in it) (#2854) |
 | `LCM_SUMMARY_PREFIX_TARGET_RATIO` | `0` | Summary-frontier budget as a share of the model window, used when the tokens setting is not positive. Env only, valid from `0` up to but excluding `1` |
-| `LCM_BACKGROUND_LEAF_PREP_ENABLED` | `false` | #787 slice 1: after each turn, summarise the oldest raw backlog above the frontier off-turn (never the fresh tail) once the host count passes P = threshold − 0.15 × window, and at the threshold crossing publish those prepared leaves through the fenced publication, with no model call, down to L = threshold − max(2 × chunk, 0.1 × window); still above L, the turn runs the normal path. `/compress <topic>` asks the model itself; prepared summaries that still fit afterwards wait for the next compaction without a topic. Prepared leaves are in memory only. Off on windows where P ≤ 0.30 × window or L ≤ 0, when `auxiliary.compression.max_concurrency` is 1, and while ignore-message patterns are set. `/lcm status` reports `background_leaf_prep` counters while on |
-| `LCM_BACKGROUND_LEAF_PREP_MAX_CALLS` | `8` | The background preparation's own spend guard: summariser calls per window (it also waits while the foreground guard has fewer than 2 calls left, and uses its own `prep:` circuit keys). At the limit preparation holds back and starts no backoff (#3443): the held job returns, and once the oldest call has left the window the next job can prepare again (the other admission checks still apply), so an idle session prepares nothing until its next turn. The `lcm_status` tool counts each job it holds back as `held_by_spend_guard` (under `background_leaf_prep`), and one INFO line per window says it is holding back. When a chat's prepared leaves are refused or passed over twice in a row, one leaf at a time is prepared for it until one is used (`brake_trips`) |
+| `LCM_BACKGROUND_LEAF_PREP_ENABLED` | `false` | #787 slice 1: after each turn, summarise the oldest raw backlog above the frontier off-turn (never the fresh tail) once the host count passes P = threshold − 0.15 × window (earlier with a depth target, see below), and at the threshold crossing publish those prepared leaves through the fenced publication, with no model call, down to L = threshold − max(2 × chunk, 0.1 × window); still above L, the turn runs the normal path. With merge preparation and a depth target it starts as soon as one whole leaf lies above the target, if that is earlier; a chat that ends before its next compaction then has made up to 32 summaries that nobody used. While a chat is more than 15 % of the window below the threshold, it leaves half of the calls to the other chats of the same database, as long as one of them ended a turn in the last ten minutes. `/compress` without a topic uses the prepared summaries too, also below the threshold: with a depth target and merge preparation it goes down to that target without a call. Above L it is content once the chat is down to L. Below L it asks the model only if the ready summaries cover less than its one call would. With both preparations and a depth target such a `/compress` stores the merges that are ready. Below the threshold it asks for one, at most, and only if no ready leaf fitted and the summaries take more than twice their target, so more small summaries can stay in the prompt than before. An immediate answer comes first: over L, such a `/compress` is content once the ready summaries bring the chat down to L, and over the threshold once it is down to the target, although its calls would have gone lower (at 60 % of 200,000 tokens with one ready summary 98,524 tokens instead of 82,121 afterwards; at 90 % 63,505 instead of 23,746). LCM-X uses no topic for automatic summaries or merges, but Hermes' own compressor derives one for ignored and stateless chats. Only `/compress <topic>` asks LCM-X to summarise and merge afresh with a topic. Prepared summaries that still fit afterwards wait for the next compaction without a topic. What is prepared also lies in a small file per chat in `<database>.prepared` (readable by its owner only), so a restart doesn't lose it. At the next start each part is checked against its messages and the settings, and what no longer fits is dropped and prepared again. The folder can be deleted at any time; deleting a session empties it. Off on windows where P ≤ 0.30 × window or L ≤ 0, when `auxiliary.compression.max_concurrency` is 1, and while ignore-message patterns are set. `/lcm status` reports `background_leaf_prep` counters while on |
+| `LCM_BACKGROUND_LEAF_PREP_MAX_CALLS` | `8` | The background preparation's own spend guard: summariser calls per window (it also waits while the foreground guard has fewer than 2 calls left, and uses its own `prep:` circuit keys). At the limit preparation holds back and starts no backoff (#3443): the held job waits and goes on once enough calls have left the window (the other admission checks still apply), also in a session that stays idle, until all is ready or its session goes on. A summary that failed, or found no call left for its next try, is begun once more. The `lcm_status` tool counts each job it holds back as `held_by_spend_guard` (under `background_leaf_prep`), and one INFO line per window says it is holding back. When a chat's prepared leaves are refused or passed over twice in a row, one leaf at a time is prepared for it until one is used (`brake_trips`) |
 | `LCM_BACKGROUND_LEAF_PREP_WINDOW_S` | `600` | The window of that guard, in seconds |
-| `LCM_BACKGROUND_MERGE_PREP_ENABLED` | `false` | With leaf preparation enabled, prepare merges after the leaf step on turn ends that already enqueue a job, even when the leaf level rule prepares no leaves. Merges use at most half the shared call window, a merge call needs more than half of the limit left and at least two calls, so a limit of 1 allows none. A last-resort merge result is retried only after the sources or summary route change. Compaction can publish matching merges from memory without a model call |
+| `LCM_BACKGROUND_MERGE_PREP_ENABLED` | `false` | With leaf preparation enabled, prepare merges after the leaf step on turn ends that already enqueue a job, even when the leaf level rule prepares no leaves. Merges use at most half the shared call window, a merge call needs more than half of the limit left and at least two calls, so a limit of 1 allows none. That changes with a depth target once the prepared leaves are enough for the next compaction: due merges then go before further leaves and may use every call left in the window. A last-resort merge result is retried only after the sources or summary route change. Compaction can publish matching merges from memory without a model call. With `LCM_DEPTH_TARGET_RATIO` set as well, an automatic compaction that used prepared leaves makes no model call once the prompt is at or below the low water L (or the depth target, if that is higher); a merge that is due then waits for the background until the summaries reach twice their budget; above that, a due merge is made in front (#3439) |
 | `LCM_FOREGROUND_SOFT_SECONDS` | `60` | Sweep soft target, counted from `compress()` entry: after the first stored leaf or condensed node, no summariser call starts unless its recent duration says it ends by then. A pass's first leaf is exempt, unless extraction is on (`0` = none; at most the hard bound) |
 | `LCM_FOREGROUND_HARD_SECONDS` | `120` | Sweep hard bound, counted from `compress()` entry: no summariser call starts unless it is expected to end, with a finalize reserve, by then, and none gets a timeout past it (`0` or invalid = `120`) |
 | `LCM_NEW_SESSION_RETAIN_DEPTH` | `2` | DAG depth retained after manual `/new` (`-1` all, `0` none); no Hermes from 1.0.3 on triggers this, so after `/new` all summaries stay |
 | `LCM_DATABASE_PATH` | auto | SQLite database path. Empty config resolves to `HERMES_HOME/lcm.db`; plugin installs or operators may set this env var to another profile-scoped path such as `${HOME}/.hermes/hermes-lcm.db`. |
 | `LCM_ALLOW_SHARED_DATABASE` | false | Allow a profile to deliberately open a database outside its own default path, even if the store has another profile's stamp. |
 | `LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS` | `24` | Minimum hours between startup FTS5 deep integrity-checks (O(index size)). `0` checks every startup; a negative value never checks on startup. Structural checks always run regardless. |
-| `LCM_ENABLE_SLASH_COMMAND` | `false` | Enable the optional `/lcm` operator command surface |
+| `LCM_ENABLE_SLASH_COMMAND` | unset | Unset: `/lcm status`, `map`, `doctor` and `help` answer, in chat apps in a short form. `1` unlocks every `/lcm` command and the full answers for everybody who may type commands; `0` takes `/lcm` away |
 | `LCM_EMBEDDING_AUTO_CATCHUP_ENABLED` | `true` | Register missing or changed cloud profiles and catch up in bounded background passes; with FastEmbed, also embed a turn's new messages right after the turn. When catch-up is inactive, registered summary profiles use single-pass maintenance and cloud chunks require manual backfill |
 
 When `LCM_FRESH_TAIL_MAX_TOKENS` is above `0`, the protected suffix must satisfy
@@ -813,8 +836,8 @@ describes index fallback and timestamp handling.
 | `LCM_LARGE_OUTPUT_ACTIVE_REPLAY_STUBBING_ENABLED` | `true` | Externalize token-heavy textual tool results at ingest; below-threshold size-only host adoption waits for a real compression boundary; historical assembly respects the protected fresh tail; requires large-output externalization |
 | `LCM_LARGE_OUTPUT_ACTIVE_REPLAY_STUB_THRESHOLD_TOKENS` | `10000` | First-sight threshold: a new tool result over this many tokens is stubbed at ingest |
 | `LCM_LARGE_OUTPUT_ACTIVE_REPLAY_STUB_AGED_THRESHOLD_TOKENS` | `2000` | Aged tier: at a compaction, a tool result outside the fresh tail is stubbed from this many tokens (`0` = the first-sight threshold; never above it) |
-| `LCM_STUB_FIRST_EXIT_TARGET_RATIO` | `0` | Lowers the stub-first exit's target (#671) to min(built-in, int(ratio x threshold)); `0` keeps the built-in min(threshold - `LCM_LEAF_CHUNK_TOKENS`, 0.95 x threshold); `>= 0` and `<= 1`, else the built-in target with a config warning |
-| `LCM_DEPTH_TARGET_RATIO` | `0` | Stop a threshold sweep when the estimated whole prompt reaches this share of the model window. Env only, off at `0`, and active only below the compaction trigger. Active sweeps calibrate estimated token savings against the host prompt figure after subtracting booked fixed load, using a scale from 1 to 4. Setting the ratio also enables bounded catch-up with the default foreground budgets. Known issue with a target set: a pass can make more leaf calls, so each pass has more chances to meet [#2869](https://github.com/electricsheephq/lcm-x/issues/2869) (see the v0.31.0 release notes). |
+| `LCM_STUB_FIRST_EXIT_TARGET_RATIO` | `0` | Lowers the stub-first exit's target (#671) to min(built-in, int(ratio x threshold)); `0` keeps the built-in min(threshold - min(`LCM_LEAF_CHUNK_TOKENS`, 24,000), 0.95 x threshold); `>= 0` and `<= 1`, else the built-in target with a config warning |
+| `LCM_DEPTH_TARGET_RATIO` | `0` | Stop a threshold sweep when the estimated whole prompt reaches this share of the model window. Env only, off at `0`, and active only below the compaction trigger. Active sweeps calibrate estimated token savings against the host prompt figure after subtracting booked fixed load, using a scale from 1 to 4. With both background preparations on, only ready summaries can take the sweep beyond its ordinary call budget. One exception: while a pass has only summarized messages that are already out of view, the bounded catch-up stays open until a summary covers visible ones. Otherwise the ratio enables bounded catch-up with the default foreground budgets. Known issue with catch-up: a pass can make more leaf calls, so each pass has more chances to meet [#2869](https://github.com/electricsheephq/lcm-x/issues/2869) (see the v0.31.0 release notes). |
 | `LCM_LARGE_OUTPUT_TRANSCRIPT_GC_ENABLED` | `false` | Removed in v0.30.0; parsed and ignored (#1246). Setting it true logs one warning per process; summarized tool rows are no longer rewritten |
 | `LCM_DOCTOR_CLEAN_APPLY_ENABLED` | `false` | Permit destructive `/lcm doctor clean apply` in trusted operator contexts |
 | `LCM_EMPTY_LIFECYCLE_GC_ENABLED` | `true` | Master toggle for automatic pruning of lifecycle rows for sessions that never ingested any messages or summary nodes |
@@ -843,8 +866,9 @@ describes index fallback and timestamp handling.
 | `LCM_SUMMARY_COVERAGE_LINE` | `false` | Prefix new leaf and condensed summaries with the time and ID ranges of their stored source messages. Existing summaries retain their text until level-3 repair recomputes the line of a node it repairs. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
 | `LCM_SUMMARY_COVERAGE_LINE_LEGACY` | `false` | Show a `Covers:` line in the prompt for a summary that lacks one. The range comes from the summary's stored source messages in `LCM_SUMMARY_TIME_ZONE`. Environment only. |
 | `LCM_SUMMARY_CITATION_DATES` | `false` | In a new summary that covers more than one local day, write the day beside a cited message number where the line shows no date: `(#12 on 12-04)`. It needs `LCM_SUMMARY_COVERAGE_LINE=true`, `LCM_SUMMARY_INPUT_STAMPS=true` and prompt version `4` or `5`. Existing summaries keep their text. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
-| `LCM_SUMMARY_TIME_ZONE` | `UTC` | IANA display time zone for stamps, the prompt date and coverage lines. An unknown or unavailable zone falls back to UTC with a config warning. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. With `LCM_LOCAL_DAYS` on, it also sets the days of the rollups and `lcm_recent`, and a change rebuilds the rollups. |
-| `LCM_LOCAL_DAYS` | `false` | With it on, the days, weeks and months of the rollups and of `lcm_recent` are those of `LCM_SUMMARY_TIME_ZONE` instead of UTC, and `lcm_recent` names the zone in `time_zone`. The store notes the zone its rollups were built for. After a change of zone, or of this setting, the next maintenance pass marks every rollup stale and rebuilds them (except where Hermes allows [one compression call at a time](docs/operator-guide.md#rollups-one-compression-call)), about one model call for each period with content; until then `lcm_recent` answers from summaries. One store has one zone. Environment only. |
+| `LCM_SUMMARY_TIME_ZONE` | `UTC` | IANA display time zone for stamps, the prompt date and coverage lines. An unknown or unavailable zone falls back to UTC with a config warning. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. It is also the first source of a new store's own time zone, and with `LCM_LOCAL_DAYS=true` it sets the days of any store; a change of days rebuilds the rollups. |
+| `LCM_LOCAL_DAYS` | by store | Unset: a store that Hermes opens empty and with rollups on, with this release or a later one, counts in its own time zone, the one Hermes shows your agent; every other store counts in UTC days. `false` means UTC days on every store. With `true`, the days, weeks and months of the rollups and of `lcm_recent` are those of `LCM_SUMMARY_TIME_ZONE` instead of UTC, and `lcm_recent` names the zone in `time_zone`. The store notes the zone its rollups were built for. After a change of zone, or of this setting, the next maintenance pass marks every rollup stale and rebuilds them (except where Hermes allows [one compression call at a time](docs/operator-guide.md#rollups-one-compression-call)), about one model call for each period with content; until then `lcm_recent` answers from summaries. One store has one zone. Environment only. |
+| `LCM_RECENT_OTHER_CHATS` | `true` | `lcm_recent` also brings the text of the other local chats at the computer, and of the earlier sessions of the same conversation elsewhere. `false`: nothing is added, it reads the running chat with its last finished session only. |
 | `LCM_NATIVE_RECOVERY` | `false` | removed in v0.25.0; ignored if set (`true` logs one WARNING each time the plugin loads) |
 | `LCM_SURVIVAL_FIT` | `true` | When compaction cannot bring the returned list under the model window (a publication failure, a sweep deadline, a lock), drop the oldest whole user turns from live context until it fits; an oversized newest turn gets a bounded projection. After the provider has rejected a request, finished tool steps of the newest turn can leave it too, oldest first. They also leave from the second compaction of one turn on that stored no summary while the request is over the threshold, because Hermes allows a turn three compactions and can close the chat after that (#3448). Nothing is deleted: the rows stay stored and reachable with `lcm_grep` / `lcm_load_session`. Logs `LCM survival fit applied`, warns the user once, and `/lcm doctor` reports `survival_fit` as history without changing its status. The `lcm_doctor` tool returns it in the top-level `survival_fit` field, or null when no fit is recorded |
 | `LCM_SURVIVAL_FIT_NOTICE` | `chat` | Where the one-time warning about a survival fit goes. `chat` posts it into the conversation; `log` leaves it out of the chat, also in unattended runs. Either way every shortening fit is logged (`LCM survival fit applied`) and counted by `/lcm doctor`. An unsupported value warns and uses `chat` |
@@ -1177,7 +1201,7 @@ recursively produce another ref.
 An automatic compaction whose input reached the threshold first tries these free
 cuts (#671): it assembles the summary prefix, the externalized placeholders and the
 aged-tier stubs without a model call and, when the host-measured list is at or under
-min(threshold - `LCM_LEAF_CHUNK_TOKENS`, 0.95 x threshold), returns it with no leaf,
+min(threshold - min(`LCM_LEAF_CHUNK_TOKENS`, 24,000), 0.95 x threshold), returns it with no leaf,
 no condensation and no summariser call. The rows no leaf summarised stay stored and
 are recorded as raw backlog; the stop reason `stub_first_exit` is a partial stop in
 `lcm_status` (`last_stub_first_exit`, and the threshold sweep record when the sweep is
@@ -1189,7 +1213,7 @@ compaction runs as before.
 
 `LCM_STUB_FIRST_EXIT_TARGET_RATIO` (default `0`, env only) lowers that target to a
 share of the threshold: the exit is taken only when the list is at or under
-min(threshold - `LCM_LEAF_CHUNK_TOKENS`, 0.95 x threshold, int(ratio x threshold)),
+min(threshold - min(`LCM_LEAF_CHUNK_TOKENS`, 24,000), 0.95 x threshold, int(ratio x threshold)),
 and cuts that stay over it take the leaf path as before. `0` keeps the built-in
 target and a value of 0.95 or more changes nothing; a negative value, a value over
 `1` or a non-number keeps the built-in target with a config warning. The target in
@@ -1233,14 +1257,12 @@ Default scopes in Hermes (all reads stay within this profile's local LCM store):
 | Tool | Default scope |
 |------|---------------|
 | `lcm_grep` | Active session and its delegated descendants; `session_scope='all'` or `'session'` opts into broader archive search. |
-| `lcm_recall` | All conversations and all time; the current conversation gets a soft ranking boost, not a scope restriction. |
-| `lcm_recent` | Active conversation; leaf fallback includes its last-finalized session. |
+| `lcm_recall` | All conversations and all time; the running chat, also its parts before a compaction, and its subagents get a soft ranking boost, not a scope restriction. |
+| `lcm_recent` | Active conversation; leaf fallback includes its last-finalized session. Asked at the computer (command line, Desktop), also the other local chats of the window; elsewhere the earlier sessions of the same conversation. |
 | `lcm_load_session` | Requires an explicit `session_id`; no implicit scope. |
 | `lcm_describe` | Current-session DAG or payload; explicit `session_id` selects another DAG. |
 | `lcm_expand` | Current-session node or payload; explicit `session_id` selects another session, while `store_id` works across sessions. |
 | `lcm_expand_query` | Current session; explicit `session_ids` selects up to 20 sessions. |
-| `lcm_memory` (opt-in) | Entity mentions across this profile's sessions. |
-| `lcm_query_state` (opt-in) | This profile's assertions for the required subject; optional `scope_key` filters them. |
 | `lcm_compute` | Supplied exact evidence refs. |
 | `lcm_compile_evidence`, `lcm_evidence_pack` | Baseline exact refs; any retrieval probe uses cross-conversation `lcm_recall`. |
 | `lcm_retrieve` (opt-in) | Uses the scope of each retrieval tool it dispatches. |
@@ -1249,8 +1271,8 @@ Payload reads also include compression-rotation predecessors; node expansion can
 
 `lcm_grep` accepts
 `session_scope='all'` or `session_scope='session'` as an explicit opt-in for
-bounded archive search over rows already present in `lcm.db` (raw-message hits
-only). Once a session id is known, `lcm_load_session` can enumerate that
+bounded archive search over rows already present in `lcm.db`: raw messages and,
+when no message of another chat holds all the words, saved tool outputs. Once a session id is known, `lcm_load_session` can enumerate that
 session's raw transcript in chronological `store_id` pages without a search
 query. Use Hermes `session_search` for broad cross-session history outside the
 LCM database.
@@ -1451,7 +1473,7 @@ config case in the [migration section](#migrating-from-hermes-lcm-v023x-and-earl
 
 Run the read-only `/lcm status` and `/lcm doctor` diagnostics, or ask your agent to use
 `lcm_status` and `lcm_doctor` with default arguments if slash commands are unavailable.
-Slash commands are disabled by default; never run repair or apply modes to reproduce a bug.
+The other `/lcm` commands are locked by default; never run repair or apply modes to reproduce a bug.
 From the next release, ask your Hermes agent to "report a problem with LCM-X"; it shows a draft for your approval.
 Search existing issues, then use the [bug report form](https://github.com/electricsheephq/lcm-x/issues/new?template=bug_report.yml).
 Include versions and short, redacted excerpts from `hermes logs -n 300 | grep -i lcm`.
@@ -1511,7 +1533,7 @@ Important files:
 
 ```text
 plugin.yaml      manifest
-__init__.py      plugin registration and optional slash-command registration
+__init__.py      plugin registration and slash-command registration
 engine.py        LCMEngine main orchestrator
 store.py         SQLite message store and FTS
 dag.py           summary DAG and FTS

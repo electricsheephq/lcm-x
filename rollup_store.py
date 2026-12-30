@@ -27,7 +27,7 @@ from .db_bootstrap import (
 )
 from .message_content import canonical_text
 from .rollup_periods import FIRST_LEVEL_STORE_KEY, ROLLUP_ZONE_KEY, UTC_CALENDAR, RollupCalendar, \
-    resolve_first_level, stored_rollup_zone
+    note_day_zone, resolve_first_level, stored_day_zone, stored_rollup_zone
 from .sqlite_session import ConnectionPolicy, open_connection
 from .sqlite_util import _is_sqlite_locked_error, _sqlite_savepoint
 from .store import register_session_purge
@@ -91,7 +91,7 @@ class RollupBuildToken(NamedTuple):
 class RollupStore:
     """SQLite-backed store for temporal rollups and their source nodes."""
 
-    def __init__(self, db_path: str | Path, calendar: RollupCalendar = UTC_CALENDAR, *, moves_zone: bool = True):
+    def __init__(self, db_path: str | Path, calendar: RollupCalendar = UTC_CALENDAR, *, moves_zone: bool = True, opening_config=None):
         self.db_path = Path(db_path)
         self.calendar = calendar
         # A follow-up opens its store with moves_zone off: on another zone's note it does nothing.
@@ -100,9 +100,9 @@ class RollupStore:
         self._conn: Optional[sqlite3.Connection] = None
         self._write_lock = threading.RLock()
         self.published_parents: set[tuple[str, str]] = set()
-        self._init_db()
+        self._init_db(opening_config)
 
-    def _init_db(self) -> None:
+    def _init_db(self, opening_config) -> None:
         open_connection(ConnectionPolicy(
             database=str(self.db_path),
             connect_kwargs=(("timeout", 5.0), ("check_same_thread", False)),
@@ -117,12 +117,16 @@ class RollupStore:
         # RollupStore is only constructed on the temporal_rollups_enabled path, so
         # creating them here keeps a disabled install at the base schema with no
         # rollup tables while still being idempotent under concurrent construction.
-        if not self._conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='lcm_rollups'").fetchone():
+        new = not self._conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='lcm_rollups'").fetchone()
+        if new:
             # First the note, then the table: a crash in between leaves a store that still counts as new.
             self._conn.execute(
                 "INSERT OR IGNORE INTO metadata(key, value) VALUES (?, '1')", (FIRST_LEVEL_STORE_KEY,),
             )
-            self._conn.commit()
+        if opening_config is not None and str(self.db_path) != ":memory:":  # The engine opens the store for use.
+            empty = new and not self._conn.execute("SELECT 1 FROM messages LIMIT 1").fetchone()
+            note_day_zone(self._conn, opening_config, self.db_path, new=empty)
+        self._conn.commit()
         ensure_temporal_rollup_tables(self._conn)
         # Do NOT trust the named marker alone: it can be present on a DB whose
         # tables were dropped or left partial by a crash mid-create. Verify the
@@ -169,9 +173,14 @@ class RollupStore:
                 # Take the writer before reading the zone note, so another
                 # process cannot move the zone between this check and the write.
                 self._conn.execute("BEGIN IMMEDIATE")
-            matches = (stored_rollup_zone(self._conn) or "UTC") == self.calendar.name
+            matches = (stored_rollup_zone(self._conn) or "UTC") == self.calendar.name and not self._own_zone_differs()
             self.zone_lost |= not matches
             yield matches
+
+    def _own_zone_differs(self) -> bool:
+        # Another process gave the store another zone since this calendar was read, or this machine does not know it.
+        own = self.calendar.noted
+        return bool(own) and (own != self.calendar.name or stored_day_zone(self._conn) != own)
 
     def _calendar_settled(self, noted: str | None) -> bool:
         # No note means UTC days. A store gets a note only once local days are on.
@@ -187,7 +196,8 @@ class RollupStore:
         with self._write_transaction():
             self._conn.execute("BEGIN IMMEDIATE")
             noted = stored_rollup_zone(self._conn)
-            if self._calendar_settled(noted):
+            if self._calendar_settled(noted) or self._own_zone_differs():
+                self.zone_lost |= not self._calendar_settled(noted)
                 return noted is not None
             old = noted or "UTC"
             if old != self.calendar.name:

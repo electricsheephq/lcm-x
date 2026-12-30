@@ -37,7 +37,9 @@ from .db_bootstrap import (
     ensure_external_content_fts,
     ensure_message_stem_fts,
     ensure_message_trigram_fts,
+    existing_sqlite_target,
     held_checkpoint,
+    require_existing_db,
     mark_migration_step_complete,
     hold_store_locks,
     put_store_on_host_list,
@@ -91,6 +93,7 @@ from .head_copy import (
     _head_copy_candidate,
     _head_copy_shape_sql,
     exclude_head_copies,
+    head_copies_in_list,
     is_known_head_copy,
     known_head_copy_ids,
 )
@@ -138,7 +141,9 @@ def ledger_digest(salt: bytes, *parts) -> bytes:
 
 
 _MESSAGE_ROLE_BIAS_SQL = "CASE m.role WHEN 'user' THEN 0 WHEN 'assistant' THEN 1 WHEN 'tool' THEN 2 ELSE 1 END"
-_OWN_TOOL_NAMES = frozenset(spec.name for spec in TOOL_REGISTRY)
+# Stored answers from tools removed in v0.36.0 still rank as copies of their source rows.
+_OWN_TOOL_NAMES = frozenset({*(spec.name for spec in TOOL_REGISTRY), "lcm_memory", "lcm_query_state"})
+_OPENED_OUTPUT = "externalized_ref"  # stands in the first 40 characters of an answer that opens a saved output
 _MESSAGE_TIME_COLUMNS = ("ingested_at", "observed_at", "observed_at_source")
 _MESSAGE_SELECT_COLUMNS = (
     "store_id, session_id, source, role, content, tool_call_id, "
@@ -155,10 +160,24 @@ _EVENT_REFRESH_KEY_PREFIX = "r3a_event_refresh:"
 def is_own_answer(row: Mapping[str, Any]) -> bool:
     """Whether ``row`` holds what one of LCM-X's own tools answered: a copy of what it found.
 
-    Hermes stores the tool's name, ``mcp_<server>_<name>`` or ``mcp__<server>__<name>`` when MCP served it."""
+    Hermes stores the tool's name, ``mcp_<server>_<name>`` or ``mcp__<server>__<name>`` when MCP served it.
+    A saved output opened with ``lcm_expand`` is no copy: the store holds its text in no other row."""
     name = row.get("tool_name") or ""
     return row.get("role", "tool") == "tool" and (
-        name in _OWN_TOOL_NAMES or name.startswith("mcp_") and any(name[4:].endswith(f"_{own}") for own in _OWN_TOOL_NAMES))
+        name in _OWN_TOOL_NAMES or name.startswith("mcp_") and any(name[4:].endswith(f"_{own}") for own in _OWN_TOOL_NAMES)
+    ) and _OPENED_OUTPUT not in (row.get("content") or "")[:40]
+
+
+def _own_answer_sql(prefix: str = "") -> str:
+    """``is_own_answer`` in SQL. The role stands before the text in a row, the name behind it: read it for tools only,
+    and the text for own answers only."""
+    name, names = f"{prefix}tool_name", sorted(_OWN_TOOL_NAMES)
+    # Few constants on purpose: with one per tool name, three times in a statement, a search of 350,000 matches took 25 ms more.
+    # The first line decides nearly every row: a search by date evaluates this for each match.
+    return (f"CASE WHEN {prefix}role IS NOT 'tool' OR ifnull(instr({name}, 'lcm_'), 0) = 0 THEN 0 "
+            f"WHEN instr('|{'|'.join(names)}|', '|' || {name} || '|') = 0 AND NOT ({name} GLOB 'mcp_*_lcm_*' AND EXISTS ("
+            f"SELECT 1 FROM json_each('{json.dumps(names)}') own WHERE {name} GLOB 'mcp_*_' || own.value)) THEN 0 "
+            f"ELSE ifnull(instr(substr({prefix}content, 1, 40), '{_OPENED_OUTPUT}'), 0) = 0 END")
 
 
 def _message_event_time_trusted_sql(prefix: str = "") -> str:
@@ -343,32 +362,40 @@ class _AskedPieces:
 
 def _range_ids_sql(
     conn: sqlite3.Connection, session_id: str | None, time_from: float | None, time_to: float | None, *,
-    event_time: bool, fts_table: str = "", match: str | None = None,
+    event_time: bool, fts_table: str, match: str,
 ) -> tuple[str, list[Any]] | None:
     """Select every id that ``session_id`` and the dates can pass, from the time indexes alone.
+
+    ``_written_range_sql`` answers for one session, for few matches, and when ``_dated_ids_sql`` has no list."""
+    if session_id is not None or (time_from is None and time_to is None):
+        return _written_range_sql(conn, session_id, time_from)
+    try:  # It names both indexes, so without one of them it fails before it reads anything.
+        matches = conn.execute(
+            f"""SELECT count(*) FROM (SELECT 1 FROM {fts_table} WHERE {fts_table} MATCH ? LIMIT ?)
+                WHERE EXISTS (SELECT 1 FROM messages INDEXED BY idx_msg_conversation_observed)
+                  AND EXISTS (SELECT 1 FROM messages INDEXED BY idx_msg_session_ts)""",
+            (match, _RANK_FIRST_FEW_MATCHES + 1)).fetchone()[0]
+    except sqlite3.OperationalError as exc:
+        if not str(exc).startswith("no such index: "):
+            raise
+        return _written_range_sql(conn, session_id, time_from)
+    if matches <= _RANK_FIRST_FEW_MATCHES:
+        return _written_range_sql(conn, session_id, time_from)
+    return _dated_ids_sql(conn, time_from, time_to, event_time=event_time) or _written_range_sql(conn, session_id, time_from)
+
+
+def _dated_ids_sql(
+    conn: sqlite3.Connection, time_from: float | None, time_to: float | None, *, event_time: bool,
+    one_in: int | None = None,
+) -> tuple[str, list[Any]] | None:
+    """Select the id of every message between the dates, some twice and a few too many, from the time indexes alone.
 
     A message's date is its ``observed_at``, or its ``timestamp`` when that is missing or not trusted. So one of the
     two lies in the range. And when the ``timestamp`` counts, ``observed_at`` is not between 2000 and ``time_from``:
     it is missing, older, or later than the write. That second list stays short on the day of an import.
-    The shorter one is taken. ``_written_range_sql`` answers for one session, for few matches, when both lists are too
-    long, and without idx_msg_conversation_observed, which the first host-stamped turn makes.
-    Without ``match`` None in all these cases. An id can come twice."""
+    The shorter one is taken. None when both are too long (with ``one_in``: for one in so many messages), there are many sessions or conversations, or an index is
+    missing: the first host-stamped turn makes idx_msg_conversation_observed."""
     dates = [date for date in (time_from, time_to) if date is not None]
-    if session_id is not None or not dates:
-        return _written_range_sql(conn, session_id, time_from)
-    try:  # It names both indexes, so without one of them it fails before it reads anything.
-        found = "SELECT 1" if match is None else f"SELECT 1 FROM {fts_table} WHERE {fts_table} MATCH ? LIMIT ?"
-        matches = conn.execute(
-            f"""SELECT count(*) FROM ({found})
-                WHERE EXISTS (SELECT 1 FROM messages INDEXED BY idx_msg_conversation_observed)
-                  AND EXISTS (SELECT 1 FROM messages INDEXED BY idx_msg_session_ts)""",
-            () if match is None else (match, _RANK_FIRST_FEW_MATCHES + 1)).fetchone()[0]
-    except sqlite3.OperationalError as exc:
-        if not str(exc).startswith("no such index: "):
-            raise
-        return None if match is None else _written_range_sql(conn, session_id, time_from)
-    if match is not None and matches <= _RANK_FIRST_FEW_MATCHES:
-        return _written_range_sql(conn, session_id, time_from)
 
     def walk(name: str, column: str, index: str) -> str:
         """Every value of ``column``, one index seek each; it ends with NULL."""
@@ -392,27 +419,35 @@ def _range_ids_sql(
         lists.append((
             f"""WITH RECURSIVE {talks} {sent} AND m.observed_at IS NULL
                 UNION ALL {sent} AND m.observed_at < {_EVENT_TIME_FLOOR} UNION ALL {sent} AND m.observed_at >= ?""", [time_from]))
-    walked = max(conn.execute(
-        f"""WITH RECURSIVE {talks}, {sessions} SELECT (SELECT count(id) FROM (SELECT id FROM talks LIMIT ?)),
+    try:
+        walked = max(conn.execute(
+            f"""WITH RECURSIVE {talks}, {sessions} SELECT (SELECT count(id) FROM (SELECT id FROM talks LIMIT ?)),
             (SELECT count(id) FROM (SELECT id FROM sessions LIMIT ?))""", [_RANK_FIRST_RANGE_SESSIONS + 1] * 2).fetchone())
+    except sqlite3.OperationalError as exc:
+        if not str(exc).startswith("no such index: "):
+            raise
+        return None
     best, longest = None, _RANK_FIRST_RANGE_IDS
+    if one_in is not None:  # Most messages stand in the first list twice.
+        longest = min(longest, 2 * (conn.execute("SELECT max(store_id) FROM messages").fetchone()[0] or 0) // one_in)
     for sql, args in lists if walked <= _RANK_FIRST_RANGE_SESSIONS else ():
         size = conn.execute(f"SELECT count(*) FROM (SELECT 1 FROM ({sql}) LIMIT ?)", [*args, longest + 1]).fetchone()[0]
         if size <= longest:
             best, longest = (sql, args), size - 1
-    return best if best or match is None else _written_range_sql(conn, session_id, time_from)
+    return best
 
 
 def _fetch_rank_first_rows(
     conn: sqlite3.Connection, *, fts_table: str, match: str, session_id: str | None, time_from: float | None,
     time_to: float | None, event_time: bool, filters: list[str], filter_args: list[Any], page_sql: str,
-    limit: int, fetch_limit: int, max_rank_bonus: float,
+    limit: int, fetch_limit: int, max_rank_bonus: float, own_sql: str,
 ) -> list[list[Any]] | None:
     """Rank a relevance search inside the words index, and read message rows only for the best ids.
 
     ``cut`` is the rank of the ``limit``-th best id that passes the filters, plus the largest directness bonus:
     no row ranked behind it can reach the answer. Returns every row up to ``cut``, or None when they are not
     proven complete: they fill ``fetch_limit``, or the kept ids end before ``cut`` (ties included).
+    Rows that ``own_sql`` matches do not count for ``cut`` and come along only when it takes every other row.
     One statement, so ranks, filters and texts come from one snapshot."""
     where = " AND ".join(filters) or "1"
     try:
@@ -431,12 +466,13 @@ def _fetch_rank_first_rows(
                 SELECT count(*) < {_RANK_FIRST_KEYS} AS all_matches, max(score) AS last_score FROM best
             ), cut AS MATERIALIZED (
                 SELECT CASE WHEN count(*) = ? THEN max(score) + ? WHEN (SELECT all_matches FROM kept) THEN 9e999 END AS score
-                FROM (SELECT best.score AS score FROM best CROSS JOIN messages m WHERE m.store_id = best.id AND {where} LIMIT ?)
+                FROM (SELECT best.score AS score FROM best CROSS JOIN messages m WHERE m.store_id = best.id AND {where} AND NOT {own_sql} LIMIT ?)
             ), ranked_keys AS MATERIALIZED (
                 SELECT best.id AS key_id, best.score AS search_rank,
-                       m.timestamp AS key_timestamp, {_MESSAGE_ROLE_BIAS_SQL} AS key_role
+                       m.timestamp AS key_timestamp, {_MESSAGE_ROLE_BIAS_SQL} AS key_role, {own_sql} AS key_own
                 FROM best CROSS JOIN messages m
-                WHERE best.score <= (SELECT score FROM cut) AND m.store_id = best.id AND {where} LIMIT ?
+                WHERE best.score <= (SELECT score FROM cut) AND m.store_id = best.id AND {where}
+                  AND ((SELECT score FROM cut) = 9e999 OR NOT {own_sql}) LIMIT ?
             ), ranked AS NOT MATERIALIZED (WITH {page_sql})
             SELECT CASE WHEN (SELECT count(*) FROM ranked_keys) < ?
                          AND (SELECT all_matches OR last_score > (SELECT score FROM cut) FROM kept)
@@ -876,6 +912,13 @@ def register_session_purge(name: str, purge: Callable[[sqlite3.Connection, str, 
     _SESSION_PURGES[name] = purge  # keyed by name: a reloaded module replaces its purge
 
 
+def session_purges_committed(conn: sqlite3.Connection) -> None:
+    """Both delete paths call this once the deletion is stored: only now does no other process see the rows any more.
+    A purge with something left to do then has it as its ``after_commit``."""
+    for purge in tuple(_SESSION_PURGES.values()):
+        getattr(purge, "after_commit", lambda _conn: None)(conn)
+
+
 def run_session_purges(
     conn: sqlite3.Connection, sessions_sql: str, args: tuple = (), *, preserve_summary_nodes: bool = False,
 ) -> None:
@@ -1266,7 +1309,8 @@ class MessageStore:
             register_store_check_name(self.db_identity)  # the owner probe opens the resolved path
         if store_guard is not None:
             store_guard(self.db_identity)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        if not require_existing_db():
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._ingest_protection_config = ingest_protection_config or LCMConfig(database_path=str(self.db_path))
         if event_time_dates is None:
             event_time_dates = (
@@ -1304,22 +1348,37 @@ class MessageStore:
 
     def hold_locks(self) -> None:
         """For a process in which other code may open the store's files: see ``hold_store_locks``. ``close`` ends it."""
+        self._held_locks_enabled = True
         if not self._file_locks:
             self._file_locks = {}
             hold_store_locks(self._conn, self.db_identity, self._file_locks)
 
-    def _init_db(self):
+    def _open_store_connection(self, *, require_existing: bool = False) -> None:
+        target_path = self.db_path if str(self.db_path) == ":memory:" else Path(self.db_identity)
+        if require_existing or require_existing_db():
+            database, use_uri = existing_sqlite_target(target_path)
+        else:
+            database, use_uri = str(target_path), False
+        connect_kwargs: tuple[tuple[str, object], ...] = (
+            ("timeout", 5.0), ("check_same_thread", False), ("isolation_level", "IMMEDIATE"),
+        )
+        if use_uri:
+            connect_kwargs = (*connect_kwargs, ("uri", True))
         # #1159: reserve the write lock before FTS5 can read during re-prepare.
         open_connection(ConnectionPolicy(
-            database=str(self.db_path),
-            connect_kwargs=(
-                ("timeout", 5.0), ("check_same_thread", False), ("isolation_level", "IMMEDIATE"),
-            ),
+            database=database,
+            connect_kwargs=connect_kwargs,
             before_row_factory=(refuse_schema_version_too_new, configure_connection),
             row_factory=None,
             on_open=lambda conn: setattr(self, "_conn", conn),
             on_setup_error=None,
         ))
+
+    def _init_db(self):
+        self._open_store_connection(require_existing=False)
+        self._init_schema()
+
+    def _init_schema(self):
         self._conn.executescript("""
             CREATE TABLE IF NOT EXISTS messages (
                 store_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1738,7 +1797,8 @@ class MessageStore:
                 (session_id,),
             )
             deleted = cur.rowcount if cur.rowcount is not None else 0
-            return deleted
+        session_purges_committed(self._conn)
+        return deleted
 
     def gc_externalized_tool_result(
         self,
@@ -1978,16 +2038,7 @@ class MessageStore:
             time_to=time_to,
         )
         with self._read_snapshot():
-            exclude_head_copies(where, args, self._session_load_copy_ids(session_id, roles, where, args))
-            return self._count_session_rows(where, args)
-
-    def _session_load_copy_ids(self, session_id, roles, where, args):
-        if roles and "user" not in roles:
-            return set()
-        has_candidate = self._conn.execute(
-            f"SELECT 1 FROM messages WHERE {' AND '.join(where)} AND {_head_copy_shape_sql()} LIMIT 1", args
-        ).fetchone()
-        return known_head_copy_ids(self._conn, session_id) if has_candidate else set()
+            return self._count_session_rows(where, args) - len(head_copies_in_list(self._conn, where, args)[0])
 
     def _count_session_rows(self, where, args):
         return int(
@@ -1998,12 +2049,15 @@ class MessageStore:
         )
 
     def load_recall_session_page(self, session_id, *, after_store_id, limit, roles, time_from, time_to):
-        """Return the recallable row count and page from one read snapshot."""
+        """Return the recallable row count, the page and where the words begin behind a stored summary head,
+        by row id, from one read snapshot."""
         where, args = self._session_load_where(session_id, roles=roles, time_from=time_from, time_to=time_to)
         with self._read_snapshot():
-            exclude_head_copies(where, args, self._session_load_copy_ids(session_id, roles, where, args))
-            total = self._count_session_rows(where, args)
-            return total, self._load_session_page(where, args, after_store_id, limit)
+            copies, starts = head_copies_in_list(self._conn, where, args)
+            total = self._count_session_rows(where, args) - len(copies)
+            exclude_head_copies(where, args, copies)
+            rows = self._load_session_page(where, args, after_store_id, limit)
+            return total, rows, starts
 
     def load_session_page(
         self,
@@ -2195,8 +2249,12 @@ class MessageStore:
     def write_generation(self) -> tuple:
         """A token that changes whenever a committed write may have changed rows this connection reads:
         this connection's own writes (``total_changes``) and another connection's commits
-        (``PRAGMA data_version``)."""
-        return self._conn.total_changes, self._conn.execute("PRAGMA data_version").fetchone()[0]
+        (``PRAGMA data_version``), scoped by reopen epoch after connection release."""
+        data_version = self._conn.execute("PRAGMA data_version").fetchone()[0]
+        epoch = getattr(self, "_connection_epoch", 0)
+        if epoch:
+            return self._conn.total_changes, (epoch, data_version)
+        return self._conn.total_changes, data_version
 
     # -- #436 identity anchor: host-time lookup and message relations ---------
 
@@ -2588,6 +2646,31 @@ class MessageStore:
                     canonical_stamps[int(store_id)] = row.get("observed_at")
                     found[(int(store_id), float(stamp))] = {**row, "observed_at": float(stamp)}
         return _ObservedAtRows([found[key] for key in sorted(found)], canonical_stamps)
+
+    def find_user_texts_at(self, conversation_id: str, session_id: str, observed_ats: List[float]) -> Dict[float, List[str]]:
+        """``{observed_at: [text, ...]}`` of the session's user rows whose own host clock is one of ``observed_ats``, in
+        store order. Waits for an open ingest of another thread: a row it takes back was never there. Goes by the clock when
+        the index for it is there (made for the identity anchor, on first use, maybe by an earlier process), else by the
+        session."""
+        found: Dict[float, List[str]] = {}
+        values = sorted(set(observed_ats))
+        with self._write_lock:
+            for start in range(0, len(values), 500):
+                chunk = values[start:start + 500]
+                params = [_normalize_conversation_id_value(conversation_id), session_id, *chunk]
+                sql = (
+                    "SELECT observed_at, content FROM messages INDEXED BY {} WHERE conversation_id IN (?, '') "
+                    f"AND session_id = ? AND role = 'user' AND observed_at IN ({','.join('?' * len(chunk))}) ORDER BY store_id"
+                )
+                try:
+                    rows = self._conn.execute(sql.format("idx_msg_conversation_observed"), params)
+                except sqlite3.OperationalError as exc:  # not made yet: a statement that names it is not prepared
+                    if "no such index" not in str(exc):
+                        raise
+                    rows = self._conn.execute(sql.format("idx_msg_session"), params)
+                for observed_at, text in rows:
+                    found.setdefault(observed_at, []).append(text or "")
+        return found
 
     def add_message_relations(self, groups: List[List[tuple]]) -> int:
         """Append relation GROUPS; each group is ``[(store_id, kind, related_store_id, ordinal,
@@ -3610,8 +3693,9 @@ class MessageStore:
             newest = self._conn.execute("SELECT max(store_id) FROM messages").fetchone()[0] or 0
             return 0, newest, newest
         has_observed_at = "observed_at" not in self._search_missing_time_columns()
-        listed = None if session_id is not None else _range_ids_sql(
-            self._conn, None, time_from, time_to, event_time=self._event_time_dates and has_observed_at)
+        # The word index's MATCH and write-time shortcuts don't describe a question split into pieces.
+        listed = None if session_id is not None or not has_observed_at else _dated_ids_sql(
+            self._conn, time_from, time_to, event_time=self._event_time_dates)
         each = "DISTINCT store_id"
         if listed is None:
             each = "*"
@@ -3831,6 +3915,8 @@ class MessageStore:
         """FTS5 search across raw messages.
 
         Retrieval contract:
+        - without ``role``, answers of LCM-X's own tools (``is_own_answer``) stand behind every other row
+          and never use up ``limit``
         - ``session_id`` limits which sessions are eligible
         - ``session_id=None`` means all sessions; an empty string is treated as
           a literal session id
@@ -3896,6 +3982,8 @@ class MessageStore:
         )
         key_order = order_by.replace(_MESSAGE_ROLE_BIAS_SQL, "key_role").replace(
             "m.timestamp", "key_timestamp").replace("rank", "search_rank")
+        own_sql = _own_answer_sql("m.") if role is None else "0 = 1"
+        order_by, key_order = f"{own_sql}, {order_by}", f"key_own, {key_order}"
         fetch_limit = compute_search_fetch_limit(limit, terms, phrases)
         candidate_cap = compute_search_candidate_cap(limit)
         apply_directness_adjustment = should_apply_directness_rank_adjustment(terms, phrases)
@@ -3978,7 +4066,7 @@ class MessageStore:
                         time_to=time_to, event_time=self._event_time_dates and has_observed_at,
                         filters=where[1:], filter_args=args[1:], page_sql=page_sql, limit=limit, fetch_limit=fetch_limit,
                         # A little more than the bonus: the adjusted ranks below are rounded.
-                        max_rank_bonus=max_rank_bonus + 1e-9 if apply_directness_adjustment else 0.0,
+                        max_rank_bonus=max_rank_bonus + 1e-9 if apply_directness_adjustment else 0.0, own_sql=own_sql,
                     )
                 args.extend([fetch_limit, offset])
                 if rows is None:
@@ -3986,7 +4074,7 @@ class MessageStore:
                         self._conn,
                         f"""WITH ranked_keys AS MATERIALIZED (
                            SELECT fts.rowid AS key_id, rank AS search_rank,
-                                  m.timestamp AS key_timestamp, {_MESSAGE_ROLE_BIAS_SQL} AS key_role
+                                  m.timestamp AS key_timestamp, {_MESSAGE_ROLE_BIAS_SQL} AS key_role, {own_sql} AS key_own
                            FROM {fts_table} fts
                            JOIN messages m ON m.store_id = fts.rowid
                            WHERE {' AND '.join(where)}
@@ -4043,7 +4131,10 @@ class MessageStore:
                     _include_excerpt=_include_like_excerpt, _memory=_memory,
                 )
 
-            raw_primary_values: list[float] = []
+            def is_last(row: Dict[str, Any]) -> bool:
+                return role is None and is_own_answer(row)
+
+            raw_primary_values: list[tuple[bool, float]] = []
             for r in rows:
                 d = self._row_to_dict(r)
                 base_columns = _MESSAGE_SELECT_COLUMN_COUNT
@@ -4057,16 +4148,17 @@ class MessageStore:
                 if apply_directness_adjustment and d["search_rank"] is not None:
                     rank_adjustment = max(float(d["_directness_score"]), 0.0)
                     d["search_rank"] = float(d["search_rank"]) - (rank_adjustment * 3e-7)
-                raw_primary_values.append(_fts_primary_value(d, sort))
+                raw_primary_values.append((is_last(d), _fts_primary_value(d, sort)))
                 results.append(d)
-            results.sort(key=lambda result: _fts_result_sort_key(result, sort))
+            results.sort(key=lambda result: (is_last(result), _fts_result_sort_key(result, sort)))
 
             if not apply_directness_adjustment or len(rows) < fetch_limit or len(results) <= limit:
                 return results[:limit]
 
-            worst_visible_primary = _fts_primary_value(results[min(limit, len(results)) - 1], sort)
-            last_fetched_primary = raw_primary_values[-1]
-            best_unseen_primary = last_fetched_primary - max_rank_bonus
+            worst_visible = results[min(limit, len(results)) - 1]
+            worst_visible_primary = (is_last(worst_visible), _fts_primary_value(worst_visible, sort))
+            last_fetched_own, last_fetched_primary = raw_primary_values[-1]
+            best_unseen_primary = (last_fetched_own, last_fetched_primary - max_rank_bonus)
             if best_unseen_primary > worst_visible_primary:
                 return results[:limit]
 
@@ -4259,6 +4351,21 @@ class MessageStore:
                 f"({directness_expr}) DESC, store_id DESC"
             )
 
+        def fetch(fetch_args: list[Any], gap: str = " ") -> list[sqlite3.Row]:
+            def page() -> list[sqlite3.Row]:
+                return self._conn.execute(
+                    f"SELECT {select_columns}{gap}FROM messages{gap}WHERE {' AND '.join(where)}{gap}{order_by}{gap}LIMIT ? OFFSET ?",
+                    [*fetch_args, candidate_cap, 0]).fetchall()
+
+            rows = page()
+            own = [row for row in rows if role is None and is_own_answer({"role": row[3], "content": row[4], "tool_name": row[7]})]
+            if own and len(rows) == candidate_cap and len(rows) - len(own) < limit:
+                # Own answers fill the window: read it once more without them, and keep them for what stays free.
+                add_rows(own)
+                where.append(f"NOT {_own_answer_sql()}")
+                rows = page()
+            return rows
+
         def add_rows(rows: Iterable[sqlite3.Row]) -> None:
             for row in rows:
                 if _copy_ids is None and _could_be_head_copy(row[3], row[4]):
@@ -4284,14 +4391,7 @@ class MessageStore:
 
         if normalized_sort == "recency":
             candidate_cap = compute_search_candidate_cap(limit)
-            rows = self._conn.execute(
-                f"""SELECT {select_columns}
-                    FROM messages
-                    WHERE {' AND '.join(where)}
-                    {order_by}
-                    LIMIT ? OFFSET ?""",
-                [*base_args, *order_args, candidate_cap, 0],
-            ).fetchall()
+            rows = fetch([*base_args, *order_args], gap="\n                    ")
             add_rows(rows)
             if len(rows) == candidate_cap:
                 boundary_timestamp = rows[-1][8]
@@ -4341,13 +4441,11 @@ class MessageStore:
                 f"{role_bias} ASC, timestamp DESC, store_id DESC"
             )
             candidate_cap = compute_search_candidate_cap(limit)
-            sql = f"SELECT {select_columns} FROM messages WHERE {' AND '.join(where)}"
-            rows = self._conn.execute(
-                f"{sql} {order_by} LIMIT ? OFFSET ?",
-                [*base_args, *order_args, *exact_args, candidate_cap, 0]).fetchall()
+            matching = " AND ".join(where)  # ``fetch`` may narrow it; ``_memory`` counts every match
+            rows = fetch([*base_args, *order_args, *exact_args])
             if _memory is not None:
                 for r in self._conn.execute(
-                        f"SELECT store_id,session_id,timestamp,{observed_at},content,role FROM messages WHERE {' AND '.join(where)}", base_args):
+                        f"SELECT store_id,session_id,timestamp,{observed_at},content,role FROM messages WHERE {matching}", base_args):
                     score = sum(min(count_term_matches(r[4], t), 1) if collapse_risky_repeats else count_term_matches(r[4], t) for t in terms)
                     if score > 0:
                         if _copy_ids is None and _could_be_head_copy(r[5], r[4]):
@@ -4355,7 +4453,8 @@ class MessageStore:
                         _memory['rows'].append(dict(zip(('store_id', 'session_id', 'timestamp', 'observed_at'), r)))
             add_rows(rows)
 
-        results.sort(key=lambda result: _fallback_result_sort_key(result, sort))
+        results.sort(key=lambda result: (
+            role is None and is_own_answer(result), _fallback_result_sort_key(result, sort)))
         for result in results:
             result.pop("_fallback_score", None)
         return results[:limit]
@@ -4457,20 +4556,63 @@ class MessageStore:
 
     # -- Lifecycle ----------------------------------------------------------
 
-    def close(self) -> None:
+    def _reopen_connection(self, *, require_existing: bool = True) -> None:
+        """Reopen the underlying SQLite handle in place while keeping this store's identity and state.
+
+        Callers hold ``LCMEngine._storage_lock`` (never ``_write_lock`` inside
+        ``_storage_lock``, preserving the codebase's ``_write_lock -> _storage_lock`` order).
+        """
+        if self._conn is not None:
+            return
+        was_released = bool(getattr(self, "_released_by_unload", False))
+        try:
+            self._open_store_connection(require_existing=require_existing)
+            has_messages = self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages'"
+            ).fetchone()
+            if has_messages is None:
+                self._init_schema()
+            if getattr(self, "_held_locks_enabled", False):
+                self.hold_locks()
+            self._connection_epoch = getattr(self, "_connection_epoch", 0) + 1
+            self.__dict__.pop("_released_by_unload", None)
+        except BaseException:
+            self._close_connection(checkpoint_wait=0.0)
+            if was_released:
+                self._released_by_unload = True
+            raise
+
+    def _close_connection(self, *, checkpoint_wait: float | None = None) -> None:
+        self.__dict__.pop("_released_by_unload", None)
         conn = getattr(self, "_conn", None)
         if conn:
             # Graceful shutdown hygiene: checkpoint committed WAL frames before
             # releasing the connection.  This does not run on crash/kill, and
             # PASSIVE can leave frames behind when another reader is active.
-            try:
-                held_checkpoint(conn)
-            except sqlite3.Error:
-                pass  # best-effort only; don't let this mask the real close()
+            if checkpoint_wait is None or checkpoint_wait > 0:
+                try:
+                    if checkpoint_wait is None:
+                        held_checkpoint(conn)
+                    else:
+                        held_checkpoint(conn, wait=min(0.2, checkpoint_wait))
+                except sqlite3.Error:
+                    pass  # best-effort only; don't let this mask the real close()
             if self._file_locks:
                 release_store_locks(self._file_locks)
             conn.close()
             self._conn = None
+            carried = getattr(self, "_carried_relation_connections", None)
+            if carried is not None:
+                carried.discard(conn)
+            mem_conns = self.__dict__.get("_memory_relation_connections")
+            if isinstance(mem_conns, dict):
+                mem_conns.pop(conn, None)
+            mem_gens = self.__dict__.get("_memory_relation_generations")
+            if isinstance(mem_gens, dict):
+                mem_gens.pop(conn, None)
+
+    def close(self) -> None:
+        self._close_connection()
 
     def __del__(self) -> None:  # pragma: no cover - defensive resource cleanup
         try:

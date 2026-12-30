@@ -4,10 +4,12 @@ import hashlib
 import importlib
 import logging
 import re
+import sqlite3
 import threading
 
 import pytest
 
+from tests.conftest import _MAINTENANCE_SCHEDULERS, _wait_scheduler_idle
 from tests.test_packaging_install import (
     _ensure_agent_context_engine_importable,
     _load_plugin_entrypoint_module,
@@ -37,7 +39,7 @@ class LegacyContext:
     def register_tool(self, **kwargs):
         self.calls.append(("tool", kwargs["name"]))
 
-    def register_command(self, name, callback, description=""):
+    def register_command(self, name, callback, description="", args_hint=""):
         self.calls.append(("command", name))
 
 
@@ -59,6 +61,9 @@ def plugin(tmp_path, monkeypatch):
     monkeypatch.setenv("LCM_ENABLE_SLASH_COMMAND", "true")
     monkeypatch.delenv("LCM_DISABLED_TOOLS", raising=False)
     module = _load_plugin_entrypoint_module("hermes_lcm_issue_900")
+    # As conftest.py does it for hermes_lcm: else the tests would see the zone of the machine they run on.
+    monkeypatch.setattr(importlib.import_module("hermes_lcm_issue_900.rollup_periods"), "host_zone", lambda config: ("UTC", "this machine"))
+    schedulers = importlib.import_module("hermes_lcm_issue_900.maintenance_scheduler")
     contexts = []
 
     def register(ctx):
@@ -70,6 +75,10 @@ def plugin(tmp_path, monkeypatch):
     for ctx in contexts:
         if ctx.engine is not None:
             ctx.engine.shutdown()
+    # conftest.py waits for the threads of hermes_lcm only. One of this copy that outlives its test would make a store in the
+    # folder of the next, which can have the same path: a store without a zone of its own.
+    for name in _MAINTENANCE_SCHEDULERS:
+        assert _wait_scheduler_idle(getattr(schedulers, name), 60), f"{name} is still at work"
 
 
 def test_u1_registers_one_callable_section(plugin):
@@ -441,3 +450,120 @@ def test_look_is_no_replay_scaffold_and_no_second_note(plugin, monkeypatch):
     assert not ctx.engine._is_lcm_emitted_head_row(system, 10**9)
     assembled = ctx.engine._assemble_context(system, [{"role": "user", "content": "A fresh turn."}], persist=False)
     assert assembled[0]["content"] == system["content"]
+
+
+# -- "ask the day first": one sentence where the store counts in the person's own days (#3280) ----------------------
+
+@pytest.fixture
+def host_zone(plugin, monkeypatch):
+    """Sets the zone in which Hermes tells the agent the date, as a store that is opened empty asks for it."""
+    periods = importlib.import_module(f"{plugin[0].__name__}.rollup_periods")
+    monkeypatch.setattr(periods, "_opened_stores", {})  # a new process: pytest may give two tests the same path
+
+    def say(name):
+        monkeypatch.setattr(periods, "host_zone", lambda config: (name, "Hermes' `timezone`"))
+
+    say("Asia/Bangkok")
+    return say
+
+
+def _older_store(home):
+    """A store that an older release left with one message and without a zone."""
+    from hermes_lcm.config import LCMConfig
+    from hermes_lcm.engine import LCMEngine
+
+    home.mkdir(exist_ok=True)
+    engine = LCMEngine(config=LCMConfig(database_path=str(home / "lcm.db"), embeddings_enabled=False,
+                                        temporal_rollups_enabled=False), hermes_home=str(home))
+    engine._ensure_storage()
+    with engine._dag.connection as conn:
+        conn.execute("INSERT INTO messages(session_id, role, content, timestamp) VALUES ('s', 'user', 'Hello.', 1.0)")
+    engine.shutdown()
+
+
+@pytest.mark.parametrize("guidance", ["v1", "look"])
+def test_a_store_in_the_persons_own_days_asks_the_day_first(plugin, monkeypatch, host_zone, guidance):
+    module, ctx, text = _section(plugin, monkeypatch, guidance)
+    *before, sentence = text.split("\n\n")
+    assert before == [module.LCM_SYSTEM_PROMPT_NOTE, *([module.LCM_WHEN_TO_LOOK_NOTE] if guidance == "look" else [])]
+    # The digest of the file that was measured (it ends in a newline). Another text needs another measurement.
+    assert hashlib.sha256(f"{sentence}\n".encode()).hexdigest() == (
+        "b7c00f1ed91d4a68001a652706c29ead69c740baf803ad51f3a073ec2c8966af")
+    assert len(text) <= 4000  # Hermes refuses a longer section, and the note would go with it
+    # Hermes asks again after each compaction. The answer stays: a running process keeps the store's zone.
+    ctx.engine._ensure_storage()
+    assert ctx.engine.tool_calendar().name == "Asia/Bangkok"
+    host_zone("UTC")
+    assert ctx.sections[0][1]({"session_id": "ordinary"}) == text
+    ctx.engine.on_session_start("next", boundary_reason="compression", old_session_id="ordinary", platform="cli")
+    assert ctx.sections[0][1]({"session_id": "next"}) == text
+
+
+@pytest.mark.parametrize("guidance", ["v1", "look"])
+@pytest.mark.parametrize("why", ["UTC", "older store", "lcm_recent off", "rollups off", "switch off",
+                                 "switch on, UTC"])
+def test_everywhere_else_the_section_stays_as_it_was(plugin, monkeypatch, tmp_path, host_zone, guidance, why):
+    env = {"lcm_recent off": {"LCM_DISABLED_TOOLS": "lcm_recent"}, "rollups off": {"LCM_TEMPORAL_ROLLUPS_ENABLED": "false"},
+           "switch off": {"LCM_LOCAL_DAYS": "false"}, "switch on, UTC": {"LCM_LOCAL_DAYS": "true"}}.get(why, {})
+    if why == "UTC":
+        host_zone("UTC")
+    elif why == "older store":
+        _older_store(tmp_path / "home")
+    module, ctx, text = _section(plugin, monkeypatch, guidance, **env)
+    expected = module.LCM_SYSTEM_PROMPT_NOTE + (f"\n\n{module.LCM_WHEN_TO_LOOK_NOTE}" if guidance == "look" else "")
+    assert text == expected
+    ctx.engine._ensure_storage()
+    assert ctx.sections[0][1]({"session_id": "ordinary"}) == expected
+
+
+def test_a_file_that_is_no_store_gets_no_section_as_before(plugin, tmp_path, host_zone):
+    (tmp_path / "home").mkdir(exist_ok=True)
+    (tmp_path / "home" / "lcm.db").write_bytes(b"not a database" * 100)
+    ctx = plugin[1](SectionContext())
+    with pytest.raises(sqlite3.DatabaseError):  # Hermes logs it and goes on without LCM-X
+        ctx.engine.on_session_start("ordinary", platform="cli")
+    assert ctx.sections[0][1]({"session_id": "ordinary"}) == ""
+
+
+@pytest.mark.parametrize("older", [True, False])
+def test_a_zone_that_cannot_be_read_leaves_the_section_as_it_was(plugin, monkeypatch, tmp_path, host_zone, older):
+    if older:
+        _older_store(tmp_path / "home")
+    module, ctx, text = _section(plugin, monkeypatch, "v1")
+    periods, reads = importlib.import_module(f"{module.__name__}.rollup_periods"), []
+
+    def unreadable(connection):
+        reads.append(connection)
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(periods, "stored_day_zone", unreadable)
+    assert ctx.sections[0][1]({"session_id": "ordinary"}) == text and reads
+    assert (text == module.LCM_SYSTEM_PROMPT_NOTE) is older
+
+
+def test_the_switch_for_local_days_brings_the_sentence_to_an_older_store(plugin, monkeypatch, tmp_path):
+    _older_store(tmp_path / "home")
+    module, _, text = _section(plugin, monkeypatch, "v1", LCM_LOCAL_DAYS="true", LCM_SUMMARY_TIME_ZONE="Asia/Tokyo")
+    assert text == f"{module.LCM_SYSTEM_PROMPT_NOTE}\n\n{module.LCM_ASK_THE_DAY_FIRST_NOTE}"
+
+
+@pytest.mark.parametrize("why", ["error", "zone this machine does not know"])
+def test_without_a_known_day_the_note_stays(plugin, monkeypatch, host_zone, why):
+    module, ctx, text = _section(plugin, monkeypatch, "v1")
+    assert text.endswith(module.LCM_ASK_THE_DAY_FIRST_NOTE)
+
+    def calendar():
+        if why == "error":
+            raise RuntimeError("no calendar")
+        periods = importlib.import_module(f"{module.__name__}.rollup_periods")
+        return periods.RollupCalendar(enabled=True, noted="Mars/Base")  # as rollup_periods gives it: UTC days
+
+    monkeypatch.setattr(ctx.engine, "tool_calendar", calendar)
+    assert ctx.sections[0][1]({"session_id": "ordinary"}) == module.LCM_SYSTEM_PROMPT_NOTE
+
+
+def test_a_session_lcm_leaves_alone_gets_no_day_sentence(plugin, monkeypatch, host_zone):
+    _, ctx, text = _section(plugin, monkeypatch, "v1", "stateless", LCM_STATELESS_SESSION_PATTERNS="stateless")
+    assert text == ""
+    ctx.engine.on_session_start("ordinary", platform="cli")
+    assert ctx.sections[0][1]({"session_id": "ordinary"}) != ""

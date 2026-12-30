@@ -39,7 +39,8 @@ def test_a_group_that_cannot_be_split_is_retried_without_its_preview(tmp_path, m
         calls_row = {"role": "assistant", "content": "", "tool_calls": []}
         group = [calls_row]
         for i in range(results + 1):
-            text = (f"{i:04d}" + "測試" * 293 + "word " * 470 if i < results
+            # Keep the wide model over its limit even without the automatic focus brief.
+            text = (f"{i:04d}" + "測試" * 293 + "word " * (480 if size else 470) if i < results
                     else _payload(engine, i, content="測試" * 7000)["placeholder"])
             _, assistant, result = _group(i, text)
             calls_row["tool_calls"].extend(assistant["tool_calls"])

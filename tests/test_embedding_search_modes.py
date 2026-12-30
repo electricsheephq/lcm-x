@@ -95,6 +95,14 @@ def _seed_vectors(engine, rows):
         store.close()
 
 
+def test_an_unfinished_index_of_another_provider_is_searched_as_before(semantic_engine, monkeypatch):
+    _seed_vectors(semantic_engine, [(_add_summary(semantic_engine, "semantic result", created_at=1.0), [1.0, 0.0])])
+    monkeypatch.setattr(lcm_tools, "resolve_provider", lambda _config: MockProvider())
+    monkeypatch.setattr(lcm_tools, "_recall_catchup_reason", lambda *_args: "summary semantic index catching up")
+    payload = json.loads(lcm_tools.lcm_grep({"query": "anything", "mode": "semantic"}, engine=semantic_engine))
+    assert payload["coverage"] == "full" and payload["degraded_to_fts"] is False
+
+
 def test_semantic_happy_path_orders_by_cosine_and_surfaces_confidence_coverage(
     semantic_engine,
     monkeypatch,

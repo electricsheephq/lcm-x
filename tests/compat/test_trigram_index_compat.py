@@ -8,7 +8,10 @@ from hermes_lcm.store import MessageStore
 from tests.compat.helpers import run_old
 from tests.test_recall_trigram_index import FACTS, complete, fill
 
-PINS = {"v0.34.2": "4b3751247251bf63a3a38417bd5739f2e46aee9d", "v0.34.3-rc2": "8407fa155c26b75904b79e0f5fc432dcc1142e59"}
+PINS = {
+    "v0.34.3": "cb808c27c740b1c6444316dcca2702ec13372917",
+    "v0.35.0-rc3": "54e43b8b1b9f5954de6bee78ed40714229873d5c",
+}
 OLD_WRITER = r'''
 from hermes_lcm import db_bootstrap as boot, tools
 engine = LCMEngine(config=LCMConfig(database_path=db, embeddings_enabled=False, temporal_rollups_enabled=False), hermes_home=home)

@@ -705,3 +705,55 @@ def test_a_full_disk_leaves_the_store_open_without_the_index(tmp_path, monkeypat
         fill(store, *FACTS.values())
         assert store.search("重启", allow_operators=True, stemmed=True)[0]["store_id"] == 1
         assert store._last_fts_index == "plain"
+
+
+@pytest.mark.parametrize(("filters", "expected"), [
+    ({}, {1, 2, 3}),
+    ({"conversation_id": "chat-earlier"}, {1, 2}),
+    ({"role": "user"}, {1, 3}),
+    ({"exclude_session_ids": ["now"]}, {1, 2}),
+    ({"role": "user", "conversation_id": "chat-earlier", "exclude_session_ids": ["now"]}, {1}),
+])
+def test_question_in_a_date_range_keeps_matching_messages(engine, way, filters, expected):
+    store = engine._store
+    start = 1_750_000_000
+    for session, role, offset in [("earlier", "user", 0), ("earlier", "assistant", 1), ("now", "user", 2),
+                                  ("earlier", "user", -1), ("earlier", "user", 3)]:
+        row = {"role": role, "content": f"{FACTS['zh']} {offset}", "timestamp": start + offset}
+        store.append_batch(session, [row], [20], conversation_id="chat-" + session)
+    # The host dates are in the past. The rows were all written today.
+    assert set(ids(store, "什么时候重启服务器的？", time_from=start, time_to=start + 2, **filters)) == expected
+    assert store._last_fts_index == way
+
+
+def test_recall_in_a_date_range_excludes_the_running_chat(engine):
+    start = 1_750_000_000
+    target, _ = fill(engine._store, FACTS["zh"], "昨天重启服务器。")
+    engine._store.append("now", {"role": "user", "content": "今晚重启服务器。", "timestamp": start})
+    args = {"query": "什么时候重启服务器的？", "time_from": start, "time_to": start, "exclude_current_session": True}
+    answer = json.loads(engine.handle_tool_call("lcm_recall", args))
+    assert [hit["store_id"] for hit in answer["hits"]] == [target]
+    # The standalone reader has no running session. Supply its id explicitly.
+    reader = StoreReader(engine._config.database_path, engine._hermes_home, config=engine._config)
+    text, error = reader.call("lcm_recall", {**args, "exclude_session_ids": ["now"]})
+    assert not error
+    answer = json.loads(text)
+    assert [hit["store_id"] for hit in answer.get("result", answer)["hits"]] == [target]
+
+
+def test_closing_one_store_waits_for_both_its_indexes_only(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    path = str(tmp_path / "lcm.db")
+    stem, tri, other = Mock(), Mock(), Mock()
+    for worker in (stem, tri, other):
+        worker.is_alive.side_effect = [True, False]
+    with monkeypatch.context() as patch:
+        patch.setattr(boot, "_stem_threads", {
+            (path, "messages_fts_stem"): stem, (path, "messages_fts_tri"): tri,
+            (path + ".other", "messages_fts_tri"): other,
+        })
+        assert boot.join_background_db_workers_for_paths([path], 1)
+    stem.join.assert_called_once()
+    tri.join.assert_called_once()
+    other.join.assert_not_called()

@@ -27,6 +27,7 @@ SEARCH_ARGS = {
     "lcm_grep": dict(query=QUERY, limit=100, mode="full_text", content_scope="history"),
     "lcm_recall": dict(query=QUERY, limit=25),
 }
+SHOWN_MESSAGE = re.compile(r"#(\d+) \d\d:\d\d (?!tools: )\w+: ")  # A message line of lcm_recent, by store id.
 READ_TIME = datetime(2026, 12, 5, 12, tzinfo=UTC)
 CELL_KEYS = ("store", "shape", "level", "day", "tool", "rollups")
 RECENT_PENDING = "lcm_recent PENDING the local-day setting"
@@ -172,7 +173,7 @@ def _recent_reasons(response):
 
 
 def score_raw(response, tool, rows, gold, traps, *, day_has_rows=True):
-    """Score only returned raw evidence, resolving recent's textless handles."""
+    """Score only returned raw evidence, resolving recent's textless handles and the messages it shows by store id."""
     text = []
     handles = set()
     for row in _tool_rows(response, tool):
@@ -180,6 +181,7 @@ def score_raw(response, tool, rows, gold, traps, *, day_has_rows=True):
             handles.update(row.get("uncovered", {}).get("store_ids", []))
             if row.get("store_id") is not None:
                 handles.add(row["store_id"])
+            handles.update(int(shown[1]) for shown in map(SHOWN_MESSAGE.match, row.get("messages", [])) if shown)
         elif row.get("node_id") is None:
             text.append(_text(row))
     text.extend(rows[handle]["content"] for handle in sorted(handles) if handle in rows)
@@ -527,7 +529,7 @@ def _recent_replay(cells, shape):
 
 def _check_local_day_fields(field_names):
     for name in field_names:
-        # The display zone alone leaves day boundaries at UTC. LCM_LOCAL_DAYS opts in.
+        # With local_days pinned to False (below) the display zone alone leaves day boundaries at UTC. Arm S opts in.
         if name == "summary_time_zone":
             continue
         if re.search(r"(?:^|_)(?:time_?zone|tz)(?:_|$)", name):
@@ -578,6 +580,7 @@ def _offline_report(scratch, seed):
                     summary_prefix_target_tokens=187 if fixture["store"] == "BKK" else 75,
                     l3_truncate_tokens=24,
                     large_output_externalization_enabled=False, temporal_rollups_enabled=True,
+                    local_days=False,  # Unset, a new store would count in summary_time_zone (#3280).
                     summary_time_zone=summary_settings["time_zone"],
                     summary_input_stamps=summary_settings["input_stamps"],
                     summary_coverage_line=summary_settings["coverage_line"],

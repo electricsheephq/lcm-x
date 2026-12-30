@@ -14,12 +14,12 @@ import sqlite3
 import stat
 import threading
 import time
-import unicodedata
 from contextlib import closing, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from types import SimpleNamespace
 from datetime import date, datetime, timezone
-from functools import cache, partial
+from functools import partial
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any, Dict, TYPE_CHECKING
 
@@ -80,7 +80,6 @@ from .ingest_protection import (
     sensitive_pattern_status,
     validate_embedding_privacy_dispatch,
 )
-from . import memory_tools as _memory_tools
 from . import evidence_tools as _evidence_tools
 from . import inspect_tools as _inspect_tools
 from . import expansion_evidence
@@ -89,17 +88,19 @@ from . import expand_tools as _expand_tools
 from .presets import preset_status_payload
 from . import recent as _recent
 from .retrieval_context import RetrievalContext
-from .rollup_periods import RollupCalendar
+from .rollup_periods import UTC_CALENDAR, RollupCalendar, engine_calendar
 from .summary_prefix import COVER_NOTE_PREFIX, is_cover_note
 from .retrieval_core import (
     _hit_identity,
     _lcm_recall_excerpt_expand_hint,
     _lcm_recall_recency_boost as _lcm_recall_recency_boost,  # re-export for direct imports; the prior runs it in retrieval_core
     apply_prior,
+    _LCM_RECALL_RRF_K,
     _LCM_RECALL_WORDS_ONLY_RRF_K,
     fuse_candidates,
     rows_in_window,
     window_rows_last,
+    words_then_meaning,
     swap_in_best_summary,
     collapse_duplicate_candidates,
     collapse_duplicate_hits,
@@ -114,6 +115,8 @@ from .retrieval_core import (
     hydrate_chunk_hits,
     hydrate_semantic_nodes,
     incomplete_sentence,
+    indexed_sentence,
+    keep_word_hits,
     lead_with_incomplete,
     rrf_fuse,
     run_chunk_knn,
@@ -121,15 +124,16 @@ from .retrieval_core import (
 )
 from .search_query import (
     AGE_DECAY_RATE, LIKE_TERM_LIMIT, build_recall_or_query, contains_emoji, is_identifier_shaped_query,
-    extract_quoted_phrases, normalize_search_sort, recall_content_terms,
-    requires_like_fallback, agent_grep_operands,
+    extract_search_terms, normalize_search_sort, recall_content_terms,
+    requires_like_fallback, sanitize_like_query, agent_grep_operands,
 )
 from .sidecar_ingest import sidecar_session_id
-from .head_copy import _head_copy_candidate, exclude_head_copies, known_head_copies_in_rows, known_head_copy_ids
-from .store import _normalize_observed_at, build_message_fts_spec, get_recall_message, is_own_answer
+from .head_copy import (
+    SUMMARY_TAKEN_OFF as _SUMMARY_TAKEN_OFF, _could_be_head_copy, head_copies_in_list, known_head_copies_in_rows,
+)
+from .store import _normalize_observed_at, build_message_fts_spec, is_own_answer
 from .vector_store import VectorStore, _interrupt_read_on_deadline
 from .config import effective_embedding_model, LCMConfig, embedding_provider_id, normalize_embedding_provider, profile_bound
-from .config import _recall_extra_entries, _recall_later_statements, _recall_snippet_window_hits
 
 if TYPE_CHECKING:
     from .engine import LCMEngine
@@ -158,16 +162,19 @@ def _combined_result_sort_key(result: dict[str, Any], sort: str) -> tuple:
     else:
         role_bias = 1
 
+    # First of all: copies that LCM-X's own tools answered stand behind everything they were made from.
+    own = is_own_answer(result)
     effective_directness = directness if result.get("type") == "message" else (directness * 0.8)
 
     if sort == "relevance":
-        return (rank_tier, rank_value, -effective_directness, role_bias, -sort_timestamp, type_bias)
+        return (own, rank_tier, rank_value, -effective_directness, role_bias, -sort_timestamp, type_bias)
 
     if sort == "hybrid":
         age_hours = max(0.0, (time.time() - sort_timestamp) / 3600.0)
         blended = rank_value / (1 + (age_hours * AGE_DECAY_RATE)) if rank is not None else float("inf")
         summary_override = int(result.get("_hybrid_summary_override") or 0)
         return (
+            own,
             -summary_override,
             rank_tier,
             blended,
@@ -178,8 +185,29 @@ def _combined_result_sort_key(result: dict[str, Any], sort: str) -> tuple:
         )
 
     if result.get("type") == "message":
-        return (rank_tier, -sort_timestamp, type_bias, role_bias, rank_value, 0.0, float("inf"))
-    return (rank_tier, -sort_timestamp, type_bias, 0, rank_value, 0.0, role_bias)
+        return (own, rank_tier, -sort_timestamp, type_bias, role_bias, rank_value, 0.0, float("inf"))
+    return (own, rank_tier, -sort_timestamp, type_bias, 0, rank_value, 0.0, role_bias)
+
+
+def _found_every_word(answer: str, operands: list[str]) -> bool:
+    """Whether an own answer holds the words, or other forms of them, in what it found, not only in the question it repeats."""
+    found = re.sub(r'(?:query|prompt)\\*": \\*".*?\\*"[,}]|names_searched\\*": \[.*?\\*"\]|>>>|<<<', "", answer)
+    if start := re.match(r'[^{]*\{\s*"(?:(?:query|prompt)"|\w+":\s*(?:"\{\s*(\\+)")?)', answer):
+        # The names of the answer's own fields (session_id, limit) are no find. Inside a wrapper ({"result": "{...}"}) they have
+        # a backslash; a word in quotes in the text that was found always has more of them. An answer with another start is left as it is.
+        # A question that is JSON itself ({"query": "{...}"}) is no wrapper.
+        level = re.escape(start[1] or "")
+        found = re.sub(rf'(?<!\\){level}"\w+{level}":', " ", found)
+    found += " " + re.sub(r"\\+[nrt]", " ", found)  # inside JSON a line break would become part of the next word
+    with suppress(sqlite3.Error, UnicodeError), closing(sqlite3.connect(":memory:")) as scratch:
+        for table, rule in (("typed", "unicode61"), ("forms", "porter unicode61")):
+            scratch.execute(f"CREATE VIRTUAL TABLE {table} USING fts5(content, tokenize='{rule}')")
+            scratch.execute(f"INSERT INTO {table} VALUES (?)", (found,))
+        return all(any(
+            scratch.execute(f"SELECT 1 FROM {table} WHERE {table} MATCH ?", (word,)).fetchone()
+            for table in (("typed",) if word[-1] in '"*' else ("typed", "forms"))) for word in operands)
+    return False
+
 
 def _require_engine(kwargs: Dict[str, Any]) -> "LCMEngine | None":
     engine = kwargs.get("engine")
@@ -266,6 +294,7 @@ def _get_externalized_payload(
     ref: str,
     *,
     allowed_session_ids: set[str] | None = None,
+    report_damage: bool = False,
     require_profile_containment: bool = False,
 ) -> dict[str, Any] | None:
     # The reader reads any session's payload only when the caller gives no session filter (an explicit
@@ -284,6 +313,10 @@ def _get_externalized_payload(
             return None
     payload = load_externalized_payload(ref, config=engine._config, hermes_home=engine._hermes_home)
     if payload is None:
+        if report_damage and ref and Path(ref).name == ref:
+            folder = get_large_output_storage_dir(engine._config, hermes_home=engine._hermes_home, create=False)
+            if (folder / ref).exists():
+                return {"error": "The saved file is damaged or unreadable."}
         return None
     payload.pop("structured", None)
     payload_session_id = payload.get("session_id") or ""
@@ -388,9 +421,9 @@ def _parse_optional_timestamp(value: Any, name: str) -> tuple[float | None, str 
 
 
 def _parse_search_time_bounds(
-    args: Dict[str, Any], config: Any,
+    args: Dict[str, Any], engine: Any,
 ) -> tuple[float | None, float | None, str | None, str | None]:
-    calendar = RollupCalendar.from_config(config)
+    calendar = engine_calendar(engine)
     zone = None
     bounds = []
     for name in ("time_from", "time_to"):
@@ -509,7 +542,9 @@ def _retrieval_candidate_session_ids(
     # already carry another operation's connection-global progress handler.
     connection: sqlite3.Connection | None = None
     try:
-        db_path = Path(engine._store.db_path).resolve()
+        from .retrieval_core import _store_resolved_db_path
+
+        db_path = _store_resolved_db_path(engine._store)
         connection = sqlite3.connect(
             f"{db_path.as_uri()}?mode=ro",
             uri=True,
@@ -561,8 +596,6 @@ def _parse_strict_int(value: Any, name: str) -> tuple[int | None, str | None]:
 
 _LCM_GREP_VALID_SCOPES = frozenset({"current", "all", "session"})
 _LCM_GREP_VALID_CONTENT_SCOPES = frozenset({"history", "externalized", "both"})
-_LCM_MEMORY_LOOKUP_LIMITS = (20, 50)
-_LCM_MEMORY_LIST_LIMITS = (50, 200)
 _LCM_GREP_HARD_LIMIT_CAP = 200
 READER_PAYLOAD_FILE_CAP = 128
 READER_PAYLOAD_BYTE_CAP = 8 * 1024 * 1024
@@ -580,6 +613,8 @@ _LCM_RECENT_HARD_LIMIT_CAP = 200
 _LCM_RECENT_FRONTIER_WORK_LIMIT = 4096
 _LCM_GREP_HYBRID_CANDIDATE_CAP = 500
 _LCM_GREP_SEMANTIC_SNIPPET_CHARS = 300
+_LCM_GREP_ANY_TERM_S = 2.0  # the most that the try with any of the words may add when a page is there already
+_LCM_GREP_WORD_FORMS_S = 1.0  # the most that the search for other forms of the words may add
 _LCM_GREP_RRF_K = 60
 # -- lcm_recall (cross-conversation forever-memory recall) --
 _LCM_RECALL_DEFAULT_LIMIT = 8
@@ -587,9 +622,6 @@ _LCM_RECALL_LIMIT_CAP = 25
 _LCM_RECALL_DEFAULT_SCOPE_BIAS = 0.5
 _LCM_RECALL_SNIPPET_CHARS = 300
 _LCM_RECALL_RESPONSE_CHAR_CAP = 64_000
-_LCM_QUERY_STATE_DEFAULT_LIMIT = 25
-_LCM_QUERY_STATE_LIMIT_CAP = 50
-_LCM_QUERY_STATE_RESPONSE_CHAR_CAP = 64_000
 _LCM_COMPUTE_RESPONSE_CHAR_CAP = 64_000
 _LCM_RECALL_VALID_INCLUDE = frozenset({"all", "summaries", "verbatim"})
 # A slow first FTS arm must not consume the whole shared recall deadline when a
@@ -597,7 +629,6 @@ _LCM_RECALL_VALID_INCLUDE = frozenset({"all", "summaries", "verbatim"})
 # budget; hybrid recall reserves the remainder for provider resolution, vector
 # arms, hydration, fusion, and optional reranking.
 _LCM_RECALL_FTS_MAX_BUDGET_FRACTION = 0.25
-_LCM_RECALL_EXACT_RERUN_TIME_SHARE = 0.5
 # Disclosure for a capped FTS expiry. Removed again when the arm is re-run (#265).
 _LCM_RECALL_FTS_CAPPED_REASON = "full-text arm capped to preserve semantic recall budget"
 # The vector-corpus preflight guards the budget split above, so its own scan
@@ -635,16 +666,6 @@ _LCM_INSPECT_REF_SCAN_MESSAGE_LIMIT = 10_000
 _LCM_INSPECT_PAYLOAD_METADATA_READ_BYTES = 16_384
 _LCM_INSPECT_MAX_RESPONSE_CHARS = 20_000
 _OPERATOR_TEXT_FIELD_MAX_CHARS = 1_000
-
-
-def lcm_memory(args: Dict[str, Any], **kwargs) -> str:
-    """Read a cited entity card or assertion subject registry."""
-    return _memory_tools.lcm_memory(args, **kwargs)
-
-
-def lcm_query_state(args: Dict[str, Any], **kwargs) -> str:
-    """Return bounded typed assertion state with exact source provenance."""
-    return _evidence_tools.lcm_query_state(args, **kwargs)
 
 
 def lcm_compute(args: Dict[str, Any], **kwargs) -> str:
@@ -821,6 +842,7 @@ def _expand_message_sources(
     content_offset: int = 0,
     hydrate_externalized_content: bool = False,
     session_id: str | None = None,
+    show_tool_calls: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     from .tokens import count_tokens
 
@@ -845,7 +867,7 @@ def _expand_message_sources(
     copies = known_head_copies_in_rows(getattr(engine._store, "connection", None), stored_by_id.values())
 
     messages: list[dict[str, Any]] = []
-    budget_used = 0
+    budget_used = calls_used = 0
     next_source_offset: int | None = source_offset
     next_content_offset = content_offset
     has_more = source_offset < total_sources
@@ -887,6 +909,12 @@ def _expand_message_sources(
             sliced = _full_content_slice(content, effective_content_offset)
         else:
             sliced = _slice_content_for_response(content, remaining_tokens, effective_content_offset)
+        # Without the tool calls this text would have fitted: it starts the next page.
+        if calls_used and sliced["has_more"] and count_tokens(content) <= remaining_tokens + calls_used:
+            next_source_offset = source_index
+            next_content_offset = 0
+            has_more = True
+            break
         expanded = {
             "store_id": stored["store_id"],
             "source_index": source_index,
@@ -940,6 +968,11 @@ def _expand_message_sources(
                         externalized.pop("structured", None)
                         expanded["externalized"] = externalized
                         break
+        if show_tool_calls:
+            calls, call_tokens = _expand_tools._shown_tool_calls(stored)
+            expanded.update(calls)
+            calls_used += call_tokens
+            budget_used += call_tokens
         messages.append(expanded)
         budget_used += count_tokens(sliced["content"])
         if sliced["has_more"]:
@@ -1063,16 +1096,17 @@ def _parse_load_session_roles(value: Any) -> tuple[list[str], str | None]:
     return roles, None
 
 
-def _slice_loaded_content(content: Any, max_content_chars: int) -> dict[str, Any]:
+def _slice_loaded_content(content: Any, max_content_chars: int, words_start: int | None = None) -> dict[str, Any]:
     text = content or ""
-    sliced = text[:max_content_chars]
-    has_more = len(sliced) < len(text)
+    start = words_start or 0
+    sliced = text[start:start + max_content_chars]
+    has_more = start + len(sliced) < len(text)
     return {
-        "content": sliced,
+        "content": sliced if words_start is None else _SUMMARY_TAKEN_OFF + sliced,
         "content_chars": len(text),
         "content_returned_chars": len(sliced),
         "content_truncated": has_more,
-        "next_content_offset": len(sliced) if has_more else 0,
+        "next_content_offset": start + len(sliced) if has_more else 0,
     }
 
 
@@ -1082,9 +1116,10 @@ def _serialize_loaded_message(
     max_content_chars: int,
     *,
     include_exact_ref: bool = False,
+    words_start: int | None = None,
 ) -> dict[str, Any]:
     stored_session_id = row.get("session_id", "")
-    content_slice = _slice_loaded_content(row.get("content", "") or "", max_content_chars)
+    content_slice = _slice_loaded_content(row.get("content", "") or "", max_content_chars, words_start)
     item: dict[str, Any] = {
         "store_id": row.get("store_id"),
         "session_id": stored_session_id,
@@ -1098,6 +1133,8 @@ def _serialize_loaded_message(
         "next_content_offset": content_slice["next_content_offset"],
         "from_current_session": bool(engine.current_session_id) and stored_session_id == engine.current_session_id,
     }
+    if words_start is not None:
+        item["content_offset"] = words_start
     if row.get("tool_call_id"):
         item["tool_call_id"] = row.get("tool_call_id")
     if row.get("tool_calls"):
@@ -1106,7 +1143,8 @@ def _serialize_loaded_message(
         item["tool_name"] = row.get("tool_name")
     store_id = row.get("store_id")
     if include_exact_ref and isinstance(store_id, int) and content_slice["content_returned_chars"] > 0:
-        item["exact_ref"] = f"lcm:{store_id}:0-{content_slice['content_returned_chars']}"
+        start = words_start or 0
+        item["exact_ref"] = f"lcm:{store_id}:{start}-{start + content_slice['content_returned_chars']}"
     return item
 
 
@@ -1167,7 +1205,7 @@ def lcm_load_session(args: Dict[str, Any], **kwargs) -> str:
         if error:
             return json.dumps({"error": error})
         with store._read_snapshot():
-            row = get_recall_message(store, anchor) if anchor is not None else None
+            row = store.get(anchor) if anchor is not None else None
             if not row or row.get("session_id") != session_id:
                 return json.dumps({"error": "anchor_store_id must identify a message in session_id"})
             window = {}
@@ -1180,18 +1218,13 @@ def lcm_load_session(args: Dict[str, Any], **kwargs) -> str:
                 session_id, roles=roles or None, time_from=time_from, time_to=time_to,
             )
 
-            @cache
-            def copy_ids(sid):
-                return known_head_copy_ids(store.connection, sid)
-
-            copies = copy_ids(session_id)
+            copies, starts = head_copies_in_list(store.connection, where, where_args)
             copy_filter = {"_copy_ids": copies} if copies else {}
-            exclude_head_copies(where, where_args, copies)
-            total_messages = store._count_session_rows(where, where_args)
+            total_messages = store._count_session_rows(where, where_args) - len(copies)
             rows = store.load_session_window(
-                session_id, anchor_store_id=anchor, window_cap=40, _snapshot_copy_ids=copy_ids, **window)
-            window_end = rows[-1]["store_id"]
-            if roles or time_from is not None or time_to is not None:
+                session_id, anchor_store_id=anchor, window_cap=40, _snapshot_copy_ids=lambda _: copies, **window)
+            window_end = rows[-1]["store_id"] if rows else anchor
+            if rows and (roles or time_from is not None or time_to is not None):
                 rows = [r for r in store.load_session_page(
                     session_id, after_store_id=rows[0]["store_id"] - 1, limit=len(rows),
                     roles=roles or None, time_from=time_from, time_to=time_to, **copy_filter)
@@ -1206,7 +1239,7 @@ def lcm_load_session(args: Dict[str, Any], **kwargs) -> str:
             if not has_more:
                 next_cursor = None
     else:
-        total_messages, rows = store.load_recall_session_page(
+        total_messages, rows, starts = store.load_recall_session_page(
             session_id, after_store_id=after_store_id, limit=limit + 1,
             roles=roles or None, time_from=time_from, time_to=time_to)
         page_rows = rows[:limit]
@@ -1226,6 +1259,7 @@ def lcm_load_session(args: Dict[str, Any], **kwargs) -> str:
                 row,
                 max_content_chars,
                 include_exact_ref=include_exact_ref,
+                words_start=starts.get(row["store_id"]),
             )
             for row in page_rows
         ],
@@ -1539,7 +1573,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
     role, role_error = _parse_grep_role(args.get("role"))
     if role_error:
         return json.dumps({"error": role_error})
-    time_from, time_to, time_zone, time_error = _parse_search_time_bounds(args, getattr(engine, "_config", None))
+    time_from, time_to, time_zone, time_error = _parse_search_time_bounds(args, engine)
     if time_error:
         return json.dumps({"error": time_error})
     summary_filter_active = role is not None or conversation_id is not None
@@ -1618,6 +1652,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
     message_search_error: str | None = None
     summary_search_error: str | None = None
     term_notes: dict = {}
+    plain_index = False
 
     if content_scope in {"history", "both"}:
         try:
@@ -1653,6 +1688,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                     **({"_include_like_excerpt": True} if args.get("mode") == "recall" else {}),
                     **({"agent_operators": True} if args.get("_agent_operators") else {}),
                 )
+                plain_index = plain_index or getattr(engine._store, "_last_fts_index", "plain") != "stem"
                 if args.get("mode") != "recall":
                     msg_hits = collapse_duplicate_hits(msg_hits)
                 for hit in msg_hits:
@@ -1665,11 +1701,16 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                             has_current_session=has_current_session,
                         )
                     )
+                    if role is None and is_own_answer(hit):
+                        results[-1]["tool_name"] = hit["tool_name"]
+                        if args.get("_payload_any_term_stash"):
+                            results[-1]["_own_text"] = hit.get("content") or ""
                     if args.get("mode") == "recall":
                         if "_like_excerpt" in hit:
                             results[-1]["_like_excerpt"] = hit["_like_excerpt"]
                         results[-1]["_filled_snippet"] = _lcm_recall_filled_snippet(
                             results[-1]["snippet"], hit.get("content"))
+                        results[-1]["_summary_in_front"] = _could_be_head_copy(hit.get("role"), hit.get("content"))
         except Exception as exc:
             # Grep degrades to whatever the other stages produce, but the
             # failure must reach the PAYLOAD, not just the log: lcm_recall's
@@ -1687,7 +1728,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
     # sessions via lcm_expand(store_id=...).
     if (
         content_scope in {"history", "both"}
-        and session_scope == "current"
+        and session_scope == "current" and not args.get("_messages_only")
         and not summary_filter_active
         and search_session_id not in excluded_session_ids
     ):
@@ -1712,9 +1753,10 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
             summary_search_error = damaged_store_answer(engine, exc) or str(exc) or type(exc).__name__
             logger.warning("Node search failed: %s", exc)
 
-    if reader_default_payloads and len(results) >= limit:
+    history_hits = sum(not is_own_answer(result) for result in results)
+    if reader_default_payloads and history_hits >= limit:
         searches_externalized = False
-    payload_slots = max(0, limit - len(results)) if reader_default_payloads else limit
+    payload_slots = max(0, limit - history_hits) if reader_default_payloads else limit
     partial_reasons: list[str] = []
     payload_bytes = 0
     payloads_searched = 0
@@ -1999,6 +2041,10 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
             if wide_payloads:
                 item.update(session_id=payload.get("session_id"), from_current_session=(
                     not reader_mode and payload.get("session_id") == current_session_id))
+                if is_own_answer({"tool_name": payload.get("tool_name")}):
+                    item["tool_name"] = payload["tool_name"]
+                    if args.get("_payload_any_term_stash") and tier != 2:
+                        item["_found"] = _found_every_word(content, match_operands)
             if stash_any_term and tier == 2:
                 any_term_matches.append(item)  # only the any-term retry shows it, after history
                 continue
@@ -2021,7 +2067,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
         if any_term_matches:
             stash_sort = normalize_search_sort(args.get("_payload_any_term_sort", sort))
             any_term_matches.sort(
-                key=lambda result: (-result["_terms"], _combined_result_sort_key(result, stash_sort))
+                key=lambda result: (is_own_answer(result), -result["_terms"], _combined_result_sort_key(result, stash_sort))
             )
         for item in any_term_matches[:payload_slots]:
             for key in ("_sort_ts", "_sort_rank", "_sort_directness", "_match_tier", "_terms"):
@@ -2045,7 +2091,8 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
 
     if sort == "hybrid":
         max_message_directness = max(
-            (float(result.get("_sort_directness") or 0.0) for result in results if result.get("type") == "message"),
+            (float(result.get("_sort_directness") or 0.0) for result in results
+             if result.get("type") == "message" and not is_own_answer(result)),
             default=0.0,
         )
         for result in results:
@@ -2053,7 +2100,13 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                 result["_hybrid_summary_override"] = 1 if float(result.get("_sort_directness") or 0.0) >= (max_message_directness + 8.0) else 0
 
     results.sort(key=lambda result: _combined_result_sort_key(result, sort))
+    own_texts = [(result, result.pop("_own_text")) for result in results[:limit] if "_own_text" in result]
+    for result, text in own_texts:  # only the first one that found every word can keep a place
+        if _found_every_word(text, agent_grep_operands(query)[2]):
+            result["_found"] = True
+            break
     for result in results:
+        result.pop("_own_text", None)
         result.pop("_sort_ts", None)
         result.pop("_sort_rank", None)
         result.pop("_sort_directness", None)
@@ -2075,6 +2128,8 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
     }
     if args.get("_stemmed") and content_scope in {"history", "both"}:
         response["fts_index"] = getattr(engine._store, "_last_fts_index", "plain")
+    if args.get("_messages_only") and plain_index:
+        response["_plain_index"] = True  # the search for other forms fell back; its answer never leaves lcm_grep
     if role is not None:
         response["role"] = role
     if time_from is not None:
@@ -2101,7 +2156,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
         response["externalized_refs"] = externalized_refs
     if externalized_scan is not None:
         response["externalized_scan"] = externalized_scan
-    if reader_default_payloads and len(results) >= limit and externalized_scan is None:
+    if reader_default_payloads and history_hits >= limit and externalized_scan is None:
         response["externalized_skipped"] = "history_filled_limit"
     if partial_reasons:
         response["partial"] = {"payloads_searched": payloads_searched,
@@ -2119,6 +2174,11 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
         )
     if stashed_any_term:
         response["_payload_any_term"] = stashed_any_term  # private: the dispatch pops it (#2586)
+    if args.get("_payload_any_term_stash"):
+        # Private, too: the matches behind the page; None when a search may have been cut before its last message. Every
+        # search returns its own answers last, and a hit can stand for several rows.
+        rows = sum(1 + len(result.get("duplicate_store_ids") or ()) for result in results if not is_own_answer(result))
+        response["_behind"] = results[limit:] if rows < source_limit else None
     return json.dumps(response)
 
 
@@ -2139,6 +2199,21 @@ class _WorkerCapacityError(RuntimeError):
     """Raised when no bounded worker slot is available."""
 
 
+_deadline_worker_owner: ContextVar[Any] = ContextVar("lcm_deadline_worker_owner", default=None)
+_deadline_worker_cancel: ContextVar[Any] = ContextVar("lcm_deadline_worker_cancel", default=None)
+
+
+@contextmanager
+def _deadline_worker_context(*, engine: Any = None, on_unload=None):
+    owner_tok = _deadline_worker_owner.set(engine)
+    cancel_tok = _deadline_worker_cancel.set(on_unload)
+    try:
+        yield
+    finally:
+        _deadline_worker_cancel.reset(cancel_tok)
+        _deadline_worker_owner.reset(owner_tok)
+
+
 def _run_within_deadline(
     fn,
     *,
@@ -2152,28 +2227,76 @@ def _run_within_deadline(
     deadline. On timeout the worker is abandoned but keeps its slot until it
     finishes, so stuck workers cannot accumulate without bound.
     """
+    from .engine_registry import EngineUnloadGroup
+
     remaining_s = float(remaining_s)
     if remaining_s <= 0:
         raise TimeoutError("semantic latency budget exhausted")
+    owner_engine = _deadline_worker_owner.get()
+    owner = EngineUnloadGroup.current(owner_engine)
+    on_unload = _deadline_worker_cancel.get()
     slots = _lcm_semantic_worker_slots if worker_slots is None else worker_slots
     if not slots.acquire(blocking=False):
         raise _WorkerCapacityError(f"{name} worker capacity is exhausted")
+    lease_acquire = getattr(owner_engine, "_acquire_storage_lease_ref", None)
+    lease_release = getattr(owner_engine, "_release_storage_lease_ref", None)
+    held_engine_lease = False
+    if callable(lease_acquire) and callable(lease_release):
+        try:
+            held_engine_lease = bool(lease_acquire(timeout=remaining_s))
+        except Exception:
+            slots.release()
+            raise
+        if not held_engine_lease and not getattr(owner_engine, "_stable_use_closed", False):
+            slots.release()
+            raise TimeoutError(f"{name} timed out waiting for storage lease")
     outcome: list[tuple[bool, Any]] = []
+    worker_holder: list[threading.Thread] = []
 
     def invoke() -> None:
+        tc = getattr(owner_engine, "_thread_context", None) if held_engine_lease else None
+        prev_depth = getattr(tc, "storage_lease_depth", 0) if tc is not None else 0
+        if tc is not None:
+            tc.storage_lease_depth = prev_depth + 1
         try:
             outcome.append((True, fn()))
         except BaseException as exc:  # noqa: BLE001 - forwarded to caller
             outcome.append((False, exc))
         finally:
+            if tc is not None:
+                tc.storage_lease_depth = prev_depth
+            if held_engine_lease:
+                try:
+                    lease_release()
+                except Exception:
+                    pass
+            if owner is not None and worker_holder:
+                owner.finish_worker(worker_holder[0])
             slots.release()
 
     worker = threading.Thread(target=profile_bound(invoke), name=name, daemon=True)
+    worker_holder.append(worker)
+    started_worker = False
     try:
-        worker.start()
-    except BaseException:
-        slots.release()
-        raise
+        if owner is not None:
+            started = (
+                owner.start_worker(worker)
+                if on_unload is None
+                else owner.start_worker(worker, cancel=on_unload)
+            )
+            if not started:
+                raise _WorkerCapacityError(f"{name} skipped because LCM is unloading")
+        else:
+            worker.start()
+        started_worker = True
+    finally:
+        if not started_worker:
+            if held_engine_lease:
+                try:
+                    lease_release()
+                except Exception:
+                    pass
+            slots.release()
     worker.join(remaining_s)
     if worker.is_alive():
         raise TimeoutError(f"{name} exceeded the semantic latency budget")
@@ -2197,6 +2320,19 @@ def _lcm_grep_full_text_with_deadline(
             str(args.get("mode") or "semantic").lower(), "full_text"
         )
 
+    cancel_event = threading.Event()
+    conns_lock = threading.Lock()
+    active_conns: list[sqlite3.Connection] = []
+
+    def cancel_full_text() -> None:
+        cancel_event.set()
+        with conns_lock:
+            for conn in active_conns:
+                try:
+                    conn.interrupt()
+                except sqlite3.ProgrammingError:
+                    pass
+
     def invoke() -> dict[str, Any]:
         message_conn: sqlite3.Connection | None = None
         dag_conn: sqlite3.Connection | None = None
@@ -2205,6 +2341,8 @@ def _lcm_grep_full_text_with_deadline(
         watchdog: threading.Thread | None = None
 
         def require_remaining(stage: str) -> float:
+            if cancel_event.is_set():
+                raise TimeoutError(f"lcm full-text cancelled during unload before {stage}")
             stage_remaining = deadline - time.monotonic()
             if stage_remaining <= 0:
                 raise TimeoutError(f"lcm full-text deadline exhausted before {stage}")
@@ -2227,8 +2365,10 @@ def _lcm_grep_full_text_with_deadline(
                 stop.wait(0.01)
 
         try:
+            from .retrieval_core import _store_resolved_db_path
+
             require_remaining("database path resolution")
-            db_path = Path(engine._store.db_path).resolve()
+            db_path = _store_resolved_db_path(engine._store).resolve()
             require_remaining("database path resolution")
             uri = f"{db_path.as_uri()}?mode=ro"
             require_remaining("database URI construction")
@@ -2237,6 +2377,8 @@ def _lcm_grep_full_text_with_deadline(
                 uri=True,
                 timeout=max(0.001, require_remaining("message connection")),
             )
+            with conns_lock:
+                active_conns.append(message_conn)
             require_remaining("message connection")
             require_remaining("DAG connection")
             dag_conn = sqlite3.connect(
@@ -2244,6 +2386,8 @@ def _lcm_grep_full_text_with_deadline(
                 uri=True,
                 timeout=max(0.001, require_remaining("DAG connection")),
             )
+            with conns_lock:
+                active_conns.append(dag_conn)
             require_remaining("DAG connection")
             for conn in (message_conn, dag_conn):
                 require_remaining("connection setup")
@@ -2275,6 +2419,8 @@ def _lcm_grep_full_text_with_deadline(
             return payload
         finally:
             stop.set()
+            with conns_lock:
+                active_conns.clear()
             with close_lock:
                 if message_conn is not None:
                     message_conn.close()
@@ -2284,12 +2430,13 @@ def _lcm_grep_full_text_with_deadline(
                 watchdog.join()
 
     try:
-        return _run_within_deadline(
-            invoke,
-            remaining_s=remaining,
-            name="lcm-full-text",
-            worker_slots=_lcm_full_text_worker_slots,
-        )
+        with _deadline_worker_context(engine=engine, on_unload=cancel_full_text):
+            return _run_within_deadline(
+                invoke,
+                remaining_s=remaining,
+                name="lcm-full-text",
+                worker_slots=_lcm_full_text_worker_slots,
+            )
     except (_WorkerCapacityError, TimeoutError) as exc:
         payload = _lcm_grep_deadline_error(
             str(args.get("mode") or "semantic").lower(), "full_text"
@@ -2334,7 +2481,9 @@ def _lcm_embedding_profile_revision(
 def _lcm_active_embedding_revision(
     engine: "LCMEngine", provider: Any, *, task: str
 ) -> str:
-    db_path = Path(engine._store.db_path).resolve()
+    from .retrieval_core import _store_resolved_db_path
+
+    db_path = _store_resolved_db_path(engine._store)
     conn = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)
     try:
         revision = _lcm_embedding_profile_revision(
@@ -2404,9 +2553,10 @@ def _lcm_grep_embed_query(
             return interactive(outbound_query, timeout=max(0.001, remaining_s))
         return provider.embed_query(outbound_query)
 
-    vector = _run_within_deadline(
-        invoke, remaining_s=remaining_s, name="lcm-query-embed"
-    )
+    with _deadline_worker_context(engine=engine):
+        vector = _run_within_deadline(
+            invoke, remaining_s=remaining_s, name="lcm-query-embed",
+        )
     return [float(value) for value in vector]
 
 
@@ -2435,7 +2585,12 @@ def _lcm_grep_resolve_provider(
             and not probe_provider_availability(config).get("available")):
         raise RuntimeError("local semantic recall unavailable; using full-text recall")
     if state is None and embedding_provider_id(normalize_embedding_provider(config.embedding_provider)) == "fastembed":
-        start_local_model_prepare(engine._store.db_path, config)
+        is_unloaded = getattr(engine, "_is_unloaded_or_closing", None)
+        if callable(is_unloaded) and is_unloaded():
+            raise RuntimeError("local semantic recall unavailable after unload; using full-text recall")
+        from .retrieval_core import _store_resolved_db_path
+
+        start_local_model_prepare(_store_resolved_db_path(engine._store), config)
         raise RuntimeError("local semantic recall preparing; using full-text recall")
     if state is not None and state[0] in {"preparing", "unavailable"}:
         raise RuntimeError(f"local semantic recall {state[0]}; using full-text recall")
@@ -2594,7 +2749,7 @@ def _lcm_grep_semantic(
     role, role_error = _parse_grep_role(args.get("role"))
     if role_error:
         return {"error": role_error}
-    time_from, time_to, _, time_error = _parse_search_time_bounds(args, getattr(engine, "_config", None))
+    time_from, time_to, _, time_error = _parse_search_time_bounds(args, engine)
     if time_error:
         return {"error": time_error}
 
@@ -2699,11 +2854,12 @@ def _lcm_grep_semantic(
         return response
 
     try:
-        provider = _run_within_deadline(
-            lambda: _lcm_grep_resolve_provider(engine, deadline=deadline),
-            remaining_s=deadline - time.monotonic(),
-            name="lcm-provider-resolution",
-        )
+        with _deadline_worker_context(engine=engine):
+            provider = _run_within_deadline(
+                lambda: _lcm_grep_resolve_provider(engine, deadline=deadline),
+                remaining_s=deadline - time.monotonic(),
+                name="lcm-provider-resolution",
+            )
     except _WorkerCapacityError as exc:
         return degraded(f"semantic capacity exhausted: {exc}", cut=True)
     except TimeoutError:
@@ -2755,12 +2911,16 @@ def _lcm_grep_semantic(
             vector_store_cls=_engine_vector_store_cls(engine),
         )
 
+    # Like lcm_recall: while the local index is built, the scan covers every vector there is, not every summary.
+    behind = (_recall_catchup_reason(engine, provider, "summary")
+              if embedding_provider_id(provider.provider_id) == "fastembed" else None)
     try:
-        knn_results = _run_within_deadline(
-            _run_knn,
-            remaining_s=deadline - time.monotonic(),
-            name="lcm-knn",
-        )
+        with _deadline_worker_context(engine=engine):
+            knn_results = _run_within_deadline(
+                _run_knn,
+                remaining_s=deadline - time.monotonic(),
+                name="lcm-knn",
+            )
         coverage = knn_results.coverage
         ranked_rows = list(knn_results)
         # The bounded window counts its corpus; a scan stopped by the deadline does not.
@@ -2789,22 +2949,25 @@ def _lcm_grep_semantic(
                 f"summaries in {scope} have no vectors yet (run /lcm embed backfill --apply); "
                 "these are full-text matches"
             )
+    if behind:
+        return degraded(behind)
     if coverage == "none":
         return degraded("semantic vectors are unavailable (coverage=none)")
     if not ranked_rows:
         return degraded("semantic retrieval returned no vector candidates", cut=scan_cut)
 
     try:
-        hydrated_nodes = _run_within_deadline(
-            lambda: hydrate_semantic_nodes(
-                engine,
-                ranked_rows=ranked_rows,
-                knn_limit=knn_limit,
-                deadline=deadline,
-            ),
-            remaining_s=deadline - time.monotonic(),
-            name="lcm-result-hydration",
-        )
+        with _deadline_worker_context(engine=engine):
+            hydrated_nodes = _run_within_deadline(
+                lambda: hydrate_semantic_nodes(
+                    engine,
+                    ranked_rows=ranked_rows,
+                    knn_limit=knn_limit,
+                    deadline=deadline,
+                ),
+                remaining_s=deadline - time.monotonic(),
+                name="lcm-result-hydration",
+            )
     except _WorkerCapacityError as exc:
         return degraded(f"semantic capacity exhausted: {exc}", cut=True)
     except TimeoutError:
@@ -2966,6 +3129,7 @@ def _lcm_grep_hybrid(
         [fts.get("results", []), semantic.get("results", [])],
         k=_LCM_GREP_RRF_K,
     )
+    ordered.sort(key=lambda entry: is_own_answer(entry["hit"]))
     semantic_by_identity = {
         _hit_identity(hit): hit for hit in semantic.get("results", [])
     }
@@ -3030,19 +3194,78 @@ def _lcm_grep_timed_answer(payload: dict[str, Any]) -> str:
     return json.dumps(lead_with_incomplete(payload, incomplete_sentence(finished, cut)))
 
 
+def _asks_in_plain_words(query: str) -> bool:
+    """Whether a query that found nothing may also match other forms of its words ("invoices" and "invoice").
+
+    Not with a quoted phrase or a ``term*`` prefix, and not one token that is no plain word: a file name, ``ERR_4471``, ``iOS``.
+    """
+    query = query.strip()
+    return not {'"', "*"}.intersection(query) and (len(query.split()) > 1 or (query.isalpha() and query[1:] == query[1:].lower()))
+
+
+def _model_reads_all_hits(engine: "LCMEngine", hits: list[dict[str, Any]], live_messages: list[dict[str, Any]] | None) -> bool:
+    """Whether all matches are messages the model still reads, such as the question it searches for, and own answers."""
+    if not live_messages or not hits:
+        return False
+    try:
+        rows = {hit.get("store_id"): engine._store.get(hit["store_id"]) if hit.get("store_id") else None
+                for hit in hits if not is_own_answer(hit)}
+        return bool(rows) and None not in rows.values() and rows.keys() == rows_in_window(
+            rows, set(_recent._recent_conversation_scope_session_ids(engine)), live_messages)
+    except sqlite3.Error as exc:
+        logger.debug("LCM grep could not compare its hits with the chat: %s", exc)
+        return False
+
+
+def _grep_hit_key(hit: dict[str, Any]) -> tuple:
+    return tuple(hit.get(key) for key in ("type", "store_id", "node_id", "ref"))
+
+
+def _add_word_forms(payload: dict[str, Any], forms: dict[str, Any], kept: list[dict[str, Any]]) -> bool:
+    """Put hits on other forms of the words between the hits as typed, so that the best of those keep their place on the page.
+
+    Own answers stand behind both; the one in ``kept`` does not leave the page for them.
+    """
+    if forms.get("fts_index") != "stem" or "message_search_error" in forms or "results" not in payload:
+        return False
+    typed = {_grep_hit_key(hit) for hit in payload["results"]}
+    merged: dict[tuple, dict[str, Any]] = {}
+    for pair in zip_longest(payload["results"], forms.get("results") or []):
+        for hit in filter(None, pair):
+            merged.setdefault(_grep_hit_key(hit), hit)
+    own = {key for key, hit in merged.items() if is_own_answer(hit)}
+    page = sorted(merged, key=own.__contains__)[:payload["limit"]]
+    if kept and (key := _grep_hit_key(kept[0])) in merged and key not in page and len(page) > 1:
+        page[-1] = key
+    if (typed | own).issuperset(page):
+        return False
+    payload["results"] = [merged[key] for key in page]
+    payload["total_results"] = max(payload["total_results"], forms["total_results"], len(merged))
+    payload["fts_index"] = "stem"
+    return True
+
+
 def _lcm_grep_add_saved_outputs(payload: dict[str, Any], args: dict[str, Any], **kwargs) -> dict[str, Any]:
     """#3661: a Hermes search over other chats that names no ``content_scope`` also looks into saved tool outputs,
     unless a message of another chat holds all the words. The current chat does not count, because it holds the
     question itself, nor does an earlier answer of these tools, because it repeats the question. ``payload`` comes
     back unchanged when a message was found or there was nothing to search."""
     engine = _require_engine(kwargs)
+    query = _coerce_query_arg(args.get("query"))
+    # Chinese, Japanese, Korean and emoji: this search also finds messages that hold only one of its terms.
+    any_term = requires_like_fallback(query) and not re.search(r"\b(?:OR|NOT)\b", re.sub(r'"[^"]*"', " ", query))
+    needed = [term.casefold() for term in extract_search_terms(sanitize_like_query(query))] if any_term else []
 
     def is_evidence(hit: dict[str, Any]) -> bool:
         if hit.get("type") != "message" or hit.get("from_current_session"):
             return False
-        if hit.get("role") != "tool":
+        if hit.get("role") != "tool" and not needed:
             return True
-        return not is_own_answer(engine._store.get(hit.get("store_id")) or {})
+        row = engine._store.get(hit.get("store_id")) or {}
+        text = str(row.get("content") or "").casefold()
+        if any(word not in text for word in needed):
+            return False
+        return not is_own_answer({"tool_name": row.get("tool_name")})  # an opened saved output ends no search either
 
     messages = payload.get("results")
     if "error" in payload or payload.get("message_search_error") or not isinstance(messages, list):
@@ -3060,10 +3283,10 @@ def _lcm_grep_add_saved_outputs(payload: dict[str, Any], args: dict[str, Any], *
     files, limit = found.get("results") or [], payload["limit"]
     # The files hold every word and the messages do not, so they come first, but take at most three places from them.
     files = files[:max(limit - len(messages), min(3, limit))]
-    if files and not messages:  # nothing here comes from the any-term retry
+    payload["results"] = files + messages[:limit - len(files)]
+    if files and payload["results"] == files:  # nothing here comes from the any-term retry
         payload.pop("retried", None)
         payload["sort"] = found["sort"]
-    payload["results"] = files + messages[:limit - len(files)]
     payload["total_results"] += found.get("total_results", 0)
     payload["content_scope"] = "both"
     payload.update({key: found[key] for key in ("externalized_scan", "partial") if key in found})
@@ -3084,10 +3307,12 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
         return json.dumps({"error": exclusions_error})
     parsed_args = dict(args)
     parsed_args["_excluded_session_ids"] = excluded_session_ids
+    live_messages = kwargs.pop("live_messages", None)  # the list the model reads now, only from its own call
     parsed_args.pop("_allow_operators", None)
     parsed_args.pop("_agent_operators", None)
     parsed_args.pop("_grep_any_term", None)
     parsed_args.pop("_stemmed", None)
+    parsed_args.pop("_messages_only", None)
     parsed_args.pop("_payload_any_term_stash", None)
     parsed_args.pop("_payload_any_term_sort", None)
     parsed_args.pop("_skip_own_answers", None)
@@ -3105,10 +3330,12 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
         if not str(retry_sort or "").strip():
             # No order was asked for (absent, null or blank): rank the wider retry by relevance.
             retry_sort = "relevance"
+        retry_sort = normalize_search_sort(retry_sort)
         payload = json.loads(_lcm_grep_full_text({
             **parsed_args, "_payload_any_term_stash": True, "_payload_any_term_sort": retry_sort,
         }, **kwargs))
         stashed = payload.pop("_payload_any_term", None) or []
+        behind = payload.pop("_behind", None)
         query = _coerce_query_arg(args.get("query"))
         safe, tokens, operands = agent_grep_operands(query)
         # Sanitization already removes unquoted parentheses from retry operands.
@@ -3117,21 +3344,40 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
             r"\b(?:OR|NOT|AND|NEAR)\b", unquoted_query
         )
         or_query = " OR ".join(operands)
-        if (
-            payload.get("total_results") == 0 and not payload.get("message_search_error")
+        # An own answer repeats the question it was asked, so it can hold every word when no message does.
+        first_hits, first_sort = payload.get("results") or [], payload.get("sort")
+        only_own = bool(first_hits) and is_own_answer(first_hits[0])  # they stand last
+        kept = [hit for hit in first_hits if hit.pop("_found", False)][:1]
+        only_read = not only_own and behind is not None and _model_reads_all_hits(
+            engine, first_hits + behind, live_messages)
+        read = {_grep_hit_key(hit) for hit in first_hits + behind} if only_read else set()
+        # The wider tries find what was read again, so they look that much further.
+        wider = {"limit": min(payload["limit"] + len(read), _LCM_GREP_HARD_LIMIT_CAP)} if read else {}
+        nothing_as_typed = (
+            (payload.get("total_results") == 0 or only_own or only_read) and not payload.get("message_search_error")
             and payload.get("content_scope") in {"history", "both"}
             and not requires_like_fallback(query, safe)
             and not {"OR", "NOT"}.intersection(tokens)
             and not has_operator_with_parentheses
-            and len(operands) >= 2
-        ):
-            retry_args = {**parsed_args, "query": or_query, "sort": retry_sort,
+        )
+        if nothing_as_typed and len(operands) >= 2:
+            retry_args = {**parsed_args, **wider, "query": or_query, "sort": retry_sort,
                           "_agent_operators": True, "_allow_operators": True, "_grep_any_term": True}
             if wide_payloads:
                 retry_args["content_scope"] = "history"  # one payload budget per call; OR is history syntax
                 retry_args.pop("externalized_refs", None)  # payload-only: refused with content_scope=history
                 retry_args["_reader_default_payloads"] = False
-            retried_payload = json.loads(_lcm_grep_full_text(retry_args, **kwargs))
+            if only_read:
+                retried_payload = _lcm_grep_full_text_with_deadline(
+                    retry_args, engine=engine, deadline=time.monotonic() + _LCM_GREP_ANY_TERM_S)
+                if "results" not in retried_payload or "message_search_error" in retried_payload:
+                    nothing_as_typed = False  # cut or failed: the page stays
+                    payload = lead_with_incomplete(payload, incomplete_sentence(
+                        ["the search for all words as typed"], ["the search for any of the words"]))
+            else:
+                retried_payload = json.loads(_lcm_grep_full_text(retry_args, **kwargs))
+        if nothing_as_typed and len(operands) >= 2:
+            stashed += [hit for hit in first_hits if hit["type"] == "externalized"]
             if "summary_search_error" in payload:
                 retried_payload.setdefault("summary_search_error", payload["summary_search_error"])
             if payload.get("search_terms_skipped", 0) > retried_payload.get("search_terms_skipped", 0):
@@ -3151,12 +3397,57 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
                             "reasons": [], "prefix_bytes": _LCM_GREP_EXTERNALIZED_CONTENT_BYTES})
                         partial["reasons"] = list(dict.fromkeys([*partial.get("reasons", []), "response_cap"]))
                     retried_payload["total_results"] += len(hits)
-                    retried_payload["results"] = (retried_payload["results"] + hits)[:retried_payload["limit"]]
+                    retried_payload["results"] = sorted(
+                        retried_payload["results"] + hits, key=is_own_answer)[:retried_payload["limit"]]
+            page = retried_payload.get("results")
+            if only_read and isinstance(page, list):  # the best hit as typed stays first, the others take turns with new ones
+                new = [hit for hit in page if _grep_hit_key(hit) not in read]
+                both = ([hit for pair in zip_longest(first_hits, new) for hit in pair if hit] if retry_sort == "relevance"
+                        else first_hits + new)
+                retried_payload.update({key: payload[key] for key in ("limit", "limit_clamped_from") if key in payload})
+                page = retried_payload["results"] = sorted(both, key=is_own_answer)[:retried_payload["limit"]]
+                retried_payload["total_results"] = max(retried_payload["total_results"], len(both))
+            if kept and isinstance(page, list) and retried_payload["limit"] > 1 and (
+                    kept[0].get("store_id") or kept[0]["ref"]) not in {hit.get("store_id") or hit.get("ref") for hit in page}:
+                # The first answer that found every word keeps the last place: its source may be out of this search's reach.
+                page[retried_payload["limit"] - 1:] = kept
+                retried_payload["total_results"] = max(retried_payload["total_results"], len(page))
             payload = retried_payload
             payload["query"] = query
             payload["retried"] = "any_term"
+        other_forms: set[tuple] = set()
+        if (nothing_as_typed and _asks_in_plain_words(query) and "_stemmed" not in parsed_args
+                and operands and (retry_sort == "relevance" or (len(tokens) == 1 and not only_read))
+                and engine._store._stem_state() == "ready"):
+            forms_args = {**parsed_args, **wider, "query": or_query, "sort": retry_sort, "content_scope": "history", "_stemmed": True,
+                          "_allow_operators": True, "_grep_any_term": True, "_reader_default_payloads": False,
+                          "_messages_only": True}  # summaries have no stemmed index: the tries above have searched them
+            forms_args.pop("externalized_refs", None)
+            forms = _lcm_grep_full_text_with_deadline(
+                forms_args, engine=engine, deadline=time.monotonic() + _LCM_GREP_WORD_FORMS_S)
+            if read and "results" in forms:
+                forms["results"] = [hit for hit in forms["results"] if _grep_hit_key(hit) not in read]
+            typed = set(map(_grep_hit_key, payload.get("results") or []))
+            if _add_word_forms(payload, forms, kept):
+                payload["sort"], payload["retried"] = retry_sort, "any_term"
+                other_forms = set(map(_grep_hit_key, payload["results"])) - typed
+            if "error" in forms or "message_search_error" in forms or forms.get("_plain_index"):
+                payload = lead_with_incomplete(payload, incomplete_sentence(
+                    ["the search for the words as typed"], ["the search for other forms of the words"]))
         if wide_payloads and not _reader_any_session(engine) and not str(args.get("content_scope") or "").strip():
+            before = set(map(_grep_hit_key, payload.get("results") or []))
+            own = {_grep_hit_key(hit) for hit in kept} & before
             payload = _lcm_grep_add_saved_outputs(payload, parsed_args, **kwargs)
+            if (only_own or only_read) and own and own.isdisjoint(map(_grep_hit_key, payload["results"])) and (
+                    payload["results"][-1]["type"] == "message"):
+                payload["results"][-1] = kept[0]  # files take places from the end of the page, but not this one
+            left = set(map(_grep_hit_key, payload.get("results") or []))
+            if other_forms and left.isdisjoint(other_forms):
+                del payload["fts_index"]
+            wider_hits = before.difference(map(_grep_hit_key, first_hits))
+            if "retried" in payload and wider_hits and left.isdisjoint(wider_hits):  # files took all their places
+                del payload["retried"]
+                payload["sort"] = first_sort
         return json.dumps(payload)
 
     timeout_s = max(
@@ -3814,21 +4105,29 @@ def _lcm_recall_event_time(stored: dict[str, Any] | None) -> dict[str, str]:
     return fields
 
 
-def _lcm_recall_stored_date(row: dict[str, Any]) -> dict[str, str]:
-    """The day LCM stored a hit that shows no event date: an old value without any date reads as today's."""
+def _lcm_recall_stored_date(row: dict[str, Any], calendar: RollupCalendar = UTC_CALENDAR) -> dict[str, str]:
+    """The day LCM stored a hit that shows no event date: an old value without any date reads as today's.
+
+    It is a day of ``calendar``, as a plain date in ``time_from`` and ``time_to`` is.
+    """
     stored = _normalize_observed_at(row.get("timestamp"))
     # Before 2000: an import takes any number as a time, and a machine without a clock starts in 1970.
     if stored is None or stored < 946_684_800 or any(key in row for key in recall_delivery._EVENT_TIME_KEYS):
         return {}
-    return {"stored": datetime.fromtimestamp(stored, tz=timezone.utc).strftime("%Y-%m-%d")}
+    try:
+        return {"stored": calendar.day(stored).isoformat()}
+    except OverflowError:  # The last hours of year 9999: east of UTC they have no date any more.
+        return {}
 
 
-def _lcm_recall_with_stored_dates(encoded: str, *, ensure_ascii: bool) -> str:
+def _lcm_recall_with_stored_dates(encoded: str, calendar: RollupCalendar = UTC_CALENDAR, *, ensure_ascii: bool) -> str:
     """Add the stored dates to a finished answer, best hit first, while it has room; no hit ever leaves for them."""
     response = json.loads(encoded)
     room = (_LCM_RECALL_RESPONSE_CHAR_CAP - len(encoded)) // len(', "stored": "2026-07-03"')
-    for hit in response["hits"][:max(0, room)]:
-        hit.update(_lcm_recall_stored_date(hit))
+    for hit in response["hits"]:
+        if room > 0 and (stored := _lcm_recall_stored_date(hit, calendar)):
+            hit.update(stored)
+            room -= 1
     return json.dumps(response, ensure_ascii=ensure_ascii)
 
 
@@ -3861,7 +4160,9 @@ def _lcm_recall_event_time_rows(
 
     conn: sqlite3.Connection | None = None
     try:
-        db_path = Path(engine._store.db_path).resolve()
+        from .retrieval_core import _store_resolved_db_path
+
+        db_path = Path(_store_resolved_db_path(engine._store)).resolve()
         conn = sqlite3.connect(
             f"{db_path.as_uri()}?mode=ro",
             uri=True,
@@ -3937,7 +4238,9 @@ def _lcm_recall_summary_event_time_rows(
 
     conn: sqlite3.Connection | None = None
     try:
-        db_path = Path(engine._store.db_path).resolve()
+        from .retrieval_core import _store_resolved_db_path
+
+        db_path = Path(_store_resolved_db_path(engine._store)).resolve()
         conn = sqlite3.connect(
             f"{db_path.as_uri()}?mode=ro",
             uri=True,
@@ -4007,7 +4310,6 @@ def _lcm_recall_answer_ready_content(
     expanded_limit: int = _LCM_RECALL_ANSWER_READY_EXPANDED_HIT_LIMIT,
     rows_by_id: dict[int, dict[str, Any]] | None = None,
     fts_arm_index: int | None = None,
-    char_cap: int = _LCM_RECALL_ANSWER_READY_CONTENT_CHARS,
 ) -> dict[tuple, dict[str, Any]]:
     """Hydrate selected exact refs with bounded reads and no retrieval search.
 
@@ -4044,7 +4346,7 @@ def _lcm_recall_answer_ready_content(
                 content,
                 match_start=0,
                 match_end=min(len(content), _LCM_RECALL_SNIPPET_CHARS),
-                char_cap=char_cap,
+                char_cap=_LCM_RECALL_ANSWER_READY_CONTENT_CHARS,
             )
             hydrated[identity] = {
                 **window,
@@ -4060,7 +4362,7 @@ def _lcm_recall_answer_ready_content(
             continue
         content = str(stored.get("content") or "")
         span = hit.get("chunk_span") or {}
-        if not span and len(content) > char_cap:
+        if not span and len(content) > _LCM_RECALL_ANSWER_READY_CONTENT_CHARS:
             # Short rows keep their legacy evidence_span and output bytes.
             # Emoji has no lexical hydration terms; use LIKE's verified span.
             for candidate in [hit, *entry.get("_alternates", [])]:
@@ -4073,8 +4375,7 @@ def _lcm_recall_answer_ready_content(
                 if like_span is not None:
                     span = {"char_start": like_span[0], "char_end": sum(like_span)}
                     break
-        if not span and (hit.get("later_statement_of") is not None or
-                         fts_arm_index is not None and fts_arm_index in entry.get("ranks", {})):
+        if not span and fts_arm_index is not None and fts_arm_index in entry.get("ranks", {}):
             # Fusion may retain a chunk preview; use the FTS representation of
             # this same row when it is available, before the literal fallback.
             for candidate in [hit, *entry.get("_alternates", [])]:
@@ -4108,7 +4409,7 @@ def _lcm_recall_answer_ready_content(
             content,
             match_start=match_start,
             match_end=match_end,
-            char_cap=char_cap,
+            char_cap=_LCM_RECALL_ANSWER_READY_CONTENT_CHARS,
         )
         hydrated[identity] = {
             **window,
@@ -4118,54 +4419,6 @@ def _lcm_recall_answer_ready_content(
             **_lcm_recall_event_time(stored),
         }
     return hydrated
-
-
-def _lcm_recall_snippet_windows(
-    engine: "LCMEngine", entries: list[dict[str, Any]], *, deadline: float,
-    extra_entries: bool = False, **kwargs,
-) -> tuple[dict[tuple, dict[str, Any]], str | None]:
-    """Optional content read on a private connection, bounded by recall's budget."""
-    if time.monotonic() >= deadline:
-        return {}, "deadline"
-    try:
-        messages = [entry for entry in entries if entry["hit"].get("kind") == "message_excerpt"
-                    and entry["hit"].get("store_id") is not None] if extra_entries else entries
-        db_path = Path(engine._store.db_path).resolve()
-        with closing(sqlite3.connect(
-            f"{db_path.as_uri()}?mode=ro", uri=True,
-            timeout=max(0.001, deadline - time.monotonic()),
-        )) if messages else nullcontext() as conn:
-            if conn is not None:
-                conn.execute("PRAGMA query_only=ON")
-                conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
-            ids = [int(entry["hit"]["store_id"]) for entry in messages]
-            columns = "content, role, source" + (", observed_at, observed_at_source" if extra_entries else "")
-            rows = conn.execute(
-                "SELECT store_id, " + columns + " FROM messages WHERE store_id IN ("
-                + ",".join("?" for _ in ids) + ")", ids,
-            ).fetchall() if conn is not None else []
-            rows_by_id = {row[0]: dict(zip(columns.split(", "), row[1:])) for row in rows}
-            # An extra shows only event_time, so a carried (borrowed) stamp is
-            # shown as no time rather than as the row's own.
-            timed = [int(sid) for sid, row in rows_by_id.items() if row.get("observed_at") is not None]
-            carried = (engine._store.get_carried_stamp_ids(timed, connection=conn)
-                       if extra_entries and timed else set())
-            for sid in carried:
-                rows_by_id[sid]["observed_at"] = None
-            content = _lcm_recall_answer_ready_content(engine, messages, rows_by_id=rows_by_id, **kwargs)
-    except Exception as exc:  # noqa: BLE001 - optional read must never fail recall
-        logger.warning("lcm_recall %s read failed: %s",
-                       "extra entries" if extra_entries else "snippet window", type(exc).__name__)
-        return {}, "deadline" if time.monotonic() >= deadline else "read_error"
-    if extra_entries:
-        for entry in entries:
-            hit = entry["hit"]
-            if _hit_identity(hit) not in content:
-                snippet = hit.get("snippet") or ""
-                content[_hit_identity(hit)] = _lcm_recall_content_window(
-                    snippet, match_start=0, match_end=len(snippet), char_cap=300,
-                )
-    return ({}, "deadline") if time.monotonic() >= deadline else (content, None)
 
 
 def _lcm_recall_bounded_reason(
@@ -4247,7 +4500,8 @@ def _lcm_recall_fts_arm(
         )
         # A clean literal miss alone may broaden; errors keep their disclosure
         # and never spend the semantic reservation on a second full-text query.
-        if not payload.get("results") and "error" not in payload and not payload.get("message_search_error"):
+        found = payload.get("results")  # an own answer that names the id is no hit
+        if (not found or is_own_answer(found[0])) and "error" not in payload and not payload.get("message_search_error"):
             payload = None
     if payload is None:
         payload = _lcm_grep_full_text_with_deadline(
@@ -4286,11 +4540,15 @@ def _lcm_recall_fts_arm(
             "_fts_snippet": row.get("snippet") or "",
             "from_current_session": bool(row.get("from_current_session")),
         }
+        if "tool_name" in row:
+            hit["tool_name"] = row["tool_name"]
         if "_like_excerpt" in row:
             hit["_like_excerpt"] = row["_like_excerpt"]
         if row.get("_filled_snippet"):
             hit["_filled_snippet"] = row["_filled_snippet"]
-        hit["expand_hint"] = _lcm_recall_excerpt_expand_hint(hit)
+        # The 0 above only means that no place is known. In a row with a summary in front it would open the summary.
+        hit["expand_hint"] = (f"lcm_expand(store_id={store_id})" if row.get("_summary_in_front")
+                              else _lcm_recall_excerpt_expand_hint(hit))
         hits.append(hit)
     return hits, None
 
@@ -4360,7 +4618,9 @@ def _lcm_recall_summary_source_hits(
         return remaining
 
     require_remaining("database connection")
-    db_path = Path(engine._store.db_path).resolve()
+    from .retrieval_core import _store_resolved_db_path
+
+    db_path = _store_resolved_db_path(engine._store)
     uri = f"{db_path.as_uri()}?mode=ro"
     conn: sqlite3.Connection | None = None
     expired = [False]
@@ -4475,7 +4735,9 @@ def _lcm_recall_catchup_reason(engine, provider, task: str) -> str | None:
     """One keyed advisory read per identity, plus a bounded suffix check during recall."""
     suppress_catchup = False
     try:
-        db_path = Path(engine._store.db_path).resolve()
+        from .retrieval_core import _store_resolved_db_path
+
+        db_path = _store_resolved_db_path(engine._store)
         conn = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True, timeout=0.05)
         try:
             expected = getattr(provider, "identity_revision_suffix", "")
@@ -4566,6 +4828,39 @@ def _lcm_recall_catchup_reason(engine, provider, task: str) -> str | None:
     return None
 
 
+def _index_still_filling(reason: str) -> bool:
+    """A certified backlog of the right index: its vectors are good, only the rest is missing."""
+    return "semantic index catching up" in reason and "coverage not certified" not in reason
+
+
+# Up to so many missing messages (and never more than are indexed) the usual order stands and the answer names no
+# numbers: that is somebody's last turns, not a history.
+_LCM_RECALL_INDEX_LAG_ROWS = 200
+
+
+def _recall_index_reach(engine, deadline: float) -> tuple[int, int, int, int] | None:
+    """Oldest and newest message of the finished part of the local message index, how many lie between them, and all.
+
+    Counts on an index of ``messages``, so it stays fast in a big store. Tool results count like every other
+    message. ``None`` when the last pass left no bounds, their proof is gone (a vector was deleted since), the read
+    fails or the time is over: then recall keeps to words only.
+    """
+    from . import command
+
+    try:
+        with closing(command._embedding_read_connection(engine._store.db_path)) as conn:
+            conn.execute(f"PRAGMA busy_timeout = {max(0, int((deadline - time.monotonic()) * 1000))}")
+            conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+            low, high = command._proven_chunk_range(conn, command._chunk_current_profile(conn)["identity_hash"])
+            reached, total = conn.execute(
+                "SELECT COUNT(CASE WHEN store_id BETWEEN ? AND ? THEN 1 END), COUNT(*) FROM messages", (low, high),
+            ).fetchone()
+        return low, high, reached, total
+    except Exception:
+        logger.debug("Could not read how far the message index reaches", exc_info=True)
+        return None
+
+
 def _recall_vector_scan_cut(engine: "LCMEngine", knn_results) -> bool:
     if knn_results.coverage != "bounded":
         return False
@@ -4594,24 +4889,25 @@ def _lcm_recall_summary_arm(
     timing: _RecallTiming | None = None,
 ) -> tuple[list[dict[str, Any]], str, int | None, int | None, list[dict[str, Any]], str | None]:
     """Summary KNN arm: embedded summaries across all eligible sessions."""
-    knn_results = _run_within_deadline(
-        lambda: run_knn(
-            engine,
-            query_vector=query_vector,
-            provider=provider,
-            knn_limit=candidate_limit,
-            deadline=deadline,
-            since=time_from,
-            until=time_to,
-            conversation_ids=candidate_session_ids,
-            source=None,
-            vector_store_cls=_engine_vector_store_cls(engine),
-            scan_rows=max(1, int(getattr(engine._config, "recall_scan_rows", 25_000))),
-            **_lcm_recall_scan_bounds(engine),
-        ),
-        remaining_s=deadline - time.monotonic(),
-        name="lcm-recall-summary-knn",
-    )
+    with _deadline_worker_context(engine=engine):
+        knn_results = _run_within_deadline(
+            lambda: run_knn(
+                engine,
+                query_vector=query_vector,
+                provider=provider,
+                knn_limit=candidate_limit,
+                deadline=deadline,
+                since=time_from,
+                until=time_to,
+                conversation_ids=candidate_session_ids,
+                source=None,
+                vector_store_cls=_engine_vector_store_cls(engine),
+                scan_rows=max(1, int(getattr(engine._config, "recall_scan_rows", 25_000))),
+                **_lcm_recall_scan_bounds(engine),
+            ),
+            remaining_s=deadline - time.monotonic(),
+            name="lcm-recall-summary-knn",
+        )
     if timing is not None:
         timing.completed_vector_scans.add("summary")
         if _recall_vector_scan_cut(engine, knn_results):
@@ -4621,16 +4917,17 @@ def _lcm_recall_summary_arm(
     ranked_rows = list(knn_results)
     if coverage == "none" or not ranked_rows:
         return [], coverage, knn_results.scanned, knn_results.total, [], getattr(knn_results, "reason", None)
-    nodes = _run_within_deadline(
-        lambda: hydrate_semantic_nodes(
-            engine,
-            ranked_rows=ranked_rows,
-            knn_limit=candidate_limit,
-            deadline=deadline,
-        ),
-        remaining_s=deadline - time.monotonic(),
-        name="lcm-recall-summary-hydrate",
-    )
+    with _deadline_worker_context(engine=engine):
+        nodes = _run_within_deadline(
+            lambda: hydrate_semantic_nodes(
+                engine,
+                ranked_rows=ranked_rows,
+                knn_limit=candidate_limit,
+                deadline=deadline,
+            ),
+            remaining_s=deadline - time.monotonic(),
+            name="lcm-recall-summary-hydrate",
+        )
     current = engine.current_session_id
     bounded = time_from is not None or time_to is not None
     source_anchors = {}
@@ -4684,24 +4981,25 @@ def _lcm_recall_chunk_arm(
     timing: _RecallTiming | None = None,
 ) -> tuple[list[dict[str, Any]], str, int | None, int | None]:
     """Chunk KNN arm: verbatim chunk vectors across all eligible sessions."""
-    knn_results = _run_within_deadline(
-        lambda: run_chunk_knn(
-            engine,
-            query_vector=query_vector,
-            provider=provider,
-            knn_limit=candidate_limit,
-            deadline=deadline,
-            since=time_from,
-            until=time_to,
-            conversation_ids=candidate_session_ids,
-            source=None,
-            vector_store_cls=_engine_vector_store_cls(engine),
-            scan_rows=max(1, int(getattr(engine._config, "recall_scan_rows", 25_000))),
-            **_lcm_recall_scan_bounds(engine),
-        ),
-        remaining_s=deadline - time.monotonic(),
-        name="lcm-recall-chunk-knn",
-    )
+    with _deadline_worker_context(engine=engine):
+        knn_results = _run_within_deadline(
+            lambda: run_chunk_knn(
+                engine,
+                query_vector=query_vector,
+                provider=provider,
+                knn_limit=candidate_limit,
+                deadline=deadline,
+                since=time_from,
+                until=time_to,
+                conversation_ids=candidate_session_ids,
+                source=None,
+                vector_store_cls=_engine_vector_store_cls(engine),
+                scan_rows=max(1, int(getattr(engine._config, "recall_scan_rows", 25_000))),
+                **_lcm_recall_scan_bounds(engine),
+            ),
+            remaining_s=deadline - time.monotonic(),
+            name="lcm-recall-chunk-knn",
+        )
     if timing is not None:
         timing.completed_vector_scans.add("chunk")
         if _recall_vector_scan_cut(engine, knn_results):
@@ -4711,17 +5009,18 @@ def _lcm_recall_chunk_arm(
     ranked_rows = list(knn_results)
     if coverage == "none" or not ranked_rows:
         return [], coverage, knn_results.scanned, knn_results.total
-    raw_hits = _run_within_deadline(
-        lambda: hydrate_chunk_hits(
-            engine,
-            ranked_rows=ranked_rows,
-            knn_limit=candidate_limit,
-            deadline=deadline,
-            snippet_chars=_LCM_RECALL_SNIPPET_CHARS,
-        ),
-        remaining_s=deadline - time.monotonic(),
-        name="lcm-recall-chunk-hydrate",
-    )
+    with _deadline_worker_context(engine=engine):
+        raw_hits = _run_within_deadline(
+            lambda: hydrate_chunk_hits(
+                engine,
+                ranked_rows=ranked_rows,
+                knn_limit=candidate_limit,
+                deadline=deadline,
+                snippet_chars=_LCM_RECALL_SNIPPET_CHARS,
+            ),
+            remaining_s=deadline - time.monotonic(),
+            name="lcm-recall-chunk-hydrate",
+        )
     current = engine.current_session_id
     hits: list[dict[str, Any]] = []
     for hit, _score in raw_hits:
@@ -4833,73 +5132,15 @@ def _lcm_recall_rerank(
     if not ranked:
         return ordered, "skipped: empty rerank result", []
 
-    rerank_margin = float(getattr(config, "rerank_margin", 0.0) or 0.0)
-    if rerank_margin <= 0:
-        # This is the historical rerank path. Keep it structurally unchanged for
-        # rerank_margin == 0.0 so the default output ordering remains byte-identical.
-        rerank_scores = [
-            [int(index), head[index]["hit"].get("session_id"), float(relevance)]
-            for index, relevance in ranked
-            if 0 <= index < len(head)
-        ]
-        reordered: list[dict[str, Any]] = []
-        seen: set[int] = set()
-        for index, _relevance in ranked:
-            if 0 <= index < len(head) and index not in seen:
-                reordered.append(head[index])
-                seen.add(index)
-        for index, entry in enumerate(head):
-            if index not in seen:
-                reordered.append(entry)
-        reordered.extend(ordered[window:])
-        return reordered, "applied", rerank_scores
-
-    # Keep score telemetry in provider order, before the positive-margin gate
-    # changes the resulting candidate order. VoyageProvider already filters
-    # invalid indices; the bounds check also keeps test doubles safe.
-    valid_ranked = [
-        (int(index), float(relevance))
-        for index, relevance in ranked
-        if 0 <= int(index) < len(head)
-    ]
     rerank_scores = [
-        [index, head[index]["hit"].get("session_id"), relevance]
-        for index, relevance in valid_ranked
+        [int(index), head[index]["hit"].get("session_id"), float(relevance)]
+        for index, relevance in ranked
+        if 0 <= index < len(head)
     ]
-
-    # If the provider did not score the incoming incumbent, fail open rather
-    # than guessing its relevance.
-    incumbent_relevance = next(
-        (relevance for index, relevance in valid_ranked if index == 0),
-        None,
-    )
-    if incumbent_relevance is None:
-        return ordered, "skipped: partial rerank result", rerank_scores
-    challenger_index, challenger_relevance = max(
-        valid_ranked,
-        key=lambda item: (item[1], -item[0]),
-    )
-    if (
-        challenger_index == 0
-        or challenger_relevance - incumbent_relevance < rerank_margin
-    ):
-        reordered = [head[0]]
-        seen = {0}
-        for index, _relevance in valid_ranked:
-            if index != 0 and index not in seen:
-                reordered.append(head[index])
-                seen.add(index)
-        for index, entry in enumerate(head):
-            if index not in seen:
-                reordered.append(entry)
-        reordered.extend(ordered[window:])
-        return reordered, "applied: rank1-held", rerank_scores
-
-    # The positive-margin override takes exactly the historical rerank order.
     reordered: list[dict[str, Any]] = []
     seen: set[int] = set()
-    for index, _relevance in valid_ranked:
-        if index not in seen:
+    for index, _relevance in ranked:
+        if 0 <= index < len(head) and index not in seen:
             reordered.append(head[index])
             seen.add(index)
     for index, entry in enumerate(head):
@@ -4978,7 +5219,9 @@ def _lcm_recall_has_usable_vector_corpus(
 
     conn: sqlite3.Connection | None = None
     try:
-        db_path = Path(engine._store.db_path).resolve()
+        from .retrieval_core import _store_resolved_db_path
+
+        db_path = _store_resolved_db_path(engine._store)
         remaining_s = max(0.001, scan_deadline - time.monotonic())
         conn = sqlite3.connect(
             f"{db_path.as_uri()}?mode=ro",
@@ -5114,268 +5357,6 @@ def default_semantic_cpu_limited(config) -> bool:
             and effective_cpus() <= 2)
 
 
-_LCM_RECALL_ADJACENT_SQL = (
-    "SELECT store_id, session_id, conversation_id, role, source, tool_calls, tool_call_id, tool_name, content, "
-    "timestamp, observed_at FROM messages WHERE {where} ORDER BY store_id LIMIT 1"
-)
-
-
-def _lcm_recall_next_row(conn, session_id: str, store_id: int) -> dict[str, Any] | None:
-    """The next recallable row of ``session_id`` after ``store_id``."""
-    where, args = ["session_id = ?", "store_id > ?"], [session_id, int(store_id)]
-
-    def read():
-        row = conn.execute(_LCM_RECALL_ADJACENT_SQL.format(where=" AND ".join(where)), args).fetchone()
-        return dict(row) if row is not None else None
-
-    row = read()
-    if row is not None and _head_copy_candidate(row):
-        copies = known_head_copy_ids(conn, session_id)
-        if row["store_id"] in copies:
-            exclude_head_copies(where, args, copies)
-            return read()
-    return row
-
-
-def _lcm_recall_adjacent_reply(
-    engine, ordered, source_rows, *, limit, deadline, excluded, allowed, read_next=None,
-    time_window=None,
-):
-    """Atomically place up to three same-conversation replies; never write rows.
-
-    A reply is the next stored row of the source's session when it comes from the
-    other conversational role (user/assistant) and is not older than the source.
-    Reads use a private read-only connection bounded by the recall deadline.
-    """
-    placed = list(ordered)
-    pairs = []
-    conn = None
-    try:
-        if time.monotonic() >= deadline:
-            raise TimeoutError
-        for rank, source in enumerate(ordered[:min(3, limit)]):
-            hit = source["hit"]
-            row = source_rows.get(hit.get("store_id"))
-            if (hit.get("kind") == "summary" or hit.get("node_id") is not None
-                    or row is None or row.get("role") not in ("user", "assistant")):
-                continue
-            if rank and not str(row.get("content") or "").strip().endswith("?"):
-                continue
-            session_id = row.get("session_id")
-            if (not session_id or session_id in excluded
-                    or (allowed is not None and session_id not in allowed)):
-                continue
-            if read_next is None:
-                uri = f"{Path(engine._store.db_path).resolve().as_uri()}?mode=ro"
-                conn = sqlite3.connect(uri, uri=True, timeout=max(0.001, deadline - time.monotonic()))
-                conn.row_factory = sqlite3.Row
-                conn.execute("PRAGMA query_only=ON")
-                conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
-                conn.execute("BEGIN")
-                read_next = partial(_lcm_recall_next_row, conn)
-            neighbour = read_next(session_id, int(hit["store_id"]))
-            if time.monotonic() >= deadline:
-                raise TimeoutError
-            if neighbour is None:
-                continue
-            if time_window is not None and not recall_delivery._timestamp_in_window(
-                recall_delivery._message_event_time(neighbour, enabled=engine._config.event_time_dates), time_window,
-            ):
-                continue
-            content = str(neighbour.get("content") or "")
-            sid = neighbour.get("session_id")
-            source_seen = _normalize_observed_at(row.get("observed_at"))
-            reply_seen = _normalize_observed_at(neighbour.get("observed_at"))
-            if (sid != session_id
-                    or (neighbour.get("conversation_id") or "") != (row.get("conversation_id") or "")
-                    or neighbour.get("role") not in ("user", "assistant")
-                    or neighbour.get("role") == row.get("role")
-                    or neighbour.get("tool_calls") or not content.strip()
-                    or neighbour.get("source") == _SUBAGENT_SOURCE
-                    or (source_seen is not None and reply_seen is not None
-                        and reply_seen < source_seen)):
-                continue
-            store_id = int(neighbour["store_id"])
-            # Locate the source before moving anything: an earlier reply may have
-            # moved it as a copy, so match its store_id among message entries.
-            source_index = next((i for i, item in enumerate(placed)
-                                 if item["hit"].get("kind") != "summary"
-                                 and item["hit"].get("store_id") == hit["store_id"]), None)
-            existing = next((i for i, entry in enumerate(placed)
-                             if entry["hit"].get("kind") != "summary"
-                             and (entry["hit"].get("store_id") == store_id
-                                  or store_id in entry["hit"].get("duplicate_store_ids", []))), None)
-            if source_index is None or existing == source_index:
-                continue
-            if existing is not None and existing < limit:
-                continue
-            if existing is not None:
-                # A pool entry keeps its own scores, ranks and arms; it is only moved.
-                entry = placed.pop(existing)
-                entry = {**entry, "hit": dict(entry["hit"])}
-                if existing < source_index:
-                    source_index -= 1
-            else:
-                reply = {
-                    "kind": "message_excerpt", "store_id": store_id,
-                    "session_id": sid, "role": neighbour.get("role"),
-                    "source": neighbour.get("source") or "",
-                    "timestamp": neighbour.get("timestamp") or 0,
-                    "content_offset": 0, "snippet": content[:_LCM_RECALL_SNIPPET_CHARS],
-                    "from_current_session": sid == engine.current_session_id,
-                }
-                reply["expand_hint"] = _lcm_recall_excerpt_expand_hint(reply)
-                # No arm ranks: the reply was not retrieved by any arm.
-                entry = {"hit": reply, "rrf_score": source["rrf_score"],
-                         "_final_score": source["_final_score"], "ranks": {}}
-            entry["hit"]["adjacent_to"] = hit["store_id"]
-            placed.insert(source_index + 1, entry)
-            pairs.append({"store_id": store_id, "after_store_id": hit["store_id"]})
-        if time.monotonic() >= deadline:
-            raise TimeoutError
-    except TimeoutError:
-        return ordered, [], "deadline"
-    except sqlite3.OperationalError as exc:
-        if time.monotonic() >= deadline:
-            return ordered, [], "deadline"
-        return ordered, [], f"read_failed:{type(exc).__name__}"
-    except Exception as exc:  # noqa: BLE001 - optional read must never fail recall
-        return ordered, [], f"read_failed:{type(exc).__name__}"
-    finally:
-        if conn is not None:
-            conn.close()
-    # Every placed pair; delivery publishes those whose reply the final hits carry.
-    return placed, pairs, None
-
-
-def _lcm_recall_later_statements(engine, ordered, identity_rows, *, n, limit, query, seen_refs, fts_arm_index, deadline, excluded, allowed,
-                               hydrate=None, rows_by_id=None, reference_strict=False, answer_ready_content=None,
-                               delta_requested=False, fts_anchor_identity=None, time_window=None):
-    """Place one later lexical match per source, atomically and read-only."""
-    started, now = time.monotonic(), time.time()
-    info = dict(requested=n, searched=0, found=0, delivered=0, ms=0, displaced=0)
-    placed, tail = ordered[:limit], ordered[limit:]
-    def replay_ids(hit):
-        return {hit.get("store_id"), *hit.get("duplicate_store_ids", [])}
-    seen = set().union(*(replay_ids(e["hit"]) for e in placed))
-    sources = [entry for entry in placed[:limit] if entry["hit"].get("store_id") is not None
-               and entry["hit"].get("kind") != "summary" and entry["hit"].get("node_id") is None
-               and entry["hit"].get("adjacent_to") is None]
-    def normalize(text):
-        return " ".join(unicodedata.normalize("NFKC", str(text or "")).casefold().split())
-    reason, children, child_rows, displaced, child_sources = None, [], {}, [], {}
-    try:
-        if time.monotonic() >= deadline:
-            raise TimeoutError
-        if any(s["hit"]["store_id"] not in identity_rows for s in sources):
-            raise OSError
-        for source in sources[:n]:
-            hit = source["hit"]
-            row = identity_rows.get(hit["store_id"], {})
-            if not str(row.get("content") or "").strip():
-                continue
-            observed = _normalize_observed_at(row.get("observed_at"))
-            source_time = observed or _normalize_observed_at(hit.get("timestamp"))
-            if source_time is None:
-                continue
-            info["searched"] += 1
-            candidates, error = _lcm_recall_fts_arm(
-                engine, hit.get("_fts_snippet") or hit.get("snippet") or "",
-                candidate_limit=10, deadline=deadline, excluded_session_ids=excluded,
-                **(time_window or {}),
-            )
-            if error:
-                raise TimeoutError if time.monotonic() >= deadline or error.get("timeout") else OSError
-            candidates = [c for c in candidates if c["store_id"] not in seen
-                          and c.get("session_id") not in excluded
-                          and (allowed is None or c.get("session_id") in allowed)]
-            rows, reason = _lcm_recall_event_time_rows(
-                engine, [c["store_id"] for c in candidates], deadline=deadline,
-            ) if candidates else ({}, None)
-            if reason:
-                raise TimeoutError if reason == "deadline" else OSError
-            prior = [{"hit": {"store_id": sid}, "rrf_score": 0.0, "ranks": {}} for sid in seen if sid is not None]
-            fresh = [{"hit": c, "rrf_score": 0.0, "ranks": {}} for c in candidates]
-            texts = duplicate_identity_rows(engine, prior + fresh, deadline=deadline) if candidates else {}
-            if any(c["store_id"] not in texts or c["store_id"] not in rows for c in candidates):
-                raise OSError
-            child_rows.update(texts)
-            # Replay copies of a delivered or already chosen row join its group, never a second slot.
-            candidates = [g["hit"] for g in collapse_duplicate_candidates(prior + fresh, texts)
-                          if not replay_ids(g["hit"]) & seen]
-            for candidate in candidates:
-                candidate_observed = _normalize_observed_at(rows[candidate["store_id"]].get("observed_at"))
-                if ((observed is None) != (candidate_observed is None)
-                        or normalize(texts[candidate["store_id"]]["content"]) == normalize(row.get("content"))):
-                    continue
-                stamp = candidate_observed if observed is not None else _normalize_observed_at(candidate.get("timestamp"))
-                if stamp is None or not source_time < stamp <= now:
-                    continue
-                store_id = candidate["store_id"]
-                group = replay_ids(candidate)
-                group |= set().union(*(replay_ids(e["hit"]) for e in tail if e["hit"].get("kind") != "summary" and group & replay_ids(e["hit"])))
-                if group - {store_id}:
-                    candidate = {**candidate, "duplicate_store_ids": sorted(group - {store_id})}
-                children.append({"hit": {**candidate, "later_statement_of": hit["store_id"]},
-                                 "rrf_score": source["rrf_score"], "_final_score": source["_final_score"], "ranks": {}})
-                child_sources[_hit_identity(candidate)] = _hit_identity(hit)
-                seen |= group
-                info["found"] += 1
-                break
-        _annotate_subagent_lineage(engine, [child["hit"] for child in children])
-        hydrated = hydrate(children, query=query, expanded_limit=len(children),
-                           rows_by_id={**child_rows, **(rows_by_id or {})},
-                           fts_arm_index=fts_arm_index) if hydrate and children else {}
-        for child in children:
-            hit = child["hit"]
-            ref = recall_delivery._exact_ref(hit, hydrated.get(_hit_identity(hit)))
-            source = next((e for e in placed if _hit_identity(e["hit"]) == child_sources[_hit_identity(hit)]), None)
-            if source is None or ref in seen_refs or (reference_strict or delta_requested) and ref is None:
-                continue
-            if len(placed) >= limit:
-                removable = next((e for e in reversed(placed)
-                                  if e is not source and _hit_identity(e["hit"]) != fts_anchor_identity
-                                  and not e["hit"].get("has_later_statements") and "later_statement_of" not in e["hit"]), None)
-                if removable is None:
-                    continue
-                placed.remove(removable)
-                displaced.insert(0, removable)
-                info["displaced"] += 1
-            index = placed.index(source)
-            placed[index:index + 1] = [{**source, "hit": {**source["hit"], "has_later_statements": [hit["store_id"]]}}, child]
-            tail = [e for e in tail if e["hit"].get("kind") == "summary" or not replay_ids(e["hit"]) & replay_ids(hit)]
-        placed += displaced + tail
-        if time.monotonic() >= deadline:
-            raise TimeoutError
-        if answer_ready_content is not None:
-            answer_ready_content.update(hydrated)
-    except Exception as exc:  # noqa: BLE001 - optional expansion never fails recall
-        reason = "deadline" if isinstance(exc, TimeoutError) or time.monotonic() >= deadline else "read_error"
-        placed, info["displaced"] = ordered, 0
-    info["ms"] = round((time.monotonic() - started) * 1000, 3)
-    return placed, info, reason
-
-
-def _lcm_recall_session_hint(
-    engine: "LCMEngine", hit: dict[str, Any], *, time_window: dict[str, float | None] | None = None,
-) -> str | None:
-    try:
-        store_id = hit.get("store_id")
-        if time_window is None and hit.get("node_id") is not None and (hit.get("kind") == "summary" or store_id is None):
-            sources = engine._dag.source_message_ids(hit["node_id"], limit=1)
-            store_id = sources[0] if sources else None
-        row = engine._store.get(store_id) if store_id is not None else None
-        if row and time_window is not None and not recall_delivery._timestamp_in_window(
-            recall_delivery._message_event_time(row, enabled=engine._config.event_time_dates), time_window,
-        ):
-            return None
-        session = row.get("session_id") if row else None
-        return f"lcm_load_session(session_id={session!r}, anchor_store_id={store_id})" if session else None
-    except Exception:  # Optional hints must not fail recall or suppress other hints.
-        logger.debug("LCM session hint skipped", exc_info=True)
-        return None
-
-
 def _lcm_recall_session_floor(
     ordered: list[dict[str, Any]], limit: int, requested: int,
     *, protected_entry: dict[str, Any] | None = None,
@@ -5499,8 +5480,8 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
 
     Fuses three arms over the whole local database — FTS raw messages, embedded
     summary KNN, and verbatim chunk KNN — with RRF, then applies a soft
-    scope/recency prior and (optionally) a cross-encoder rerank. The current
-    conversation is a ranking boost by default; explicit session exclusions are
+    scope/recency prior and (optionally) a cross-encoder rerank. The running chat
+    and its compression predecessors get a ranking boost; session exclusions are
     hard filters applied before fusion, as are optional time bounds.
     """
     timing = _RecallTiming()
@@ -5517,7 +5498,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     if not query:
         return json.dumps({"error": "No query provided"})
 
-    time_from, time_to, time_zone, time_error = _parse_search_time_bounds(args, getattr(engine, "_config", None))
+    time_from, time_to, time_zone, time_error = _parse_search_time_bounds(args, engine)
     if time_error:
         return json.dumps({"error": time_error})
     time_window = (
@@ -5537,14 +5518,13 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     requested_limit = parsed_limit
     limit = min(requested_limit, _LCM_RECALL_LIMIT_CAP)
 
-    floor_default = max(0, min(10, _parse_int_value(getattr(engine._config, "recall_min_sessions", 0), 0)))
     floor_arg = kwargs.get("min_sessions", args.get("min_sessions"))
     try:
-        min_sessions = (floor_default if isinstance(floor_arg, bool) or (
+        min_sessions = (0 if isinstance(floor_arg, bool) or (
             isinstance(floor_arg, float) and not floor_arg.is_integer()) else
-                        max(0, min(10, _parse_int_value(floor_arg, floor_default))))
+                        max(0, min(10, _parse_int_value(floor_arg, 0))))
     except OverflowError:
-        min_sessions = floor_default
+        min_sessions = 0
 
     scope_bias, scope_bias_error = _parse_optional_float(args.get("scope_bias"), "scope_bias")
     if scope_bias_error:
@@ -5601,9 +5581,6 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     if min_sessions:
         candidate_limit = min(_LCM_GREP_HYBRID_CANDIDATE_CAP, max(100, limit * 8))
     rerank_window = min(50, max(1, limit * 4))
-    rerank_window_limit = int(getattr(engine._config, "rerank_window_limit", 0))
-    if rerank_window_limit > 0:
-        rerank_window = min(rerank_window, rerank_window_limit)
 
     embeddings_enabled = bool(getattr(engine._config, "embeddings_enabled", False))
     provider_override = str(kwargs.get("provider_override") or "").strip()
@@ -5618,6 +5595,8 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     run_chunk = include in {"all", "verbatim"}
     selected_provider = provider_override or getattr(engine._config, "embedding_provider", "")
     local_fallback_reasons = []
+    still_filling = False
+    index_reach: tuple[int, int, int, int] | None = None
     if embeddings_enabled and embedding_provider_id(normalize_embedding_provider(selected_provider)) == "fastembed":
         with timing.measure("provider"):
             from .embedding_maintenance import local_model_state, start_local_model_prepare
@@ -5634,11 +5613,27 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             elif not probe.get("available"):
                 local_fallback_reasons = ["local semantic recall unavailable; using full-text recall"]
             elif state is None:
-                start_local_model_prepare(engine._store.db_path, selected_config)
-                local_fallback_reasons = ["local semantic recall preparing; using full-text recall"]
+                is_unloaded = getattr(engine, "_is_unloaded_or_closing", None)
+                if callable(is_unloaded) and is_unloaded():
+                    local_fallback_reasons = ["local semantic recall unavailable after unload; using full-text recall"]
+                else:
+                    from .retrieval_core import _store_resolved_db_path
+
+                    start_local_model_prepare(_store_resolved_db_path(engine._store), selected_config)
+                    local_fallback_reasons = ["local semantic recall preparing; using full-text recall"]
             elif state and state[0] != "present":
                 local_fallback_reasons = [f"local semantic recall {state[0]}; using full-text recall"]
             run_fts = run_fts or bool(local_fallback_reasons)
+            if run_chunk and local_fallback_reasons and all(map(_index_still_filling, local_fallback_reasons)):
+                # The vectors that exist are used together with the word search. Each arm names the backlog itself.
+                if any(reason.startswith("chunk ") for reason in local_fallback_reasons):
+                    now = time.monotonic()
+                    index_reach = _recall_index_reach(engine, now + (deadline - now) / 4)  # the words need the rest
+                    still_filling = index_reach is not None
+                else:
+                    still_filling = True
+                if still_filling:
+                    local_fallback_reasons = []
 
     arm_hits: dict[str, list[dict[str, Any]]] = {}
     # Node handles from the summary arm. Reference-strict delivery routes summary
@@ -5666,12 +5661,9 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
 
     served_fts_index = "plain"
     # -- FTS arm (the default-on value: works with embeddings disabled) --
-    def _run_fts_arm(fallback: bool = False, *, optional_rerun: bool = False) -> None:
+    def _run_fts_arm(fallback: bool = False) -> None:
         nonlocal timed_out, served_fts_index, fts_capped_expiry
         fts_deadline = deadline
-        if optional_rerun:
-            start = time.monotonic()
-            fts_deadline = min(deadline, start + (deadline - start) * _LCM_RECALL_EXACT_RERUN_TIME_SHARE)
         fts_sub_budget_applied = False
         configured_provider = provider_override or str(
             getattr(engine._config, "embedding_provider", "") or ""
@@ -5682,6 +5674,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             not fallback
             and embeddings_enabled
             and not local_fallback_reasons
+            and not still_filling  # the word search still carries most of the answer: no smaller budget
             and (run_summary or run_chunk)
             # A timed-out scope resolution drops the vector arms (fail closed)
             # and an empty whitelist leaves them nothing eligible to return;
@@ -5728,11 +5721,6 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                 degraded_reasons.append("full-text rerun skipped: workers busy")
             else:
                 degraded_reasons.append("full-text arm skipped: workers busy")
-            return
-        if optional_rerun and fts_error is not None and fts_error.get("timeout"):
-            coverage["fts"] = "none"
-            timing.fts_runs.append("expired")
-            degraded_reasons.append("full-text rerun expired")
             return
         if fallback and fts_capped_expiry:
             degraded_reasons.remove(_LCM_RECALL_FTS_CAPPED_REASON)
@@ -5813,15 +5801,16 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             embedding_stage = "embed_summary" if run_summary else "embed_chunk"
             embedding_started = time.monotonic()
             try:
-                provider = _run_within_deadline(
-                    lambda: _resolve_recall_provider(
-                        engine,
-                        deadline=deadline,
-                        provider_override=provider_override,
-                    ),
-                    remaining_s=deadline - time.monotonic(),
-                    name="lcm-provider-resolution",
-                )
+                with _deadline_worker_context(engine=engine):
+                    provider = _run_within_deadline(
+                        lambda: _resolve_recall_provider(
+                            engine,
+                            deadline=deadline,
+                            provider_override=provider_override,
+                        ),
+                        remaining_s=deadline - time.monotonic(),
+                        name="lcm-provider-resolution",
+                    )
                 if provider is None:
                     degraded_reasons.append("embedding provider is not configured")
                     not_set_up.update(("summary", "chunk"))
@@ -5869,13 +5858,14 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             if run_chunk and provider is not None:
                 embedding_started = time.monotonic()
                 try:
-                    chunk_provider = _run_within_deadline(
-                        lambda: _resolve_recall_chunk_provider(
-                            engine, provider, deadline=deadline
-                        ),
-                        remaining_s=deadline - time.monotonic(),
-                        name="lcm-chunk-provider-resolution",
-                    )
+                    with _deadline_worker_context(engine=engine):
+                        chunk_provider = _run_within_deadline(
+                            lambda: _resolve_recall_chunk_provider(
+                                engine, provider, deadline=deadline
+                            ),
+                            remaining_s=deadline - time.monotonic(),
+                            name="lcm-chunk-provider-resolution",
+                        )
                     if chunk_provider is None:
                         not_set_up.add("chunk")
                         degraded_reasons.append(
@@ -6027,28 +6017,15 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                         timing.record("chunk", arm_started)
 
     # -- Retry capped FTS once within the request deadline if the semantic arms
-    # returned no hits (#265). With exact reruns enabled, identifier and quoted
-    # queries can also retry with semantic hits in hand. Per-turn recall (proactive
-    # recall and the pre-answer evidence hook) opts out of that extension so it
-    # keeps the original per-turn behavior.
-    # The optional rerun uses at most half the remaining time, so delivery keeps the rest.
+    # returned no hits (#265).
     fts_rerun = (
         fts_capped_expiry
         and not arm_hits.get("summary")
         and not arm_hits.get("chunk")
         and time.monotonic() < deadline
     )
-    exact_rerun = (
-        fts_capped_expiry
-        and not fts_rerun
-        and kwargs.get("exact_rerun", True)
-        and getattr(engine._config, "recall_exact_rerun_enabled", False)
-        and (is_identifier_shaped_query(query) or bool(extract_quoted_phrases(query)))
-        and time.monotonic() < deadline
-    )
-    if fts_rerun or exact_rerun:
-        fts_rerun = True
-        _run_fts_arm(fallback=True, optional_rerun=exact_rerun)
+    if fts_rerun:
+        _run_fts_arm(fallback=True)
 
     # What each search did, not which reason it left: some cuts leave none. A
     # requested search counts as cut off unless it returned or could not start.
@@ -6069,52 +6046,62 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     )
     timing.arms = arm_order
     timing.timeout = timed_out
-    delivery_unit = kwargs.get("delivery_unit", getattr(engine._config, "recall_delivery_unit", "hits"))
-    delivery_order = kwargs.get("delivery_order", getattr(engine._config, "recall_delivery_order", "score"))
-    adjacent_reply = kwargs.get("adjacent_reply", getattr(engine._config, "recall_adjacent_reply", False))
-    later_n = _recall_later_statements(kwargs.get("later_statements", getattr(engine._config, "recall_later_statements", 0)))
-    copy_options = {}
-    copy_filter = None
-    folded_copies = False
-    if (getattr(engine._config, "recall_hide_copies", "off") == "all"
-            and kwargs.keys() == {"engine"} and not _reader_any_session(engine)):
-        if (delivery_unit == "hits" and delivery_order == "score"
-                and not (adjacent_reply or later_n or min_sessions or delta_requested)):
-            from .retrieval_core import RecallCopyFamilies
-
-            copy_options["copy_families"] = RecallCopyFamilies()
-        else:
-            copy_filter = {"mode": "all", "status": "skipped_delivery_mode"}
-    identity_rows = duplicate_identity_rows(
-        engine, ordered, deadline=deadline, **copy_options,
-        **((time_window or {}) if copy_options else {}),
-    )
-    ordered = collapse_duplicate_candidates(ordered, identity_rows, **copy_options)
-    if copy_options:
-        families = copy_options["copy_families"]
-        if families.canonical is None:
-            copy_filter = {"mode": "all", "status": "skipped_marker_unavailable"}
-        else:
-            folded_copies = families.grouped > 0
-            copy_filter = {"mode": "all", "status": "applied", "grouped": families.grouped}
+    identity_rows = duplicate_identity_rows(engine, ordered, deadline=deadline)
+    ordered = collapse_duplicate_candidates(ordered, identity_rows)
     fts_arm_index = arm_order.index("fts") if "fts" in arm_order else None
     now = time.time()
     scope_session_ids = set(_recent._recent_conversation_scope_session_ids(engine))
+    current_session = str(engine.current_session_id or "")
+    # The bonus is for the running chat, also under the ids it had before a compaction, not for the chat before it.
+    bonus_session_ids = {current_session} if current_session else set()
+    try:
+        if current_session:
+            bonus_session_ids.update(_recent._snapshot_raw_sessions(engine._store.connection, [current_session], engine)[0])
+    except Exception as exc:
+        logger.debug("LCM read of the running chat's earlier parts failed: %s", exc)
     try:  # #1931: the current session's delegated subagents share its scope boost (only child hits need it)
         if any(entry.get("hit", {}).get("source") == _SUBAGENT_SOURCE for entry in ordered):
-            scope_session_ids.update(engine._store.session_lineage_descendants(str(engine.current_session_id or "")))
+            descendants = engine._store.session_lineage_descendants(current_session)
+            scope_session_ids.update(descendants)
+            bonus_session_ids.update(descendants)
     except Exception as exc:
         logger.debug("LCM subagent scope read failed: %s", exc)
-    ordered = apply_prior(
-        ordered, scope_session_ids, now, scope_bias,
-        recency_floor=kwargs.get("recency_floor", getattr(engine._config, "recall_recency_floor", 0.5)),
-    )
+    fused = ordered
     window = rows_in_window(identity_rows, scope_session_ids, live_messages)
-    ordered = window_rows_last(ordered, window)
-    # The #950 anchor is for a message the model does not have: it must not bring one of the window back.
+    # An own answer is only a copy, so it goes behind the messages of the window too.
+    own = {store_id for hit in (entry["hit"] for entry in fused) if (store_id := hit.get("store_id")) is not None
+           and is_own_answer(identity_rows.get(store_id, hit))}
+
+    def _placed(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        entries = apply_prior(
+            entries, bonus_session_ids, now, scope_bias,
+            recency_floor=kwargs.get("recency_floor", getattr(engine._config, "recall_recency_floor", 0.5)),
+        )
+        return window_rows_last(window_rows_last(entries, window), own)
+
+    ordered = _placed(fused)
+    # -- While the message index is being built, the page the word search alone would give stands (index_reach). --
+    word_order: list[dict[str, Any]] = []
+    history_missing = index_reach is not None and (
+        index_reach[3] - index_reach[2] > min(_LCM_RECALL_INDEX_LAG_ROWS, index_reach[2]))
+    if index_reach is not None and fts_arm_index is not None and len(arm_order) > 1 and arm_weights[fts_arm_index] > 0:
+        k = _LCM_RECALL_WORDS_ONLY_RRF_K if dispatch_timings is not None else _LCM_RECALL_RRF_K
+        word_order = _placed([{**entry, "rrf_score": arm_weights[fts_arm_index] / (k + entry["ranks"][fts_arm_index])}
+                              for entry in fused if fts_arm_index in entry["ranks"]])
+        if history_missing:
+            chunk = arm_order.index("chunk") if "chunk" in arm_order else -1
+            nearest = sorted((entry for entry in ordered if chunk in entry["ranks"] and arm_weights[chunk] > 0),
+                             key=lambda entry: entry["ranks"][chunk])
+            joined = {_hit_identity(entry["hit"]): entry for entry in ordered}
+            ordered = words_then_meaning(word_order, window_rows_last(window_rows_last(nearest, window), own), ordered, limit)
+            ordered = window_rows_last(window_rows_last(ordered, window), own)
+            # word_order's copies carry the score of the words alone; proactive recall drops hits by their score.
+            ordered = [joined[_hit_identity(entry["hit"])] for entry in ordered]
+    # The #950 anchor is for a message the model does not have: it must not bring one of the window or an own answer back.
+    behind = window | own
     anchor_hits = {
-        **arm_hits, "fts": [hit for hit in arm_hits.get("fts", ()) if hit.get("store_id") not in window],
-    } if window else arm_hits
+        **arm_hits, "fts": [hit for hit in arm_hits.get("fts", ()) if hit.get("store_id") not in behind],
+    } if behind else arm_hits
 
     # -- Optional rerank stage (default OFF): a pure rank-REORDER within the top
     #    window of the post-prior order (no score splicing onto the RRF scale). --
@@ -6127,32 +6114,37 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     #    Proactive recall passes ``fts_anchor=False`` (an internal keyword, not
     #    a tool argument): it filters hits by a score floor after the call, so
     #    an FTS-only anchor below that floor would displace an eligible hit. --
-    # -- Optional adjacent replies (default OFF), before the FTS anchor so the
-    #    #950 anchor guarantee still holds over the final window. --
-    adjacent_pairs, adjacent_unavailable = [], None
-    if delivery_unit != "session" and adjacent_reply:
-        ordered, adjacent_pairs, adjacent_unavailable = _lcm_recall_adjacent_reply(
-            engine, ordered, identity_rows, limit=limit, deadline=deadline,
-            excluded=excluded_session_ids, allowed=candidate_session_ids,
-            **({"time_window": time_window} if time_window else {}),
-        )
     fts_anchor_info: dict[str, Any] | None = None
     if bool(kwargs.get("fts_anchor", True)) and bool(
         getattr(engine._config, "recall_fts_anchor", True)
-    ):
+    ) and not (word_order and history_missing):  # that page is the word search's own
         ordered, fts_anchor_info = place_fts_anchor(
             ordered, anchor_hits, arm_order, limit, arm_weights=arm_weights
         )
+    # -- A few messages missing: the page a complete index gives, except that newest messages the words find stay on it,
+    #    this chat's own on up to half of the places, those of other chats on up to a quarter.
+    #    Proactive recall keeps out as with the anchor: it drops hits by their own score. --
+    if word_order and not history_missing and kwargs.get("fts_anchor", True):
+        # The best word hit keeps its place, whether #950 moved it or it stood on the page by itself.
+        at = fts_anchor_index(ordered, anchor_hits, arm_order, limit, arm_weights) if fts_anchor_info is not None else None
+        anchored = ordered[at] if at is not None and at < limit else None
+        late = [entry for entry in word_order[:limit] if entry["hit"].get("node_id") is None
+                and not index_reach[0] <= entry["hit"]["store_id"] <= index_reach[1]
+                and entry["hit"]["store_id"] not in behind]
+        mine = [entry for entry in late if entry["hit"].get("session_id") in scope_session_ids]
+        others = [entry for entry in late if entry["hit"].get("session_id") not in scope_session_ids]
+        ordered = keep_word_hits(ordered, mine[:(limit + 1) // 2] + others[:limit // 4], limit, anchor=anchored)
+        if anchored is not None and fts_anchor_info["fired"]:
+            fts_anchor_info["position"] = next(i for i, entry in enumerate(ordered, 1) if entry is anchored)
     # -- Best summary for the lowest other one; every message keeps its place, also the anchored one and those of the window.
     #    Proactive recall keeps out with the same internal keyword: it drops hits by their own score.
-    #    Answer mode, the session floor, later statements and extra entries choose messages by what is already
+    #    Answer mode and the session floor choose messages by what is already
     #    shown (a summary counts for its chat and its first source message), so there a swap could cost one. --
-    extra_n = _recall_extra_entries(kwargs.get("extra_entries", getattr(engine._config, "recall_extra_entries", 0)))
-    if (detail == "snippets" and delivery_unit == "hits" and not (min_sessions or later_n or extra_n)
+    if (detail == "snippets" and not min_sessions
             and kwargs.get("fts_anchor", True)):
         ordered = swap_in_best_summary(ordered, arm_hits, limit)
     anchor_index = (fts_anchor_info["position"] - 1 if fts_anchor_info["fired"] else
-                    fts_anchor_index(ordered, anchor_hits, arm_order, limit, arm_weights)) if (later_n or min_sessions) and fts_anchor_info is not None else None
+                    fts_anchor_index(ordered, anchor_hits, arm_order, limit, arm_weights)) if min_sessions and fts_anchor_info is not None else None
     protected_entry = ordered[anchor_index] if anchor_index is not None else None
     session_floor_info = None
     if min_sessions:
@@ -6161,13 +6153,6 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         if fts_anchor_info is not None and fts_anchor_info["fired"]:
             fts_anchor_info["position"] = next(
                 i for i, entry in enumerate(ordered, 1) if entry is protected_entry)
-    place_later = partial(
-        _lcm_recall_later_statements, engine, identity_rows=identity_rows, n=min(later_n, limit),
-        deadline=deadline, excluded=excluded_session_ids, allowed=candidate_session_ids,
-        query=query, fts_arm_index=fts_arm_index,
-        fts_anchor_identity=_hit_identity(protected_entry["hit"]) if protected_entry is not None else None,
-        **({"time_window": time_window} if time_window else {}),
-    ) if later_n and delivery_unit != "session" else None
 
     _annotate_subagent_lineage(engine, [entry["hit"] for entry in ordered if isinstance(entry.get("hit"), dict)])
     # Only the model's own call follows config; internal callers pin it off.
@@ -6176,18 +6161,6 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         if kwargs.get("summary_event_time", getattr(engine._config, "recall_summary_event_time", False))
         else None
     )
-    session_delivery = None
-    if delivery_unit == "session":
-        from .recall_session import deliver_session
-        session_delivery = partial(
-            deliver_session, engine=engine, deadline=deadline, excluded=excluded_session_ids,
-            allowed=candidate_session_ids, seen_refs=seen_refs, delta_requested=delta_requested,
-            event_time_fields=_lcm_recall_event_time,
-            stored_date=_lcm_recall_stored_date if dispatch_timings is not None else None,
-            occurrence=include_occurrence_time,
-            summary_leads=summary_leads, elapsed_for_answer=timing.for_answer,
-            **({"summary_event_time": read_summary_event_time} if read_summary_event_time else {}),
-        )
     result = recall_delivery.deliver_recall(
         ordered,
         query=query,
@@ -6217,20 +6190,16 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         session_floor_info=session_floor_info,
         fts_rerun=fts_rerun,
         summary_leads=summary_leads,
-        session_hint=partial(
-            _lcm_recall_session_hint, engine, **({"time_window": time_window} if time_window else {}),
-        ) if kwargs.get("session_hints", getattr(engine._config, "recall_session_hints", False)) else None,
         guidance_v2=kwargs.get("recall_guidance", getattr(engine._config, "recall_guidance", "v1")) == "v2",
         limit_cap=_LCM_RECALL_LIMIT_CAP,
         snippet_chars=_LCM_RECALL_SNIPPET_CHARS,
+        fill_snippets=kwargs.get("fill_snippets", True),
         response_char_cap=_LCM_RECALL_RESPONSE_CHAR_CAP,
         per_session_limit=_LCM_RECALL_ANSWER_READY_PER_SESSION_LIMIT,
         expanded_hit_limit=_LCM_RECALL_ANSWER_READY_EXPANDED_HIT_LIMIT,
         content_chars=_LCM_RECALL_ANSWER_READY_CONTENT_CHARS,
         strict_selector_factory=partial(_LcmRecallStrictSelector, engine=engine),
         hydrate=partial(_lcm_recall_answer_ready_content, engine),
-        read_snippet_windows=partial(_lcm_recall_snippet_windows, engine),
-        read_extra_entries=partial(_lcm_recall_snippet_windows, engine, extra_entries=True),
         read_event_time=partial(_lcm_recall_event_time_rows, engine),
         event_time_fields=_lcm_recall_event_time,
         read_occurrence_source=lambda store_id: (
@@ -6238,36 +6207,14 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             engine._store.get(store_id),
         ),
         rerank_enabled=lambda: bool(getattr(engine._config, "rerank_enabled", False)),
-        session_delivery=session_delivery,
-        adjacent_reply=adjacent_pairs,
-        adjacent_reply_unavailable=adjacent_unavailable,
-        place_later=place_later,
-        extra_entries=extra_n,
-        snippet_window_hits=_recall_snippet_window_hits(
-            kwargs.get("snippet_window_hits", getattr(engine._config, "recall_snippet_window_hits", 0)),
-        ),
-        delivery_order=delivery_order,
         **({"time_window": time_window} if time_window else {}),
         **({"time_zone": time_zone} if time_zone is not None else {}),
         **({"incomplete": incomplete} if incomplete else {}),
+        **({"indexed": indexed_sentence(*index_reach[2:])} if index_reach and history_missing else {}),
         **({"read_summary_event_time": read_summary_event_time} if read_summary_event_time else {}),
     )
-    if delivery_unit == "session":
-        return result
-    if copy_filter is not None:
-        # A receipt alone must not change which hits or event fields fit the cap.
-        response = json.loads(result)
-        provenance = response["provenance"]
-        provenance["copy_filter"] = copy_filter
-        if folded_copies:
-            # Preserve the grouped receipt's position immediately after ordering.
-            keys = list(provenance)
-            for key in keys[keys.index("ordering") + 1:-1]:
-                provenance[key] = provenance.pop(key)
-        encoded = json.dumps(response, ensure_ascii=detail == "snippets")
-        result = encoded if len(encoded) <= _LCM_RECALL_RESPONSE_CHAR_CAP else result
     if dispatch_timings is not None:
-        result = _lcm_recall_with_stored_dates(result, ensure_ascii=detail == "snippets")
+        result = _lcm_recall_with_stored_dates(result, engine_calendar(engine), ensure_ascii=detail == "snippets")
     return result
 
 
@@ -6339,6 +6286,32 @@ def _lcm_store_has_live_chunk_vectors(conn: sqlite3.Connection) -> bool:
         if "no such table" not in str(exc):
             raise
         return False
+
+
+def _kept_local_model(engine: "LCMEngine") -> str:
+    """Why the store goes on with another local model than this process's, and what helps; empty when it does not."""
+    from . import command
+    from .embedding_maintenance import _other_local_model, local_model_was_active
+
+    config = engine._config
+    try:
+        with closing(command._embedding_read_connection(engine._store.db_path)) as conn:
+            other = _other_local_model(config, command._embedding_current_profile(conn), command._chunk_current_profile(conn))
+    except Exception:  # noqa: BLE001 - the readiness line reports an unreadable store
+        return ""
+    if not other:
+        return ""
+    if not str(config.embedding_model or "").strip():
+        # The model alone would switch search by meaning off: it never selects a provider.
+        small = " and LCM_EMBEDDINGS_ENABLED=true (2 or fewer processors)" if default_semantic_cpu_limited(config) else ""
+        return (f"the store's vectors are from the local model {other}, and this process names no model, so they stay and are "
+                f"not used here; set LCM_EMBEDDING_PROVIDER=fastembed and LCM_EMBEDDING_MODEL={other}{small} to use them, or "
+                "name another model there to index the store again with that one, then restart Hermes")
+    if local_model_was_active(engine._store.db_path, config):
+        return (f"the store's vectors are from the local model {other}, which another process set after this one had started "
+                f"with {config.embedding_model}; set LCM_EMBEDDING_MODEL to the same model for every process on this store, "
+                "then restart them")
+    return ""  # the next background pass puts this process's model in its place
 
 
 def _embedding_readiness(engine: "LCMEngine", probe: dict[str, Any]) -> str:
@@ -6451,6 +6424,9 @@ def _embedding_provider_health_check(engine: "LCMEngine") -> dict[str, Any]:
     if cpu_limited:
         detail.update(cpu_limited=True, effective_cpus=effective_cpus(), cpu_limit_reason=(
             f"semantic recall limited on this host ({effective_cpus():g} effective CPUs); full-text recall is active"))
+    if "readiness" in detail and probe.get("available") and (kept := _kept_local_model(engine)):
+        detail["reason"] = kept
+        return {"check": "embedding_provider_health", "status": "warn", "detail": detail}
     readiness = str(detail.get("readiness", ""))
     if readiness.startswith("model: present;"):
         coverage = readiness.split("coverage: ", 1)[1].split(";", 1)[0].removesuffix(" summaries")
@@ -6497,7 +6473,9 @@ def _embedding_provider_health_check(engine: "LCMEngine") -> dict[str, Any]:
                 "detail": detail,
             }
         model = str(probe.get("model") or "")
-        db_path = Path(engine._store.db_path).resolve()
+        from .retrieval_core import _store_resolved_db_path
+
+        db_path = _store_resolved_db_path(engine._store)
         conn = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)
         try:
             stale_tasks = []
@@ -6840,7 +6818,7 @@ _LCM_STATUS_EMBEDDING_ESTIMATE_TIMEOUT_S = 0.5
 
 def _lcm_status_embeddings(engine) -> dict[str, Any]:
     from . import command
-    from .command_status import _embedding_backlog_label, local_index_note
+    from .command_status import _embedding_backlog_label, held_chunks_note, local_index_note
 
     enabled = bool(getattr(engine._config, "embeddings_enabled", False))
     result: dict[str, Any] = {"enabled": enabled}
@@ -6917,6 +6895,11 @@ def _lcm_status_embeddings(engine) -> dict[str, Any]:
                 result["local_index"] = note
         except Exception:  # noqa: BLE001 - the note is advisory
             logger.debug("Local embedding index note failed", exc_info=True)
+        try:
+            if note := held_chunks_note(engine, conn, command._chunk_current_profile(conn)):
+                result["held_chunks"] = note
+        except Exception:  # noqa: BLE001 - the note is advisory
+            logger.debug("Held embedding chunk note failed", exc_info=True)
     return result
 
 
@@ -6925,7 +6908,7 @@ def _lcm_status_config(engine) -> dict[str, Any]:
         "fresh_tail_count": engine._config.fresh_tail_count,
         "fresh_tail_max_tokens": engine._config.fresh_tail_max_tokens,
         "leaf_chunk_tokens": engine._config.leaf_chunk_tokens,
-        "recall_delivery_unit": getattr(engine._config, "recall_delivery_unit", "hits"),
+        "recall_delivery_unit": "hits",
         "leaf_target_ratio": getattr(
             engine._config, "leaf_target_ratio", LCMConfig.leaf_target_ratio
         ),
@@ -7350,6 +7333,7 @@ def lcm_doctor(args: Dict[str, Any], **kwargs) -> str:
             + len(payload_risks["heartbeat_noise_rows"])
         )
         missing_externalized_refs = int(externalized_integrity.get("externalized_payload_refs_missing", 0) or 0)
+        suspicious_count += externalized_stats.get("externalized_payload_damaged", 0)
         checks.append({
             "check": "payload_storage",
             "status": "warn" if suspicious_count or missing_externalized_refs else "pass",

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.behaviour.reconcile_trace_harness import install_clock
+from tests.behaviour.reconcile_trace_harness import install_clock, without_send_times
 from tests.messages_snapshot import summary_nodes_snapshot_columns
 from tests.test_issue_2055_emission_writes import PATHS, prepare_path
 from tests.test_issue_2055_ingest_ledger_writes import engines as _engines
@@ -51,6 +51,7 @@ def snapshot(engine, before, returned, raised, trace):
 
 def observation(engines, monkeypatch, path, mode, name="case"):
     install_clock(monkeypatch)
+    without_send_times(monkeypatch)
     engine = engines(name=name, mode=mode)
     engine._hermes_home = "fixture-home"
     monkeypatch.setattr(engine, "_host_uid_lineage_key", lambda *a, **kw: ("fixture-lineage", None))

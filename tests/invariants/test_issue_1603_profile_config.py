@@ -224,7 +224,7 @@ def test_scope_failure_uses_defaults(host, load_profile, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("api", ["full", "absent", "nonrouting_failure"])
 def test_no_scope_snapshot_matches_main(host, load_profile, monkeypatch, tmp_path, api):
-    """All dataclass fields equal the main d411e404 fixture, not selected values."""
+    """All active dataclass fields equal the main d411e404 fixture."""
     fixture = json.loads((ROOT / "tests/fixtures/issue_1603_single_profile.json").read_text())
     for key, value in fixture["env"].items():
         monkeypatch.setenv(key, value)
@@ -242,7 +242,9 @@ def test_no_scope_snapshot_matches_main(host, load_profile, monkeypatch, tmp_pat
     module, _ = load_profile(register=False)
     config = importlib.import_module(module.__name__ + ".config")
     with host.bind(tmp_path):
-        assert asdict(config.LCMConfig.from_env()) == {**fixture["expected"], "allow_shared_database": False}
+        removed = {spec.name for spec in config.ENV_FIELD_SPECS if spec.removed}
+        actual = {name: value for name, value in asdict(config.LCMConfig.from_env()).items() if name not in removed}
+        assert actual == {**fixture["expected"], "allow_shared_database": False}
         for key in ("VOYAGE_API_KEY", "SILICONFLOW_API_KEY", "LCM_EMBEDDING_API_KEY"):
             assert config.lcm_env_get(key) == fixture["env"][key]
         command = importlib.import_module(module.__name__ + ".command")
@@ -364,6 +366,7 @@ def test_environment_read_inventory():
         ("embedding_provider.py", "_switch_off_ort_reports"):
             "ORT_DISABLE_TELEMETRY: ONNX Runtime's own process-wide switch, not profile configuration (#3769)",
         ("inactive_record.py", "_process_start"): "LC_ALL=C subprocess for ps process identity, not profile configuration",
+        ("recent.py", "_person_asks"): "HERMES_KANBAN_TASK: Hermes marks the process of a kanban worker, not profile configuration",
         ("runtime_identity.py", "_git"):
             "GIT_OPTIONAL_LOCKS=0 subprocess for the git status probe: the process environment is passed through "
             "to git, not profile configuration (#2884)",
@@ -383,9 +386,12 @@ def test_environment_read_inventory():
             "Claude Code launcher through reader-override.json, never profile configuration",
         ("cloud_reader.py", "__init__"):
             "cloud recall merger process: a reader process gets the merger's environment, plus LCMX_DAYS_FROM (the "
-            "caller's home) for another store; never read as profile configuration (#3692)",
+            "caller's home) and LCMX_DAYS_ZONE (its store's own time zone) for another store; never read as profile "
+            "configuration (#3692, #3280)",
         ("mcp_reader.py", "main"):
-            "lcm-x mcp reader process: LCMX_DAYS_FROM, the home whose day settings the merger asks for (#3692)",
+            "lcm-x mcp reader process: LCMX_DAYS_FROM and LCMX_DAYS_ZONE, the home whose day settings the merger asks "
+            "for and the time zone of that home's store (#3692, #3280)",
+        ("rollup_periods.py", "_machine_zone"): "TZ: the zone of the process's own clock, not profile configuration (#3280)",
         ("docs/process/evidence/1880-persisted-hold/compat_probe.py", "main"):
             "synthetic compatibility proof tool: isolated home and lazy-install controls only",
         ("docs/process/evidence/1880-persisted-hold/cost/cost_probe.py", "main"):
@@ -466,9 +472,6 @@ def scheduled_profiles(host, load_profile, tmp_path, monkeypatch, api):
             "LCM_EMBEDDINGS_ENABLED": "false",
             "LCM_EMBEDDING_PROVIDER": "voyage",
             "LCM_EMBEDDING_MODEL": "voyage-4",
-            "LCM_ASSERTIONS_ENABLED": "true",
-            "LCM_ASSERTION_EXTRACTION_ENABLED": "true",
-            "LCM_ASSERTION_EXTRACTION_MODEL": f"fixture/{name}",
         }
         home.mkdir()
         (home / ".env").write_text("\n".join(f"{key}={value}" for key, value in mapping.items()))
@@ -809,30 +812,6 @@ def test_profile_bound_resets_lcm_turn_state(host, scheduled_profiles):
         assert worker.submit(wrapped).result(timeout=3) == ("fixture-B", None, True)
     finally:
         worker.shutdown()
-
-
-def test_assertion_worker_profile_model(host, scheduled_profiles, monkeypatch):
-    module, engine, home, mapping = scheduled_profiles
-    config = importlib.import_module(module.__name__ + ".config")
-    extraction = importlib.import_module(module.__name__ + ".assertion_extraction")
-    seen = []
-
-    def model_call(prompt, model, timeout):
-        seen.append((model, config.lcm_env_get("LCM_ASSERTION_EXTRACTION_MODEL")))
-        source = json.loads(prompt.split("EXACT_SOURCE:\n", 1)[1])
-        return json.dumps({"schema_version": 1, "source_store_id": source["store_id"],
-                           "source_content_sha256": source["content_sha256"],
-                           "assertions": [], "relations": []}), 0, 0
-
-    monkeypatch.setattr(extraction, "_call_structured_assertion_llm", model_call)
-    engine._session_id = "fixture-session"
-    messages = [{"role": "user", "content": "I prefer tea."}]
-    engine._store.append(engine._session_id, messages[0])
-    with host.bind(home, mapping):
-        assert engine._schedule_pre_compaction_assertions(messages)
-    assert engine._assertion_extraction_idle.wait(3)
-    assert seen == [("fixture/B", "fixture/B")]
-    assert engine._assertion_extraction_sources_failed == 0
 
 
 def test_routed_read_without_the_host_home_accessor_fails_closed(host, load_profile, tmp_path, monkeypatch):

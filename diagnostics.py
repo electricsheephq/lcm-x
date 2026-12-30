@@ -92,8 +92,10 @@ def damaged_store_answer(engine: Any, exc: BaseException) -> str | None:
 def fresh_sqlite_check(engine: Any, pragma: str) -> tuple[bool, str]:
     """Avoid stale FTS state; label fallback results before giving restore advice."""
     try:
+        from .retrieval_core import _store_resolved_db_path
+
         timeout = engine._store.connection.execute("PRAGMA busy_timeout").fetchone()[0] / 1000
-        uri = Path(engine._store.db_path).resolve().as_uri() + "?mode=ro"
+        uri = _store_resolved_db_path(engine._store).as_uri() + "?mode=ro"
         with closing(connect(uri, uri=True, timeout=timeout)) as conn:
             row = conn.execute(f"PRAGMA {pragma}").fetchone()
         return bool(row and row[0] == "ok"), str(row[0]) if row else "no response"
@@ -256,7 +258,9 @@ def doctor_guidance_for_check(check: dict[str, Any]) -> dict[str, Any] | None:
         heartbeat_rows = 0
         suspicious_rows = 0
         if isinstance(detail, dict):
-            missing_refs = int(detail.get("externalized_payload_refs_missing", 0) or 0)
+            # A damaged file is as unreadable as a missing one: harmless rows beside it are no all-clear.
+            missing_refs = int(detail.get("externalized_payload_refs_missing", 0) or 0) + int(
+                detail.get("externalized_payload_damaged", 0) or 0)
             heartbeat_rows = len(detail.get("heartbeat_noise_rows") or [])
             suspicious_rows = sum(
                 len(detail.get(key) or [])
@@ -304,7 +308,8 @@ def doctor_guidance_for_check(check: dict[str, Any]) -> dict[str, Any] | None:
             )
             warning_only = True
             rationale = "stale stored vectors affect only semantic recall, which is switched off"
-        elif isinstance(detail, dict) and str(detail.get("reason", "")).startswith("store's profile belongs to "):
+        elif isinstance(detail, dict) and str(detail.get("reason", "")).startswith(
+                ("store's profile belongs to ", "the store's vectors are from the local model ")):
             action = DOCTOR_ACTION_INSPECT
             command = detail["reason"]
             warning_only = True

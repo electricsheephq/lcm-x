@@ -8,11 +8,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from hermes_lcm import cloud_reader, message_copy, tools
+from hermes_lcm import cloud_reader, tools
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.readonly_store import ReadOnlySummaryDAG
 from hermes_lcm.vector_store import VectorStore
-from tests import test_lcm_recall, test_recall_later_statements
+from tests import test_lcm_recall
 from tests.test_adaptive_retrieval import _call, _engine, _start
 from tests.test_lcm_recall import (
     CURRENT,
@@ -22,7 +22,6 @@ from tests.test_lcm_recall import (
 )
 
 recall_engine = test_lcm_recall.recall_engine
-statements = test_recall_later_statements.statements
 
 START = 1_700_000_000
 END = START + 10
@@ -95,10 +94,18 @@ def test_bounds_filter_every_arm(recall_engine, monkeypatch, bounds, eligible):
     }
 
 
+def _index_with_sign_bits(engine):
+    """An index built with the removed LCM_EMBEDDING_BINARY_PRESCREEN: the next registration goes on with it."""
+    with closing(VectorStore(engine._store.db_path, config=engine._config)) as vectors:
+        for task in ("summary", "chunk"):
+            vectors.register_profile("mock-model", "mock", 2, task=task, revision="binprescreen")
+
+
 @pytest.mark.parametrize("binary", [False, True], ids=["exact", "binary"])
 def test_summary_covered_span_and_endpoint_fallbacks(recall_engine, monkeypatch, binary):
     engine = recall_engine
-    engine._config.embedding_binary_prescreen = binary
+    if binary:
+        _index_with_sign_bits(engine)
     monkeypatch.setattr(tools, "resolve_provider", lambda _config: MockProvider())
     late = END + 3 * 86_400
     inside = [
@@ -135,34 +142,10 @@ def test_answer_ready_summary_sources_honor_bounds(recall_engine, monkeypatch):
     assert [lead["node_id"] for lead in result["provenance"]["answer_ready"]["summary_leads"]] == [node]
 
 
-@pytest.mark.parametrize("feature", ["adjacent", "later", "session"])
-def test_delivery_neighbors_stay_in_window(recall_engine, monkeypatch, feature):
-    engine = recall_engine
-    engine._config.embeddings_enabled = False
-    engine._config.recall_adjacent_reply = feature == "adjacent"
-    engine._config.recall_later_statements = int(feature == "later")
-    engine._config.recall_delivery_unit = "session" if feature == "session" else "hits"
-    before = _message(engine, monkeypatch, CURRENT, "Ceramic records", START - 1)
-    inside = _message(engine, monkeypatch, CURRENT, "Kiln calibration?", MID)
-    after = _message(engine, monkeypatch, CURRENT, "Calibration completed.", END + 1, role="assistant")
-
-    unbounded_ids = {hit["store_id"] for hit in _recall(engine)["hits"]}
-    assert {inside, after} <= unbounded_ids
-    assert (before in unbounded_ids) == (feature == "session")
-    bounded = _recall(engine, time_from=START, time_to=END)
-    assert {hit["store_id"] for hit in bounded["hits"]} == {inside}
-    if feature == "session":
-        session, = bounded["provenance"]["delivery"]["sessions"]
-        assert session["seed_ids"] == [inside]
-        assert session["returned_id_ranges"] == [[inside, inside]]
-        assert "expand_hint" not in session
-
-
-@pytest.mark.parametrize("detail", ["snippets", "answer_ready", "session"])
+@pytest.mark.parametrize("detail", ["snippets", "answer_ready"])
 @pytest.mark.parametrize("has_source", [True, False], ids=["overlap", "creation-fallback"])
 def test_summary_source_pointers_stay_in_window(recall_engine, monkeypatch, detail, has_source):
     engine = recall_engine
-    engine._config.recall_session_hints = True
     monkeypatch.setattr(tools, "resolve_provider", lambda _config: MockProvider())
     earlier = _message(engine, monkeypatch, CURRENT, "Ceramic records", START - 1)
     inside = _message(engine, monkeypatch, CURRENT, "Ceramic temperature", MID)
@@ -171,10 +154,7 @@ def test_summary_source_pointers_stay_in_window(recall_engine, monkeypatch, deta
         created_at=MID, source_ids=[earlier, inside] if has_source else [earlier],
     )
     _seed_summary_vectors(engine, [(node, SCORE)])
-    if detail == "session":
-        engine._config.recall_delivery_unit = "session"
-    result = _recall(engine, include="summaries", time_from=START, time_to=END,
-                     detail="answer_ready" if detail == "answer_ready" else "snippets")
+    result = _recall(engine, include="summaries", time_from=START, time_to=END, detail=detail)
 
     if detail == "snippets":
         hit, = result["hits"]
@@ -182,18 +162,12 @@ def test_summary_source_pointers_stay_in_window(recall_engine, monkeypatch, deta
         assert hit.get("store_id") == (inside if has_source else None)
     else:
         assert [hit["store_id"] for hit in result["hits"]] == ([inside] if has_source else [])
-        if detail == "answer_ready":
-            lead, = result["provenance"]["answer_ready"]["summary_leads"]
-            assert lead["node_id"] == node
-            if has_source:
-                assert lead["session_hint"].endswith(f"anchor_store_id={inside})")
-                assert lead["store_id"] == inside
-            else:
-                assert "session_hint" not in lead
-                assert "store_id" not in lead
-        elif not has_source:
-            lead, = result["provenance"]["delivery"]["summary_leads"]
-            assert lead["node_id"] == node
+        lead, = result["provenance"]["answer_ready"]["summary_leads"]
+        assert lead["node_id"] == node
+        if has_source:
+            assert lead["store_id"] == inside
+        else:
+            assert "store_id" not in lead
 
 
 def test_summary_source_limit_applies_after_time_filter(recall_engine, monkeypatch):
@@ -224,55 +198,11 @@ def test_readonly_dag_filters_summary_sources_before_limit(recall_engine, monkey
         conn.close()
 
 
-def test_session_delivery_keeps_time_straddling_tool_group_atomic(recall_engine, monkeypatch):
-    engine = recall_engine
-    engine._config.embeddings_enabled = False
-    engine._config.recall_delivery_unit = "session"
-    with monkeypatch.context() as patch:
-        patch.setattr(tools.time, "time", lambda: MID)
-        call = engine._store.append(CURRENT, {
-            "role": "assistant", "content": "kiln calibration",
-            "tool_calls": [{"id": "test-call", "type": "function",
-                            "function": {"name": "lookup", "arguments": "{}"}}],
-        })
-        patch.setattr(tools.time, "time", lambda: END + 1)
-        reply = engine._store.append(CURRENT, {
-            "role": "tool", "content": "calibrated", "tool_call_id": "test-call",
-        })
-
-    assert [hit["store_id"] for hit in _recall(engine)["hits"]] == [call, reply]
-    bounded = _recall(engine, time_from=START, time_to=END)
-    assert bounded["hits"] == []
-    assert f"store_id={reply}" not in json.dumps(bounded)
-
-
-def test_copy_occurrences_stay_in_window(recall_engine, monkeypatch):
-    engine = recall_engine
-    engine._config.embeddings_enabled = False
-    engine._config.recall_hide_copies = "all"
-    content = "Kiln calibration records"
-    kept = _message(engine, monkeypatch, CURRENT, content, MID)
-    edge = _message(engine, monkeypatch, CURRENT, content, END)
-    future = _message(engine, monkeypatch, CURRENT, content, 1_800_000_000)
-    assert message_copy.mark_copies(engine._store)["copies_marked"] == 2
-    for bounds, count, latest, stamp in [
-        ({}, 2, future, 1_800_000_000),
-        ({"time_from": START, "time_to": END}, 1, edge, END),
-    ]:
-        hit, = _recall(engine, **bounds)["hits"]
-        assert hit["store_id"] in {kept, edge, latest}
-        assert hit["copy_occurrences"] == {"count": count, "latest_store_id": latest, "latest_timestamp": stamp}
-        if bounds:
-            assert future not in hit.get("duplicate_store_ids", [])
-    hit, = _recall(engine, time_from=START, time_to=MID)["hits"]
-    assert hit["store_id"] == kept
-    assert "copy_occurrences" not in hit
-
-
 @pytest.mark.parametrize("binary", [False, True], ids=["exact", "binary"])
 def test_healthy_vectors_outside_window_are_empty_not_unavailable(recall_engine, monkeypatch, binary):
     engine = recall_engine
-    engine._config.embedding_binary_prescreen = binary
+    if binary:
+        _index_with_sign_bits(engine)
     monkeypatch.setattr(tools, "resolve_provider", lambda _config: MockProvider())
     text = "ceramic archive"
     outside = _message(engine, monkeypatch, CURRENT, text, START - 1)
@@ -453,11 +383,16 @@ def test_adaptive_recall_passes_bounds(tmp_path, monkeypatch):
         engine.shutdown()
 
 
-def test_no_window_preserves_unbounded_response_bytes(statements):
-    engine, _, _ = statements
-    golden = json.loads((Path(__file__).parent / "fixtures/recall_later_statements_golden.json").read_text())
+def test_no_window_preserves_unbounded_response_bytes(recall_engine, monkeypatch):
+    engine = recall_engine
+    engine._config.embeddings_enabled = False
+    monkeypatch.setattr(tools.time, "time", lambda: 1700000200)
+    for session, text, stamp in (("old", "orchidpassport My favorite hobby is pottery.", 1700000000),
+                                 ("new", "My favorite hobby is now watercolor painting.", 1700000100)):
+        engine._store.append(session, {"role": "user", "content": text, "timestamp": stamp})
+    golden = json.loads((Path(__file__).parent / "fixtures/recall_default_golden.json").read_text())
     for detail, expected in golden.items():
-        response = test_recall_later_statements.invoke(engine, detail)
+        response = tools.lcm_recall({"query": "orchidpassport", "limit": 4, "detail": detail}, engine=engine)
         assert "time_window" not in json.loads(response)
         assert response == tools.lcm_recall({
             "query": "orchidpassport", "limit": 4, "detail": detail,

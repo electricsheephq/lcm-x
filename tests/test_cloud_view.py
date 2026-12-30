@@ -25,6 +25,7 @@ from hermes_lcm import claude_code_store as cc, cloud_copy as cp, cloud_view as 
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryDAG, SummaryNode
 from hermes_lcm.db_bootstrap import ensure_chunk_tables, ensure_embedding_tables
+from tests.legacy_facts import add_entity_tables
 from tests.test_claude_code_store import _entry, _transcript
 from tests.test_cloud_copy import fixture as _upload_fixture, grow, pub
 
@@ -859,9 +860,8 @@ def test_r4_tables_before_reuse(world, kind, removal, existing):
     db = copy / 'gen-1/lcm.db'
     sql(home / 'lcm.db', "DELETE FROM metadata WHERE key LIKE 'capture:forgotten:%'")
     if kind == 'entity':
-        from hermes_lcm.entity_store import EntityStore
-        with closing(EntityStore(db, profile_key='synthetic-profile')) as entities:
-            entities.create_entity('synthetic entity')
+        with closing(sqlite3.connect(db)) as conn:
+            add_entity_tables(conn, cites=[1])
         assert cc.leave_readable(db)
     else:
         sql(db, 'CREATE TABLE future_feature(value TEXT)')
@@ -892,9 +892,8 @@ def test_r4_empty_removed_links(world, kind):
     sql(home / 'lcm.db', "DELETE FROM metadata WHERE key LIKE 'capture:forgotten:%'")
     db = copy / 'gen-1/lcm.db'
     if kind == 'entity':
-        from hermes_lcm.entity_store import EntityStore
-        with closing(EntityStore(db, profile_key='synthetic-profile')) as entities:
-            entities.create_entity('synthetic entity')
+        with closing(sqlite3.connect(db)) as conn:
+            add_entity_tables(conn, cites=[1])
         assert cc.leave_readable(db)
     else:
         sql(db, 'CREATE TABLE future_feature(value TEXT)')

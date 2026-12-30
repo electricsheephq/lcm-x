@@ -98,14 +98,9 @@ def test_busy_summary_fallback(recall_case, full_text_slots, monkeypatch, caplog
     assert "fts_runs=busy" in timing
 
 
-@pytest.mark.parametrize("optional", [False, True], ids=["no-semantic-hits", "exact"])
-def test_busy_rerun_keeps_capped_reason(recall_case, full_text_slots, monkeypatch, caplog, optional):
+def test_busy_rerun_keeps_capped_reason(recall_case, full_text_slots, monkeypatch, caplog):
     case = recall_case
-    case.engine._config.recall_exact_rerun_enabled = optional
-    if optional:
-        monkeypatch.setattr(lcm_tools, "resolve_provider", lambda _config: MockProvider())
-    else:
-        monkeypatch.setattr(lcm_tools, "_resolve_recall_provider", lambda *a, **k: None)
+    monkeypatch.setattr(lcm_tools, "_resolve_recall_provider", lambda *a, **k: None)
     real_fts = lcm_tools._lcm_recall_fts_arm
 
     def rerun_with_busy_pool(engine, query, *, deadline, **kwargs):
@@ -140,21 +135,14 @@ def test_proactive_recall_injects_semantic_hit_when_full_text_is_busy(tmp_path, 
         engine.shutdown()
 
 
-@pytest.mark.parametrize(("second", "code"), [("real", "ok"), ("expire", "expired"), ("fail", "error")])
+@pytest.mark.parametrize(("second", "code"), [("real", "ok"), ("fail", "error")])
 def test_timing_logs_capped_attempt_and_rerun_outcome(recall_case, full_text_slots, monkeypatch, caplog, second, code):
     case = recall_case
-    if second == "expire":
-        case.engine._config.recall_exact_rerun_enabled = True
-        monkeypatch.setattr(lcm_tools, "resolve_provider", lambda _config: MockProvider())
-    else:
-        monkeypatch.setattr(lcm_tools, "_resolve_recall_provider", lambda *a, **k: None)
+    monkeypatch.setattr(lcm_tools, "_resolve_recall_provider", lambda *a, **k: None)
     case.make_fts(second=second)
     result, timing = _dispatch(case, caplog, query=f'"{QUERY}"')
 
     assert result["provenance"]["fts_rerun"] is True
-    if second == "expire":
-        assert "full-text rerun expired" in _reasons(result)
-        assert "timeout" not in result
     assert f"fts_runs=capped,{code}" in timing
 
 

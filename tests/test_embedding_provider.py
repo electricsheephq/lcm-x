@@ -1391,7 +1391,8 @@ def test_fastembed_timeout_capacity_is_bounded_until_worker_exits_latency(monkey
 def test_fastembed_preflight_and_capacity_fail_before_dispatch(monkeypatch, tmp_path):
     FakeFastembedModel.constructions = []
     monkeypatch.setattr(provider_mod, "_load_fastembed", lambda: FakeFastembedModel)
-    provider = FastembedProvider("missing", cache_dir=tmp_path, timeout=0.01)
+    # The missing model is the subject here, not the deadline: a slow machine needs more than 10 ms to start the worker.
+    provider = FastembedProvider("missing", cache_dir=tmp_path, timeout=10)
     dispatched: list[tuple[int, ...]] = []
 
     with pytest.raises(ProviderNotWarmedUp):

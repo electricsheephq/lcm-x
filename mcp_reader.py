@@ -29,13 +29,13 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, Iterator, MutableMapping, TextIO
 
 from . import embedding_provider, retrieval_core, schemas, tokens, tools
 from .command import _resolve_storage_dtype, _resolve_store_dim
 from .config import LCMConfig
 from .ingest_protection import embedding_provider_requires_privacy
+from .message_content import own_letters
 from .readonly_store import (
     ReadOnlyLifecycleStateStore,
     ReadOnlyMessageStore,
@@ -50,9 +50,9 @@ from .readonly_store import (
     stem_usable,
     store_uuid_for,
 )
-from .rollup_periods import RollupCalendar
+from .rollup_periods import RollupCalendar, unopened_calendar
 from .store import build_message_trigram_fts_spec
-from .vector_store import _VECTOR_BYTEORDER, EmbeddingIdentity, VectorStore
+from .vector_store import _BINARY_PRESCREEN_REVISION_TAG, _INT8_DTYPE, _VECTOR_BYTEORDER, EmbeddingIdentity
 
 logger = logging.getLogger(__name__)
 
@@ -191,13 +191,11 @@ def disabled_tool_names(environ: MutableMapping[str, str] | None = None) -> set[
     return {part.strip() for part in raw.split(",") if part.strip()}
 
 
-def tool_definitions(disabled: set[str], config: LCMConfig | None = None) -> list[dict[str, Any]]:
+def tool_definitions(disabled: set[str], config: LCMConfig | None = None,
+                     calendar: RollupCalendar | None = None) -> list[dict[str, Any]]:
     selected = list(READER_TOOLS.values())
-    if getattr(config, "recall_delivery_unit", "hits") == "session":
-        from .recall_session import session_schema
-        selected = [session_schema(s) for s in selected]
     selected = schemas.recall_guidance_schemas(selected, getattr(config, "recall_guidance", "v1"))
-    selected = schemas.local_day_schemas(selected, RollupCalendar.from_config(config))
+    selected = schemas.local_day_schemas(selected, calendar or RollupCalendar.from_config(config))
     return [{"name": name, "description": schema.get("description", "") + READER_NOTE,
              "inputSchema": schema.get("parameters") or {"type": "object", "properties": {}},
              "annotations": {"readOnlyHint": True}}  # every reader tool only reads the store
@@ -287,7 +285,7 @@ class StoreReader:
         self.disabled = disabled_tool_names(environ)
         self._provider: Any = None
         self._provider_problem = ""
-        self._expected_identity: dict[str, str | None] = {}
+        self._expected_identity: dict[str, set[str]] = {}
         self._provider_caches: dict[str, Any] = {}
         self._last_uuid: tuple[str, str] | None = None
         self.tokenizer = "estimate"
@@ -330,17 +328,17 @@ class StoreReader:
             return
         dtype = _resolve_storage_dtype(cfg)
         dim = _resolve_store_dim(cfg, len(vector))
-        # The same rules the writer's register_profile applies: the prescreen tag, and for a profile
-        # with embedding prefixes the prefix digest on the revision and a `<task>+prefix` task.
-        prescreen = SimpleNamespace(_write_binary_prescreen=bool(getattr(cfg, "embedding_binary_prescreen", False)))
+        # Older float32 indexes can carry the binary prescreen tag. A model
+        # with prefixes adds the prefix digest and uses a `<task>+prefix` task.
         suffix = str(getattr(provider, "identity_revision_suffix", "") or "")
-        revision = VectorStore._prescreen_revision(prescreen, "", dtype=dtype) + suffix
+        revisions = [suffix] if dtype == _INT8_DTYPE else [suffix, _BINARY_PRESCREEN_REVISION_TAG + suffix]
         provider_id, model_id = str(provider.provider_id), str(provider.model_id)
-        expected = {task: EmbeddingIdentity.canonical(provider_id, model_id, revision, dim, dtype, _VECTOR_BYTEORDER,
-                                                      task + ("+prefix" if suffix else "")).identity_hash
+        expected = {task: {EmbeddingIdentity.canonical(provider_id, model_id, revision, dim, dtype, _VECTOR_BYTEORDER,
+                                                       task + ("+prefix" if suffix else "")).identity_hash
+                           for revision in revisions}
                     for task in ("summary", "chunk")}
         if embedding_provider.default_chunk_model(provider_id, model_id) != model_id:
-            expected["chunk"] = None  # a separate chunk model is a cloud (Voyage) path: never matched
+            expected["chunk"] = set()  # a separate chunk model is a cloud (Voyage) path: never matched
         from .embedding_maintenance import note_local_model_present
 
         # A warmed local model is present for this process, so the first recall uses it at once
@@ -362,8 +360,8 @@ class StoreReader:
             active.setdefault(task.removesuffix("+prefix"), identity)
         if not active.get("summary"):
             return False, []  # no corpus; the capability flags say so
-        if active["summary"] != self._expected_identity.get("summary") or (
-            "chunk" in active and active["chunk"] != self._expected_identity.get("chunk")
+        if active["summary"] not in self._expected_identity.get("summary", ()) or (
+            "chunk" in active and active["chunk"] not in self._expected_identity.get("chunk", ())
         ):
             return False, ["embedding_identity_mismatch"]
         return True, []
@@ -487,7 +485,7 @@ class StoreReader:
                     args = self._apply_defaults(name, args, engine)
                     # The model asks here too, so words alone rank as in Hermes (engine.handle_tool_call).
                     with tools._log_dispatched_recall_timing() if name == "lcm_recall" else contextlib.nullcontext():
-                        raw = getattr(tools, name)(args, engine=engine)
+                        raw = own_letters(getattr(tools, name)(args, engine=engine))
             except StoreOfflineError as exc:
                 self._evict_pooled_vector_store()
                 raw = json.dumps({"error": str(exc)})
@@ -535,7 +533,8 @@ def handle(reader: StoreReader, request: Any) -> dict[str, Any] | None:
             "serverInfo": {"name": SERVER_NAME, "version": _plugin_version()},
         }
     elif method == "tools/list":
-        result = {"tools": tool_definitions(reader.disabled, reader.config)}
+        result = {"tools": tool_definitions(reader.disabled, reader.config,
+                                            unopened_calendar(reader.store_path, reader.config, opens=False))}
     elif method == "tools/call":
         text, is_error = reader.call(params.get("name"), params.get("arguments"))
         result = {"content": [{"type": "text", "text": text}], "isError": is_error}
@@ -628,8 +627,14 @@ def main(argv: list[str] | None = None) -> int:
     try:
         hermes_home = str(Path(options.hermes_home).expanduser().resolve())
         days_from = os.environ.pop("LCMX_DAYS_FROM", None) or None
+        days_zone = os.environ.pop("LCMX_DAYS_ZONE", None) or "off"
         profile_keys = apply_profile_environment(hermes_home, days_from=days_from)
         config = LCMConfig.from_env()
+        if days_from is not None and config.local_days is None:
+            # A replica counts in the caller's own days, never in those of the store it serves.
+            config.local_days = days_zone != "off"
+            if config.local_days:
+                config.summary_time_zone = config._checked_summary_zone(days_zone, [])
         reader = StoreReader(options.store, hermes_home, config=config)
         start_warmup(reader)
         logger.info(
