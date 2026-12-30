@@ -6563,6 +6563,8 @@ class LCMEngine(
             self._set_overflow_recovery_failed(False)
             self._last_condensation_suppressed_reason = ""
         self._apply_session_start_metadata(session_id, kwargs)
+        if not boundary_reason and not self._cold_compress_binding:
+            self._recover_cut_turn(kwargs.get("conversation_id"))
         self._bind_lifecycle_state(
             session_id,
             conversation_id=kwargs.get("conversation_id"),
