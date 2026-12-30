@@ -2472,6 +2472,19 @@ def _read_other_chats(conn, engine, said_here, window, now, family, enabled, tim
             origins.setdefault(heads[session], []).extend(origin)
             if away or not others.elsewhere.isdisjoint(origin):
                 elsewhere.add(heads[session])
+        if not said_here:  # The conversation index samples one platform. Seek the others across all dates.
+            for session, in conn.rows(
+                    "WITH RECURSIVE apps(app) AS (SELECT min(source) FROM messages INDEXED BY idx_msg_source_session "
+                    "UNION ALL SELECT (SELECT min(source) FROM messages INDEXED BY idx_msg_source_session "
+                    "WHERE source > app) FROM apps WHERE app IS NOT NULL) "
+                    "SELECT part.value FROM apps CROSS JOIN json_each(?) part WHERE app <> '' "
+                    "AND app NOT IN (SELECT value FROM json_each(?)) AND EXISTS (SELECT 1 FROM messages "
+                    "INDEXED BY idx_msg_source_session WHERE source = app AND session_id = part.value)",
+                    (json.dumps(list(set(heads).union(*origins.values()))), json.dumps(sorted(_LOCAL_PLATFORMS)))):
+                others.elsewhere.add(session)
+            elsewhere.update(heads.get(session) for session in others.elsewhere)
+            elsewhere.update(head for head, origin in origins.items() if not others.elsewhere.isdisjoint(origin))
+        newest = []
         for sessions in chats.values():
             parts, cutoffs, unclear, unchecked = {}, {}, False, False
             for session in sessions:
@@ -2529,13 +2542,16 @@ def _read_other_chats(conn, engine, said_here, window, now, family, enabled, tim
                 others.unread |= not unclear
             elif rows:
                 others.chats.append(_OtherChat(_chat_entry(rows)))
-                if len(others.chats) <= _TEXT_CHATS:
+                end = max(row[9] for row in rows)
+                if len(newest) < _TEXT_CHATS or end > newest[0]:
+                    newest = sorted([*newest, end])[-_TEXT_CHATS:]
                     _read_chat_text(conn, others, said_here, parts.values(), window, now, family, enabled, engine._config,
                                     timed, source_times, sections, cutoffs, rollup_days=rollup_days)
         others.hidden |= spans - others.days  # A day that only such a summary knows is not empty.
     except Exception:  # Whatever goes wrong here, the running chat keeps its answer.
         logger.debug("LCM recent read of the other chats was cut off", exc_info=True)
         others.cut = True
+    others.chats.sort(key=lambda chat: chat.entry["end"], reverse=True)
     return others
 
 
@@ -2548,7 +2564,7 @@ def _chat_entry(rows):
     def span(rows):
         return min(row[5] for row in rows), max(row[5] for row in rows)
 
-    sessions = list(dict.fromkeys(row[0] for row in rows))
+    sessions = list(dict.fromkeys(row[0] for row in sorted(rows, key=lambda row: row[9], reverse=True)))
     start, end = min(row[9] for row in rows), max(row[9] for row in rows)
     spans = [(session, *span([row for row in rows if row[0] == session])) for session in sessions[:4]]
     entry = {"platform": " and ".join(sorted({str(row[3] or "") for row in rows})), "start": _span_timestamp(int(start)),
@@ -2616,7 +2632,8 @@ def _read_chat_text(conn, others, said_here, parts, window, now, family, enabled
                     shown.add(node)
     fresh = sorted((row for rows in parts for row in rows if row[6] and (row[7], row[1]) not in known), key=lambda row: (row[5], row[1]))
     chat.left_out, fresh = max(0, len(fresh) - _TEXT_MESSAGES), fresh[-_TEXT_MESSAGES:]
-    texts = dict(conn.execute("SELECT store_id, CASE WHEN instr(content, '[Expand for details:') THEN content ELSE substr(content, 1, ?) END "
+    texts = dict(conn.execute("SELECT store_id, CASE WHEN instr(content, '[Expand for details:') "
+                              "OR instr(content, char(0)) THEN content ELSE substr(content, 1, ?) END "
                               "FROM json_each(?) source CROSS JOIN messages ON store_id = source.value",
                               (_MESSAGE_CHARS + 1, json.dumps([row[1] for row in fresh]))))
     # As in the running chat's part: a stored copy of a summary is taken off, and the words behind it stand once.
@@ -2731,7 +2748,8 @@ def _add_other_chats(payload, others):
         result["truncated"] |= chat.entry["content_truncated"]
     counts, unlisted = [chat.entry["messages"] for chat in others.chats] + others.unclear, len(others.chats) - len(entries)
     if unlisted or others.unclear or others.hidden or others.cut or any(
-            "content" not in entry and "in_sections" not in entry for entry in entries):
+            entry.get("content_truncated") or ("content" not in entry and "in_sections" not in entry)
+            for entry in entries):
         result.update(coverage="incomplete", incomplete_reasons=[*result.get("incomplete_reasons", ()), "other_chats"])
     first = {"incomplete": result.pop("incomplete")} if "incomplete" in result else {}
     short = others.about.strip() or (f"This window also has {_count_chats(counts)} that did not fit." if counts else "")
