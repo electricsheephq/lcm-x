@@ -490,7 +490,7 @@ def run(args: argparse.Namespace) -> int:
     child_env = os.environ.copy()
     child_env["HERMES_HOME"] = str(hermes_home.resolve())
     child_env["LCM_ENABLE_SLASH_COMMAND"] = "true"
-    child_env["LCM_RECALL_GUIDANCE"] = child_env.get("LCM_RECALL_GUIDANCE") or "v1"  # as in the pilot's earlier runs (README, "The agent's instructions")
+    child_env["LCM_RECALL_GUIDANCE"] = child_env.get("LCM_RECALL_GUIDANCE", "").strip() or "v1"  # as in the pilot's earlier runs (README, "The agent's instructions")
 
     probe_ordinal = 0
     for turn_index, (kind, row) in enumerate(plan_rows, 1):

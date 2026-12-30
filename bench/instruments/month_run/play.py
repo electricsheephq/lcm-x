@@ -39,7 +39,9 @@ def joined(rows):
     done = []
     for row in rows:
         last = done[-1] if done else {}
-        if row["role"] != "user" or last.get("role") != "user":
+        # Plain text only: _merge_consecutive_users leaves a message with parts (a picture) alone, also in its stored form.
+        plain = all(isinstance(one.get("content"), str) and not one["content"].startswith("\x00json:") for one in (last, row))
+        if row["role"] != "user" or last.get("role") != "user" or not plain:
             done.append(row)
             continue
         ids = [*last.get("_absorbed_message_uids", []), row["message_uid"], *row.get("_absorbed_message_uids", [])]
@@ -219,6 +221,7 @@ class Month:
         self.engine, self.active = self.hermes._manager._context_engine.clone_for_agent(), self.clock.now
         self.engine.on_session_start(self.session, platform="telegram", model="made-up", context_length=WINDOW,
                                      conversation_id=self.conversation, hermes_home=str(self.folder / "home"))
+        self.engine.get_tool_schemas()  # Hermes asks for the tools when it builds the agent, before it writes the prompt
         self.load_chat()
 
     def open_chat(self):
@@ -252,9 +255,13 @@ class Month:
             now = max(now, row["timestamp"]) + 1e-6
         self.chat = [{name: row[name] for name in KEPT if name in row} for row in view]
 
+    look = ""  # what the section has to hold besides the tools
+
     def write_system_prompt(self):
         """Hermes writes it for a new chat and after a compaction, beside the messages. The plugin's section must be in it."""
         self.prompt = self.hermes.section({"session_id": self.session}) if self.hermes.section else ""
+        if getattr(self.engine._config, "recall_guidance", "") == "look":  # an older version has no such paragraph
+            self.look = getattr(sys.modules["hermes_lcm"], "LCM_WHEN_TO_LOOK_NOTE", "")
 
     def read_prompt(self):
         """What the model is sent: the section, the newest messages word for word, and a summary as soon as an older one is missing."""
@@ -265,7 +272,7 @@ class Month:
             for content in known:
                 text = text.replace(content, "", 1)
             here |= {text} if text.strip() else set()
-        self.note("section in the prompt", "lcm_recall" in self.prompt)
+        self.note("section in the prompt", "lcm_recall" in self.prompt and self.look in self.prompt)
         self.note("the prompt", here.issuperset(said[-2:]) and (here.issuperset(said) or not here.issubset(said)))
 
     def say(self, role, tokens, fact=None, **more):
