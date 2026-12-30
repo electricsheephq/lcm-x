@@ -737,7 +737,7 @@ All commands, once unlocked:
 - `/lcm doctor clean` - read-only scan for obvious junk/noise session candidates
 - `/lcm doctor clean apply` - backup-first cleanup for safe pattern-matched
   candidates; requires `LCM_DOCTOR_CLEAN_APPLY_ENABLED=true`.
-  The deleted words can stay in the database file for a while
+  It doesn't remove every trace of a chat
   ([what stays, and where](docs/operator-guide.md#slash-commands))
 - `/lcm doctor dedupe` - read-only report of exact-copy markers
 - `/lcm doctor dedupe mark` - resumable backfill of stored content hashes and copy
