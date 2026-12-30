@@ -353,17 +353,19 @@ def test_a_failed_or_too_slow_extension_goes_back_to_the_original_end(prepare, p
         assert len(prompts) == 1 and "pair-7" in prompts[0] and not _ready(engine)  # it waits, as main does
         return
     if size_refusal:
-        # A refused dated piece retries the same nine rows without labels before level two.
-        assert ("Now:" in prompts[1]) == (failure == "size")
-        assert "Now:" not in prompts[2]
+        # A refused dated piece goes again without labels, all of it, before it gets shorter.
+        assert ("Now:" in prompts[0]) == (failure == "size")
+        assert ("pair-7" in prompts[1]) == (failure == "size")
+        assert "Now:" not in prompts[1] and "Now:" not in prompts[2]
         assert "...[truncated]..." not in prompts[2]
     assert _ready(engine) and not engine._summary_circuit_breaker._open_until
     first = _ready(engine)[0]
     assert first.covered_store_ids == tuple(range(1, 10))
     extended = size_refusal or failure in ("timeout", "empty")
     assert ("pair-7" in prompts[0]) == extended
-    assert "pair-2" in prompts[int(extended)] and "pair-3" not in prompts[int(extended)]
-    assert "RESULT001BEGINS" in prompts[int(extended)]
+    original = prompts[int(extended) + (failure == "size")]
+    assert "pair-2" in original and "pair-3" not in original
+    assert "RESULT001BEGINS" in original
     accepted = prompts[int(extended) + size_refusal]
     assert "start alpha" in accepted and first.level == (2 if failure == "plain size" else 1)
     for i in range(8):
