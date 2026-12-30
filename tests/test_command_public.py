@@ -285,10 +285,10 @@ def test_the_doctor_reports_why_as_the_warning_in_the_chat_says(plugin, monkeypa
     ask = handler(plugin, monkeypatch, engine)
     assert "survival_fit" not in ask("doctor", platform="telegram")
     for summary_failure, cause in (("", "raw store lineage is missing"), ("summary call timed out", "")):
-        engine._survival_fit_warned = set()
         engine._survival_record("window_overflow", 3, [1, 2, 3], 900, 100, 500, 0, None,
                                 summary_failure=summary_failure, fit_cause=cause)
-        warning = engine._survival_fit_pending_warning[1]
+        warning = engine.get_automatic_compaction_status_message(phase="compress", default_message="")
+        engine._survival_fit_warned.clear()
         assert "/lcm doctor reports " in warning and ("in time" in warning) is bool(summary_failure)
         answer = ask("doctor", platform="telegram")
         assert f" time(s); last reason window_overflow; last cause {summary_failure or cause}\n" in answer, answer

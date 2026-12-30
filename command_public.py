@@ -25,13 +25,15 @@ READING = frozenset({"status", "map", "map json", "doctor"})
 LOCAL_WINDOWS = frozenset({"cli", "tui", "desktop", "local"})
 _SHARED_LINES = {
     "status": frozenset({
+        "compaction_progress", "no_progress_hold",
         "plugin_version", "database_size", "compression_count", "total_compactions", "compaction stuck", "cover_notes",
         "last_compression_status", "context_length", "context_threshold", "threshold_tokens", "last_input_tokens",
         "token_counter", "store_messages", "dag_nodes", "note", "embedding_backlog_summaries",
         "embedding_backlog_chunks", "embedding_incremental_failures",
     }),
     # issues holds fixed names such as messages_fts, never the text of an error.
-    "doctor": frozenset({"status", "plugin_version", "database_size", "messages_total", "compaction stuck", "issues"}),
+    "doctor": frozenset({"status", "plugin_version", "database_size", "messages_total", "compaction stuck", "issues",
+                         "compaction_progress", "no_progress_hold"}),
 }
 # LCM-X's warning in the chat says that /lcm doctor reports why older messages left the view (survival_fit.py).
 # The advice further down starts with the same name and stays out.

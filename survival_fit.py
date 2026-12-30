@@ -1063,14 +1063,20 @@ class SurvivalFitMixin:
 
     def _survival_record(self, reason, count, ids, before, after, budget, projected, notice, *, shortened=True,
                          warn_user=True, summary_failure: str = "", fit_cause: str = "", attempt: Optional[int] = None) -> None:
-        """Log the fit, update the doctor counter and warn the user once per conversation."""
+        """Log the fit, update the doctor counter and warn once until a summary covers the cut."""
         # Evidence travels with this pass, independent of its final status or the engine-wide budget.
         summary_failed = bool(summary_failure)
         cause = summary_failure or fit_cause
+        key = str(self._conversation_id or self._session_id or "")
+        previous = self._survival_fit_warned.get(key)
+        covered = set()
         uncovered = 0
         if shortened:
             try:  # a diagnostic: its failure never fails the fit
-                uncovered = None if len(ids) < count else len(set(ids) - self._store_complete_node_covered(ids))
+                # Check both cuts in one read. Missing identities cannot prove the previous cut covered.
+                if count and (previous or len(ids) >= count):
+                    covered = self._store_complete_node_covered(set(ids).union(previous or ()))
+                uncovered = None if len(ids) < count else len(set(ids) - covered)
             except Exception:
                 logger.debug("LCM survival fit: the uncovered-row count failed", exc_info=True)
                 uncovered = None
@@ -1130,12 +1136,12 @@ class SurvivalFitMixin:
                            "for this store", projected, exc_info=True)
         else:
             lost_by_store.pop(store_key, None)
-        key = str(self._conversation_id or self._session_id or "")
-        if (shortened and warn_user and key not in self._survival_fit_warned
+        pending = self._survival_fit_pending_warning
+        if (shortened and count and warn_user and (not pending or pending[0] != key)
+                and (previous is None or (previous and previous <= covered))
                 and getattr(self._config, "survival_fit_notice", "chat") != "log"):  # #3432: the log line above is enough
-            self._survival_fit_warned.add(key)
             warning = _WARNING_SUMMARY_FAILED if summary_failed else _WARNING_FITTED
-            self._survival_fit_pending_warning = (key, warning.format(n=count))  # R6-4: owned by its conversation
+            self._survival_fit_pending_warning = (key, warning.format(n=count), set(ids) if len(ids) == count else set())
             self.emit_automatic_compaction_status = True  # the host asks the hook below once more
 
     def get_automatic_compaction_status_message(self, *, phase: str, default_message: str, **context: Any):
@@ -1145,7 +1151,8 @@ class SurvivalFitMixin:
         self.emit_automatic_compaction_status = False
         if not pending or pending[0] != str(self._conversation_id or self._session_id or ""):
             return None  # R6-4: another conversation's warning is never delivered here
-        return pending[1]
+        self._survival_fit_warned[pending[0]] = pending[2]
+        return f"From an earlier compaction — {pending[1]}"
 
     def _apply_survival_fit(self, result, plan: FitPlan, before: int, budget: int, reason: str, *,
                             after_exception: bool, persisted: bool, exit_fit: bool,
