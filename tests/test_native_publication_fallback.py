@@ -32,7 +32,7 @@ def candidate(tmp_path, monkeypatch):
     cfg = LCMConfig(
         database_path=str(tmp_path / "lcm.db"), native_recovery=True,
         fresh_tail_count=2, fresh_tail_max_tokens=2000, leaf_chunk_tokens=400,
-        dynamic_leaf_chunk_enabled=False, embeddings_enabled=False,
+        embeddings_enabled=False,
         temporal_rollups_enabled=False, empty_lifecycle_gc_enabled=False,
     )
     e = LCMEngine(config=cfg, hermes_home=str(tmp_path))
@@ -198,7 +198,7 @@ def test_native_recovery_replay_proof_survives_cold_restart(tmp_path, monkeypatc
     cfg = LCMConfig(
         database_path=str(tmp_path / "restart-lcm.db"), native_recovery=True,
         fresh_tail_count=2, fresh_tail_max_tokens=2000, leaf_chunk_tokens=400,
-        dynamic_leaf_chunk_enabled=False, embeddings_enabled=False,
+        embeddings_enabled=False,
         temporal_rollups_enabled=False, empty_lifecycle_gc_enabled=False,
     )
     first = LCMEngine(config=cfg, hermes_home=str(tmp_path))
@@ -229,7 +229,7 @@ def test_native_recovery_replay_proof_survives_cold_restart(tmp_path, monkeypatc
         second.shutdown()
 
 
-def test_config_opt_in(monkeypatch):
+def test_removed_native_setting_is_still_read(monkeypatch):
     monkeypatch.delenv("LCM_NATIVE_RECOVERY", raising=False)
     assert LCMConfig.from_env().native_recovery is False
     monkeypatch.setenv("LCM_NATIVE_RECOVERY", "true")
@@ -265,7 +265,7 @@ def _native_engine(tmp_path, session_id="retained", **overrides):
     cfg = LCMConfig(
         database_path=str(tmp_path / "lcm.db"), native_recovery=True,
         fresh_tail_count=2, fresh_tail_max_tokens=2000, leaf_chunk_tokens=400,
-        dynamic_leaf_chunk_enabled=False, embeddings_enabled=False,
+        embeddings_enabled=False,
         temporal_rollups_enabled=False, empty_lifecycle_gc_enabled=False,
     )
     for key, value in overrides.items():

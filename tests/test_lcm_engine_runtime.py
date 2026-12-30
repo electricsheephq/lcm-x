@@ -1204,7 +1204,6 @@ def test_session_start_clears_previous_session_context_window_when_new_window_is
     assert engine.threshold_tokens == 0
     assert engine._context_length_source == "session_start"
     assert not engine.should_compress(1_000_000)
-    assert not engine._critical_budget_pressure_reached(observed_tokens=1_000_000)
 
 
 

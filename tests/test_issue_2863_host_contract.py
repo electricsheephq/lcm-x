@@ -26,7 +26,6 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import random
-import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -155,28 +154,6 @@ class ModelClock:
 
     def tick(self):
         self.offset += self.dt
-
-
-def stub_relay_turn(monkeypatch, turn_id="turn-1"):
-    """The host relay's current turn; post_api_request carries this turn's id (agent/relay_runtime.py)."""
-    current = SimpleNamespace(turn_id=turn_id, closed=False)
-    monkeypatch.setitem(sys.modules, "agent.relay_runtime", SimpleNamespace(current_turn=lambda: current))
-    return current
-
-
-def respond(eng, usage, reason, *, idless=False):
-    """One provider response in the supported host's order (#3586): usage, which never carries a response reason
-    (agent/turn_usage.py), then the post_api_request hook with the reason for the host's current turn. `idless`
-    models a host without relay turn ids, which only the direct (turn_id=None) branch can arm."""
-    eng.update_from_response(usage)
-    if not eng._config.turn_start_defer_ceiling:
-        return  # LCM-X registers post_api_request only when the ceiling is set (__init__.py).
-    if idless:
-        eng._note_turn_start_defer_response(reason)
-        return
-    turn_id = eng._host_turn_id_for_deferral()
-    assert turn_id, "no relay turn: install stub_relay_turn() or pass idless=True"
-    eng._note_turn_start_defer_response(reason, turn_id=turn_id)
 
 
 def stub_summarizer(chunk, focus_topic=None, **_kw):
@@ -396,8 +373,9 @@ class Host:
             self.clock.tick()
             prompt = int(OVERHEAD + sum(real_msg_tokens(m) for m in msgs))
             verify_before = bool(getattr(eng, "_verify_compaction_cleared_threshold", False))
-            respond(eng, {"prompt_tokens": prompt, "completion_tokens": COMPLETION, "total_tokens": prompt + COMPLETION},
-                    "tool_use" if r <= len(self.steps) else "end_turn")
+            eng.update_from_response(
+                {"prompt_tokens": prompt, "completion_tokens": COMPLETION, "total_tokens": prompt + COMPLETION}
+            )
             self.anchor = Anchor(prompt, COMPLETION, msgs)
             if self.attempts and verify_before and 0 < prompt < self.thr:
                 self.attempts, self.blocked, self.last_pre = 0, False, None

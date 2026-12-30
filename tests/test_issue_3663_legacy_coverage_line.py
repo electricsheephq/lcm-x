@@ -43,7 +43,7 @@ def _frozen_lookup_clock(monkeypatch):
 @contextmanager
 def _open(home, *, enabled=True, zone="UTC", **settings):
     engine = _engine(home, embeddings_enabled=False, temporal_rollups_enabled=False,
-                     dynamic_leaf_chunk_enabled=False, survival_fit=False,
+                     survival_fit=False,
                      incremental_max_depth=0, summary_time_zone=zone, **settings)
     engine._hermes_home = engine._store._hermes_home = str(home)
     engine._config.summary_coverage_line_legacy = enabled

@@ -205,7 +205,7 @@ def test_the_other_places_that_take_rows_out_keep_a_foreign_block(tmp_path, mode
     assert drops == [1, 0]
 
     def merge_is_due(engine):
-        monkeypatch.setattr(engine, "_working_leaf_chunk_tokens", lambda tokens: 10)
+        monkeypatch.setattr(engine, "_working_leaf_chunk_tokens", lambda: 10)
         monkeypatch.setattr(engine, "_raw_backlog_messages", lambda messages: messages)
         return engine._merge_is_due(SimpleNamespace(
             working_messages=[block], estimated_active_tokens=10 * engine.threshold_tokens))

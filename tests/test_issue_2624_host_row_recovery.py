@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from hermes_lcm import aux_session, engine as engine_module, host_row_recovery as recovery
+from hermes_lcm import aux_session, config, host_row_recovery as recovery
 from hermes_lcm import ingest_ledger, maintenance_scheduler as schedulers
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.store import MessageStore
@@ -434,17 +434,12 @@ def test_detached_scope_registries_exit_and_connections(case, monkeypatch):
     connections = (case.live._store.connection, case.live._dag._conn, case.live._lifecycle._conn)
     live = dict(case.live.__dict__)
     shared = shared_snapshot()
-    flags = {k: v for k, v in vars(engine_module).items() if k.endswith('_WARNING_LOGGED')}
-    assert len(flags) == 3
+    warned = config._REMOVED_SETTINGS_WARNED.copy()
     assert not case.run()
     assert len(instances) == 1 and calls == instances and shared_snapshot() == shared
     assert case.live.__dict__.keys() == live.keys()
     assert all(case.live.__dict__[key] is value for key, value in live.items())
-    assert {k: getattr(engine_module, k) for k in flags} == flags
-    for attr, flag in [('native_recovery', '_NATIVE_RECOVERY_WARNING_LOGGED'),
-                       ('cache_friendly_condensation_enabled', '_CACHE_FRIENDLY_CONDENSATION_WARNING_LOGGED'),
-                       ('large_output_transcript_gc_enabled', '_LARGE_OUTPUT_TRANSCRIPT_GC_WARNING_LOGGED')]:
-        assert not getattr(case.live._config, attr) or flags[flag]
+    assert config._REMOVED_SETTINGS_WARNED == warned
     before = rows(case)
     schedulers._flush_pending_tails_at_exit()
     assert rows(case) == before and calls == instances
@@ -651,19 +646,19 @@ def test_unproven_retry_next_start_has_no_durable_recovery_state(case, monkeypat
     case.run()
     assert_suffix(case, pair())
 
-def test_constructor_warn_once_flags_already_set_by_live_engine(case, monkeypatch):
-    flags = {'native_recovery': '_NATIVE_RECOVERY_WARNING_LOGGED',
-             'cache_friendly_condensation_enabled': '_CACHE_FRIENDLY_CONDENSATION_WARNING_LOGGED',
-             'large_output_transcript_gc_enabled': '_LARGE_OUTPUT_TRANSCRIPT_GC_WARNING_LOGGED'}
-    for config_name, global_name in flags.items():
-        monkeypatch.setattr(engine_module, global_name, False)
-        setattr(case.r.engine._config, config_name, True)
+def test_detached_constructor_keeps_the_live_engine_removal_warning(case, monkeypatch, caplog):
+    key = 'LCM_NATIVE_RECOVERY'
+    warning = f'{key} was removed in v0.25.0 and has no effect'
+    monkeypatch.setattr(config, '_REMOVED_SETTINGS_WARNED', set())
+    monkeypatch.setattr(case.r.engine._config, 'native_recovery', True)
     live = case.start()
-    assert all(getattr(engine_module, name) for name in flags.values())
+    assert config._REMOVED_SETTINGS_WARNED == {key}
+    assert [record.message for record in caplog.records if key in record.message] == [warning]
     recovery._SEEN.clear()
     live._enqueue_host_row_recovery(P, {})
     assert not case.run()
-    assert all(getattr(engine_module, name) for name in flags.values())
+    assert config._REMOVED_SETTINGS_WARNED == {key}
+    assert not any(key in record.message for record in caplog.records)
     assert_suffix(case, pair())
 
 @pytest.mark.parametrize('malformed', [None, {'role': 'system', 'content': 'unexpected 2624'},

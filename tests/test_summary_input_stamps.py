@@ -252,7 +252,7 @@ def test_summary_request_fits_with_maximum_stamp_overhead(tmp_path, monkeypatch,
         return transcript, labels
 
     def unstamped_control(cell, rows):
-        budget = instance._working_leaf_chunk_tokens(count_messages_tokens(rows))
+        budget = instance._working_leaf_chunk_tokens()
         # The base charged only the original row estimate, then cut at a safe tool boundary.
         used = 0
         for end, row in enumerate(rows):
@@ -269,7 +269,6 @@ def test_summary_request_fits_with_maximum_stamp_overhead(tmp_path, monkeypatch,
 
     try:
         cap = instance._context_aware_leaf_cap()
-        raw = count_messages_tokens(messages)
         legacy_budget = min(piece, cap)
         unstamped, off_level = unstamped_control("off stress", messages)
         assert off_level == 1
@@ -287,7 +286,7 @@ def test_summary_request_fits_with_maximum_stamp_overhead(tmp_path, monkeypatch,
         unstamped_control("off short chat", short_chat)
 
         instance._config.summary_input_stamps = True
-        budget = instance._working_leaf_chunk_tokens(raw)
+        budget = instance._working_leaf_chunk_tokens()
         selected = instance._select_oldest_leaf_chunk(messages, budget)
         assert {call["id"] for row in selected for call in row.get("tool_calls", ())} == {
             row["tool_call_id"] for row in selected if row["role"] == "tool"
@@ -331,7 +330,7 @@ def test_stamped_leaf_progress(tmp_path, monkeypatch):
         id(message): index + 1 for index, message in enumerate([huge, *messages])
     }
     try:
-        budget = instance._working_leaf_chunk_tokens(count_messages_tokens(messages))
+        budget = instance._working_leaf_chunk_tokens()
         off = len(instance._select_oldest_leaf_chunk(messages, budget))
         instance._config.summary_input_stamps = True
         on = len(instance._select_oldest_leaf_chunk(messages, budget))
@@ -349,7 +348,7 @@ def test_stamp_read_failure_keeps_text_only_selection(tmp_path, monkeypatch, cap
                 for role in ["user", "assistant"] * 150]
     monkeypatch.setattr(compaction, "message_stamps", Mock(side_effect=RuntimeError))
     try:
-        budget = instance._working_leaf_chunk_tokens(count_messages_tokens(messages))
+        budget = instance._working_leaf_chunk_tokens()
         expected = instance._select_oldest_leaf_chunk(messages, budget)
         assert 1 < len(expected) < len(messages)
         instance._config.summary_input_stamps = True
@@ -1129,7 +1128,7 @@ def test_stamped_static_leaf_uses_its_budget_inside_an_assistant_run(tmp_path, m
         home.mkdir()
         leaves, requests = _budget_compaction(
             home, monkeypatch, rows, window=200_000, leaf_chunk_tokens=40_000,
-            threshold_full_sweep_enabled=False, dynamic_leaf_chunk_enabled=False, summary_input_stamps=stamps,
+            threshold_full_sweep_enabled=False, summary_input_stamps=stamps,
         )
         fixed = request_tokens = 0
         if requests:
@@ -1170,9 +1169,8 @@ def test_stamped_foreground_budget_cut_keeps_merge_pair_whole(tmp_path, monkeypa
         instance.shutdown()
 
 
-@pytest.mark.parametrize("dynamic", [False, True])
 @pytest.mark.parametrize("identity_anchor", [False, True])
-def test_stamped_forced_overflow_keeps_the_whole_backlog(tmp_path, monkeypatch, capsys, dynamic, identity_anchor):
+def test_stamped_forced_overflow_keeps_the_whole_backlog(tmp_path, monkeypatch, capsys, identity_anchor):
     if identity_anchor:
         monkeypatch.setenv("LCM_IDENTITY_ANCHOR", "1")
     rows = [{"role": role, "content": f"turn {i} " + "x " * 635}
@@ -1182,11 +1180,10 @@ def test_stamped_forced_overflow_keeps_the_whole_backlog(tmp_path, monkeypatch, 
         home = tmp_path / str(stamps)
         home.mkdir()
         leaves, _ = _budget_compaction(home, monkeypatch, rows, window=200_000, current_tokens=250_000,
-                                      max_assembly_tokens=150_000, summary_input_stamps=stamps,
-                                      dynamic_leaf_chunk_enabled=dynamic)
+                                      max_assembly_tokens=150_000, summary_input_stamps=stamps)
         covered.append(leaves)
     with capsys.disabled():
-        print(f"forced overflow dynamic={dynamic} id_anchor={identity_anchor}: "
+        print(f"forced overflow id_anchor={identity_anchor}: "
               f"off={list(map(len, covered[0]))}, on={list(map(len, covered[1]))}")
     assert list(map(len, covered[0])) == [776]
     assert covered[0] == covered[1]
@@ -1206,7 +1203,7 @@ def test_stamped_clamp_reserves_the_real_focused_request(tmp_path, monkeypatch, 
         cache.focus_topic = focus
         scope = compaction._leaf_budget_scope.set((instance, cache))
         try:
-            budget = instance._working_leaf_chunk_tokens(40_000)
+            budget = instance._working_leaf_chunk_tokens()
         finally:
             compaction._leaf_budget_scope.reset(scope)
         cost = summary_stamps.stamped_leaf_cost(instance._config, {id(row): (1, EPOCH, True)}, reserve_user_tag=True)

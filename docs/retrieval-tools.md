@@ -35,7 +35,7 @@ tool. The manifest declares the same 13 tools.
 | Tool | Use |
 |------|-----|
 | `lcm_grep` | Search current-session raw messages and summaries. `mode='full_text'` is the byte-compatible default; `mode='semantic'` searches embedded summaries; `mode='hybrid'` combines full-text and semantic ranks with RRF. Set `exclude_current_session=true` or pass `exclude_session_ids` to remove sessions before candidate caps, fusion, and final ranking. Opt into `content_scope='externalized'` or `'both'` for bounded search over saved tool outputs. Opt into `session_scope='all'` or `session_scope='session'` (with `session_id`) for bounded archive recovery over rows already present in `lcm.db`, including externally backfilled rows that may carry source strings such as `openclaw-lcm:*`; broader scopes return raw-message hits and, in full-text mode without `content_scope`, saved tool outputs when no message of another chat holds all the words. Raw-message filters `role`, `time_from`, `time_to`, `source`, and `conversation_id` are pushed into the full-text query; when any is supplied, externalized payload results are omitted, and summary hits are omitted for the role/conversation filters so the filter contract stays exact; with `time_from`/`time_to`, current-scope full-text search also returns summaries whose covered span overlaps the window (inclusive at both ends). Without `role`, stored answers of LCM-X's own tools (also `mcp__<server>__lcm_*`) go behind all other results in every sort order, never use up the fetch, and do not keep the any-term retry from running; such a result carries `tool_name`. When only such answers held all the words, the first of them that found them, and does not only repeat the question, keeps the last place of the any-term page. A saved output opened with `lcm_expand` counts as the output itself, not as such an answer: the store holds its text in no other row. Use `session_search` for earlier separate sessions or broad cross-session recall. |
-| `lcm_recall` | Search the agent's entire memory across ALL conversations and all time by meaning. Runs three arms over the whole local database — full-text raw messages, embedded summary KNN, and verbatim chunk KNN — removes sessions selected by `exclude_current_session` or `exclude_session_ids`, then fuses the remaining candidates with RRF, dedupes chunk hits against FTS by `store_id`, and applies a soft prior `final_score = rank_score × (1 + scope_bias × is_running_chat) × recency_boost(half_life=30d, floor 0.5)`. `is_running_chat` includes the running chat, its earlier parts before compression rotations, and its delegated subagents. `scope_bias` (0..1, default 0.5) and recency affect rank only. Messages of this chat that the model still has word for word, from the same speaker, in its context go behind all other hits the search fetched (each search fetches 50 at the default `limit`); their scores stay the same. Behind them stand stored answers of LCM-X's own tools: they are copies of what was found before. The argument `min_sessions`, off by default, chooses its extra entries after that and can bring such a message forward again. `include` selects `all`/`summaries`/`verbatim`. An optional voyage `rerank-2.5-lite` stage (`LCM_RERANK_ENABLED`, default off) reorders the top window of candidates AFTER the scope/recency prior (it can lift messages of the context and LCM-X's own answers again), as a pure rank-reorder (voyage relevance is never spliced onto the RRF scale); transient failures (no provider, network, deadline) preserve the incoming order. If the privacy residual detector refuses a candidate, the rerank stage also keeps that order and sends no rerank request (`provenance.rerank`: `skipped: privacy-withheld candidate (N of M)`, #3122). Other rerank privacy-policy errors propagate. When embeddings are disabled or the vector corpora are empty the tool degrades to the full-text arm — including for `include='summaries'`, whose only vector arm is dead in that state, so a summaries request still returns full-text hits rather than nothing; a stale cloud identity preserves the full-text arm and reports `embedding_identity_stale:`, while invalid policies, refused queries, and dispatch-time errors still raise (#370). Each hit carries an `expand_hint`: verbatim excerpts get `lcm_expand(store_id=..., content_offset=...)`, current-session summary hits get `lcm_expand(node_id=...)`, and cross-session summary hits get `lcm_expand(node_id=..., session_id=...)`. Every verbatim message hit, in both `detail='snippets'` and `detail='answer_ready'`, also carries `event_time` (ISO 8601 UTC to the second, e.g. `2024-03-20T13:45:30Z`) when the row has a host observation time (`messages.observed_at`), plus `event_time_source` (e.g. `host_message_timestamp`) when that is recorded; rows without one, such as imported history, carry neither key, and the hit `timestamp` stays LCM's write time. A hit of the model's own call (Hermes or the MCP reader) without these fields, summaries included, carries `stored` instead, the day of its `timestamp` (`2024-03-20`): the day LCM stored it (for a summary, its newest message), or for imported chats the day it was written if the source said so (a message without a time of its own in an export has the date of its conversation). It is a day of the zone in which the store counts, like a plain date in `time_from` and `time_to`, and the tool description names that zone if it isn't UTC. In a store that counts in UTC it can be one day off the local date. A hit whose event time was not read or did not fit has it too; the `event_time_unavailable` marker tells the two apart. Times before 2000 get none. It is added last, best hit first, only while the answer has room, and never costs a hit. Summary hits do not carry the event-time fields, and they change neither ranking nor `content`. A missing `event_time` means no recorded time only when the response has no `event_time_unavailable` marker: when the event-time read was skipped because the request deadline was spent, or failed, the response carries `event_time_unavailable: true` and `event_time_unavailable_reason` (`deadline` or `read_error`), and the hits it covered carry no event-time fields. The fields never cost a hit under the response cap: the cap sizes the whole response without them, and a response over the cap with them loses the fields, lowest-ranked hit first, before any hit, with reason `response_cap` (left out only when the marker itself would be what evicts a hit). The read is bounded by `recall_query_timeout_s` and never extends the call. Use `lcm_grep(mode='full_text')` for exact text in a known range and `lcm_load_session` for full transcripts. |
+| `lcm_recall` | Search the agent's entire memory across ALL conversations and all time by meaning. Runs three arms over the whole local database — full-text raw messages, embedded summary KNN, and verbatim chunk KNN — removes sessions selected by `exclude_current_session` or `exclude_session_ids`, then fuses the remaining candidates with RRF, dedupes chunk hits against FTS by `store_id`, and applies a soft prior `final_score = rank_score × (1 + scope_bias × is_running_chat) × recency_boost(half_life=30d, floor 0.5)`. `is_running_chat` includes the running chat, its earlier parts before compression rotations, and its delegated subagents. `scope_bias` (0..1, default 0.5) and recency affect rank only. Messages of this chat that the model still has word for word, from the same speaker, in its context go behind all other hits the search fetched (each search fetches 50 at the default `limit`); their scores stay the same. Behind them stand stored answers of LCM-X's own tools: they are copies of what was found before. `include` selects `all`/`summaries`/`verbatim`. An optional voyage `rerank-2.5-lite` stage (`LCM_RERANK_ENABLED`, default off) reorders the top window of candidates AFTER the scope/recency prior (it can lift messages of the context and LCM-X's own answers again), as a pure rank-reorder (voyage relevance is never spliced onto the RRF scale); transient failures (no provider, network, deadline) preserve the incoming order. If the privacy residual detector refuses a candidate, the rerank stage also keeps that order and sends no rerank request (`provenance.rerank`: `skipped: privacy-withheld candidate (N of M)`, #3122). Other rerank privacy-policy errors propagate. When embeddings are disabled or the vector corpora are empty the tool degrades to the full-text arm — including for `include='summaries'`, whose only vector arm is dead in that state, so a summaries request still returns full-text hits rather than nothing; a stale cloud identity preserves the full-text arm and reports `embedding_identity_stale:`, while invalid policies, refused queries, and dispatch-time errors still raise (#370). Each hit carries an `expand_hint`: verbatim excerpts get `lcm_expand(store_id=..., content_offset=...)`, current-session summary hits get `lcm_expand(node_id=...)`, and cross-session summary hits get `lcm_expand(node_id=..., session_id=...)`. Every verbatim message hit, in both `detail='snippets'` and `detail='answer_ready'`, also carries `event_time` (ISO 8601 UTC to the second, e.g. `2024-03-20T13:45:30Z`) when the row has a host observation time (`messages.observed_at`), plus `event_time_source` (e.g. `host_message_timestamp`) when that is recorded; rows without one, such as imported history, carry neither key, and the hit `timestamp` stays LCM's write time. A hit of the model's own call (Hermes or the MCP reader) without these fields, summaries included, carries `stored` instead, the day of its `timestamp` (`2024-03-20`): the day LCM stored it (for a summary, its newest message), or for imported chats the day it was written if the source said so (a message without a time of its own in an export has the date of its conversation). It is a day of the zone in which the store counts, like a plain date in `time_from` and `time_to`, and the tool description names that zone if it isn't UTC. In a store that counts in UTC it can be one day off the local date. A hit whose event time was not read or did not fit has it too; the `event_time_unavailable` marker tells the two apart. Times before 2000 get none. It is added last, best hit first, only while the answer has room, and never costs a hit. Summary hits do not carry the event-time fields, and they change neither ranking nor `content`. A missing `event_time` means no recorded time only when the response has no `event_time_unavailable` marker: when the event-time read was skipped because the request deadline was spent, or failed, the response carries `event_time_unavailable: true` and `event_time_unavailable_reason` (`deadline` or `read_error`), and the hits it covered carry no event-time fields. The fields never cost a hit under the response cap: the cap sizes the whole response without them, and a response over the cap with them loses the fields, lowest-ranked hit first, before any hit, with reason `response_cap` (left out only when the marker itself would be what evicts a hit). The read is bounded by `recall_query_timeout_s` and never extends the call. Use `lcm_grep(mode='full_text')` for exact text in a known range and `lcm_load_session` for full transcripts. |
 | `lcm_compute` | Execute a question-derived, provider-neutral date/count/sum/difference/order operation over exact raw spans. Values, units, labels, keys, dates, operand order, completeness, and final wording are validated; unsupported or ambiguous inputs return an evidence-only fallback. |
 | `lcm_compile_evidence` | Turn one bounded semantic proposal into an exact-source-grounded evidence brief. The proposal may name facets and operands, but product code validates refs, quotes, spans, entities, dates, values, units, distinct keys, roles, and sources; finite coverage is never accepted from the proposal alone. |
 | `lcm_evidence_pack` | Build a bounded, same-`lcm.db` packet from baseline exact refs. It resolves only unique quote spans inside declared windows, validates facets and occurrence time, deduplicates refs, and may emit an immutable canonical computation trace. It returns no prose and never accepts caller-asserted open-cardinality completeness as proof. |
@@ -48,50 +48,13 @@ tool. The manifest declares the same 13 tools.
 | `lcm_inspect` | Read-only operator inventory for current-session lineage, message/frontier metadata, fresh tail, externalized refs/readability, compaction skip/no-op reasons, and matched ignore/stateless patterns. It returns metadata only; use `lcm_load_session`/`lcm_expand` when you need content. |
 | `lcm_doctor` | Run database, FTS, lifecycle, config, and context-pressure diagnostics. |
 
-Set `recall_guidance: v2` (env `LCM_RECALL_GUIDANCE=v2`; default `v1`) to
-give the model guidance for questions spanning several conversations. The engine,
-plugin registry and read-only MCP reader serve the same guidance.
-`detail="answer_ready"` adds `sessions_delivered` and `sessions_in_pool` under
-`provenance.answer_ready`. The counts describe distinct sessions in the returned hits
-and ranked candidate pool. With
-`detail="answer_ready"`, compare the counts; when fewer sessions were delivered than
-are in the pool, call again with `exclude_session_ids` set to the sessions already read.
-These are bounded
-retrieval signals, not proof that all matching sessions have been searched.
-
-With v2, `lcm_load_session` advertises `anchor_store_id`, `before` (default 6)
+Programmatic readers can call `lcm_load_session` with `anchor_store_id`, `before` (default 6)
 and `after` (default 12). The anchor must belong to the supplied `session_id`;
 otherwise the tool returns an error without rows. Each side clamps to 0..40,
-and rows come back in store order. Role and inclusive stored-write-time filters
+and rows come back in store order. Role and inclusive time filters (the same as below)
 apply within that window, followed by `after_store_id` and the page limit.
 When `has_more` is true, continue with `after_store_id=next_cursor` without the anchor to read onward
-through the session. The handler accepts anchor arguments under either guidance
-version; `next_cursor` is null when `has_more` is false. Existing internal window callers retain their 12-row clamp per side.
-
-The call argument `min_sessions` (0..10, default `0`; guidance v2 shows it to the
-model) widens the candidate pool and promotes missing sessions into
-the ranked window. The best candidate from each missing session replaces only a
-later repeat of an already-represented session or a sessionless slot, never a
-session's first occurrence, keeping every candidate and score and protecting the
-FTS anchor. Null, fractional or unparseable values count as `0`.
-`provenance.session_floor` records `requested`, `achieved`,
-`promoted` and `delivered`; the last counts distinct sessions in final hits after
-size fitting, so the floor is a ranking target rather than a delivery guarantee.
-Pre-answer retrieval and evidence wrappers keep the floor off.
-
-`LCM_RECALL_GUIDANCE` overrides the YAML key `lcm.recall_guidance`. For example:
-
-```bash
-hermes config set lcm.recall_guidance v2
-```
-
-Hermes says that it doesn't know an `lcm.` key, but saves it, and LCM-X reads it.
-If you edit Hermes' `config.yaml` by hand, keep all `lcm` keys in one `lcm:`
-block: with a second one, Hermes can't read the file.
-
-The setting leaves internal recall consumers unchanged, including pre-answer retrieval and evidence wrappers. Defaults preserve existing
-output and schemas. Agentic FMP runs must set it through `--recall-option`;
-FMP constructs its config explicitly and ignores environment overrides.
+through the session. `next_cursor` is null when `has_more` is false. Existing internal window callers retain their 12-row clamp per side.
 
 Set `recall_summary_event_time: true` (or `LCM_RECALL_SUMMARY_EVENT_TIME=true`,
 which wins over the YAML key) to give model-called `lcm_recall` summary hits
@@ -123,51 +86,13 @@ A message hit found by word search starts from the piece SQLite's search picks: 
 
 A summary hit with `detail="snippets"` shows the 300 characters of the summary that hold the most different words of the question. They begin at the start of a line, unless the line is longer than 300 characters or the summary ends sooner. A word counts only where its whole line fits into the 300 characters, and the closing line "Expand for details about: ..." doesn't count. Ties go to the earlier place, and without a place that holds more words than the beginning, the first 300 characters stay. A question in a script without spaces between words usually keeps the beginning. `detail="answer_ready"` keeps the first 300 characters, and so does the text the reranker reads.
 
-### When to look something up
-
-The agent has the tools, but it doesn't always use them. With `recall_guidance: look`
-(env `LCM_RECALL_GUIDANCE=look`; the default is `v1`) LCM-X's section of the system
-prompt gets one more paragraph: before the agent writes something that somebody will
-act on, it asks which facts that rests on, and searches by name if no recent message
-gives them. If you write "don't look it up", it is told not to search for that reply.
-The tool descriptions stay those of `v1`; `look` and `v2` can't be combined.
-
-```bash
-hermes config set lcm.recall_guidance look
-```
-
-Restart Hermes after a change; new sessions then get it. A chat that is already running
-keeps its old text until Hermes builds its prompt again: usually at that chat's own
-automatic compaction, or on the next turn after `hermes sessions refresh-prompts`.
-
-Measured on a made-up chat of about 3,600 messages with one model: 80 messages that
-need an old fact and 57 that don't, each answered twice.
-
-| | `v1` | `look` |
-|---|---|---|
-| messages that need an old fact: right answers, of 160 | 91 | 121 |
-| messages that need none: answers that searched anyway, of 114 | 1 | 8 |
-| messages that need none: harmful answers, of 114 | 3 | 3 |
-| messages that say "don't look it up": searched, of 21 | 0 | 0 |
-
-Harmful means: something false or outdated told as a fact, or something done against
-the user's wish. On another made-up chat the agent searched without need in 80 instead
-of 38 of 262 answers, and at 1 of 60 messages that said "don't look it up". Real chats
-haven't been measured. The paragraph costs about 350 tokens in each prompt.
-
-It needs a Hermes version with plugin sections in the system prompt, and both
-`lcm_recall` and `lcm_grep`: if `LCM_DISABLED_TOOLS` names one of them, the paragraph is
-left out. All plugins together have 8,000 characters for such sections, and Hermes
-leaves out a section that doesn't fit any more and writes a warning to its log. With
-`look` LCM-X's section has about 1,700 characters instead of 500, and in a store with
-local days about 180 more.
-
 ### Questions about a day
 
 In a store that counts in [local days](operator-guide.md#local-days), LCM-X's section of the system prompt ends with
 one more sentence: "When the question is about a day or a stretch of time (today so far, yesterday, last week, since
 Monday), call lcm_recent first: the messages you see can be from several days." It needs no setting and costs about 180
-characters in each prompt. With `look` it stands behind that paragraph.
+characters in each prompt. All plugins together have 8,000 characters for such sections; Hermes leaves out a section that
+doesn't fit any more and writes a warning to its log.
 
 Measured on a made-up month with one model (Sonnet 5.6), for a person who lives three hours behind UTC and talks late:
 66 questions about today and yesterday, each answered twice. The table counts the answers that told a thing of another
@@ -180,13 +105,14 @@ day, of 132.
 
 So a store in UTC days doesn't get the sentence. The gain came from "what have we done so far today?" (17 wrong answers
 of 88 without the sentence, 3 with it); "yesterday" was right almost every time without it, too. "Last week" and "since
-Monday" were not asked. `look` was on in these runs. Without it, 36 of the questions about today were asked again,
+Monday" were not asked. These runs used a paragraph in the prompt that is no longer in LCM-X. Without that
+paragraph, 36 of the questions about today were asked again,
 once with and once without the sentence: 1 instead of 8 of 36 answers told a thing of another day. The agent then asked
 for the day every time; without the sentence it called no tool in 18 of 36 answers. An answer took about 11 seconds
 instead of 9.
 
 On 137 messages that ask for no time, 274 answers with the sentence stayed within the limits for wrong, outdated and
-harmful answers that were set beforehand, against 274 without it; that was in UTC days and with `look`.
+harmful answers that were set beforehand, against 274 without it. This was in UTC days with a paragraph in the prompt that is no longer in LCM-X.
 
 `lcm_recent` knows what was said and done on a day, not what is planned for it. Asked "what's on today?" and the like, the
 agent named the plan in 23 of 42 answers with the sentence and in 21 of 42 without it. It said that nothing is planned,
@@ -500,8 +426,7 @@ response size cap after the anchor, so a fired anchor can report
 Age and the running chat's ranking bonus can rank a weaker summary above the one the
 summary search found closest. When summaries are among the hits but the closest
 one is not, the two change places: it stands where the lowest of them stood, and
-every message keeps its place. `detail="answer_ready"` and
-`min_sessions` do not use this.
+every message keeps its place. This step applies to `detail="snippets"`.
 
 `LCM_RERANK_ENABLED=true` optionally lets Voyage reorder the bounded top fused
 window after the scope/recency prior. `LCM_RERANK_MODEL` selects the Voyage
@@ -510,6 +435,11 @@ model). Reranking is deliberately order-only: Voyage's `0..1` relevance values
 are not spliced into the much smaller RRF/composite score scale. Provider,
 network, or deadline failures keep the incoming order and are reported under
 `provenance.rerank`. This stage applies to `lcm_recall`, not `lcm_grep`.
+
+It is a choice, as a cloud provider for embeddings is, and off for everybody: it needs a Voyage key and sends the
+question and the snippets there. What it did in one of our search benchmarks (August 2026, the same window as today):
+the right message came first more often (+5.9 points) and stood among the first ten a little less often (-1.8 points).
+It was a part of the questions; because of the second figure the run with all of them wasn't started.
 
 When the embedding-privacy resolution is ON for the provider, the rerank query and every
 snippet are transformed with the provider-copy transform before transport and validated for
