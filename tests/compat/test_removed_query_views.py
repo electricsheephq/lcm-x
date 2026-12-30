@@ -8,7 +8,7 @@ from hermes_lcm.command import handle_lcm_command
 from hermes_lcm.engine import LCMEngine
 from tests.compat.helpers import config_for, run_old
 
-BASE = {"before-removal": "ea81341e4a2bede79f7e79a7f730284967718eab"}
+PIN = {"v0.30.4": "0ab1160716f1c5167d17885a92aaa1ed10b0919f"}  # CI fetches this commit
 OLD_OPEN = r'''
 options.update(proactive_recall_enabled=True, adaptive_retrieval_enabled=True, query_views_enabled=True)
 from hermes_lcm.query_view_store import QueryViewIdentity
@@ -43,8 +43,8 @@ finally:
 
 
 def test_existing_views_survive_open_doctor_write_and_rollback(tmp_path, old_tree, host_root):
-    before_removal = old_tree("before-removal", BASE)
-    original = run_old(before_removal, tmp_path, host_root, OLD_WRITE)
+    older = old_tree("v0.30.4", PIN)
+    original = run_old(older, tmp_path, host_root, OLD_WRITE)
     path = tmp_path / "lcm.db"
     with closing(sqlite3.connect(path)) as conn:
         schema = conn.execute("SELECT type, name, sql FROM sqlite_master WHERE name LIKE '%lcm_query_%' ORDER BY name").fetchall()
@@ -75,7 +75,7 @@ def test_existing_views_survive_open_doctor_write_and_rollback(tmp_path, old_tre
         state = conn.execute("SELECT generation, row_count FROM lcm_query_corpus_state").fetchone()
         assert state == (rows["lcm_query_corpus_state"][0][1] + 1, 2)
 
-    rolled_back = run_old(before_removal, tmp_path, host_root, OLD_READ)
+    rolled_back = run_old(older, tmp_path, host_root, OLD_READ)
     assert rolled_back == {"status": "delta_required", "messages": [original["quote"], new_text], "integrity": "ok"}
 
 
