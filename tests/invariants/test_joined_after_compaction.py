@@ -325,3 +325,14 @@ def test_instruction_behind_an_old_file_reference_survives_restart(tmp_path, mon
             assert [r["content"] for r in _rows(engine)[:len(before)]] == [r["content"] for r in before]
             added = _rows(engine)[len(before):]
             assert [(r["role"], r["content"].endswith("Cancel the booking")) for r in added] == [("user", True)]
+
+
+def test_child_copy_does_not_hide_the_parents_joined_picture(tmp_path, monkeypatch):
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "on")
+    cut, _ = cut_media(tmp_path, *FORMS["one picture"])
+    with opened(tmp_path) as engine:
+        store = engine._store
+        lineage = engine._host_uid_lineage_key()[0]
+        copy = store.append("T", store.get_batch([3])[3], conversation_id="conv")
+        store.add_host_uid_bindings(lineage, [(copy, "uid-0003", "version", "version_new")])
+        assert engine._identity_anchor_carried_media(cut[0], set(), None)[0]["store_id"] == 3
