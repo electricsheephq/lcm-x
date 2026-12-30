@@ -1546,8 +1546,15 @@ def test_every_summary_that_can_be_shown_is_proven(tmp_path, period, reader):
 @pytest.mark.parametrize("ends", ["set", "missing"])
 @pytest.mark.parametrize("period", ["last 1h", "last 6h", "7d"])
 @pytest.mark.parametrize("here", [True, False], ids=["all said here", "one part elsewhere"])
-def test_a_summary_of_one_day_is_proven_for_the_last_hours_too(tmp_path, here, period, ends, change):
-    now = datetime.now(timezone.utc)
+def test_a_summary_of_one_day_is_proven_for_the_last_hours_too(tmp_path, monkeypatch, here, period, ends, change):
+    now = NOON + timedelta(hours=8)  # not the real time: between 00:00 and 05:00 UTC the five hours are on two days
+
+    class Evening(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz) if tz else now.replace(tzinfo=None)
+
+    monkeypatch.setattr(recent, "datetime", Evening)
     chats = Chats(tmp_path, temporal_rollups_enabled=False, **change)
     first, early, late = HERE if here else dict(key="agent:main:local:dm:first", platform="cli"), now - timedelta(hours=5), now - timedelta(minutes=40)
     _begin(chats, first, "first")
