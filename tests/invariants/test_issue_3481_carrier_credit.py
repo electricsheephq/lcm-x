@@ -76,7 +76,6 @@ def test_carrier_first_sweep_decisions_at_defaults(make_engine, advances):
     config = engine._config
     assert config.background_leaf_prep_enabled == defaults.background_leaf_prep_enabled is True
     assert config.depth_target_ratio == defaults.depth_target_ratio == 0.60
-    assert config.dynamic_leaf_chunk_enabled == defaults.dynamic_leaf_chunk_enabled is False
     assert config.threshold_full_sweep_enabled == defaults.threshold_full_sweep_enabled is True
 
     host = _summary_crossing(engine, prepared=False)

@@ -37,7 +37,6 @@ class LCMPolicy:
     leaf_chunk_tokens: int
     condensation_fanin: int = 4
     incremental_max_depth: int = 1
-    dynamic_leaf_chunk_enabled: bool = False
     target_after_compaction: float | None = None
     min_turns_between_compactions: int = 0
     policy_version: str = "1"
@@ -48,6 +47,8 @@ class LCMPolicy:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "LCMPolicy":
+        if _as_bool(data.get("dynamic_leaf_chunk_enabled", False)):
+            raise ValueError("dynamic_leaf_chunk_enabled was removed in v0.36.0; without it this is another policy")
         return cls(
             name=str(data["name"]),
             context_length=int(data["context_length"]),
@@ -56,7 +57,6 @@ class LCMPolicy:
             leaf_chunk_tokens=int(data["leaf_chunk_tokens"]),
             condensation_fanin=int(data.get("condensation_fanin", 4)),
             incremental_max_depth=int(data.get("incremental_max_depth", 1)),
-            dynamic_leaf_chunk_enabled=_as_bool(data.get("dynamic_leaf_chunk_enabled", False)),
             target_after_compaction=(
                 None
                 if data.get("target_after_compaction") is None

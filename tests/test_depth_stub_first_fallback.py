@@ -9,7 +9,7 @@ from tests.test_depth_target_ratio import stable_payload_names as stable_payload
 from tests.test_issue_608_sweep_budget_stop import _pin_lcm_char_counter as _pin_lcm_char_counter
 from tests.test_issue_628_summary_circuit import _open_circuit
 from tests.test_port_depth_uid_adoption import make_engine as make_engine
-from tests.test_stub_first_exit_target_ratio import STUB, exit_engine, tool_view
+from tests.test_issue_671_stub_first_exit import STUB, exit_engine, tool_view
 
 
 @pytest.fixture
@@ -34,8 +34,9 @@ def _run_at_targets(make_engine, monkeypatch, replay_shape, target, depth=None):
     view, _, _ = replay_shape
     # Force even the smallest eligible source to need the unavailable summary route.
     engine = exit_engine(make_engine, temporal_rollups_enabled=False, l3_truncate_tokens=2)
-    # A fractional token keeps int(ratio * window) stable through float rounding.
-    engine._config.stub_first_exit_target_ratio = (target + 0.5) / engine.threshold_tokens
+    # Set the ordinary target through the leaf-budget side of the built-in formula.
+    assert target <= int(0.95 * engine.threshold_tokens)
+    engine._config.leaf_chunk_tokens = engine.threshold_tokens - target
     if depth is not None:
         engine._config.depth_target_ratio = (depth + 0.5) / engine.context_length
     _open_circuit(engine)

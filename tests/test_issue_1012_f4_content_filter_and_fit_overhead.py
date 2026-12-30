@@ -52,7 +52,7 @@ def _provider(monkeypatch, status=400):
 
 def _engine(tmp_path, window=200_000, **overrides):
     config = {"database_path": str(tmp_path / "lcm.db"), "fresh_tail_count": 2,
-              "leaf_chunk_tokens": 800, "dynamic_leaf_chunk_enabled": False,
+              "leaf_chunk_tokens": 800,
               "context_threshold": 0.001, "threshold_full_sweep_enabled": False,
               "l3_truncate_tokens": 128, "summary_circuit_breaker_failure_threshold": 2,
               "temporal_rollups_enabled": False,  # the fake provider's call sequence is compaction-only

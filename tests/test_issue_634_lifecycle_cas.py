@@ -196,7 +196,9 @@ def test_bind_does_not_clobber_debt_recorded_in_its_window(tmp_path):
     try:
         _start_b_after_a_finalize(a, b)
         _, fired = _other_writes_before_next_write(
-            a, lambda: b.record_debt(CONV, kind="raw_backlog", size_estimate=7)
+            a, lambda: b.connection.executescript(
+                f"UPDATE lcm_lifecycle_state SET debt_kind='raw_backlog', debt_size_estimate=7 WHERE conversation_id='{CONV}'"
+            ),
         )
         a.bind_session("A", conversation_id=CONV)
         row = b.get_by_conversation(CONV)
@@ -270,7 +272,10 @@ def test_bind_without_conversation_id_preserves_the_existing_session_keyed_row(t
         store.finalize_session("A", "B", frontier_store_id=300)
         if other_bound:
             store.bind_session("B", conversation_id="A")
-        store.record_debt("A", kind="raw_backlog", size_estimate=7)
+        store.connection.execute(
+            "UPDATE lcm_lifecycle_state SET debt_kind='raw_backlog', debt_size_estimate=7 WHERE conversation_id='A'"
+        )
+        store.connection.commit()
         assert store.get_by_session("A") is None
 
         returned = store.bind_session("A", conversation_id=None)

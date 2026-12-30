@@ -39,7 +39,7 @@ def _open(path, *, restart=False):
         _state_db(path, [("S", None, None)])
     engine = LCMEngine(config=LCMConfig(
         database_path=str(path / "lcm.db"), fresh_tail_count=2, leaf_chunk_tokens=1,
-        dynamic_leaf_chunk_enabled=False, threshold_full_sweep_enabled=False,
+        threshold_full_sweep_enabled=False,
         temporal_rollups_enabled=False, embeddings_enabled=False, survival_fit=False,
         large_output_active_replay_stubbing_enabled=False,
     ), hermes_home=str(path))

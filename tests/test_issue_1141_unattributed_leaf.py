@@ -37,7 +37,7 @@ def _config(tmp_path, **extra):
     return LCMConfig(**{
         "database_path": str(tmp_path / "lcm.db"), "context_threshold": 0.001,
         "fresh_tail_count": 8, "fresh_tail_max_tokens": 0, "leaf_chunk_tokens": 1000,
-        "dynamic_leaf_chunk_max": 1000, "dynamic_leaf_chunk_enabled": False,
+        "dynamic_leaf_chunk_max": 1000,
         "threshold_full_sweep_enabled": False, "incremental_max_depth": 0, "l3_truncate_tokens": 50,
         "fresh_tail_pressure_yield_enabled": False, "embeddings_enabled": False,
         "temporal_rollups_enabled": False, "empty_lifecycle_gc_enabled": False, **extra})

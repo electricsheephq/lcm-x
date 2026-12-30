@@ -15,7 +15,6 @@ def test_steady_retry_retains_both_sibling_results(tmp_path, monkeypatch):
         large_output_externalization_enabled=False,
         large_output_active_replay_stubbing_enabled=False,
         temporal_rollups_enabled=False, embeddings_enabled=False,
-        deferred_maintenance_enabled=False,
     ) as engine:
         rows = [{"role": "user", "content": "repeat", "timestamp": 10}]
         for call_id in ("c", "d"):

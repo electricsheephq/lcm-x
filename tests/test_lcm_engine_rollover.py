@@ -491,7 +491,6 @@ class TestSessionRollover:
         )
         engine.threshold_tokens = 1
         engine._config.leaf_chunk_tokens = 1
-        engine._config.dynamic_leaf_chunk_enabled = False
         engine._config.fresh_tail_count = 1
 
         fresh_messages = [

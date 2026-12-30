@@ -62,7 +62,7 @@ def test_a_pass_with_prepared_leaves_ends_without_a_call(ready, caplog):
     assert [(row["role"], row["content"]) for row in result][-len(kept):] == kept
     assert result[-3]["tool_calls"] == [call] and result[-2]["tool_call_id"] == call["id"]
     status = engine._last_threshold_full_sweep
-    line = leaf_prep.levels(engine.threshold_tokens, engine.context_length, engine._working_leaf_chunk_tokens(0))[1]
+    line = leaf_prep.levels(engine.threshold_tokens, engine.context_length, engine._working_leaf_chunk_tokens())[1]
     assert status["stop_reason"] == "prepared_leaves_promoted" and status["status"] == "completed"
     assert status["depth_target_met"] is False and status["prepared_stop_line_tokens"] == line
     assert status["depth_target_tokens"] < tokens.count_messages_tokens(result) <= line
@@ -250,7 +250,7 @@ def test_a_compaction_with_a_topic_goes_on(ready):
 def test_what_is_low_enough(ready, target, addend, saved, enough):
     """The line is the low water, or the depth target when that is higher; the current load addend counts."""
     engine, view, chain, events = ready()
-    line = leaf_prep.levels(engine.threshold_tokens, engine.context_length, engine._working_leaf_chunk_tokens(0))[1]
+    line = leaf_prep.levels(engine.threshold_tokens, engine.context_length, engine._working_leaf_chunk_tokens())[1]
     state = compaction._CompressionState(
         promoted_leaves=1, prep_enabled=True, depth_target_tokens=target, depth_load_addend=addend, estimated_active_tokens=int(line) - 1_000)
     assert engine._prepared_work_is_enough(state, saved=saved) is enough

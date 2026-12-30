@@ -65,12 +65,11 @@ def _keep_ready(engine, count):
 
 
 @pytest.mark.parametrize("settings", [
-    {}, {"dynamic_leaf_chunk_max": 5 * CHUNK}, {"dynamic_leaf_chunk_enabled": True}, {"deferred_maintenance_enabled": True},
-    {"dynamic_leaf_chunk_enabled": True, "deferred_maintenance_enabled": True}, {"depth_target_ratio": 0.7},
-], ids=["one call", "a larger call", "dynamic", "deferred", "several calls", "a high target"])
+    {}, {"dynamic_leaf_chunk_max": 5 * CHUNK}, {"depth_target_ratio": 0.7},
+], ids=["one call", "a larger call", "a high target"])
 @pytest.mark.parametrize("ready", [0, 1, 3, 4, 8, 99])
 @pytest.mark.parametrize("share", [0.6, 0.67, 0.72, 0.9], ids=["under the low water", "over it", "under the trigger", "over the trigger"])
-def test_without_due_merges_never_longer_than_without_preparation(quiet_chat, monkeypatch, clock, share, ready, settings):
+def test_without_due_merges_never_longer_than_without_preparation(quiet_chat, clock, share, ready, settings):
     """The ready leaves go first. Under the low water of 39,000 a call is made if they cover less than its calls would; over
     it the chat is content once it is down to the low water, also if the calls would have gone deeper."""
     seen = {}
@@ -80,10 +79,7 @@ def test_without_due_merges_never_longer_than_without_preparation(quiet_chat, mo
             {} if on else {"background_leaf_prep_enabled": False, "background_merge_prep_enabled": False}))
         if on:
             _keep_ready(engine, ready)
-        with monkeypatch.context() as patch:
-            if "deferred_maintenance_enabled" in settings:
-                patch.setattr(engine, "_should_run_deferred_maintenance", lambda *_a, **_k: True)
-            result = _compress(engine, view, force=True)
+        result = _compress(engine, view, force=True)
         seen[on] = len(events) - events.count("promote"), tokens.count_messages_tokens(result), list(events), result
     assert seen[True][0] <= seen[False][0]
     more_summaries = 100  # the same messages under more of them
@@ -138,7 +134,7 @@ def _covered_contents(engine):
     return {row[4] for row in _rows(engine) if row[0] in rows}
 
 
-def _with_and_without_preparation(sweep, provider, sizes, ready, *, earlier=(), late=(), told=36_000, several=False, patch=None, longest=0, **settings):
+def _with_and_without_preparation(sweep, provider, sizes, ready, *, earlier=(), late=(), told=36_000, patch=None, longest=0, **settings):
     """The same chat and the same typed /compress twice, without and with ready leaves: the calls, the messages it
     summarised, the tokens of the list afterwards; at last the messages that the ready leaves held.
 
@@ -175,8 +171,6 @@ def _with_and_without_preparation(sweep, provider, sizes, ready, *, earlier=(), 
         in_front.clear()
         if patch:
             patch(engine)
-        if several:
-            engine._should_run_deferred_maintenance = lambda *_a, **_k: True
         result = engine.compress(view, current_tokens=told, force=True)
         seen.append((len(in_front), _covered_contents(engine) - before, tokens.count_messages_tokens(result)))
         engine.shutdown()
@@ -189,10 +183,8 @@ def _with_and_without_preparation(sweep, provider, sizes, ready, *, earlier=(), 
     ([1900] * 2, 4000), ([700] * 5, 4000), ([700] * 9, 4000), ([2500, 700, 700], 4000), ([300] * 40, 4000), ([5000, 500], 4000),
 ], ids=str)
 @pytest.mark.parametrize("settings", [
-    {}, {"summary_input_stamps": True}, {"dynamic_leaf_chunk_enabled": True}, {"earlier": ([1500] * 4,)},
-    {"dynamic_leaf_chunk_enabled": True, "deferred_maintenance_enabled": True, "several": True},
-    {"dynamic_leaf_chunk_enabled": True, "deferred_maintenance_enabled": True, "several": True, "critical_budget_pressure_ratio": 0.4},
-], ids=["", "with time stamps", "dynamic", "a summary in the list", "several calls", "under pressure a small one too"])
+    {}, {"summary_input_stamps": True}, {"earlier": ([1500] * 4,)},
+], ids=["", "with time stamps", "a summary in the list"])
 def test_under_the_low_water_never_less_than_without_preparation(sweep, provider, sizes, largest, ready, settings):
     """Under the low water. The rest behind the ready leaves can be smaller than a leaf usually has to be, and a ready leaf
     can end just where the call would have ended."""
@@ -274,21 +266,20 @@ def test_not_when_a_too_large_prompt_has_to_be_rescued(quiet_chat, why):
 
 
 def test_the_rest_goes_although_the_chunk_got_smaller(sweep, provider):
-    """The call would have had 4,000 tokens for more than 4,000 waiting; behind the ready leaf fewer wait, so 2,000."""
+    """The ordinary call reaches farther than the ready leaf."""
     (calls, ordinary, _), (now, covered, _), _held = _with_and_without_preparation(
-        sweep, provider, [1500, (700, 1600), 150], 1, late=[900, 200], dynamic_leaf_chunk_enabled=True, dynamic_leaf_chunk_max=4000)
+        sweep, provider, [1500, (700, 1600), 150], 1, late=[900, 200], dynamic_leaf_chunk_max=4000)
     assert calls == now == 1 and covered >= ordinary
 
 
 @pytest.mark.parametrize("longest", [4300, 5000])
 @pytest.mark.parametrize("late", [12, 20, 28])
-@pytest.mark.parametrize("several", [False, True], ids=["one call", "several calls"])
-def test_no_more_calls_when_the_model_refuses_long_texts(sweep, provider, several, late, longest):
+def test_no_more_calls_when_the_model_refuses_long_texts(sweep, provider, late, longest):
     """The ready leaf was made while little was waiting, so the command chooses more than that leaf and a shortened call take.
     What is left of it waits for the next command."""
     (calls, _, _), (now, covered, _), held = _with_and_without_preparation(
-        sweep, provider, [500] * 6, 1, late=[500] * late, longest=longest, several=several,
-        dynamic_leaf_chunk_enabled=True, dynamic_leaf_chunk_max=8000, deferred_maintenance_enabled=several)
+        sweep, provider, [500] * 6, 1, late=[500] * late, longest=longest,
+        dynamic_leaf_chunk_max=8000)
     assert held and held <= covered and 0 < now <= calls
 
 
@@ -297,7 +288,7 @@ def test_no_more_calls_when_the_model_refuses_long_texts(sweep, provider, severa
 def test_dates_count_when_more_is_left_than_a_leaf_would_take_now(sweep, provider, size, late):
     """Less is waiting behind the ready leaves, so an ordinary leaf would be smaller than what the command has chosen."""
     (calls, ordinary, _), (now, covered, _), held = _with_and_without_preparation(
-        sweep, provider, [500] * 6, 1, late=[size] * late, summary_input_stamps=True, dynamic_leaf_chunk_enabled=True,
+        sweep, provider, [500] * 6, 1, late=[size] * late, summary_input_stamps=True,
         dynamic_leaf_chunk_max=8000)
     assert held and covered >= ordinary and now <= calls
 
@@ -307,8 +298,8 @@ def test_when_no_ready_leaf_fits_it_makes_as_many_calls_as_before(sweep, provide
         engine._config.custom_instructions = "Write in French."
 
     without, now, held = _with_and_without_preparation(
-        sweep, provider, [1000] * 12, 99, patch=other_route, several=True, dynamic_leaf_chunk_enabled=True, deferred_maintenance_enabled=True)
-    assert held and now == without and without[0] > 1
+        sweep, provider, [1000] * 12, 99, patch=other_route)
+    assert held and now == without and without[0] == 1
 
 
 def test_dates_count_when_little_is_waiting(sweep, provider):
@@ -349,12 +340,9 @@ def test_a_sweep_goes_on_when_no_leaf_fits_and_the_host_gave_no_count(quiet_chat
     assert seen[0][0] > 1 and seen[1] == seen[0]
 
 
-@pytest.mark.parametrize("deferred", [False, True])
-def test_no_call_below_the_line_that_a_call_reaches(quiet_chat, monkeypatch, deferred):
-    """One call takes two chunks here; three ready leaves are more, so nothing is made although the target is far.
-    Deferred maintenance changes nothing: with a fixed leaf size such a /compress ends after one leaf."""
-    engine, view, events = quiet_chat(deferred_maintenance_enabled=deferred)
-    monkeypatch.setattr(engine, "_should_run_deferred_maintenance", lambda *_a, **_k: deferred)
+def test_no_call_below_the_line_that_a_call_reaches(quiet_chat):
+    """One call takes two chunks here; three ready leaves are more, so nothing is made although the target is far."""
+    engine, view, events = quiet_chat()
     chain = leaf_prep.ready_chain(engine._store.db_path, "conv", 0)
     enough = next(count for count in range(1, 9) if sum(leaf.source_tokens for leaf in chain[:count]) >= 2 * CHUNK)
     _keep_ready(engine, enough)
@@ -509,14 +497,14 @@ def test_the_short_lived_agent_of_a_typed_compress_finds_them(quiet_chat, ends_f
 
 
 @pytest.mark.parametrize("case", ["topic", "nothing prepared", "other route", "no target", "no merge prep"])
-@pytest.mark.parametrize(("dynamic", "block"), [(False, 1), (True, 1), (False, 6)])
-def test_otherwise_it_works_as_before(quiet_chat, monkeypatch, clock, case, dynamic, block):
+@pytest.mark.parametrize("block", [1, 6])
+def test_otherwise_it_works_as_before(quiet_chat, monkeypatch, clock, case, block):
     """The same chat with the rule and without it: calls, list, stored rows and summaries, status."""
     seen = []
     for rule in (True, False):
         clock.offset = 0
         engine, view, events = quiet_chat(
-            prepared=case != "nothing prepared", block=block, dynamic_leaf_chunk_enabled=dynamic,
+            prepared=case != "nothing prepared", block=block,
             **({"depth_target_ratio": 0.0} if case == "no target" else {}),
             **({"background_merge_prep_enabled": False} if case == "no merge prep" else {}))
         if case == "other route":

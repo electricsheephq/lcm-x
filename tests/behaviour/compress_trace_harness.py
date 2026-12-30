@@ -142,10 +142,6 @@ SCENARIOS = (
     Scenario("leaf-pass"),
     Scenario("leaf-no-host-token-count", current_tokens=None),
     Scenario("leaf-automatic-no-sweep", force=False),
-    Scenario("dynamic-leaf-passes", overrides=(("dynamic_leaf_chunk_enabled", True),
-                                               ("dynamic_leaf_chunk_max", 800))),
-    Scenario("dynamic-below-minimum", overrides=(("dynamic_leaf_chunk_enabled", True),
-                                                ("leaf_chunk_tokens", 20000))),
     Scenario("condensation-levels", seeded_depths=(0, 0, 1),
              overrides=(("condensation_fanin", 2),)),
     Scenario("sweep-drain-condense", sweep=True, force=False),
@@ -194,12 +190,8 @@ SCENARIOS = (
     Scenario("sweep-tail-drained", turns=1, sweep=True, force=False),
     Scenario("fresh-tail-yield", force=False, overrides=(("fresh_tail_count", 100),
              ("fresh_tail_pressure_yield_min_observations", 1))),
-    Scenario("dynamic-fresh-tail-yield", force=False, overrides=(("fresh_tail_count", 100),
-             ("fresh_tail_pressure_yield_min_observations", 1), ("dynamic_leaf_chunk_enabled", True))),
     Scenario("sweep-fresh-tail-yield", force=False, sweep=True, overrides=(("fresh_tail_count", 100),
              ("fresh_tail_pressure_yield_min_observations", 1))),
-    Scenario("dynamic-threshold-reached", current_tokens=250, overrides=(("dynamic_leaf_chunk_enabled", True),)),
-    Scenario("dynamic-raw-drained", turns=3, overrides=(("dynamic_leaf_chunk_enabled", True),)),
     Scenario("sweep-budget-entry", mode="spent", sweep=True, force=False),
     Scenario("sweep-pass-budget", turns=40, sweep=True, overrides=(("leaf_chunk_tokens", 1),)),
     Scenario("pre-leaf-condensation-rejected", mode="outage", sweep=True,
@@ -211,10 +203,6 @@ SCENARIOS = (
              overrides=(("condensation_fanin", 2),)),
     Scenario("pre-leaf-publication-locked", mode="lock-condensation", sweep=True,
              seeded_depths=(0, 0, 0), overrides=(("summary_prefix_target_tokens", 100),)),
-    Scenario("deferred-maintenance", setup="debt", overrides=(("deferred_maintenance_enabled", True),)),
-    Scenario("deferred-critical-small-backlog", setup="debt", current_tokens=190000, overrides=(
-        ("deferred_maintenance_enabled", True), ("critical_budget_pressure_ratio", 0.5),
-        ("leaf_chunk_tokens", 20000), ("dynamic_leaf_chunk_enabled", True))),
     Scenario("identity-anchor-disabled", setup="no-identity"),
     Scenario("explicit-focus", focus="Preserve source coverage."),
     Scenario("no-system-prompt", shape="no-system"),
@@ -241,8 +229,6 @@ SCENARIOS = (
     Scenario("dependent-only-leaf", shape="dependent-only", setup="dependents", overrides=(("leaf_chunk_tokens", 1),)),
     Scenario("ignored-dependent-tail-eof", shape="dependent-eof", setup="stored", overrides=(
         ("fresh_tail_count", 2), ("ignore_message_patterns", ["IGNORE THIS ROW"]))),
-    Scenario("dynamic-below-minimum-no-fit", force=False, overrides=(
-        ("dynamic_leaf_chunk_enabled", True), ("leaf_chunk_tokens", 20000), ("survival_fit", False))),
     Scenario("single-below-minimum-no-fit", force=False, overrides=(
         ("leaf_chunk_tokens", 20000), ("survival_fit", False))),
     *[Scenario(f"deadline-checkpoint-{point}", sweep=True, force=False, expiry_checkpoint=point)
@@ -263,11 +249,6 @@ SCENARIOS = (
              seeded_depths=(0, 0, 0), overrides=(("summary_prefix_target_tokens", 100),)),
     Scenario("hung-primary-leaves-fallback", mode="timeout", sweep=True, force=False,
              overrides=(("summary_fallback_models", ["trace-fallback"]),)),
-    Scenario("dynamic-forced-overflow", current_tokens=250000, overrides=(
-        ("max_assembly_tokens", 2000), ("dynamic_leaf_chunk_enabled", True))),
-    Scenario("dynamic-small-backlog-yields", force=False, overrides=(
-        ("dynamic_leaf_chunk_enabled", True), ("leaf_chunk_tokens", 20000),
-        ("survival_fit", False), ("fresh_tail_pressure_yield_min_observations", 1))),
     Scenario("single-small-backlog-yields", force=False, overrides=(
         ("leaf_chunk_tokens", 20000), ("survival_fit", False), ("fresh_tail_pressure_yield_min_observations", 1))),
     Scenario("objective-cap-too-small", shape="objective", overrides=(
@@ -294,11 +275,6 @@ SCENARIOS = (
                    "publish-binding", "publish-frontier", "publish-fence", "publish-retry")),
     Scenario("publish-advance-nonlock", mode="publish-error"),
     Scenario("publish-advance-hidden-drain", shape="hidden", sweep=True),
-    Scenario("publish-advance-dynamic-empty", turns=2, current_tokens=60000, overrides=(
-        ("dynamic_leaf_chunk_enabled", True), ("leaf_chunk_tokens", 1), ("dynamic_leaf_chunk_max", 1))),
-    Scenario("publish-advance-deferred-short", setup="debt", current_tokens=190000, overrides=(
-        ("max_assembly_tokens", 200000), ("reserve_tokens_floor", 0), ("critical_budget_pressure_ratio", 0.9), ("deferred_maintenance_enabled", True), ("dynamic_leaf_chunk_enabled", True),
-        ("leaf_chunk_tokens", 2500), ("dynamic_leaf_chunk_max", 2500))),
     *(Scenario(f"selection-prepared-{kind}", setup=f"prepared-{kind}", force=False,
                current_tokens=150000, overrides=(("background_leaf_prep_enabled", True),
                ("background_leaf_prep_max_calls", 64), ("context_threshold", 0.75),
@@ -310,12 +286,6 @@ SCENARIOS = (
              overrides=(("fresh_tail_count", 8),)),
     Scenario("selection-pressure-sweep", sweep=True, force=False, overrides=(("fresh_tail_count", 100),
              ("fresh_tail_pressure_yield_min_observations", 1),)),
-    *(Scenario(f"selection-deferred-critical-{dynamic}", setup="debt", force=False,
-               current_tokens=150000, overrides=(("deferred_maintenance_enabled", True),
-               ("max_assembly_tokens", 200000),
-               ("critical_budget_pressure_ratio", 0.5), ("leaf_chunk_tokens", 20000),
-               ("dynamic_leaf_chunk_enabled", dynamic), ("survival_fit", False)))
-      for dynamic in (False, True)),
     Scenario("selection-unattributed", setup="rotated", retry=True,
              overrides=(("fresh_tail_pressure_yield_enabled", False),)),
 
@@ -431,7 +401,6 @@ OBSERVED_ATTRIBUTES = (
     "_config",
     "_context_aware_leaf_cap",
     "_conversation_id",
-    "_critical_budget_pressure_reached",
     "_current_auxiliary_prompt_tokens",
     "_dag",
     "_drop_preexisting_generated_ignored_dependent_eof_replies",
@@ -515,7 +484,6 @@ OBSERVED_ATTRIBUTES = (
     "_record_successful_compaction_telemetry",
     "_recovery_floor_shortfall",
     "_recovery_streak",
-    "_refresh_raw_backlog_debt",
     "_remember_generated_ignored_dependent_reply",
     "_replay_occurrences",
     "_retained_escape_enabled",
@@ -527,7 +495,6 @@ OBSERVED_ATTRIBUTES = (
     "_session_owner_backoff",
     "_session_owner_warning_keys",
     "_should_force_overflow_recovery",
-    "_should_run_deferred_maintenance",
     "_start_sweep_budget_hold",
     "_store",
     "_store_complete_backlog",
@@ -1155,11 +1122,6 @@ def observe(case: Scenario, root: Path) -> Trace:
                 engine.ingest(view)
                 view = [*view[2:], dict(view[0]), dict(view[1])]
                 engine._ingest_cursor = len(view)
-            if case.setup == "debt":
-                if case.name == "publish-advance-deferred-short":
-                    engine.ingest(view)
-                    engine.last_prompt_tokens = case.current_tokens
-                engine._lifecycle.record_debt("trace-conversation", kind="raw_backlog", size_estimate=4000)
             if case.mode == "open-circuit":
                 for _ in range(3):
                     engine._summary_circuit_breaker.record_failure("trace-model")

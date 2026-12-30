@@ -47,33 +47,8 @@ def lcm_system_prompt_note(disabled: set[str]) -> str:
     return note.rstrip()
 
 
-# LCM_RECALL_GUIDANCE=look puts this paragraph behind the note. Its words are the ones that were measured, so a
-# change here is a change of what the agent does (tests/test_issue_900_note_prompt_section.py holds its digest).
-LCM_WHEN_TO_LOOK_NOTE = (
-    "When to look. "
-    "Only the latest part of what you know about this person stands here; the rest is stored and can be "
-    "searched. "
-    "Before you write something that somebody will act on (a message, booking, payment, instructions, a "
-    "plan), ask which facts it rests on: a name, address, time, price, code or setting, or what was "
-    "tried before. "
-    "If a recent message here (not only a summary) gives them, or if the text only passes on what the "
-    "person just said, write it without a search. "
-    "Otherwise search by name, even if nobody asks: a fact may have changed, somebody may still go by "
-    "the old one, or it failed before. "
-    'Search too when the person points to something that does not stand here ("as last time", "the '
-    'usual"), and when they plan the day or ask what they should know: look for what you promised and '
-    "what is due. "
-    "No search for small talk. "
-    "A \"don't look it up\" holds for the whole reply: write it without a search and leave open what is "
-    "missing. "
-    'One or two are enough: lcm_recall for what is known, lcm_grep with session_scope="all" for an exact '
-    "name. "
-    "If results differ, the newest counts; say so if somebody may go by the old one. "
-    "Leave out what is not needed. "
-    "If nothing is found, say so."
-)
-
-# Behind the note where the store counts in the person's own days, in the words that were measured (same test file).
+# Behind the note where the store counts in the person's own days, in the words that were measured
+# (tests/test_issue_900_note_prompt_section.py holds them).
 # In UTC days the sentence brought nothing: "yesterday" is then another day than the person's.
 LCM_ASK_THE_DAY_FIRST_NOTE = (
     "When the question is about a day or a stretch of time (today so far, yesterday, last week, since Monday), "
@@ -482,7 +457,7 @@ def _preanswer_recall(active_engine, recall_args):
         SIDECAR_SESSION_PREFIX = _SIDECAR_SESSION_PREFIX
 
     raw = active_engine.handle_tool_call(
-        "lcm_recall", recall_args, recall_guidance="v1", recency_floor=0.5, summary_event_time=False,
+        "lcm_recall", recall_args, recency_floor=0.5, summary_event_time=False,
     )
     payload = json.loads(raw) if isinstance(raw, str) else raw
     hits = payload.get("hits") if isinstance(payload, dict) else None
@@ -1019,9 +994,6 @@ def _finish_register_plugin(
                     return ""
                 disabled = _disabled_tool_names()
                 note = lcm_system_prompt_note(disabled)
-                if (getattr(resolved._config, "recall_guidance", "v1") == "look"
-                        and not disabled & {"lcm_recall", "lcm_grep"}):  # the paragraph names both
-                    note += "\n\n" + LCM_WHEN_TO_LOOK_NOTE
                 with suppress(Exception):  # then the note without the sentence
                     days = resolved.tool_calendar()  # the days the tool descriptions name
                     if days.enabled and days.name != "UTC" and "lcm_recent" not in disabled:
@@ -1188,9 +1160,8 @@ def _finish_register_plugin(
     # shadow Path B and lose current-turn ingest, so the Path B fallback is the
     # expected healthy behavior there.
     _TOOLS = [(spec.name, spec.schema, spec.emoji) for spec in TOOL_REGISTRY]
-    from .schemas import local_day_schemas, recall_guidance_schemas
-    selected = recall_guidance_schemas([s for _, s, _ in _TOOLS], getattr(engine._config, "recall_guidance", "v1"))
-    selected = local_day_schemas(selected, engine.tool_calendar())
+    from .schemas import local_day_schemas
+    selected = local_day_schemas([s for _, s, _ in _TOOLS], engine.tool_calendar())
     _TOOLS = [(name, schema, emoji) for (name, _, emoji), schema in zip(_TOOLS, selected)]
     # Share the loaded-config filter with the native context-engine path:
     # explicitly disabled tools cost no schema tokens.
@@ -1434,29 +1405,6 @@ def _finish_register_plugin(
             ctx.register_hook("pre_api_request", _on_live_delegate_child_list)
         except Exception as exc:
             logger.debug("LCM could not register the pre_api_request live delegated-child hook: %s", exc)
-        if active and config.turn_start_defer_ceiling:
-            # Hermes reports the normalized finish reason only through this hook; its usage never carries one.
-            def _on_post_api_request(*, session_id="", turn_id="", finish_reason=None, **_kwargs):
-                if active and session_id and turn_id:
-                    ok, scope_home = _hook_profile_scope()
-                    if not ok:
-                        return
-                    use_active_lcm_engine(
-                        lambda active_engine: active_engine._note_turn_start_defer_response(
-                            finish_reason, turn_id=turn_id,
-                        ),
-                        session_id=session_id,
-                        timeout=0,
-                        registry=manager_registry,
-                        hermes_home=scope_home,
-                        unloaded_hermes_home=_unloaded_hook_home(),
-                        scope_fn=_hook_profile_scope,
-                    )
-
-            try:
-                ctx.register_hook("post_api_request", _on_post_api_request)
-            except Exception as exc:
-                logger.debug("LCM could not register the post_api_request turn-phase hook: %s", exc)
     except Exception as exc:
         logger.debug("LCM could not register post_llm_call hook: %s", exc)
 
