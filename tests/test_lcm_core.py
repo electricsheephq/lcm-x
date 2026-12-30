@@ -385,7 +385,7 @@ class TestProviderPrefixedAuxiliaryCalls:
         assert "untrusted historical" in seen["messages"][0]["content"].lower()
 
     def test_summary_focus_data_stays_untrusted_and_cannot_bypass_contract(self, monkeypatch):
-        """Auto-derived focus is user data, never provider system policy."""
+        """A typed topic is user data, never provider system policy."""
         from hermes_lcm.escalation import _build_l1_prompt, _call_llm_for_summary
 
         seen = {}

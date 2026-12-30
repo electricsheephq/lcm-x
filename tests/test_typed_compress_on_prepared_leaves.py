@@ -267,7 +267,7 @@ def test_not_when_a_too_large_prompt_has_to_be_rescued(quiet_chat, why):
     engine, _view, _events = quiet_chat()
 
     def uses(**options):
-        state = SimpleNamespace(forced=True, explicit_focus_topic=None, force_overflow=options.get("force_overflow", False))
+        state = SimpleNamespace(forced=True, focus_topic=None, force_overflow=options.get("force_overflow", False))
         return engine._typed_compress_uses_prepared(state, options.get("recovery_attempt", False))
 
     assert uses() and not uses(**{why: True})

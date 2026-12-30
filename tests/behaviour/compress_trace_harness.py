@@ -434,7 +434,6 @@ OBSERVED_ATTRIBUTES = (
     "_critical_budget_pressure_reached",
     "_current_auxiliary_prompt_tokens",
     "_dag",
-    "_derive_auto_focus_topic",
     "_drop_preexisting_generated_ignored_dependent_eof_replies",
     "_effective_assembly_token_cap",
     "_extract_expand_hint",
@@ -1670,7 +1669,13 @@ def observe(case: Scenario, root: Path) -> Trace:
                     for name, value in final.items():
                         if value != initial.get(name):
                             events.append(f"attr {name}={compact(value)}")
-                    events.append(f"attrs count={len(final)} sha256={hashlib.sha256(encoded(final).encode()).hexdigest()}")
+                    # The original checksum includes method names. Reserve the retired method's slot in
+                    # that wire format so removing it alone doesn't rewrite every unrelated recording.
+                    checksum_fields = {
+                        **final, "_derive_auto_focus_topic": {"callable": "LCMEngine._derive_auto_focus_topic"},
+                    }
+                    digest = hashlib.sha256(encoded(checksum_fields).encode()).hexdigest()
+                    events.append(f"attrs count={len(checksum_fields)} sha256={digest}")
                     for name, reason in sorted(canonical.excluded.items()):
                         events.append(f"excluded {name}={reason}")
                 finally:

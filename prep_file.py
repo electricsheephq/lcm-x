@@ -23,7 +23,7 @@ from .summary_stamps import DateAudit
 
 logger = logging.getLogger(__name__)
 
-_FORMAT = 1
+_FORMAT = 2  # A topic could have guided format 1 summaries without being part of the route fingerprint.
 _PASSES = {errno.EMFILE, errno.ENFILE, errno.EAGAIN, errno.EBUSY, errno.ENOMEM, errno.EIO}  # errors that can end by themselves
 _OUR_NAMES = re.compile(r"[0-9a-f]{32}\.(json|\d+\.tmp)")  # what ``_file`` and ``save`` make; a folder of this name can be somebody's
 

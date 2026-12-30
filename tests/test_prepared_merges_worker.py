@@ -111,9 +111,9 @@ def model(monkeypatch):
     return calls
 
 
-def _sweep(engine, target=2500):
+def _sweep(engine, target=2500, topic=FOCUS):
     return engine._run_threshold_sweep_condensation(
-        target_tokens=target, pass_budget=5, deadline=float("inf"), focus_topic=FOCUS,
+        target_tokens=target, pass_budget=5, deadline=float("inf"), focus_topic=topic,
     )
 
 
@@ -176,7 +176,6 @@ def test_extracted_summary_arguments(make_engine, monkeypatch, worker):
 
     monkeypatch.setattr(lcm_engine, "summarize_with_escalation", summarize)
     monkeypatch.setattr(escalation, "summarize_with_escalation", summarize)
-    monkeypatch.setattr(engine, "_derive_auto_focus_topic", lambda _: "topic")
     expected = dict(
         text="one\n\n---\n\ntwo", source_tokens=3000, token_budget=1200, depth=2,
         model="primary", fallback_models=["fallback"], reasoning_effort="low",
@@ -186,7 +185,7 @@ def test_extracted_summary_arguments(make_engine, monkeypatch, worker):
     assert lcm_engine._condensation_summary_args(nodes, engine._config, "topic") == expected
     worker(engine)
     background, = calls
-    assert {key: background[key] for key in expected} == expected
+    assert {key: background[key] for key in expected} == dict(expected, focus_topic="")
     assert background.keys() - expected.keys() == {"circuit_breaker", "spend_guard", "provenance", "timeout",
                                                     "route_key_prefix"}
     assert background["circuit_breaker"] is engine._summary_circuit_breaker
@@ -205,7 +204,6 @@ def test_two_planned_groups_match_pass_and_publish(make_engine, worker, model, p
     candidate, baseline = make_engine(), make_engine(background_merge_prep_enabled=False)
     for engine in (candidate, baseline):
         _add_nodes(engine)
-        monkeypatch.setattr(engine, "_derive_auto_focus_topic", lambda _: FOCUS)
     selected = []
     select = baseline._select_threshold_sweep_condensation_group
 
@@ -224,9 +222,9 @@ def test_two_planned_groups_match_pass_and_publish(make_engine, worker, model, p
     assert vars(job.merge_plan[0][0]).keys() == {"node_id", "depth", "summary", "token_count"}
     assert [(call[0], call[-1]) for call in model] == [("merge", "lcm-leaf-prep")] * 2
     assert lcm_engine.count_tokens(MERGE_SUMMARY) == 1000
-    assert _sweep(baseline) == (2, "summary_prefix_target_reached")
+    assert _sweep(baseline, topic=None) == (2, "summary_prefix_target_reached")
     assert list(map(_ids, job.merge_plan)) == selected
-    assert _sweep(candidate) == (2, "summary_prefix_target_reached")
+    assert _sweep(candidate, topic=None) == (2, "summary_prefix_target_reached")
     assert len(model) == 4  # two worker calls plus the two baseline foreground calls
     assert [call[1:-1] for call in model[:2]] == [call[1:-1] for call in model[2:]]
     assert prep.status()["cached_merges"] == 0
@@ -624,7 +622,7 @@ def test_off_scripted_call_log(make_engine, worker, model, caplog):
     assert [call[0] for call in model] == ["leaf", "leaf"]
     assert len(lines) == len(model)
     signature = hashlib.sha256(repr((model, lines)).encode()).hexdigest()
-    assert signature == "376a61909e1856c89d2fc87027b967477c16a6ebf9d76e100369eb84da486162"
+    assert signature == "2d3af0e8db8bd89ab1284f66ce56b3412b5819f8c3142b53bed182fbb7a2ba79"
 
 
 def test_unchanged_enqueue_uses_no_selections_with_2000_nodes(make_engine, worker, monkeypatch):

@@ -15,6 +15,7 @@ import pytest
 
 from hermes_lcm import engine, recent
 from hermes_lcm.dag import SummaryNode
+from hermes_lcm.externalize import _build_externalized_placeholder
 from hermes_lcm.summary_prefix import summary_part_renderings
 from tests.test_adaptive_retrieval import _call as _call_retrieval, _start as _start_retrieval
 from tests.test_recent_other_chats import (  # noqa: F401
@@ -1201,15 +1202,35 @@ def test_a_copy_of_a_summary_that_cannot_be_taken_off_is_not_shown(chats, before
     assert "load_rest" not in json.dumps(answer)  # It would open the summary.
 
 
+@pytest.mark.parametrize("last", [False, True])
+def test_the_first_words_of_a_summary_kept_as_a_file_are_not_shown(tmp_path, last):
+    chats = Chats(tmp_path, temporal_rollups_enabled=False)
+    _begin(chats, HERE, "old", "new")
+    if last:
+        chats.start("old", **HERE)
+    chats.say("old", _build_externalized_placeholder(dict(kind="raw_payload", role="user", content_chars=130000, ref="x.json"), content=(
+        "[Recent Summary (d0, node 99)]\nPRIVATE summary" + " and more" * 15000)), "good", "who wrote Recent Summary (d0, node 1)?", "yes",
+              _build_externalized_placeholder(dict(kind="raw_payload", role="user", content_chars=130000, ref="mine.json"), content=(
+                  "and who wrote Durable Summary (d2, node 3)?" + " my log" * 20000)), **HERE)
+    if last:
+        chats.engine.on_session_end("old", [])
+    chats.start(**HERE)
+    _never(chats, "PRIVATE")
+    answer = chats.ask()
+    assert LEFT_OUT in answer["other_chats_note"]
+    assert "good" in answer["other_chats"][0]["content"] and "who wrote Recent Summary" in answer["other_chats"][0]["content"]
+    assert "and who wrote Durable" in answer["other_chats"][0]["content"] and "ref=mine.json" in answer["other_chats"][0]["content"]
+
+
 @pytest.mark.parametrize("reason", ["behind 400 newer messages", "the time was over"])
 def test_no_call_is_named_when_not_everything_was_looked_at(chats, monkeypatch, reason):
     _begin(chats, HERE, "old")
     chats.say("old", "[Recent Summary (d0, node 99)]\nPRIVATE summary\n[Expand for details: node link]\n\nmy words", at=NOON - timedelta(hours=11), **HERE)
     chats.say("old", *["short"] * 410, at=NOON - timedelta(hours=10), **HERE)
     if reason == "the time was over":
-        def over(*args):
+        def over(*args, **more):
             raise recent._RecentQueryDeadline
-        monkeypatch.setattr(recent, "text_behind_head", over)
+        monkeypatch.setattr(recent, "words_start", over)
     chats.start(**HERE)
     answer = json.dumps(chats.ask())
     assert "load_rest" not in answer and "PRIVATE" not in answer
@@ -1301,6 +1322,23 @@ def test_the_last_finished_session_shows_no_text_from_elsewhere(tmp_path, text):
     _never(chats, "PRIVATE")
     answer = chats.ask()
     assert "ownword" in json.dumps(answer) and LEFT_OUT in answer["other_chats_note"]
+
+
+@pytest.mark.parametrize("damage", ["'[' || (3 - node_id) || ']'", "replace(hex(zeroblob(200000)), '00', '[')||replace(hex(zeroblob(200000)), '00', ']')"],
+                         ids=["two name each other", "nested without end"])
+def test_the_last_finished_session_is_not_proven_by_a_damaged_list_of_sources(tmp_path, damage):
+    chats = Chats(tmp_path, temporal_rollups_enabled=False)
+    _begin(chats, HERE, "first", "second")
+    chats.start("first", **HERE)
+    one = _node(chats, "first", "a summary of nobody knows what", chats.say("first", "a word from this room", **HERE))
+    _node(chats, "first", "and one above it: nobody knows what", [one], "nodes")
+    _node(chats, "first", "a sound summary", chats.say("first", "another word from here", at=NOON + timedelta(hours=1), **HERE))
+    with chats.engine._store.connection as conn:
+        assert conn.execute(f"UPDATE summary_nodes SET source_type = 'nodes', source_ids = {damage} WHERE node_id < 3").rowcount == 2
+    chats.engine.on_session_end("first", [])
+    chats.start("second", **HERE)
+    answer = json.dumps(chats.ask())
+    assert "nobody knows what" not in answer and "a word from this room" in answer
 
 
 def test_the_last_finished_session_checks_all_summary_sources_with_sending_times_off(tmp_path):

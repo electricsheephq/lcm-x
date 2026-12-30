@@ -120,6 +120,27 @@ def test_what_no_longer_fits_is_dropped_at_the_start(prepared, monkeypatch, chan
         assert len(json.loads(path.read_text())["leaves"]) == len(_state(engine)[0])
 
 
+def test_work_from_before_automatic_topics_were_removed_is_prepared_again(prepared, monkeypatch, provider):
+    ready, restart = prepared
+    engine, view = ready()
+    leaves, merges = _state(engine)
+    path = _file(engine)
+    engine.shutdown()
+    saved = json.loads(path.read_text())
+    saved["format"] = 1  # The route and the sources still match, but a topic could have shaped the text.
+    path.write_text(json.dumps(saved))
+
+    engine = restart(engine, monkeypatch)
+    assert _state(engine) == ([], [])
+    calls = len(provider.calls)
+    _turn_end(engine, view, tokens_now=55_000)
+    fresh_leaves, fresh_merges = _state(engine)
+    assert len(provider.calls) > calls
+    assert [leaf.covered_store_ids for leaf in fresh_leaves] == [leaf.covered_store_ids for leaf in leaves]
+    assert [merge.source_ids for merge in fresh_merges] == [merge.source_ids for merge in merges]
+    assert json.loads(path.read_text())["format"] == 2
+
+
 def test_leaves_that_were_used_before_the_end_are_skipped(prepared, monkeypatch):
     """The process ended after it had stored three of them and before it wrote the file again."""
     ready, restart = prepared

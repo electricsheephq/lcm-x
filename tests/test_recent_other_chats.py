@@ -16,6 +16,8 @@ from hermes_lcm import day_sources, recent, tools
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.engine import LCMEngine
+from hermes_lcm.externalize import _build_externalized_placeholder
+from hermes_lcm.reconcile import _PRESERVED_OBJECTIVE_CONTEXT_PREFIX
 
 NOON = datetime.now(timezone.utc).replace(hour=12, minute=0, second=0, microsecond=0) - timedelta(days=1)
 DM, DM_TWO = "agent:main:telegram:dm:1001", "agent:main:telegram:dm:2002"
@@ -941,6 +943,46 @@ def test_no_stored_copy_of_a_summary_stands_in_the_answer(chats):
     assert [line.split(" user: ")[1] for line in lines[1:]] == ["words that stand nowhere else", "the next turn"]
 
 
+def _moved_summary(chats, owner, *said):
+    """A summary of `said` that a compaction took along to its new session."""
+    first = (NOON - timedelta(hours=5)).timestamp()
+    return chats.engine._dag.add_node(SummaryNode(
+        session_id=owner, summary="The heron pump was repaired.", source_ids=[*said], source_type="messages", depth=0, token_count=9,
+        source_token_count=90, created_at=first, earliest_at=first, latest_at=first + 60, expand_hint="node link"))
+
+
+@pytest.mark.parametrize("last", ["new", "after"], ids=["the running chat", "another chat"])
+@pytest.mark.parametrize("copy", ["moved on", "moved on forty times", "two in one message", "a number without end", "a list of the person's own in front", "kept as a file"])
+def test_a_stored_copy_is_taken_off_wherever_its_summary_lies_now(tmp_path, last, copy):
+    """Without in-place compaction the summary goes on to the new session, and its copy stays in the old one."""
+    chats, place = Chats(tmp_path, temporal_rollups_enabled=False), {**WINDOW, "key": f"agent:main:local:dm:{last}"}
+    chats.start("before", **place)
+    chats.engine._store._ensure_identity_anchor_schema()
+    chain = ["before", *(f"part{n}" for n in range(39 if "forty" in copy else 0)), last]
+    for earlier, later in zip(chain, chain[1:]):
+        chats.engine._store.write_metadata_json([f"rotation_predecessor_session:{later}"], json.dumps(earlier))
+    node = _moved_summary(chats, last, *chats.say("before", "rawone", "rawtwo", at=NOON - timedelta(hours=5), **place))
+    head = f"[Recent Summary (d0, node {node})]\nThe heron pump was repaired.\n[Expand for details: node link]"
+    text = {"moved on": head + "\n\nwords of mine", "moved on forty times": head + "\n\nwords of mine", "two in one message": f"{head}\n\n{head}\n\nwords of mine",
+            "a number without end": f"{head}\n\n---\n\n[Recent Summary (d{'9' * 5000}, node 1)]\nwords of mine",
+            "a list of the person's own in front": f"{_PRESERVED_OBJECTIVE_CONTEXT_PREFIX}\nwords of mine\n\n---\n\n{head}\n\nmore",
+            "kept as a file": _build_externalized_placeholder(dict(kind="raw_payload", role="user", content_chars=130000, ref="x.json"),
+                                                              content=f"words of mine: {'log ' * 200}{head}{' log' * 30000}")}[copy]
+    (row,) = chats.say("before", text, **place)
+    with chats.engine._store.connection as conn:
+        conn.execute("INSERT INTO message_relations(store_id, kind) VALUES (?, 'generated_unproven')", (row,))
+    chats.engine.on_session_end("before", [])
+    chats.say(last, "the next turn", at=NOON + timedelta(minutes=2), **place)
+    chats.start(**{**WINDOW, "key": "agent:main:local:dm:new"})
+    answer = json.dumps(chats.ask())
+    assert answer.count("the next turn") == 1
+    assert answer.count("words of mine") == 1 or copy == "a number without end" and '"content_truncated": true' in answer
+    if copy.startswith("moved on") or copy == "two in one message":
+        assert "Recent Summary" not in answer and answer.count("The heron pump was repaired.") == 1
+    elif copy == "kept as a file":  # The way to all of it stays.
+        assert "ref=x.json" in answer
+
+
 # The room and the time, together with the running chat's own words of the day.
 
 def _shares(answer):
@@ -1095,6 +1137,9 @@ def _branch_cases():
             person(None, "head question"), answer(None, ""), answer(None, "head answer"), person(None, "heron pump"), answer(None, ""), answer(None, "noted")]),
         "the same report to both later": (head + tail + report, head + tail + new + report),
         "a new message joined to an unanswered one": (head + [person(60, "a bird")], head + [person(60, "a bird\n\nheron pump"), answer(401, "noted")]),
+        # Hermes takes the time anew for each chat that it hands a report to (gateway/mirror.py).
+        "a joined message, then a report to both": (head + [person(60, "a bird")] + report, head + [
+            person(60, "a bird\n\nheron pump"), answer(401, "noted"), answer(900.5, "nightly report")]),
         "a summary in front": (head + tail, [person(2, "[CONTEXT COMPACTION] Summary: the head")] + tail + new),
     }
 
@@ -1123,10 +1168,11 @@ def test_a_branch_brings_what_is_new_and_no_copy(chats, case):
     answer = chats.ask()
     text, words = json.dumps(answer), ("head question", "head answer", "a bird", "tail question", "tail answer", "heron pump", "noted")
     twice = {"a new message joined to an unanswered one": {"a bird"},  # It stands in the joined message, too.
+             "a joined message, then a report to both": {"a bird"},
              "a copied time, and an old answer's words again": {"head answer"}}.get(case, set())
     assert {word: text.count(word) for word in words} == {
         word: (word in twice) + any(word in str(row[2]) for row in first + branch) for word in words}
-    if case == "the same report to both later":  # It isn't a copy, so it stands in both.
+    if "report" in case:  # It isn't a copy, so it stands in both.
         assert text.count("nightly report") == 2
     else:
         assert sorted(chat["messages"] for chat in answer["other_chats"]) == sorted((3 if "again" in case or "August" in case else 2, len(first)))
