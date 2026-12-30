@@ -1403,18 +1403,21 @@ class _LeafPrep:
                 joined_behind.add(row["store_id"])
         # Hermes puts a late result back at its call and joins the answers on either side.
         # With joined questions next, neither host row maps singly to mark the cut between them.
-        for left, result, right in zip(rows, rows[1:], rows[2:]):
-            if (left["role"] == right["role"] == "assistant" and not left.get("tool_calls")
-                    and result["role"] == "tool"):
+        left = None
+        for result, right in zip(rows, rows[1:]):
+            if result["role"] != "tool":
+                left = result
+            elif left and left["role"] == right["role"] == "assistant" and not left.get("tool_calls"):
                 joined_behind.add(result["store_id"])
                 question = following[right["store_id"]]
                 if question and question["role"] == "user" and question["store_id"] in joined_behind:
                     joined_behind.add(right["store_id"])
-        open_until = 0
+        open_until, splits_call = 0, set()
         for row in rows:
             open_until = max(open_until, answered.get(row["store_id"], 0))
             if row["store_id"] < open_until:
-                joined_behind.add(row["store_id"])
+                splits_call.add(row["store_id"])
+        joined_behind.update(splits_call)
         merge_append_bases = _stored_merge_append_bases(rows) if config.summary_input_stamps else {}
         stamp_rows = {row["store_id"]: row for row in rows} if config.summary_input_stamps else {}
         messages = _summary_input(rows, config, job.hermes_home, job.session_id)
@@ -1465,7 +1468,7 @@ class _LeafPrep:
         )  # D-10: down to L, plus one chunk of lookahead
 
         hidden = sum(row["store_id"] <= job.hidden_end for row in rows)
-        position, freed = 0, 0
+        position, freed, published = 0, 0, 0
         # A capped foreground leaf can end inside a refused piece. Prepare just the gap to the saved suffix.
         resume = job.frontier
         if config.background_merge_prep_enabled and config.leaf_chunk_tokens > _FREE_EXIT_CHUNK_TOKENS:
@@ -1492,14 +1495,16 @@ class _LeafPrep:
                 chain = chain[:index]
                 break
             if position < hidden:
-                if position + len(covered) > hidden:
+                if position + len(covered) > hidden or leaf.covered_end in splits_call:
                     self.reject(*job.key, chain[index:], "host_unit_split")
                     chain = chain[:index]
                     break
                 if not job.publisher(leaf, rows[position:position + len(covered)]):
                     return
+                published += 1
+            else:
+                freed += leaf.source_tokens - leaf.summary_tokens
             position += len(covered)
-            freed += leaf.source_tokens - leaf.summary_tokens
         guard = self._guard(job)
         if guard is None:
             return
@@ -1655,7 +1660,7 @@ class _LeafPrep:
         least, extended_budget, fallback, route = 0, None, 0, None
         starts_early = bounds[0] < job.threshold_tokens - 0.15 * job.context_length
         while position < hidden or (freed < need and position < len(rows)
-                                    and len(chain) < self._leaf_limit(job.key, starts_early)):
+                                    and len(chain) - published < self._leaf_limit(job.key, starts_early)):
             if self._gives_way(job):
                 return
             if _is_stored_preserved_context(rows[position]):
@@ -1714,6 +1719,8 @@ class _LeafPrep:
                         end, extended_budget = fallback, None
                 if end == position or end > unavailable:
                     return
+                if position < hidden and rows[end - 1]["store_id"] in splits_call:
+                    return  # The complete group still does not fit. Do not pay again for an unusable piece.
                 for index in range(position, end):
                     restore(index)
                 if end > unavailable and extended_budget is not None:
@@ -1880,8 +1887,11 @@ class _LeafPrep:
             for message in result.chunk:
                 saved_tools.pop(id(message), None)
             chain.append(leaf)
+            if position < hidden:
+                published += 1
+            else:
+                freed += leaf.source_tokens - leaf.summary_tokens
             position += len(covered_rows)
-            freed += leaf.source_tokens - leaf.summary_tokens
 
     def _eligible_prefix(self, conn, job: _Job, rows, messages):
         """Return leading system IDs and candidate rows up to the first unsupported row.
@@ -2228,7 +2238,14 @@ def _enqueue(engine, history, tokens: int, threshold: int, window: int) -> bool:
     if cut and cut[1] > job.frontier and cut[0] == engine._emission_binding():
         # A failed match is not evidence of absence. Account for the whole retained view, including late results.
         live = [m for m in history if m.get("role") != "system" and not engine._is_verified_replay_scaffold_message(m)]
-        mapped = engine._get_store_id_map_for_messages(live)
+        # The worker declines a full page. Bound the mapper's session and carried rows before opening payloads.
+        start = int(engine._last_compacted_store_id or 0)
+        ranges = engine._load_compression_carry_ranges()
+        room = _SCAN_LIMIT - sum(max(0, end - max(start, first)) for _, first, end in ranges)
+        full = room <= 0 or engine._store.connection.execute(
+            "SELECT 1 FROM messages WHERE session_id = ? AND store_id > ? LIMIT 1 OFFSET ?",
+            (job.session_id, start, room - 1)).fetchone()
+        mapped = {} if full else engine._get_store_id_map_for_messages(live)
         if live and all(mapped.get(id(m), 0) > cut[1] for m in live) and not getattr(mapped, "held", None):
             job.hidden_end = cut[1]
             job.publisher = _cut_publisher(engine, job, cut)

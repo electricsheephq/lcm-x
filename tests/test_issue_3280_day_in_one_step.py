@@ -415,3 +415,54 @@ def test_the_zone_for_stamps_alone_changes_nothing_in_the_messages(reader):
 
     assert after == before
     assert section(result)["messages"][0] == "2026-07-15 (UTC)"
+
+
+def test_a_grouped_output_can_be_found_again(reader):
+    engine, _ = reader
+    say(engine, 1, "", "assistant", tool_calls=[call("mail"), call("read")])
+    output = say(engine, 2, "found", "tool", tool_call_id="call-mail")
+    say(engine, 3, "read", "tool", tool_call_id="call-read")
+    say(engine, 4, "done", "assistant")
+    say(engine, 5, "thanks")
+    handles = section(read(engine)[1])["uncovered"]
+    assert output not in handles["store_ids"] and output in follow(engine, handles)[0]
+
+
+@pytest.mark.parametrize("minute, session", [(1439, CURRENT), (1440, FINALIZED)])
+def test_tool_runs_start_again_at_midnight_or_in_another_session(reader, minute, session):
+    engine, _ = reader
+    for at, where in ((minute, session), (1441, CURRENT)):
+        say(engine, at, "output", "tool", session=where, tool_call_id=str(at))
+    lines = section(read(engine, "last 20h")[1], "last 20h")["messages"]
+    assert sum("tools:" in line for line in lines) == 2
+    assert "2026-07-16 (UTC)" in lines
+
+
+def test_a_deadline_during_a_day_of_pastes_stops_reading_rows(reader, monkeypatch):
+    engine, _ = reader
+    for at in range(10):
+        say(engine, at, "paste" * 10000)
+    execute, fetched = recent._RecentDayQueries.execute, []
+
+    class Pastes:
+        def __iter__(self):
+            for row in cursor:
+                fetched.append(row[0])
+                yield row
+
+        def fetchall(self):
+            return list(self)
+
+    def watch(self, sql, params=()):
+        nonlocal cursor
+        result = execute(self, sql, params)
+        if "json_valid(tool_calls)" in sql:
+            cursor = result
+            return Pastes()
+        return result
+
+    cursor = None
+    monkeypatch.setattr(recent._RecentDayQueries, "execute", watch)
+    monkeypatch.setattr(recent, "monotonic", lambda: 10.0 if fetched else 0.0)
+    day = section(read(engine)[1])
+    assert len(fetched) == 1 and day["uncovered"]["count"] == 10

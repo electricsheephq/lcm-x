@@ -322,3 +322,14 @@ def test_reader_of_several_stores_names_the_store_in_the_hint(engine):
     assert rebuilt["tool_calls"] == message["tool_calls"]
     assert rebuilt["session_hint"] == (f'lcm_load_session(session_id="{copy_id}:test-session", '
                                        f'after_store_id="{copy_id}:{store_id - 1}", limit=1)')
+
+
+def test_escaped_slashes_in_json_leave_the_path_but_not_the_picture(engine):
+    payload = r"ABCDEFG\/" * 600
+    arguments = r'{"path":"a\/b", "picture":"' + payload + '"}'
+    store_id = store(engine, call("x"), raw=json.dumps([call(arguments, "write_file")]))
+    for target in (dict(store_id=store_id), dict(node_id=summary(engine, [store_id]))):
+        result = expand(engine, **target, max_tokens=50_000)
+        shown = result.get("expanded", [result])[0]["tool_calls"][0]
+        assert shown["arguments"] == arguments.replace(payload, "[inline data, 4800 characters]")
+        assert shown["arguments_chars"] == len(arguments)
