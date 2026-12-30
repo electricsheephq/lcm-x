@@ -49,10 +49,10 @@ START = r"(?:(?<![A-Za-z0-9_])|(?<=\\[bfnrt])|(?<=\\u[0-9a-fA-F]{4}))"
 
 @lru_cache(maxsize=1)
 def names():
-    """Every tool name the product has, as a word, with a server's prefix or without."""
-    from hermes_lcm.tool_registry import TOOL_REGISTRY
+    """Every tool name the product has or had, as a word, with a server's prefix or without: old chats hold old calls."""
+    from hermes_lcm.store import _OWN_TOOL_NAMES
 
-    known = sorted((spec.name for spec in TOOL_REGISTRY), key=len, reverse=True)
+    known = sorted(_OWN_TOOL_NAMES, key=lambda name: (-len(name), name))
     return re.compile(rf"{START}(?:mcp__\w+?__)?(?:{'|'.join(known)})(?![A-Za-z0-9_])")
 
 
