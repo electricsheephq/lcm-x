@@ -875,3 +875,16 @@ def test_a_summary_without_an_end_is_found_like_the_others(world):
     with world.engine._store.connection as conn:
         conn.execute("UPDATE summary_nodes SET latest_at = NULL, created_at = earliest_at WHERE node_id = ?", nodes[1:2])
     assert world.text("14d") == before and all(f"All of {day}." in before for day in ("Monday", "Tuesday", "Wednesday"))
+
+
+def test_the_target_day_heading_fits_with_an_oversized_message(world):
+    world.rollups.calendar = RollupCalendar("Asia/Bangkok", enabled=True)
+    world.engine._config.summary_time_zone = "Asia/Bangkok"
+    world.engine._config.local_days = True
+    with world.engine._store.connection as conn:
+        conn.execute("INSERT OR REPLACE INTO metadata(key,value) VALUES ('rollup_time_zone','Asia/Bangkok')")
+    world.engine._config.leaf_chunk_tokens = 120
+    world.leaf(world.say(TUESDAY + NINE, "long " * 2000), world.say(WEDNESDAY, "another day"))
+    world.build(TUESDAY)
+    request, = world.requests
+    assert request.startswith("[Target day") and rollup_builder.count_tokens(request) <= 240

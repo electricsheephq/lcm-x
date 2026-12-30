@@ -2349,8 +2349,8 @@ def _texts_from_here(conn, engine, said_here, session, window, now, source_times
     where it is from. If not, the session is read like the earlier ones, without its summaries."""
     lo, hi, copied = window.start.timestamp(), min(window.end, now).timestamp(), set()
     try:
-        parts = _snapshot_raw_sessions(conn, [session], engine)[0]
-        if not all(said_here(part, True) for part in parts):  # Every part before a compaction, too.
+        parts, complete = _snapshot_raw_sessions(conn, [session], engine)
+        if not complete or not all(said_here(part, True) for part in parts):
             return False
         own = own_times(conn, window.calendar, conversation, parts, carried=source_times.carried) if timed else None
         sent = own.sent if own else "NULL"
@@ -2500,7 +2500,10 @@ def _read_other_chats(conn, engine, said_here, window, now, family, enabled, tim
                     continue
                 if not said_here and _other_profile(conversation, names):
                     continue
-                if said_here and not said_here(session):  # Its call in load_rest would open the words from elsewhere too.
+                if said_here and (not said_here(session) or session in refused
+                                  and conn.execute("SELECT 1 FROM summary_nodes WHERE session_id = ? LIMIT 1",
+                                                   (session,)).fetchone()
+                                  and not _snapshot_raw_sessions(conn, [session], engine)[1]):
                     others.hidden |= {row[7] for row in rows if row[2] == conversation}
                     continue
                 if session in branches:
