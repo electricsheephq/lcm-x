@@ -67,7 +67,9 @@ SPACED_WORD_END = rf"(?![A-Za-z0-9]|(?=\w)[{_ARABIC_RANGES}])"  # no such letter
 _QUOTED_PHRASE_RE = re.compile(r'"([^"]+)"')
 _POSSESSIVE_RE = re.compile(r"(?<![\w\u0300-\u036f])([\w\u0300-\u036f]+)['\u2019]([sS])(?!\w)")  # with stress marks
 # In "it's" the s stands for a word, so it stays one. "IT's" is a department.
-_CONTRACTED = frozenset("it that what who where when why how there here he she let".split())
+_CONTRACTED = frozenset((
+    "it that what who where when why how there here he she let something nothing anything everything "
+    "somebody nobody anybody everybody someone anyone everyone").split())
 _BOOLEAN_OPERATORS = {"AND", "OR", "NOT", "NEAR"}
 _ASCII_CASE_FOLD = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 _RECALL_STOPWORDS = frozenset({
