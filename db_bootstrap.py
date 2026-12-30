@@ -657,7 +657,7 @@ def existing_sqlite_target(path: str | Path) -> tuple[str, bool]:
     return raw, False
 
 
-def held_checkpoint(conn: sqlite3.Connection, wait: float = 0.2, mode: str = "PASSIVE") -> None:
+def held_checkpoint(conn: sqlite3.Connection, wait: float = 0.2, mode: str = "PASSIVE") -> bool:
     """Checkpoint. With the WAL-reset bug: PASSIVE, and only while a private connection holds the write lock.
 
     A busy write lock skips the checkpoint. It never runs without the lock, as a TRUNCATE could after its wait.
@@ -665,11 +665,11 @@ def held_checkpoint(conn: sqlite3.Connection, wait: float = 0.2, mode: str = "PA
     wait for the lock, and a checkpoint on ``conn`` would wait for that write.
     """
     if not sqlite_wal_reset_affected():
-        conn.execute(f"PRAGMA wal_checkpoint({mode})")
-        return
+        busy, pages, copied = conn.execute(f"PRAGMA wal_checkpoint({mode})").fetchone()
+        return not busy and pages == copied
     path = getattr(conn, "_lcm_path", "")
     if conn.in_transaction or not path:
-        return
+        return False
     # Existing-file open: a store that was moved away is not created again, and UNC paths stay valid.
     target, use_uri = existing_sqlite_target(path)
     options = {"timeout": wait, "isolation_level": None}
@@ -679,7 +679,8 @@ def held_checkpoint(conn: sqlite3.Connection, wait: float = 0.2, mode: str = "PA
         holder.execute("PRAGMA wal_autocheckpoint=0")
         holder.execute("BEGIN IMMEDIATE")
         try:
-            checkpointer.execute("PRAGMA wal_checkpoint(PASSIVE)")
+            busy, pages, copied = checkpointer.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+            return not busy and pages == copied
         finally:
             holder.execute("ROLLBACK")
 

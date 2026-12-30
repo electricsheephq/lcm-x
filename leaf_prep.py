@@ -938,7 +938,7 @@ class _LeafPrep:
                         self._unsaved[key] = prep_file.written_at(*key)
                         self._changed[key] = True
 
-    def forget(self, real_path: str) -> None:
+    def forget(self, real_path: str, surviving=None) -> None:
         """Drop what is prepared for this database, in memory and on disk; no write that has begun brings it back."""
         with self._files:
             with self._condition:
@@ -948,7 +948,7 @@ class _LeafPrep:
             for db_path in paths:
                 if os.path.realpath(db_path) == real_path:
                     self.discard(db_path)
-            prep_file.clear(real_path)
+            prep_file.clear(real_path, surviving)
 
     def restore_once(self, key: tuple) -> bool:
         """True for the first look at this chat's file, unless this process prepared something itself already."""
@@ -2314,8 +2314,8 @@ def _cut_publisher(engine, job, cut):
     return publish
 
 
-def forget(real_path) -> None:
-    _LEAF_PREP.forget(os.path.realpath(real_path))
+def forget(real_path, surviving=None) -> None:
+    _LEAF_PREP.forget(os.path.realpath(real_path), surviving)
 
 
 def restore(engine) -> bool:

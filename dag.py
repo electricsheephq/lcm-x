@@ -523,7 +523,7 @@ class SummaryDAG:
         limit = max(1, min(256, int(batch_size)))
         if not staged_scope and not SummaryDAG.stage_delete_session_scope(conn, session_ids):
             return []
-        where = "1 = 1"
+        where = "n.node_id NOT IN (SELECT id FROM clean_shared)" if staged_scope else "1 = 1"
         args: list[object] = []
         order = "n.session_id, n.node_id"
         if min_depth is not None:
