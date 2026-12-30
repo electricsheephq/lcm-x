@@ -843,6 +843,8 @@ hermes config set lcm.recall_recency_floor 0.5
 ```
 
 Hermes saves this key in the `lcm:` block even if it reports an unknown key.
+If you edit the file by hand, keep all `lcm` keys in one `lcm:` block; with a
+second one, settings get lost.
 The default is `0.5`. Use `1.0` to disable recency decay. Invalid values warn
 and use `0.5`.
 

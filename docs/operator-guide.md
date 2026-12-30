@@ -690,7 +690,8 @@ keep the default and appear in `config_source_warnings` in `lcm_status` JSON, in
 raw value limited to 40 characters, and the value used. Empty or whitespace-only
 values in that loader keep the default without a warning.
 Range warnings (`LCM_CONTEXT_THRESHOLD`, `LCM_SURVIVAL_RESERVE`, `LCM_LEAF_CHUNK_TOKENS`, `LCM_SUMMARY_TIMEOUT_MS`), choice warnings (`LCM_EMBEDDING_PROVIDER`, `LCM_PREANSWER_EVIDENCE_MODE`, `LCM_EMBEDDING_STORAGE_DTYPE`, `LCM_SURVIVAL_FIT_NOTICE`), and dropped-input warnings (`LCM_EMPTY_LIFECYCLE_GC_MAX_AGE_HOURS`, `LCM_RECALL_ARM_WEIGHTS`, `LCM_MODEL_THRESHOLDS`) use the same channel without changing values or consumer fallbacks.
-LCM-X still reads settings removed in v0.36.0 or later and ignores their values.
+LCM-X still reads the settings that were removed and ignores their values; the configuration reference names each with
+the release in which it went.
 It logs each removed setting once per process if its value differs from the shipped default or is invalid.
 
 `compression.target_ratio` and the host's other built-in-compressor ratios belong

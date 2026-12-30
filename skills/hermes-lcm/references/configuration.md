@@ -227,7 +227,7 @@ Range warnings (`LCM_CONTEXT_THRESHOLD`, `LCM_SURVIVAL_RESERVE`, `LCM_LEAF_CHUNK
 Placeholders that the old transcript garbage collection left in a store stay readable; keep the externalized payload
 files with the database.
 
-A setting marked "Removed v0.36.0; ignored" in the table below is still read and changes nothing. LCM-X logs each setting once per process if its value differs from the shipped default or is invalid. The line appears as `LCM_... was removed in v0.36.0 and has no effect`. Take it out of the environment or `config.yaml`. Settings that were environment-only appear as ignored keys in `/lcm status` if they are in `config.yaml`.
+A setting marked "Removed ...; ignored" in the table below is still read and changes nothing. LCM-X logs each setting once per process if its value differs from the shipped default or is invalid. The line appears as `LCM_... was removed in v0.36.0 and has no effect`, with the release in which it went. Take it out of the environment or `config.yaml`. Settings that were environment-only appear as ignored keys in `/lcm status` if they are in `config.yaml`.
 
 Before rolling back to v0.35.0 or older with an index built under `LCM_EMBEDDING_BINARY_PRESCREEN`, set it again to keep using that index.
 

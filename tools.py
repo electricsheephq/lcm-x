@@ -3362,8 +3362,8 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
             payload["query"] = query
             payload["retried"] = "any_term"
         other_forms: set[tuple] = set()
-        if (nothing_as_typed and _asks_in_plain_words(query) and "_stemmed" not in parsed_args
-                and operands and (retry_sort == "relevance" or (len(tokens) == 1 and not only_read))
+        if (nothing_as_typed and _asks_in_plain_words(query) and operands
+                and (retry_sort == "relevance" or (len(tokens) == 1 and not only_read))
                 and engine._store._stem_state() == "ready"):
             forms_args = {**parsed_args, **wider, "query": or_query, "sort": retry_sort, "content_scope": "history", "_stemmed": True,
                           "_allow_operators": True, "_grep_any_term": True, "_reader_default_payloads": False,
