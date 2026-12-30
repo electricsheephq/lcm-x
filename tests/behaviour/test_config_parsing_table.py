@@ -56,8 +56,6 @@ CONFIG_ROWS = (
     ('recall_recency_floor', 'LCM_RECALL_RECENCY_FLOOR', 'float', 0.5),
     ('recall_fts_anchor', 'LCM_RECALL_FTS_ANCHOR', 'bool', True),
     ('recall_summary_event_time', 'LCM_RECALL_SUMMARY_EVENT_TIME', 'bool', False),
-    ('preanswer_evidence_enabled', 'LCM_PREANSWER_EVIDENCE_ENABLED', 'bool', False),
-    ('selective_compiler_enabled', 'LCM_SELECTIVE_COMPILER_ENABLED', 'bool', False),
     ('doctor_clean_apply_enabled', 'LCM_DOCTOR_CLEAN_APPLY_ENABLED', 'bool', False),
     ('empty_lifecycle_gc_enabled', 'LCM_EMPTY_LIFECYCLE_GC_ENABLED', 'bool', True),
     ('temporal_rollups_enabled', 'LCM_TEMPORAL_ROLLUPS_ENABLED', 'bool', True),
@@ -143,8 +141,6 @@ CONFIG_ROWS = (
     ('expansion_model', 'LCM_EXPANSION_MODEL', 'str', ''),
     ('database_path', 'LCM_DATABASE_PATH', 'str', ''),
     ('rerank_model', 'LCM_RERANK_MODEL', 'str', 'rerank-2.5-lite'),
-    ('preanswer_evidence_mode', 'LCM_PREANSWER_EVIDENCE_MODE', 'str', ''),
-    ('selective_compiler_model', 'LCM_SELECTIVE_COMPILER_MODEL', 'str', ''),
     ('embedding_storage_dtype', 'LCM_EMBEDDING_STORAGE_DTYPE', 'str', 'float32'),
     ('embedding_provider', 'LCM_EMBEDDING_PROVIDER', 'str', 'fastembed'),
     ('embedding_model', 'LCM_EMBEDDING_MODEL', 'str', ''),
@@ -425,7 +421,6 @@ def test_key_inventory_is_complete():
     ("LCM_MAX_ASSEMBLY_TOKENS", "garbage", "max_assembly_tokens", 0, True),
     ("LCM_EMBEDDING_PROVIDER", "garbage", "embedding_provider", "garbage", True),
     ("LCM_EMBEDDING_REQUEST_FILL", "1.1", "embedding_request_fill", 0.0, True),
-    ("LCM_PREANSWER_EVIDENCE_MODE", "garbage", "preanswer_evidence_mode", "garbage", True),
     ("LCM_EMBEDDING_STORAGE_DTYPE", "garbage", "embedding_storage_dtype", "garbage", True),
 ))
 def test_config_warning_presence(monkeypatch, caplog, key, raw, field, expected, warns):

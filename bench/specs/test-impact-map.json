@@ -175,7 +175,6 @@
   "recorder_read.py",
   "requirements_compiler.py",
   "scope_storage.py",
-  "selective_compiler.py",
   "sender_capture.py",
   "trajectory_store.py",
   "access_context/**",
@@ -552,7 +551,6 @@
     "guidance.py",
     "config.py",
     "retrieval_context.py",
-    "selective_recall.py",
     "rollup_periods.py",
     "ingest_policy.py",
     "ingest_protection.py",
@@ -569,7 +567,6 @@
     "sanitize_fts5_query",
     "build_recall_or_query",
     "MessageStore.search",
-    "_pre_llm_context",
     "get_recall_policy"
    ]
   },

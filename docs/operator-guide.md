@@ -507,9 +507,8 @@ best-effort git identity:
 The product-owned recall policy is distributed through the bundled
 `hermes-lcm` skill. It is deliberately not injected through the host's
 `pre_llm_call` user-context seam because current Hermes persists that context
-as user `api_content` and replays it on later turns. Bounded pre-answer
-evidence may still use the hook when explicitly enabled, but the hook never
-prepends the policy. The canonical file and digest source is
+as user `api_content` and replays it on later turns. The hook handles turn
+bookkeeping and returns no prompt context. The canonical file and digest source is
 `skills/hermes-lcm/references/recall-policy.md`.
 
 ## Troubleshooting
@@ -689,7 +688,7 @@ keep the default and appear in `config_source_warnings` in `lcm_status` JSON, in
 `LCM_SURVIVAL_FIT=flase` keeps `true` and reports the key, a representation of the
 raw value limited to 40 characters, and the value used. Empty or whitespace-only
 values in that loader keep the default without a warning.
-Range warnings (`LCM_CONTEXT_THRESHOLD`, `LCM_SURVIVAL_RESERVE`, `LCM_LEAF_CHUNK_TOKENS`, `LCM_SUMMARY_TIMEOUT_MS`), choice warnings (`LCM_EMBEDDING_PROVIDER`, `LCM_PREANSWER_EVIDENCE_MODE`, `LCM_EMBEDDING_STORAGE_DTYPE`, `LCM_SURVIVAL_FIT_NOTICE`), and dropped-input warnings (`LCM_EMPTY_LIFECYCLE_GC_MAX_AGE_HOURS`, `LCM_RECALL_ARM_WEIGHTS`, `LCM_MODEL_THRESHOLDS`) use the same channel without changing values or consumer fallbacks.
+Range warnings (`LCM_CONTEXT_THRESHOLD`, `LCM_SURVIVAL_RESERVE`, `LCM_LEAF_CHUNK_TOKENS`, `LCM_SUMMARY_TIMEOUT_MS`), choice warnings (`LCM_EMBEDDING_PROVIDER`, `LCM_EMBEDDING_STORAGE_DTYPE`, `LCM_SURVIVAL_FIT_NOTICE`), and dropped-input warnings (`LCM_EMPTY_LIFECYCLE_GC_MAX_AGE_HOURS`, `LCM_RECALL_ARM_WEIGHTS`, `LCM_MODEL_THRESHOLDS`) use the same channel without changing values or consumer fallbacks.
 LCM-X still reads the settings that were removed and ignores their values; the configuration reference names each with
 the release in which it went.
 It logs each removed setting once per process if its value differs from the shipped default or is invalid.
@@ -1094,30 +1093,26 @@ under `dag.nodes_by_escalation_level`. Nodes written before this change, and imp
 as `unrecorded`; they are not backfilled. The table sits beside `summary_nodes`, so the schema version does not
 change and a rollback to an older plugin still opens the store (the older build ignores the table).
 
-### Evidence tools and pre-answer evidence
+### Evidence tools
 
-`lcm_compute`, `lcm_compile_evidence`, and `lcm_evidence_pack` are bounded,
-provider-neutral operations over caller-supplied exact refs. `LCM_DISABLED_TOOLS`
-can hide them and refuses direct calls to disabled tools.
+`lcm_compute`, `lcm_compile_evidence`, and `lcm_evidence_pack` are bounded
+operations over exact references. `LCM_DISABLED_TOOLS` can hide them and
+refuses direct calls to disabled tools.
 
-| Variable | Default | Use |
-|----------|---------|-----|
-| `LCM_PREANSWER_EVIDENCE_ENABLED` | `false` | Enable the automatic pre-answer evidence hook. Disabled preserves the ordinary hook context and performs no retrieval or computation. |
-| `LCM_PREANSWER_EVIDENCE_MODE` | empty | When the master flag is enabled, empty selects legacy selective behavior; explicit values are `off`, `legacy_selective`, or `requirements_v1`. |
-| `LCM_SELECTIVE_COMPILER_ENABLED` | `false` | Separately opt into the semantic selector for code-derived closed operations. Disabling the selective compiler does not prevent the pre-answer hook from retrieving a baseline. |
-| `LCM_SELECTIVE_COMPILER_MODEL` | empty | Optional model override for the selective compiler. |
+Automatic pre-answer evidence was removed in v0.36.0. Remove
+`LCM_PREANSWER_EVIDENCE_ENABLED`, `LCM_PREANSWER_EVIDENCE_MODE`,
+`LCM_SELECTIVE_COMPILER_ENABLED`, and `LCM_SELECTIVE_COMPILER_MODEL` from
+your environment. To gather evidence on demand, use `lcm_recall` to find
+exact references. Pass them to `lcm_compile_evidence` in `auto` mode or to
+`lcm_evidence_pack`. For arithmetic or dates, pass grounded operands and
+their exact spans to `lcm_compute`. When explicit tools use embedding-backed
+recall, they use the configured embedding provider.
 
-When no caller-supplied baseline is available, routed pre-answer turns may call
-`lcm_recall` to build one. If embeddings are enabled, this retrieval inherits
-the configured embedding provider and may send the current question to that
-provider. Disabling the selective compiler prevents its selector and answering
-model calls; it does not disable this retrieval path.
-
-Embedding-backed retrieval, including automatic pre-answer baseline retrieval,
-and the optional selective compiler can send configured
-content to their selected providers. Review those provider and redaction settings before opting in. Durable sensitive-pattern
-redaction is default-off and forward-only. The separate experimental cloud embedding
-filter is opt-in and applies only to provider input.
+In older Hermes chats the provider-facing `api_content` of a user message
+can still contain the original question and the evidence text added by the
+old hook. LCM-X stores ordinary user text in the message's `content` column.
+If an imported row already has evidence text in that column, it stays readable
+like other stored text. Keep the existing chat and store.
 
 Advanced compaction, assembly, and extraction knobs are defined in `config.py`.
 

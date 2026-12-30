@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from hermes_lcm import evidence_compiler, evidence_pack, retrieval_core, tools
-from hermes_lcm.__init__ import _make_wrapped_handler, _preanswer_recall
+from hermes_lcm.__init__ import _make_wrapped_handler
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.mcp_reader import StoreReader
@@ -185,10 +185,6 @@ def test_the_stored_dates_take_only_the_room_that_is_left(monkeypatch, room, dat
     assert longer.replace(', "stored": "2001-09-09"', "") == encoded
 
 
-def before_the_answer(engine, monkeypatch):
-    return _preanswer_recall(engine, {"query": QUESTION})
-
-
 def searches(question, *, retrieve, **kwargs):
     return {"found": json.loads(retrieve({"query": QUESTION}))["total_results"]}
 
@@ -212,7 +208,7 @@ def direct(engine, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "caller", [before_the_answer, pack, compile_auto, compile_proposal, direct],
+    "caller", [pack, compile_auto, compile_proposal, direct],
     ids=lambda caller: caller.__name__)
 def test_every_other_caller_keeps_the_constant_of_60(engine, monkeypatch, constants, caller):
     answer = caller(engine, monkeypatch)

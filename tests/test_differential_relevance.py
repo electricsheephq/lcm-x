@@ -44,8 +44,8 @@ ENGINE_REACHED_EXCLUSIONS = frozenset({
     "recorder.py", "requirements_compiler.py",
     "retention.py",  # Static import from command.py for /lcm doctor only; the recorded contract never runs the operator preview.
     "retrieval_context.py",
-    "runtime_identity.py", "schema_families.py", "selective_compiler.py",
-    "selective_recall.py", "sqlite_session.py", "trajectory_store.py", "vector_store.py",
+    "runtime_identity.py", "schema_families.py",
+    "sqlite_session.py", "trajectory_store.py", "vector_store.py",
 })
 
 

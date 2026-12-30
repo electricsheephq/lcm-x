@@ -6,7 +6,6 @@ import re
 import pytest
 
 from hermes_lcm import tools
-from hermes_lcm.evidence_compiler import compile_preanswer_evidence
 from hermes_lcm.reasoning import _quote_supports_day
 from hermes_lcm.requirements_compiler import _carried_absolute_day
 from tests.harness import engine_context
@@ -102,12 +101,7 @@ def test_mixed_carried_withheld_and_recorded(tmp_path, form, operation, window):
         assert result["direct_fact"] is None and result["computation"] is None
         assert any(x["time_uncertain"] == "carried" and x["reason_code"] == REASON
                    for x in result.get("exclusions", []))
-        hook = compile_preanswer_evidence(request["question"], engine=engine,
-            question_date=request["question_date"], baseline_refs=refs, enabled=True,
-            render_baseline_context=True, budgets={"max_retrieval_calls": 0})
-        assert hook["context"] is None
-        assert hook["direct_fact"] is None and hook["computation"] is None
-        assert any(x["reason_code"] == REASON for x in hook.get("exclusions", []))
+        assert result["context"] is None
         assert engine._store.connection.total_changes == before
 
 

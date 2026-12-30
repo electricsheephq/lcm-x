@@ -702,12 +702,9 @@ replay growth while preserving clean transcript and LCM ingest. The policy:
   through the appropriate existing tools;
 - does not force a tool call when the current context is already sufficient.
 
-The canonical bytes live in
-`skills/hermes-lcm/references/recall-policy.md`. The active-LCM
-`pre_llm_call` hook remains available for bounded pre-answer evidence when that
-feature is explicitly enabled, but it never prepends the recall policy. Older
-hosts without skill or hook registration keep their existing schema-driven
-behavior.
+The canonical bytes live in `skills/hermes-lcm/references/recall-policy.md`.
+The `pre_llm_call` hook handles turn bookkeeping. For explicit evidence, use
+`lcm_compile_evidence`, `lcm_evidence_pack`, or `lcm_compute`.
 
 ### Slash commands
 

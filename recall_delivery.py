@@ -373,8 +373,7 @@ def deliver_recall(
         if reference_strict:
             # Selection already proved this candidate against its row, so there
             # is nothing left to re-check here -- only the proven span to
-            # PUBLISH, so a consumer never has to guess an offset. (__init__.py's
-            # _answer_ready_baseline substitutes 0 when the field is absent.)
+            # PUBLISH, so a consumer never has to guess an offset.
             if hydrated is not None:
                 span = (
                     int(hydrated["content_offset"]),

@@ -1,15 +1,14 @@
 """Carried stamps stay lower bounds on compiler and computation surfaces."""
 import hashlib
-import importlib.util
+
 import json
-from pathlib import Path
+
 import uuid
 from unittest.mock import patch
 
 import pytest
 
 from hermes_lcm import tools
-from hermes_lcm.evidence_compiler import compile_preanswer_evidence
 from tests.harness import engine_context
 from tests.test_issue_1507_carried_time import source  # noqa: F401
 
@@ -58,11 +57,6 @@ def test_compile_disclosure_for_all_marker_causes(source, question_date):  # noq
     elif question_date != "2024-03-19":
         marker = obj.get("direct_fact", {}).get("time_uncertain")
         assert marker == ("carried" if uncertain else None)
-        hook = compile_preanswer_evidence("What is the project status?", engine=engine,
-            baseline_refs=[ref], question_date=question_date, enabled=True, render_baseline_context=True,
-            budgets={"max_retrieval_calls": 0})
-        assert hook["evidence"][0].get("time_uncertain") == ("carried" if uncertain else None)
-        assert ("time_uncertain: carried" in hook["context"]) is uncertain
 
 
 @pytest.mark.parametrize("carried", [False, True])
@@ -124,22 +118,6 @@ def test_finite_enumeration_respects_carried_dates(tmp_path, absolute):
         # An as-of cutoff depends on source observation even for an explicit date.
         assert obj["reason_code"] == REASON
         assert obj["computation"] is None
-
-
-def test_real_preanswer_hook_discloses_time(tmp_path, monkeypatch):
-    spec = importlib.util.spec_from_file_location("hermes_lcm.issue1779_plugin", Path(__file__).parents[1] / "__init__.py")
-    plugin = importlib.util.module_from_spec(spec)
-    plugin.__package__ = "hermes_lcm"
-    spec.loader.exec_module(plugin)
-    with engine_context(tmp_path, embeddings_enabled=False) as engine:
-        texts = ["My project status is green."]
-        ids = plant(engine, texts, True)
-        engine._config.preanswer_evidence_enabled = True
-        engine._config.preanswer_evidence_mode = "requirements_v1"
-        refs = compile_args(ids, texts)["baseline_refs"]
-        monkeypatch.setattr(plugin, "_answer_ready_baseline", lambda *_: refs)
-        obj = plugin._pre_llm_context(engine, {"user_message": "What is the project status?"})
-        assert "time_uncertain: carried" in (obj or {}).get("context", "")
 
 
 @pytest.mark.parametrize("count", [1, 10, 40])

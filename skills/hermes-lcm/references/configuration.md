@@ -222,7 +222,7 @@ value's representation limited to 40 characters, and states the value used.
 Empty or whitespace-only values in this loader keep the default without warnings,
 except `LCM_EMBEDDINGS_ENABLED`: a blank value there turns embeddings off instead of
 keeping the local default.
-Range warnings (`LCM_CONTEXT_THRESHOLD`, `LCM_SURVIVAL_RESERVE`, `LCM_LEAF_CHUNK_TOKENS`, `LCM_SUMMARY_TIMEOUT_MS`), choice warnings (`LCM_EMBEDDING_PROVIDER`, `LCM_PREANSWER_EVIDENCE_MODE`, `LCM_EMBEDDING_STORAGE_DTYPE`, `LCM_SURVIVAL_FIT_NOTICE`), and dropped-input warnings (`LCM_EMPTY_LIFECYCLE_GC_MAX_AGE_HOURS`, `LCM_RECALL_ARM_WEIGHTS`, `LCM_MODEL_THRESHOLDS`) use the same channel without changing values or consumer fallbacks.
+Range warnings (`LCM_CONTEXT_THRESHOLD`, `LCM_SURVIVAL_RESERVE`, `LCM_LEAF_CHUNK_TOKENS`, `LCM_SUMMARY_TIMEOUT_MS`), choice warnings (`LCM_EMBEDDING_PROVIDER`, `LCM_EMBEDDING_STORAGE_DTYPE`, `LCM_SURVIVAL_FIT_NOTICE`), and dropped-input warnings (`LCM_EMPTY_LIFECYCLE_GC_MAX_AGE_HOURS`, `LCM_RECALL_ARM_WEIGHTS`, `LCM_MODEL_THRESHOLDS`) use the same channel without changing values or consumer fallbacks.
 
 Placeholders that the old transcript garbage collection left in a store stay readable; keep the externalized payload
 files with the database.
@@ -316,7 +316,6 @@ default, without reading the environment, credentials, or host configuration.
 decides, as described above. Empty model/path defaults resolve at runtime.
 `LCM_CONTEXT_THRESHOLD` and `LCM_SUMMARY_TIMEOUT_MS` can inherit host settings as
 described above. Some defaults are sentinels: `LCM_FOREGROUND_HARD_SECONDS` `0` means 120 s,
-`LCM_PREANSWER_EVIDENCE_MODE` `""` means `legacy_selective` when pre-answer evidence is on,
 `LCM_EMBEDDING_STORE_DIM` `0` means the provider's full dimension, and `LCM_MAX_ASSEMBLY_TOKENS`
 and `LCM_RESERVE_TOKENS_FLOOR` `0` mean no cap. The type is the environment parser type, so the privacy boolean
 can still have an unset default.
@@ -326,6 +325,10 @@ their existing clamping, fallback, and normalization rules. `—` means no metad
 in that column, not that every input is valid or that a removed option is active.
 The native recovery writer was retired in v0.25.0; proofs it stored are still read.
 The operator guide and the prose above explain behavior and coupled settings.
+
+Automatic pre-answer evidence was removed in v0.36.0. Remove the four retired
+environment settings listed below. Use the explicit evidence tools with exact
+references when you need an evidence brief, a pack, or a computation.
 
 <!-- BEGIN GENERATED CONFIG REFERENCE -->
 | Environment key | Type | Default | Diagnostic range / choices | Deprecation |
@@ -433,10 +436,10 @@ The operator guide and the prose above explain behavior and coupled settings.
 | `LCM_PROACTIVE_RECALL_MIN_SCORE` | `float` | `0.01` | — | Removed v0.36.0; ignored |
 | `LCM_PROACTIVE_RECALL_BUDGET_TOKENS` | `int` | `500` | — | Removed v0.36.0; ignored |
 | `LCM_PROACTIVE_RECALL_PROVIDER` | `str` | `""` | — | Removed v0.36.0; ignored |
-| `LCM_PREANSWER_EVIDENCE_ENABLED` | `bool` | `false` | — | — |
-| `LCM_PREANSWER_EVIDENCE_MODE` | `str` | `""` | `"off"`, `"legacy_selective"`, `"requirements_v1"` | — |
-| `LCM_SELECTIVE_COMPILER_ENABLED` | `bool` | `false` | — | — |
-| `LCM_SELECTIVE_COMPILER_MODEL` | `str` | `""` | — | — |
+| `LCM_PREANSWER_EVIDENCE_ENABLED` | `bool` | `false` | — | Removed v0.36.0; ignored |
+| `LCM_PREANSWER_EVIDENCE_MODE` | `str` | `""` | — | Removed v0.36.0; ignored |
+| `LCM_SELECTIVE_COMPILER_ENABLED` | `bool` | `false` | — | Removed v0.36.0; ignored |
+| `LCM_SELECTIVE_COMPILER_MODEL` | `str` | `""` | — | Removed v0.36.0; ignored |
 | `LCM_EMBEDDING_BOUNDED_SCAN_ROWS` | `int` | `2000` | — | — |
 | `LCM_EMBEDDING_STORAGE_DTYPE` | `str` | `"float32"` | `"float32"`, `"int8"` | — |
 | `LCM_EMBEDDING_STORE_DIM` | `int` | `0` | — | — |

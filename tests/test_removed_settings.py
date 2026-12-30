@@ -15,6 +15,10 @@ from tests.test_issue_622_slow_load import _Ctx, _Manager, _install_host, _load_
 
 # One value for each removed setting that did something while the setting was alive.
 ONCE = {
+    "preanswer_evidence_enabled": "true",
+    "preanswer_evidence_mode": "requirements_v1",
+    "selective_compiler_enabled": "true",
+    "selective_compiler_model": "fixture-selector",
     "recall_guidance": "look",
     "proactive_recall_enabled": "true",
     "proactive_recall_min_score": "0.025",

@@ -5070,9 +5070,8 @@ def test_admitted_hit_publishes_the_true_chunk_offset_not_zero(
 ):
     """FINDING 2: a post-hydration hit must publish its real offset.
 
-    ``__init__.py``'s ``_answer_ready_baseline`` substitutes ``content_offset``
-    0 when the field is absent, which fabricates a reference for every excerpt
-    that does not start at the beginning of its row.
+    An excerpt from inside a row needs its true ``content_offset`` to support
+    an exact reference.
     """
     match = "kanban dashboard sprint"
     content = "a" * 2_217 + match + "z" * 500
