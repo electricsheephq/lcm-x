@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from contextlib import closing
+from datetime import datetime, timezone
 import logging
+import math
 import time
 from sqlite3 import connect
 from pathlib import Path
@@ -15,6 +17,15 @@ from .db_bootstrap import SQLITE_WAL_RESET_ACTION, sqlite_wal_reset_warning
 
 
 logger = logging.getLogger(__name__)
+
+
+OVERFLOW_RECOVERY_REASON = (
+    "the prompt was too large, and the emergency shortening was not enough. Nothing stored is lost."
+)
+OVERFLOW_RECOVERY_ACTION = (
+    "Send a shorter message or start a fresh chat with /new. "
+    "If it happens again, raise LCM_MAX_ASSEMBLY_TOKENS or lower LCM_RESERVE_TOKENS_FLOOR."
+)
 
 
 DOCTOR_ACTION_SAFE_IGNORE = "safe/ignore"
@@ -37,6 +48,17 @@ def compaction_progress_lines(streak: dict | None, hold: dict | None):
         # These three end with the turn; the clock is only their upper bound.
         early = hold["reason"] in ("host_rejected_progress", "objective_only", "hidden_only")
         yield f"no_progress_hold: {hold['reason']} until {'the turn ends, at the latest ' if early else ''}{until}"
+
+
+def format_utc_iso_timestamp(timestamp: Any) -> str | None:
+    """Format a finite Unix timestamp as UTC ISO-8601 seconds, or pass through non-empty text."""
+    if timestamp is None or isinstance(timestamp, bool):
+        return None
+    if isinstance(timestamp, str):
+        return timestamp or None
+    if isinstance(timestamp, (int, float)) and math.isfinite(timestamp):
+        return datetime.fromtimestamp(float(timestamp), tz=timezone.utc).isoformat(timespec="seconds")
+    return None
 
 
 def hidden_rows_left_estimate(rows: int | None) -> str:
@@ -413,6 +435,11 @@ def doctor_guidance_for_check(check: dict[str, Any]) -> dict[str, Any] | None:
         command = "safe to ignore if compaction proceeds normally; inspect lcm_status only if pressure stays high or compaction loops"
         warning_only = True
         rationale = "context pressure is an operating state, not persisted-state corruption"
+    elif name == "overflow_recovery":
+        action = DOCTOR_ACTION_INSPECT
+        command = OVERFLOW_RECOVERY_ACTION
+        warning_only = True
+        rationale = OVERFLOW_RECOVERY_REASON
     elif name == "compaction_progress":
         command = ("inspect lcm_status zero_leaf_streak and the 'LCM compaction stop' lines: reason= names what stops "
                    "the leaf, and for a retained occurrence blocked= gives its store_id, role and kind; stored rows stay intact and "

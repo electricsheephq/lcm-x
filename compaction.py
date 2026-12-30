@@ -1462,6 +1462,14 @@ class CompactionMixin:
                         streaks.pop(key, None)
             except Exception:
                 logger.debug("LCM hidden-only streak update failed", exc_info=True)
+            # Ordinary passes can finish without writing a summary. Forced passes
+            # own their recovery result, even when they also report a no-op. A retry after
+            # the provider refused the prompt is a success only when it wrote a summary.
+            if (not self._compress_forced_overflow
+                    and (not bypass_cooldown or self._last_compression_status == "compacted")
+                    and self._last_compression_status in {"noop", "sanitized", "compacted"}
+                    and not binding_changed()):
+                self._set_overflow_recovery_failed(False)
             returned = result
             return result
         except BaseException as exc:
@@ -3003,7 +3011,7 @@ class CompactionMixin:
             time.perf_counter() - compress_started
         ) * 1000.0
         if recovery_assembly_cap is not None:
-            self._last_overflow_recovery_failed = (
+            self._set_overflow_recovery_failed(
                 getattr(self, "_recovery_floor_shortfall", False)
                 or count_messages_tokens(fallback) > recovery_assembly_cap + self._kept_reply_tokens(fallback)
             )
@@ -5473,10 +5481,8 @@ class CompactionMixin:
         self._note_fresh_tail_pressure_relieved()
         if self._compress_binding_changed():
             return messages
-        if state.recovery_assembly_cap is None:
-            self._last_overflow_recovery_failed = False
-        else:
-            self._last_overflow_recovery_failed = (
+        if state.recovery_assembly_cap is not None:
+            self._set_overflow_recovery_failed(
                 getattr(self, "_recovery_floor_shortfall", False)
                 or count_messages_tokens(compressed) > state.recovery_assembly_cap + self._kept_reply_tokens(compressed)
             )
@@ -6748,7 +6754,7 @@ class CompactionMixin:
                     self._ingest_cursor = len(result)
                     self._last_compression_status = "sanitized"
                     if recovery_assembly_cap is not None:
-                        self._last_overflow_recovery_failed = (
+                        self._set_overflow_recovery_failed(
                             self._recovery_floor_shortfall
                             or count_messages_tokens(result) > recovery_assembly_cap + self._kept_reply_tokens(result)
                         )
