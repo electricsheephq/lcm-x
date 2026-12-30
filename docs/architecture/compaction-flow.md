@@ -83,7 +83,7 @@ Otherwise the defaults are 40,000 tokens per leaf, a 60% depth target and 12 cal
 shared between leaves and merges. Explicit sizes and ratios take precedence.
 
 Background leaf preparation (`background_leaf_prep_enabled`, on by default)
-summarises chunks of stored rows between turns, so that a later pass can
+summarises chunks of stored rows from completed turns, so that a later pass can
 publish them without a model call. A prepared leaf is used only when the pass
 would have built the same leaf itself. A refusal normally drops the rest of the
 chain, unless the worker can fill the gap as described below.
@@ -193,20 +193,23 @@ the pieces behind it. It saves them in frontier order for the next restart.
 A typed `/compress` makes no call for it and leaves the place to the next compaction.
 
 Nothing that happens in another chat ends a job for good. A turn in any chat
-stops the calls; the job waits for its end and goes on where it stopped
-(`_next_job`). A job that finds no background call left waits until enough of them
+holds back local, unknown and single-slot routes, even after an explicit opt-in.
+Hosted routes can use the single worker during turns. The worker reads only
+through the last stored ID at enqueue, then excludes the fresh tail. Jobs that
+can publish a survival cut still wait for quiet. The queue, each piece and
+each attempt check the same rule (`_blocked`). Compaction blocks new calls. A job that finds no background call left waits until enough of them
 are free, without a new turn of its chat (`_goes_on_with_calls`); it doesn't look
 earlier, also if a call that was kept for another chat is free before. Among the
 jobs that can go on, the chat near its trigger is first, then the one whose last
 call is longest ago. The same wait applies while the foreground has fewer than two
 calls left. The job ends when all is ready, when its chat goes on, or at a summary
 that failed or found no call for its next try twice. A quota stop delays all jobs of
-the profile. The summary that ran into it counts as begun: after a second quota stop
+the profile. A quota refusal during a turn also sends that route back to idle-only work. The summary that ran into it counts as begun: after a second quota stop
 at the same summary its job ends until its chat's next turn. An engine that closes takes only the job of its own chat along (`engine_left`), unless
 another engine has the same chat; the last engine of a database drops everything
 that is in memory.
 
-### Between turns
+### After a turn
 
 ```mermaid
 flowchart TD
@@ -220,7 +223,7 @@ flowchart TD
   SUM -->|"covered, or no room for more leaves"| RDY["Prepared chain ready for the next pass"]
 ```
 
-- **Preparation due:** preparation is on, no turn is in flight, no ignore
+- **Preparation due:** preparation is on, no ignore
   patterns are set, and the host prompt figure is at or above the preparation
   line (the trigger minus 15% of the window).
 - **The oldest whole chunk:** stored rows above the frontier, ending at a unit

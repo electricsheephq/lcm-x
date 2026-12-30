@@ -1,4 +1,4 @@
-"""#787 slice 1: prepare leaf summaries off-turn, publish them at the threshold crossing.
+"""#787 slice 1: prepare leaf summaries from completed turns, publish them at the threshold crossing.
 
 Turn end (the post_llm_call hook, after its ingest) only enqueues a snapshot: the binding, the durable frontier,
 a copy of the config, the host token count and a ``contextvars.copy_context()``. One daemon thread per process
@@ -171,6 +171,7 @@ class _Job:
     foreground_guard: Any
     context: contextvars.Context = field(repr=False)
     route_identity: tuple = ()
+    end_store_id: int | None = None  # hosted jobs read only what was already stored at turn end
     leaf_paces: dict[str, list[float]] = field(default_factory=dict)
     dependent_records: tuple = ()  # the session's marked ignored-dependent replies, read at enqueue
     hidden_end: int = 0
@@ -490,6 +491,7 @@ class _LeafPrep:
         self._call_slot = threading.BoundedSemaphore(1)
         self._turns: dict[tuple[str, str], float] = {}
         self._compressing = 0
+        self._idle_only: OrderedDict[tuple, None] = OrderedDict()  # routes that refused a busy call
         self._changed: dict[tuple, bool] = {}  # chats whose file beside the database is behind the memory
         self._unsaved: dict[tuple, Optional[int]] = {}  # those whose last save failed, and how old their file is
         self._restored: set[tuple] = set()  # chats whose file this process has read
@@ -554,23 +556,31 @@ class _LeafPrep:
             self._prune_turns(time.monotonic())
             return bool(self._turns or self._compressing)
 
+    def _blocked(self, job: _Job) -> bool:
+        # A survival cut can take the writer. Only read-only jobs may overlap a turn.
+        return self._foreground_active() and (
+            self._compressing or getattr(job, "end_store_id", None) is None or job.publisher is not None
+            or job.route_identity[0] in self._idle_only
+        )
+
     def _jobs_due(self) -> list[_Job]:
         now = time.monotonic()
-        return [job for job in self._jobs.values() if job.again_at <= now]
+        return [job for job in self._jobs.values() if job.again_at <= now and not self._blocked(job)]
 
     def _next_job(self) -> Optional[_Job]:
-        """The worker sleeps while no job can run: during a turn or a compaction, and while every job waits for a background
-        call. The end of the turn, of a mark that nobody took back, or of that wait wakes it. A chat near its trigger goes first,
+        """Wake for the next eligible job, including a hosted job whose budget frees up during a turn.
+        A chat near its trigger goes first,
         then the one whose last call is longest ago, or one chat would take the calls of every window."""
         while True:
             if self._stop_worker_when_idle and not self._jobs:
                 return None
-            jobs, busy = self._jobs_due(), self._foreground_active()
-            if jobs and not busy:
+            jobs = self._jobs_due()
+            if jobs:
                 job = self._jobs.pop(min(jobs, key=lambda job: (job.early, self._called.get(job.key, 0.0))).key)
                 job.again_at = 0.0
                 return job
-            times = list(self._turns.values()) if busy else [job.again_at for job in self._jobs.values()]
+            self._prune_turns(time.monotonic())
+            times = list(self._turns.values()) + [job.again_at for job in self._jobs.values() if not self._blocked(job)]
             self._condition.wait(min(threading.TIMEOUT_MAX, max(1.0, min(times) - time.monotonic()))
                                  if times and not self._compressing else None)
 
@@ -588,7 +598,7 @@ class _LeafPrep:
         return min(600.0, max(1.0, self._idle_gaps[key] * 1.5))
 
     def turn_started(self, key: tuple) -> None:
-        # Measure before the turn: time spent waiting for foreground calls cannot help preparation.
+        # Local jobs can use only the gap. Hosted jobs also check elapsed time at turn end.
         with self._condition:
             if key not in self._turn_ends:
                 return
@@ -984,7 +994,7 @@ class _LeafPrep:
         (tests, diagnostics)."""
         with self._condition:
             return self._condition.wait_for(
-                lambda: not self._running and (not self._jobs_due() or self._foreground_active()), timeout
+                lambda: not self._running and not self._jobs_due(), timeout
             )
 
     def drop_job(self, key: tuple) -> None:
@@ -1193,7 +1203,7 @@ class _LeafPrep:
         return guard.max_calls // 2 if others else 0
 
     def _gives_way(self, job: _Job) -> bool:
-        """To a turn in any chat, and an early job to a chat near its trigger."""
+        """To compaction, to a turn on a constrained route, and to runnable chats near their trigger."""
         with self._condition:
             # Looking up the chain in this job can itself discover the second late piece.
             if job.dropped:
@@ -1204,7 +1214,7 @@ class _LeafPrep:
                     job.again_at = until  # The chat may stay quiet past the pause.
                     return True
                 self._overtaken.pop(job.key)
-            if self._foreground_active() or job.early and any(not other.early for other in self._jobs_due()):
+            if self._blocked(job) or job.early and any(not other.early for other in self._jobs_due()):
                 job.interrupted = True  # only the dispatcher takes it back, so the merges don't begin after interrupted leaves
             return job.interrupted
 
@@ -1374,7 +1384,7 @@ class _LeafPrep:
 
         def read_rows(columns):
             return select_conversation_range(
-                conn, columns, job.session_id, job.conversation_id, job.frontier, None, _SCAN_LIMIT,
+                conn, columns, job.session_id, job.conversation_id, job.frontier, job.end_store_id, _SCAN_LIMIT,
             )
 
         if use_origins:
@@ -1979,6 +1989,7 @@ class _PrepCall:
     first: bool = False  # a merge that goes before further leaves
     kept: int = 0  # calls that an early leaf leaves to other chats, also on its second and third try
     asked: bool = False  # this try has made a call
+    during_turn: bool = False
     first_id: int = 0  # leaf retries follow the first store ID; merges keep their group number
 
     def try_record_call(self):
@@ -1986,12 +1997,13 @@ class _PrepCall:
 
         with self.state._condition:
             job = self.job
-            if self.state._foreground_active():
+            if job.dropped or self.state._blocked(job):
                 job.interrupted = True
                 job.tries[self.sources > 0, self.leaf if self.sources else self.first_id] -= not self.asked
                 raise LeafPrepUnavailable("foreground turn in flight")
             reserve = _calls_kept_for_leaves(self.guard, self.first) if self.sources else self.kept
             if self.guard.remaining() > reserve and self.guard.try_record_call():
+                self.during_turn = bool(self.state._turns)
                 self.asked, self.state._called[job.key] = True, time.monotonic()
                 self.state._called.move_to_end(job.key)
                 if len(self.state._called) > _PER_PROCESS:
@@ -2039,6 +2051,12 @@ class _PrepCall:
                         self.job.breaker.record_failure(ROUTE_KEY_PREFIX + model)
                         raise LeafPrepUnavailable("prepare a smaller leaf next turn")
             if quota_stop:
+                with self.state._condition:
+                    if self.job.end_store_id is not None and (self.during_turn or self.state._turns):
+                        routes = self.state._idle_only
+                        routes[self.job.route_identity[0]] = None
+                        if len(routes) > _PER_PROCESS:
+                            routes.popitem(last=False)
                 backoff = max(0.0, self.guard.backoff_seconds)
                 self.state._quota_until[self.profile] = self.job.again_at = time.monotonic() + backoff  # as the other chats' jobs
                 logger.warning(
@@ -2182,7 +2200,10 @@ def enqueue_after_turn(engine, history) -> bool:
     bounds = levels(
         threshold, window, engine._config.leaf_chunk_tokens, start_early=engine._config.background_merge_prep_enabled,
         depth_target_ratio=engine._config.depth_target_ratio if engine._config.threshold_full_sweep_enabled else 0.0)
-    _LEAF_PREP.turn_ended((str(engine._store.db_path), engine._conversation_id))
+    key = str(engine._store.db_path), engine._conversation_id
+    if getattr(engine._config, "_preparation_hosted", False):
+        _LEAF_PREP.turn_started(key)  # count the turn before resetting the clock for this chat
+    _LEAF_PREP.turn_ended(key)
     if tokens < (bounds[0] if bounds else threshold - 0.15 * window):
         return False  # below P: nothing to prepare yet
     with _LEAF_PREP.expects_a_job((str(engine._store.db_path), engine._conversation_id)):
@@ -2228,6 +2249,7 @@ def _enqueue(engine, history, tokens: int, threshold: int, window: int) -> bool:
         # A chat that never waits learns only from preparation. Share just the leaf rates, never the turn budget.
         leaf_paces=estimates.leaf_seconds_per_token,
         route_identity=(estimates.route, fingerprint, config.summary_timeout_ms),
+        end_store_id=engine._store.max_store_id() if getattr(config, "_preparation_hosted", False) else None,
         context=contextvars.copy_context(),
         dependent_records=tuple(
             engine._load_generated_ignored_dependent_reply_records()

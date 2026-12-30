@@ -8482,9 +8482,11 @@ class LCMEngine(
         self.api_key = str(api_key or "")
         self.provider = str(provider or "")
         self.api_mode = str(api_mode or "")
+        was_hosted = getattr(self._config, "_preparation_hosted", False)
         self._config.update_preparation_route(self.provider, self.base_url)
         store = self.__dict__.get("_store")  # reading self._store would open the database here
-        if store is not None and not self._config.background_leaf_prep_enabled:
+        if store is not None and (not self._config.background_leaf_prep_enabled
+                                  or was_hosted and not self._config._preparation_hosted):
             leaf_prep._LEAF_PREP.drop_job((str(store.db_path), self._conversation_id))
         self._set_context_length(context_length, source="update_model")
         self._warn_turn_start_defer_ceiling()

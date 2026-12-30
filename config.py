@@ -1991,13 +1991,16 @@ class LCMConfig:
 
     def update_preparation_route(self, provider: str, address: str) -> None:
         """A /model change can change the inherited summary route in either direction."""
-        if not getattr(self, "_preparation_follows_route", False):
-            return  # switched by hand, or built by a program and not read from the environment
+        if not hasattr(self, "_preparation_hosted"):
+            return  # disabled or built without route information
         env = lcm_env()
         reason = _preparation_hold(
             _load_hermes_config_yaml_for_env(env), self.summary_model, self.summary_fallback_models, env,
             live={"provider": provider, "base_url": address},
         )
+        self._preparation_hosted = not reason
+        if not getattr(self, "_preparation_follows_route", False):
+            return  # an opt-in stays on, even if the worker must now wait for quiet
         self._preparation_off_reason = reason
         if self.background_leaf_prep_enabled == (not reason):
             return
@@ -2056,6 +2059,10 @@ class LCMConfig:
         # describe the settings actually used. Merge preparation needs the leaf worker.
         leaf = _PARSER_BY_TYPE[bool]("LCM_BACKGROUND_LEAF_PREP_ENABLED", None)
         merge = _PARSER_BY_TYPE[bool]("LCM_BACKGROUND_MERGE_PREP_ENABLED", None)
+        if leaf is not False:
+            model = env.get("LCM_SUMMARY_MODEL", c.summary_model)
+            reason = _preparation_hold(cfg_yaml, model, c.summary_fallback_models, env)
+            c._preparation_hosted = not reason
         if leaf is True or (leaf is None and merge is True):
             c.background_leaf_prep_enabled = True
             config_sources["background_leaf_prep_enabled"] = "env:LCM_" + (
@@ -2064,9 +2071,8 @@ class LCMConfig:
             c.background_leaf_prep_enabled = False
         elif c.background_leaf_prep_enabled:
             c._preparation_follows_route = True
-            model = env.get("LCM_SUMMARY_MODEL", c.summary_model)
-            c._preparation_off_reason = _preparation_hold(cfg_yaml, model, c.summary_fallback_models, env)
-            c.background_leaf_prep_enabled = not c._preparation_off_reason
+            c._preparation_off_reason = reason
+            c.background_leaf_prep_enabled = not reason
         if not c.background_leaf_prep_enabled:
             c.background_merge_prep_enabled = False
             c.background_leaf_prep_max_calls = 8
