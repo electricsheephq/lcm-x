@@ -107,15 +107,15 @@ def test_host_order_rough_over_threshold_host_count_under_is_cleanup_only(tmp_pa
 
 
 def test_control_the_maintenance_branch_stays_cleanup_only(tmp_path, summaries):
-    """LCM rough < T under critical budget pressure: the #651 branch, unchanged."""
-    engine = _engine(tmp_path, deferred_maintenance_enabled=True, critical_budget_pressure_ratio=0.5)
+    """The #651 cleanup request below the threshold."""
+    engine = _engine(tmp_path)
     view = _view()
     rough = count_messages_tokens(view)
     engine.threshold_tokens = 100_000
     engine.context_length = int(rough * 1.6)
     try:
         assert engine.should_compress(rough) is False
-        assert engine.should_compress_preflight(view) is True
+        assert engine._mark_below_threshold_maintenance() is True
         assert engine._preflight_below_threshold_cleanup_only is True
         engine.compress(view, current_tokens=rough)
         _assert_cleanup_only(engine, summaries)

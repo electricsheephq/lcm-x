@@ -341,7 +341,6 @@ def test_summary_carrier_with_unmapped_glued_row_rejects_prepared_chain(
 
     match = engine._match_prepared_leaf(
         view, view, [], set(), engine.threshold_tokens + 1,
-        tokens.count_messages_tokens(view),
     )
 
     assert match is None
@@ -456,7 +455,6 @@ def test_session_rebind_rejects_with_binding_changed(engine, provider, _isolated
         [],
         set(),
         engine.threshold_tokens + 1,
-        tokens.count_messages_tokens(view),
     )
 
     assert match is None
@@ -1094,15 +1092,9 @@ def test_never_prepares_inside_the_fresh_tail(tmp_path, provider, _isolated):
 
 
 def test_sweep_chunk_matches_the_foreground_choice(engine):
-    for raw in (0, 5_000, 50_000):
-        assert leaf_prep.working_leaf_chunk_tokens(
-            engine._config, engine.context_length, raw
-        ) == engine._working_leaf_chunk_tokens(raw)
-    engine._config.dynamic_leaf_chunk_enabled = True
-    for raw in (0, 5_000, 50_000):
-        assert leaf_prep.working_leaf_chunk_tokens(
-            engine._config, engine.context_length, raw
-        ) == engine._working_leaf_chunk_tokens(raw)
+    assert leaf_prep.working_leaf_chunk_tokens(
+        engine._config, engine.context_length
+    ) == engine._working_leaf_chunk_tokens()
 
 
 def test_spend_guard_remaining_records_nothing():

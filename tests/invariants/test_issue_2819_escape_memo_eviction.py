@@ -31,8 +31,7 @@ LINEAGE = "selected leaf chunk lacks raw store lineage"
 TAIL = ESCAPED + 2  # the R copies and the last turn start inside the fresh tail; the first chunk is the C rows
 REDACT = dict(sensitive_patterns_enabled=True, sensitive_patterns=["password_assignment"])
 LATER_CHUNK = 58  # #3202's refused chunks held 58 host rows
-SETTINGS = dict(fresh_tail_count=TAIL, leaf_chunk_tokens=200_000, dynamic_leaf_chunk_max=200_000,
-                dynamic_leaf_chunk_enabled=False)
+SETTINGS = dict(fresh_tail_count=TAIL, leaf_chunk_tokens=200_000, dynamic_leaf_chunk_max=200_000)
 
 
 def _retained(i: int, secret: bool = False) -> dict:

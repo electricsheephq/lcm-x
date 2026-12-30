@@ -321,8 +321,8 @@ def test_leaf_phase_image_pricing_preserves_auxiliary_at_host_depth(
         print(json.dumps(dict(path=path, roots=sorted(observed_roots), distances=distances, paths=paths), sort_keys=True))
 
 
-@pytest.mark.parametrize("path", ["condense", "sweep", "overflow", "locked", "debt", "reply",
-                                  "stop-debt", "stop-overflow", "stop-anchor", "stop-reply"])
+@pytest.mark.parametrize("path", ["condense", "sweep", "overflow", "locked", "reply",
+                                  "stop-overflow", "stop-anchor", "stop-reply"])
 def test_finish_phase_callbacks_preserve_auxiliary_at_host_depth(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str,
 ) -> None:
@@ -348,14 +348,12 @@ def test_finish_phase_callbacks_preserve_auxiliary_at_host_depth(
     settings = dict(fresh_tail_count=2, fresh_tail_max_tokens=0, leaf_chunk_tokens=800,
                     context_threshold=0.001, threshold_full_sweep_enabled=path == "sweep",
                     max_assembly_tokens=2000 if path == "overflow" else 20000 if path == "locked" else 100000,
-                    deferred_maintenance_enabled=path == "debt",
                     summary_prefix_target_tokens=20, summary_model="trace-model",
                     l3_truncate_tokens=2, condensation_fanin=2,
                     temporal_rollups_enabled=False, embeddings_enabled=False,
                     large_output_externalization_enabled=False)
     if path.startswith("stop-"):
         settings.update(fresh_tail_count=100, fresh_tail_pressure_yield_enabled=False,
-                        deferred_maintenance_enabled=path == "stop-debt",
                         max_assembly_tokens=2000 if path == "stop-overflow" else 100000)
     if path in {"reply", "stop-reply"}:
         settings.update(fresh_tail_count=7, leaf_chunk_tokens=400, dynamic_leaf_chunk_max=400,
@@ -481,8 +479,8 @@ def test_finish_phase_callbacks_preserve_auxiliary_at_host_depth(
                                        else {"F2:_assemble_committed_compaction_context"})
             assert estimate_calls == 2
         required = {"condense": "F2:_maybe_condense", "sweep": "F2:_run_threshold_sweep_condensation",
-                    "locked": "F2:_fail_open_after_publication_failure", "debt": "F3:_refresh_raw_backlog_debt",
-                    "stop-debt": "F1:_refresh_raw_backlog_debt", "stop-anchor": "F1:_assemble_context",
+                    "locked": "F2:_fail_open_after_publication_failure",
+                    "stop-anchor": "F1:_assemble_context",
                     "stop-overflow": "F1:_assemble_overflow_recovery_context"}
         if path in required:
             assert required[path] in distances
@@ -631,7 +629,7 @@ def test_leaf_summary_and_publication_callbacks_at_host_depth(
         assert max(distance for row in distances.values() for distance in row.values()) < 28
 
 
-@pytest.mark.parametrize("path", ["publish-locked", "publish-overflow", "prepared", "sweep", "dynamic"])
+@pytest.mark.parametrize("path", ["publish-locked", "publish-overflow", "prepared", "sweep"])
 def test_leaf_commit_and_advance_callbacks_at_host_depth(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str,
 ) -> None:
@@ -664,7 +662,7 @@ def test_leaf_commit_and_advance_callbacks_at_host_depth(
     settings = dict(fresh_tail_count=2, fresh_tail_max_tokens=0, leaf_chunk_tokens=800,
                     context_threshold=0.001, max_assembly_tokens=2000 if path == "publish-overflow" else 200000,
                     summary_model="trace-model", threshold_full_sweep_enabled=path in {"publish-locked", "sweep"},
-                    dynamic_leaf_chunk_enabled=path == "dynamic", embeddings_enabled=False,
+                    embeddings_enabled=False,
                     temporal_rollups_enabled=False, large_output_externalization_enabled=False,
                     background_leaf_prep_enabled=path == "prepared")
     if path == "prepared":
@@ -771,7 +769,7 @@ def test_leaf_commit_and_advance_callbacks_at_host_depth(
         required = {"publish-locked": "L6:_assemble_committed_compaction_context",
                     "publish-overflow": "L6:_fail_open_after_publication_failure",
                     "prepared": "L7:count_messages_tokens",
-                    "sweep": "L7:_fresh_tail_start", "dynamic": "L7:_fresh_tail_start"}
+                    "sweep": "L7:_fresh_tail_start"}
         assert required[path] in distances, (distances, engine._foreground_budget.leaves, engine._last_threshold_full_sweep, engine._last_compression_noop_reason)
         print(json.dumps(dict(path=path, distances=distances, paths=paths), sort_keys=True))
         assert max(distance for row in distances.values() for distance in row.values()) < 28
@@ -818,7 +816,7 @@ def test_leaf_selection_and_input_callbacks_at_host_depth(
     if path == "dependent":
         settings.update(leaf_chunk_tokens=1)
     if path == "yield":
-        settings.update(leaf_chunk_tokens=100000, dynamic_leaf_chunk_enabled=True, survival_fit=False,
+        settings.update(leaf_chunk_tokens=100000, survival_fit=False,
                         fresh_tail_pressure_yield_min_observations=1)
     monkeypatch.setattr(leaf_prep, "_LEAF_PREP", leaf_prep._LeafPrep())
     with harness.engine_context(tmp_path, window=200000, session_id="foreground-session", **settings) as engine:

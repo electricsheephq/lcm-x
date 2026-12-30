@@ -10,7 +10,7 @@ from tests.test_issue_671_stub_first_exit import (  # noqa: F401
 
 @pytest.mark.parametrize("survival_fit", [False, True], ids=["REGRESSION-fit-off", "CONTROL-default-fit"])
 def test_non_sweep_admits_capped_55k_leaf(make_engine, summaries, caplog, survival_fit):  # noqa: F811
-    engine = make_engine(threshold_full_sweep_enabled=False, dynamic_leaf_chunk_enabled=False,
+    engine = make_engine(threshold_full_sweep_enabled=False,
                          large_output_externalization_enabled=False,
                          large_output_active_replay_stubbing_enabled=False, temporal_rollups_enabled=False,
                          **({"survival_fit": False} if not survival_fit else {}))

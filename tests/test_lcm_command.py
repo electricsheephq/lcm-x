@@ -880,7 +880,10 @@ def test_lcm_doctor_distinguishes_observations_from_recommended_actions(tmp_path
     engine._session_platform = "telegram"
     engine._conversation_id = "live-session"
     engine._lifecycle.bind_session("live-session")
-    engine._lifecycle.record_debt("live-session", kind="raw_backlog", size_estimate=321)
+    engine._lifecycle.connection.execute(
+        "UPDATE lcm_lifecycle_state SET debt_kind='raw_backlog', debt_size_estimate=321 WHERE conversation_id='live-session'"
+    )
+    engine._lifecycle.connection.commit()
     engine._store.append("cron_20260414", {"role": "user", "content": "scheduled report"}, token_estimate=12)
 
     result = handle_lcm_command("doctor", engine)

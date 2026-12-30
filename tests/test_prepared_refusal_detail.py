@@ -53,8 +53,7 @@ def _prepared_view(engine, isolated):
 def _match(engine, view, tail_start, mapped):
     engine._current_compress_store_ids_by_message_id = mapped
     return engine._match_prepared_leaf(
-        view[1:tail_start], view, [], set(), engine.threshold_tokens + 1,
-        tokens.count_messages_tokens(view), fresh_tail_start=tail_start,
+        view[1:tail_start], view, [], set(), engine.threshold_tokens + 1, fresh_tail_start=tail_start,
     )
 
 
@@ -202,7 +201,6 @@ def _four_unmapped_users(engine, prep, caplog, monkeypatch, *, suffix):
     from tests.test_repro_her_refusals import _d_rows, _prepare
 
     before, stored, after = _d_rows()
-    monkeypatch.setattr(engine._config, "dynamic_leaf_chunk_enabled", False)
     monkeypatch.setattr(engine._config, "leaf_chunk_tokens", tokens.count_messages_tokens(stored))
     view, mapped, chain = _prepare(engine, [*stored, *after], prior=before)
     positions = [i for i, row in enumerate(stored, start=1) if row["role"] == "user"][2:6]

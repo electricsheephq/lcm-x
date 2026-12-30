@@ -27,7 +27,7 @@ flowchart TD
   STOP -->|"raw prefix drained"| CN
   STOP -->|"time or pass budget spent"| ASM
   STOP -->|otherwise| LEAF
-  LEAF -->|"first leaf not stored, free cuts staged"| FB["Return the staged free stub-first cuts, as ratio 0 would; depth target unmet"]
+  LEAF -->|"first leaf not stored, free cuts staged"| FB["Return the staged free stub-first cuts; depth target unmet"]
   FB --> OUT
   CN --> ASM["Assembly: summary block, raw rows, fresh tail"]
   ASM --> FIT["Exit fit, counter A': window and exit cap only, never the depth target; drops only rows a summary covers"]
