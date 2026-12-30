@@ -1,2 +1,1 @@
 - Changed: `/lcm doctor clean apply` removes eligible chats, their private records and search vectors. Only their unshared saved files move into the backup. Shared summaries and files stay. Preview and apply report files with no chat in this database and leave them in place. The backup and Hermes’ own history still hold chat data.
-- Fixed: `/lcm doctor clean apply` keeps saved files when a chat continues under a new session ID, checks all files in one pass over stored messages and removes the deleted session’s name from recovery records.
