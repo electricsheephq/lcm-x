@@ -179,10 +179,16 @@ class HostUidShadowMixin:
                 if store is not None and not shared:
                     home = self._hermes_home if hermes_home is None else hermes_home
                     if home and store.db_identity == str(Path(home).resolve() / "lcm.db"):
-                        tag, record = self._host_uid_home_tag(store, found[0], tag, *found[2:])
+                        try:
+                            tag, record = self._host_uid_home_tag(store, found[0], tag, *found[2:])
+                        except (TypeError, ValueError):  # A damaged note says nothing; the place still does.
+                            record = None
                         # By lineage: another root can be read before this one binds. Kept after the write, because
-                        # its transaction can still be rolled back.
-                        store.__dict__.setdefault("_host_uid_origins", {})[f"{tag}:{found[0]}"] = record
+                        # its transaction can still be rolled back; the next look takes it out.
+                        origins = store.__dict__.setdefault("_host_uid_origins", {})
+                        origins.pop(f"{tag}:{found[0]}", None)
+                        if record:
+                            origins[f"{tag}:{found[0]}"] = record
                 found = (f"{tag}:{found[0]}", None)
         except Exception as exc:  # host DB drift: no root, no binding; counted as an error
             if require_complete:

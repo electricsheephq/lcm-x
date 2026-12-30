@@ -446,3 +446,19 @@ def test_a_busy_host_database_does_not_change_whose_it_is(tmp_path, monkeypatch)
             assert engine._host_uid_lineage_key() == (None, "read_error")
         assert engine._host_uid_lineage_key() == key
         assert engine._store.read_metadata_json("host_uid:origin:S") == note
+
+
+@pytest.mark.parametrize("damaged", ["{", '{"tag": 7, "at": "x", "instance": "y"}', "[1]"])
+def test_a_damaged_note_changes_nothing_in_place(tmp_path, monkeypatch, damaged):
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "on")
+    home, view = tmp_path / "home", _turn(1, with_meta=True)
+    _home(home, view)
+    with _opened(home) as engine:
+        engine.ingest(deepcopy(view))
+        key, bound = engine._host_uid_lineage_key(), _bindings(engine)
+    with closing(sqlite3.connect(home / "lcm.db")) as db:
+        db.execute("UPDATE metadata SET value=? WHERE key='host_uid:origin:S'", (damaged,))
+        db.commit()
+    with _opened(home) as engine:
+        engine.ingest(deepcopy(view))
+        assert (engine._host_uid_lineage_key(), _bindings(engine)) == (key, bound)
