@@ -2688,12 +2688,14 @@ returns the latest match from 24 hours before the stamp to 5 seconds after it.
 Both windows include their endpoints and use the exact session ID. Under `a`,
 a copy stored again at a restart can be the answer. It holds the same text.
 
-An answer names a stored message with the same session, role and text. If that
-text occurs more than once in the window, it can be another occurrence: a "Done."
+An answer names a stored message of the same session and role whose text has this
+hash. If the text occurs more than once in the window, it can be another occurrence: a "Done."
 repeated within 5 seconds of the stamp, or an earlier or later one when the
 message itself was not stored with the same text. The 12 hex digits are the start of
 a hash. They make a chance match very unlikely, but they don't prove that the text
-is the same. If it matters, open the row with `lcm_expand` and compare.
+is the same. If it matters, compare the stored text: `lcm_expand` takes the number
+behind `lcm:` as `store_id`. Start with `content_offset=0`, and while `has_more` is
+true, go on at `next_content_offset`.
 
 Some messages can remain unresolved because storage changes the content: text of
 more than about 100,000 characters or 25,000 tokens, tool results over the
