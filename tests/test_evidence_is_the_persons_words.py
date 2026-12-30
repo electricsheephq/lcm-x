@@ -1,11 +1,10 @@
-"""lcm_compute, lcm_compile_evidence and lcm_retrieve take no evidence from LCM-X's own summary in front of a message."""
+"""lcm_compute and lcm_compile_evidence take no evidence from LCM-X's own summary in front of a message."""
 
 import json
 
 import pytest
 
 from hermes_lcm import tools
-from hermes_lcm.adaptive_retrieval import MAX_EVIDENCE_CHARS, _candidate_from_item
 from hermes_lcm.evidence_compiler import SELECTOR_SCHEMA_VERSION
 from tests.test_old_chat_opens_fast import MARK, SUMMARY_REFUSED, head, marked, other_chat, pack  # noqa: F401
 from tests.test_old_chat_opens_fast import say as say_at
@@ -85,24 +84,6 @@ def test_a_proposal_gets_the_reason_of_the_pack(other_chat):  # noqa: F811
     assert result["evidence"] == [] and SUMMARY_REFUSED in json.dumps(result["rejections"])
 
 
-@pytest.mark.parametrize("other_chat", ["Ada keeps the key.", "The hallway was measured twice. " * 150], indirect=True,
-                         ids=["short", "longer-than-one-quote"])
-@pytest.mark.parametrize("place", [{}, {"content_offset": 0}], ids=["no-place", "from-the-start"])
-def test_a_retrieval_step_finds_the_words_behind_the_summary(other_chat, place):  # noqa: F811
-    row, begin, ask = other_chat
-    item = ask("lcm_expand", store_id=row, max_tokens=20_000, **place)
-    assert item["content"].startswith(MARK) is not bool(place)
-    found = _candidate_from_item(item, engine=ask.engine)
-    assert (found.quote, found.span_start, found.span_end) == (WORDS, begin, begin + len(WORDS))
-
-
-def test_a_long_message_is_still_cut_to_one_quote(other_chat):  # noqa: F811
-    _, _, ask = other_chat
-    row, = say(ask, "The boiler was ordered. " * 200)
-    found = _candidate_from_item(ask("lcm_expand", store_id=row), engine=ask.engine)
-    assert (found.span_start, found.span_end, len(found.quote)) == (0, MAX_EVIDENCE_CHARS, MAX_EVIDENCE_CHARS)
-
-
 VACATIONS = "How many vacations did I take this year?"
 
 
@@ -151,8 +132,6 @@ def test_an_ordinary_message_that_begins_with_the_mark_keeps_it(other_chat):  # 
     text = MARK + "Paris"
     row, = say(ask, text)
     item = ask("lcm_expand", store_id=row, content_offset=0)
-    found = _candidate_from_item(item, engine=ask.engine)
-    assert (found.quote, found.span_start, found.span_end) == (text, 0, len(text))
     whole = compile_auto(ask, [f"lcm:{row}:0-{len(text)}"])["baseline"]["hydrated_exact_refs_sha256"]
     assert compile_auto(ask, [item])["baseline"]["hydrated_exact_refs_sha256"] == whole
 

@@ -245,24 +245,6 @@ def test_prefix_bound_reserves_missing_tool_result_stub(engine):
     assert engine._dag.get_node(ids[0]) is not None
 
 
-def test_prefix_bound_reserves_proactive_recall(engine, monkeypatch):
-    engine._config.survival_fit = False
-    engine._config.proactive_recall_enabled = True
-    engine._config.embeddings_enabled = True
-    engine._config.proactive_recall_budget_tokens = 500
-    engine.context_length = 2_000
-    add_nodes(engine, 1, 7, token_count=200)
-    monkeypatch.setattr(engine_module.lcm_tools, "lcm_recall", lambda *args, **kwargs: json.dumps({
-        "hits": [{"score": 1.0, "snippet": "remembered fact " * 80}],
-    }))
-    tail = [{"role": "user", "content": "Latest question."}]
-    result = engine._assemble_context(
-        {"role": "system", "content": "Synthetic system prompt."}, tail, include_lcm_note=False,
-    )
-    assert any("<relevant-memories>" in row["content"] for row in result)
-    assert tokens.count_messages_tokens(result) <= engine._survival_ceiling()
-
-
 def test_prefix_bound_applies_when_reserve_cap_is_inactive(engine):
     engine._config.reserve_tokens_floor = engine.context_length
     assert engine._effective_assembly_token_cap() is None
@@ -285,18 +267,3 @@ def test_conversation_only_rebind_clears_gate_observation(tmp_path):
         assert instance._last_gate_tokens == 0
     finally:
         instance.shutdown()
-
-
-@pytest.mark.parametrize("embeddings,budget", [(False, 1_500), (True, 0), (True, -1_500)])
-def test_prefix_bound_reserves_recall_only_when_it_can_run(engine, embeddings, budget):
-    engine._config.survival_fit = False
-    engine.context_length = 4_000
-    add_nodes(engine, 1, 20, token_count=200)
-    tail = [{"role": "user", "content": "Latest question."}]
-    baseline = visible_node_ids(assemble(engine, tail))
-    engine._config.proactive_recall_enabled = True
-    engine._config.embeddings_enabled = embeddings
-    engine._config.proactive_recall_budget_tokens = budget
-    result = assemble(engine, tail)
-    assert visible_node_ids(result) == baseline
-    assert tokens.count_messages_tokens(result) <= engine._survival_ceiling()

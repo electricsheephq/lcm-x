@@ -273,7 +273,8 @@ _host_message_uid_mode_warned = False
 def host_message_uid_mode() -> str:
     """``LCM_HOST_MESSAGE_UID``: ``off`` disables UID capture and new bindings, and stops these binding reads:
     store-complete copy exclusion (#1124), the tail-rewind veto for a bound stored row, tool-segment replay
-    binding, the survival-fit carrier split and the alias-conflict count. It does not stop the NULL-stamp audit
+    binding, the survival-fit carrier split, matching saved media joined to a summary after an emergency cut
+    and the alias-conflict count. It does not stop the NULL-stamp audit
     proof (#1403, ``identity_anchor``): bindings left from an earlier ``shadow`` run can still prove an
     occurrence there after a switch to ``off``. ``shadow`` (default) writes bindings and never skips a row on a
     UID alone, but its bindings are read as evidence by all of the above. In every mode, an incoming
@@ -1162,9 +1163,9 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("extraction_output_path", "LCM_EXTRACTION_OUTPUT_PATH", str, removed="v0.36.0"),
     _EnvFieldSpec("entities_enabled", "LCM_ENTITIES_ENABLED", bool, removed="v0.36.0"),
     _EnvFieldSpec("assertions_enabled", "LCM_ASSERTIONS_ENABLED", bool, removed="v0.36.0"),
-    _EnvFieldSpec("query_views_enabled", "LCM_QUERY_VIEWS_ENABLED", bool),
+    _EnvFieldSpec("query_views_enabled", "LCM_QUERY_VIEWS_ENABLED", bool, removed="v0.36.0"),
     _EnvFieldSpec(
-        "adaptive_retrieval_enabled", "LCM_ADAPTIVE_RETRIEVAL_ENABLED", bool
+        "adaptive_retrieval_enabled", "LCM_ADAPTIVE_RETRIEVAL_ENABLED", bool, removed="v0.36.0"
     ),
     _EnvFieldSpec(
         "assertion_extraction_enabled", "LCM_ASSERTION_EXTRACTION_ENABLED", bool, removed="v0.36.0"
@@ -1240,10 +1241,10 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("recall_fts_anchor", "LCM_RECALL_FTS_ANCHOR", bool),
     _EnvFieldSpec("recall_recency_floor", "LCM_RECALL_RECENCY_FLOOR", float),
     _EnvFieldSpec("recall_grep_stemmed", "LCM_RECALL_GREP_STEMMED", bool),
-    _EnvFieldSpec("proactive_recall_enabled", "LCM_PROACTIVE_RECALL_ENABLED", bool),
-    _EnvFieldSpec("proactive_recall_min_score", "LCM_PROACTIVE_RECALL_MIN_SCORE", float),
-    _EnvFieldSpec("proactive_recall_budget_tokens", "LCM_PROACTIVE_RECALL_BUDGET_TOKENS", int),
-    _EnvFieldSpec("proactive_recall_provider", "LCM_PROACTIVE_RECALL_PROVIDER", str),
+    _EnvFieldSpec("proactive_recall_enabled", "LCM_PROACTIVE_RECALL_ENABLED", bool, removed="v0.36.0"),
+    _EnvFieldSpec("proactive_recall_min_score", "LCM_PROACTIVE_RECALL_MIN_SCORE", float, removed="v0.36.0"),
+    _EnvFieldSpec("proactive_recall_budget_tokens", "LCM_PROACTIVE_RECALL_BUDGET_TOKENS", int, removed="v0.36.0"),
+    _EnvFieldSpec("proactive_recall_provider", "LCM_PROACTIVE_RECALL_PROVIDER", str, removed="v0.36.0"),
     _EnvFieldSpec("preanswer_evidence_enabled", "LCM_PREANSWER_EVIDENCE_ENABLED", bool),
     _EnvFieldSpec("preanswer_evidence_mode", "LCM_PREANSWER_EVIDENCE_MODE", str),
     _EnvFieldSpec("selective_compiler_enabled", "LCM_SELECTIVE_COMPILER_ENABLED", bool),
@@ -1455,13 +1456,8 @@ class LCMConfig:
 
     # Removed in v0.36.0; parsed and ignored (#1246). Its three tables stay in stores that have them.
     assertions_enabled: bool = False
-    # Materializes demand-shaped query evidence views in the same profile DB.
-    # Default off; enabling this store does not invoke a model or retrieval provider.
-    query_views_enabled: bool = False
-    # Exposes the bounded single-turn retrieval controller. Enabling it also
-    # binds the same-database query-view store needed for warm evidence reuse.
-    # The controller itself never invokes a model or provider.
-    adaptive_retrieval_enabled: bool = False
+    query_views_enabled: bool = False  # Removed in v0.36.0; read and ignored.
+    adaptive_retrieval_enabled: bool = False  # Removed in v0.36.0; read and ignored.
     # Removed in v0.36.0; parsed and ignored (#1246)
     assertion_extraction_enabled: bool = False
     assertion_extraction_model: str = ""
@@ -1637,24 +1633,10 @@ class LCMConfig:
     recall_min_sessions: int = 0  # Removed in v0.36.0; read and ignored.
     recall_session_hints: bool = False  # Removed in v0.36.0; read and ignored.
     recall_guidance: str = "v1"
-    # -- Proactive memory injection (SPEC F, default-OFF) ---
-    # At active-context assembly, embed the newest user message and run the
-    # lcm_recall pipeline to surface cross-session memories the model would
-    # otherwise have to lcm_recall by hand. Default-off => byte-identical
-    # assembly; when disabled the whole path is skipped before any work.
-    proactive_recall_enabled: bool = False
-    # Relevance floor on lcm_recall's RRF/composite score (~0.014-0.05); a single
-    # top-ranked arm hit is ~0.016, so this floor mainly drops ancient or
-    # low-ranked hits. Reranking only reorders the bounded candidate window and
-    # deliberately does not replace this score with Voyage's incompatible 0..1
-    # relevance scale, so this threshold keeps the same meaning in both modes.
-    proactive_recall_min_score: float = 0.01
-    # Hard token budget for the single injected "relevant memories" block.
-    proactive_recall_budget_tokens: int = 500
-    # Optional embedding-provider override for the injection query only (e.g.
-    # keep a local fastembed provider for the offline injection path even when
-    # interactive search uses voyage). Empty => reuse the main provider/model.
-    proactive_recall_provider: str = ""
+    proactive_recall_enabled: bool = False  # Removed in v0.36.0; read and ignored.
+    proactive_recall_min_score: float = 0.01  # Removed in v0.36.0; read and ignored.
+    proactive_recall_budget_tokens: int = 500  # Removed in v0.36.0; read and ignored.
+    proactive_recall_provider: str = ""  # Removed in v0.36.0; read and ignored.
     # Product-owned automatic evidence validation at the official
     # ``pre_llm_call`` seam. Default-off preserves the exact ordinary hook
     # context and performs no retrieval or computation work.

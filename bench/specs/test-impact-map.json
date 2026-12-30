@@ -552,7 +552,6 @@
     "guidance.py",
     "config.py",
     "retrieval_context.py",
-    "adaptive_retrieval.py",
     "selective_recall.py",
     "rollup_periods.py",
     "ingest_policy.py",
@@ -570,7 +569,6 @@
     "sanitize_fts5_query",
     "build_recall_or_query",
     "MessageStore.search",
-    "_build_proactive_recall_message",
     "_pre_llm_context",
     "get_recall_policy"
    ]
@@ -699,7 +697,7 @@
   {
    "id": "M17",
    "name": "Tool registry, schemas and handlers",
-   "behaviour": "Registers every lcm_* tool with its schema and dormancy rule, dispatches calls, and each handler meets its postconditions in local and cloud postures.",
+   "behaviour": "Registers every lcm_* tool with its schema, dispatches calls, and each handler meets its postconditions in local and cloud postures.",
    "paths": [
     "tool_registry.py",
     "schemas.py",

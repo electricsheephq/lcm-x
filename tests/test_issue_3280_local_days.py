@@ -306,7 +306,7 @@ PERIODS = ("date:2026-05-31", "date:2026-06-01", "date:2026-06-02", "week:2026-W
 
 
 def _check(h, zone, *, served=None):
-    zones = h.served(PERIODS) + h.served(PERIODS[:3], require_summary_leads=True)
+    zones = h.served(PERIODS)
     assert set(zones) <= {zone}, zones
     if served is not None:
         assert bool(zones) is served

@@ -19,7 +19,6 @@ from .test_issue_265_recall_fts_rerun import (
     recall_case as recall_case,
     recall_engine as recall_engine,
 )
-from .test_proactive_recall_injection import _make_engine, _seed_cross_session_hit, _tail
 
 ARM_BUSY = "full-text arm skipped: workers busy"
 RERUN_BUSY = "full-text rerun skipped: workers busy"
@@ -120,19 +119,6 @@ def test_busy_rerun_keeps_capped_reason(recall_case, full_text_slots, monkeypatc
     assert RERUN_BUSY in _reasons(result)
     assert "timeout" not in result
     assert "fts_runs=capped,busy" in timing
-
-
-def test_proactive_recall_injects_semantic_hit_when_full_text_is_busy(tmp_path, full_text_slots, monkeypatch):
-    engine = _make_engine(tmp_path)
-    monkeypatch.setattr(lcm_tools, "resolve_provider", lambda _config: MockProvider())
-    try:
-        _seed_cross_session_hit(engine)
-        with _hold_all_slots(full_text_slots):
-            message = engine._build_proactive_recall_message(_tail(), "user", set())
-        assert message is not None
-        assert "kanban board dashboard sprint plan" in message["content"]
-    finally:
-        engine.shutdown()
 
 
 @pytest.mark.parametrize(("second", "code"), [("real", "ok"), ("fail", "error")])

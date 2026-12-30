@@ -249,7 +249,7 @@ def test_dev_posture_covers_every_tool_despite_disabled_tools_env(tmp_path):
     assert "Registry coverage: `COMPLETE`" in receipt
     assert "Missing matrix rows: `none`" in receipt
     assert "Unexpected scenario rows: `none`" in receipt
-    assert receipt.count("| local | `lcm_") == 15
+    assert receipt.count("| local | `lcm_") == 14
     assert "| local | `lcm_doctor` | PASS |" in receipt
     prepared_result = "PASS" if importlib.util.find_spec("fastembed") else "SKIP"
     assert f"| local | `lcm_doctor (prepared)` | {prepared_result} |" in receipt
@@ -559,7 +559,7 @@ def test_cloud_default_matrix_and_privacy_batteries_use_separate_engines(tmp_pat
     assert matrix_db.parent.name.startswith("cloud-default-")
     assert calls[:len(registered)] == [(tool, matrix_db, None, False, False) for tool in registered]
     [(tool, misconfigured_db, setting, durable, catchup)] = calls[len(registered):]
-    assert (tool, setting, durable, catchup) == ("lcm_status", True, False, True)
+    assert (tool, setting, durable, catchup) == ("lcm_recall", True, False, True)
     assert misconfigured_db.parent.name.startswith("cloud-misconfiguration-")
     assert [settings for _, *settings in battery_calls] == [
         [True, False, False], [False, False, False], [True, True, False], [False, False, True],
@@ -753,9 +753,8 @@ def test_engine_threads_embedding_privacy_setting(tmp_path, privacy_setting, exp
 
     assert captured["sensitive_patterns_enabled"] is False
     assert captured["embedding_privacy_enabled"] is expected
-    # The all-tools matrix must expose all default-dormant tools.
-    assert captured["adaptive_retrieval_enabled"] is True
-    assert len(phase_a.SCENARIOS - {"lcm_doctor (prepared)"}) == 14
+    # The matrix covers every registry tool.
+    assert len(phase_a.SCENARIOS - {"lcm_doctor (prepared)"}) == 13
     assert "lcm_doctor (prepared)" in phase_a.SCENARIOS
 
 

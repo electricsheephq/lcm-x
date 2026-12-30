@@ -18,6 +18,15 @@ Removed in v0.36.0 (#1246) and ignored. Each non-default or invalid value logs o
   from each message, the tool `lcm_query_state` that read them, and `/lcm assertions rebuild`. `lcm_recall` and `lcm_grep`
   find the messages those facts came from. The three tables stay in the database. When a message changes
   or goes away, its stored facts are marked as no longer valid, as before; their text stays in the tables.
+- `LCM_PROACTIVE_RECALL_ENABLED`, `LCM_PROACTIVE_RECALL_MIN_SCORE`, `LCM_PROACTIVE_RECALL_BUDGET_TOKENS` and
+  `LCM_PROACTIVE_RECALL_PROVIDER`: up to three memories put into the prompt without being asked. The agent asks
+  `lcm_recall` instead. Blocks of this kind in stored messages are still recognized.
+- `LCM_ADAPTIVE_RETRIEVAL_ENABLED`: the tool `lcm_retrieve`, which chose between the other searches. The agent calls
+  `lcm_recall`, `lcm_expand` and `lcm_compile_evidence` itself. Its stored answers still count as the agent's own.
+- `LCM_QUERY_VIEWS_ENABLED`: the evidence for a question, kept in the store for seven days. `lcm_evidence_pack` and
+  `lcm_compile_evidence` read the messages each time. The five `lcm_query_*` tables stay in the database, with the
+  exact quotes in them, also when a message is deleted. Three triggers go on adding a small row for each message (ids,
+  role, source and times, no text), so that an older version finds its tables complete.
 
 ## Requirements
 
@@ -358,7 +367,7 @@ Chunk pages use the same apply command with `--corpus chunks` and
 `--confirm-raw-text`; `--corpus both --apply` likewise requires
 `--confirm-raw-text` on every apply command. Until every selected corpus
 finishes, semantic coverage is degraded and FTS remains the fallback.
-Query-view, trajectory, and embedding families remain
+Trajectory and embedding families remain
 additive/default-off and create derived state only when their workflows are
 invoked. Temporal rollups are on by default from v0.27.0: the first session
 bind creates the rollup tables and schedules background maintenance; set
@@ -406,16 +415,15 @@ Expected signals:
   `lcm_evidence_pack`, `lcm_recent`, `lcm_load_session`,
   `lcm_describe`, `lcm_expand`, `lcm_expand_query`, `lcm_status`, `lcm_inspect`,
   and `lcm_doctor`
-- `lcm_retrieve` appears only with its backing flag on;
-  `LCM_DISABLED_TOOLS` can hide any of these tools
+- `LCM_DISABLED_TOOLS` can hide any of these tools
 - ordinary skill discovery includes `hermes-lcm`; plugin-qualified explicit
   loading is `hermes-lcm-x:hermes-lcm` on hosts that support plugin skills
 
-On the `main` line, output with the opt-in flag enabled is:
+On the `main` line, the plugin list shows:
 
 ```text
 Plugins (1):
-  ✓ hermes-lcm-x v0.30.0 (14 tools)
+  ✓ hermes-lcm-x v0.30.0 (13 tools)
 
 Provider Plugins:
   Context Engine: lcm-x
@@ -547,7 +555,7 @@ See [`engine.py`](../engine.py) (`_ensure_storage`, `_bind_storage`, `clone_for_
 and [`sqlite_session.py`](../sqlite_session.py) (`open_connection`), which opens
 the handles for the core stores.
 
-Query views and adaptive retrieval share one `QueryViewStore`. Vector stores, tool reads,
+Vector stores, tool reads,
 integrity scans, stem backfill and embedding passes can add connections.
 Rollup maintenance opens a private DAG and rollup stores; a slow summarizer can
 keep them open past the maintenance budget. Pending session-end tails can retain
@@ -765,7 +773,7 @@ Useful environment variables:
 | `LCM_SURVIVAL_FIT` | `true` | When compaction cannot bring the returned list under the model window (a publication failure, a sweep deadline, a lock), drop the oldest whole user turns from live context until it fits; an oversized newest turn gets a bounded projection. After the provider has rejected a request, finished tool steps of the newest turn can leave it too, oldest first. They also leave from the second compaction of one turn on that stored no summary while the request is over the threshold, because Hermes allows a turn three compactions and can close the chat after that (#3448). Nothing is deleted: the rows stay stored and reachable with `lcm_grep` / `lcm_load_session`. Logs `LCM survival fit applied`, warns the user once, and `/lcm doctor` reports `survival_fit` |
 | `LCM_SURVIVAL_FIT_NOTICE` | `chat` | Where the one-time warning about a survival fit goes. `chat` posts it into the conversation; `log` leaves it out of the chat, also in unattended runs. Either way every shortening fit is logged (`LCM survival fit applied`) and counted by `/lcm doctor`. An unsupported value warns and uses `chat` |
 | `LCM_SURVIVAL_RESERVE` | `0.15` | Share of the model window the survival fit keeps free for the response and host overhead (the fit target is window x (1 - reserve), minus the observed host overhead) |
-| `LCM_HOST_MESSAGE_UID` | `shadow` | `shadow`: on a host that sends `message_uid`, records the row each uid was bound to in the droppable `host_uid_bindings` table and counts agreement with the existing identity matching. It writes bindings and never skips a row on a uid alone. Right before messages are stored, one whose uid is already bound to a stored row that says literally the same (the forms the host itself makes of a text count as the same: its task list joined behind a message, its own rewrite of a prompt, and a large output that LCM-X or Hermes keeps in a file) is left out, a tool call and its results only together (#1674). LCM-X's own summary block, when it comes back as a user message under the id LCM-X gave it, is left out too. Neither applies while `LCM_IGNORE_MESSAGE_PATTERNS` is set, or while the store still holds replies to messages it ignored. The bindings are also read as evidence: store-complete copy exclusion (#1124), the NULL-stamp audit proof (#1403), the tail-rewind veto for a bound stored row, and tool-segment replay binding. In every mode, an incoming `message_uid` on a row vetoes the stamp-tail rewind. `/lcm doctor` reports `host_uid_*` counts. `off`: no capture, no table writes, no counts and no log line. Under `shadow` and `on`, canonical uid evidence can also exclude a proven hidden re-ingest copy of an assistant message from leaf summary input (the row stays stored and searchable); `off` disables that. `on` is opt-in in this release. It adds byte-proven UID replay recognition, maps live rows to their bound store rows first, removes node-covered live rows when a leaf publishes, excludes UID-proven copies from summariser input, and bounds the cold cursor search. With `on`, a tool result that comes back under the same message id with text equal to Hermes' saved form of the stored image result is kept once. When you edit an earlier message in Hermes' terminal interface, Hermes can give a new tool result the id of an older one. If the new result has exactly the same text, LCM-X keeps it once, as Hermes does. This match applies only to tool results. If Hermes sends back a user message with pictures and changed content under the same id, LCM-X stores it again, as before. Both modes record count-only alias UID-conflict diagnostics. `off` performs no UID/binding reads on this diagnostic path. One read is not gated: bindings stored by an earlier `shadow` run are still read as occurrence proof for NULL-stamp audit copies (#1403) after a switch to `off`. Unknown values behave as `shadow` and log one warning. Bindings are deleted with their messages, and lineage keys are namespaced by Hermes home, so one database shared by several homes keeps them apart |
+| `LCM_HOST_MESSAGE_UID` | `shadow` | `shadow`: on a host that sends `message_uid`, records the row each uid was bound to in the droppable `host_uid_bindings` table and counts agreement with the existing identity matching. It writes bindings and never skips a row on a uid alone. Right before messages are stored, one whose uid is already bound to a stored row that says literally the same (the forms the host itself makes of a text count as the same: its task list joined behind a message, its own rewrite of a prompt, and a large output that LCM-X or Hermes keeps in a file) is left out, a tool call and its results only together (#1674). LCM-X's own summary block, when it comes back as a user message under the id LCM-X gave it, is left out too. Neither applies while `LCM_IGNORE_MESSAGE_PATTERNS` is set, or while the store still holds replies to messages it ignored. The bindings are also read as evidence: store-complete copy exclusion (#1124), the NULL-stamp audit proof (#1403), the tail-rewind veto for a bound stored row, tool-segment replay binding, and matching a saved picture or voice message joined to a summary after an emergency cut (#4013). With `off`, if the cut skipped an uncovered turn, LCM-X stores the joined message again as before. In every mode, an incoming `message_uid` on a row vetoes the stamp-tail rewind. `/lcm doctor` reports `host_uid_*` counts. `off`: no capture, no table writes, no counts and no log line. Under `shadow` and `on`, canonical uid evidence can also exclude a proven hidden re-ingest copy of an assistant message from leaf summary input (the row stays stored and searchable); `off` disables that. `on` is opt-in in this release. It adds byte-proven UID replay recognition, maps live rows to their bound store rows first, removes node-covered live rows when a leaf publishes, excludes UID-proven copies from summariser input, and bounds the cold cursor search. With `on`, a tool result that comes back under the same message id with text equal to Hermes' saved form of the stored image result is kept once. When you edit an earlier message in Hermes' terminal interface, Hermes can give a new tool result the id of an older one. If the new result has exactly the same text, LCM-X keeps it once, as Hermes does. This match applies only to tool results. If Hermes sends back a user message with pictures and changed content under the same id, LCM-X stores it again, as before. Both modes record count-only alias UID-conflict diagnostics. `off` performs no UID/binding reads on this diagnostic path. One read is not gated: bindings stored by an earlier `shadow` run are still read as occurrence proof for NULL-stamp audit copies (#1403) after a switch to `off`. Unknown values behave as `shadow` and log one warning. Bindings are deleted with their messages, and lineage keys are namespaced by Hermes home, so one database shared by several homes keeps them apart |
 | `LCM_SUMMARY_MODEL` | auxiliary | Override summarization model |
 | `LCM_INGEST_LEDGER` | `shadow` | Foreground ingest records bindings, stamp observations and view vectors inside its transaction. On a cold or reconciled start, `shadow` also uses the ledger's occurrence-proven prefix as a cursor candidate. It can only move the cursor forward past rows proven stored or skipped by `LCM_IGNORE_MESSAGE_PATTERNS`, so it can change which incoming rows are stored. Ordinary isolated ledger failures fail open; busy errors still retry the ingest, and a lost owner transaction or savepoint error still rolls it back. `off` disables setup, ledger writes and the candidate, and restores the legacy cursor choice; unknown values mean `shadow` with one warning per process. Tail drain, delegated children and compaction do not write the ledger at P1b-2b. |
 | `LCM_SUMMARY_FALLBACK_MODELS` | empty | Comma-separated summarization models tried after `LCM_SUMMARY_MODEL` or the auxiliary task default fails |
@@ -831,21 +839,10 @@ Useful environment variables:
 | `LCM_EMBEDDING_BACKFILL_BATCH_SIZE` | `32` | Documents claimed per backfill batch (`/lcm embed backfill` and state/chunk backfill). Non-positive or non-integer values fall back to the default. The effective value also clamps to the provider request-item ceiling — the lower of `LCM_EMBEDDING_MAX_BATCH_ITEMS` (normalized like the provider: non-positive means 1) and 1000 — so the dry-run estimate always matches real request splits |
 | `LCM_EMBEDDING_REQUEST_FILL` | `0` | Share of Voyage's request limits (0 to 1) to target with whole messages in a manual chunk backfill. At 0, use default batches. If a filled request is rate-limited, use default batches for its unpublished documents and the remaining selection |
 | `LCM_EMBEDDING_AUTO_CATCHUP_ENABLED` | `true` | Register missing or changed cloud profiles and catch up in bounded background passes; with FastEmbed and its model loaded, a turn that stored new messages also starts a background pass for them (at default settings not on machines with two CPUs or fewer); the turn does not wait, so they can be found by meaning a moment later. When catch-up is inactive, registered summary profiles use single-pass maintenance and cloud chunks require manual backfill |
-| `LCM_PROACTIVE_RECALL_ENABLED` | `false` | Opt in to proactive memory injection: at assembly, embed the newest user message and inject one budget-capped "relevant memories" block (needs `LCM_EMBEDDINGS_ENABLED`). Dates use the host's event time, or are marked `stored` when only LCM's write time is known. Default-off keeps assembly byte-identical |
-| `LCM_PROACTIVE_RECALL_MIN_SCORE` | `0.01` | Relevance floor for an injected memory on the RRF/composite scale (a top-of-arm hit is ~0.016). Reranking changes candidate order only and does not replace this score with Voyage's incompatible `0..1` relevance score |
-| `LCM_PROACTIVE_RECALL_BUDGET_TOKENS` | `500` | Hard token budget for the single injected block (1-3 items) |
-| `LCM_PROACTIVE_RECALL_PROVIDER` | empty | Embedding-provider override for the injection query only (e.g. keep a local `fastembed` provider offline even when search uses `voyage`). Empty reuses the main provider. The override provider must have embedded the corpus for its arms to return hits |
 | `LCM_DOCTOR_CLEAN_APPLY_ENABLED` | `false` | Permit destructive `/lcm doctor clean apply` in trusted operator contexts |
 | `LCM_EMPTY_LIFECYCLE_GC_ENABLED` | `true` | Master toggle for automatic pruning of lifecycle rows for sessions that never ingested any messages or summary nodes |
 | `LCM_EMPTY_LIFECYCLE_GC_THRESHOLD` | `200` | Number of lifecycle rows at which the GC pass fires (default 200 so fresh installs skip the work) |
 | `LCM_EMPTY_LIFECYCLE_GC_MAX_AGE_HOURS` | `24` | Automatic GC only deletes empty lifecycle rows at least this old; set `0` only in trusted/test environments that intentionally want immediate empty-row pruning |
-
-`lcm_status` reports a `proactive_recall` block with `injected`, `skipped`, `timeout`, and
-`privacy_policy_errors`. A nonzero `privacy_policy_errors` is a deterministic configuration
-fault, not load shedding: proactive injection is disabled until the embedding-privacy policy
-is fixed, one WARNING is logged per engine instance, and `lcm_recall` raises rather than degrading to
-full-text on the same fault (#370). A stale embedding identity instead returns degraded
-full-text hits and does not increment this counter (#387).
 
 ### Summary prompt version
 
@@ -1106,30 +1103,14 @@ under `dag.nodes_by_escalation_level`. Nodes written before this change, and imp
 as `unrecorded`; they are not backfilled. The table sits beside `summary_nodes`, so the schema version does not
 change and a rollback to an older plugin still opens the store (the older build ignores the table).
 
-### Evidence and adaptive retrieval (0.21 RC)
+### Evidence tools and pre-answer evidence
 
-When LCM is the active context engine, both native schemas and plugin-registry
-registration advertise 13 tools on a stock install. Dormant tools are hidden
-until their backing flag is on in the loaded process config:
-
-- `lcm_compute`, `lcm_compile_evidence`, and `lcm_evidence_pack` are bounded,
-  provider-neutral operations over caller-supplied exact refs. Calling them does
-  not enable a store, run an extractor, or activate an answering model.
-- `lcm_retrieve` is advertised only when
-  `LCM_ADAPTIVE_RETRIEVAL_ENABLED=true`. The controller itself has no model or
-  provider client, but retrieval calls it dispatches retain their existing
-  embedding-provider behavior.
-
-`LCM_DISABLED_TOOLS` still hides any named tool, including one whose backing
-flag is on, and refuses direct calls to it. A host calling a cached dormant
-schema still receives the handler's existing `status: disabled` response.
-Restart after changing the loaded flags. `plugin.yaml` continues to declare
-all 14 tools for manifest checks.
+`lcm_compute`, `lcm_compile_evidence`, and `lcm_evidence_pack` are bounded,
+provider-neutral operations over caller-supplied exact refs. `LCM_DISABLED_TOOLS`
+can hide them and refuses direct calls to disabled tools.
 
 | Variable | Default | Use |
 |----------|---------|-----|
-| `LCM_QUERY_VIEWS_ENABLED` | `false` | Create and bind demand-shaped evidence views without invoking a model or retrieval provider. |
-| `LCM_ADAPTIVE_RETRIEVAL_ENABLED` | `false` | Enable `lcm_retrieve` and bind query views for evidence reuse. Episodes are bounded to existing retrieval tools and store evidence/traces, never final prose. |
 | `LCM_PREANSWER_EVIDENCE_ENABLED` | `false` | Enable the automatic pre-answer evidence hook. Disabled preserves the ordinary hook context and performs no retrieval or computation. |
 | `LCM_PREANSWER_EVIDENCE_MODE` | empty | When the master flag is enabled, empty selects legacy selective behavior; explicit values are `off`, `legacy_selective`, or `requirements_v1`. |
 | `LCM_SELECTIVE_COMPILER_ENABLED` | `false` | Separately opt into the semantic selector for code-derived closed operations. Disabling the selective compiler does not prevent the pre-answer hook from retrieving a baseline. |
@@ -1141,9 +1122,6 @@ the configured embedding provider and may send the current question to that
 provider. Disabling the selective compiler prevents its selector and answering
 model calls; it does not disable this retrieval path.
 
-Privacy boundary: query-view records live in the selected
-profile's existing `lcm.db` and may include exact quotes, spans, and dependency
-refs. Provider-neutral evidence tools do not upload them by themselves.
 Embedding-backed retrieval, including automatic pre-answer baseline retrieval,
 and the optional selective compiler can send configured
 content to their selected providers. Review those provider and redaction settings before opting in. Durable sensitive-pattern

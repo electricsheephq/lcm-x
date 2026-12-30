@@ -13,7 +13,6 @@ from hermes_lcm.dag import SummaryNode
 from hermes_lcm.readonly_store import ReadOnlySummaryDAG
 from hermes_lcm.vector_store import VectorStore
 from tests import test_lcm_recall
-from tests.test_adaptive_retrieval import _call, _engine, _start
 from tests.test_lcm_recall import (
     CURRENT,
     MockProvider,
@@ -359,28 +358,6 @@ def test_invalid_bound_errors_match_grep(recall_engine, bounds):
 def test_applied_window_is_reported(recall_engine, bounds, expected):
     recall_engine._config.embeddings_enabled = False
     assert _recall(recall_engine, **bounds)["time_window"] == expected
-
-
-def test_adaptive_recall_passes_bounds(tmp_path, monkeypatch):
-    monkeypatch.setenv("LCM_EMBEDDINGS_ENABLED", "false")
-    engine = _engine(tmp_path)
-    try:
-        _message(engine, monkeypatch, "session-a", "kiln before", START - 1)
-        inside = _message(engine, monkeypatch, "session-a", "kiln inside", MID)
-        _message(engine, monkeypatch, "session-a", "kiln after", END + 1)
-        episode = _start(engine)
-        result = _call(
-            engine,
-            action="search",
-            retrieval_id=episode["retrieval_id"],
-            missing_slot="visits",
-            tool="lcm_recall",
-            tool_args={"query": QUERY, "detail": "answer_ready", "time_from": START, "time_to": END},
-        )
-        assert "error" not in result, result
-        assert [item["store_id"] for item in result["evidence"]] == [inside]
-    finally:
-        engine.shutdown()
 
 
 def test_no_window_preserves_unbounded_response_bytes(recall_engine, monkeypatch):

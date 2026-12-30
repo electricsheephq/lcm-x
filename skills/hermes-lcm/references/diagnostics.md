@@ -87,8 +87,7 @@ In `engine.py`, `_ensure_storage` opens storage lazily;
 connections per bound engine). `clone_for_agent` creates a separate runtime engine,
 so count clones that actually opened storage, not unused prototypes. The core
 stores open their handles through `sqlite_session.py`
-`open_connection`. Query views and
-adaptive retrieval share a query-view connection. Vector stores and temporary
+`open_connection`. Vector stores and temporary
 rollup, tool, integrity and embedding work can add more. Pending tails can retain
 engines or detached stores; a compaction still running at shutdown can delay close.
 
@@ -143,7 +142,3 @@ Cleanup apply is separately feature-gated. Never infer permission to enable it f
 - Weak exact recall: verify source rows exist, query construction/scope is correct, summary health is sound, and embedding coverage/provenance matches the requested mode.
 - Conflicting summary and raw evidence: prefer the newer exact raw evidence and inspect lineage.
 - Path B/context-engine schema log: expected on hosts where plugin-registry handlers do not receive active messages; context-engine schemas and dispatch remain the healthy route.
-- Proactive recall injects nothing and `lcm_status` shows `proactive_recall.privacy_policy_errors > 0`:
-  a deterministic embedding-privacy configuration fault, not load shedding. Check the
-  `LCM_SENSITIVE_PATTERNS` catalog (nonempty, recognized names) and whether the registered
-  vector revision matches the current posture; re-run `/lcm embed warmup` after any change.

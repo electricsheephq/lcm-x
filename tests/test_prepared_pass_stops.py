@@ -14,7 +14,7 @@ from tests.test_promote_before_condensation import _prepare, _trace
 from tests.test_promote_before_condensation import clock as clock
 from tests.test_promote_before_condensation import sweep as sweep
 
-ON = dict(background_merge_prep_enabled=True, depth_target_ratio=0.3, proactive_recall_enabled=False)
+ON = dict(background_merge_prep_enabled=True, depth_target_ratio=0.3)
 
 
 def _set_target(engine, times):
@@ -241,17 +241,16 @@ def test_a_compaction_with_a_topic_goes_on(ready):
     assert {"leaf", "condense"} & set(events)
 
 
-@pytest.mark.parametrize(("target", "recall", "saved", "enough"), [
+@pytest.mark.parametrize(("target", "addend", "saved", "enough"), [
     (10_000, 0, 0, True), (10_000, 1_001, 0, False), (10_000, 1_001, 1, True), (10_000, 0, -5_000, True),
     (90_000, 40_000, 0, True),
 ])
-def test_what_is_low_enough(ready, target, recall, saved, enough):
-    """The line is the low water, or the depth target when that is higher; what recall may add counts."""
+def test_what_is_low_enough(ready, target, addend, saved, enough):
+    """The line is the low water, or the depth target when that is higher; the current load addend counts."""
     engine, view, chain, events = ready()
-    engine._config.proactive_recall_enabled, engine._config.proactive_recall_budget_tokens = bool(recall), recall
     line = leaf_prep.levels(engine.threshold_tokens, engine.context_length, engine._working_leaf_chunk_tokens(0))[1]
     state = compaction._CompressionState(
-        promoted_leaves=1, prep_enabled=True, depth_target_tokens=target, estimated_active_tokens=int(line) - 1_000)
+        promoted_leaves=1, prep_enabled=True, depth_target_tokens=target, depth_load_addend=addend, estimated_active_tokens=int(line) - 1_000)
     assert engine._prepared_work_is_enough(state, saved=saved) is enough
     assert state.prep_stop_line == (max(line, target) if enough else 0)
 

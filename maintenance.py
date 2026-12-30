@@ -67,9 +67,6 @@ def flush_engine_connections(engine) -> None:
     if lifecycle_conn is not None:
         with getattr(lifecycle, "_lock", nullcontext()):  # nor a session binding another thread is writing
             lifecycle_conn.commit()
-    query_views = getattr(engine, "_query_views", None)
-    if query_views is not None:
-        query_views.commit()
 
 
 def backup_database(engine) -> dict[str, Any]:

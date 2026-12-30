@@ -29,9 +29,8 @@ remains `session_search`/`lcm_recall`/`lcm_grep`; once an LCM session id and nod
 id are known, they can be retrieved directly through the explicit cross-session
 arguments documented below.
 
-Runtime discovery exposes 13 schemas by default. `lcm_retrieve` appears only with
-`LCM_ADAPTIVE_RETRIEVAL_ENABLED=true`. `LCM_DISABLED_TOOLS` hides any named
-tool, even when its flag is enabled. The manifest retains all 14 declarations.
+Runtime discovery exposes 13 schemas. `LCM_DISABLED_TOOLS` hides any named
+tool. The manifest declares the same 13 tools.
 
 | Tool | Use |
 |------|-----|
@@ -40,7 +39,6 @@ tool, even when its flag is enabled. The manifest retains all 14 declarations.
 | `lcm_compute` | Execute a question-derived, provider-neutral date/count/sum/difference/order operation over exact raw spans. Values, units, labels, keys, dates, operand order, completeness, and final wording are validated; unsupported or ambiguous inputs return an evidence-only fallback. |
 | `lcm_compile_evidence` | Turn one bounded semantic proposal into an exact-source-grounded evidence brief. The proposal may name facets and operands, but product code validates refs, quotes, spans, entities, dates, values, units, distinct keys, roles, and sources; finite coverage is never accepted from the proposal alone. |
 | `lcm_evidence_pack` | Build a bounded, same-`lcm.db` packet from baseline exact refs. It resolves only unique quote spans inside declared windows, validates facets and occurrence time, deduplicates refs, and may emit an immutable canonical computation trace. It returns no prose and never accepts caller-asserted open-cardinality completeness as proof. |
-| `lcm_retrieve` | With `LCM_ADAPTIVE_RETRIEVAL_ENABLED=true`, coordinate one bounded retrieval episode inside the existing answerer turn. Named evidence requirements close only against exact observed refs; at most three calls to `lcm_recall`, `lcm_recent`, `lcm_load_session`, or `lcm_expand` are allowed. Warm reuse validates exact positive dependencies and the corpus coverage watermark. Final prose is never cached. |
 | `lcm_recent` | Read recent days in the store's time zone from ready rollups, summaries, and the words of messages they lack. At the computer, include other local chats from those days. Elsewhere, include earlier sessions of the same conversation. |
 | `lcm_load_session` | Load one ordered raw-message transcript page for an explicit `session_id`. This is not search: it returns raw rows in `store_id` order, bounded by `limit`, with per-message content bounded by `max_content_chars`, and continues with `after_store_id` from `next_cursor`. Set `include_exact_ref=true` when rows will feed exact citation or computation; the default response stays byte-compatible. |
 | `lcm_describe` | Inspect the current-session DAG by default, or pass `session_id` to inspect a known node/DAG in another LCM session; a node must belong to the requested session. Previews an `externalized_ref` without loading full content; `externalized_ref` reads a payload of the current session or of a session it replaced at a compression-boundary rotation, and cannot be combined with `session_id`. |
@@ -79,7 +77,7 @@ FTS anchor. Null, fractional or unparseable values count as `0`.
 `provenance.session_floor` records `requested`, `achieved`,
 `promoted` and `delivered`; the last counts distinct sessions in final hits after
 size fitting, so the floor is a ranking target rather than a delivery guarantee.
-Proactive recall, pre-answer retrieval and evidence wrappers keep the floor off.
+Pre-answer retrieval and evidence wrappers keep the floor off.
 
 `LCM_RECALL_GUIDANCE` overrides the YAML key `lcm.recall_guidance`. For example:
 
@@ -91,8 +89,7 @@ Hermes says that it doesn't know an `lcm.` key, but saves it, and LCM-X reads it
 If you edit Hermes' `config.yaml` by hand, keep all `lcm` keys in one `lcm:`
 block: with a second one, Hermes can't read the file.
 
-The setting leaves internal recall consumers unchanged, including proactive
-recall, pre-answer retrieval and evidence wrappers. Defaults preserve existing
+The setting leaves internal recall consumers unchanged, including pre-answer retrieval and evidence wrappers. Defaults preserve existing
 output and schemas. Agentic FMP runs must set it through `--recall-option`;
 FMP constructs its config explicitly and ignores environment overrides.
 
@@ -122,7 +119,7 @@ recall consumers keep their existing output.
 
 All `detail="snippets"` responses enforce the 64,000-character `response_char_cap` on the whole serialized JSON, including the query echo, envelope, provenance and JSON escaping. The count budgets a `\uXXXX` escape for each non-ASCII character and two for an emoji. The answer itself carries the characters, so for other scripts it is shorter than the count. When the response exceeds the cap, a query longer than 4,096 characters is cut to its first 4,096 characters and the answer includes `query_truncated: true`. Optional event-time fields give way before hits. If needed, hits are dropped from the end in rank order and the answer includes `response_cap_truncated: true`. The `event_time_unavailable` marker is included when it fits.
 
-A message hit found by word search starts from the piece SQLite's search picks: about 40 words, with `>>>` and `<<<` around the matches. When that piece already holds the whole message, recall shows it as it is. Otherwise, with `detail="snippets"`, recall shows up to 300 characters of the message around that piece, as plain text without marks, so a message of at most 300 characters is always whole. If the message itself holds such marks near the match, the marked piece stays. `lcm_grep` and the short text of `detail="answer_ready"` hits keep SQLite's piece. Proactive recall shows the word search's own short piece for a message found only by its words, because its block has a fixed token budget. A message hit found by meaning shows the start of its matched chunk.
+A message hit found by word search starts from the piece SQLite's search picks: about 40 words, with `>>>` and `<<<` around the matches. When that piece already holds the whole message, recall shows it as it is. Otherwise, with `detail="snippets"`, recall shows up to 300 characters of the message around that piece, as plain text without marks, so a message of at most 300 characters is always whole. If the message itself holds such marks near the match, the marked piece stays. `lcm_grep` and the short text of `detail="answer_ready"` hits keep SQLite's piece. A message hit found by meaning shows the start of its matched chunk.
 
 A summary hit with `detail="snippets"` shows the 300 characters of the summary that hold the most different words of the question. They begin at the start of a line, unless the line is longer than 300 characters or the summary ends sooner. A word counts only where its whole line fits into the 300 characters, and the closing line "Expand for details about: ..." doesn't count. Ties go to the earlier place, and without a place that holds more words than the beginning, the first 300 characters stay. A question in a script without spaces between words usually keeps the beginning. `detail="answer_ready"` keeps the first 300 characters, and so does the text the reranker reads.
 
@@ -239,21 +236,6 @@ budget also counts the JSON around the text. Matching messages that are too long
 for it are cut or left out from the last one on, and `context_pagination` names
 the first place that is missing.
 
-`lcm_retrieve` is a policy envelope around those existing tools, not another
-answering model. Its controller logic has no provider client; a dispatched
-`lcm_recall` still uses its configured embedding provider and returns that stage's
-bounded provenance. The answerer starts an episode with a typed identity and named
-evidence slots, calls `search` only for an open slot, and explicitly assigns
-returned exact citations to slots before `finish`. The controller stops after
-three rounds, after any no-progress call, at 40 candidate refs, at 7,500 context
-tokens, or at its bounded character limit. Unsupported tool arguments and
-benchmark/reference metadata fail closed. `finish` can pass selector-supplied
-operands through `lcm_compute`; values, units, citations, and final wording are
-then verified by the pure engine. Enabling adaptive retrieval also binds the
-same-`lcm.db` query-view store. Warm views reuse evidence and immutable
-computation traces only when typed intent, requirement cardinality, exact source
-dependencies, and negative-space coverage still match.
-
 `lcm_grep` and `lcm_recall` accept `exclude_current_session=false` and
 `exclude_session_ids=[]`. The defaults preserve existing results. When enabled,
 the tools remove matching session ids before candidate caps, fusion, and final
@@ -297,7 +279,7 @@ answer never removes the key.
   search under a time limit and can carry the key. A plain `lcm_grep` carries it when its page is complete for the words as
   typed and only a wider try was cut or failed: the one with any of the words (2 seconds, only beside messages the model still
   reads) or the one with other forms of the words (1 second). `lcm_evidence_pack`,
-  `lcm_compile_evidence` and `lcm_retrieve` pass it on from the search they ran.
+  and `lcm_compile_evidence` pass it on from the search they ran.
 - `lcm_recent` names dates. A date counts as read only after its check by message
   time. Ask once more, or for fewer days. If the answer is cut off again, tell the
   person which days are missing.
@@ -465,8 +447,7 @@ inside a time window). The age factor can halve a score. For the best match that
 worth 61 places with 60, more than the 50 hits ranked at the default limit, so any
 recent hit stood above it; with 16 it is worth 17 places. The reported `score` of
 these calls is larger for the same reason (`0.5 / 17` before age and scope for the
-first hit, `0.5 / 61` elsewhere). Recall that LCM runs for itself (proactive recall,
-the evidence tools, `lcm_retrieve`) keeps 60.
+first hit, `0.5 / 61` elsewhere). Recall that LCM runs for the evidence tools keeps 60.
 
 Naive equal-weight fusion measured **−21 R@5** against pure summary vectors on
 LongMemEval: the weak FTS arm got equal say and pulled strong vector matches
@@ -502,9 +483,7 @@ still applies to it. It is inert with a single
 arm, so embeddings-off (full-text only) output is unchanged, and inert when
 `LCM_RECALL_ARM_WEIGHTS` sets `fts` to `0`. It is also inert when `limit` is
 below `4`: displacing one of three or fewer hits costs more than it gains (a
-tradeoff frozen in #950). Proactive recall (`LCM_PROACTIVE_RECALL_ENABLED`) does
-not use the anchor, because it filters its hits by
-`LCM_PROACTIVE_RECALL_MIN_SCORE` without refilling them. Set
+tradeoff frozen in #950). Set
 `LCM_RECALL_FTS_ANCHOR=false` to restore the previous order. Managed (evaOS
 fleet) profiles can set it only after a provisioning release adds it to the
 environment allowlist.
@@ -521,7 +500,7 @@ response size cap after the anchor, so a fired anchor can report
 Age and the running chat's ranking bonus can rank a weaker summary above the one the
 summary search found closest. When summaries are among the hits but the closest
 one is not, the two change places: it stands where the lowest of them stood, and
-every message keeps its place. Proactive recall, `detail="answer_ready"` and
+every message keeps its place. `detail="answer_ready"` and
 `min_sessions` do not use this.
 
 `LCM_RERANK_ENABLED=true` optionally lets Voyage reorder the bounded top fused
@@ -661,20 +640,15 @@ every chunk or combined apply. Inspect the doctor's complete `remedy` and consen
 Repeat the backfill apply only while `remaining` is above 0 and each run lowers it.
 Stop on `status: partial`, `status: error`, or `status: failed`, or if `remaining`
 stops falling, and inspect the warnings, errors, and detail output.
-Proactive recall can use these full-text hits without counting a privacy-policy error.
 
 `lcm_recall` raises embedding-privacy policy errors (invalid catalog, refused query, or
-failed dispatch validation) rather than reporting `degraded_to_fts` (#370). If such an
-error reaches proactive recall, it injects nothing and never breaks the turn, but logs
-one WARNING per engine instance and increments the
-`privacy_policy_errors` counter in `lcm_status`. `lcm_grep` retains its ordinary degrade
-behavior.
+failed dispatch validation) rather than reporting `degraded_to_fts` (#370).
+`lcm_grep` retains its ordinary degrade behavior.
 
 A residual refusal during rerank *candidate* preparation is different (#3122). The
 rerank stage keeps the incoming order and sends no rerank request. Query embedding may
 already have run. `provenance.rerank` reports `skipped: privacy-withheld candidate (N of M)`
-for N refused snippets in a window of M. This skip does not count as a proactive recall
-privacy-policy error.
+for N refused snippets in a window of M.
 
 ### Deterministic recall smoke evaluation
 
@@ -738,7 +712,6 @@ A message sent at 23:59 and stored at 00:02 counts for the new day and is shown 
 A stored text and the summaries of a day hold only messages of that day. A summary that also holds others is not shown
 there: the day's own messages in it stand beside the text, and so does a message that was stored later. A copy is no
 news of the day it was stored again, and on its own day it is left out if the first row stands in that answer.
-`lcm_retrieve` still gets such a summary as a lead.
 Messages beside a text do not keep a week or month from its own text; they are named beside that, too.
 A text that turns out to hold another day's message (an older release wrote it, or a sending time was filled in later)
 is not served, and neither are its week and month: `rollup_miss` says `other_day`, the answer comes from the summaries,
@@ -915,8 +888,7 @@ Sessions from before this version have no such note. They are left out, except t
 The summaries of a day count only if that holds for all messages behind them; otherwise the day's own messages stand there,
 and there is no `load_rest`, which would open what is left out. There is none either if not everything of the period was
 looked at: more than 400 messages without a summary, or the time was over. What is not certain is left out, and the note says so. This
-also goes for the last finished session of the running chat, for the `lcm_recent` search that `lcm_retrieve` runs, and with
-`LCM_RECENT_OTHER_CHATS=false`; the last two leave such a session out as a whole. In the running session itself nothing changes. Ready day texts of
+also goes for the last finished session of the running chat. With `LCM_RECENT_OTHER_CHATS=false`, such a session is left out as a whole. In the running session itself nothing changes. Ready day texts of
 other sessions are used only at the computer. The note ends with one fixed sentence on what the
 answer covers (only an answer that is full to the last characters lacks it, and one with `LCM_RECENT_OTHER_CHATS=false`) and gives no hint of any other chat, so a day in
 `empty_ranges`, and `coverage`, speak only of this conversation.

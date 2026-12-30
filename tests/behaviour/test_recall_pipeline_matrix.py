@@ -213,8 +213,9 @@ def test_anchor_delivery_after_final_cap(engine, monkeypatch, cap, anchor):
     arms(monkeypatch, engine, fts=[excerpt(engine, ids[0])],
          chunk=[excerpt(engine, i, chunk=True) for i in ids[1:]])
     monkeypatch.setattr(tools, "_LCM_RECALL_RESPONSE_CHAR_CAP", cap)
+    engine._config.recall_fts_anchor = anchor
     raw = tools.lcm_recall({"query": "cobalt", "scope_bias": 0.0, "detail": "answer_ready",
-                            "limit": 4, "seen_refs": []}, engine=engine, fts_anchor=anchor)
+                            "limit": 4, "seen_refs": []}, engine=engine)
     payload = json.loads(raw)
     delivered = [h["store_id"] for h in payload["hits"]]
     assert len(raw) <= cap

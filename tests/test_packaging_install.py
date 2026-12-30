@@ -22,7 +22,6 @@ def _isolate_plugin_registration_storage(tmp_path, monkeypatch):
     hermes_home = tmp_path / "hermes-home"
     monkeypatch.setenv("HERMES_HOME", str(hermes_home))
     monkeypatch.delenv("LCM_DATABASE_PATH", raising=False)
-    monkeypatch.delenv("LCM_ADAPTIVE_RETRIEVAL_ENABLED", raising=False)
     monkeypatch.delenv("LCM_DISABLED_TOOLS", raising=False)
     return hermes_home
 
@@ -44,7 +43,6 @@ EXPECTED_LCM_TOOLS = {
 }
 
 
-ALL_LCM_TOOLS = EXPECTED_LCM_TOOLS | {"lcm_retrieve"}
 
 
 def _load_plugin_entrypoint_module(module_name: str):
@@ -371,7 +369,7 @@ def test_plugin_manifest_lists_all_registered_tools():
     requires_env = manifest.split("requires_env:", 1)[1].split("\n\n", 1)[0] if "requires_env:" in manifest else ""
     assert "VOYAGE_API_KEY" not in requires_env and "LCM_EMBEDDING_API_KEY" not in requires_env
 
-    for tool_name in ALL_LCM_TOOLS:
+    for tool_name in EXPECTED_LCM_TOOLS:
         assert f"  - {tool_name}\n" in manifest
 
 
@@ -663,8 +661,7 @@ def test_plugin_entrypoint_registers_lcm_context_engine(_isolate_plugin_registra
     assert tool_names == EXPECTED_LCM_TOOLS
 
 
-def test_plugin_entrypoint_registers_declared_lcm_tools(monkeypatch):
-    monkeypatch.setenv("LCM_ADAPTIVE_RETRIEVAL_ENABLED", "true")
+def test_plugin_entrypoint_registers_declared_lcm_tools():
     module = _load_plugin_entrypoint_module("hermes_lcm_packaging_tool_registration")
     registered = []
 
@@ -693,7 +690,7 @@ def test_plugin_entrypoint_registers_declared_lcm_tools(monkeypatch):
     module.register(ctx)
 
     assert ctx.engine is not None
-    assert {entry["name"] for entry in registered} == ALL_LCM_TOOLS
+    assert {entry["name"] for entry in registered} == EXPECTED_LCM_TOOLS
     assert {entry["toolset"] for entry in registered} == {"context_engine"}
     for entry in registered:
         assert entry["schema"]["name"] == entry["name"]
@@ -1328,7 +1325,6 @@ def test_register_gracefully_degrades_when_register_tool_hook_raises():
 
 
 def test_registered_tool_handlers_route_through_engine_handle_tool_call(monkeypatch):
-    monkeypatch.setenv("LCM_ADAPTIVE_RETRIEVAL_ENABLED", "true")
     module = _load_plugin_entrypoint_module("hermes_lcm_packaging_tool_handler_route")
     registered = {}
 
@@ -1355,7 +1351,7 @@ def test_registered_tool_handlers_route_through_engine_handle_tool_call(monkeypa
     ctx = _Ctx()
     module.register(ctx)
     assert ctx.engine is not None
-    assert set(registered) == ALL_LCM_TOOLS
+    assert set(registered) == EXPECTED_LCM_TOOLS
 
     calls = []
 
@@ -1370,7 +1366,7 @@ def test_registered_tool_handlers_route_through_engine_handle_tool_call(monkeypa
         args = {"query": "current turn"}
         assert ctx.registry_dispatch(tool_name, args, messages) == f"handled:{tool_name}"
 
-    assert {name for name, _, _ in calls} == ALL_LCM_TOOLS
+    assert {name for name, _, _ in calls} == EXPECTED_LCM_TOOLS
     for name, args, kwargs in calls:
         assert args == {"query": "current turn"}
         assert kwargs["messages"] == messages

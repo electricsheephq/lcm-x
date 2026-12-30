@@ -11,9 +11,9 @@ import hermes_lcm.vector_store as vector_store
 from hermes_lcm import day_sources, evidence_pack, recent, schemas, tools
 from hermes_lcm.dag import SummaryDAG
 from hermes_lcm.embedding_provider import HttpResponse, OpenAICompatibleProvider, VoyageError
+from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.vector_store import KNNResult
-from tests.test_adaptive_retrieval import _engine, _start
 from tests.test_embedding_search_modes import semantic_engine  # noqa: F401 - shared pytest fixture
 from tests.test_lcm_recall import (  # noqa: F401 - shared pytest fixture
     MockProvider, _add_summary, _seed_chunk_vectors, _seed_summary_vectors, recall_engine,
@@ -541,7 +541,8 @@ def test_recent_window_longer_than_the_day_limit_is_not_a_cut(reader):  # noqa: 
 
 
 def test_tools_that_ask_recall_pass_it_on(tmp_path, monkeypatch):
-    engine = _engine(tmp_path)
+    engine = LCMEngine(config=LCMConfig(database_path=str(tmp_path / "lcm.db"), embeddings_enabled=False))
+    engine.on_session_start("session-a", conversation_id="conversation-a")
     cut = json.dumps({"incomplete": ONLY_WORDS, "query": "q", "hits": [], "metrics": {}, "provenance": {}})
     answers = [cut]
     monkeypatch.setattr(tools, "lcm_recall", lambda *a, **k: answers[0])
@@ -560,18 +561,6 @@ def test_tools_that_ask_recall_pass_it_on(tmp_path, monkeypatch):
             patch.setattr(evidence_pack, "RESPONSE_CHAR_CAP", 10)
             _first(engine.handle_tool_call("lcm_evidence_pack", calls["lcm_evidence_pack"]), ONLY_WORDS)
 
-        def search(cap=None):
-            started = _start(engine)
-            if cap is not None:
-                monkeypatch.setattr(tools, "_LCM_RETRIEVE_RESPONSE_CHAR_CAP", cap)
-            return engine.handle_tool_call("lcm_retrieve", {
-                "action": "search", "retrieval_id": started["retrieval_id"], "missing_slot": "visits",
-                "tool": "lcm_recall", "tool_args": {"query": "visited"},
-            })
-
-        payload = _first(search(), ONLY_WORDS)
-        assert "made no exact-evidence progress" in payload["termination_reason"]
-        assert "response cap" in _first(search(cap=10), ONLY_WORDS)["error"]
         answers[0] = cut.replace("incomplete", "other")
         for name, args in calls.items():
             assert "incomplete" not in json.loads(engine.handle_tool_call(name, args))

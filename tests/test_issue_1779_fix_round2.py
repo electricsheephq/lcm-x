@@ -10,7 +10,7 @@ from hermes_lcm import tools
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
 from tests.harness import engine_context
-from tests.test_issue_1779_carried_time import ABS, STAMP, REASON, compile_args, compute_args, plant, retrieve_finish
+from tests.test_issue_1779_carried_time import ABS, STAMP, REASON, compile_args, compute_args, plant
 from tests.test_issue_1779_fix_round1 import proposal_args
 
 
@@ -63,20 +63,14 @@ def test_grounded_absolute_date_is_observation_independent(tmp_path, date_text):
         assert obj['status'] == 'computed', obj.get('reason')
 
 
-@pytest.mark.parametrize('surface', ['compute', 'retrieve'])
-def test_lookup_failure_is_json_fallback(tmp_path, surface):
+def test_lookup_failure_is_json_fallback(tmp_path):
     with patch('time.time', return_value=1800000000.0):
-        engine = LCMEngine(config=LCMConfig(database_path=str(tmp_path / 'lcm.db'), adaptive_retrieval_enabled=True))
+        engine = LCMEngine(config=LCMConfig(database_path=str(tmp_path / 'lcm.db')))
         engine.on_session_start('session-a', conversation_id='conversation-a')
         try:
             ids = plant(engine, ABS, True, 'session-a')
             with patch.object(engine._store, 'get_carried_stamp_ids', side_effect=sqlite3.OperationalError('synthetic lookup failure')):
-                obj = (retrieve_finish(engine, ids, ABS) if surface == 'retrieve' else
-                    json.loads(tools.lcm_compute(compute_args(ids, ABS), engine=engine)))
-            if surface == 'retrieve':
-                assert obj['status'] == 'fallback'
-                assert obj['query_view']['persistence']['status'] == 'skipped'
-                obj = obj['computation']
+                obj = json.loads(tools.lcm_compute(compute_args(ids, ABS), engine=engine))
             assert obj['status'] == 'fallback'
             assert obj['reason'] == REASON
         finally:

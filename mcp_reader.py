@@ -220,7 +220,6 @@ class ReaderEngine:
         self._vector_store_cls = ReadOnlyVectorStore
         self._reader_any_session = True
         self._lcm_embedding_provider_cache = provider_caches.get("_lcm_embedding_provider_cache")
-        self._lcm_proactive_provider_cache = provider_caches.get("_lcm_proactive_provider_cache")
         self._lcm_chunk_provider_cache = provider_caches.get("_lcm_chunk_provider_cache")
 
     def _rotation_predecessor_session_ids(self, session_id: str, max_hops: int = 32) -> list[str]:
@@ -406,8 +405,7 @@ class StoreReader:
                            "degraded": degraded, "capabilities": caps.as_flags()}
         finally:
             if engine is not None:
-                for name in ("_lcm_embedding_provider_cache", "_lcm_proactive_provider_cache",
-                             "_lcm_chunk_provider_cache"):
+                for name in ("_lcm_embedding_provider_cache", "_lcm_chunk_provider_cache"):
                     self._provider_caches[name] = getattr(engine, name, None)
             for conn in conns:
                 conn.close()  # never a checkpoint: these are mode=ro connections
