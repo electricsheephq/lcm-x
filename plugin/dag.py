@@ -1132,6 +1132,8 @@ class SummaryDAG:
                 f"WHERE {' AND '.join(time_filters)}\n                ORDER BY m.store_id",
                 1,
             )
+            # The walk leads: SQLite may else read every message, oldest first, until enough pass.
+            sql = sql.replace("JOIN messages m", "CROSS JOIN messages m", 1)
         with self._db_lock:
             rows = self._conn.execute(sql, (*args, limit)).fetchall()
         return [int(row[0]) for row in rows]

@@ -20,7 +20,8 @@ deadline, a no-op, a lock after commit, an exception), the list is fitted on the
 It writes no message, node or lifecycle row: only the metadata counter /lcm doctor reads. The global
 assembly cap is never set (that would force overflow and trim every good compaction). The notice goes in
 the system-prefix slot when the list has one, never as a conversation row; the one-shot user warning goes
-through the host's automatic-compaction status hook. LCM_SURVIVAL_FIT=false turns it off.
+through the host's automatic-compaction status hook. LCM_SURVIVAL_FIT_NOTICE=log
+keeps that warning out of the chat (#3432); LCM_SURVIVAL_FIT=false turns the fit off.
 """
 from __future__ import annotations
 
@@ -334,10 +335,15 @@ def _older_step_ends(body, start):
 class SurvivalFitMixin:
     """Mixed into LCMEngine; reads ``self._store``, ``self._config`` and ``self.context_length``."""
 
-    def _survival_measure(self, messages) -> int:
-        host = _host_estimate(messages)
-        counted = count_messages_tokens(messages)
+    def _survival_measure(self, messages, budget=None) -> int:
+        messages = self._as_the_host_shows(messages, budget)
+        host, counted = _host_estimate(messages), count_messages_tokens(messages)
         return counted if host is None else max(host, counted)
+
+    def _as_the_host_shows(self, messages, budget=None):
+        """#3774: these rows of the pass as they go back, with the send times. ``budget``: that of the pass, once it is over."""
+        as_shown = getattr(budget or getattr(self, "_foreground_budget", None), "as_shown", None)
+        return as_shown(messages) if as_shown else messages
 
     def _survival_fit_budget(self, messages, observed_tokens, window_cap: Optional[int] = None,
                              request_cap: Optional[int] = None) -> Optional[int]:
@@ -356,6 +362,7 @@ class SurvivalFitMixin:
 
     def _survival_host_overhead(self, messages, observed_tokens) -> int:
         """Largest observed overhead for this binding, capped at half the window (#1012 F4, #671)."""
+        messages = self._as_the_host_shows(messages)
         counted = _host_estimate(messages)
         counted = count_messages_tokens(messages) if counted is None else counted
         overhead = max(0, int(observed_tokens or 0) - counted)
@@ -378,15 +385,27 @@ class SurvivalFitMixin:
         window = int(getattr(self, "context_length", 0) or 0)
         return min(window // 2, previous[1]) if window > 0 else previous[1]
 
+    def _count_pass_over_threshold(self, observed_tokens, stored_summary) -> bool:
+        """#3448: the host allows a turn three compactions and gives them back only when the provider's count falls
+        below the threshold; without one left it closes the chat at the next refusal and does not ask the engine.
+        True from the second pass of a turn that stored no summary, unless a count below it came in between."""
+        threshold = int(getattr(self, "threshold_tokens", 0) or 0)
+        if stored_summary or self.last_prompt_tokens <= 0 or not 0 < threshold <= (observed_tokens or 0):
+            return False
+        self._passes_over_threshold += 1
+        return self._passes_over_threshold >= 2
+
     def _survival_fit_args(self, messages, observed_tokens, reason: str, recovery: bool, *,
-                           automatic: bool = False, attempt: Optional[int] = None) -> Dict[str, Any]:
+                           automatic: bool = False, attempt: Optional[int] = None,
+                           drop_steps: bool = False) -> Dict[str, Any]:
         """#608: the fit's reason and caps. A recovery attempt (the host's ``bypass_cooldown``) fits under the
         rejected request's size (``observed_tokens``, else the input's measure) and under the threshold."""
         threshold = int(getattr(self, "threshold_tokens", 0) or 0)
         if not recovery:
             # #668: normal threshold exits leave headroom; exceptions and below-threshold cleanup do not.
             if automatic and threshold > 0 and (observed_tokens or 0) >= threshold and self._config.survival_fit:
-                return {"reason": f"exit_fit:{reason}", "request_cap": int(threshold * _RECOVERY_THRESHOLD_SHARE)}
+                return {"reason": f"exit_fit:{reason}", "request_cap": int(threshold * _RECOVERY_THRESHOLD_SHARE),
+                        **({"drop_steps": True} if drop_steps else {})}
             return {"reason": reason}
         return {"reason": f"recovery_attempt:{reason}",
                 "window_cap": observed_tokens if _positive_int(observed_tokens) else self._survival_measure(messages),
@@ -424,7 +443,8 @@ class SurvivalFitMixin:
 
     def _survival_fit(self, messages, result, observed_tokens, reason: str, *, after_exception: bool = False,
                       window_cap: Optional[int] = None, request_cap: Optional[int] = None,
-                      summary_failure: str = "", fit_cause: str = "", refit_without_omission=None, retry=None):
+                      summary_failure: str = "", fit_cause: str = "", refit_without_omission=None, retry=None,
+                      drop_steps: bool = False):
         """``result``, or the fitted list when ``result`` is over the survival budget."""
         if not self._session_id or self._bypasses_lcm_context_management():
             return result
@@ -439,13 +459,50 @@ class SurvivalFitMixin:
         if before <= budget and (retry is None or retry[0] == 1 or (
                 retry[1] is not None and self._survival_measure(result[_survival_list_start(result):]) <= retry[1])):
             return result
-        if exit_fit and window_budget is not None and before > window_budget:
+        at_risk, plan = exit_fit and window_budget is not None and before > window_budget, None
+        doubt = retry or refit_without_omission or after_exception or self._last_compression_status == "error"
+        lighter = result if doubt or not any(isinstance(row, dict) and row.get("role") == "tool" for row in result) else (
+            self._stub_large_tool_results_for_active_replay(result))
+        if any(row is not old for row, old in zip(lighter, result)) and (size := self._survival_measure(lighter)) < before:
+            # Before messages leave: the old large tool outputs as references (#671); a cut starts from that list. Never
+            # alone at or over the threshold (during a hold no pass would come back to it), nor when they save 5 % or
+            # less: Hermes then says it cannot compress further (agent/turn_context.py, compression_made_progress).
+            enough = (size < (self._survival_fit_budget(messages, observed_tokens, window_cap, self.threshold_tokens) or 0)
+                      and size < before - 0.05 * (before + self._survival_host_overhead(messages, observed_tokens)))
+            plain = reason.removeprefix("exit_fit:") if at_risk else reason  # not at risk: only covered turns leave (#738)
+            if size > budget:
+                plan, persisted = self._plan_survival_fit(
+                    messages, lighter, observed_tokens, size, budget, plain, exit_fit=exit_fit,
+                    window_cap=window_cap, request_cap=request_cap, log_skip=False)
+                if plan is not None and self._survival_measure(plan.fitted) >= size:
+                    plan = None  # nothing left the list: these are references alone
+            if plan is None and enough:
+                count = sum(row is not old for row, old in zip(lighter, result))
+                logger.info("LCM survival fit: %d old tool outputs became references, no message left (reason=%s, "
+                            "tokens=%d->%d, budget=%d)", count, reason, before, size, budget)
+                self._last_survival_fit = {"reason": reason, "dropped_rows": 0, "references": count, "notice": "",
+                                           "at": time.time(), "uncovered_rows": 0, "reached_budget": size <= budget}
+                if self._last_compression_status == "noop":  # a rewrite that Hermes commits: it gets a commit proof (#1286)
+                    self._last_compression_status = "sanitized"
+                return lighter
+            if plan is None and exit_fit and drop_steps:
+                plain = reason.removeprefix("exit_fit:")
+                plan, persisted = self._plan_step_cut(messages, lighter, observed_tokens, size, budget, plain, request_cap)
+                if plan is not None and self._survival_measure(plan.fitted) >= size:
+                    plan = None
+            if plan is not None:
+                result, before, reason, exit_fit = lighter, size, plain, plain.startswith("exit_fit:")
+        if plan is not None:
+            pass
+        elif at_risk:
             # #2039: keep exit headroom when whole turns suffice, with the plain at-risk semantics.
             reason = reason[len("exit_fit:"):]
             # No whole-turn cut: the plain fit below applies and logs its own fit, so no "skipped" line here.
             plan, persisted = self._plan_survival_fit(
                 messages, result, observed_tokens, before, budget, reason, exit_fit=True,
                 after_exception=after_exception, window_cap=window_cap, request_cap=request_cap, log_skip=False)
+            if plan is None and drop_steps:
+                plan, persisted = self._plan_step_cut(messages, result, observed_tokens, before, budget, reason, request_cap)
             if plan is None:
                 return self._survival_fit(messages, result, observed_tokens, reason,
                                           after_exception=after_exception, summary_failure=summary_failure, fit_cause=fit_cause,
@@ -470,6 +527,9 @@ class SurvivalFitMixin:
                         retry = None
                 else:
                     retry = None
+            if plan is None and exit_fit and drop_steps:
+                reason, exit_fit = reason[len("exit_fit:"):], False
+                plan, persisted = self._plan_step_cut(messages, result, observed_tokens, before, budget, reason, request_cap)
         if plan is None:
             return result
         if refit_without_omission is not None and (restored := refit_without_omission(plan.fitted)) is not None:
@@ -486,6 +546,12 @@ class SurvivalFitMixin:
                               and self._is_verified_replay_scaffold_message(row)]
             _stamp_generated_model_only(fitted, generated_rows, copy_rows=True)
         return fitted
+
+    def _plan_step_cut(self, messages, result, observed_tokens, before: int, budget: int, reason: str, request_cap):
+        """#3448: headroom from inside one long turn: a first retry's cut (whole older turns, then the oldest finished
+        steps of the running turn), but nothing is shortened and a summary head stays. None if that is not enough."""
+        return self._plan_survival_fit(messages, result, observed_tokens, before, budget, reason, exit_fit=True,
+                                       request_cap=request_cap, log_skip=False, retry=(1, None))
 
     def _plan_survival_fit(self, messages, result, observed_tokens, before: int, budget: int, reason: str, *,
                            exit_fit: bool, after_exception: bool = False, window_cap: Optional[int] = None,
@@ -512,7 +578,7 @@ class SurvivalFitMixin:
                 self._survival_scaffold(result[prefix], store_ids)
                 or self._generated_context_carrier_remainder(result[prefix]) is not None):
             prefix += 1
-        keep_from = self._fresh_tail_start(result) if exit_fit else None
+        keep_from = self._fresh_tail_start(result) if exit_fit and not retry else None  # a step cut reaches into the tail
         cut = None
         if exit_fit or prefix > system:
             cut = self._survival_cut(result, prefix, budget, persisted, reason, store_ids, True,
@@ -1065,7 +1131,8 @@ class SurvivalFitMixin:
         else:
             lost_by_store.pop(store_key, None)
         key = str(self._conversation_id or self._session_id or "")
-        if shortened and warn_user and key not in self._survival_fit_warned:
+        if (shortened and warn_user and key not in self._survival_fit_warned
+                and getattr(self._config, "survival_fit_notice", "chat") != "log"):  # #3432: the log line above is enough
             self._survival_fit_warned.add(key)
             warning = _WARNING_SUMMARY_FAILED if summary_failed else _WARNING_FITTED
             self._survival_fit_pending_warning = (key, warning.format(n=count))  # R6-4: owned by its conversation

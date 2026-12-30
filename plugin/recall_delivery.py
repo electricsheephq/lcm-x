@@ -12,10 +12,12 @@ from copy import deepcopy
 from datetime import datetime, timezone
 import json
 import logging
+import re
 from typing import Any
 
 from .reasoning import resolve_occurrence_time
-from .retrieval_core import _hit_identity
+from .retrieval_core import _hit_identity, lead_with_incomplete
+from .search_query import recall_content_terms
 from .store import _EVENT_TIME_FLOOR, _EVENT_TIME_LATE_TOLERANCE_S, _normalize_observed_at
 
 # Optional time fields the response cap strips before it drops a hit. The
@@ -45,6 +47,81 @@ def _timestamp_in_window(timestamp: float | None, window: dict[str, float | None
         and (since is None or timestamp >= since)
         and (until is None or timestamp <= until)
     )
+
+
+_WORD_RE = re.compile(r"[^\W_]+")
+# The closing line every summary prompt asks for: it lists topics, never an answer.
+_TOPICS_LINE_RE = re.compile(r"\W*Expand for details about:", re.IGNORECASE)
+
+
+def question_words(query: str) -> frozenset[str]:
+    """The words of the question that recall searches for, without case."""
+    return frozenset(word.casefold() for term in recall_content_terms(query) for word in _WORD_RE.findall(term))
+
+
+def summary_part(text: str, words: frozenset[str], chars: int) -> str:
+    """The ``chars`` characters of a summary that hold the most different words of the question (#950).
+
+    Ties go to the earlier place, and the beginning stays unless another place
+    holds more. A word counts only where its whole line fits, because the answer
+    often stands at the end of that line; a line that never fits cannot ask that.
+    The closing line with the topics does not count: it names them, no answers.
+    """
+    if len(text) <= chars or not words:
+        return text[:chars]
+    found = []
+    line = 0
+    for part in text.split("\n"):
+        line_end = line + len(part)
+        folded = part.casefold()  # Most lines hold none of the words: one quick look each.
+        if any(word in folded for word in words) and not _TOPICS_LINE_RE.match(part):
+            for match in _WORD_RE.finditer(text, line, line_end):
+                if match.group().casefold() in words:
+                    needed = line_end if len(part) <= chars else match.end()
+                    found.append((match.start(), match.group().casefold(), line, needed, len(part) > chars))
+        line = line_end + 1
+
+    def held(first: int, start: int) -> tuple[int, int]:
+        seen, end = set(), start
+        for at in range(first, len(found)):
+            _, word, _, needed, _ = found[at]
+            if needed > start + chars:
+                break
+            if word not in seen:
+                seen.add(word)
+                end = needed
+        return len(seen), end
+
+    most, offset = held(0, 0)[0], 0
+    places = [(index, line if word_start - line < chars else word_start) for index, (word_start, _, line, _, _) in enumerate(found)]
+    # In a line that never fits, the words may stand on both sides of its first ``chars`` characters. These places come last,
+    # so they are taken only when they hold more than all others.
+    places += [(index, word_start) for index, (word_start, _, line, _, long) in enumerate(found) if long and word_start - line < chars]
+    for index, start in places:
+        count, end = held(index, start)
+        if count > most:
+            most, offset = count, start if start == found[index][2] else (start + end - chars) // 2
+    offset = min(offset, len(text) - chars)
+    return text[offset:offset + chars]
+
+
+def shown_snippet(
+    hit: dict[str, Any], snippet_chars: int, words: frozenset[str] = frozenset(), *, fill: bool = True,
+) -> str:
+    """Text shown for a hit: the word search's own piece appears filled up (#2224),
+    and a summary shows its part with the question's words (#950).
+
+    Fusion may have put another text of the row in its place; that text stays,
+    and ranking and reranking never see the filled one. ``answer_ready`` does not
+    come here: it opens its hits, and an offset it publishes belongs to the piece.
+    Without ``fill`` the word search's piece stays as it is.
+    """
+    if hit.get("_summary"):
+        return summary_part(hit["_summary"], words, snippet_chars)
+    snippet = (hit.get("snippet") or "")[:snippet_chars]
+    if fill and hit.get("_filled_snippet") and snippet == (hit.get("_fts_snippet") or "")[:snippet_chars]:
+        return hit["_filled_snippet"][:snippet_chars]
+    return snippet
 
 
 def deliver_recall(
@@ -101,8 +178,11 @@ def deliver_recall(
     read_snippet_windows: Callable[..., tuple[dict, str | None]] | None = None,
     extra_entries: int = 0,
     read_extra_entries: Callable[..., tuple[dict, str | None]] | None = None,
+    fill_snippets: bool = True,
     time_window: dict[str, float | None] | None = None,
     time_zone: str | None = None,
+    incomplete: str | None = None,
+    indexed: str | None = None,
     _fit_snippets: bool = True,
 ) -> str:
     """Deliver ranked entries without changing retrieval or host-read policy."""
@@ -283,6 +363,7 @@ def deliver_recall(
     event_time_chars: list[int] = []
     response_chars = 0
     response_cap_truncated = False
+    words = question_words(query) if detail == "snippets" else frozenset()
     unreferenced_omitted = 0
     for consumed, entry in enumerate(selected_entries, 1):
         hit = entry["hit"]
@@ -291,7 +372,8 @@ def deliver_recall(
             "kind": hit.get("kind"),
             "session_id": hit.get("session_id"),
             "timestamp": hit.get("timestamp") or 0,
-            "snippet": (hit.get("snippet") or "")[:snippet_chars],
+            "snippet": shown_snippet(hit, snippet_chars, words, fill=fill_snippets) if detail == "snippets" else (
+                hit.get("snippet") or "")[:snippet_chars],
             "score": round(float(entry["_final_score"]), 6),
             "expand_hint": hit.get("expand_hint"),
             "from_current_session": bool(hit.get("from_current_session")),
@@ -435,7 +517,10 @@ def deliver_recall(
     )
 
     degraded = bool(degraded_reasons)
-    response: dict[str, Any] = {
+    # First key, and in the envelope from the start: the size limit counts it
+    # and only ever drops hits, leads or query text.
+    response: dict[str, Any] = lead_with_incomplete({
+        **({"indexed": indexed} if indexed else {}),
         "query": query,
         "limit": limit,
         "scope_bias": scope_bias,
@@ -466,7 +551,7 @@ def deliver_recall(
             "embedding_queries": embedding_query_metrics,
         },
         "degraded": degraded,
-    }
+    }, incomplete)
     if time_window is not None:
         response["time_window"] = time_window
     if time_zone is not None:

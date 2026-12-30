@@ -47,6 +47,7 @@ class ResetStateMixin:
         self._pending_after_pass_prompt = None
         self._last_survival_fit = None  # #1162: status must not expose the previous binding's fit
         self._recovery_streak = None
+        self._passes_over_threshold = 0
         self._last_boundary_skip_time = 0
         self._compaction_telemetry_counter_rebaseline_pending = True
         self._compaction_telemetry_turn_reset_pending = False

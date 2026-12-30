@@ -25,6 +25,13 @@ _EMOJI_RE = re.compile(
     r"\U0001F300-\U0001FAFF"
     r"]"
 )
+_CYRILLIC_WORD_RE = re.compile(
+    r"["
+    r"\u02bc"  # the Ukrainian apostrophe
+    r"\u0300-\u036f"  # a stress mark, or a letter in two parts
+    r"\u0400-\u052f"
+    r"]+"
+)
 _QUOTED_PHRASE_RE = re.compile(r'"([^"]+)"')
 _BOOLEAN_OPERATORS = {"AND", "OR", "NOT", "NEAR"}
 _ASCII_CASE_FOLD = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
@@ -366,6 +373,24 @@ def recall_content_terms(query: str) -> list[str]:
 def build_recall_or_query(query: str) -> str:
     """Compose recall's content terms as one FTS5 OR expression."""
     return " OR ".join(recall_content_terms(query))
+
+
+def widen_cyrillic_terms(match: str) -> str:
+    """Let a sanitized OR query also find the other forms of its Cyrillic words.
+
+    The stem index cuts English endings only, so ``серверами`` missed ``сервер``. The beginning of each Cyrillic
+    word of five letters or more joins as a prefix: ``серверами OR сервер*``. Such a word then counts twice, so every
+    other word is asked twice too; otherwise a name like ``Олег`` or ``Kubernetes`` would drown among the longer
+    words beside it. A query with another operator than OR stays as it is, and so does a pasted text of more than 16
+    words: it has words enough, and twice as many take too long in a big store.
+    """
+    tokens = re.findall(r'"[^"]*"|[^\s"]+', match)
+    words = tokens[::2]
+    if len(words) > 16 or any(operator != "OR" for operator in tokens[1::2]):
+        return match
+    again = [word[:max(min(5, len(word) - 1), len(word) - 2 - len(word) // 6)] + "*"
+             if len(word) > 4 and _CYRILLIC_WORD_RE.fullmatch(word) else word for word in words]
+    return " OR ".join([match, *again]) if again != words else match
 
 
 def is_identifier_shaped_query(query: str) -> bool:
