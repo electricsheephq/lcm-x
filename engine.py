@@ -1398,8 +1398,8 @@ class LCMEngine(
         self._largest_fresh_tail = ("", 0, 0)  # #2854: (conversation id, tokens, tokens a turn)
         self._survival_pass_observed = False  # #1107: this compress() recorded the host's figure for its own list
         self._last_survival_fit: Optional[Dict[str, Any]] = None
-        self._survival_fit_pending_warning: Optional[tuple[str, str]] = None  # (conversation key, text)
-        self._survival_fit_warned: set = set()
+        self._survival_fit_pending_warning: Optional[tuple[str, str, set[int]]] = None
+        self._survival_fit_warned: dict[str, set[int]] = {}
         self.quiet_mode = True
         self.summary_model = self._config.summary_model
         self._summary_circuit_breaker = SummaryCircuitBreaker(
@@ -2316,7 +2316,7 @@ class LCMEngine(
         if store is not None:
             store.clear_context_windows()
         # R6-4: survival-fit warnings belong to the store they were raised on.
-        self._survival_fit_pending_warning, self._survival_fit_warned = None, set()
+        self._survival_fit_pending_warning, self._survival_fit_warned = None, {}
         self._survival_overhead_observation = None  # #1012 F4: an overhead peak never crosses profile homes
         self._day_zone = None  # #3280: the last reading of another profile's store
         self._largest_fresh_tail = ("", 0, 0)

@@ -45,6 +45,7 @@ from .embedding_provider import (
     resolve_provider,
 )
 from .diagnostics import (
+    compaction_stalled,
     DAMAGED_STORE,
     damaged_store_answer,
     fresh_sqlite_check,
@@ -7487,7 +7488,7 @@ def lcm_doctor(args: Dict[str, Any], **kwargs) -> str:
     # 8. Compaction progress: no stored leaf (#1162) or only hidden leaves (#3081).
     streak = engine._zero_leaf_streak_status() if hasattr(engine, "_zero_leaf_streak_status") else None
     hidden = engine._hidden_only_streak_status() if hasattr(engine, "_hidden_only_streak_status") else {}
-    zero_leaf_warning = bool(streak and streak.get("passes", 0) >= 3)
+    zero_leaf_warning = compaction_stalled(streak)
     hidden_warning = hidden.get("hidden_only_streak", 0) >= 3
     detail = streak or {"passes": 0}
     if hidden_warning:

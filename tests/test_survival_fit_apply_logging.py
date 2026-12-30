@@ -50,7 +50,7 @@ def test_apply_logging_measurement_and_cursor_order(
     engine._survival_record = fit.SurvivalFitMixin._survival_record.__get__(engine)
     engine._survival_fit_budget = lambda _m, _o, _w=None, cap=None: 1000 if cap is None else cap
     engine._conversation_id = ""
-    engine._survival_fit_warned = set()
+    engine._survival_fit_warned.clear()
     engine._store_complete_node_covered = lambda ids: set(ids)
     monkeypatch.setattr(engine._store, "update_metadata_json", Mock())
     if counter_failure:
