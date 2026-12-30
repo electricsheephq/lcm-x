@@ -6446,3 +6446,54 @@ def test_jsonl_import_backs_up_existing_target_before_writes(tmp_path: Path):
         ("existing-session", "preexisting committed WAL row")
     ]
     backup_conn.close()
+
+
+def test_jsonl_import_converts_millisecond_numeric_timestamps(tmp_path: Path):
+    importer = load_importer_module()
+    session_file = tmp_path / "session-ms.jsonl"
+    target_db = tmp_path / "target-ms.db"
+    ms_ts = 1776686410000
+    write_jsonl_session(
+        session_file,
+        [
+            jsonl_header("session-ms"),
+            {
+                "type": "message",
+                "id": "m-row",
+                "timestamp": ms_ts,
+                "message": {"role": "user", "content": "row millisecond ts"},
+            },
+            {
+                "type": "message",
+                "id": "m-nested",
+                "message": {"role": "assistant", "content": "nested millisecond ts", "timestamp": ms_ts},
+            },
+        ],
+    )
+
+    result = importer.import_jsonl_sessions(
+        files=[session_file], target_db=target_db, import_id="ms-import", apply=True
+    )
+
+    assert result.imported == 2
+    conn = sqlite3.connect(target_db)
+    try:
+        rows = conn.execute(
+            "SELECT content, timestamp FROM messages ORDER BY store_id"
+        ).fetchall()
+    finally:
+        conn.close()
+    assert rows == [
+        ("row millisecond ts", 1776686410.0),
+        ("nested millisecond ts", 1776686410.0),
+    ]
+    assert importer._parse_timestamp(-ms_ts, 42.0) == -1776686410.0
+    assert importer._parse_timestamp(-100_000_000_000, 42.0) == -100_000_000.0
+    assert importer._parse_timestamp(-253_402_300_799_000, 42.0) == 42.0
+    assert importer._parse_timestamp(1776686410.5, 42.0) == 1776686410.5
+    assert importer._parse_timestamp(True, 42.0) == 42.0
+    assert importer._parse_timestamp(float("nan"), 42.0) == 42.0
+    assert importer._parse_timestamp(float("inf"), 42.0) == 42.0
+    assert importer._parse_timestamp(float("-inf"), 42.0) == 42.0
+    assert importer._parse_timestamp(10**400, 42.0) == 42.0
+    assert importer._parse_timestamp(1776686410000000, 42.0) == 42.0
