@@ -155,7 +155,8 @@ class HostUidShadowMixin:
             return current[1]
         return host_uid_recognition_enabled() and self._uid_recognition_allowed()
 
-    def _host_uid_lineage_key(self, session_id=None, *, require_complete=False, hermes_home=None, store=None) -> tuple:
+    def _host_uid_lineage_key(self, session_id=None, *, require_complete=False, hermes_home=None, store=None,
+                              timeout=None) -> tuple:
         """R3-4: ``("<home_tag>:<root>", None)``, the root by Hermes' own walk (``_session_turn_lease_key_on_conn``:
         up while the parent ended by compression and the row is no fork child), else ``(None, "read_error" |
         "unresolved")`` (no state.db, missing row, cycle, over 256 hops). ``home_tag`` (#836) = 16 hex of the
@@ -173,6 +174,7 @@ class HostUidShadowMixin:
             if key in cache:
                 return cache[key]
             found = (self._host_uid_read_lineage(path, session_id, require_complete=True) if require_complete
+                     else self._host_uid_read_lineage(path, session_id, timeout=timeout) if timeout is not None
                      else self._host_uid_read_lineage(path, session_id))
             if found[0] is not None:  # a resolve error is a read error below, never an exception into ingest
                 tag = hashlib.sha256(str(path.resolve()).encode()).hexdigest()[:16]
@@ -201,7 +203,7 @@ class HostUidShadowMixin:
                 cache.pop(next(iter(cache)))
         return found
 
-    def _host_uid_read_lineage(self, path: Path, session_id: str, *, require_complete=False) -> tuple:
+    def _host_uid_read_lineage(self, path: Path, session_id: str, *, require_complete=False, timeout=1.0) -> tuple:
         """One uncached read of the lineage root. Only FileNotFoundError means a missing state.db (unresolved,
         never an error); PermissionError and every other OSError propagate as a read error, never cached."""
         try:
@@ -209,7 +211,7 @@ class HostUidShadowMixin:
         except FileNotFoundError:
             return _NO_STATE_DB
         root = None
-        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1.0)
+        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=timeout)
         conn.row_factory = sqlite3.Row
         try:
             def read(sid: str) -> Optional[dict]:

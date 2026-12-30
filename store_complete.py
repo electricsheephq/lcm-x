@@ -152,6 +152,14 @@ class StoreCompleteMixin:
     _stuck_window_reset_enabled = True  # #3211: engine-only switch
     _retained_escape_enabled = True  # #1162: engine-only kill switch, never a config key
 
+    def _withdrawn_cut_ids(self, ids):
+        """Withdrawn additions stay searchable. They are explicit exclusions, never leaf sources."""
+        if not ids:
+            return set()
+        return {r[0] for r in self._store.connection.execute(
+            "SELECT value FROM json_each(?) AS j WHERE EXISTS "
+            "(SELECT 1 FROM metadata WHERE key='cut_withdrawn:' || j.value)", (json.dumps(list(ids)),))}
+
     def _store_complete_frontier(self) -> int:
         """The publication frontier (the lifecycle row), never below the in-process marker. A frontier
         moved by `/lcm rotate apply` (the backup-first operator command) is honoured by design."""
@@ -634,7 +642,7 @@ class StoreCompleteMixin:
         blocked = set(_match_occurrences(candidates, self._stored_row_forms, occurrences)) if occurrences else set()
         copies = {sid for sid, matches in twins.items() if not truncated and sid not in blocked and any(t in twin_covered for t in matches)}
         result = self._last_hidden_backlog = HiddenBacklog(
-            len(set(loose) - self._store_complete_node_covered(loose) - copies), truncated)
+            len(set(loose) - self._store_complete_node_covered(loose) - self._withdrawn_cut_ids(loose) - copies), truncated)
         if result:
             self._compress_run.store_ids_by_message_id = full_map
         elif truncated:
@@ -698,6 +706,7 @@ class StoreCompleteMixin:
                  taken | passive | (set() if escape_retained else set(full_map.values()))]
         ignored = {int(row["store_id"]) for row in loose if self._matches_ignore_message_patterns(row, stored_row=True)}
         covered = self._store_complete_node_covered([int(row["store_id"]) for row in loose if int(row["store_id"]) not in ignored])
+        covered |= self._withdrawn_cut_ids([int(row["store_id"]) for row in loose])
         candidates = [row for row in loose if int(row["store_id"]) not in ignored | covered]
         placeholder_twins = self._store_complete_placeholder_twins(self._store.connection, rows)
         not_shown = placeholder_twins.keys() | getattr(full_map, "held", {}).keys()

@@ -3762,6 +3762,7 @@ class CompactionMixin:
         stored = self._store.get_session_messages_after(self._session_id, begin, limit=len(replay) + _MAX_TAKEN_BACK_ROWS)
         spare = {store_id for _node, _tokens, store_id in self._dag.get_leaf_sources_through(self._session_id, frontier)}
         spare.update(store_id for row in stored if (store_id := int(row["store_id"])) > frontier)
+        spare.update(self._withdrawn_cut_ids([int(row["store_id"]) for row in stored]))
         rows, _passed = self._match_replay_with_gaps(replay, stored, spare, self._host_uid_joined_parts(replay), carrier=carrier)
         return [int(row["store_id"]) for row in rows]
 
@@ -3830,6 +3831,8 @@ class CompactionMixin:
             begin = self._shown_coverage_end(working[:start + carrier])  # #3802: the run begins behind it
             stored = [row for row in self._store.get_session_messages_after(
                 self._session_id, begin, limit=len(replay) + _MAX_TAKEN_BACK_ROWS) if int(row["store_id"]) <= frontier]
+            withdrawn = self._withdrawn_cut_ids({int(row["store_id"]) for row in stored} - lineage)
+            stored = [row for row in stored if int(row["store_id"]) not in withdrawn]
             if stored and int(stored[-1]["store_id"]) == frontier:
                 rows, merged_ids = self._match_replay_with_gaps(replay, stored, lineage, parts, carrier=carrier)
                 if by_id := by_id and not rows:
