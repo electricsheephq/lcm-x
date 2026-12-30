@@ -97,3 +97,11 @@ def test_both_commands_match_the_doctor_tool(engine, passes):
                 assert f"{passes} passes" in text and "/new" in text
         if passes >= 3:
             assert reason in full and reason not in chat
+
+
+@pytest.mark.parametrize("reason, early", [("hidden_only", True), ("no_progress", False)])
+def test_a_hold_that_ends_with_the_turn_says_so(reason, early):
+    from hermes_lcm.diagnostics import compaction_progress_lines
+
+    line, = compaction_progress_lines(None, {"reason": reason, "until": 0})
+    assert ("until the turn ends, at the latest 00:00:00 UTC" in line) == early and line.endswith("00:00:00 UTC")

@@ -29,12 +29,14 @@ def compaction_stalled(streak: dict | None) -> bool:
 def compaction_progress_lines(streak: dict | None, hold: dict | None):
     if compaction_stalled(streak):
         yield (f"compaction_progress: warn — compaction stalled for {streak['passes']} passes without a summary. "
-               "If this continues, start a fresh chat with /new.")
+               "A busy or limited summary model passes by itself. If it stays, start a fresh chat with /new.")
         # The reason can contain store IDs or error text. Only the full commands show this line.
         yield f"zero_leaf_streak last reason: {streak.get('last_reason') or 'unknown'}"
     if hold:
         until = time.strftime("%H:%M:%S UTC", time.gmtime(hold["until"]))
-        yield f"no_progress_hold: {hold['reason']} until {until}"
+        # These three end with the turn; the clock is only their upper bound.
+        early = hold["reason"] in ("host_rejected_progress", "objective_only", "hidden_only")
+        yield f"no_progress_hold: {hold['reason']} until {'the turn ends, at the latest ' if early else ''}{until}"
 
 
 def hidden_rows_left_estimate(rows: int | None) -> str:
