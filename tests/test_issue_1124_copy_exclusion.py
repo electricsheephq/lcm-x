@@ -805,7 +805,7 @@ def test_r3_forced_copy_page_drains_real_rows(engine, monkeypatch, calls):
 
 def test_r5_ordinary_leaf_skips_unusable_lookup(tmp_path, monkeypatch):
     instance = _engine(
-        tmp_path, dynamic_leaf_chunk_enabled=True, dynamic_leaf_chunk_max=400
+        tmp_path, dynamic_leaf_chunk_max=400
     )
     lookups, hidden = [], []
     cls = type(instance)

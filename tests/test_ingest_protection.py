@@ -3738,7 +3738,6 @@ def test_dynamic_quarantined_assistant_pressure_continues_after_first_leaf_pass(
         database_path=str(tmp_path / "lcm.db"),
         fresh_tail_count=1,
         leaf_chunk_tokens=100,
-        dynamic_leaf_chunk_enabled=True,
         dynamic_leaf_chunk_max=100,
         context_threshold=0.10,
         large_output_externalization_path=str(tmp_path / "externalized"),

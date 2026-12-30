@@ -6862,16 +6862,9 @@ def _lcm_status_config(engine) -> dict[str, Any]:
         "leaf_target_max_tokens": getattr(
             engine._config, "leaf_target_max_tokens", LCMConfig.leaf_target_max_tokens
         ),
-        "stub_first_exit_target_ratio": getattr(
-            engine._config, "stub_first_exit_target_ratio", LCMConfig.stub_first_exit_target_ratio
-        ),
-        "dynamic_leaf_chunk_enabled": engine._config.dynamic_leaf_chunk_enabled,
         "dynamic_leaf_chunk_max": engine._config.dynamic_leaf_chunk_max,
         "cache_friendly_condensation_enabled": engine._config.cache_friendly_condensation_enabled,
         "cache_friendly_min_debt_groups": engine._config.cache_friendly_min_debt_groups,
-        "deferred_maintenance_enabled": engine._config.deferred_maintenance_enabled,
-        "deferred_maintenance_max_passes": engine._config.deferred_maintenance_max_passes,
-        "critical_budget_pressure_ratio": engine._config.critical_budget_pressure_ratio,
         "threshold_full_sweep_enabled": engine._config.threshold_full_sweep_enabled,
         "depth_target_ratio": engine._config.depth_target_ratio,
         "summary_prefix_target_tokens": engine._config.summary_prefix_target_tokens,

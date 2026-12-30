@@ -36,7 +36,6 @@ def build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Build]:
             large_output_externalization_enabled=False,
             large_output_active_replay_stubbing_enabled=False,
             temporal_rollups_enabled=False, embeddings_enabled=False,
-            deferred_maintenance_enabled=False,
         )
         engines.append(engine)
         if restart:

@@ -235,17 +235,6 @@ def test_node_lineage_uses_created_at_order(tmp_path, sources, valid):
             inspector.inspect_store(path, session_id="S", conversation_id="conv")
 
 
-def test_dynamic_leaf_admission_is_unassessed(tmp_path):
-    messages = _messages(3)
-    path = _copy(tmp_path, messages)
-    inputs = _inputs(path, messages, leaf_chunk_tokens=1)
-    inputs["effective_config"]["lcm_config"]["dynamic_leaf_chunk_enabled"] = True
-    inputs["view_snapshot"]["effective_config"] = copy.deepcopy(inputs["effective_config"])
-    result = inspector.inspect_store(path, session_id="S", conversation_id="conv", **inputs)
-    assert result.get("evidence_code") == "leaf_admission_unassessed"
-    assert result["prefix_over_leaf_budget"] is None and "selection_failed" not in result
-
-
 def test_carry_foreign_conversation_is_unverified(tmp_path):
     path = _copy(tmp_path, _messages(3))
     with sqlite3.connect(path) as connection:

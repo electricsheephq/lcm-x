@@ -1434,29 +1434,6 @@ def _finish_register_plugin(
             ctx.register_hook("pre_api_request", _on_live_delegate_child_list)
         except Exception as exc:
             logger.debug("LCM could not register the pre_api_request live delegated-child hook: %s", exc)
-        if active and config.turn_start_defer_ceiling:
-            # Hermes reports the normalized finish reason only through this hook; its usage never carries one.
-            def _on_post_api_request(*, session_id="", turn_id="", finish_reason=None, **_kwargs):
-                if active and session_id and turn_id:
-                    ok, scope_home = _hook_profile_scope()
-                    if not ok:
-                        return
-                    use_active_lcm_engine(
-                        lambda active_engine: active_engine._note_turn_start_defer_response(
-                            finish_reason, turn_id=turn_id,
-                        ),
-                        session_id=session_id,
-                        timeout=0,
-                        registry=manager_registry,
-                        hermes_home=scope_home,
-                        unloaded_hermes_home=_unloaded_hook_home(),
-                        scope_fn=_hook_profile_scope,
-                    )
-
-            try:
-                ctx.register_hook("post_api_request", _on_post_api_request)
-            except Exception as exc:
-                logger.debug("LCM could not register the post_api_request turn-phase hook: %s", exc)
     except Exception as exc:
         logger.debug("LCM could not register post_llm_call hook: %s", exc)
 

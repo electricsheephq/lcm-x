@@ -143,9 +143,9 @@ def hosts(tmp_path, monkeypatch, record_property):
         with engine_context(
             tmp_path, window=128_000, session_id=SID, conversation_id=SID,
             context_threshold=0.01, fresh_tail_count=FRESH_ROWS, fresh_tail_max_tokens=0,
-            leaf_chunk_tokens=4_000, dynamic_leaf_chunk_enabled=False,
+            leaf_chunk_tokens=4_000,
             threshold_full_sweep_enabled=False, incremental_max_depth=0, l3_truncate_tokens=1,
-            fresh_tail_pressure_yield_enabled=False, deferred_maintenance_enabled=False,
+            fresh_tail_pressure_yield_enabled=False,
             embeddings_enabled=False, temporal_rollups_enabled=False, empty_lifecycle_gc_enabled=False,
             large_output_active_replay_stubbing_enabled=False,
         ) as engine:

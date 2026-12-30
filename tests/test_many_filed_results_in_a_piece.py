@@ -228,15 +228,14 @@ def test_a_route_that_refuses_large_inputs_gets_smaller_ones_until_one_fits(chat
 
 
 @pytest.mark.parametrize("settings", [
-    {"summary_input_stamps": True, "summary_prompt_version": 5}, {"dynamic_leaf_chunk_enabled": True, "dynamic_leaf_chunk_max": 48_000},
+    {"summary_input_stamps": True, "summary_prompt_version": 5},
     {"threshold_full_sweep_enabled": False},
-], ids=["time stamps", "larger chunks", "no full sweep"])
+], ids=["time stamps", "no full sweep"])
 def test_other_ways_to_size_a_chunk(chat, settings):
     seen = chat(_row(100), **settings)
     _good(seen)
-    assert seen.background == (3 if "dynamic_leaf_chunk_max" in settings else 6)
-    assert max(REAL(prompt) for prompt in seen.prompts if "[preview: RESULT" in prompt) < (
-        46_000 if "dynamic_leaf_chunk_max" in settings else 27_500)  # 46,877, 25,968 and 27,114 when most of them stayed unread
+    assert seen.background == 6
+    assert max(REAL(prompt) for prompt in seen.prompts if "[preview: RESULT" in prompt) < 27_500
     assert min(map(len, seen.excerpts)) > 900
 
 

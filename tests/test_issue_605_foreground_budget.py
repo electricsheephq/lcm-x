@@ -604,7 +604,7 @@ def test_e_a_121s_finalize_step_shows_in_the_stop_line_and_the_next_reserve_is_2
     monkeypatch.setattr(clock, "_real", lambda: next(ticks))
     engine = _engine(tmp_path)
     _provider(monkeypatch, clock, default=10.0)
-    _advance_on(monkeypatch, engine, "_refresh_raw_backlog_debt", clock, 121.0)
+    _advance_on(monkeypatch, engine, "_finish_with_leaf", clock, 121.0)
     try:
         assert engine._foreground_estimates.finalize_reserve() == 5.0
         _compress(engine, _view(), caplog)

@@ -5,7 +5,6 @@ fresh_tail_count: 16
 leaf_chunk_tokens: 24000
 condensation_fanin: 4
 incremental_max_depth: 1
-dynamic_leaf_chunk_enabled: false
 target_after_compaction: null
 min_turns_between_compactions: 0
 policy_version: "2"

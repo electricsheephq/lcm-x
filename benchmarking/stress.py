@@ -173,7 +173,6 @@ class StressRun:
             context_threshold=overrides.pop("context_threshold", 0.50),
             incremental_max_depth=overrides.pop("incremental_max_depth", 3),
             condensation_fanin=overrides.pop("condensation_fanin", 3),
-            dynamic_leaf_chunk_enabled=overrides.pop("dynamic_leaf_chunk_enabled", True),
             dynamic_leaf_chunk_max=overrides.pop("dynamic_leaf_chunk_max", 600),
             max_assembly_tokens=overrides.pop("max_assembly_tokens", 0),
             reserve_tokens_floor=overrides.pop("reserve_tokens_floor", 0),
@@ -777,7 +776,7 @@ def _case_query_fuzz_no_crash(run: StressRun) -> None:
 
 def _case_concurrent_read_write_smoke(run: StressRun) -> None:
     case = "concurrent_read_write_smoke"
-    engine = run.make_engine(case, fresh_tail_count=6, leaf_chunk_tokens=120, dynamic_leaf_chunk_enabled=True)
+    engine = run.make_engine(case, fresh_tail_count=6, leaf_chunk_tokens=120)
     messages: list[dict[str, Any]] = [{"role": "system", "content": "concurrency system"}]
     lock = threading.Lock()
     thread_errors: list[dict[str, Any]] = []
@@ -846,11 +845,7 @@ def _case_lifecycle_soak_and_profile_rebinds(run: StressRun) -> None:
         context_threshold=0.50,
         incremental_max_depth=3,
         condensation_fanin=2,
-        dynamic_leaf_chunk_enabled=True,
         dynamic_leaf_chunk_max=300,
-        deferred_maintenance_enabled=True,
-        deferred_maintenance_max_passes=3,
-        critical_budget_pressure_ratio=0.70,
         large_output_externalization_enabled=True,
         large_output_externalization_threshold_chars=400,
         large_output_transcript_gc_enabled=True,
@@ -1123,7 +1118,6 @@ def _profile_rebind_probe(run: StressRun, case: str) -> dict[str, Any]:
         fresh_tail_count=3,
         leaf_chunk_tokens=40,
         context_threshold=0.50,
-        dynamic_leaf_chunk_enabled=False,
         large_output_externalization_enabled=True,
         large_output_externalization_threshold_chars=300,
         large_output_transcript_gc_enabled=True,

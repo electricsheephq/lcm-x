@@ -166,14 +166,12 @@ context_length: 2000
 context_threshold: 0.8
 fresh_tail_count: 12
 leaf_chunk_tokens: 250
-dynamic_leaf_chunk_enabled: false
 target_after_compaction: 0.55
 """.strip())
 
     assert load_policy(json_path).name == "json_policy"
     yaml_policy = load_policy(yaml_path)
     assert yaml_policy.name == "yaml_policy"
-    assert yaml_policy.dynamic_leaf_chunk_enabled is False
     assert yaml_policy.target_after_compaction == 0.55
 
 

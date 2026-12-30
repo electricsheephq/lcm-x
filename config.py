@@ -11,7 +11,6 @@ import shlex
 from collections import ChainMap
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
 from types import MappingProxyType
@@ -1116,21 +1115,6 @@ def survival_reserve_fraction(config: Any) -> float:
     return min(0.9, max(0.0, float(getattr(config, "survival_reserve", 0.15) or 0.0)))
 
 
-def _parse_turn_start_defer_ceiling(raw: Any, config: "LCMConfig", source: str, warnings: list[str]) -> float:
-    try:
-        value = None if isinstance(raw, bool) else float(raw)
-    except (TypeError, ValueError, OverflowError):
-        value = None
-    if value is not None and (value == 0 or (
-        0 < value < 1
-        and Decimal(str(value)) < 1 - Decimal(str(survival_reserve_fraction(config)))
-    )):
-        return value
-    warnings.append(f"invalid {source}={raw!r} ignored; using 0 (expected 0 or a finite ratio "
-                    "greater than 0 and below 1 - survival reserve)")
-    return 0.0
-
-
 # Accepted spellings, in configuration-reference and diagnostic display order.
 EMBEDDING_PROVIDER_SPELLINGS: dict[str, tuple[str, ...]] = {
     "voyage": ("voyage", "voyageai"),
@@ -1229,7 +1213,6 @@ _ENV_CHOICES = {
 
 # Deprecation/removal versions shared by the loader and generated reference.
 ENV_FIELD_DEPRECATIONS: dict[str, tuple[str, str]] = {
-    "deferred_maintenance_enabled": ("v0.30.0", "v0.36.0"),
 }
 
 
@@ -1274,13 +1257,13 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("context_threshold", "LCM_CONTEXT_THRESHOLD", float),
     _EnvFieldSpec("incremental_max_depth", "LCM_INCREMENTAL_MAX_DEPTH", int),
     _EnvFieldSpec("condensation_fanin", "LCM_CONDENSATION_FANIN", int),
-    _EnvFieldSpec("dynamic_leaf_chunk_enabled", "LCM_DYNAMIC_LEAF_CHUNK_ENABLED", bool),
+    _EnvFieldSpec("dynamic_leaf_chunk_enabled", "LCM_DYNAMIC_LEAF_CHUNK_ENABLED", bool, removed="v0.36.0"),
     _EnvFieldSpec("dynamic_leaf_chunk_max", "LCM_DYNAMIC_LEAF_CHUNK_MAX", int),
     _EnvFieldSpec("cache_friendly_condensation_enabled", "LCM_CACHE_FRIENDLY_CONDENSATION_ENABLED", bool),
     _EnvFieldSpec("cache_friendly_min_debt_groups", "LCM_CACHE_FRIENDLY_MIN_DEBT_GROUPS", int),
-    _EnvFieldSpec("deferred_maintenance_enabled", "LCM_DEFERRED_MAINTENANCE_ENABLED", bool),
-    _EnvFieldSpec("deferred_maintenance_max_passes", "LCM_DEFERRED_MAINTENANCE_MAX_PASSES", int),
-    _EnvFieldSpec("critical_budget_pressure_ratio", "LCM_CRITICAL_BUDGET_PRESSURE_RATIO", float),
+    _EnvFieldSpec("deferred_maintenance_enabled", "LCM_DEFERRED_MAINTENANCE_ENABLED", bool, removed="v0.36.0"),
+    _EnvFieldSpec("deferred_maintenance_max_passes", "LCM_DEFERRED_MAINTENANCE_MAX_PASSES", int, removed="v0.36.0"),
+    _EnvFieldSpec("critical_budget_pressure_ratio", "LCM_CRITICAL_BUDGET_PRESSURE_RATIO", float, removed="v0.36.0"),
     _EnvFieldSpec("threshold_full_sweep_enabled", "LCM_THRESHOLD_FULL_SWEEP_ENABLED", bool),
     _EnvFieldSpec("summary_prefix_target_tokens", "LCM_SUMMARY_PREFIX_TARGET_TOKENS", int),
     _EnvFieldSpec("foreground_soft_seconds", "LCM_FOREGROUND_SOFT_SECONDS", float),
@@ -1336,7 +1319,7 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
         int,
     ),
     _EnvFieldSpec("large_output_transcript_gc_enabled", "LCM_LARGE_OUTPUT_TRANSCRIPT_GC_ENABLED", bool),
-    _EnvFieldSpec("stub_first_exit_target_ratio", "LCM_STUB_FIRST_EXIT_TARGET_RATIO", float),
+    _EnvFieldSpec("stub_first_exit_target_ratio", "LCM_STUB_FIRST_EXIT_TARGET_RATIO", float, removed="v0.36.0"),
     _EnvFieldSpec("depth_target_ratio", "LCM_DEPTH_TARGET_RATIO", float),
     _EnvFieldSpec("summary_prefix_target_ratio", "LCM_SUMMARY_PREFIX_TARGET_RATIO", float),
     _EnvFieldSpec("summary_model", "LCM_SUMMARY_MODEL", str),
@@ -1344,7 +1327,7 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("survival_fit", "LCM_SURVIVAL_FIT", bool),
     _EnvFieldSpec("survival_fit_notice", "LCM_SURVIVAL_FIT_NOTICE", str),
     _EnvFieldSpec("survival_reserve", "LCM_SURVIVAL_RESERVE", float),
-    _EnvFieldSpec("turn_start_defer_ceiling", "LCM_TURN_START_DEFER_CEILING", float),
+    _EnvFieldSpec("turn_start_defer_ceiling", "LCM_TURN_START_DEFER_CEILING", float, removed="v0.36.0"),
     _EnvFieldSpec("summary_circuit_breaker_failure_threshold", "LCM_SUMMARY_CIRCUIT_BREAKER_FAILURE_THRESHOLD", int),
     _EnvFieldSpec("summary_circuit_breaker_cooldown_seconds", "LCM_SUMMARY_CIRCUIT_BREAKER_COOLDOWN_SECONDS", int),
     _EnvFieldSpec("summary_circuit_breaker_rejection_threshold", "LCM_SUMMARY_CIRCUIT_BREAKER_REJECTION_THRESHOLD", int),
@@ -1466,11 +1449,9 @@ _SOURCE_TRACKED_ENV_FIELDS = frozenset({
     "summary_spend_backoff_seconds",
     "summary_timeout_ms",
     "summary_prompt_version",
-    "stub_first_exit_target_ratio",
     "embedding_request_fill",
     "depth_target_ratio",
     "summary_prefix_target_ratio",
-    "turn_start_defer_ceiling",
 })
 
 # Fields exposed as runtime preset overrides (consumed by presets.py).
@@ -1525,22 +1506,19 @@ class LCMConfig:
     incremental_max_depth: int = 3
     # How many same-depth summaries trigger condensation
     condensation_fanin: int = 4
-    # When enabled, leaf compaction may use a larger working chunk size based on backlog pressure
+    # Removed in v0.36.0; read and ignored.
     dynamic_leaf_chunk_enabled: bool = False
-    # Upper bound for the working dynamic leaf chunk threshold
+    # Upper bound for a single leaf outside the threshold sweep.
     dynamic_leaf_chunk_max: int = 40_000
     # Removed in v0.30.0; parsed and ignored (#1246)
     cache_friendly_condensation_enabled: bool = False
     # Removed in v0.30.0; parsed and ignored (#1246)
     cache_friendly_min_debt_groups: int = 2
-    # When enabled, turns can persist raw-backlog maintenance debt and use
-    # later bounded catch-up passes to reduce it.
+    # Removed in v0.36.0; read and ignored.
     deferred_maintenance_enabled: bool = False
-    # Maximum extra leaf passes a debt-triggered later turn may spend on
-    # catch-up work.
+    # Removed in v0.36.0; read and ignored.
     deferred_maintenance_max_passes: int = 4
-    # Disabled at 0.0. When set, only bypass deferred maintenance polite
-    # gates once prompt pressure reaches this fraction of the context window.
+    # Removed in v0.36.0; read and ignored.
     critical_budget_pressure_ratio: float = 0.0
     # Run one bounded synchronous sweep after threshold pressure is reached.
     threshold_full_sweep_enabled: bool = True
@@ -1899,8 +1877,7 @@ class LCMConfig:
     # #787: the background preparation's own spend guard: at most this many summariser calls per window.
     background_leaf_prep_max_calls: int = 12
     background_leaf_prep_window_s: float = 600.0
-    # #671 stub-first exit: a share of the threshold that lowers the exit's target to
-    # min(threshold - leaf chunk, 0.95 x threshold, int(ratio x threshold)); 0 = the built-in target.
+    # Removed in v0.36.0; read and ignored.
     stub_first_exit_target_ratio: float = 0.0
     # Shares of the model window. Zero disables the depth target or leaves the prefix ratio unset.
     depth_target_ratio: float = 0.60
@@ -1913,8 +1890,7 @@ class LCMConfig:
     embeddings_enabled_explicit: bool = True
     _embeddings_enabled_supplied: bool | None = field(default=None, repr=False)
 
-    # Below this share of the model window, wait until turn start to compact. Zero disables deferral.
-    # Appended last so positional LCMConfig(...) construction keeps every earlier field's position.
+    # Removed in v0.36.0; read and ignored.
     turn_start_defer_ceiling: float = 0.0
     embedding_auto_catchup_enabled: bool = True
     event_time_dates: bool = True
@@ -1976,9 +1952,6 @@ class LCMConfig:
         self.summary_time_zone = self._checked_summary_zone(self.summary_time_zone, self.config_source_warnings)
         self.summary_sender_platforms = self._checked_summary_sender_platforms(
             self.summary_sender_platforms, self.config_source_warnings,
-        )
-        self.turn_start_defer_ceiling = _parse_turn_start_defer_ceiling(
-            self.turn_start_defer_ceiling, self, "turn_start_defer_ceiling", self.config_source_warnings,
         )
         # A copy keeps its consent marker; a copy reset to None is an omitted setting again.
         if self._embeddings_enabled_supplied is None or self.embeddings_enabled is None:
@@ -2268,15 +2241,6 @@ class LCMConfig:
             warning = f"unsupported env LCM_SUMMARY_PROMPT_VERSION={c.summary_prompt_version!r} ignored; using 1"
             c.summary_prompt_version, source = 1, "default"
         _record("summary_prompt_version", source, warning)
-        # #671 stub-first exit target; an out-of-range value falls back to the built-in target with a warning.
-        c.stub_first_exit_target_ratio, source, warning = _parse_float_env_with_source(
-            "LCM_STUB_FIRST_EXIT_TARGET_RATIO", c.stub_first_exit_target_ratio
-        )
-        if not 0 <= c.stub_first_exit_target_ratio <= 1:
-            warning = (f"invalid env LCM_STUB_FIRST_EXIT_TARGET_RATIO={c.stub_first_exit_target_ratio!r} ignored "
-                       "(must be >= 0 and <= 1)")
-            c.stub_first_exit_target_ratio, source = LCMConfig.stub_first_exit_target_ratio, "default"
-        _record("stub_first_exit_target_ratio", source, warning)
         fill_key = "LCM_EMBEDDING_REQUEST_FILL"
         c.embedding_request_fill, source, warning = _parse_float_env_with_source(
             fill_key, c.embedding_request_fill
@@ -2351,16 +2315,6 @@ class LCMConfig:
                 "LCM_SUMMARY_CITATION_DATES has no effect unless LCM_SUMMARY_COVERAGE_LINE=true, "
                 "LCM_SUMMARY_INPUT_STAMPS=true and LCM_SUMMARY_PROMPT_VERSION is 4 or 5"
             )
-
-        # Validate after the scalar loop so the configured survival reserve is available.
-        defer_key = "LCM_TURN_START_DEFER_CEILING"
-        if defer_key in env:
-            warning_count = len(config_source_warnings)
-            c.turn_start_defer_ceiling = _parse_turn_start_defer_ceiling(
-                env[defer_key], c, f"env {defer_key}", config_source_warnings,
-            )
-            source = f"env:{defer_key}" if len(config_source_warnings) == warning_count else "default"
-            _record("turn_start_defer_ceiling", source)
 
         c.survival_fit_notice = c.survival_fit_notice.strip().lower()
         if c.survival_fit_notice not in ("chat", "log"):

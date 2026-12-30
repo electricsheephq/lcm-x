@@ -128,7 +128,6 @@ def _opened(
             temporal_rollups_enabled=False,
             fresh_tail_count=6,
             leaf_chunk_tokens=1,
-            dynamic_leaf_chunk_enabled=False,
             threshold_full_sweep_enabled=False,
             survival_fit=False,
         ),

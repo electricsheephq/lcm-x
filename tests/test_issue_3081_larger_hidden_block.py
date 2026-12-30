@@ -34,7 +34,7 @@ def make_engine(tmp_path, monkeypatch):
     config = LCMConfig(
         database_path=str(tmp_path / "lcm.db"), context_threshold=0.001,
         fresh_tail_count=8, fresh_tail_max_tokens=0, leaf_chunk_tokens=N,
-        dynamic_leaf_chunk_enabled=False, threshold_full_sweep_enabled=False,
+        threshold_full_sweep_enabled=False,
         incremental_max_depth=0, l3_truncate_tokens=50, survival_fit=False,
         fresh_tail_pressure_yield_enabled=False, embeddings_enabled=False,
         temporal_rollups_enabled=False, empty_lifecycle_gc_enabled=False,
