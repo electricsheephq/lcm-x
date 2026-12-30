@@ -993,3 +993,121 @@ def test_a_page_of_long_messages_ends_early_but_always_moves_on(tmp_path, monkey
             pages.append(int(boot._stem_metadata(conn, "fts_tri_through")))
         assert pages == [3, 6, 7]  # the row that passes the bound still belongs to the page, so one long row is a page
         assert indexed(conn) == [1, 2, 3, 4, 5, 6, 7]
+
+
+def assert_edits_reach_index(store):
+    def postings(piece):
+        return store.connection.execute("SELECT rowid FROM messages_fts_tri WHERE messages_fts_tri MATCH ?",
+                                        (piece,)).fetchall()
+
+    # A previous turn may still be filling the index. This checks the settled writer.
+    boot.join_background_stem_backfills(10)
+    row, = fill(store, "昨日天気予報")
+    assert ids(store, "天気予報") == [row] and store._last_fts_index == "trigram"
+    with store.atomic():
+        store.connection.execute("UPDATE messages SET content='明日運動会' WHERE store_id=?", (row,))
+    assert ids(store, "運動会") == [row] and store._last_fts_index == "trigram"
+    assert not postings("天気予報") and postings("運動会") == [(row,)]
+    with store.atomic():
+        store.connection.execute("DELETE FROM messages WHERE store_id=?", (row,))
+    assert row not in indexed(store.connection) and not postings("運動会")
+    assert not ids(store, "運動会") and store._last_fts_index == "trigram"
+
+
+@pytest.mark.parametrize("route", ["open", "reopen", "recreate", "repair", "restore", "rotate", "second"])
+def test_writer_tracks_edits_and_deletes(engine, tmp_path, route):
+    store = engine._store
+    fill(store, "unrelated")
+    if route == "recreate":
+        with closing(MessageStore(":memory:")) as fresh:
+            fresh._close_connection()
+            fresh._reopen_connection(require_existing=False)
+            fill(fresh, "unrelated")
+            assert_edits_reach_index(fresh)
+        return
+    if route == "reopen":
+        store._close_connection()
+        store._reopen_connection()
+    elif route == "repair":
+        assert "status: ok" in command._doctor_repair_apply_text(engine)
+        boot.join_background_stem_backfills(10)
+    elif route == "restore":
+        copy = tmp_path / "restored.db"
+        with closing(sqlite3.connect(copy)) as dest:
+            store.backup(dest)
+        with closing(MessageStore(copy)) as restored:
+            assert_edits_reach_index(restored)
+        return
+    elif route == "rotate":
+        engine.ingest([{"role": "user", "content": f"message {i}"} for i in range(100)])
+        assert engine.rotate_active_session(apply=True)["ok"]
+    elif route == "second":
+        other = LCMEngine(config=engine._config, hermes_home=str(tmp_path / "home"))
+        try:
+            other.on_session_start("other", platform="cli")
+            assert_edits_reach_index(other._store)
+        finally:
+            other.shutdown()
+    assert_edits_reach_index(store)
+
+
+def test_recall_does_not_wait_for_a_busy_writer(engine):
+    import threading
+    import time
+
+    store = engine._store
+    fill(store, "昨夜の天気予報")
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        with store._write_lock:
+            held.set()
+            release.wait(2)
+
+    thread = threading.Thread(target=hold)
+    thread.start()
+    try:
+        assert held.wait(1)
+        store._trigram_usable = False
+        start = time.monotonic()
+        previous = recall(engine, "天気予報")
+        baseline = time.monotonic() - start
+        store._trigram_usable = True
+        start = time.monotonic()
+        answer = recall(engine, "天気予報")
+        elapsed = time.monotonic() - start
+        assert elapsed <= baseline + 0.050
+        assert answer == previous and answer[0]
+    finally:
+        release.set()
+        thread.join()
+    boot.join_background_stem_backfills(10)
+    assert complete(store.connection)
+
+
+def test_recall_leaves_a_short_deadline_to_search(engine, monkeypatch):
+    import time
+    from hermes_lcm import tools
+
+    store = engine._store
+    fill(store, "昨夜の天気予報")
+    queued = []
+    monkeypatch.setattr("hermes_lcm.store.dispatch_background_stem_backfill", lambda *args: queued.append(args))
+    tools._lcm_recall_fts_arm(engine, "天気予報", candidate_limit=10, deadline=time.monotonic() + 0.01,
+                              excluded_session_ids=set())
+    assert queued and not indexed(store.connection)
+
+
+@pytest.mark.parametrize("word", ["猫", "東京"])
+def test_long_question_keeps_a_separate_short_word(engine, word):
+    common = "".join(chr(0x5000 + i) for i in range(80))
+    fill(engine._store, common, f"先週の{word}です")
+    hits, index = recall(engine, f"{common} {word}")
+    assert f"先週の{word}です" in hits and index == "trigram"
+
+
+def test_empty_selection_uses_the_previous_search(engine):
+    pasted = "".join(chr(0x5000 + i) for i in range(80))
+    row, = fill(engine._store, "昨日天気予報")
+    assert ids(engine._store, f'{pasted} OR "昨日天気予報"') == [row]
+    assert engine._store._last_fts_index != "trigram"

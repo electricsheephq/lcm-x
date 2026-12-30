@@ -331,7 +331,10 @@ def build(home, copy_id=None, *, seam=lambda _: None, free_space=lambda p: shuti
                     tables, conditions, matches = plan(conn, sessions, removed['row_ids'])
                     kept, omitted = payload_plan(source, conn, sessions, set(removed['row_ids']))
                     size = max(database.stat().st_size, conn.execute('PRAGMA page_count').fetchone()[0] * conn.execute('PRAGMA page_size').fetchone()[0])
-                identity = hashlib.sha256(json.dumps([matches, omitted], sort_keys=True).encode()).hexdigest()[:16]
+                # An older writer can remove the last matching row and leave its postings behind.
+                strip_index = bool(sessions or removed['row_ids']) and 'messages_fts_tri' in tables
+                key = [matches, omitted, strip_index]
+                identity = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()[:16]
                 name = f'view-{generation}-{RULES}-{identity}'
                 target = folder / name
                 _sweep(folder, keep=name)
@@ -341,7 +344,7 @@ def build(home, copy_id=None, *, seam=lambda _: None, free_space=lambda p: shuti
                 if target.is_dir() and not target.is_symlink():
                     seam('reuse')
                 else:
-                    filtering = any(matches.values()) or bool(omitted)
+                    filtering = strip_index or any(matches.values()) or bool(omitted)
                     linking = not filtering and clean(database)
                     temp = folder / (name + '.tmp-' + uuid.uuid4().hex)
                     temp.mkdir(mode=0o700)

@@ -328,6 +328,9 @@ def test_a4_identity(world, monkeypatch):
     assert restored != folder and sql(restored / 'lcm.db', 'SELECT 1 FROM messages WHERE session_id=?', (H,))
     sql(home / 'lcm.db', 'DELETE FROM metadata WHERE key=?', ('capture:forgotten:only-owner',))
     restored, _ = built(world)
+    # The absent session still requires stripping any stale postings. An empty list can link again.
+    sql(home / 'lcm.db', 'DELETE FROM metadata WHERE key=?', ('capture:forgotten:absent',))
+    restored, _ = built(world)
     assert restored.joinpath('lcm.db').stat().st_ino == copy.joinpath('gen-1/lcm.db').stat().st_ino
     p = json.loads((copy / 'view.json').read_bytes())
     p['rules'] = 0
@@ -1680,3 +1683,33 @@ def test_filtered_copy_discards_the_index_and_vacuums_its_pages(world):
     assert sql(view, "SELECT content FROM messages WHERE store_id=?", (kept,)) == [('公开消息',)]
     assert b'a!b' not in view.read_bytes() and '斑鸠岛'.encode() not in view.read_bytes()
     assert b'a!b' in db.read_bytes()
+
+
+@pytest.mark.parametrize('kind', ['row', 'session', 'local'])
+def test_forgotten_message_already_deleted_does_not_leave_its_index_in_the_view(world, kind):
+    from hermes_lcm import db_bootstrap
+    from hermes_lcm.store import MessageStore
+    if not db_bootstrap.trigram_supported():
+        pytest.skip('no trigram index')
+    home, copy, _ = world
+    sql(home / 'lcm.db', "DELETE FROM metadata WHERE key LIKE 'capture:forgotten:%'")
+    db = copy / 'gen-1/lcm.db'
+    with closing(MessageStore(db)) as store:
+        row = store.append('already-gone', {'role': 'user', 'content': '斑鸠岛'})
+        assert store.search('斑鸠岛', allow_operators=True, stemmed=True)
+    # An older writer has no TEMP triggers. Its deletion leaves the posting behind.
+    sql(db, 'DELETE FROM messages WHERE store_id=?', (row,))
+    sql(db, 'PRAGMA journal_mode=DELETE')
+    assert sql(db, 'SELECT id FROM messages_fts_tri_docsize WHERE id=?', (row,))
+    old, _ = built(world)
+    assert (old / 'lcm.db').samefile(db)
+    if kind == 'local':
+        forget(home, 'already-gone')
+    else:
+        data = {'format': 1, 'session_ids': ['already-gone'] if kind == 'session' else [],
+                'row_ids': [row] if kind == 'row' else []}
+        (copy / 'removed.json').write_text(json.dumps(data))
+    new, _ = built(world)
+    assert new != old and not (new / 'lcm.db').samefile(db)
+    assert not sql(new / 'lcm.db', "SELECT name FROM sqlite_master WHERE name LIKE 'messages_fts_tri%'")
+    assert sql(db, 'SELECT id FROM messages_fts_tri_docsize WHERE id=?', (row,))

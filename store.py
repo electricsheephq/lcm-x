@@ -71,11 +71,7 @@ from .search_query import (
     sanitize_like_query,
     AGE_DECAY_RATE,
     should_apply_directness_rank_adjustment,
-    SPACED_WORD_END,
-    TRIGRAM_SCRIPT_RANGES,
-    TRIGRAM_SCRIPT_RE,
-    is_spaced_word,
-    trigram_terms,
+    SPACED_WORD_END, TRIGRAM_SCRIPT_RANGES, TRIGRAM_SCRIPT_RE, is_spaced_word, trigram_terms,
     widen_cyrillic_terms,
 )
 from .message_content import canonical_value, count_surrogates
@@ -1409,6 +1405,10 @@ class MessageStore:
         self._conn.commit()
         # False: a busy writer deferred stem init, so this handle reads only the plain index.
         self._stem_usable = ensure_message_stem_fts(self._conn, build_message_stem_fts_spec())
+        self._setup_trigrams()
+
+    def _setup_trigrams(self):
+        # The change queue and both triggers belong to this connection, even on an existing store.
         self._trigram_usable = ensure_message_trigram_fts(self._conn, build_message_trigram_fts_spec(self._write_lock))
 
     def _ensure_source_column(self) -> None:
@@ -3102,17 +3102,25 @@ class MessageStore:
         self._transaction_owner.commit(self._conn)
         self._flush_trigrams()
 
-    def _catch_up_for_search(self) -> bool:
-        if not trigram_tail(self._conn):
-            return True
-        if (getattr(self, "_trigram_readonly", False) or self._conn.in_transaction
-                or self._conn.execute("PRAGMA query_only").fetchone()[0]):
+    def _catch_up_for_search(self, deadline: float = math.inf) -> bool:
+        # Leave room for a page and the search itself. A busy writer owns even the connection's reads.
+        if getattr(self, "_trigram_readonly", False):
+            return not trigram_tail(self._conn)
+        if deadline - time.monotonic() < 0.1 or not self._write_lock.acquire(blocking=False):
+            dispatch_background_stem_backfill(self.db_identity, build_message_trigram_fts_spec(self._write_lock))
             return False
-        with self._write_lock, _temporary_sqlite_busy_timeout([self._conn], 50):
-            if catch_up_trigrams(self._conn, build_message_trigram_fts_spec()):
+        try:
+            if not trigram_tail(self._conn):
                 return True
+            if self._conn.in_transaction or self._conn.execute("PRAGMA query_only").fetchone()[0]:
+                return False
+            with _temporary_sqlite_busy_timeout([self._conn], 50):
+                if catch_up_trigrams(self._conn, build_message_trigram_fts_spec()):
+                    return True
             self._index_after_turn()
             return False
+        finally:
+            self._write_lock.release()
 
     def _index_after_turn(self) -> None:
         if self._trigram_usable and trigram_tail(self._conn):
@@ -3712,7 +3720,9 @@ class MessageStore:
             if not self._catch_up_for_search():
                 return None
             if len(pieces) > 48:
-                pieces, pairs = self._rarest_pieces(pieces), []
+                pieces = self._rarest_pieces(pieces)[:48 - len(pairs)]
+                if not (pieces or pairs or words):
+                    return None
             indexed = self._index_is_quicker(pairs, count * (_SCAN_BASE + len(pieces) + len(pairs)))
             asked = _AskedPieces([*pieces, *pairs], words if len(words) <= 48 else words[:24] + words[-24:],
                                  first, last, indexed, by_places)
@@ -4632,6 +4642,8 @@ class MessageStore:
             ).fetchone()
             if has_messages is None:
                 self._init_schema()
+            else:
+                self._setup_trigrams()
             if getattr(self, "_held_locks_enabled", False):
                 self.hold_locks()
             self._connection_epoch = getattr(self, "_connection_epoch", 0) + 1

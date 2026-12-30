@@ -485,8 +485,8 @@ def test_schema_delta_allows_only_the_whole_trigram_index(tmp_path, change, erro
         conn.commit()
         after_schema, after_tables = session_end_contract.database(db)
         for trigger in ('insert', 'delete', 'update'):
-            conn.execute(f'DROP TRIGGER IF EXISTS msg_fts_tri_{trigger}')
-        conn.execute('DROP TRIGGER IF EXISTS msg_fts_tri_more')
+            conn.execute(f'DROP TRIGGER IF EXISTS main.msg_fts_tri_{trigger}')
+        conn.execute('DROP TRIGGER IF EXISTS main.msg_fts_tri_more')
         conn.execute('DROP TABLE messages_fts_tri')
         conn.execute('DROP VIEW messages_tri_text')
         conn.execute("DELETE FROM metadata WHERE key='fts_tri_state'")
@@ -495,6 +495,7 @@ def test_schema_delta_allows_only_the_whole_trigram_index(tmp_path, change, erro
             conn.execute("UPDATE messages SET role='assistant'")
         conn.commit()
         before_schema, before_tables = session_end_contract.database(db)
+        assert not any(name.startswith('msg_fts_tri_') for _, name, *_ in before_schema)
     finally:
         store.close()
     main = dict(canonical={}, schema={'lcm.db': before_schema}, tables={'lcm.db': before_tables},

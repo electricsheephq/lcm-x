@@ -32,6 +32,20 @@ SCHEMA_HASHES = {
     "v0.26.2": "c7d8eda8e983ff61335aa05f393ee92d7a63f62a4f4de77c878044b4d74655a9",
 }
 
+SCHEMA_HASHES_WITHOUT_TRIGRAM = {
+    "no-origin": "dc037c7f2854a383bcaff04d50fb5d2d5811c85be536120d4e7f1d1d5c586ff7",
+    "no-source": "419c574e10176e446d4103ef61510043cb85ea3eba64ff3b0f46055f158df7a2",
+    "column": "9e567342b5046453e8e55e5a7e31449d6ac292825e5a4fff5e9794b33a7d3ce2",
+    "nullable": "23188b61ab9fff1cbbb0df7871d979dc5f1dde7daea99214c99652688cf6d2e4",
+    "indexed": "9e567342b5046453e8e55e5a7e31449d6ac292825e5a4fff5e9794b33a7d3ce2",
+    "fresh": "3b8263221412a023c8778460dbcc56078750e50e553890f0964cd44e2b2a48a1",
+    "v0.26.2": "4fea092e3bb53b3702ce90c06aa2dac665405407c2ef40fa2dc6003548f565fb",
+}
+
+
+def _schema_hashes():
+    return SCHEMA_HASHES if db_bootstrap.trigram_supported() else SCHEMA_HASHES_WITHOUT_TRIGRAM
+
 
 def _seed(path, shape, version):
     with sqlite3.connect(path) as conn:
@@ -129,11 +143,14 @@ def _open_and_check(path, monkeypatch):
 def test_legacy_origin_schema_and_rows(tmp_path, monkeypatch, shape, version):
     path = tmp_path / "lcm.db"
     _seed(path, shape, version)
-    assert _open_and_check(path, monkeypatch) == SCHEMA_HASHES[shape]
+    assert _open_and_check(path, monkeypatch) == _schema_hashes()[shape]
 
 
-def test_fresh_origin_schema(tmp_path, monkeypatch):
-    assert _open_and_check(tmp_path / "fresh.db", monkeypatch) == SCHEMA_HASHES["fresh"]
+@pytest.mark.parametrize("without_trigram", [False, True])
+def test_fresh_origin_schema(tmp_path, monkeypatch, without_trigram):
+    if without_trigram:
+        monkeypatch.setattr(db_bootstrap, "trigram_supported", lambda: False)
+    assert _open_and_check(tmp_path / "fresh.db", monkeypatch) == _schema_hashes()["fresh"]
 
 
 OLD_WRITER = r'''
@@ -182,4 +199,4 @@ def test_v0262_written_origin_schema_and_rows(tmp_path, monkeypatch):
     assert result.returncode == 0, result.stderr
     with sqlite3.connect(path) as conn:
         assert conn.execute("SELECT COUNT(*) FROM messages").fetchone() == (6,)
-    assert _open_and_check(path, monkeypatch) == SCHEMA_HASHES["v0.26.2"]
+    assert _open_and_check(path, monkeypatch) == _schema_hashes()["v0.26.2"]

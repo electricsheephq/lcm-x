@@ -35,13 +35,7 @@ _CYRILLIC_WORD_RE = re.compile(
 # Arabic, Thai, Korean, Japanese and Chinese. Thai, Japanese and Chinese have no spaces between words, Arabic and
 # Korean write small words together with the next or last one, so the word index misses most of their questions.
 # The ranges are used inside regular expressions here and inside the GLOB that chooses the trigram index's rows.
-_ARABIC_RANGES = (
-    "\u0600-\u06ff"
-    "\u0750-\u077f"
-    "\u08a0-\u08ff"
-    "\ufb50-\ufdff"
-    "\ufe70-\ufefc"
-)
+_ARABIC_RANGES = "\u0600-\u06ff\u0750-\u077f\u08a0-\u08ff\ufb50-\ufdff\ufe70-\ufefc"
 _PAIR_RANGES = (
     "\u3005"  # the sign that repeats a character
     "\u3040-\u30ff"
@@ -453,7 +447,13 @@ def trigram_terms(match: str) -> tuple[list[str], list[str], list[str]]:
             pieces.extend(text[i:i + 3] for i in range(len(text) - 2))
             pairs.extend(_PAIR_RE.findall(text))
             words.extend(re.findall(r"[A-Za-z][A-Za-z0-9]+", text))
-    return list(dict.fromkeys(pieces)), list(dict.fromkeys(pairs)), list(dict.fromkeys(words))
+    pieces = list(dict.fromkeys(pieces))
+    if len(pieces) > 48:
+        # Reserve places for words the user separated, not pairs cut out of a long passage.
+        pairs = [text for term in terms if len(text := term.strip('"')) < 3]
+        if len(pairs) > 48:
+            return [], [], []
+    return pieces, list(dict.fromkeys(pairs)), list(dict.fromkeys(words))
 
 
 def is_spaced_word(text: str) -> bool:

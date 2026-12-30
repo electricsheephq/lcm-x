@@ -3580,11 +3580,11 @@ def _fill_indexes(db_path: str) -> None:
         _run_stem_backfill(db_path, spec, stamp)
 
 
-def dispatch_background_stem_backfill(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> None:
+def dispatch_background_stem_backfill(conn: sqlite3.Connection | str, spec: ExternalContentFtsSpec) -> None:
     if background_db_workers_suppressed():
         return
-    db_path = _database_path_for_connection(conn)
-    if not db_path or db_path == ":memory:":
+    db_path = conn if isinstance(conn, str) else _database_path_for_connection(conn)
+    if not db_path or db_path.startswith(":memory:"):
         return
     with _stem_lock:
         if background_db_workers_suppressed():
