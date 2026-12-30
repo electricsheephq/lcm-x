@@ -3472,9 +3472,8 @@ def _lcm_recall_verified_span(
 
     Returning the span rather than a bool is deliberate: the caller PUBLISHES it
     (``content_offset``/``content_returned_chars``) so consumers do not have to
-    re-derive it. ``__init__.py``'s ``_answer_ready_baseline`` substitutes offset
-    0 when the field is absent, which silently fabricates a reference for every
-    hit whose excerpt does not start at the beginning of its row.
+    re-derive it. An excerpt without an offset cannot be assumed to start
+    at the beginning of its row.
     """
     if item.get("kind") == "summary" or item.get("store_id") is None:
         return None

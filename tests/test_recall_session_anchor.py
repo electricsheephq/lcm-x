@@ -207,8 +207,6 @@ def test_strict_delta_refill_keeps_session_blocked_tail(orchard, monkeypatch):
 
 @pytest.fixture
 def internal_recall(recall_engine, monkeypatch):
-    import importlib.util
-    from pathlib import Path
     from hermes_lcm.engine import LCMEngine
     e = recall_engine
     e._config.embeddings_enabled = False
@@ -218,19 +216,13 @@ def internal_recall(recall_engine, monkeypatch):
     monkeypatch.setattr(e, "_disabled_tool_names", lambda: set(), raising=False)
     monkeypatch.setattr(e, "handle_tool_call", lambda *a, **kw:
         LCMEngine.handle_tool_call(e, *a, **kw), raising=False)
-    spec = importlib.util.spec_from_file_location(
-        "hermes_lcm.fix4_plugin", Path(__file__).parents[1] / "__init__.py")
-    plugin = importlib.util.module_from_spec(spec)
-    plugin.__package__ = "hermes_lcm"
-    spec.loader.exec_module(plugin)
-    return e, plugin
+    return e
 
 
-@pytest.mark.parametrize("consumer", ["pack", "proposal", "auto", "requirements"])
+@pytest.mark.parametrize("consumer", ["pack", "proposal", "auto"])
 def test_internal_evidence_reads_ranked_recall(internal_recall, monkeypatch, consumer):
-    from types import SimpleNamespace
-    from hermes_lcm import answer_contract, evidence_compiler, evidence_pack
-    e, plugin = internal_recall
+    from hermes_lcm import evidence_compiler, evidence_pack
+    e = internal_recall
     args = {"query": "needle", "detail": "answer_ready"}
     # Exercise every product-owned retrieval callback with real ranked recall.
     def consume(*a, retrieve, **kw):
@@ -238,13 +230,7 @@ def test_internal_evidence_reads_ranked_recall(internal_recall, monkeypatch, con
     monkeypatch.setattr(evidence_pack, "build_evidence_pack", consume)
     monkeypatch.setattr(evidence_compiler, "compile_evidence", consume)
     monkeypatch.setattr(evidence_compiler, "compile_preanswer_evidence", consume)
-    monkeypatch.setattr(answer_contract, "compile_answer_contract",
-                        lambda *a: SimpleNamespace(status="planned"))
-    e._config.preanswer_evidence_enabled = True
-    e._config.preanswer_evidence_mode = "requirements_v1"
     def invoke():
-        if consumer == "requirements":
-            return plugin._pre_llm_context(e, {"user_message": "needle", "baseline_refs": []})
         if consumer == "pack":
             return tools.lcm_evidence_pack({}, engine=e)
         return json.loads(tools.lcm_compile_evidence(

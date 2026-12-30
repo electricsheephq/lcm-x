@@ -2168,9 +2168,7 @@ def _deliver(
 def _record_baseline_fact(
     result: dict[str, Any],
     candidate: Mapping[str, Any],
-    contract: AnswerContract,
     *,
-    render_context: bool,
     time_basis_field: str | None = None,
 ) -> None:
     direct_fact = {
@@ -2181,17 +2179,6 @@ def _record_baseline_fact(
     }
     if time_basis_field is not None:
         direct_fact["time_basis"] = candidate.get(time_basis_field)
-    if render_context:
-        _deliver(
-            result,
-            state="answer_sufficient",
-            reason_code="baseline_already_answer_sufficient",
-            context=_render_fact(candidate, contract),
-            evidence=[candidate],
-            novel_refs=(),
-        )
-        result["direct_fact"] = direct_fact
-        return
     result.update(
         {
             "state": "answer_sufficient",
@@ -2212,7 +2199,6 @@ def compile_preanswer_evidence(
     question_date: Any = None,
     retrieve: Callable[[dict[str, Any]], Any] | None = None,
     enabled: bool = False,
-    render_baseline_context: bool = False,
     budgets: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compile one bounded exact evidence brief or return an unchanged baseline."""
@@ -2259,22 +2245,12 @@ def compile_preanswer_evidence(
     if contract.operation == "scalar":
         direct, reason = _select_scalar(baseline_candidates, contract)
         if direct is not None:
-            _record_baseline_fact(
-                result,
-                direct,
-                contract,
-                render_context=render_baseline_context,
-            )
+            _record_baseline_fact(result, direct)
             return _finish(result, started=started)
     elif contract.operation in {"sum", "difference", "date_interval", "order"}:
         direct, _ = _select_scalar(baseline_candidates, contract)
         if direct is not None:
-            _record_baseline_fact(
-                result,
-                direct,
-                contract,
-                render_context=render_baseline_context,
-            )
+            _record_baseline_fact(result, direct)
             return _finish(result, started=started)
         computation, operands, reason = _compute(
             str(question), contract, baseline_candidates, engine=engine
@@ -2296,8 +2272,6 @@ def compile_preanswer_evidence(
             _record_baseline_fact(
                 result,
                 chosen,
-                contract,
-                render_context=render_baseline_context,
                 time_basis_field="selection_time_basis",
             )
             return _finish(result, started=started)
@@ -2307,20 +2281,13 @@ def compile_preanswer_evidence(
             _record_baseline_fact(
                 result,
                 chosen,
-                contract,
-                render_context=render_baseline_context,
                 time_basis_field="temporal_match_basis",
             )
             return _finish(result, started=started)
     else:
         direct, reason = _select_text(baseline_candidates, contract)
         if direct is not None:
-            _record_baseline_fact(
-                result,
-                direct,
-                contract,
-                render_context=render_baseline_context,
-            )
+            _record_baseline_fact(result, direct)
             return _finish(result, started=started)
 
     active_baseline = _active_baseline_frontier(

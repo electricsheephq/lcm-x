@@ -94,7 +94,7 @@ NON_TURN_PATH_FILES = {
     "ingest_classifier.py",  # Pure, unwired P2 classifier; L1 moves it to TURN_PATH_FILES when wired.
     "recorder.py",  # Default-off recorder (#2243): register() imports it only when LCM_RECORDER_ENABLED is on.
     "recorder_read.py",  # Offline recording reader (#2243): imports nothing from the plugin.
-    "answer_contract.py",  # Default-off pre-answer requirements.
+    "answer_contract.py",  # Explicit evidence compilation requirements.
     "chunking.py",  # Explicit chunk backfill or default-off embeddings.
     "claude_code_audit.py",  # Claude Code capture audit; reads a capture store only, never on the turn path.
     "claude_code_capture.py",  # Claude Code transcript projection; not imported by the Hermes turn path.
@@ -134,11 +134,11 @@ NON_TURN_PATH_FILES = {
     "presets.py",  # Status/dry-run suggestions; no live config mutation.
     "query_view_store.py",  # Verify the optional schema left in older stores.
     "readonly_store.py",  # Read-only store views for the `lcm-x mcp` reader only.
-    "reasoning.py",  # Explicit computation or default-off pre-answer hook.
+    "reasoning.py",  # Explicit computation and evidence tools.
     "recall_delivery.py",  # Explicit recall.
     "recent.py",  # Explicit recent-history tool response only.
     "day_sources.py",  # Read-only source selection for the explicit recent-history tool.
-    "requirements_compiler.py",  # Default-off pre-answer compilation.
+    "requirements_compiler.py",  # Explicit evidence compilation in auto mode.
     "retention.py",  # Read-only /lcm doctor retention archive operator preview only.
     "retrieval_context.py",  # Retrieval-reader connection bindings only.
     "retrieval_core.py",  # Explicit retrieval.
@@ -146,8 +146,6 @@ NON_TURN_PATH_FILES = {
     "schema_families.py",  # Verifier finding types/compatibility metadata only.
     "scope_storage.py",  # Explicit Teams scope setup/backfill; not wired to default turn.
     "search_query.py",  # Retrieval query parsing/ranking; no ingest caller.
-    "selective_compiler.py",  # Two default-off pre-answer compiler gates.
-    "selective_recall.py",  # Default-off pre-answer session bundle.
     "sqlite_session.py",  # Connection/transaction plumbing; caller owns rows and compaction policy.
     "tools.py",  # Explicit tool handlers.
     "trajectory_store.py",  # Independent trajectory corpus; optional-schema verification only.

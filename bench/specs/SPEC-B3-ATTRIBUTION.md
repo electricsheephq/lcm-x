@@ -26,10 +26,9 @@ until attribution exists. The lever therefore has two stages:
   fresh stores, own registration, own A/A′. No silent combination with other changes.
 
 ## 3. B3-B (secondary, only after B3-A banks): presence-with-conflict status
-The M7b/preanswer_evidence extension from FINDING-B3-PC §4 — an explicit conflict line when
-the query's presupposed binding contradicts delivered attribution. Feasible only once B3-A
-exists. Deferred until B3-A's measured effect is known (B3-A alone may capture most of the
-85.3% pool; B3-B is the residual lever).
+FINDING-B3-PC §4 proposed adding an explicit conflict line when the query's presupposed
+binding contradicts delivered attribution. This arm depended on the automatic evidence hook
+removed in v0.36.0.
 
 ## 4. Registration sequencing (causal attribution discipline)
 - **C1 = FTS-ON config** (F49; query-side only, SAME stores) — registers and runs first

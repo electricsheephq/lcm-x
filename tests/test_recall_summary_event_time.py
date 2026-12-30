@@ -385,10 +385,10 @@ def _internal_fixture(e, monkeypatch):
     e.injected = [summary_entry(e, n)]
 
 
-@pytest.mark.parametrize("consumer", ["pack", "proposal", "auto", "requirements", "baseline"])
+@pytest.mark.parametrize("consumer", ["pack", "proposal", "auto"])
 def test_internal_consumers_pinned_off(internal_recall, monkeypatch, consumer):
-    from hermes_lcm import answer_contract, evidence_compiler, evidence_pack
-    e, plugin = internal_recall
+    from hermes_lcm import evidence_compiler, evidence_pack
+    e = internal_recall
     _internal_fixture(e, monkeypatch)
     args = {"query": "needle", "detail": "answer_ready"}
 
@@ -398,15 +398,7 @@ def test_internal_consumers_pinned_off(internal_recall, monkeypatch, consumer):
     monkeypatch.setattr(evidence_pack, "build_evidence_pack", consume)
     monkeypatch.setattr(evidence_compiler, "compile_evidence", consume)
     monkeypatch.setattr(evidence_compiler, "compile_preanswer_evidence", consume)
-    monkeypatch.setattr(answer_contract, "compile_answer_contract",
-                        lambda *a: SimpleNamespace(status="planned"))
-    e._config.preanswer_evidence_enabled = True
-    e._config.preanswer_evidence_mode = "requirements_v1"
     def invoke():
-        if consumer == "baseline":
-            return plugin._answer_ready_baseline(e, "needle", {})
-        if consumer == "requirements":
-            return plugin._pre_llm_context(e, {"user_message": "needle", "baseline_refs": []})
         if consumer == "pack":
             return tools.lcm_evidence_pack({}, engine=e)
         return json.loads(tools.lcm_compile_evidence({"question": "needle", "mode": consumer}, engine=e))

@@ -827,3 +827,9 @@ def test_removed_persist_view_argument_is_ignored(tmp_path, monkeypatch):
         assert json.loads(ordinary)["persistence"]["status"] == "not_requested"
     finally:
         engine._store.close()
+
+
+@pytest.mark.parametrize("number, expected", [("two", 2), ("10", 10)])
+def test_explicit_question_cardinality_survives_request_derivation(number: str, expected: int) -> None:
+    request = derive_evidence_request(f"What is the total cost of the {number} invoices?")
+    assert request["expected_cardinality"] == expected
