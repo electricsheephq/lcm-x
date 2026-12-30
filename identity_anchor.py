@@ -556,6 +556,20 @@ class IdentityAnchorMixin:
             matched[idx] = [next(r for r, _forms in by_stamp[stamps[idx]] if int(r["store_id"]) == store_id)]
             if idx >= start:
                 plan["replayed"].add(idx)
+        # #4013: a cut can skip uncovered turns. The absorbed id places the saved media behind the summary.
+        # With ids off, only the first row after coverage and its immediate follower can prove the join.
+        head = int(messages[0].get("role") == "system")
+        if start <= head < n and head not in matched and head not in plan["replayed"]:
+            try:
+                media = self._identity_anchor_carried_media(messages[head], consumed, matched.get(head + 1))
+            except Exception as exc:
+                self._raise_ingest_busy(exc)
+                logger.warning("LCM joined media: read failed (%s); storing it as before", type(exc).__name__)
+                media = None
+            if media is not None:
+                row, saved_form = media
+                plan.setdefault("ws", []).append((row, saved_form))
+                self._identity_anchor_take(head, [row], consumed, matched, plan)
         for idx in range(start, n if wanted else start):  # nothing stamped: only the #633 audit below
             if idx in ledger_pairs:
                 continue
@@ -1714,6 +1728,52 @@ class IdentityAnchorMixin:
             if (row.get("role") == "user" and int(row["store_id"]) not in consumed
                     and _normalize_observed_at(row.get("observed_at")) == stamp and _ws_equivalent(stored, identity)):
                 return row
+        return None
+
+    def _identity_anchor_carried_media(self, message, consumed, following):
+        """A saved picture or sound after the summary's coverage. Compare the whole suffix literally:
+        Hermes can join new words behind a mark too. Only the media text is a rewrite of the stored row."""
+        text = message.get("content")
+        if (message.get("role") != "user" or message.get("tool_calls") or message.get("tool_call_id")
+                or not isinstance(text, str) or not text.startswith("[") or not _MEDIA_MARK_RE.search(text)
+                or self._has_independent_api_content(message)):
+            return None
+        end, nodes = self._verified_lcm_summary_prefix(text)
+        if end is None or not text.startswith("\n\n", end) or len(set(nodes)) != len(nodes):
+            return None
+        covered = self._dag.coverage_end(nodes)
+        if not covered:
+            return None
+        from .config import host_message_uid_mode
+        from .host_uid import _valid_uid
+
+        if host_message_uid_mode() == "off":
+            rows = self._store.get_range(self._session_id, covered + 1, limit=2, conversation_id=self._conversation_id)
+            if not following or len(rows) != 2 or following[0]["store_id"] != rows[1]["store_id"]:
+                return None
+        else:
+            joined = message.get("_absorbed_message_uids")
+            if not isinstance(joined, (list, tuple)) or len(joined) != 1 or not _valid_uid(joined[0]):
+                return None
+            lineage, problem = self._host_uid_lineage_key()
+            if problem == "read_error":
+                logger.warning("LCM joined media: could not read the lineage; storing it as before")
+                return None
+            bound = self._store.host_uid_bindings_for(lineage, joined).get(joined[0], ()) if lineage else ()
+            if len(bound) != 1 or bound[0][0] <= covered:
+                return None
+            sid = bound[0][0]
+            rows = self._store.get_range(self._session_id, sid, end_id=sid, conversation_id=self._conversation_id)
+            if len(rows) != 1:
+                return None
+        row = rows[0]
+        if row["role"] != "user" or row["store_id"] in consumed:
+            return None
+        stored = self._message_replay_identity(row, stored_row=True)
+        rest = text[end + 2:]
+        if not _lossy(stored) and any(rest in (form, _host_media_cut(form))
+                                      for form in _host_media_forms(stored[1], row.get("observed_at"))):
+            return row, {"role": "user", "content": rest}
         return None
 
     def _identity_anchor_media_row(self, identity, message, rows, consumed) -> Optional[dict]:
