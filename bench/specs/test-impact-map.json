@@ -715,7 +715,6 @@
    "symbols": [
     "ToolSpec",
     "TOOL_REGISTRY",
-    "recall_guidance_schemas",
     "get_tool_schemas",
     "handle_tool_call",
     "register",

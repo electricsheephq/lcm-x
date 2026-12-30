@@ -137,8 +137,6 @@ def deliver_recall(
     event_time_fields: Callable[[dict[str, Any] | None], dict[str, str]],
     read_occurrence_source: Callable[[int], tuple[dict, dict | None]],
     rerank_enabled: Callable[[], bool],
-    guidance_v2: bool = False,
-    session_floor_info: dict[str, Any] | None = None,
     elapsed_for_answer: Callable[[bool], dict[str, int] | None] | None = None,
     read_summary_event_time: Callable[..., tuple[dict[int, dict[str, str]], str | None]] | None = None,
     time_window: dict[str, float | None] | None = None,
@@ -460,8 +458,6 @@ def deliver_recall(
         response["time_window"] = time_window
     if time_zone is not None:
         response["time_zone"] = time_zone
-    if session_floor_info is not None:
-        response["provenance"]["session_floor"] = {**session_floor_info, "delivered": _sessions(hits_out)}
     if rerank_enabled() and rerank_scores:
         response["provenance"]["rerank_scores"] = rerank_scores
     if fts_rerun:
@@ -496,8 +492,6 @@ def deliver_recall(
         # The limit counts the serialized envelope. Refresh receipts to a fixed point.
         def encoded_size() -> int:
             survivors, provenance = response["hits"], response["provenance"]
-            if "session_floor" in provenance:
-                provenance["session_floor"]["delivered"] = _sessions(survivors)
             if (anchor := provenance.get("fts_anchor")) is not None:
                 anchor["delivered"] = (
                     _fts_anchor_delivered(survivors, arm_hits) if anchor["fired"] else None
@@ -553,9 +547,6 @@ def deliver_recall(
                 "source messages beneath them, and the nodes themselves come "
                 "back here as non-evidence drill-down leads"
             )
-        if guidance_v2:
-            expansion.update(sessions_delivered=_sessions(hits_out),
-                             sessions_in_pool=_sessions([e["hit"] for e in ordered] + hits_out))
         response["detail"] = detail
         response["provenance"]["detail"] = detail
         response["provenance"]["answer_ready"] = expansion
@@ -580,7 +571,6 @@ def deliver_recall(
             fts_anchor_info=fts_anchor_info, response=response,
             response_char_cap=response_char_cap, expansion=expansion,
             delta_requested=delta_requested, arm_hits=arm_hits,
-            ranked_hits=[e["hit"] for e in ordered] if guidance_v2 else None,
         )
     return json.dumps(response)
 
@@ -593,7 +583,6 @@ def _fit_answer_ready_response(
     expansion: dict[str, Any],
     delta_requested: bool,
     arm_hits: dict[str, list[dict[str, Any]]],
-    ranked_hits: list[dict[str, Any]] | None = None,
 ) -> str:
     anchor_fired = bool(fts_anchor_info and fts_anchor_info.get("fired"))
     if anchor_fired:
@@ -620,14 +609,9 @@ def _fit_answer_ready_response(
             expansion["summary_leads"].pop()
         response["total_results"] = len(response["hits"])
         expansion["response_truncated"] = True
-        if "session_floor" in response["provenance"]:
-            response["provenance"]["session_floor"]["delivered"] = _sessions(response["hits"])
         expansion["expanded_hit_count"] = sum(
             "content" in hit for hit in response["hits"]
         )
-        if "sessions_delivered" in expansion:
-            expansion["sessions_delivered"] = _sessions(response["hits"])
-            expansion["sessions_in_pool"] = _sessions((ranked_hits or []) + response["hits"])
         encoded = json.dumps(response, ensure_ascii=False)
     if event_time_marker_deferred is not None:
         # Put the marker back with its original reason, only if it fits.
@@ -802,7 +786,3 @@ def _fts_anchor_delivered(
         or (anchor[0] == "message" and anchor[1] in hit.get("duplicate_store_ids", []))
         for hit in hits
     )
-
-
-def _sessions(hits: list[dict[str, Any]]) -> int:
-    return len({h.get("session_id") for h in hits} - {None, ""})

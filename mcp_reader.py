@@ -192,7 +192,6 @@ def disabled_tool_names(environ: MutableMapping[str, str] | None = None) -> set[
 def tool_definitions(disabled: set[str], config: LCMConfig | None = None,
                      calendar: RollupCalendar | None = None) -> list[dict[str, Any]]:
     selected = list(READER_TOOLS.values())
-    selected = schemas.recall_guidance_schemas(selected, getattr(config, "recall_guidance", "v1"))
     selected = schemas.local_day_schemas(selected, calendar or RollupCalendar.from_config(config))
     return [{"name": name, "description": schema.get("description", "") + READER_NOTE,
              "inputSchema": schema.get("parameters") or {"type": "object", "properties": {}},
