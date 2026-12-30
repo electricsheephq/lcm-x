@@ -765,7 +765,7 @@ class HostUidShadowMixin:
                 out[id(messages[idx])] = set(rows)
         return out
 
-    def _host_uid_joined_parts(self, messages) -> dict:
+    def _host_uid_joined_parts(self, messages, *, through=None) -> dict:
         """#2116: ``{id(row): the ids of its stored rows}`` for each row Hermes joined that is stored in parts only."""
         joined = {idx: [m.get("message_uid"), *absorbed] for idx, m in enumerate(messages) if m.get("role") in ("assistant", "user")
                   and isinstance(absorbed := m.get("_absorbed_message_uids"), (list, tuple)) and absorbed
@@ -776,6 +776,12 @@ class HostUidShadowMixin:
             bound = self._store.host_uid_bindings_for(lineage, {uid for uids in joined.values() for uid in uids})
             if not bound or not self._uid_recognition_allowed():
                 return {}
+            if through is not None and host_message_uid_mode() == "on":
+                # Prove the words again without later child copies. A child edit cannot stand for a parent part.
+                later = {sid for links in bound.values() for sid, _ in links if sid > through}
+                rows = self._store.get_batch_chunked(sorted(later)) if later else {}
+                foreign = {sid for sid, row in rows.items() if row["session_id"] != self._session_id}
+                bound = {uid: [link for link in links if link[0] not in foreign] for uid, links in bound.items()}
             asks = {idx: joined.pop(idx) for idx in list(joined) if messages[idx]["role"] == "user"}
             known = self._host_uid_joined_known(messages, joined, bound, set())
             return self._host_uid_joined_asks(messages, asks, bound) | {

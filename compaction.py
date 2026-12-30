@@ -3686,7 +3686,7 @@ class CompactionMixin:
             # #3802: the result behind the run belongs to a call in it. That tool group stays in the list, whole.
             keep = next((i for i in range(end - 1, start - 1, -1) if working[i].get("role") != "tool"), start)
         # #2116: a row Hermes joined can be stored in parts; the first part stands in its place, the others anywhere up to F.
-        parts = self._host_uid_joined_parts(working[start:end])
+        parts = self._host_uid_joined_parts(working[start:end], through=frontier)
         others = {store_id for held in parts.values() for store_id in held - {min(held)}}
         merged_ids: set[int] = set()
         refused_replay, replay = False, None
