@@ -369,7 +369,6 @@ class TestEngineCompress:
             match = re.search(r";\s*ref=([^;\]\s]+)", serialized)
             assert match, serialized
             assert "literal XML docs" not in serialized
-            instance._dag.add_node(SummaryNode(session_id=instance.current_session_id, summary=serialized))
             expanded = json.loads(lcm_tools.lcm_expand({"externalized_ref": match.group(1), "max_tokens": 100_000}, engine=instance))
             assert expanded["content"] == payload
         finally:

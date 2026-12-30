@@ -28,7 +28,7 @@ from .config import (
 )
 from .command_auth import CommandInvocation, Decision, authorize
 from .store_owner import StoreOwnerRefused
-from .externalize import get_large_output_storage_dir, is_generated_payload_ref_name, load_externalized_payload
+from . import externalize, prep_file
 from .doctor_dedupe import _doctor_dedupe_mark_text as _doctor_dedupe_mark_text
 from .doctor_dedupe import _doctor_dedupe_text as _doctor_dedupe_text
 from .command_doctor import (
@@ -89,7 +89,6 @@ from .presets import (
     unsupported_runtime_fields_text,
 )
 from .maintenance import backup_database, externalized_payload_inventory, rotate_backup_database
-from .maintenance import file_references, stored_original
 from .level3_repair import repair_level3_fragments, scan_level3_fragments
 from . import rollup_builder
 from .rollup_periods import SET_ZONE_SOURCES, engine_calendar, host_zone, resolve_first_level, stored_day_move, stored_rollup_zone, SET_MOVE
@@ -624,6 +623,7 @@ def _scan_clean_candidates(engine) -> dict[str, Any]:
 
     return {
         "error": None,
+        "sessions": {row[0] for row in rows},
         "candidates": candidates,
         "ignored_count": ignored_count,
         "stateless_count": stateless_count,
@@ -1414,6 +1414,10 @@ def _doctor_clean_text(engine) -> str:
         f"ignored_pattern_matches: {scan['ignored_count']}",
         f"stateless_pattern_matches: {scan['stateless_count']}",
     ]
+    try:
+        lines.append(_clean_files(engine, scan)[2])
+    except (OSError, ValueError) as exc:
+        lines.append(f"Could not count saved files: {exc}")
     if scan["protected_count"]:
         lines.append(f"protected_sessions_skipped: {scan['protected_count']}")
 
@@ -1574,38 +1578,125 @@ def _shared_summaries(conn, scope):
     return conn.execute("SELECT count(*) FROM clean_shared").fetchone()[0]
 
 
-def _clean_files(engine, files, sessions):
-    home, store = getattr(engine, "_hermes_home", ""), engine._store
-    pairs = set(file_references(store)) if files else set()
-    refs = {ref for _, ref in pairs}
-    for path in files:
-        if sessions or path.name not in refs:
-            item = load_externalized_payload(path.name, config=engine._config, hermes_home=home)
-            if item and (path.name not in refs or item["session_id"] in sessions) and stored_original(store, item):
-                pairs.add((item["session_id"], path.name))
-    return {ref for _, ref in pairs}, {ref for owner, ref in pairs if owner in sessions}
+def _file_owner(path):
+    if externalize.is_generated_payload_ref_name(path.name) and not path.is_symlink() and path.is_file():
+        with suppress(OSError, ValueError), path.open("rb") as stream:
+            _, fields, content, _ = externalize._read_externalized_payload_metadata_prefix_from_handle(
+                stream, max_read_bytes=externalize._EXTERNALIZED_SEARCH_HEADER_BYTES)
+            if content and fields.get("kind"):
+                return fields.get("session_id")
 
 
-def _finish_clean(engine, directory, backup, names):
-    # Only a committed deletion can reach here. A restart retries the same folder and checks new references.
+def _clean_files(engine, scan):
+    directory = externalize.get_large_output_storage_dir(
+        engine._config, getattr(engine, "_hermes_home", ""), create=False)
+    files = {}
+    count = size = 0
+    for path in directory.glob("*.json"):
+        owner = _file_owner(path)
+        if owner in scan["sessions"]:
+            files[path.name] = owner
+        elif owner:
+            size += path.stat().st_size
+            count += 1
+    return directory, files, (f"No chat in this database owns {count} file(s), {size} bytes in {directory}. "
+                              "They stay in place because another database may use them.")
+
+
+def _still_named(store, name):
+    # A call id may contain quotes or backslashes. Arguments are JSON inside the tool_calls JSON.
+    forms = {name}
+    for _ in range(2):
+        forms |= {json.dumps(n, ensure_ascii=a)[1:-1] for n in forms for a in (False, True)}
+    conn = store.connection
+    for table, fields in (("messages", ("content", "tool_calls")), ("summary_nodes", ("summary", "expand_hint")),
+                          ("lcm_rollups", ("summary",))):
+        if get_existing_table_names(conn, [table]):
+            where = " OR ".join(f"instr({field},:name)" for field in fields)
+            if any(conn.execute(f"SELECT 1 FROM {table} WHERE {where} LIMIT 1", {"name": n}).fetchone() for n in forms):
+                return True
+    for path in prep_file.folder(store.db_path).glob("*.json"):
+        if prep_file._OUR_NAMES.fullmatch(path.name):
+            text = path.read_text(encoding="utf-8", errors="surrogatepass")
+            if any(n in text for n in forms):
+                return True
+    return False
+
+
+def _finish_clean(engine, directory, backup, files):
+    # After commit, check the header again in case a rotation changed the owner before a retry.
     store, folder = engine._store, Path(str(backup) + ".files")
-    moved = failed = 0
+    moved = kept = 0
+    failed = {}
     with store.atomic(immediate=True):
-        files = [directory / n for n in names if Path(n).name == n and is_generated_payload_ref_name(n)
-                 and not (directory / n).is_symlink() and (directory / n).is_file()]
-        live, _ = _clean_files(engine, files, set())
-        for path in files:
-            if path.name not in live:
-                try:
-                    shutil.move(str(path), str(folder / path.name))
-                    moved += 1
-                except OSError:
-                    failed += 1
-        if not failed:
+        if not folder.is_dir() or not isinstance(files, dict):
+            store.connection.execute("DELETE FROM metadata WHERE key='clean_files_pending'")
+            return f"Backup folder {folder} or ownership details missing. Dropped pending moves. Files left in place."
+        for name, owner in files.items():
+            path = directory / name
+            current = _file_owner(path) if path.name == name else None
+            if not current or hashlib.sha256(current.encode()).hexdigest() != owner:
+                continue
+            if _still_named(store, name):
+                kept += 1
+                continue
+            try:
+                shutil.move(str(path), str(folder / name))
+                moved += 1
+            except OSError:
+                failed[name] = owner
+        if failed:
+            store.connection.execute("UPDATE metadata SET value=? WHERE key='clean_files_pending'",
+                                     (json.dumps([backup.name, failed]),))
+        else:
             store.connection.execute("DELETE FROM metadata WHERE key='clean_files_pending'")
     store.connection.execute("VACUUM")
     session_purges_committed(store.connection, doctor=True)
-    return f"Moved {moved} files to {folder}. {failed} could not be moved and stayed in place."
+    return (f"Moved {moved} files to {folder}. Kept {kept} shared files. "
+            f"{len(failed)} could not be moved and stayed in place.")
+
+
+def _clean_names(conn, sessions, conversations):
+    # Match the entire key. Session ids can themselves contain colons, wildcards or another session id.
+    prefixes = ("compacted_active_replay_snapshot_digests", "session_end_replay_snapshot_digests",
+                "native_recovery_replay_snapshot_digests", "compaction_commit_proof", "host_occurrence_snapshot",
+                "ignored_active_replay_placeholder_hashes", "ignored_active_replay_placeholder_hash_counts",
+                "ignored_active_replay_placeholder_hash_ordinals", "ignored_dependent_reply_hashes",
+                "retained_user_anchor", "retained_escape", "folded_tail_lineage", "identity_anchor_carry",
+                "session_began", "session_route_names", "compaction_no_progress:v1", "reowned_session_rows",
+                "r3a_event_refresh",
+                "stuck_window_candidate", "stuck_window_reset")
+    conn.executemany(f"DELETE FROM metadata WHERE key IN (SELECT ? || session_id FROM ({sessions}))",
+                     [(prefix + ":",) for prefix in prefixes])
+    conn.execute(f"""DELETE FROM metadata WHERE key IN (SELECT 'compaction_telemetry:' || conversation_id
+        FROM {conversations} WHERE conversation_id NOT IN (SELECT conversation_id FROM lcm_lifecycle_state))""")
+    # A surviving child may reach an older file through a chain of compression rotations.
+    conn.execute(f"""WITH RECURSIVE links(child,parent) AS (
+        SELECT substr(key,length('rotation_predecessor_session:')+1),json_extract(value,'$')
+        FROM metadata WHERE key GLOB 'rotation_predecessor_session:*' AND json_valid(value)),
+        needed(id) AS (SELECT parent FROM links WHERE child NOT IN ({sessions})
+                       UNION SELECT parent FROM links JOIN needed ON child=id)
+        DELETE FROM metadata WHERE key IN (SELECT 'rotation_predecessor_session:' || session_id
+        FROM ({sessions}) WHERE session_id NOT IN (SELECT id FROM needed WHERE id IS NOT NULL))""")
+    if get_existing_table_names(conn, ["lcm_rollup_invalidations"]):
+        # The delete trigger itself enqueues one last invalidation for each removed node.
+        conn.execute(f"DELETE FROM lcm_rollup_invalidations WHERE scope IN ({sessions}) "
+                     "AND scope NOT IN (SELECT session_id FROM summary_nodes)")
+    roots = ("SELECT substr(lineage_key,18) FROM host_uid_bindings" if get_existing_table_names(
+        conn, ["host_uid_bindings"]) else "SELECT NULL WHERE 0")
+    conn.execute(f"DELETE FROM metadata WHERE key IN (SELECT 'host_uid:origin:' || session_id FROM ({sessions}) "
+                 f"WHERE session_id NOT IN ({roots}))")
+    if get_existing_table_names(conn, ["lineage_marks"]):
+        # A rotated session can still need the root's high-water mark to distinguish rollback from replay.
+        for prefix in ("session_lineage:", "adopted_from:provisional:", "emission_recovered:provisional:"):
+            conn.execute(f"DELETE FROM ledger_meta WHERE key IN (SELECT ? || session_id FROM ({sessions}))", (prefix,))
+        conn.execute(f"""DELETE FROM lineage_marks WHERE (substr(lineage,1,12)='provisional:'
+            OR (substr(lineage,17,1)=':' AND substr(lineage,1,16) NOT GLOB '*[^0-9a-f]*'))
+            AND substr(lineage,instr(lineage,':')+1) IN ({sessions})
+            AND substr(lineage,instr(lineage,':')+1) NOT IN ({roots})
+            AND lineage NOT IN (SELECT value FROM ledger_meta)
+            AND lineage NOT IN (SELECT lineage FROM occurrence_bindings)
+            AND lineage NOT IN (SELECT lineage FROM ledger_emissions)""")
 
 
 def _delete_clean_candidates_atomically(engine, session_ids: set[str], *, cleanup=None) -> dict[str, int]:
@@ -1622,9 +1713,8 @@ def _delete_clean_candidates_atomically(engine, session_ids: set[str], *, cleanu
     # cron tick has rebound the engine, _session_id is the row the engine is
     # actively writing to via lifecycle hooks; deleting it during cleanup
     # would race with that ingest.
-    protected_session_ids = {getattr(engine, "_session_id", "")}
-    protected_session_ids = {str(s) for s in protected_session_ids if s}
-    session_ids = {str(s) for s in session_ids if s and str(s) not in protected_session_ids}
+    protected = str(getattr(engine, "_session_id", "") or "")
+    session_ids = {str(s) for s in session_ids if s and str(s) != protected}
     if not session_ids and cleanup is None:
         return {
             "messages_deleted": 0,
@@ -1640,109 +1730,43 @@ def _delete_clean_candidates_atomically(engine, session_ids: set[str], *, cleanu
         SummaryDAG.stage_delete_session_scope(conn, session_ids)
         scope_table = SummaryDAG.DELETE_SESSION_SCOPE_TABLE
         shared = _shared_summaries(conn, scope_table)
-        if cleanup:
-            files = cleanup["files"]
-            before, targets = _clean_files(engine, files, session_ids)
-        delete_ingest_ledger_rows(conn, (
-            f"SELECT store_id FROM messages WHERE EXISTS ("
-            f"SELECT 1 FROM {scope_table} AS scope "
-            "WHERE scope.session_id = messages.session_id)"
-        ))
-        delete_message_relations(conn, (
-            f"SELECT store_id FROM messages WHERE EXISTS ("
-            f"SELECT 1 FROM {scope_table} AS scope "
-            "WHERE scope.session_id = messages.session_id)"
-        ))
-        delete_host_uid_bindings(conn, (
-            f"SELECT store_id FROM messages WHERE EXISTS ("
-            f"SELECT 1 FROM {scope_table} AS scope "
-            "WHERE scope.session_id = messages.session_id)"
-        ))
-        delete_message_copy_marks(conn, (
-            f"SELECT store_id FROM messages WHERE EXISTS ("
-            f"SELECT 1 FROM {scope_table} AS scope "
-            "WHERE scope.session_id = messages.session_id)"
-        ))
-        delete_chunk_inflight(conn, (
-            f"SELECT store_id FROM messages WHERE EXISTS (SELECT 1 FROM {scope_table} AS scope "
-            "WHERE scope.session_id = messages.session_id)"
-        ))
-        delete_session_lineage(conn, f"SELECT session_id FROM {scope_table}")
-        run_session_purges(conn, f"SELECT session_id FROM {scope_table}", doctor=bool(cleanup))
-        msg_cur = delete_message_rows(conn, f"session_id IN (SELECT session_id FROM {scope_table})")
+        sessions = f"SELECT session_id FROM {scope_table}"
+        messages = f"SELECT store_id FROM messages WHERE session_id IN ({sessions})"
+        delete_ingest_ledger_rows(conn, messages)
+        delete_message_relations(conn, messages)
+        delete_host_uid_bindings(conn, messages)
+        delete_message_copy_marks(conn, messages)
+        delete_chunk_inflight(conn, messages)
+        delete_session_lineage(conn, sessions)
+        run_session_purges(conn, sessions, doctor=bool(cleanup))
+        msg_cur = delete_message_rows(conn, f"session_id IN ({sessions})")
         nodes_deleted = 0
         purge = getattr(engine, "_purge_embeddings_for_nodes", None)
         while True:
-            deleted_ids = SummaryDAG.delete_node_batch(
-                conn,
-                (),
-                staged_scope=True,
-            )
+            deleted_ids = SummaryDAG.delete_node_batch(conn, (), staged_scope=True)
             if not deleted_ids:
                 break
             nodes_deleted += len(deleted_ids)
             if callable(purge):
                 purge(deleted_ids, connection=conn)
 
+        # Telemetry belongs to the conversation. Either end can still belong to a surviving session.
         lifecycle_scope = "temp_lcm_delete_lifecycle_scope"
-        conn.execute(
-            f"CREATE TEMP TABLE IF NOT EXISTS {lifecycle_scope}("
-            "conversation_id TEXT PRIMARY KEY) WITHOUT ROWID"
-        )
+        conn.execute(f"CREATE TEMP TABLE IF NOT EXISTS {lifecycle_scope}"
+                     "(conversation_id TEXT PRIMARY KEY) WITHOUT ROWID")
         conn.execute(f"DELETE FROM {lifecycle_scope}")
-        conn.execute(
-            f"INSERT OR IGNORE INTO {lifecycle_scope}(conversation_id) "
-            f"SELECT state.conversation_id FROM {scope_table} AS scope "
-            "JOIN lcm_lifecycle_state AS state "
-            "INDEXED BY idx_lcm_lifecycle_current_session "
-            "ON state.current_session_id = scope.session_id"
-        )
-        conn.execute(
-            f"INSERT OR IGNORE INTO {lifecycle_scope}(conversation_id) "
-            f"SELECT state.conversation_id FROM {scope_table} AS scope "
-            "JOIN lcm_lifecycle_state AS state "
-            "INDEXED BY idx_lcm_lifecycle_last_finalized_session "
-            "ON state.last_finalized_session_id = scope.session_id"
-        )
-
-        protected = next(iter(protected_session_ids), "")
-        deletable_where = f"""
-            scoped.conversation_id = state.conversation_id
-            AND (state.current_session_id IS NULL OR state.current_session_id = ''
-                 OR EXISTS (SELECT 1 FROM {scope_table} AS current_scope
-                            WHERE current_scope.session_id = state.current_session_id))
-            AND (state.last_finalized_session_id IS NULL
-                 OR state.last_finalized_session_id = ''
-                 OR EXISTS (SELECT 1 FROM {scope_table} AS finalized_scope
-                            WHERE finalized_scope.session_id = state.last_finalized_session_id))
-            AND (? = '' OR COALESCE(state.current_session_id, '') != ?)
-            AND (? = '' OR COALESCE(state.last_finalized_session_id, '') != ?)
-        """
-        scoped_count = int(
-            conn.execute(f"SELECT COUNT(*) FROM {lifecycle_scope}").fetchone()[0]
-        )
-        lifecycle_deleted = 0
-        while True:
-            rows = conn.execute(
-                f"SELECT state.conversation_id FROM lcm_lifecycle_state AS state "
-                f"JOIN {lifecycle_scope} AS scoped ON {deletable_where} "
-                "ORDER BY state.conversation_id LIMIT 256",
-                (protected, protected, protected, protected),
-            ).fetchall()
-            if not rows:
-                break
-            conversation_ids = [str(row[0]) for row in rows]
-            placeholders = ",".join("?" for _ in conversation_ids)
-            cur = conn.execute(
-                f"DELETE FROM lcm_lifecycle_state "
-                f"WHERE conversation_id IN ({placeholders})",
-                conversation_ids,
-            )
-            lifecycle_deleted += cur.rowcount if cur.rowcount is not None else 0
+        for column in ("current_session", "last_finalized_session"):
+            conn.execute(f"INSERT OR IGNORE INTO {lifecycle_scope} SELECT conversation_id FROM lcm_lifecycle_state "
+                         f"INDEXED BY idx_lcm_lifecycle_{column} WHERE {column}_id IN ({sessions})")
+        scoped_count = conn.execute(f"SELECT count(*) FROM {lifecycle_scope}").fetchone()[0]
+        lifecycle_deleted = conn.execute(f"""DELETE FROM lcm_lifecycle_state WHERE conversation_id IN {lifecycle_scope}
+            AND (coalesce(current_session_id,'')='' OR current_session_id IN ({sessions}))
+            AND (coalesce(last_finalized_session_id,'')='' OR last_finalized_session_id IN ({sessions}))""").rowcount
         lifecycle_skipped = scoped_count - lifecycle_deleted
         if cleanup:
             from .leaf_prep import forget
             from .vector_store import VectorStore
+            _clean_names(conn, sessions, lifecycle_scope)
             forget(store.db_path, conn)
             if get_existing_table_names(conn, ["lcm_embedding_meta"]):
                 rows = conn.execute("SELECT DISTINCT embedded_id FROM lcm_embedding_meta "
@@ -1754,11 +1778,12 @@ def _delete_clean_candidates_atomically(engine, session_ids: set[str], *, cleanu
                 conn.execute(f"INSERT INTO {table}({table}) VALUES('rebuild')")
             if getattr(store, "_trigram_usable", False):
                 conn.execute("DELETE FROM tri_changes")
-            live, _ = _clean_files(engine, files, set())
-            names = {path.name for path in files}
-            cleanup.update(shared=shared, kept=len(names & live & targets), old=len(names - before), loose=names - live)
+            cleanup["shared"] = shared
+            # A failed move must not put a deleted contact id back in metadata.
+            cleanup["files"] = {n: hashlib.sha256(sid.encode()).hexdigest()
+                                for n, sid in cleanup["files"].items() if sid in session_ids}
             conn.execute("INSERT INTO metadata VALUES('clean_files_pending',?)",
-                         (json.dumps([cleanup["backup_path"].name, sorted(cleanup["loose"])]),))
+                         (json.dumps([cleanup["backup_path"].name, cleanup["files"]]),))
     if not cleanup:
         session_purges_committed(conn)
 
@@ -1797,7 +1822,7 @@ def _doctor_clean_apply_text(engine) -> str:
         if shutil.disk_usage(store.db_path).free < 3 * size:
             return "LCM doctor clean apply\nstatus: error\nNeed free space for three database copies. Nothing changed."
         logging.getLogger(__name__).warning("Keep the agent quiet. Cleanup can pause writes for over two seconds.")
-        directory = get_large_output_storage_dir(engine._config, getattr(engine, "_hermes_home", ""), create=False)
+        directory, files, report = _clean_files(engine, scan)
         pending = conn.execute("SELECT value FROM metadata WHERE key='clean_files_pending'").fetchone()
         if pending:
             name, names = json.loads(pending[0])
@@ -1805,8 +1830,9 @@ def _doctor_clean_apply_text(engine) -> str:
                 resumed = _finish_clean(engine, directory, engine.backup_dir() / Path(name).name, names)
             if conn.execute("SELECT 1 FROM metadata WHERE key='clean_files_pending'").fetchone():
                 return "LCM doctor clean apply\nstatus: error\n" + resumed
-        files = [p for p in directory.glob("*.json") if is_generated_payload_ref_name(p.name)
-                 and not p.is_symlink() and p.is_file()]
+            directory, files, report = _clean_files(engine, scan)
+            for ref in names:
+                files.pop(ref, None)
     except (OSError, ValueError, sqlite3.Error) as exc:
         return f"LCM doctor clean apply\nstatus: error\n{exc}"
     backup = backup_database(engine)
@@ -1837,7 +1863,7 @@ def _doctor_clean_apply_text(engine) -> str:
 
     try:
         with store._write_lock:
-            result = _finish_clean(engine, directory, backup["backup_path"], backup["loose"])
+            result = _finish_clean(engine, directory, backup["backup_path"], backup["files"])
     except (sqlite3.Error, OSError) as exc:
         return f"Cleanup committed. Run clean apply again to finish. Backup: {backup['backup_path']}. {exc}"
     return "\n".join([
@@ -1852,8 +1878,9 @@ def _doctor_clean_apply_text(engine) -> str:
         f"lifecycle_rows_deleted: {deleted['lifecycle_deleted']}",
         f"lifecycle_rows_skipped: {deleted['lifecycle_skipped']}",
         f"Deleted {deleted['messages_deleted']} messages and {deleted['nodes_deleted']} summaries and their vectors.",
-        f"{resumed} {result} Found {backup['old']} already unreferenced files.",
-        f"Kept {backup['kept']} shared files and {backup['shared']} shared summaries. Hermes keeps its own history.",
+        f"{resumed} {result}",
+        report,
+        f"Kept {backup['shared']} shared summaries. Hermes keeps its own history.",
         "The backup still contains chat data. Remove it, its .files folder and any .records copy to discard it.",
     ])
 

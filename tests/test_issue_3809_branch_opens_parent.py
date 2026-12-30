@@ -604,8 +604,7 @@ def test_only_a_call_that_leaves_its_own_chat_looks_into_hermes(chats, tmp_path,
     earlier = _engine(tmp_path, "before")
     earlier.ingest(_rows("before", 50, 2))
     branch._record_rotation_predecessor("branch", "before")
-    ref, note = _payload(earlier, "before", "result " * 40)
-    earlier._store.append("before", dict(role="tool", tool_call_id="call", content=note))
+    ref, _note = _payload(earlier, "before", "result " * 40)
     own = _store_ids(branch, "branch")["branch says 108"]
     node = _node(branch, "branch", [own])
     monkeypatch.setattr(expand_tools, "_branch_origins", lambda engine: pytest.fail("looked without need"))

@@ -23,36 +23,6 @@ from .externalize import get_large_output_storage_dir
 from .store import RecordsFormatError
 
 
-def file_references(store, wanted=None):
-    """Look for the filename itself, also in replay stubs, nested tool arguments and expansion hints."""
-    from . import prep_file
-    import re
-
-    pattern = re.compile(re.escape(wanted) if wanted else r"\d{8}_\d{6}_.{1,110}?_[0-9a-f]{12}_[0-9a-f]+\.json")
-    conn = store.connection
-    for table, owner, fields in (("messages", "session_id", ("content", "tool_calls")),
-                                 ("summary_nodes", "session_id", ("summary", "expand_hint")),
-                                 ("lcm_rollups", "scope", ("summary",))):
-        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone():
-            continue
-        for field in fields:
-            sql = f"SELECT {owner},{field} FROM {table} WHERE instr({field},?)"
-            for session, text in conn.execute(sql, (wanted or ".json",)):
-                for ref in pattern.findall(text):
-                    yield session, ref
-    for path in prep_file.folder(store.db_path).glob("*.json"):
-        if prep_file._OUR_NAMES.fullmatch(path.name):
-            for ref in pattern.findall(path.read_text(encoding="utf-8", errors="surrogatepass")):
-                yield None, ref
-
-
-def stored_original(store, payload):
-    # A replay stub may be made only in the outgoing view. Its stored row still carries the full result.
-    return store.connection.execute(
-        "SELECT 1 FROM messages WHERE session_id=? AND coalesce(tool_call_id,'')=? AND content=? LIMIT 1",
-        (payload.get("session_id"), payload.get("tool_call_id") or "", payload["content"])).fetchone()
-
-
 def externalized_payload_inventory(engine) -> dict:
     """Describe the separate payload directory without creating it or raising."""
     def reason(exc):

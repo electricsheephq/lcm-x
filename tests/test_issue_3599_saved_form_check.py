@@ -192,7 +192,6 @@ def test_refused_content_is_kept(make_engine, case):  # noqa: F811
     assert placeholder.endswith(f"ref={ref}]")
     assert f'lcm_expand(externalized_ref="{ref}")' in placeholder
     # (c) Recall returns the whole content, sentence included.
-    engine._store.append("S", dict(role="tool", tool_call_id="c0", content=placeholder))
     expanded = json.loads(lcm_tools.lcm_expand({"externalized_ref": ref, "max_tokens": 100_000}, engine=engine))
     assert "error" not in expanded
     assert not expanded["content_truncated"]

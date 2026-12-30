@@ -50,9 +50,44 @@ def backup(answer):
     return Path(next(line[13:] for line in answer.splitlines() if line.startswith("backup_path: ")))
 
 
-def test_expand_refuses_a_loose_file_even_with_its_original_session(engine):
-    path, _ = payload(engine, "opalstingray")
-    assert set(expand(engine, path)) == {"error"}
+@pytest.mark.parametrize("first", ["a", "b"])
+def test_clean_leaves_the_other_stores_files_in_the_shared_folder(tmp_path, first):
+    a, b = [make_engine(tmp_path / name) for name in "ab"]
+    try:
+        for e in (a, b):
+            e._config.large_output_externalization_path = str(tmp_path / "outputs")
+        cleaner, peer = (a, b) if first == "a" else (b, a)
+        mine, _ = payload(cleaner, "mine")
+        cleaner._store.append("gone", dict(role="user", content="delete me"))
+        theirs, stub = payload(peer, "theirs", "other")
+        peer._store.append("other", dict(role="user", content=stub))
+        view, _ = payload(cleaner, "view", "kept")
+        cleaner._store.append("kept", dict(role="user", content="hello"))
+        preview = command._doctor_clean_text(cleaner)
+        answer = command._doctor_clean_apply_text(cleaner)
+        assert not mine.exists() and theirs.exists() and view.exists()
+        for report in (preview, answer):
+            assert f"1 file(s), {theirs.stat().st_size} bytes in {theirs.parent}" in report
+            assert "another database" in report
+    finally:
+        for e in (a, b):
+            e._dag.close()
+            e._store.close()
+
+
+@pytest.mark.parametrize("call_id", ["ordinary", 'a"b', "c\\d"])
+def test_branch_keeps_file_named_after_a_session_in_tool_arguments(engine, call_id):
+    parent = "20261229_101500_ab12cd"
+    engine._compiled_ignore_session_patterns = compile_session_patterns([parent])
+    item = maybe_externalize_tool_output("fruit " * 900, session_id=parent, tool_call_id=call_id,
+                                         config=engine._config, hermes_home=engine._hermes_home, force=True)
+    engine._store.append(parent, dict(role="tool", tool_call_id=call_id, content=item["placeholder"]))
+    arguments = json.dumps(dict(session_id=parent, externalized_ref=item["path"].name))
+    call = dict(id="x", type="function", function=dict(name="lcm_expand", arguments=arguments))
+    engine._store.record_session_lineage("branch", parent, source="branch")
+    engine._store.append("branch", dict(role="assistant", content="", tool_calls=[call]))
+    backup(command._doctor_clean_apply_text(engine))
+    assert item["path"].exists() and engine._store.get_session_count(parent) == 0
 
 
 @pytest.mark.parametrize("replay", [False, True])
@@ -105,7 +140,7 @@ def test_retained_chat_keeps_its_vector_search_answers(tmp_path, monkeypatch):
         assert hits() == (grep, recall, 0)
 
 
-def test_no_candidates_still_moves_old_files_and_rebuilds_indexes(engine):
+def test_no_candidates_reports_old_files_and_rebuilds_indexes(engine):
     path, _ = payload(engine, "opalstingray")
     c = engine._store.connection
     row = engine._store.append("old", dict(role="user", content="myrtlefalcon"))
@@ -121,9 +156,7 @@ def test_no_candidates_still_moves_old_files_and_rebuilds_indexes(engine):
     c.execute("DELETE FROM messages WHERE session_id='old'")
     c.commit()
     answer = command._doctor_clean_apply_text(engine)
-    assert not path.exists(), answer
-    assert (Path(str(backup(answer)) + ".files") / path.name).exists()
-    assert "1 already unreferenced" in answer
+    assert path.exists() and "another database" in answer
     for family in ("embedding", "chunk"):
         for suffix in ("vectors", "meta", "binary"):
             assert not c.execute(f"SELECT * FROM lcm_{family}_{suffix}").fetchall()
@@ -162,7 +195,8 @@ def test_low_space_leaves_the_chat_and_file(engine, monkeypatch):
     assert engine._store.get_session_count("gone") == 1 and path.exists()
 
 
-def test_move_failure_retries_in_the_original_backup(engine, monkeypatch):
+@pytest.mark.parametrize("state", ["retry", "missing", "rotated"])
+def test_move_failure_retries_unless_backup_folder_removed(engine, monkeypatch, state):
     path, text = payload(engine, "opalstingray")
     engine._store.append("gone", dict(role="user", content=text))
     original = path.read_bytes()
@@ -174,7 +208,21 @@ def test_move_failure_retries_in_the_original_backup(engine, monkeypatch):
         answer = command._doctor_clean_apply_text(engine)
     folder = Path(str(backup(answer)) + ".files")
     assert "1 could not be moved" in answer and path.read_bytes() == original
-    assert set(expand(engine, path)) == {"error"}
+    assert "gone" not in json.dumps(engine._store.read_metadata_json("clean_files_pending"))
+    if state == "rotated":
+        from hermes_lcm.externalize import reassign_externalized_payloads
+        assert reassign_externalized_payloads("gone", "kept", config=engine._config, hermes_home=engine._hermes_home)
+        backup(command._doctor_clean_apply_text(engine))
+        assert "content" in expand(engine, path, "kept")
+        return
+    if state == "missing":
+        folder.rmdir()
+        engine._store.append("gone", dict(role="user", content="another chat"))
+        answer = command._doctor_clean_apply_text(engine)
+        assert "status: ok" in answer and "missing" in answer and str(folder) in answer
+        assert engine._store.get_session_count("gone") == 0 and path.exists()
+        assert not engine._store.connection.execute("SELECT 1 FROM metadata WHERE key='clean_files_pending'").fetchone()
+        return
     assert str(folder) in command._doctor_clean_apply_text(engine)
     assert (folder / path.name).read_bytes() == original and not path.exists()
 
@@ -193,10 +241,10 @@ def exercise_files(root, seed):
                         doctor_clean_apply_enabled=True) as e:
         c = e._store.connection
         gone, text = payload(e, words[0], ingest=bool(seed % 3))
-        old, _ = payload(e, words[1])
+        old, _ = payload(e, "olderfile", "earlier")
         shared, stub = payload(e, "commonresult", "kept")
-        prepared, mark = payload(e, "preparedresult", "kept", ingest=True)
-        other, hint = payload(e, "hintresult", "kept", ingest=True)
+        prepared, mark = payload(e, "preparedresult", ingest=True)
+        other, hint = payload(e, "hintresult", ingest=True)
         raw, _ = payload(e, "rawresult", "kept")
         data = json.loads(raw.read_text())
         sentinel = home / "history.txt"
@@ -215,7 +263,7 @@ def exercise_files(root, seed):
         merges = [PreparedMerge((node,), 0, "s", "r", mark, 1, "m")]
         assert prep_file.save(e._store.db_path, "kept", leaves if seed % 2 else [], [] if seed % 2 else merges)
         ids = e._store.append_batch("gone", [dict(role="user", content=words[2] + " " + text),
-                                              dict(role="assistant", content=stub)])
+                                              dict(role="assistant", content=words[1] + stub)])
         gone_node = e._dag.add_node(SummaryNode(session_id="gone", summary=words[3], source_ids=ids))
         vs = VectorStore(e._store.db_path)
         vs.register_profile("test", "mock", 2)
@@ -224,9 +272,9 @@ def exercise_files(root, seed):
             vs.record_embedding(n, "summary", "test", [1., 0.], identity=vs.capture_identity("test"))
             chunks._write(vs, f"{row}:0", row, 0, [1., 0., 0., 0.])
         vs.close()
-        saved = {p: p.read_bytes() for p in (shared, prepared, other, raw, unknown, sentinel,
+        saved = {p: p.read_bytes() for p in (shared, prepared, other, raw, old, unknown, sentinel,
                                               prep_file._file(e._store.db_path, "kept"))}
-        originals = {p: p.read_bytes() for p in (gone, old)}
+        originals = {gone: gone.read_bytes()}
         tables = ["messages", "summary_nodes", "lcm_chunk_meta", "lcm_chunk_vectors", "lcm_chunk_binary",
                   "lcm_embedding_meta", "lcm_embedding_vectors", "lcm_embedding_binary"]
 
@@ -247,7 +295,7 @@ def exercise_files(root, seed):
                 assert answer.get(field), answer
                 results[name, args.get("query")] = answer[field]
             for p in (shared, prepared, other, raw):
-                assert expand(e, p, "kept")["content"] == json.loads(saved[p])["content"]
+                assert expand(e, p, json.loads(saved[p])["session_id"])["content"] == json.loads(saved[p])["content"]
             return results
 
         before, kept_rows, found = rows(c), survivors(c), answers()
@@ -255,10 +303,10 @@ def exercise_files(root, seed):
         answer = command._doctor_clean_apply_text(e)
         e._config.embeddings_enabled = False
         copy = backup(answer)
-        assert "1 shared files" in answer and "1 already unreferenced" in answer, answer
+        assert "2 shared files" in answer and "1 file(s)" in answer, answer
         assert survivors(c) == kept_rows and answers() == found
         assert all(p.read_bytes() == content for p, content in saved.items())
-        assert not gone.exists() and not old.exists() and "error" in expand(e, gone)
+        assert not gone.exists() and "not found" in expand(e, gone)["error"]
         for t, values in rows(c).items():
             if t.startswith("lcm_"):
                 assert values == [row for row in before[t] if str(row[0]).split(":")[0] == str(kept[0])], t
@@ -361,3 +409,99 @@ print(command._doctor_clean_apply_text(e))
     finally:
         e._dag.close()
         e._store.close()
+
+
+@pytest.mark.parametrize("kind", ["result", "data_uri", "wrapped"])
+def test_expand_opens_references_in_tool_results_and_the_current_objective(tmp_path, monkeypatch, kind):
+    import base64
+    import random
+    import re
+    from hermes_lcm import engine
+    from tests.harness import engine_context, host_call
+
+    rng = random.Random(5)
+
+    def words(n):
+        return " ".join(rng.choices("river stone apple window ledger copper signal harbor".split(), k=n))
+
+    def encoded(n):
+        return base64.b64encode(rng.randbytes(n)).decode()
+
+    monkeypatch.setattr(engine, "summarize_with_escalation", lambda **k: ("Older summary of the work.", 1))
+    result = kind == "result"
+    with engine_context(tmp_path, window=60000 if result else 40000, session_id="S", conversation_id="c",
+                        fresh_tail_count=4, background_leaf_prep_enabled=False, background_merge_prep_enabled=False,
+                        depth_target_ratio=0.0, **({} if result else dict(max_assembly_tokens=9000))) as e:
+        view = [dict(role="system", content="You are an agent.")]
+        if not result:
+            raw = encoded(4000)
+            blob = "data:image/png;base64," + raw[:900] if kind == "data_uri" else "\n" + "\n".join(
+                raw[i:i+76] for i in range(0, len(raw), 76)) + "\n"
+            view += [dict(role="user", content="hello"), dict(role="assistant", content="hi"),
+                     dict(role="user", content="please inspect this screenshot " + blob + " and tell me what is wrong")]
+        seen = {}
+        for turn in range(40 if result else 60):
+            body = words(900) + " " + encoded(3300) + " end" if result else words(700)
+            call = dict(id=f"t{turn}", type="function", function=dict(name="read_file", arguments="{}"))
+            pair = [dict(role="assistant", content="running", tool_calls=[call]),
+                    dict(role="tool", tool_call_id=call["id"], content=body)]
+            if result:
+                pair = [dict(role="user", content=f"q{turn} " + words(40)), *pair,
+                        dict(role="assistant", content=f"a{turn} " + words(40))]
+            view = host_call(e, view + pair).view
+            for m in view:
+                text = str(m.get("content"))
+                if (result and m["role"] == "tool") or (not result and "Current user objective" in text):
+                    for ref in re.findall(r"\bref=([^;\]\s]+)", text):
+                        if ref not in seen:
+                            reply = e.handle_tool_call("lcm_expand", {"externalized_ref": ref})
+                            seen[ref] = "content" in json.loads(reply)
+        assert len(seen) == (31 if result else 1)
+        assert sum(seen.values()) == len(seen)
+
+
+def test_clean_removes_private_names_and_keeps_shared_rollback_marks(engine):
+    from hermes_lcm import db_bootstrap
+    from tests.test_deleted_words import remaining
+
+    s = engine._store
+    s.ensure_ingest_ledger()
+    c = s.connection
+    db_bootstrap.ensure_temporal_rollup_tables(c)
+    sid, conv = "contact:identifier_77", "old-conversation-23"
+    engine._compiled_ignore_session_patterns = compile_session_patterns([sid, "gone"])
+    row = s.append(sid, dict(role="user", content="fruit"))
+    engine._dag.add_node(SummaryNode(session_id=sid, summary="fruit", source_ids=[row]))
+    s.append("gone", dict(role="user", content="old"))
+    s.append("kept", dict(role="user", content="new"))
+    c.executemany("INSERT INTO lcm_lifecycle_state(conversation_id,current_session_id,last_finalized_session_id) "
+                  "VALUES(?,?,?)", [(conv, sid, sid), ("active", "kept", "gone")])
+    c.executemany("INSERT INTO lineage_marks(lineage,max_store_id) VALUES(?,9)",
+                  [("provisional:" + sid,), ("0123456789abcdef:gone",)])
+    c.execute("INSERT INTO ledger_meta VALUES('session_lineage:kept','0123456789abcdef:gone')")
+    keep = [("compaction_telemetry:active", "{}"), ("retained_user_anchor:prefix:gone", "{}"),
+            ("rotation_predecessor_session:kept", '"gone"'), ("rotation_predecessor_session:gone", '"older"')]
+    c.executemany("INSERT INTO metadata VALUES(?,?)", keep + [
+        ("compaction_telemetry:" + conv, conv), ("compaction_commit_proof:" + sid, sid)])
+    c.commit()
+    backup(command._doctor_clean_apply_text(engine))
+    assert set(keep) <= set(c.execute("SELECT key,value FROM metadata"))
+    assert c.execute("SELECT lineage FROM lineage_marks").fetchall() == [("0123456789abcdef:gone",)]
+    assert not {p: hits for p, hits in remaining(Path(s.db_path).parent, [sid, conv]).items()
+                if p.startswith("lcm.db")}
+
+
+def test_branch_message_and_dated_summary_each_keep_a_file(engine):
+    from hermes_lcm import db_bootstrap
+
+    c = engine._store.connection
+    db_bootstrap.ensure_temporal_rollup_tables(c)
+    first, stub = payload(engine, "first")
+    second, hint = payload(engine, "second")
+    engine._store.append("gone", dict(role="user", content="fruit"))
+    engine._store.append("branch", dict(role="user", content=stub))
+    c.execute("INSERT INTO lcm_rollups(period_kind,period_start,scope,summary,status) "
+              "VALUES('day','2026-01-01','branch',?,'ready')", (hint,))
+    c.commit()
+    backup(command._doctor_clean_apply_text(engine))
+    assert first.exists() and second.exists()

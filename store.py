@@ -921,7 +921,11 @@ def delete_message_rows(conn, predicate, args=()):
     # secure_delete. Blank their text at the same byte lengths before any row leaves the tree. The
     # original text reaches the index triggers and the records purge has already captured its owners.
     columns = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
-    fields = ("content", "tool_calls", "tool_call_id", "tool_name", "sender_id", "sender_source")
+    # Keep the exact row ids for both statements. Blanking the owner invalidates the session predicate.
+    ids = conn.execute(f"SELECT json_group_array(store_id) FROM messages WHERE {predicate}", args).fetchone()[0]
+    predicate, args = "store_id IN (SELECT value FROM json_each(?))", (ids,)
+    fields = ("session_id", "conversation_id", "content", "tool_calls", "tool_call_id",
+              "tool_name", "sender_id", "sender_source")
     blank = ", ".join(f"{key}=CAST(zeroblob(length(CAST({key} AS BLOB))) AS TEXT)"
                       for key in fields if key in columns)
     if blank:

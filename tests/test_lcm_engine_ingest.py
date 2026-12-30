@@ -352,7 +352,6 @@ class TestEngineABC:
         assert "data:image" not in anchor
         match = re.search(r";\s*ref=([^;\]\s]+)", anchor)
         assert match, anchor
-        engine._dag.add_node(SummaryNode(session_id=engine.current_session_id, summary=anchor))
         expanded = json.loads(lcm_tools.lcm_expand({"externalized_ref": match.group(1), "max_tokens": 100_000}, engine=engine))
         assert expanded["kind"] == "ingest_payload"
         assert expanded["content"] == data_uri

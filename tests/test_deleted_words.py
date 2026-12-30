@@ -62,7 +62,7 @@ def exercise(root, route, seed):
         for name in ("messages_fts", "messages_fts_stem", "nodes_fts"):
             assert c.execute(f"SELECT v FROM {name}_config WHERE k='version'").fetchone()[0] == 4
         assert c.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
-        return remaining(root, markers)
+        return remaining(root, [*markers, "gone"])
     finally:
         dag.close()
         s.close()
@@ -70,7 +70,7 @@ def exercise(root, route, seed):
 
 @pytest.mark.parametrize("route", ["store", "doctor"])
 def test_deleted_words_leave_the_database_and_journal(tmp_path, route):
-    assert exercise(tmp_path, route, 42) == {}
+    assert exercise(tmp_path, route, 102) == {}
 
 
 def test_reader_defers_cleanup_until_reopen(tmp_path):

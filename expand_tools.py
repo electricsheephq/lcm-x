@@ -450,10 +450,6 @@ def lcm_expand(args: Dict[str, Any], **kwargs: Any) -> str:
                     "error": f"Externalized payload {externalized_ref} not found in current session{_branch_note(origins)}"
                 }
             )
-        from .maintenance import file_references, stored_original
-        if not stored_original(engine._store, payload) and not any(
-                file_references(engine._store, externalized_ref)):
-            return json.dumps({"error": "No stored chat or summary refers to this file."})
         content = payload.get("content", "")
         sliced = _tools._slice_content_for_response(content, max_tokens, content_offset)
         return _tools.json.dumps(  # type: ignore[attr-defined, no-any-return]

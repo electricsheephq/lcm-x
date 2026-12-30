@@ -142,7 +142,6 @@ def test_token_threshold_can_force_externalization_below_character_threshold(mak
 
     result = engine._assemble_context({"role": "system", "content": "system"}, tail)
 
-    engine._store.append_batch(engine.current_session_id, tail)
     stub = assembled_tool(result, "token-call")["content"]
     assert stub.startswith("[Externalized tool output:")
     ref = extract_externalized_ref(stub)
