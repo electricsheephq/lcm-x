@@ -132,3 +132,15 @@ def test_relation_reads_are_batched(tmp_path, count):
         finally:
             engine._store.connection.set_trace_callback(None)
         assert 1 <= len(statements) <= 6
+
+
+def test_auto_says_that_a_fact_beside_the_given_ref_has_a_carried_time(tmp_path):
+    """The compiler writes that line itself when the answer isn't the ref it was given, but a message next to it."""
+    with engine_context(tmp_path, embeddings_enabled=False) as engine:
+        question, answer = (engine._store.append("s", dict(role=role, content=text, timestamp=STAMP + i, source="cli"))
+                            for i, (role, text) in enumerate((("user", "How long is your commute?"),
+                                                              ("assistant", "My commute is 35 minutes."))))
+        engine._store.add_message_relations([[(answer, "carried_stamp", None, 0, STAMP + 1)]])
+        result = json.loads(tools.lcm_compile_evidence(dict(
+            mode="auto", question="How long is my commute?", baseline_refs=[f"lcm:{question}:0-25"]), engine=engine))
+        assert f"lcm:{answer}:" in result["context"] and "time_uncertain: carried" in result["context"]

@@ -25,6 +25,10 @@ Removed in v0.36.0 (#1246) and ignored. Each non-default or invalid value logs o
   `lcm_compile_evidence` read the messages each time. The five `lcm_query_*` tables stay in the database, with the
   exact quotes in them after those seven days and even if a message is deleted. Three triggers add a small row for each message (ids,
   role, source and times, no text), so that an older version finds its tables complete.
+- `LCM_PREANSWER_EVIDENCE_ENABLED`, `LCM_PREANSWER_EVIDENCE_MODE`, `LCM_SELECTIVE_COMPILER_ENABLED` and
+  `LCM_SELECTIVE_COMPILER_MODEL`: stored messages put in front of the agent before it answered. The agent uses its
+  [evidence tools](#evidence-tools) itself. In older chats a person's message can still carry such a text for the model
+  (`api_content` in Hermes); it stays as it is.
 
 ## Requirements
 
@@ -1099,20 +1103,22 @@ change and a rollback to an older plugin still opens the store (the older build 
 operations over exact references. `LCM_DISABLED_TOOLS` can hide them and
 refuses direct calls to disabled tools.
 
-Automatic pre-answer evidence was removed in v0.36.0. Remove
-`LCM_PREANSWER_EVIDENCE_ENABLED`, `LCM_PREANSWER_EVIDENCE_MODE`,
-`LCM_SELECTIVE_COMPILER_ENABLED`, and `LCM_SELECTIVE_COMPILER_MODEL` from
-your environment. To gather evidence on demand, use `lcm_recall` to find
-exact references. Pass them to `lcm_compile_evidence` in `auto` mode or to
-`lcm_evidence_pack`. For arithmetic or dates, pass grounded operands and
-their exact spans to `lcm_compute`. When explicit tools use embedding-backed
-recall, they use the configured embedding provider.
+They need exact references. `lcm_recall` gives them when it is called with `detail="answer_ready"` and `seen_refs=[]`:
 
-In older Hermes chats the provider-facing `api_content` of a user message
-can still contain the original question and the evidence text added by the
-old hook. LCM-X stores ordinary user text in the message's `content` column.
-If an imported row already has evidence text in that column, it stays readable
-like other stored text. Keep the existing chat and store.
+```json
+{"query": "commute", "detail": "answer_ready", "seen_refs": []}
+```
+
+Each hit then has an `exact_ref` such as `lcm:412:0-25`. Pass them on as objects; `lcm_compile_evidence` in `auto` mode
+also takes the bare strings:
+
+```json
+{"question": "How long is my commute?", "baseline_refs": [{"exact_ref": "lcm:412:0-25"}]}
+```
+
+`lcm_compute` takes numbers and dates together with the exact places they stand in. When one of these tools searches by
+meaning, it uses the configured embedding provider, which then receives the question. With a cloud provider, read
+[what is sent there](../README.md#cloud-embedding-privacy) first.
 
 Advanced compaction, assembly, and extraction knobs are defined in `config.py`.
 
