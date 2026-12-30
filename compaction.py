@@ -3624,6 +3624,10 @@ class CompactionMixin:
         held = [{store_id for uid in names[offset] for store_id, _kind in bound.get(uid, ())} | parts.get(id(message), set())
                 for offset, message in enumerate(working)]
         early = sorted(set().union(*held) - by_id.keys())  # under the summary the list shows: a sent message joined to a reply
+        # A resumed parent cannot have covered its child's copies (#3304). Keep every actual source.
+        if host_message_uid_mode() == "on" and (extra := set(early) - spare):
+            other = self._store.get_batch_chunked(sorted(extra))
+            early = [sid for sid in early if sid not in other or other[sid]["session_id"] == self._session_id]
         if not set(early) <= spare or len(older := self._store.get_batch_chunked(early)) < len(early):
             return [], set()
         self._load_host_rewrite_overrides(list(older.values()))
