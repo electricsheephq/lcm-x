@@ -70,7 +70,6 @@ CONFIG_ROWS = (
     ('local_days', 'LCM_LOCAL_DAYS', 'bool', None),
     ('cover_notes_enabled', 'LCM_COVER_NOTES_ENABLED', 'bool', False),
     ('recent_other_chats', 'LCM_RECENT_OTHER_CHATS', 'bool', True),
-    ('summary_citation_dates', 'LCM_SUMMARY_CITATION_DATES', 'bool', True),
     # config._parse_float_env -> LCMConfig.from_env (construction time).
     ('foreground_soft_seconds', 'LCM_FOREGROUND_SOFT_SECONDS', 'float', 60.0),
     ('foreground_hard_seconds', 'LCM_FOREGROUND_HARD_SECONDS', 'float', 0.0),

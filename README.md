@@ -886,12 +886,12 @@ Pass `sort: "relevance"` to rank an `OR` query by relevance.
 
 If you said “yesterday” on Monday, the summary writer can now tell which Sunday you meant.
 Prompt 4 gives it the message number and time in the store's time zone. A tilde marks a save
-time when the send time is uncertain. The writer can still omit or misread a date.
+time or a time carried over from an earlier message. The writer can still omit or misread a date.
 `lcm_recall` shows the earliest and latest known message times for a summary in UTC.
 Those times describe the messages. An event they discuss can fall outside that range.
-LCM-X also adds the local day to eligible citations such as `(#12 on 12-04)`.
+The writer supplies dates. LCM-X leaves citations and ticket numbers as written.
 
-LCM-X still reads `LCM_SUMMARY_COVERAGE_LINE` and `LCM_SUMMARY_COVERAGE_LINE_LEGACY`.
+LCM-X still reads `LCM_SUMMARY_CITATION_DATES`, `LCM_SUMMARY_COVERAGE_LINE` and `LCM_SUMMARY_COVERAGE_LINE_LEGACY`.
 Enabling a retired setting logs one warning per setting at startup and has no effect.
 Stored summaries keep their dates and wording. A range that used to appear only when displaying
 an old summary disappears when the prompt is rebuilt. LCM-X still recognizes that earlier prompt.
@@ -904,7 +904,6 @@ To restore the previous defaults, set these environment variables and restart th
 ```dotenv
 LCM_SUMMARY_PROMPT_VERSION=1
 LCM_SUMMARY_INPUT_STAMPS=false
-LCM_SUMMARY_CITATION_DATES=false
 LCM_RECALL_SUMMARY_EVENT_TIME=false
 ```
 
@@ -923,9 +922,8 @@ LCM_RECALL_SUMMARY_EVENT_TIME=false
 | `LCM_SHUTDOWN_COMPACTION_WAIT_S` | `10.0` | Seconds shutdown waits for active compaction after taking the lifecycle lease; on timeout connections stay open for a later shutdown retry. New compactions return the host messages unchanged once shutdown starts. Finite nonnegative float, capped at `86400`; invalid values use the default. |
 | `LCM_SUMMARY_PROMPT_VERSION` | `4` | `1` uses the original prompts. `2` uses six headings, focus directives in the policy, and a 3× output ceiling. `3` keeps names paired with values in condensed summaries. `4` records rules and requests as dated events. `5` adds sender-origin guidance with stamps, terse wording and a rule's stated or implied end. The date audit reads only `YYYY-MM-DD` dates in a reply. Its unsourced-date count excludes today and dates within one day of the node's time window. With `4` or `5`, temporal rollups use the merge contract and level-3 repair uses version `1` prompts. Versions `4` and `5` warn when input stamps are off because the summariser is missing the current date. |
 | `LCM_RECALL_SUMMARY_EVENT_TIME` | `true` | Show the UTC range of known source times on summary hits. Also `lcm.recall_summary_event_time` in YAML. |
-| `LCM_SUMMARY_INPUT_STAMPS` | `true` | Add stored message times and IDs to leaf input and the current date and time to leaf and merge prompt policy. Each provider call marks real leaf labels with a fresh code. LCM-X also quotes body lines that match a label pattern. A merged message shows all source IDs joined by `+` and the earliest usable time. If the earliest and latest usable times are at least one minute apart, the stamp shows both. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
+| `LCM_SUMMARY_INPUT_STAMPS` | `true` for prompt 4 only | Add stored message times and IDs to leaf input and the current date and time to the leaf prompt. Each provider call marks real leaf labels with a fresh code. LCM-X also quotes body lines that match a label pattern. A merged message shows all source IDs joined by `+` and the earliest usable time. If the earliest and latest usable times are at least one minute apart, the stamp shows both. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
 | `LCM_SUMMARY_SENDER_PLATFORMS` | `telegram,discord,whatsapp,whatsapp_cloud,slack,signal,mattermost,matrix,sms,dingtalk,feishu,wecom,weixin,bluebubbles,qqbot,yuanbao,desktop,local` | Also `lcm.summary_sender_platforms` in config.yaml. The environment takes precedence. Enter comma-separated platform names, lowercased on load. In version `5` with stamps on, sender tags appear only when LCM-X finds sender evidence for the conversation. A tag is `USER(SENDER RECORDED)` when every covered user row has a sender from a listed platform, and `USER(NO SENDER)` otherwise. Empty or invalid values warn and keep the default. Including `*` allows every platform. A recorded sender identifies the account the host named, and establishing who typed the line requires separate evidence. |
-| `LCM_SUMMARY_CITATION_DATES` | `true` | In a new summary that covers more than one local day, write the day beside a cited message number where the line shows no date: `(#12 on 12-04)`. It needs `LCM_SUMMARY_INPUT_STAMPS=true` and prompt version `4` or `5`. Existing summaries keep their text. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
 | `LCM_SUMMARY_TIME_ZONE` | `UTC` | New summaries follow the store’s days. This IANA setting supplies the clock where no store zone is recorded, otherwise UTC if unset. An unknown or unavailable zone falls back to UTC with a config warning. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. It is also the first source of a new store's own time zone, and with `LCM_LOCAL_DAYS=true` it sets the days of any store; a change of days rebuilds the rollups. |
 | `LCM_LOCAL_DAYS` | by store | Unset: with rollups on, the store counts in the time zone Hermes shows your agent. An existing store [moves once](docs/operator-guide.md#existing-stores) if this setting and `LCM_ROLLUP_FROM_FIRST_LEVEL` are both unset. `false` means UTC days on every store. With `true`, the days, weeks and months of the rollups and of `lcm_recent` are those of `LCM_SUMMARY_TIME_ZONE` instead of UTC, and `lcm_recent` names the zone in `time_zone`. The store notes the zone its rollups were built for. After a change of zone or this setting, maintenance marks the old texts stale. A store that moved automatically uses the 45-text batch. For new stores and with `LCM_LOCAL_DAYS=true`, a zone change costs about one model call for each period with content. Hermes can pause building when it allows [one compression call at a time](docs/operator-guide.md#rollups-one-compression-call). While texts rebuild, `lcm_recent` answers from dated evidence. One store has one zone. Environment only. |
 | `LCM_RECENT_OTHER_CHATS` | `true` | `lcm_recent` also brings the text of the other local chats at the computer, and of the earlier sessions of the same conversation elsewhere. `false`: nothing is added, it reads the running chat with its last finished session only. |

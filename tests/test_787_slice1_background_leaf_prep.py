@@ -1679,7 +1679,8 @@ def test_worker_rescues_merge_append_as_one_unit(tmp_path, monkeypatch, capsys):
         request_rows = [text.count(" · USER]: ") for text in requests]
         with capsys.disabled():
             print(f"worker refusal: request rows={request_rows}, prepared={covered}")
-        assert request_rows[:2] == [2, 2]
+        assert request_rows[:2] == [2, 0]
+        assert requests[1] == f"[USER]: {original}\n\n[USER]: {original}\n\nAdded detail."
         assert tokens.count_tokens(requests[1]) < tokens.count_tokens(requests[0])
         assert covered[0] == (1, 2)
     finally:

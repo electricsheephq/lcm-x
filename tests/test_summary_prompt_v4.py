@@ -54,7 +54,7 @@ def test_policy_context_version_and_ceiling(monkeypatch, version, depth):
     assert (MERGE_CONTRACT in calls[0][0]) is (version == 4 and depth > 0)
     if version == 4:
         assert all(escalation._MERGE_PAIR_RULES not in prompt for prompt, _ in calls)
-        assert ("date unknown" in calls[0][0]) is (depth == 0)
+        assert "date unknown" in calls[0][0]
         assert "decisions in effect" not in calls[0][0]
         assert ("how things stood at the end" in calls[0][0]) is (depth == 1)
 
@@ -64,16 +64,16 @@ def test_policy_context_uses_one_clock_and_the_configured_zone(monkeypatch):
     config = LCMConfig(summary_input_stamps=True, summary_coverage_line=True, summary_time_zone="Asia/Tokyo")
     leaf = summary_stamps.summary_policy_context(config, merge=False)
     merge = summary_stamps.summary_policy_context(config, merge=True)
-    assert leaf.splitlines()[0] == merge.splitlines()[0] == CONTEXT
+    assert leaf.splitlines()[0] == CONTEXT
     assert leaf == (
         CONTEXT + "\nEach message below starts with [time · #id · ROLE]. Times are in that time zone. "
-        "A time marked ~ is when the message was saved; the message was written at or before it. "
+        "A time marked ~ is an estimate from the save time or an earlier message. "
         "When you write such a time, keep the ~ in front of it. "
         "Take times only from these brackets and from dates written in the content. Never invent a date."
     )
-    assert merge == CONTEXT
+    assert merge == ""
     config.summary_coverage_line = False
-    assert summary_stamps.summary_policy_context(config, merge=True) == CONTEXT
+    assert summary_stamps.summary_policy_context(config, merge=True) == ""
     config.summary_input_stamps = False
     assert summary_stamps.summary_policy_context(config, merge=True) == ""
 
@@ -92,7 +92,7 @@ def test_invalid_hand_built_zone_falls_back_to_utc_once(monkeypatch, caplog):
     monkeypatch.setattr(summary_stamps, "_summary_now", lambda: datetime(2026, 12, 8, 14, 40, tzinfo=timezone.utc))
     config = SimpleNamespace(summary_input_stamps=True, summary_time_zone="Invalid/Zone")
     assert summary_stamps.summary_zone(config.summary_time_zone) is timezone.utc
-    assert summary_stamps.summary_policy_context(config, merge=True) == "Now: 2026-12-08 14:40 (UTC, UTC+00:00)."
+    assert summary_stamps.summary_policy_context(config, merge=False).startswith("Now: 2026-12-08 14:40 (UTC, UTC+00:00).")
     assert [r.message for r in caplog.records if "summary annotation fallback" in r.message] == [
         "LCM summary annotation fallback (time zone): ZoneInfoNotFoundError",
     ]

@@ -112,7 +112,6 @@ from .summary_stamps import (
     LeafPolicyContext,
     Stamp,
     StampedLeafText,
-    citation_dates_enabled,
     leaf_input_label,
     leaf_policy_context,
     origin_tags_enabled,
@@ -127,8 +126,7 @@ from .summary_stamps import (
     summary_date_audit,
     summary_policy_context,
     summary_zone,
-    warn_summary_annotation,
-    with_citation_dates,
+    without_coverage_lines,
 )
 from .summary_input_clip import (
     clip_to_budget,
@@ -914,15 +912,22 @@ def summarize_leaf_chunk_with_rescue(
     cost = None if dated else label_cost
     previews = True  # #3516: a try after a failed one carries no saved previews, so it sends what main sends
 
+    refused_labels_at = None
+    plain = False
+    reserved_until = None
     while attempt_chunk and attempt_number < max_attempts:
         attempt_number += 1
+        plain_retry = attempt_number == refused_labels_at
         large_attempt = attempt_number == 1 and hidden_summary_budget is not None
         source_tokens = count_messages_tokens(attempt_chunk)
         options = {} if previews else {"previews": False}
         if clip_budget != config.leaf_chunk_tokens:
             options["budget_tokens"] = clip_budget
         cap = label_cap() if label_cap else None
-        plain = dated and not leaf_labels_fit(config, attempt_chunk, label_cost, clip_budget, cap, focus_topic)
+        # Once the plain input is too large, adding labels back would defeat the next cut.
+        plain = plain or plain_retry or (dated and not leaf_labels_fit(
+            config, attempt_chunk, label_cost, clip_budget, cap, focus_topic,
+        ))
         if plain and label_cost is not None:
             options["plain"] = True
         serialized, clipped = serialize(attempt_chunk, **options)
@@ -986,8 +991,9 @@ def summarize_leaf_chunk_with_rescue(
                 config, select_oldest_leaf_chunk, attempt_chunk, source_tokens, final=attempt_number + 1 >= max_attempts,
             )
             can_rescue = bool(rescue_chunk) and len(rescue_chunk) < len(attempt_chunk)
-        reserved_until = None
-        if large_attempt and prepared_fallback is None:
+        if not large_attempt:
+            reserved_until = None
+        elif prepared_fallback is None and not plain_retry:
             with _LARGER_INPUT_PAUSE_LOCK:
                 if (
                     hidden_summary_route is not None
@@ -1003,6 +1009,8 @@ def summarize_leaf_chunk_with_rescue(
                 hidden_summary_budget = None
                 attempt_number, max_attempts = 0, 3
                 continue
+        labelled = dated and not plain and isinstance(serialized, StampedLeafText)
+        provenance: dict[str, str] = {}
         try:
             timeout_seconds = config.summary_timeout_ms / 1000
             if budget is not None:  # #605: the chain caps each attempt; refuse here before any work
@@ -1012,7 +1020,6 @@ def summarize_leaf_chunk_with_rescue(
                 if remaining_seconds < _THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS:
                     raise SweepBudgetExhausted("threshold full sweep time budget exhausted")
                 timeout_seconds = min(timeout_seconds, remaining_seconds)
-            provenance: dict[str, str] = {}
             if budget is not None:
                 leaf_paces = budget.estimates.leaf_seconds_per_token
             sample_pace = leaf_paces is not None and source_tokens * 2 >= normal_budget and source_tokens > 0
@@ -1042,7 +1049,8 @@ def summarize_leaf_chunk_with_rescue(
                 **({"route_key_prefix": route_key_prefix} if route_key_prefix else {}),  # #787: prep keys
                 verbatim_small_source=not clipped,  # #605 F2; #947: clipped input is not whole
                 # #751: a refusal for size reaches the rescue below; without a smaller chunk it counts as before
-                context_length_rescue=can_rescue,
+                context_length_rescue=can_rescue or labelled,
+                **({"skip_l2_on_size": True} if labelled or (plain_retry and can_rescue) else {}),
                 **({"one_try": True} if large_attempt else {}),
                 **({"policy_context": attempt_context} if attempt_context else {}),
             )
@@ -1062,6 +1070,8 @@ def summarize_leaf_chunk_with_rescue(
                 with _LARGER_INPUT_PAUSE_LOCK:  # a prepared leaf can finish during a foreground call
                     rates = leaf_paces.setdefault(provenance.get("model", ""), [])
                     rates[:] = [*rates, rate][-8:]
+            if level == 3 and labelled and provenance.get("context_length_error"):
+                raise LargeSummaryInputRejected("labelled input too large")
             if level == 3 and provenance.get("context_length_error") and summary_text != source_text and can_rescue:
                 if admit_rescue is not None and not admit_rescue(rescue_chunk):  # #1147 r1: refuse before retry.
                     raise UnattributedRescueRefused()
@@ -1079,7 +1089,7 @@ def summarize_leaf_chunk_with_rescue(
                 if audit is not None:
                     date_audit_out.append(audit)
             return LeafSummaryResult(
-                attempt_chunk, source_tokens, summary_text, level, attempt_number,
+                attempt_chunk, source_tokens, summary_text, level, attempt_number + int(refused_labels_at is not None),
                 model=provenance.get("model", ""),
                 content_filter_error=bool(provenance.get("content_filter_error")),
                 # #652: no fragment; #947: a clipped source returned unchanged by the level-3 fallback is a fragment
@@ -1088,14 +1098,21 @@ def summarize_leaf_chunk_with_rescue(
         except Exception as exc:
             if isinstance(exc, (SweepBudgetExhausted, UnattributedRescueRefused)):
                 raise  # #1147 r1: budget and lineage refusals cannot be retried.
-            if (not can_rescue
-                    or not (isinstance(exc, LargeSummaryInputRejected) if large_attempt else retry_worthy(exc))):
+            if labelled and provenance.get("context_length_error") and isinstance(exc, LargeSummaryInputRejected):
+                # Same rows, previews and clip budget. Only a plain refusal can justify shortening.
+                if admit_rescue is not None and not admit_rescue(attempt_chunk):
+                    raise UnattributedRescueRefused()
+                refused_labels_at = attempt_number
+                attempt_number -= 1
+                continue
+            if (not can_rescue or not (isinstance(exc, LargeSummaryInputRejected)
+                                       or (not large_attempt and retry_worthy(exc)))):
                 raise
             if admit_rescue is not None and not admit_rescue(rescue_chunk):  # #1147 r1: refuse before retry.
                 raise UnattributedRescueRefused()
             logger.warning(
-                "LCM leaf summarization retrying with smaller oldest chunk after retry-worthy failure: %s (attempt %d/%d, %d→%d messages)",
-                exc,
+                "LCM leaf summarization retrying with smaller oldest chunk after %s (attempt %d/%d, %d→%d messages)",
+                "a context-length refusal" if provenance.get("context_length_error") else f"retry-worthy failure: {exc}",
                 attempt_number,
                 max_attempts,
                 len(attempt_chunk),
@@ -12972,16 +12989,7 @@ class LCMEngine(
             summary_date_audit(summary_text, combined_text)
             if getattr(self._config, "summary_prompt_version", 1) == 5 else None
         )
-        unannotated_summary = summary_text
-        if (level != 3 and citation_dates_enabled(self._config)
-                and (prepared is None or prepared.route_fingerprint == leaf_prep.route_fingerprint(self._config))):
-            try:
-                with self._dag._db_lock:
-                    summary_text = with_citation_dates(
-                        self._dag.connection, source_ids, "nodes", summary_text, summary_zone_name(self._config),
-                    )
-            except Exception as exc:
-                warn_summary_annotation("merged citation dates", exc)
+        summary_text = without_coverage_lines(summary_text)
         summary_tokens = count_tokens(summary_text)
         condensed_node = SummaryNode(
             session_id=self._session_id,
@@ -12994,7 +13002,7 @@ class LCMEngine(
             created_at=time.time(),
             earliest_at=earliest_at,
             latest_at=latest_at,
-            expand_hint=self._extract_expand_hint(unannotated_summary),
+            expand_hint=self._extract_expand_hint(summary_text),
         )
         if self._compaction_is_closing():
             return None

@@ -69,6 +69,10 @@ def test_legacy_bytes(tmp_path, version):
                 TEXT, 80, depth, FOCUS, CUSTOM, version, policy_context=context,
             ))
         prompts.append(escalation._build_l2_prompt(TEXT, 40, FOCUS, CUSTOM, version, policy_context=context))
+    if version == 4:
+        # The only change to these pinned prompts is the missing-date rule on merges.
+        assert sum(escalation._MERGE_DATES in p for p in prompts) == 4
+        prompts = [p.replace(escalation._MERGE_DATES, "") for p in prompts]
     assert sha256("\0".join(prompts).encode()).hexdigest() == BASE_PROMPT_HASHES[version]
 
     kwargs = dict(config=LCMConfig(summary_prompt_version=version, summary_input_stamps=True),
@@ -89,11 +93,12 @@ def test_version_5_static_contracts_and_ceiling(monkeypatch, depth):
         prompt_version=5, policy_context=CONTEXT,
     ) == ("short", 2)
     legacy_l1 = escalation._build_l1_prompt(TEXT, 80, depth, FOCUS, CUSTOM, 4, policy_context=CONTEXT)
-    legacy_l2 = escalation._build_l2_prompt(TEXT, 40, FOCUS, CUSTOM, 4, policy_context=CONTEXT)
+    legacy_l2 = escalation._build_l2_prompt(TEXT, 40, FOCUS, CUSTOM, 4, depth=depth, policy_context=CONTEXT)
     additions = LEAF_LINES + END_LINE if depth == 0 else MERGE_LINE + "".join(LEAF_LINES.splitlines(keepends=True)[-2:])
     assert all(escalation._MERGE_PAIR_RULES not in call.args[0] for call in invoke.call_args_list)
-    assert invoke.call_args_list[0].args == (legacy_l1.replace("End with:", additions + "End with:", 1), 160)
-    assert invoke.call_args_list[1].args == (legacy_l2.replace("End with:", L2_LINE + "End with:", 1), 80)
+    before = escalation._MERGE_DATES if depth else "End with:"
+    assert invoke.call_args_list[0].args == (legacy_l1.replace(before, additions + before, 1), 160)
+    assert invoke.call_args_list[1].args == (legacy_l2.replace(before, L2_LINE + before, 1), 80)
 
 
 @pytest.mark.parametrize(("raw", "expected"), [("5", 5), ("9", 4)])

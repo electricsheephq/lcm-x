@@ -6,7 +6,7 @@ from hermes_lcm import rollup_periods, summary_stamps
 from hermes_lcm.config import LCMConfig
 from tests.harness import engine_context
 
-SWITCHES = ("summary_input_stamps", "summary_citation_dates", "recall_summary_event_time")
+SWITCHES = ("summary_input_stamps", "recall_summary_event_time")
 
 
 def test_date_defaults_and_each_opt_out(monkeypatch):
@@ -51,3 +51,24 @@ def test_labels_respect_small_windows_and_a_smaller_known_model_limit():
     assert summary_stamps.leaf_label_cap(128_000, 28_000) == 28_000
     assert summary_stamps.leaf_label_cap(64_000, 40_000) == 25_600
     assert summary_stamps.leaf_label_cap(0, 28_000) == 28_000
+
+
+def test_only_version_four_defaults_to_labels(monkeypatch):
+    for version in (1, 2, 3, 4, 5):
+        monkeypatch.setenv("LCM_SUMMARY_PROMPT_VERSION", str(version))
+        monkeypatch.delenv("LCM_SUMMARY_INPUT_STAMPS", raising=False)
+        assert LCMConfig.from_env().summary_input_stamps is (version == 4)
+        assert LCMConfig(summary_prompt_version=version).summary_input_stamps is (version == 4)
+        monkeypatch.setenv("LCM_SUMMARY_INPUT_STAMPS", "true")
+        assert LCMConfig.from_env().summary_input_stamps
+
+
+def test_merge_never_dates_a_source_by_the_current_clock():
+    from hermes_lcm import escalation
+
+    context = summary_stamps.summary_policy_context(LCMConfig(), merge=True)
+    for build in (escalation._build_l1_prompt, escalation._build_l2_prompt):
+        prompt = build("Paid yesterday.\n---\nCalled on 2026-05-04.", 500, depth=1,
+                       prompt_version=4, policy_context=context, parts=2)
+        assert "date unknown" in prompt and "never invent a date" in prompt.lower()
+        assert "Now:" not in prompt

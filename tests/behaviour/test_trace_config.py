@@ -49,7 +49,6 @@ def test_scenario_override_is_visible(canonical):
         "recall_summary_event_time": True,
         "summary_prompt_version": 4,
         "summary_input_stamps": True,
-        "summary_citation_dates": True,
         "ollama_base_url": "http://127.0.0.1:11434",
         "rollup_from_first_level": None,
         "rollup_paged_read_enabled": True,

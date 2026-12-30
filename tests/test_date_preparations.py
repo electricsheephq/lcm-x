@@ -76,3 +76,106 @@ def test_dates_leave_the_prepared_piece_intact(tmp_path, provider):
         finally:
             engine.shutdown()
     assert pieces[0] == pieces[1]
+
+
+def _short_turns():
+    return [{"role": role, "content": f"Turn {i} " + "ferry " * 20, "timestamp": 1_750_000_000 + i * 7200}
+            for i in range(500) for role in ("user", "assistant")]
+
+
+@pytest.mark.parametrize("background", [False, True])
+def test_size_refusal_retries_the_whole_piece_without_labels(tmp_path, provider, background):
+    pieces = []
+    for name, settings in (("plain", MAIN), ("default", {})):
+        prompts = []
+
+        def reply(prompt):
+            prompts.append(prompt)
+            if tokens.count_tokens(prompt) > 25_500:
+                raise RuntimeError("maximum context length exceeded")
+            return SUMMARY
+
+        provider.result = reply
+        view = _short_turns()
+        engine = _engine(tmp_path / name, window=128_000, leaf_chunk_tokens=24_000, embeddings_enabled=False,
+                         background_leaf_prep_enabled=background, **settings)
+        try:
+            if background:
+                _turn_end(engine, view, tokens_now=engine.threshold_tokens)
+                pieces.append([list(p.covered_store_ids) for p in leaf_prep.ready_chain(engine._store.db_path, "conv", 0)])
+            else:
+                engine.ingest(view)
+                out = engine.compress(view, current_tokens=engine.threshold_tokens + 1)
+                assert out and out[-2:] == view[-2:]
+                pieces.append([n.source_ids for n in engine._dag.get_session_nodes("S") if n.depth == 0])
+            assert pieces[-1]
+            if name == "default":
+                assert "Now:" in prompts[0] and "Now:" not in prompts[1]
+                assert not leaf_prep._LEAF_PREP._piece_limits
+        finally:
+            engine.shutdown()
+    assert pieces[0] == pieces[1]
+
+
+@pytest.mark.parametrize("version", [1, 2, 3, 5])
+def test_other_prompt_versions_keep_the_plain_cuts(tmp_path, provider, version):
+    cuts = []
+    for name, options in (("plain", MAIN), ("default", {})):
+        settings = dict(options, summary_prompt_version=version)
+        engine = _engine(tmp_path / name, window=128_000, leaf_chunk_tokens=24_000, embeddings_enabled=False,
+                         background_leaf_prep_enabled=False, **settings)
+        try:
+            view = _short_turns()
+            engine.ingest(view)
+            out = engine.compress(view, current_tokens=engine.threshold_tokens + 1)
+            assert out and out[-2:] == view[-2:]
+            cuts.append([n.source_ids for n in engine._dag.get_session_nodes("S") if n.depth == 0])
+        finally:
+            engine.shutdown()
+    assert cuts[0] and cuts[0] == cuts[1]
+
+
+@pytest.mark.parametrize("version", [1, 2, 3, 5])
+def test_other_prompt_versions_reuse_the_plain_piece(tmp_path, provider, monkeypatch, version):
+    view = _short_turns()
+    settings = dict(window=128_000, leaf_chunk_tokens=24_000, embeddings_enabled=False, summary_prompt_version=version)
+    engine = _engine(tmp_path, **settings, summary_input_stamps=False)
+    try:
+        _turn_end(engine, deepcopy(view), tokens_now=engine.threshold_tokens)
+        piece = leaf_prep.ready_chain(engine._store.db_path, "conv", 0)[0]
+    finally:
+        engine.shutdown()
+    before = len(provider.calls)
+    monkeypatch.setattr(leaf_prep, "_LEAF_PREP", leaf_prep._LeafPrep())
+    engine = _engine(tmp_path, **settings)
+    try:
+        out = engine.compress(view, current_tokens=engine.threshold_tokens + 1)
+        assert out and out[-2:] == view[-2:]
+        assert len(provider.calls) == before
+        assert list(piece.covered_store_ids) == engine._dag.get_session_nodes("S")[0].source_ids
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("background", [False, True])
+def test_carried_time_is_marked_as_estimated(tmp_path, provider, background):
+    prompts = []
+    provider.result = lambda prompt: prompts.append(prompt) or SUMMARY
+    view = _short_turns()
+    engine = _engine(tmp_path, window=128_000, leaf_chunk_tokens=24_000, embeddings_enabled=False,
+                     background_leaf_prep_enabled=background)
+    try:
+        engine.ingest(view)
+        conn = engine._store.connection
+        with conn:
+            conn.execute("INSERT INTO message_relations(store_id,kind,related_store_id,observed_at,created_at) "
+                         "VALUES (3,'carried_stamp',2,NULL,0)")
+        if background:
+            _turn_end(engine, view, tokens_now=engine.threshold_tokens)
+        out = engine.compress(view, current_tokens=engine.threshold_tokens + 1)
+        assert out and out[-2:] == view[-2:]
+        if background:
+            assert leaf_prep.status()["promoted"]
+        assert next(line for line in prompts[0].splitlines() if " · #3 · " in line).startswith("[~")
+    finally:
+        engine.shutdown()

@@ -1,7 +1,6 @@
 """Time and source annotations for newly generated summaries."""
 
 from collections import OrderedDict
-from collections.abc import Iterator
 from dataclasses import dataclass
 import json
 import logging
@@ -163,7 +162,17 @@ def warn_summary_annotation(operation: str, exc: Exception) -> None:
     logger.warning("LCM summary annotation fallback (%s): %s", operation, type(exc).__name__)
 
 
-def best_row_time(saved: object, observed: object) -> tuple[float | None, bool]:
+def carried_stamp_ids(conn, ids):
+    # Older stores may not have the optional relation table yet.
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_relations'").fetchone():
+        return set()
+    return {row[0] for row in conn.execute(
+        "SELECT store_id FROM message_relations WHERE kind='carried_stamp' "
+        "AND store_id IN (SELECT value FROM json_each(?))", (json.dumps(ids),),
+    )}
+
+
+def best_row_time(saved: object, observed: object, *, carried=False) -> tuple[float | None, bool]:
     """Prefer a plausible host time to the store's save time."""
     if not isinstance(saved, (int, float)):
         return None, False
@@ -171,7 +180,7 @@ def best_row_time(saved: object, observed: object) -> tuple[float | None, bool]:
         isinstance(observed, (int, float))
         and _EVENT_TIME_FLOOR <= observed <= saved + _EVENT_TIME_LATE_TOLERANCE_S
     ):
-        return observed, True
+        return observed, not carried
     return saved, False
 
 
@@ -186,8 +195,10 @@ def merge_append_source_ids(store_id: int, bases: dict[int, int]) -> tuple[int, 
 
 def committed_stamp_times(conn, source_ids) -> tuple[TimeStamp, ...]:
     """Read each source row's usable time and exactness inside publication."""
+    carried = carried_stamp_ids(conn, source_ids)
     rows = conn.execute(_COVERAGE_ROWS_BY_ID, (json.dumps(source_ids),))
-    return tuple(sorted((store_id, *best_row_time(saved, observed)) for store_id, saved, observed in rows))
+    return tuple(sorted((store_id, *best_row_time(saved, observed, carried=store_id in carried))
+                        for store_id, saved, observed in rows))
 
 
 def summary_zone_name(config) -> str:
@@ -210,7 +221,7 @@ def _summary_now() -> datetime:
 def _leaf_stamp_policy(clock: str) -> str:
     return (
         clock + "\nEach message below starts with [time · #id · ROLE]. Times are in that time zone. "
-        "A time marked ~ is when the message was saved; the message was written at or before it. "
+        "A time marked ~ is an estimate from the save time or an earlier message. "
         "When you write such a time, keep the ~ in front of it. "
         "Take times only from these brackets and from dates written in the content. Never invent a date."
     )
@@ -218,7 +229,7 @@ def _leaf_stamp_policy(clock: str) -> str:
 
 def summary_policy_context(config, *, merge: bool) -> str:
     try:
-        if not getattr(config, "summary_input_stamps", False):
+        if merge or not getattr(config, "summary_input_stamps", False):
             return ""
         name = summary_zone_name(config)
         zone = summary_zone(name)
@@ -227,9 +238,7 @@ def summary_policy_context(config, *, merge: bool) -> str:
         now = _summary_now().astimezone(zone)
         offset = now.strftime("%z")
         context = f"Now: {now:%Y-%m-%d %H:%M} ({name}, UTC{offset[:3]}:{offset[3:]})."
-        if not merge:
-            return _leaf_stamp_policy(context)
-        return context
+        return _leaf_stamp_policy(context)
     except Exception as exc:
         warn_summary_annotation("date context", exc)
         return ""
@@ -493,10 +502,11 @@ def message_stamps(
     cached = {} if row_cache is None else {sid: row_cache[sid] for sid in source_ids if sid in row_cache}
     missing = [sid for sid in source_ids if sid not in cached]
     if missing:
+        carried = carried_stamp_ids(conn, missing)
         fresh = dict.fromkeys(missing)
         query = _STAMP_ROWS_WITH_SENDER if with_sender else _COVERAGE_ROWS_BY_ID
         for sid, saved, observed, *origin in conn.execute(query, (json.dumps(missing),)):
-            fresh[sid] = (best_row_time(saved, observed), origin)
+            fresh[sid] = (best_row_time(saved, observed, carried=sid in carried), origin)
         if row_cache is not None:
             row_cache.update(fresh)
         cached.update(fresh)
@@ -559,17 +569,12 @@ _COVERAGE_TIME = rf"{_COVERAGE_CLOCK}{_COVERAGE_ZONE}"
 _COVERAGE_LINE = re.compile(rf"Covers: (?:time unknown|{_COVERAGE_TIME} to {_COVERAGE_TIME}) {_COVERAGE_ID_RANGE}\.")
 
 
-_COVERAGE_ROWS_BY_NODE = """
-    WITH RECURSIVE sources(kind, id) AS (
-        SELECT 'nodes', value FROM json_each(?)
-        UNION
-        SELECT n.source_type, CAST(j.value AS INTEGER)
-        FROM sources s JOIN summary_nodes n ON s.kind = 'nodes' AND n.node_id = s.id
-        JOIN json_each(CASE WHEN json_valid(n.source_ids) THEN n.source_ids ELSE '[]' END) j
-    )
-    SELECT m.store_id, m.timestamp, m.observed_at
-    FROM sources s JOIN messages m ON s.kind = 'messages' AND m.store_id = s.id
-"""
+def without_coverage_lines(summary: str) -> str:
+    """Only legacy metadata has this exact shape. Keep ordinary prose starting with Covers:."""
+    return "".join(line for line in summary.splitlines(keepends=True)
+                   if not _COVERAGE_LINE.fullmatch(line.rstrip()))
+
+
 _COVERAGE_ROWS_BY_ID = """
     SELECT store_id, timestamp, observed_at FROM messages
     WHERE store_id IN (SELECT value FROM json_each(?))
@@ -578,188 +583,6 @@ _COVERAGE_ROWS_BY_ID = """
 _STAMP_ROWS_WITH_SENDER = _COVERAGE_ROWS_BY_ID.replace(
     "observed_at FROM", "observed_at, role, sender_source, sender_id FROM",
 )
-
-
-_CITATION_SEPARATOR = r"[ ]*(?:,|;|–|-|to|and|&|\+)[ ]*"
-_CITATION_DAY = r"~?(?:[0-9]{4}-)?[0-9]{2}-[0-9]{2}"
-# A listed number cannot start a date, and a Markdown link is not a citation.
-_CITATION = re.compile(
-    rf"(?<!\])\((#[0-9]+(?:{_CITATION_SEPARATOR}(?!{_CITATION_DAY}(?![0-9]))#?[0-9]+)*)"
-    rf"(?: on ({_CITATION_DAY})(?: to ({_CITATION_DAY}))?)?\)"
-)
-_CITATION_NUMBER = re.compile(r"[0-9]+")
-_CITATION_HEADING = re.compile(r"[ \t]*(?:#{1,6}[ \t]|\*\*[^*]+\*\*:?[ \t\r]*$)")
-_CITATION_SHORT_DATE = re.compile(r"(?<![0-9./-])#?[0-9]{1,2}[-/][0-9]{1,2}(?:st|nd|rd|th)?(?![0-9/-])", re.IGNORECASE)
-_CITATION_PADDED_DATE = re.compile(r"[0-9]{2}[-/][0-9]{2}")
-_CITATION_LIST_MARKER = r"(?:[-*+]|[0-9]{1,9}[.)])"
-_CITATION_FENCE = re.compile(rf"^ {{0,3}}(?:{_CITATION_LIST_MARKER}[ \t]+)?(`{{3,}}|~{{3,}})(.*)$")
-_CITATION_LIST_ITEM = re.compile(rf"^ {{0,3}}{_CITATION_LIST_MARKER}(?:[ \t]|$)")
-_CITATION_BLOCKQUOTE = re.compile(r"^ {0,3}>")
-_CITATION_BACKTICKS = re.compile(r"(?<!\\)(\\*)(`+)")
-_CITATION_CODE_CHAR = re.compile(r"[^\n]")
-
-
-def _mask_citation_code_spans(lines: list[str]) -> list[str]:
-    """Hide inline code while retaining the original line and column offsets."""
-    text = "\n".join(lines)
-    runs = list(_CITATION_BACKTICKS.finditer(text))
-    if not runs:
-        return lines
-
-    # A span closes at the next run of the same length. Backslashes can
-    # escape the first tick of an opener, but have no effect inside a span.
-    closing_ends: dict[int, int] = {}
-    spans = []
-    for run in reversed(runs):
-        start = run.start(2) + len(run[1]) % 2
-        if end := closing_ends.get(run.end() - start):
-            spans.append((start, end))
-        closing_ends[len(run[2])] = run.end()
-
-    parts = []
-    offset = 0
-    for start, end in reversed(spans):
-        if start < offset:
-            continue
-        parts.append(text[offset:start])
-        # A non-space mask also prevents dates from matching across code.
-        parts.append(_CITATION_CODE_CHAR.sub("\0", text[start:end]))
-        offset = end
-    parts.append(text[offset:])
-    return "".join(parts).split("\n")
-
-
-def _citation_prose_lines(lines: list[str]) -> Iterator[str | None]:
-    """Yield masked prose lines and None for each line of a fenced block."""
-    fence = ""
-    paragraph: list[str] = []
-    for line in lines:
-        if fence:
-            stripped = line.strip()
-            if stripped.startswith(fence) and not stripped.strip(fence[0]):
-                fence = ""
-            yield None
-            continue
-        marker = _CITATION_FENCE.match(line)
-        if marker and (marker[1][0] == "~" or "`" not in marker[2]):
-            yield from _mask_citation_code_spans(paragraph)
-            paragraph.clear()
-            fence = marker[1]
-            yield None
-        elif not line.strip() or _CITATION_HEADING.match(line):
-            yield from _mask_citation_code_spans(paragraph)
-            paragraph.clear()
-            yield from _mask_citation_code_spans([line])
-        else:
-            if _CITATION_LIST_ITEM.match(line) or (
-                paragraph and _CITATION_BLOCKQUOTE.match(line)
-                and not _CITATION_BLOCKQUOTE.match(paragraph[-1])
-            ):
-                yield from _mask_citation_code_spans(paragraph)
-                paragraph.clear()
-            paragraph.append(line)
-    yield from _mask_citation_code_spans(paragraph)
-
-
-def citation_dates_enabled(config) -> bool:
-    return (
-        getattr(config, "summary_citation_dates", False)
-        and getattr(config, "summary_input_stamps", False)
-        and getattr(config, "summary_prompt_version", 1) in (4, 5)
-    )
-
-
-def _citation_numbers(match: re.Match[str]) -> list[int]:
-    return [int(number) for number in _CITATION_NUMBER.findall(match[1])]
-
-
-def _annotate_citation_dates(
-    summary: str, cited_days: dict[int, tuple[str, bool] | None], day_bounds: tuple[str, str] | None,
-) -> str:
-    """Date known citations using the bounds of all source rows."""
-    def own(match: re.Match[str]) -> bool:
-        return all(number in cited_days for number in _citation_numbers(match))
-
-    many_days = day_bounds is not None and day_bounds[0] != day_bounds[1]
-    cut = 5 if day_bounds is not None and day_bounds[0][:4] == day_bounds[1][:4] else 0
-
-    def format_day(day: str, exact: bool) -> str:
-        return ("" if exact else "~") + day[cut:]
-
-    lines = []
-    heading_days: set[tuple[int | None, int, int]] = set()
-    original_lines = summary.split("\n")
-    for line, visible in zip(original_lines, _citation_prose_lines(original_lines), strict=True):
-        if visible is None or _COVERAGE_LINE.fullmatch(line.rstrip()) or line.lstrip().startswith("Expand for details about:"):
-            lines.append(line)
-            continue
-        # A known citation like (#11-12) is a range, even if it looks like a date.
-        prose = _CITATION.sub(lambda match: "()" if own(match) else match[0], visible)
-        prose = _CITATION_SHORT_DATE.sub(
-            lambda match: match[0] if _CITATION_PADDED_DATE.fullmatch(match[0]) else " ", prose,
-        )
-        prose_days = {(year, month, day) for year, month, day in _source_date_keys(prose)
-                      if 1 <= month <= 12 and 1 <= day <= 31}
-        if _CITATION_HEADING.match(visible):
-            heading_days = prose_days
-        shown: set[str] = set()
-
-        def annotate(match: re.Match[str]) -> str:
-            if visible[match.start()] != "(":
-                return match[0]
-            # An explicitly named issue or pull request can share a number with a source row.
-            if re.search(r"\b(?:issue|PR|pull request)\s*$", visible[:match.start()], re.I):
-                return match[0]
-            numbers = _citation_numbers(match)
-            if not all(number in cited_days for number in numbers):
-                return match[0]
-            days = [day for number in numbers if (day := cited_days[number]) is not None]
-            if not many_days or len(days) != len(numbers):
-                return f"({match[1]})"
-            first = min(days, key=lambda day: (day[0], not day[1]))
-            last = max(days)
-            endpoints = {first[0], last[0]}
-            heading_has_days = all(
-                (int(day[:4]), int(day[5:7]), int(day[8:])) in heading_days
-                or (cut and (None, int(day[5:7]), int(day[8:])) in heading_days)
-                for day in endpoints
-            )
-            if not match[2] and (prose_days or endpoints <= shown or heading_has_days):
-                return match[0]
-            shown.update(endpoints)
-            span = format_day(*first)
-            if first[0] != last[0]:
-                span += f" to {format_day(*last)}"
-            return f"({match[1]} on {span})"
-
-        lines.append(_CITATION.sub(annotate, line))
-    return "\n".join(lines)
-
-
-def with_citation_dates(conn, source_ids, source_type: str, summary: str, time_zone: str) -> str:
-    """Only number references to messages below this summary can acquire a day."""
-    cited = {number for match in _CITATION.finditer(summary) for number in _citation_numbers(match)}
-    if not cited:
-        return summary
-    zone = summary_zone(time_zone)
-    query = _COVERAGE_ROWS_BY_NODE if source_type == "nodes" else _COVERAGE_ROWS_BY_ID
-    days = {}
-    first = last = None
-    for store_id, saved, observed in conn.execute(query, (json.dumps(source_ids),)):
-        epoch, exact = best_row_time(saved, observed)
-        if store_id in cited:
-            days[store_id] = None
-        if epoch is None:
-            continue
-        try:
-            day = datetime.fromtimestamp(epoch, zone).date().isoformat()
-        except (OverflowError, OSError, ValueError):
-            continue
-        first = min(first, day) if first else day
-        last = max(last, day) if last else day
-        if store_id in cited:
-            days[store_id] = (day, exact)
-    return _annotate_citation_dates(summary, days, (first, last) if first else None) if days else summary
 
 
 _ISO_DATE = re.compile(r"(?<![0-9])[0-9]{4}-[0-9]{2}-[0-9]{2}(?![0-9])")

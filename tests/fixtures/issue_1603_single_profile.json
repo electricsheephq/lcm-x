@@ -132,8 +132,7 @@
     "codex_gpt55_autoraise_enabled": true,
     "condensation_fanin": 4,
     "config_source_warnings": [
-      "LCM_LEAF_TARGET_RATIO has no effect while the minimum equals the maximum; set LCM_LEAF_TARGET_MAX_TOKENS",
-      "LCM_SUMMARY_CITATION_DATES has no effect unless LCM_SUMMARY_INPUT_STAMPS=true and LCM_SUMMARY_PROMPT_VERSION is 4 or 5"
+      "LCM_LEAF_TARGET_RATIO has no effect while the minimum equals the maximum; set LCM_LEAF_TARGET_MAX_TOKENS"
     ],
     "config_sources": {
       "recall_snippet_window_hits": "default",
@@ -280,12 +279,11 @@
     "summary_circuit_breaker_cooldown_seconds": 300,
     "summary_circuit_breaker_failure_threshold": 2,
     "summary_circuit_breaker_rejection_threshold": 6,
-    "summary_citation_dates": true,
     "summary_fallback_models": [
       "fixture-a",
       "fixture-b"
     ],
-    "summary_input_stamps": true,
+    "summary_input_stamps": false,
     "summary_model": "",
     "summary_prefix_target_ratio": 0.0,
     "summary_prefix_target_tokens": 0,

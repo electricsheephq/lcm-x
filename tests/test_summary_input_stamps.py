@@ -557,7 +557,7 @@ def test_invalid_row_time_keeps_other_stamps(tmp_path, monkeypatch, prepared, sa
 
 
 def test_sorted_rescue_prefix_keeps_stamps_attached_to_messages(tmp_path, monkeypatch):
-    instance = _engine(tmp_path, summary_input_stamps=True)
+    instance = _engine(tmp_path, summary_input_stamps=True, summary_prompt_version=1)
     seen = []
 
     def summarize(**kwargs):
@@ -1316,7 +1316,7 @@ def test_stamped_foreground_rescues_merge_append_as_one_unit(tmp_path, monkeypat
         instance.ingest(view)
         instance.compress(view, current_tokens=instance.threshold_tokens + 1)
         leaves = [node.source_ids for node in instance._dag.get_session_nodes("S") if node.depth == 0]
-        request_rows = [len(re.findall(r"^\[[^\n]* · USER\]:", text, re.MULTILINE)) for text in requests]
+        request_rows = [len(re.findall(r"^\[(?:[^\n]* · )?USER\]:", text, re.MULTILINE)) for text in requests]
         with capsys.disabled():
             print(f"foreground refusal: request rows={request_rows}, leaves={leaves}")
         assert request_rows == [2, 2]

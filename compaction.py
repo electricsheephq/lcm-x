@@ -96,7 +96,6 @@ from .summary_stamps import (
     summary_zone_name,
     DateAudit,
     SenderOrigins,
-    citation_dates_enabled,
     committed_stamp_times,
     dates_by_default,
     leaf_label_cap,
@@ -109,7 +108,6 @@ from .summary_stamps import (
     stamped_leaf_transcript_cap,
     summary_policy_context,
     warn_summary_annotation,
-    with_citation_dates,
 )
 from .survival_fit import _RECOVERY_THRESHOLD_SHARE
 from .tokens import count_message_tokens, count_messages_tokens, count_tokens
@@ -390,7 +388,6 @@ class _LeafState:
     summary_order: Optional[Dict[int, int]] = None  # #2007: id(summary input row) -> store-order rank
     selected_raw_chunk: List[Dict[str, Any]] = field(default_factory=list)
     prepared: Any = None
-    input_stamped: bool = False
     pending_escapes: list = field(default_factory=list)
     sources: Dict[int, Dict[str, Any]] = field(default_factory=dict)
     anchor_claims: Dict[int, List[int]] = field(default_factory=dict)
@@ -5709,9 +5706,6 @@ class CompactionMixin:
                 self._leaf_rescue_admit = admit_rescue
                 self._leaf_summary_order = leaf.summary_order  # #2007: the serializer reads this leaf in store order
                 summary_kwargs: dict[str, Any] = {"focus_topic": state.focus_topic}
-                # A fallback or an older preparation can have no message numbers.
-                leaf.input_stamped = (bool(getattr(leaf.prepared, "stamp_times", None))
-                                      if leaf.prepared is not None else bool(stamps and policy_context))
                 if leaf.prepared is None and stamps and policy_context:
                     summary_kwargs.update(stamps=stamps, policy_context=policy_context)
                 if leaf.hidden_summary_budget is not None:
@@ -5837,16 +5831,6 @@ class CompactionMixin:
                 leaf.selected_raw_len = end if end <= first_unproved else 0
         leaf.remaining_messages = state.working_messages[leaf.leading_anchor_count + leaf.selected_raw_len:]
         earliest_at, latest_at = note.time_bounds if note is not None else self._store.get_time_bounds(leaf.source_store_ids)
-        unannotated_summary = leaf.summary_text
-        if (note is None and leaf.level != 3 and leaf.input_stamped and leaf.summary_input_chunk
-                and citation_dates_enabled(self._config)):
-            try:
-                leaf.summary_text = with_citation_dates(
-                    self._store.connection, leaf.source_store_ids, "messages", leaf.summary_text,
-                    summary_zone_name(self._config),
-                )
-            except Exception as exc:
-                warn_summary_annotation("leaf citation dates", exc)
         leaf.summary_tokens = count_tokens(leaf.summary_text)
 
         leaf.node = SummaryNode(
@@ -5860,7 +5844,7 @@ class CompactionMixin:
             created_at=time.time(),
             earliest_at=earliest_at,
             latest_at=latest_at,
-            expand_hint=self._extract_expand_hint(unannotated_summary),
+            expand_hint=self._extract_expand_hint(leaf.summary_text),
         )
         leaf.published_frontier = (
             max(leaf.consumed_store_ids) if leaf.consumed_store_ids else 0

@@ -756,9 +756,8 @@ Useful environment variables:
 | `LCM_EXPANSION_CONTEXT_TOKENS` | `32000` | Context budget used by the auxiliary LLM for `lcm_expand_query` |
 | `LCM_SUMMARY_TIMEOUT_MS` | `120000` | Timeout for one summarization call (inherits `auxiliary.compression.timeout` when that is set); the foreground time budget can cut a call shorter. While neither is set, a day rollup gets 300 seconds a call and a week or month rollup 600. For this, exactly 120 in the Hermes profile counts as not set, because older Hermes versions saved their default there. |
 | `LCM_SUMMARY_PROMPT_VERSION` | `4` | Selects version `1`, `2`, `3`, `4`, or `5`. Unsupported values fall back to `4` with a config warning. See [Summary prompt version](#summary-prompt-version). |
-| `LCM_SUMMARY_INPUT_STAMPS` | `true` | Add message IDs and times to leaf summary input and the current date and time to leaf and merge prompt policy. A tilde marks save times. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
+| `LCM_SUMMARY_INPUT_STAMPS` | `true` for prompt 4 only | Add message IDs and times to leaf summary input and the current date and time to the leaf prompt. A tilde marks an estimate. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
 | `LCM_SUMMARY_SENDER_PLATFORMS` | `telegram,discord,whatsapp,whatsapp_cloud,slack,signal,mattermost,matrix,sms,dingtalk,feishu,wecom,weixin,bluebubbles,qqbot,yuanbao,desktop,local` | Version `5` sender allowlist with stamps. Empty or invalid values warn and keep the default. Including `*` allows every platform. |
-| `LCM_SUMMARY_CITATION_DATES` | `true` | In a new summary that covers more than one local day, write the day beside a cited message number where the line shows no date. Needs `LCM_SUMMARY_INPUT_STAMPS=true` and prompt version `4` or `5`. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
 | `LCM_SUMMARY_TIME_ZONE` | `UTC` | New summaries follow the store’s days. This IANA setting supplies the clock where no store zone is recorded, otherwise UTC if unset. Unknown or unavailable zones fall back to UTC with a config warning. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. It is also the first source of a new store's own time zone, and with `LCM_LOCAL_DAYS=true` it sets the days of any store; a change of days rebuilds the rollups. See [Local days](#local-days). |
 | `LCM_TEMPORAL_ROLLUPS_ENABLED` | `true` | Build day, week and month summaries after compactions and in other background passes, as with the previous defaults. |
 | `LCM_ROLLUP_PAGED_READ_ENABLED` | `true` | Enables paged reads in day, week and month rollup builds. Pages hold 4,096 rows, plus one where needed to detect another page or overflow. The build fails above 65,536 scope or aggregate sources, lineage roots, nodes or edges. Set to `false` to use the 4,096-row work limit. Command inspection, recent retrieval and the maintenance existence check still read a rollup's sources in one statement. |
@@ -818,10 +817,10 @@ Useful environment variables:
 
 If you said “yesterday” on Monday, the summary writer can now tell which Sunday you meant.
 Prompt 4 gives it the message number and time in the store's time zone. A tilde marks a save
-time when the send time is uncertain. The writer can still omit or misread a date.
+time or a time carried over from an earlier message. The writer can still omit or misread a date.
 `lcm_recall` shows the earliest and latest known message times for a summary in UTC.
 Those times describe the messages. An event they discuss can fall outside that range.
-LCM-X also adds the local day to eligible citations such as `(#12 on 12-04)`.
+The writer supplies dates. LCM-X leaves citations and ticket numbers as written.
 
 Times add text to each request to write a summary. The output limit stays the same.
 To restore the previous defaults, set these environment variables and restart the agent.
@@ -829,11 +828,10 @@ To restore the previous defaults, set these environment variables and restart th
 ```dotenv
 LCM_SUMMARY_PROMPT_VERSION=1
 LCM_SUMMARY_INPUT_STAMPS=false
-LCM_SUMMARY_CITATION_DATES=false
 LCM_RECALL_SUMMARY_EVENT_TIME=false
 ```
 
-LCM-X still reads `LCM_SUMMARY_COVERAGE_LINE` and `LCM_SUMMARY_COVERAGE_LINE_LEGACY`.
+LCM-X still reads `LCM_SUMMARY_CITATION_DATES`, `LCM_SUMMARY_COVERAGE_LINE` and `LCM_SUMMARY_COVERAGE_LINE_LEGACY`.
 Enabling a retired setting logs one warning per setting at startup and has no effect.
 Stored summaries keep their dates and wording. A range that used to appear only when displaying
 an old summary disappears when the prompt is rebuilt. LCM-X still recognizes that earlier prompt.
@@ -866,7 +864,7 @@ A leaf stored whole has no per-call code.
 
 Versions `4` and `5` warn when `LCM_SUMMARY_INPUT_STAMPS` is off because the summariser is missing the current date.
 A leaf that fits the store-whole token bound only without stamps will need a summary call when stamps are enabled.
-A tilde marks a stored save time when a plausible host time is unavailable. Each provider call marks real leaf
+A tilde marks a save time or a time carried over from an earlier message. Each provider call marks real leaf
 labels with a fresh code. LCM-X also quotes body lines that match a label pattern with `> `, including the first line.
 A merged message shows every source ID joined by `+` and the earliest usable time. If the earliest and latest
 usable times are at least one minute apart, the stamp shows both. Version `5` marks a user label
@@ -985,9 +983,10 @@ derived lines from the prompt. A summary that LCM-X restores from a stored copy 
 and such a chat can still store those messages twice. The same can happen after you restore a
 database backup that is older than the derived line while Hermes still holds the newer prompt.
 
-With `LCM_SUMMARY_CITATION_DATES=true`, input stamps and prompt 4 or 5, LCM-X adds the day
-of a cited message to undated lines in new summaries spanning several days. A bare `(#12)`
-can mean a message or a ticket. Explicit issue and PR references stay as written.
+A number like `(#12)` can identify a ticket or a message. LCM-X leaves it as written.
+If the model refuses a labelled piece for size, prompt 4 retries the same messages without labels
+before shortening the piece. When merging summaries, the writer gets no current clock and is
+asked to write “date unknown” where a source has no date. New merges omit copied coverage lines.
 
 Versions `4` and `5` use their own merge contracts in the first temporal rollup prompt and their level-2
 contracts on retry. Level-3 repair uses version `1` prompts at the node's depth. Both paths use plain input

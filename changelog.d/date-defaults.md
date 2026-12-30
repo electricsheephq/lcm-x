@@ -1,8 +1,7 @@
-- New summaries use message times to work out dates like “three days ago”. A tilde marks an
-  estimated time. Search shows when the messages behind a summary were written. Old summaries
-  keep their text, including any `Covers:` line. New ones omit that line. LCM-X picks the
-  messages first, even when preparing a summary in the background. It leaves out time labels
-  if they would crowd out messages or tool previews. This happens most often in
-  windows under 64,000 tokens. To restore the old defaults, set `LCM_SUMMARY_PROMPT_VERSION=1`,
-  `LCM_SUMMARY_INPUT_STAMPS=false`, `LCM_SUMMARY_CITATION_DATES=false` and
-  `LCM_RECALL_SUMMARY_EVENT_TIME=false`, then restart the agent.
+- Prompt 4 gives the summary writer message times when they fit. A tilde marks a save time or a
+  time carried over from another message. If the model refuses the request for size, LCM-X tries
+  the same messages without labels before shortening it. Other prompt versions keep labels off
+  by default. LCM-X no longer adds dates to ticket numbers or citations. It still reads
+  `LCM_SUMMARY_CITATION_DATES` and ignores it. Old summaries keep their text. New merges omit
+  copied coverage lines and ask the writer to mark missing dates as unknown. Search shows
+  the time range of the messages behind a summary.

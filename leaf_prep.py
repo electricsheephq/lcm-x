@@ -52,7 +52,7 @@ from .summary_attempt import is_summary_context_length_error, is_summary_quota_e
 from .summary_input_clip import share_previews
 from .summary_prefix import is_cover_note
 from .summary_stamps import (
-    dates_by_default, leaf_label_cap, summary_zone_name,
+    StampedLeafText, dates_by_default, leaf_label_cap, summary_zone_name,
     DateAudit, SenderOrigins, TimeStamp, UserOriginTags, merge_append_source_ids, origin_tags_enabled,
     stamped_leaf_cost, stamped_leaf_transcript_cap, user_origin_flags, user_origin_snapshot, warn_summary_annotation,
 )
@@ -1361,6 +1361,7 @@ class _LeafPrep:
         from .head_copy import is_known_head_copy
         from .summary_stamps import (
             best_row_time,
+            carried_stamp_ids,
             leaf_policy_context,
             stamps_from_row_times,
             summary_policy_context,
@@ -1449,9 +1450,10 @@ class _LeafPrep:
                     index: merge_append_source_ids(row["store_id"], merge_append_bases)
                     for index, row in enumerate(rows)
                 }
+                carried = carried_stamp_ids(conn, list(stamp_rows))
                 times = {
                     source_id: best_row_time(stamp_rows[source_id].get("timestamp"),
-                                             stamp_rows[source_id].get("observed_at"))
+                                             stamp_rows[source_id].get("observed_at"), carried=source_id in carried)
                     for source_id in {sid for ids in stamp_groups.values() for sid in ids}
                 }
                 budget_stamps = stamps_from_row_times(stamp_groups, times)
@@ -2036,6 +2038,9 @@ class _PrepCall:
                 key = self.job.route_identity, model
                 limits = self.state._piece_limits
                 refused = is_summary_context_length_error(result.error)
+                # A refusal of optional labels says nothing about the limit for plain pieces.
+                if refused and dates_by_default(self.job.config) and isinstance(prompt, StampedLeafText):
+                    return result
                 error = str(result.error).lower()
                 timeout = isinstance(result.error, TimeoutError) or "timed out" in error or "timeout" in error
                 if refused or (timeout and not self.job.leaf_paces.get(model)
@@ -2263,7 +2268,6 @@ def _enqueue(engine, history, tokens: int, threshold: int, window: int) -> bool:
 
 def _cut_publisher(engine, job, cut):
     from .sqlite_util import _is_ingest_busy_error, _temporary_sqlite_busy_timeout
-    from .summary_stamps import citation_dates_enabled, with_citation_dates
 
     owner, call, turn = weakref.ref(engine), engine._compress_calls, _LEAF_PREP._turn_ends.get(job.key)
     def publish(leaf, rows):
@@ -2293,11 +2297,6 @@ def _cut_publisher(engine, job, cut):
                     or _LEAF_PREP._turn_ends.get(job.key) != turn or not e._config.background_leaf_prep_enabled):
                 return False
             text = leaf.summary
-            if leaf.level != 3 and getattr(leaf, "stamp_times", None) and citation_dates_enabled(job.config):
-                try:
-                    text = with_citation_dates(e._store.connection, ids, "messages", text, summary_zone_name(job.config))
-                except Exception as exc:
-                    warn_summary_annotation("prepared citation dates", exc)
             first, last = e._store.get_time_bounds(ids)
             node = SummaryNode(session_id=job.session_id, summary=text, source_ids=ids, token_count=count_tokens(text),
                                source_token_count=leaf.source_tokens, earliest_at=first, latest_at=last,

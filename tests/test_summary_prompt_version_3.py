@@ -199,11 +199,6 @@ def test_prompt_version_uses_only_the_environment(monkeypatch, tmp_path, profile
         assert loaded.config_sources["summary_prompt_version"] == (f"env:{selector}" if expected == 3 else "default")
         warnings = [warning for warning in loaded.config_source_warnings if selector in warning]
         expected_warnings = [f"unsupported env {selector}={int(raw)!r} ignored; using 4"] if raw in ("0", "6") else []
-        if expected == 3:
-            expected_warnings.append(
-                "LCM_SUMMARY_CITATION_DATES has no effect unless "
-                "LCM_SUMMARY_INPUT_STAMPS=true and LCM_SUMMARY_PROMPT_VERSION is 4 or 5"
-            )
         assert warnings == expected_warnings
 
 

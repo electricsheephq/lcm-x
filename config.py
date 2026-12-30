@@ -1277,7 +1277,7 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("summary_input_stamps", "LCM_SUMMARY_INPUT_STAMPS", bool),
     _EnvFieldSpec("summary_coverage_line", "LCM_SUMMARY_COVERAGE_LINE", bool, removed="v0.36.0"),
     _EnvFieldSpec("summary_coverage_line_legacy", "LCM_SUMMARY_COVERAGE_LINE_LEGACY", bool, removed="v0.36.0"),
-    _EnvFieldSpec("summary_citation_dates", "LCM_SUMMARY_CITATION_DATES", bool),
+    _EnvFieldSpec("summary_citation_dates", "LCM_SUMMARY_CITATION_DATES", bool, removed="v0.36.0"),
     _EnvFieldSpec("summary_time_zone", "LCM_SUMMARY_TIME_ZONE", str),
     _EnvFieldSpec("summary_sender_platforms", "LCM_SUMMARY_SENDER_PLATFORMS", str),
     _EnvFieldSpec("extraction_enabled", "LCM_EXTRACTION_ENABLED", bool, removed="v0.36.0"),
@@ -1897,7 +1897,7 @@ class LCMConfig:
     hermes_context_timeout_seconds: float = 0.0
     background_merge_prep_enabled: bool = True
 
-    summary_input_stamps: bool = True
+    summary_input_stamps: bool | None = None  # Only prompt 4 opts in by default.
     summary_coverage_line: bool = False  # Removed in v0.36.0; read and ignored.
     summary_time_zone: str = "UTC"
     summary_sender_platforms: str = DEFAULT_SUMMARY_SENDER_PLATFORMS
@@ -1905,7 +1905,7 @@ class LCMConfig:
     recall_exact_rerun_enabled: bool = False  # Removed in v0.36.0; read and ignored.
     rollup_paged_read_enabled: bool = True
     # The citation-date switch came after the history switches; appended last for the same reason.
-    summary_citation_dates: bool = True
+    summary_citation_dates: bool = False  # Removed in v0.36.0; read and ignored.
     rollup_builds_per_turn: int = 0  # Removed in v0.36.0; read and ignored.
     rollup_lookback_days: int = 90  # Removed in v0.36.0; read and ignored.
     summary_coverage_line_legacy: bool = False  # Removed in v0.36.0; read and ignored.
@@ -1948,6 +1948,8 @@ class LCMConfig:
         return name
 
     def __post_init__(self):
+        if self.summary_input_stamps is None:
+            self.summary_input_stamps = self.summary_prompt_version == 4
         self.summary_time_zone = self._checked_summary_zone(self.summary_time_zone, self.config_source_warnings)
         self.summary_sender_platforms = self._checked_summary_sender_platforms(
             self.summary_sender_platforms, self.config_source_warnings,
@@ -2226,6 +2228,7 @@ class LCMConfig:
             warning = f"unsupported env LCM_SUMMARY_PROMPT_VERSION={c.summary_prompt_version!r} ignored; using 4"
             c.summary_prompt_version, source = 4, "default"
         _record("summary_prompt_version", source, warning)
+        c.summary_input_stamps = c.summary_prompt_version == 4  # An explicit override is parsed below.
         fill_key = "LCM_EMBEDDING_REQUEST_FILL"
         c.embedding_request_fill, source, warning = _parse_float_env_with_source(
             fill_key, c.embedding_request_fill
@@ -2292,13 +2295,6 @@ class LCMConfig:
             config_source_warnings.append(
                 "LCM_SUMMARY_PROMPT_VERSION 4 and 5 expect LCM_SUMMARY_INPUT_STAMPS=true; "
                 "without it the summariser is not told the current date"
-            )
-        if c.summary_citation_dates and (
-            not c.summary_input_stamps or c.summary_prompt_version not in (4, 5)
-        ):
-            config_source_warnings.append(
-                "LCM_SUMMARY_CITATION_DATES has no effect unless "
-                "LCM_SUMMARY_INPUT_STAMPS=true and LCM_SUMMARY_PROMPT_VERSION is 4 or 5"
             )
 
         c.survival_fit_notice = c.survival_fit_notice.strip().lower()
