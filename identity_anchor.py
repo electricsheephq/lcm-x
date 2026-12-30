@@ -556,10 +556,16 @@ class IdentityAnchorMixin:
             matched[idx] = [next(r for r, _forms in by_stamp[stamps[idx]] if int(r["store_id"]) == store_id)]
             if idx >= start:
                 plan["replayed"].add(idx)
-        # #4013: the emergency cut gives the summary a new stamp. Only its first kept row can supply the media.
+        # #4013: a cut can skip uncovered turns. The absorbed id places the saved media behind the summary.
+        # With ids off, only the first row after coverage and its immediate follower can prove the join.
         head = int(messages[0].get("role") == "system")
         if start <= head < n and head not in matched and head not in plan["replayed"]:
-            media = self._identity_anchor_carried_media(messages[head], consumed, matched.get(head + 1))
+            try:
+                media = self._identity_anchor_carried_media(messages[head], consumed, matched.get(head + 1))
+            except Exception as exc:
+                self._raise_ingest_busy(exc)
+                logger.warning("LCM joined media: read failed (%s); storing it as before", type(exc).__name__)
+                media = None
             if media is not None:
                 row, shown = media
                 plan.setdefault("ws", []).append((row, shown))
@@ -1725,7 +1731,7 @@ class IdentityAnchorMixin:
         return None
 
     def _identity_anchor_carried_media(self, message, consumed, following):
-        """A saved picture or sound immediately after the summary's coverage. Compare the whole suffix literally:
+        """A saved picture or sound after the summary's coverage. Compare the whole suffix literally:
         Hermes can join new words behind a mark too. Only the media text is a rewrite of the stored row."""
         text = message.get("content")
         if (message.get("role") != "user" or message.get("tool_calls") or message.get("tool_call_id")
@@ -1738,24 +1744,31 @@ class IdentityAnchorMixin:
         covered = self._dag.coverage_end(nodes)
         if not covered:
             return None
-        rows = self._store.get_range(self._session_id, covered + 1, limit=1, conversation_id=self._conversation_id)
-        if not rows or (row := rows[0])["role"] != "user" or row["store_id"] in consumed:
-            return None
         from .config import host_message_uid_mode
         from .host_uid import _valid_uid
 
         if host_message_uid_mode() == "off":
-            # Without an absorbed id, require the next occurrence to place this head in the replay too.
-            if not following or following[0]["store_id"] <= row["store_id"]:
+            rows = self._store.get_range(self._session_id, covered + 1, limit=2, conversation_id=self._conversation_id)
+            if not following or len(rows) != 2 or following[0]["store_id"] != rows[1]["store_id"]:
                 return None
         else:
             joined = message.get("_absorbed_message_uids")
             if not isinstance(joined, (list, tuple)) or len(joined) != 1 or not _valid_uid(joined[0]):
                 return None
-            lineage = self._host_uid_lineage_key()[0]
-            bound = self._store.host_uid_bindings_for(lineage, joined).get(joined[0], ()) if lineage else ()
-            if {sid for sid, _kind in bound} != {row["store_id"]}:
+            lineage, problem = self._host_uid_lineage_key()
+            if problem == "read_error":
+                logger.warning("LCM joined media: could not read the lineage; storing it as before")
                 return None
+            bound = self._store.host_uid_bindings_for(lineage, joined).get(joined[0], ()) if lineage else ()
+            if len(bound) != 1 or bound[0][0] <= covered:
+                return None
+            sid = bound[0][0]
+            rows = self._store.get_range(self._session_id, sid, end_id=sid, conversation_id=self._conversation_id)
+            if len(rows) != 1:
+                return None
+        row = rows[0]
+        if row["role"] != "user" or row["store_id"] in consumed:
+            return None
         stored = self._message_replay_identity(row, stored_row=True)
         rest = text[end + 2:]
         if not _lossy(stored) and any(rest in (form, _host_media_cut(form))

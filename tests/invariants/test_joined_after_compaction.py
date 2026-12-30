@@ -1,4 +1,5 @@
 """What the next agent sees after a cut, an update or a stopped compaction."""
+import sqlite3
 import sys
 from contextlib import contextmanager
 from copy import deepcopy
@@ -11,7 +12,7 @@ from hermes_lcm import host_uid_emit, message_content
 from hermes_lcm.compaction import CompactionMixin
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
-from tests.test_host_uid_shadow import _state_db
+from tests.test_host_uid_shadow import _counts, _state_db
 from tests.test_issue_581_582_store_complete_survival import _covered, _rows, _stage, summaries as summaries
 from tests.test_issue_2989_picture_message_once import FORMS, asked, saved
 
@@ -38,10 +39,8 @@ def host(tmp_path, monkeypatch):
     monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "shadow")
 
 
-@pytest.mark.parametrize("mode", ["shadow", "on", "off"])
-@pytest.mark.parametrize("times", [False, True])
-def test_saved_picture_behind_a_summary_is_not_a_new_question(tmp_path, monkeypatch, mode, times):
-    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+@pytest.fixture
+def stamps(monkeypatch):
     stamps, clock = ModuleType("gateway.message_timestamps"), ModuleType("hermes_time")
 
     def formatted(at, tz=timezone.utc):
@@ -53,36 +52,89 @@ def test_saved_picture_behind_a_summary_is_not_a_new_question(tmp_path, monkeypa
     monkeypatch.setitem(sys.modules, clock.__name__, clock)
     monkeypatch.setattr(message_content, "_host_time", None, raising=False)
 
+    return stamps
+
+
+@pytest.mark.parametrize("mode", ["shadow", "on", "off"])
+@pytest.mark.parametrize("times", [False, True])
+def test_saved_picture_behind_a_summary_is_not_a_new_question(tmp_path, monkeypatch, mode, times, stamps):
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
     cut, before = cut_media(tmp_path, asked("look", 1), saved("look", 1), tools=False)
     if mode != "off":
         assert cut[0]["_absorbed_message_uids"] == ["uid-0003"]
-    if times:
+    check_restarts(tmp_path, cut, before, 0, 3, stamps if times else None)
+
+
+@pytest.mark.parametrize("mode", ["shadow", "on"])
+@pytest.mark.parametrize("form", ["one picture", "two pictures", "sound"])
+@pytest.mark.parametrize("system", [False, True])
+@pytest.mark.parametrize("times", [False, True])
+def test_cut_past_an_uncovered_turn_keeps_the_saved_message(tmp_path, monkeypatch, mode, form, system, times, stamps):
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+    cut, before = cut_media(tmp_path, *FORMS[form], system=system, gap=True)
+    head = cut[int(system)]
+    assert head["_absorbed_message_uids"] == ["uid-0005"]
+    check_restarts(tmp_path, cut, before, int(system), 5, stamps if times else None)
+
+
+def check_restarts(tmp_path, cut, before, head, expected, stamps):
+    if stamps:
         for message in cut:
             if message["role"] == "user":
                 message["content"] = stamps.format_message_timestamp(message["timestamp"]) + " " + message["content"]
-    with opened(tmp_path) as engine:
-        engine.ingest(cut)
-        assert _rows(engine) == before
+    for restart in range(2):
+        with opened(tmp_path) as engine:
+            history = deepcopy(cut)
+            engine.ingest(history)
+            after = _rows(engine)
+            assert len(after) == len(before) and after == before, restart
+            read, _ = engine._with_send_times_as_stored(history)
+            assert engine._get_store_id_map_for_messages(read)[id(read[head])] == expected
+            if expected == 5 and restart == 0:
+                assert _counts(engine)["generated.agree.remainder"] == 1
 
 
-def cut_media(tmp_path, parts, shown, system=False, tools=True):
+@pytest.mark.parametrize("system", [False, True])
+def test_without_ids_a_skipped_answer_rules_out_the_earlier_picture(tmp_path, monkeypatch, system):
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "off")
+    cut, before = cut_media(tmp_path, *FORMS["one picture"], system=system, gap=True, tools=False)
+    for _ in range(2):
+        with opened(tmp_path) as engine:
+            history = deepcopy(cut)
+            engine.ingest(history)
+            after = _rows(engine)
+            assert after[:len(before)] == before
+            head = history[int(system)]
+            assert [(r["role"], r["content"]) for r in after[len(before):]] == [("user", head["content"])]
+            assert engine._get_store_id_map_for_messages(history)[id(head)] == after[-1]["store_id"]
+
+
+def cut_media(tmp_path, parts, shown, system=False, tools=True, gap=False):
+    # The first cut would keep the earlier turn. Its long answer forces the cutter past both uncovered rows.
+    skipped = [row(3, parts), row(4, "long " * 3000, "assistant")] if gap else []
+    first = 3 + len(skipped)
     call = {"id": "see", "type": "function", "function": {"name": "look", "arguments": "{}"}}
-    pair = [row(4, "", "assistant", tool_calls=[call]), row(5, "two cats", "tool", tool_call_id="see")] if tools else []
-    rows = [row(1, "hello"), row(2, "hi", "assistant"), row(3, parts), *pair,
-            row(4 + len(pair), "two cats", "assistant"), row(5 + len(pair), "what else?"),
-            row(6 + len(pair), "a dog", "assistant")]
+    pair = [row(first + 1, "", "assistant", tool_calls=[call]),
+            row(first + 2, "two cats", "tool", tool_call_id="see")] if tools else []
+    answer = first + len(pair) + 1
+    rows = [row(1, "hello"), row(2, "hi", "assistant"), *skipped, row(first, parts), *pair,
+            row(answer, "two cats", "assistant"), row(answer + 1, "what else?"), row(answer + 2, "a dog", "assistant")]
     with opened(tmp_path) as engine:
         engine.ingest(deepcopy(rows))
         _stage(engine, 0, [1, 2])
         before = _rows(engine)
         block = engine._render_summary_part(engine._dag.get_node(1))
         front = [{"role": "system", "content": "Help."}] if system else []
-        view = [*front, {"role": "user", "content": block + "\n\nhello"}, rows[1], row(3, shown), *rows[3:]]
-        cut, *_ = engine._survival_cut(view, len(front) + 1, 1000, True, "emergency", {}, whole_turns=True)
-        assert cut and len(cut) < len(view)
+        earlier = [row(3, shown), rows[3]] if gap else []
+        view = [*front, {"role": "user", "content": block + "\n\nhello"}, rows[1], *earlier, row(first, shown),
+                *rows[first:]]
+        cut, count, *_ = engine._survival_cut(view, len(front) + 1, 1000, True, "emergency", {}, whole_turns=True)
+        assert cut and count == first - 1 and _rows(engine) == before
         head = cut[len(front)]
         assert head["content"] == block + "\n\n" + shown
-        assert cut[len(front) + 1:] == rows[3:] and _covered(engine) == [1, 2] and len(before) == len(rows)
+        assert cut[len(front) + 1:] == rows[first:] and _covered(engine) == [1, 2] and len(before) == len(rows)
+        if gap:  # As compress does when it publishes the returned list.
+            engine._host_uid_record_engine(cut)
         head.setdefault("message_uid", "new-head")
         head["timestamp"] = 1_790_000_100.0
         return cut, before
@@ -119,6 +171,82 @@ def test_a_persons_addition_to_a_join_is_stored(tmp_path, change):
         after = _rows(engine)
         assert after[:len(before)] == before
         assert [(r["role"], r["content"]) for r in after[len(before):]] == [("user", head["content"])]
+
+
+@pytest.mark.parametrize("case", ["two ids", "another row", "two rows", "two bindings", "already used", "covered",
+                                  "assistant", "other session", "other conversation"])
+def test_only_one_unused_user_row_of_this_chat_can_supply_the_picture(tmp_path, monkeypatch, case):
+    cut, _ = cut_media(tmp_path, *FORMS["one picture"])
+    head = cut[0]
+    with opened(tmp_path) as engine:
+        store = engine._store
+        lineage = engine._host_uid_lineage_key()[0]
+        assert engine._identity_anchor_carried_media(head, set(), None)[0]["store_id"] == 3
+        used = set()
+        if case == "two ids":
+            head["_absorbed_message_uids"].append("another-id")
+        elif case == "already used":
+            used.add(3)
+        elif case == "covered":
+            monkeypatch.setattr(engine._dag, "coverage_end", lambda nodes: 3)
+        elif case in ("two rows", "two bindings"):
+            store.add_host_uid_bindings(lineage, [(4 if case == "two rows" else 3, "uid-0003", "version", "changed")])
+            assert len(store.host_uid_bindings_for(lineage, ["uid-0003"])["uid-0003"]) == 2
+        else:
+            other = row(9, asked("look", 2 if case == "another row" else 1),
+                        "assistant" if case == "assistant" else "user")
+            sid = store.append("T" if case == "other session" else "S", other,
+                               conversation_id="elsewhere" if case == "other conversation" else "conv")
+            store.add_host_uid_bindings(lineage, [(sid, other["message_uid"], "canonical", "stored_new")])
+            head["_absorbed_message_uids"] = [other["message_uid"]]
+        assert engine._identity_anchor_carried_media(head, used, None) is None
+
+
+def test_a_redacted_caption_cannot_identify_the_saved_picture(tmp_path):
+    caption = "[LCM sensitive redaction: name=password_assignment; length=8]"
+    cut, _ = cut_media(tmp_path, asked(caption, 1), saved(caption, 1))
+    with opened(tmp_path) as engine:
+        assert engine._identity_anchor_carried_media(cut[0], set(), None) is None
+
+
+def test_a_head_already_matched_by_the_ledger_does_not_claim_the_picture(tmp_path):
+    cut, _ = cut_media(tmp_path, *FORMS["one picture"])
+    with opened(tmp_path) as engine:
+        sid = engine._store.append("S", cut[0], conversation_id="conv")
+        plan = engine._identity_anchor_prematch(cut, cut, 0, ledger_pairs={0: engine._store.get(sid)})
+        assert 0 not in plan["replayed"] and not plan.get("ws")
+
+
+def test_a_failed_picture_read_still_replays_the_rest_of_the_chat(tmp_path, monkeypatch, caplog):
+    cut, before = cut_media(tmp_path, *FORMS["one picture"])
+    with opened(tmp_path) as engine:
+        bindings = engine._store.host_uid_bindings_for
+
+        def read(lineage, uids, *args, **kwargs):
+            if uids == ["uid-0003"]:
+                raise OSError("picture lookup")
+            return bindings(lineage, uids, *args, **kwargs)
+
+        monkeypatch.setattr(engine._store, "host_uid_bindings_for", read)
+        engine.ingest(cut)
+        assert "OSError" in caplog.text and "identity-anchor pre-match failed" not in caplog.text
+        after = _rows(engine)
+        assert after[:len(before)] == before
+        assert [r["content"] for r in after[len(before):]] == [cut[0]["content"]]
+
+
+def test_a_busy_picture_read_still_reaches_the_ingest_retry(tmp_path, monkeypatch):
+    cut, _ = cut_media(tmp_path, *FORMS["one picture"])
+    with opened(tmp_path) as engine:
+        busy = sqlite3.OperationalError("busy reading the picture")
+        busy.sqlite_errorcode = sqlite3.SQLITE_BUSY
+
+        def read(*args, **kwargs):
+            raise busy
+
+        monkeypatch.setattr(engine._store, "host_uid_bindings_for", read)
+        with engine._store.atomic(), pytest.raises(sqlite3.OperationalError, match="busy reading the picture"):
+            engine._identity_anchor_prematch(cut, cut, 0)
 
 
 def test_instruction_behind_an_old_file_reference_survives_restart(tmp_path, monkeypatch, summaries):
