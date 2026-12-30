@@ -20,12 +20,13 @@ from .maintenance_scheduler import _HOST_ROW_RECOVERY_SCHEDULER
 from .message_analysis import _tool_call_id, _tool_result_names
 from .message_content import canonical_value
 from .session_patterns import build_session_match_keys, compile_session_patterns, matches_session_pattern
-from .tokens import count_message_tokens
+from .tokens import _get_encoder, count_message_tokens
 
 logger = logging.getLogger(__name__)
 _now = time.time
 _LOCK = threading.Lock()
 _SEEN, _MARKERS = {}, {}
+_CUT_RETRIES = {}
 _COUNTS = Counter()
 
 
@@ -181,7 +182,7 @@ def _catch_up(engine_cls, config, home, db_path, state_path, bound, platform, wi
 
 class UnendedCatchupMixin:
     def _recover_cut_turn(self, conversation):
-        """#3805. Check only the preceding binding of this exact route, before bind_session replaces it."""
+        """#3805. Check this route's preceding binding before bind_session replaces it."""
         try:
             if (not conversation or not self._session_id or self._bypasses_lcm_context_management()
                     or self._config.allow_shared_database):
@@ -189,6 +190,17 @@ class UnendedCatchupMixin:
             state = self._lifecycle.get_by_conversation(conversation)
             if not state or not (sid := state.current_session_id or state.last_finalized_session_id):
                 return
+            key = (self._store.db_identity, self._hermes_home, self._session_platform, conversation)
+            with _LOCK:
+                retry = _CUT_RETRIES.pop(key, None)
+            if retry and retry != sid:
+                self._recover_cut_session(retry, conversation)
+            self._recover_cut_session(sid, conversation, None if retry == sid else key)
+        except Exception as exc:
+            logger.debug("LCM could not check a cut turn (%s)", type(exc).__name__)
+
+    def _recover_cut_session(self, sid, conversation, retry_key=None):
+        try:
             if sid == self._session_id or not (path := self._state_db_path()).is_file():
                 return  # A continuing session brings its own active rows, including joined questions.
             keys = build_session_match_keys(sid, platform=self._session_platform)
@@ -219,13 +231,14 @@ class UnendedCatchupMixin:
                 if answered(host.execute(edge + "ORDER BY id DESC LIMIT 1", (sid,)).fetchone()):
                     return
                 questions = host.execute(
-                    "SELECT id " + active + "AND role='user' ORDER BY id DESC LIMIT 2", (sid,)).fetchall()
-                if not questions:
-                    return
+                    "SELECT id " + active + "AND role='user' ORDER BY id DESC LIMIT 400", (sid,))
+                start = None
                 for (start,) in questions:
                     previous = host.execute(edge + "AND id<? ORDER BY id DESC LIMIT 1", (sid, start)).fetchone()
                     if not previous or answered(previous):
                         break
+                if start is None:
+                    return
                 lineage = None
                 if host_message_uid_mode() != 'off':
                     lineage = self._host_uid_lineage_key(sid, host=host)[0]
@@ -261,7 +274,14 @@ class UnendedCatchupMixin:
             if (not tail or not _complete_groups(tail)
                     or any(self._matches_ignore_message_patterns(row) for row in tail)):
                 return
-            self._append_cut_suffix(sid, conversation, tail, previous, lineage)
+            try:
+                self._append_cut_suffix(sid, conversation, tail, previous, lineage)
+            except sqlite3.OperationalError as exc:
+                if retry_key and exc.sqlite_errorcode == sqlite3.SQLITE_BUSY:
+                    # Remember only the binding. A later /undo must still win on the one retry.
+                    with _LOCK:
+                        _CUT_RETRIES[retry_key] = sid
+                raise
         except Exception as exc:
             logger.debug("LCM could not recover a cut turn (%s)", type(exc).__name__)
 
@@ -297,7 +317,8 @@ class UnendedCatchupMixin:
             return
         missing = tail[n:]
         names = _tool_result_names(missing)
-        with store._write_lock, _temporary_sqlite_busy_timeout([store.connection], 0), store.atomic(immediate=True):
+        _get_encoder()  # Keep the first tokenizer wait outside both write locks (#2158).
+        with store._write_lock, _temporary_sqlite_busy_timeout([store.connection], 1000), store.atomic(immediate=True):
             if store.get_session_tail(sid, limit=1) != stored[-1:]:
                 return
             # Protection can create payload files. Claim the write and verify the tail first.

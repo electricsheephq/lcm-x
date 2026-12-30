@@ -2,7 +2,9 @@
 
 import json
 import sqlite3
+import threading
 import time
+from contextlib import closing
 
 import pytest
 from agent.context_engine import ContextEngine
@@ -262,6 +264,69 @@ def test_a_busy_host_never_blocks_the_new_chat(chat, monkeypatch):
         assert not chat.stored()
     finally:
         chat.db.rollback()
+
+
+def test_slow_tokenizer_load_leaves_the_store_writable(chat, monkeypatch):
+    from hermes_lcm import tokens
+
+    chat.write(chat.turn("cold tokenizer question", 0))
+    writes = []
+
+    def slow_load():
+        time.sleep(1)
+        with closing(sqlite3.connect(chat.home / "lcm.db", timeout=0)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            writes.append(True)
+
+    monkeypatch.setattr(tokens, "_encoder_ready", False)
+    monkeypatch.setattr(tokens, "_encoder_thread", None)
+    monkeypatch.setattr(tokens, "_encoder", None)
+    monkeypatch.setattr(tokens, "_load_encoder", slow_load)
+    chat.open("two")
+    assert writes == [True]
+    assert len(chat.search("cold")) == 1
+
+
+@pytest.mark.parametrize("release_ms", [300, None], ids=["300ms", "next-start"])
+def test_a_busy_store_still_gets_the_question(chat, monkeypatch, release_ms):
+    from hermes_lcm.tokens import _get_encoder
+
+    _get_encoder()
+    chat.write(chat.turn("marigold", 0))
+    append = LCMEngine._append_cut_suffix
+
+    def contend(engine, *args):
+        with closing(sqlite3.connect(chat.home / "lcm.db", check_same_thread=False)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            if release_ms is None:
+                return append(engine, *args)
+            release = threading.Timer(release_ms / 1000, writer.rollback)
+            release.start()
+            try:
+                append(engine, *args)
+            finally:
+                release.join()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(LCMEngine, "_append_cut_suffix", contend)
+        chat.open("two")
+    if release_ms is None:
+        assert not chat.search("marigold")
+        chat.write(chat.turn("daffodil", 0))
+        chat.open("other", "different")
+        assert not chat.search("marigold")
+        chat.open("three")
+        assert [hit["session_id"] for hit in chat.search("daffodil")] == ["two"]
+    assert [hit["session_id"] for hit in chat.search("marigold")] == ["one"]
+
+
+def test_three_unanswered_questions_are_recovered_in_order(chat):
+    before = chat.finish("first")
+    turns = [row for question in ("marigold", "second thought", "third thought") for row in chat.turn(question, 1)]
+    chat.write(turns)
+    chat.open("two")
+    saved = chat.engine._store.get_session_messages("one")
+    assert [r["content"] for r in saved] == [r["content"] for r in before + turns]
 
 
 def test_a_busy_or_missing_host_is_optional(chat, monkeypatch):
