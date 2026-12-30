@@ -17,7 +17,7 @@ from hermes_lcm.sqlite_session import TransactionOwner
 from hermes_lcm.sqlite_util import _sqlite_savepoint
 from tests.test_connection_recipes import construct
 
-CORE = ("store", "dag", "lifecycle", "rollup", "vector", "query_view")
+CORE = ("store", "dag", "lifecycle", "rollup", "vector")
 CONNECT = sqlite3.connect
 
 
@@ -344,7 +344,7 @@ if mode == "writer":
     store.close()
 else:
     for n in range(120):
-        store = construct(("store", "dag", "lifecycle", "rollup", "vector", "query_view")[n % 6], path)
+        store = construct(("store", "dag", "lifecycle", "rollup", "vector")[n % 5], path)
         store.connection.execute("INSERT INTO committed_rows VALUES (?,?)", (mode, n))
         store.connection.commit()
         store.close()

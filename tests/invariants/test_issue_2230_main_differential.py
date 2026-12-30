@@ -393,7 +393,7 @@ def _open_engine_connections(env: _Env) -> list[str]:
         if id(engine) in seen_ids:
             continue
         seen_ids.add(id(engine))
-        for attr in ("_store", "_dag", "_lifecycle", "_query_views"):
+        for attr in ("_store", "_dag", "_lifecycle"):
             helper = engine.__dict__.get(attr)
             if helper is not None and getattr(helper, "_conn", None) is not None:
                 opened.append(f"{type(engine).__name__}.{attr}")

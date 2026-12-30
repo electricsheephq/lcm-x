@@ -1283,16 +1283,20 @@
       "reason": "#4009: Renamed to leading-reply-kept because assembly now preserves the opening reply in this uncut chat."
     },
     "objective-trim-generated": {
-      "outcome_sha": "e00229ee50b3c7fdefc1dabf5d896eb293463df580766b8372ca899b80863c86",
-      "reason": "#2748: a full vector scan makes no temp table, so its random name no longer takes the first nonce; the stored rows and state differ only in the number of their own nonce."
+      "outcome_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "reason": "#1246: the block of unasked memories was removed in v0.36.0, and this scenario switched it on"
     },
     "recall-on": {
-      "outcome_sha": "4304062043039245a0268f6152c6dc82b7d3ac0b948241c378504830665e7298",
-      "reason": "#2748: a full vector scan makes no temp table, so its random name no longer takes the first nonce; the stored rows and state differ only in the number of their own nonce."
+      "outcome_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "reason": "#1246: the block of unasked memories was removed in v0.36.0, and this scenario switched it on"
     },
     "recall-retained": {
-      "outcome_sha": "2e6cb9c4d7c8409ff242577b916ccbc9bdb9d42c8da473ceecc2ea683d1a600e",
-      "reason": "#2748: a full vector scan makes no temp table, so its random name no longer takes the first nonce; the stored rows and state differ only in the number of their own nonce."
+      "outcome_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "reason": "#1246: the block of unasked memories was removed in v0.36.0, and this scenario switched it on"
+    },
+    "recall-trial": {
+      "outcome_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "reason": "#1246: the block of unasked memories was removed in v0.36.0, and this scenario switched it on"
     }
   },
   "backfill": {

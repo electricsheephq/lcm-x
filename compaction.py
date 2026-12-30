@@ -2528,7 +2528,7 @@ class CompactionMixin:
     def _match_prepared_leaf(self, candidate_raw, working_messages, accounted_ids, dependent_reply_message_ids,
                              estimated_active_tokens: int, raw_tokens_outside_tail: int, *,
                              depth_target_tokens: int = 0, depth_load_addend: int = 0,
-                             depth_recall_reserve: int = 0, fresh_tail_start: int | None = None, keep_suffix=False):
+                             fresh_tail_start: int | None = None, keep_suffix=False):
         """#787 (amendment M-1): the prepared leaf at the durable frontier and the host range ``candidate_raw[:k]``
         whose consumption, derived exactly as the leaf loop derives it (claims included), equals the leaf's covered
         rows at a tool-group-safe end: (leaf, chunk, L). None when nothing is ready, the conversation is at or
@@ -2543,8 +2543,6 @@ class CompactionMixin:
         )
         if not chain or bounds is None:
             return None
-        if depth_target_tokens:
-            estimated_active_tokens += depth_recall_reserve
         promotion_target = depth_target_tokens or bounds[1]
         if estimated_active_tokens + depth_load_addend <= promotion_target:
             return None
@@ -3259,11 +3257,11 @@ class CompactionMixin:
             spliced.append(replacement)
         return spliced if any(a is not b for a, b in zip(spliced, messages)) else None
 
-    def _choose_stub_replay(self, messages, cap, overhead, target, reserve, assembled, summary, carried_tail):
+    def _choose_stub_replay(self, messages, cap, overhead, target, assembled, summary, carried_tail):
         replay = self._splice_stub_replay(messages, assembled, summary, carried_tail)
         if (
-            replay is None or self._survival_measure(replay) + overhead + reserve > target
-            or (cap is not None and count_messages_tokens(replay) + reserve > cap)
+            replay is None or self._survival_measure(replay) + overhead > target
+            or (cap is not None and count_messages_tokens(replay) > cap)
         ):
             return None
         return replay
@@ -3318,29 +3316,27 @@ class CompactionMixin:
         )
         cap = self._effective_assembly_token_cap()
         # Only free cuts count: an assembly cap must not drop unsummarised rows to reach the target. The trial
-        # writes nothing and runs no proactive recall (its block is reserved at its budget); a taken exit assembles
-        # once more with the writes and the recall a final assembly makes.
+        # writes nothing; a taken exit assembles once more with the writes.
         override = None if cap is None else sys.maxsize
-        recall = int(self._config.proactive_recall_budget_tokens) if self._config.proactive_recall_enabled else 0
         overhead = self._survival_host_overhead(messages, observed_tokens)
         # Prefer a splice that fits the depth target. If the regular rendering fits there instead,
         # it can exit now. Otherwise keep the existing, less restrictive zero-leaf fallback.
         trial_target = min(target, depth_target_tokens) if fallback_state is not None else target
         candidate = self._assemble_committed_compaction_context(
             rows, anchor_source_messages, override, persist=False,
-            choose_stub_replay=partial(self._choose_stub_replay, messages, cap, overhead, trial_target, recall),
+            choose_stub_replay=partial(self._choose_stub_replay, messages, cap, overhead, trial_target),
         )
-        candidate_tokens = trial_tokens = self._survival_measure(candidate) + overhead + recall
+        candidate_tokens = trial_tokens = self._survival_measure(candidate) + overhead
         if trial_target < target and trial_tokens > target:
             # The depth chooser may have rejected a host splice that fits the ordinary target.
             candidate = self._assemble_committed_compaction_context(
                 rows, anchor_source_messages, override, persist=False,
-                choose_stub_replay=partial(self._choose_stub_replay, messages, cap, overhead, target, recall),
+                choose_stub_replay=partial(self._choose_stub_replay, messages, cap, overhead, target),
             )
-            candidate_tokens = self._survival_measure(candidate) + overhead + recall
+            candidate_tokens = self._survival_measure(candidate) + overhead
         if (
             candidate_tokens > target
-            or (cap is not None and count_messages_tokens(candidate) + recall > cap)
+            or (cap is not None and count_messages_tokens(candidate) > cap)
             or self._committed_replay_drops(working_messages, start, **(
                 {"uid_first": False} if uid_recognition_enabled(self) else {}))[0]  # #457
         ):
@@ -3370,7 +3366,7 @@ class CompactionMixin:
         pending = list(getattr(self, "_pending_emission_candidates", None) or [])
         candidate = self._assemble_committed_compaction_context(
             rows, anchor_source_messages, override,
-            choose_stub_replay=partial(self._choose_stub_replay, messages, cap, overhead, target, 0),
+            choose_stub_replay=partial(self._choose_stub_replay, messages, cap, overhead, target),
         )
         after = self._survival_measure(candidate) + overhead
         if after > target or (cap is not None and count_messages_tokens(candidate) > cap):
@@ -4196,8 +4192,7 @@ class CompactionMixin:
             return False
         if estimate is None:
             estimate = state.estimated_active_tokens
-        recall_reserve = int(self._config.proactive_recall_budget_tokens) if self._config.proactive_recall_enabled else 0
-        return estimate + state.depth_load_addend + recall_reserve <= state.depth_target_tokens
+        return estimate + state.depth_load_addend <= state.depth_target_tokens
 
     def _runs_on_prepared_work(self, state: _CompressionState) -> bool:
         """#3439: an automatic pass, or a typed /compress without a topic, that used prepared leaves, with leaves and
@@ -4275,8 +4270,7 @@ class CompactionMixin:
             return state.promoted_message_tokens > 0 and not self._covers_less_than_its_calls(state)
         levels = leaf_prep.levels(self.threshold_tokens, self.context_length, self._working_leaf_chunk_tokens(0))
         line = max(state.depth_target_tokens, levels[1] if levels else 0)
-        recall = int(self._config.proactive_recall_budget_tokens) if self._config.proactive_recall_enabled else 0
-        prompt = state.estimated_active_tokens + state.depth_load_addend + recall
+        prompt = state.estimated_active_tokens + state.depth_load_addend
         if prompt - int(round(max(0, saved) * state.depth_token_scale)) > line:
             return False
         state.prep_stop_line = line
@@ -4990,8 +4984,6 @@ class CompactionMixin:
         """Settle the leaf stop without changing a committed partial result."""
         if state.promoted_leaves:
             estimated_prompt = state.estimated_active_tokens + state.depth_load_addend
-            if state.depth_target_tokens and self._config.proactive_recall_enabled:
-                estimated_prompt += int(self._config.proactive_recall_budget_tokens)
             low_water = state.prep_stop_line or state.prep_low_water
             logger.info("LCM promoted %d prepared leaves: tokens_freed=%d low_water=%d at_low_water=%s",
                         state.promoted_leaves, state.prep_freed, int(low_water), estimated_prompt <= low_water)
@@ -5226,7 +5218,6 @@ class CompactionMixin:
                 and not (state.resumed_prefix or state.ingest_cleanup_changed_active_context
                          or self._compress_dropped_ignored_rows or self._ingest_cursor_needs_reconcile)
                 and self._ingest_cursor == len(messages)
-                and not self._proactive_recall_eligible()
                 and active_context_messages is state.working_messages and self._replayed_head_covers_frontier(state)
                 and state.recovery_assembly_cap is None
                 and ((assembly_cap := self._effective_assembly_token_cap()) is None
@@ -6421,17 +6412,13 @@ class CompactionMixin:
         if state.refused_piece_end is not None and leaf.ordinary_budget:
             return "next", None  # Looking up the refused piece again would prune the ones behind it.
         if state.prep_enabled and leaf.to_compact and not (leaf.hidden_backlog or state.force_overflow or state.no_call_only):
-            recall_reserve = (
-                int(self._config.proactive_recall_budget_tokens)
-                if state.depth_target_tokens and self._config.proactive_recall_enabled else 0
-            )
             keep_suffix = state.prepared_depth_only and state.promoted_leaves and (
                 self._config.leaf_chunk_tokens > _FREE_EXIT_CHUNK_TOKENS)
             match = self._match_prepared_leaf(candidate_raw, state.working_messages, leaf.publication_excluded_store_ids,
                                               dependent_reply_message_ids, state.estimated_active_tokens,
                                               leaf_tokens, depth_target_tokens=(
                                                   1 if self._covers_less_than_its_calls(state) else state.depth_target_tokens),
-                                              depth_load_addend=state.depth_load_addend, depth_recall_reserve=recall_reserve,
+                                              depth_load_addend=state.depth_load_addend,
                                               fresh_tail_start=leaf.fresh_tail_start, keep_suffix=bool(keep_suffix))
             if match is not None:
                 leaf.prepared, leaf.to_compact, state.prep_low_water = match

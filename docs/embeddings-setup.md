@@ -7,8 +7,7 @@ model stays empty: only FastEmbed supplies this built-in default. An explicit
 the historical missing-provider rejection and stays inert when enable is unset.
 Non-local providers (including Ollama) require `LCM_EMBEDDINGS_ENABLED=true` and
 their own explicit model, retaining their privacy and consent requirements.
-This consent rule also applies to a non-local proactive recall override and to
-programmatic constructors; an omitted enable boolean never consents to cloud use.
+For programmatic constructors, an omitted enable boolean never consents to cloud use.
 Unrecognized enable values resolve OFF with a warning. A set-but-blank value also
 resolves OFF, without a warning; leave the variable unset to keep the local default. The ignored config.yaml
 key `lcm.embeddings_enabled` does not opt out; use `LCM_EMBEDDINGS_ENABLED=false`.
@@ -22,8 +21,7 @@ actual coverage; doctor explains the limit. Effective capacity respects affinity
 and cgroup quotas (including ancestor limits and fractional CPUs), cached per
 process. Background catch-up continues. An explicit `LCM_EMBEDDINGS_ENABLED`
 value or programmatic config keeps control; explicit semantic `lcm_grep` is
-unchanged. Proactive recall stays inert on these hosts unless a nonblank provider
-override is set. Doctor still checks provider availability and readiness; a
+unchanged. Doctor still checks provider availability and readiness; a
 healthy CPU-limited host needs only an explicit opt-in if semantic recall is wanted.
 
 ## TL;DR

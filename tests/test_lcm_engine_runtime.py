@@ -6,7 +6,7 @@ import sqlite3
 import sys
 import threading
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import ModuleType
 
 import pytest
 
@@ -359,13 +359,17 @@ def test_shutdown_attempts_all_cleanup_and_remains_retryable_after_failure(tmp_p
     engine.on_session_start("retryable-shutdown", platform="cli")
     attempts = 0
 
+    original = engine._dag.close
+
     def flaky_close():
         nonlocal attempts
         attempts += 1
         if attempts == 1:
+            original()
             raise RuntimeError("synthetic cleanup failure")
+        original()
 
-    engine._adaptive_retrieval = SimpleNamespace(close=flaky_close)
+    engine._dag.close = flaky_close
     with pytest.raises(RuntimeError, match="synthetic cleanup failure"):
         engine.shutdown()
 

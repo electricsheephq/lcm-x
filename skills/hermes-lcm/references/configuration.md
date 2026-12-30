@@ -78,7 +78,7 @@ model remains empty; only fastembed supplies the effective default
 model-only input stays unconfigured. Non-local providers require an explicit
 model and `LCM_EMBEDDINGS_ENABLED=true`. Invalid enable values resolve OFF with a
 warning; a set-but-blank value also resolves OFF, without a warning. config.yaml `lcm.embeddings_enabled` is ignored; use the environment key.
-Non-local proactive overrides also require explicit enablement. A held cloud
+A held cloud
 profile requires restoring its settings with `LCM_EMBEDDINGS_ENABLED=true`, or
 switching to the local model with `/lcm embed warmup`; no automatic takeover occurs.
 Set `LCM_EMBEDDINGS_ENABLED=false` to opt out without loading/downloading a model.
@@ -100,7 +100,7 @@ This includes summaries-only fallback, reports `cpu_limited`, and keeps backgrou
 catch-up running. Explicit `LCM_EMBEDDINGS_ENABLED` values and programmatic
 configs take precedence. `embeddings_enabled_explicit` is internal loader
 provenance, not an environment/YAML setting. Neither recall timeout nor scan budget changes.
-Proactive recall stays inert on these hosts unless a nonblank provider override is set. Doctor
+Doctor
 separates model readiness from index coverage and treats preparation/healthy CPU limits as
 information. For an explicit opt-in on a small host:
 
@@ -272,12 +272,7 @@ Before rolling back to v0.35.0 or older with an index built under `LCM_EMBEDDING
 
 ### Tool exposure
 
-Both native context-engine schemas and plugin-registry registration advertise
-13 tools by default. `LCM_ADAPTIVE_RETRIEVAL_ENABLED=true` exposes `lcm_retrieve`. Restart after
-changing these loaded process flags. `LCM_DISABLED_TOOLS` (comma-separated
-names) hides any tool, including a flag-enabled one, and refuses direct calls.
-Calls through a cached dormant schema retain the existing disabled response.
-The manifest continues to declare all 14 tools.
+Both native context-engine schemas and plugin-registry registration advertise the 13 tools declared in the manifest. `LCM_DISABLED_TOOLS` hides named tools and refuses direct calls.
 
 ### Raw-message dates
 
@@ -305,7 +300,7 @@ The manifest continues to declare all 14 tools.
 
 - `LCM_RECALL_ARM_WEIGHTS` (default `fts=0.5,summary=1.0,chunk=1.0`): per-arm RRF weights for `lcm_recall`; see [docs/retrieval-tools.md](https://github.com/electricsheephq/lcm-x/blob/main/docs/retrieval-tools.md).
 
-- `LCM_RECALL_FTS_ANCHOR` (default `true`, #950): with two or more arms, keeps the full-text arm's best match inside the `lcm_recall` ranked window when fusion pushed it out (at most one session displaced). The hit keeps its own score; `provenance.fts_anchor = {fired, position, delivered}` reports the move and whether the anchored hit is in the returned hits after `answer_ready` selection and the response cap (`delivered` is `null` when the anchor did not fire). Embeddings-off output is unchanged, and an `fts` weight of `0` turns it off. It is inert for `limit` below `4` (displacing one of three or fewer hits costs more than it gains; frozen in #950), and proactive recall does not use it. Set `false` to restore the previous order. Managed (evaOS fleet) profiles can set it only after a provisioning release adds it to the environment allowlist.
+- `LCM_RECALL_FTS_ANCHOR` (default `true`, #950): with two or more arms, keeps the full-text arm's best match inside the `lcm_recall` ranked window when fusion pushed it out (at most one session displaced). The hit keeps its own score; `provenance.fts_anchor = {fired, position, delivered}` reports the move and whether the anchored hit is in the returned hits after `answer_ready` selection and the response cap (`delivered` is `null` when the anchor did not fire). Embeddings-off output is unchanged, and an `fts` weight of `0` turns it off. It is inert for `limit` below `4` (displacing one of three or fewer hits costs more than it gains; frozen in #950). Set `false` to restore the previous order. Managed (evaOS fleet) profiles can set it only after a provisioning release adds it to the environment allowlist.
 
 ### Summary circuit
 
@@ -416,8 +411,8 @@ without changing its behavior until removal.
 | `LCM_EXTRACTION_OUTPUT_PATH` | `str` | `""` | — | Removed v0.36.0; ignored |
 | `LCM_ENTITIES_ENABLED` | `bool` | `false` | — | Removed v0.36.0; ignored |
 | `LCM_ASSERTIONS_ENABLED` | `bool` | `false` | — | Removed v0.36.0; ignored |
-| `LCM_QUERY_VIEWS_ENABLED` | `bool` | `false` | — | — |
-| `LCM_ADAPTIVE_RETRIEVAL_ENABLED` | `bool` | `false` | — | — |
+| `LCM_QUERY_VIEWS_ENABLED` | `bool` | `false` | — | Removed v0.36.0; ignored |
+| `LCM_ADAPTIVE_RETRIEVAL_ENABLED` | `bool` | `false` | — | Removed v0.36.0; ignored |
 | `LCM_ASSERTION_EXTRACTION_ENABLED` | `bool` | `false` | — | Removed v0.36.0; ignored |
 | `LCM_ASSERTION_EXTRACTION_MODEL` | `str` | `""` | — | Removed v0.36.0; ignored |
 | `LCM_ASSERTION_EXTRACTION_MAX_SOURCES_PER_PASS` | `int` | `4` | — | Removed v0.36.0; ignored |
@@ -476,10 +471,10 @@ without changing its behavior until removal.
 | `LCM_RECALL_FTS_ANCHOR` | `bool` | `true` | — | — |
 | `LCM_RECALL_RECENCY_FLOOR` | `float` | `0.5` | — | — |
 | `LCM_RECALL_GREP_STEMMED` | `bool` | `false` | — | — |
-| `LCM_PROACTIVE_RECALL_ENABLED` | `bool` | `false` | — | — |
-| `LCM_PROACTIVE_RECALL_MIN_SCORE` | `float` | `0.01` | — | — |
-| `LCM_PROACTIVE_RECALL_BUDGET_TOKENS` | `int` | `500` | — | — |
-| `LCM_PROACTIVE_RECALL_PROVIDER` | `str` | `""` | — | — |
+| `LCM_PROACTIVE_RECALL_ENABLED` | `bool` | `false` | — | Removed v0.36.0; ignored |
+| `LCM_PROACTIVE_RECALL_MIN_SCORE` | `float` | `0.01` | — | Removed v0.36.0; ignored |
+| `LCM_PROACTIVE_RECALL_BUDGET_TOKENS` | `int` | `500` | — | Removed v0.36.0; ignored |
+| `LCM_PROACTIVE_RECALL_PROVIDER` | `str` | `""` | — | Removed v0.36.0; ignored |
 | `LCM_PREANSWER_EVIDENCE_ENABLED` | `bool` | `false` | — | — |
 | `LCM_PREANSWER_EVIDENCE_MODE` | `str` | `""` | `"off"`, `"legacy_selective"`, `"requirements_v1"` | — |
 | `LCM_SELECTIVE_COMPILER_ENABLED` | `bool` | `false` | — | — |

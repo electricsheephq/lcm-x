@@ -318,7 +318,7 @@ def internal_recall(recall_engine, monkeypatch):
     return e, plugin
 
 
-@pytest.mark.parametrize("consumer", ["pack", "proposal", "auto", "requirements", "adaptive"])
+@pytest.mark.parametrize("consumer", ["pack", "proposal", "auto", "requirements"])
 def test_internal_evidence_ignores_guidance(internal_recall, monkeypatch, consumer):
     from types import SimpleNamespace
     from hermes_lcm import answer_contract, evidence_compiler, evidence_pack
@@ -334,11 +334,7 @@ def test_internal_evidence_ignores_guidance(internal_recall, monkeypatch, consum
                         lambda *a: SimpleNamespace(status="planned"))
     e._config.preanswer_evidence_enabled = True
     e._config.preanswer_evidence_mode = "requirements_v1"
-    e._adaptive_retrieval = SimpleNamespace(search=lambda dispatch, **kw:
-        consume(retrieve=lambda recall_args: dispatch("lcm_recall", recall_args)))
     def invoke():
-        if consumer == "adaptive":
-            return json.loads(tools.lcm_retrieve({"action": "search"}, engine=e))
         if consumer == "requirements":
             return plugin._pre_llm_context(e, {"user_message": "needle", "baseline_refs": []})
         if consumer == "pack":
@@ -354,21 +350,14 @@ def test_internal_evidence_ignores_guidance(internal_recall, monkeypatch, consum
     assert "more_available" not in external["provenance"]["answer_ready"]
 
 
-def test_proactive_and_baseline_disable_guidance(orchard, monkeypatch):
-    from types import SimpleNamespace
+def test_baseline_disables_guidance(orchard, monkeypatch):
     from hermes_lcm.engine import LCMEngine
     e = orchard
     e._config.recall_guidance = 'v2'
-    e._config.proactive_recall_enabled = True
     e._config.embeddings_enabled = True
     captured = []
     monkeypatch.setattr(tools, 'lcm_recall', lambda args, **kw:
                         captured.append(kw) or '{"hits": []}')
-    fake = SimpleNamespace(_config=e._config, _proactive_recall_eligible=lambda: True,
-                           _newest_user_message_text=LCMEngine._newest_user_message_text,
-                           _proactive_recall_skipped_count=0)
-    LCMEngine._build_proactive_recall_message(
-        fake, [{'role': 'user', 'content': 'orchard'}], 'user', set())
     spec = importlib.util.spec_from_file_location('hermes_lcm.anchor_hook',
                                                  Path(tools.__file__).with_name('__init__.py'))
     plugin = importlib.util.module_from_spec(spec)
@@ -376,6 +365,6 @@ def test_proactive_and_baseline_disable_guidance(orchard, monkeypatch):
     e._disabled_tool_names = lambda: set()
     e.handle_tool_call = lambda *a, **kw: LCMEngine.handle_tool_call(e, *a, **kw)
     plugin._answer_ready_baseline(e, 'orchard', {})
-    assert len(captured) == 2
+    assert len(captured) == 1
     assert all('min_sessions' not in kw and kw.get('recall_guidance') == 'v1'
                for kw in captured)

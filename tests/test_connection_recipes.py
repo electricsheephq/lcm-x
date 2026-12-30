@@ -16,7 +16,6 @@ import pytest
 from hermes_lcm import dag, db_bootstrap, lifecycle_state, store, vector_store
 from hermes_lcm.dag import SummaryDAG, SummaryNode
 from hermes_lcm.lifecycle_state import LifecycleStateStore
-from hermes_lcm.query_view_store import QueryViewStore
 from hermes_lcm.rollup_store import RollupStore
 from hermes_lcm.store import MessageStore
 from hermes_lcm.trajectory_store import CorpusIdentity, TrajectoryStore
@@ -26,8 +25,8 @@ pytestmark = pytest.mark.usefixtures("fixed_sqlite")  # the golden holds the sta
 
 
 CORE_CASES = ("store", "dag")
-WRITABLE_CASES = ("trajectory", "rollup", "query_view", "lifecycle", "vector", *CORE_CASES)
-CASES = ("trajectory", "trajectory_ro", "rollup", "query_view", "lifecycle", "vector", *CORE_CASES)
+WRITABLE_CASES = ("trajectory", "rollup", "lifecycle", "vector", *CORE_CASES)
+CASES = ("trajectory", "trajectory_ro", "rollup", "lifecycle", "vector", *CORE_CASES)
 GOLDEN = Path(__file__).with_name("fixtures") / "connection_recipes.json"
 
 
@@ -100,7 +99,7 @@ def construct(kind, path):
             asset_root=path.parent, read_only=kind.endswith("_ro"),
         )
     return {
-        "rollup": RollupStore, "query_view": QueryViewStore,
+        "rollup": RollupStore,
         "lifecycle": LifecycleStateStore, "vector": VectorStore,
         "store": MessageStore, "dag": SummaryDAG,
     }[kind](path)
@@ -196,7 +195,7 @@ def test_future_core_version_refused_before_writable_setup(kind, tmp_path, monke
                    for sql in statements)
         assert not any(event[0] == "executescript" for event in events)
         assert path.read_bytes() == before
-        assert events.count(["close"]) == (1 if kind == "query_view" else 0)
+        assert events.count(["close"]) == 0
         check_trace(f"future_{kind}", events, caught.value)
     finally:
         for conn in connections:
@@ -224,12 +223,11 @@ def test_setup_failure_cleanup_and_exception(kind, tmp_path, monkeypatch, check_
         monkeypatch, path, fail_statement="PRAGMA busy_timeout=30000",
     )
     try:
-        expected = RuntimeError if kind == "query_view" else sqlite3.OperationalError
+        expected = sqlite3.OperationalError
         with pytest.raises(expected) as caught:
             construct(kind, path)
-        prefix = "query-view schema ensure failed: " if kind == "query_view" else ""
-        assert str(caught.value) == prefix + "recipe failure"
-        assert events.count(["close"]) == (1 if kind == "query_view" else 0)
+        assert str(caught.value) == "recipe failure"
+        assert events.count(["close"]) == 0
         check_trace(f"failure_{kind}", events, caught.value)
     finally:
         for conn in connections:

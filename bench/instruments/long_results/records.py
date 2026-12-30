@@ -30,14 +30,14 @@ from hermes_lcm.message_content import _extract_text_part_value, text_content_fo
 from hermes_lcm.reconcile import _HERMES_PRUNED_TOOL_PLACEHOLDER
 from hermes_lcm.sidecar_ingest import sidecar_session_id
 from hermes_lcm.store import hidden_copy_clause
-from hermes_lcm.tool_registry import TOOL_REGISTRY
+from hermes_lcm.store import _OWN_TOOL_NAMES
 from hermes_lcm.tools import _SUBAGENT_SOURCE
 
 from bench.instruments.exact_rerun_rehearsal.draw import stored_calls
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
 
 SEED, DRAW_SIZE, PER_SESSION, MIN_CHARS = 20261217, 60, 6, 12_000
-LCM_TOOLS = frozenset(spec.name for spec in TOOL_REGISTRY)
+LCM_TOOLS = _OWN_TOOL_NAMES  # with the removed ones: old chats hold their answers
 STUBS = {
     "[Externalized tool output:": "tool stub",
     "[GC'd externalized tool output:": "GC stub",

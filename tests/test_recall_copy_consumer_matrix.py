@@ -2,7 +2,7 @@
 
 Cell table (the per-caller settings are part of the public consumer contract):
 
-Family              Tool (unit / detail / include / route)     Delta   As-of   Proactive
+Family              Tool (unit / detail / include / route)     Delta   As-of
 none                hits / snippets / all / FTS                FTS     LIKE    FTS
 same-session        hits / answer_ready / verbatim / LIKE      LIKE    FTS     LIKE
 three-sessions      (consumers only)                           FTS     FTS     FTS
@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -76,22 +75,21 @@ TOOL_CELLS = (
     Cell("tool", "refill", "FTS"),
 )
 CONSUMER_ROUTES = {
-    #                              Delta   As-of   Proactive
-    "none":                        ("FTS", "LIKE", "FTS"),
-    "same-session":                ("LIKE", "FTS", "LIKE"),
-    "three-sessions":               ("FTS", "FTS", "FTS"),
-    "current-history":              ("LIKE", "LIKE", "FTS"),
-    "mixed-stamps":                 ("FTS", "LIKE", "LIKE"),
-    "event-order":                  ("FTS", "FTS", "FTS"),
-    "window-60":                    ("FTS", "LIKE", "LIKE"),
-    "cap-600":                      ("LIKE", "FTS", "FTS"),
-    "three-chunked":                ("FTS", "FTS", "FTS"),
+    #                              Delta   As-of
+    "none":                        ("FTS", "LIKE"),
+    "same-session":                ("LIKE", "FTS"),
+    "three-sessions":               ("FTS", "FTS"),
+    "current-history":              ("LIKE", "LIKE"),
+    "mixed-stamps":                 ("FTS", "LIKE"),
+    "event-order":                  ("FTS", "FTS"),
+    "window-60":                    ("FTS", "LIKE"),
+    "cap-600":                      ("LIKE", "FTS"),
+    "three-chunked":                ("FTS", "FTS"),
 }
 CELLS = TOOL_CELLS + tuple(
-    Cell(caller, family, route, detail="snippets", include="all")
-    if caller == "proactive" else Cell(caller, family, route)
+    Cell(caller, family, route)
     for family, routes in CONSUMER_ROUTES.items()
-    for caller, route in zip(("delta", "as-of", "proactive"), routes, strict=True)
+    for caller, route in zip(("delta", "as-of"), routes, strict=True)
 )
 
 
@@ -332,33 +330,12 @@ def _drive_evidence(engine, cell, rows, copy_ids, keyword):
     return [_evidence_view(first), _evidence_view(followup)]
 
 
-def _drive_proactive(engine, keyword):
-    # Force one ordinary host compress call. The old tail gives the engine a leaf
-    # to summarize with the stand-in, then the real assembly runs proactive recall.
-    messages = [
-        {"role": "user" if i % 2 == 0 else "assistant",
-         "content": f"Earlier unrelated conversation turn {i} " + "padding " * 120}
-        for i in range(6)
-    ]
-    messages.append({"role": "user", "content": keyword + " please"})
-    assembled = engine.compress(messages, force=True)
-    injections = []
-    for message in assembled:
-        for block in re.findall(r"<relevant-memories>.*?</relevant-memories>", message["content"], re.S):
-            for value in re.findall(r"lcm_expand\(store_id=(\d+),", block):
-                store_id = int(value)
-                row = engine._store.get(store_id)
-                injections.append({"store_id": store_id, "role": row["role"], "content": row["content"]})
-    return injections
-
-
 def observe(cell, path):
     """Drive the same public APIs regardless of which checkout supplied them."""
     config = LCMConfig(
         database_path=str(path / "matrix.db"),
-        embeddings_enabled=cell.caller == "proactive" or cell.family in {"three-chunked", "summary-sources"},
+        embeddings_enabled=cell.family in {"three-chunked", "summary-sources"},
         embedding_provider="mock", embedding_model="mock-model", embedding_query_timeout_s=2.0,
-        proactive_recall_enabled=cell.caller == "proactive", proactive_recall_min_score=0.001,
         fresh_tail_count=2, leaf_chunk_tokens=300,
         temporal_rollups_enabled=False,
     )
@@ -386,8 +363,6 @@ def observe(cell, path):
             evidence, injected = [], []
             if cell.caller == "tool":
                 _drive_tool(engine, cell, keyword)
-            elif cell.caller == "proactive":
-                injected = _drive_proactive(engine, keyword)
             else:
                 evidence = _drive_evidence(engine, cell, rows, copy_ids, keyword)
             assert recalls, f"{cell.name} never called public recall"
