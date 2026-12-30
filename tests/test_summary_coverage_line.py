@@ -407,7 +407,7 @@ def test_verbatim_merge_preserves_a_users_coverage_line(tmp_path, monkeypatch):
         assert instance._condense_summary_nodes(children) is not None
         merged = _nodes(instance)[-1]
         assert instance._dag.get_node_provenance(merged.node_id)["escalation_level"] == 3
-        assert merged.summary == "\n\n---\n\n".join(child.summary for child in children)
+        assert summary_stamps.without_span(merged.summary) == "\n\n---\n\n".join(child.summary for child in children)
     finally:
         instance.shutdown()
 
@@ -423,6 +423,6 @@ def test_closed_route_drops_only_labels_that_prevent_a_whole_leaf(tmp_path, monk
         _open_circuit(instance)
         instance.ingest(view)
         _compress(instance, view)
-        assert [node.summary for node in _nodes(instance)] == [plain]
+        assert [summary_stamps.without_span(node.summary) for node in _nodes(instance)] == [plain]
     finally:
         instance.shutdown()

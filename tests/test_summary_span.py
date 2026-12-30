@@ -44,7 +44,8 @@ DAY = datetime(2026, 11, 29, 16, tzinfo=timezone.utc).timestamp()  # Midnight ha
     ((DAY, DAY), (DAY + 86400, None), ", 2026-11-30/~2026-12-01"),
     ((None, None), (None, None), ""),
 ])
-def test_local_days_follow_message_numbers(first, last, suffix):
+def test_local_days_follow_message_numbers(monkeypatch, first, last, suffix):
+    monkeypatch.setattr(summary_stamps, "carried_stamp_ids", lambda *args: set())
     rows = [(1000000001, *last), (1000000000, *first)]
     conn = SimpleNamespace(execute=lambda *args: rows)
     config = SimpleNamespace(_summary_day_zone="Asia/Tokyo")
