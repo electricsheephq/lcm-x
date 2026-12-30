@@ -460,9 +460,25 @@ class SurvivalFitMixin:
                 retry[1] is not None and self._survival_measure(result[_survival_list_start(result):]) <= retry[1])):
             return result
         at_risk, plan = exit_fit and window_budget is not None and before > window_budget, None
+        # #4095: a held pass cannot replace a turn with a summary. The survival budget
+        # already reserves the answer and subtracts the host's share of the request.
+        held = fit_cause == "held" and window_budget is not None
+        if held and before <= window_budget:
+            return result
         doubt = retry or refit_without_omission or after_exception or self._last_compression_status == "error"
         lighter = result if doubt or not any(isinstance(row, dict) and row.get("role") == "tool" for row in result) else (
             self._stub_large_tool_results_for_active_replay(result))
+        if held:
+            # Try the covered prefix at the ceiling before the ordinary emergency cut.
+            size = before if lighter is result else self._survival_measure(lighter)
+            if size <= window_budget:
+                budget = window_budget
+            elif self._summary_frontier_nodes():
+                plan, persisted = self._plan_survival_fit(
+                    messages, lighter, observed_tokens, size, window_budget, reason, exit_fit=True, log_skip=False)
+                if plan is not None:
+                    result, before, budget = lighter, size, window_budget
+                    reason, exit_fit = reason.removeprefix("exit_fit:"), False
         if any(row is not old for row, old in zip(lighter, result)) and (size := self._survival_measure(lighter)) < before:
             # Before messages leave: the old large tool outputs as references (#671); a cut starts from that list. Never
             # alone at or over the threshold (during a hold no pass would come back to it), nor when they save 5 % or
@@ -476,7 +492,7 @@ class SurvivalFitMixin:
                     window_cap=window_cap, request_cap=request_cap, log_skip=False)
                 if plan is not None and self._survival_measure(plan.fitted) >= size:
                     plan = None  # nothing left the list: these are references alone
-            if plan is None and enough:
+            if plan is None and (enough or held and size <= budget):
                 count = sum(row is not old for row, old in zip(lighter, result))
                 logger.info("LCM survival fit: %d old tool outputs became references, no message left (reason=%s, "
                             "tokens=%d->%d, budget=%d)", count, reason, before, size, budget)

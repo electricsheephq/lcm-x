@@ -341,13 +341,18 @@ def test_hidden_gap_publishes_in_the_job_that_closes_it_only_if_current(
         assert leaf_prep.ready_chain(*key, _frontier(engine)) == ([first] if late else []) + saved
         if not late:
             # A held pass gets the old list from the host, without the node published during idle time.
-            monkeypatch.setattr(engine, "_hold_fit_only_applies", lambda *_: True)
+            engine._start_sweep_budget_hold()
             shown = history[:int(system)] + history[int(system) + len(first.covered_store_ids):]
             provider.calls.clear()
-            result = engine.compress(shown, current_tokens=175_000)
-            assert not provider.calls and engine._last_compression_noop_reason == "held"
-            assert result[-2:] == shown[-2:]
-            assert all(f"node {node.node_id})]" in str(result) for node in engine._summary_frontier_nodes())
+            # A larger return can be refused. Hermes then supplies the same old list again.
+            before = _stored_row_hashes(engine)
+            for _ in range(3):
+                result = engine.compress(shown, current_tokens=175_000)
+                assert not provider.calls and engine._last_compression_noop_reason == "held"
+                assert result[-2:] == shown[-2:]
+                assert _stored_row_hashes(engine) == before
+                for node in engine._summary_frontier_nodes():
+                    assert str(result).count(f"node {node.node_id})]") == 1
     finally:
         engine.shutdown()
 

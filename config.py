@@ -857,7 +857,9 @@ def _hermes_context_timeout_seconds_with_source(*, env: Mapping[str, str] | None
 def _compression_slots(cfg: dict) -> int | None:
     try:
         value = cfg["auxiliary"]["compression"]["max_concurrency"]
-        return None if isinstance(value, bool) else int(value)
+        if isinstance(value, str) and (variable := re.fullmatch(r"\$\{(\w+)\}", value)):
+            value = lcm_env_get(variable[1], 1)
+        return int(value)
     except (KeyError, TypeError, ValueError, OverflowError):
         return None
 
@@ -1958,6 +1960,8 @@ class LCMConfig:
             aux = (cfg.get("auxiliary") or {}).get("compression") or {}
             self._preparation_route = (self.summary_model, tuple(self.summary_fallback_models or ()),
                                        *(str(aux.get(k) or "") for k in ("provider", "model", "base_url")))
+            if not self.summary_model and not aux.get("model"):
+                self._preparation_route += getattr(self, "_preparation_chat", ())
             return bool(cfg) and not _preparation_hold(
                 cfg, self.summary_model, self.summary_fallback_models, lcm_env(),
                 live=getattr(self, "_preparation_main", None), during_turn=True)

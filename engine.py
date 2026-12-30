@@ -3679,8 +3679,7 @@ class LCMEngine(
             and self._sweep_budget_hold_active())
 
     def _sweep_budget_hold_applies(self, tokens: Optional[int], *, managed_scope: bool = False) -> bool:
-        """#608: the hold never applies at or over the survival ceiling, whose fit only compress() runs.
-        #651: the no-progress hold applies the same way."""
+        """#608/#651: allow a fit at the ceiling unless this sweep hold already tried it unchanged."""
         # A true flag belongs only to this synchronous invocation's completed bypass check.
         if not managed_scope and self._bypasses_lcm_context_management():
             return False
@@ -3692,6 +3691,10 @@ class LCMEngine(
         if ceiling is None or tokens is None:
             return True
         if tokens >= ceiling:
+            # #4095: a post-tool no-op costs Hermes one of three attempts. Growth gets a fresh fit.
+            if (tokens < self.context_length and self._sweep_budget_hold_active()
+                    and self.__dict__.get("_held_noop") == (self._sweep_budget_hold_until, tokens)):
+                return True
             logger.debug("LCM sweep budget hold not applied: %d tokens >= survival ceiling %d", tokens, ceiling)
             return False
         return True
@@ -11063,7 +11066,9 @@ class LCMEngine(
                         if idx < accepted_compaction_prefix and digest == _emitted_user_replay_digest(messages[idx])
                     }
                 self._compress_commit_proof = None
-            elif (proof.get("end_consumed") or proof.get("native")) and host_input is not None and n >= len(host_input) and [
+            elif (proof.get("end_consumed") or proof.get("native") or (
+                    proof.get("held_input") == self._last_active_replay_source_identities and host_input
+            )) and host_input is not None and n >= len(host_input) and [
                 self._proof_replay_identity(m, strip_carrier=False, allow_pruned_tool_alias=idx not in recent_tools)
                 for idx, m in enumerate(messages[: len(host_input)])
             ] == host_input:
