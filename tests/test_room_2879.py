@@ -3,7 +3,8 @@
 import pytest
 
 from hermes_lcm.tokens import count_messages_tokens
-from tests.test_hidden_rows_get_a_summary import _out_of_view, _sources, _talk, make_engine  # noqa: F401
+from tests.harness import assistant, call, prose, tool, user
+from tests.test_hidden_rows_get_a_summary import _compress, _out_of_view, _sources, _talk, make_engine  # noqa: F401
 
 
 @pytest.mark.parametrize("fixed", [60_000, 75_000])
@@ -43,3 +44,63 @@ def test_fixed_text_over_half_the_window_does_not_buy_a_free_exit(make_engine): 
             assert _sources(engine)
             return
     pytest.fail("the chat never reached the trigger")
+
+
+@pytest.mark.parametrize("rounds", [1, 12])
+@pytest.mark.parametrize("system", [False, True])
+def test_preflight_keeps_the_finished_tool_exchange_and_new_question(make_engine, system, rounds):  # noqa: F811
+    engine = make_engine(64_000)
+    rows = [dict(role="system", content="Check files.")] if system else []
+    for i in range(5):
+        rows.extend([user(f"Check file {i}"), assistant(prose(14_000, i))])
+    last = [user("Check the last file")]
+    for i in range(rounds):
+        last.extend([assistant("Checking", calls=[call(str(i))]), tool(str(i), prose(8_000 // rounds, i))])
+    last.extend([assistant(prose(24_000, 7)), user("Change point three of that.")])
+    rows.extend(last)
+    engine.ingest(rows)
+    out = _compress(engine, rows, 26_000)
+    assert _sources(engine)
+    assert len(out) >= len(last)
+    assert out[-len(last)]["content"].endswith(last[0]["content"])  # Hermes can join a summary to the first user row.
+    assert out[1 - len(last):] == last[1:]
+
+
+@pytest.mark.parametrize("system", [False, True])
+def test_running_question_keeps_its_picture_and_latest_round(make_engine, system):  # noqa: F811
+    engine = make_engine(64_000)
+    rows = [dict(role="system", content="Check files.")] if system else []
+    rows.extend([user("Earlier history"), assistant(prose(28_000))])
+    last = [user("First question"), assistant(prose(4_000))]
+    rows.extend(last)
+    question = user([{"type": "text", "text": "Rebuild this page"},
+                     {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "A" * 3000}}])
+    rows.append(question)
+    for i in range(5):
+        rows.extend([assistant(f"Step {i}", calls=[call(str(i))]), tool(str(i), prose(10_000, i))])
+    engine.ingest(rows)
+    out = _compress(engine, rows, 28_000)
+    assert _sources(engine)
+    assert question in out
+    assert last[-1] in out
+    assert any(r["content"].endswith(last[0]["content"]) for r in out if isinstance(r["content"], str))
+    assert not _out_of_view(engine, out)
+    assert out[-2:] == rows[-2:]
+
+
+def test_short_chat_needs_a_second_high_count(make_engine):  # noqa: F811
+    engine = make_engine(128_000)
+    rows = [m for i in range(6) for m in (user(f"Question {i}"), assistant(prose(7_800, i)))]
+    rows.append(user("Go on"))
+    engine.ingest(rows)
+    fixed = 97_000 - count_messages_tokens(rows)
+    rows = _compress(engine, rows, fixed)
+    assert not _sources(engine)
+    rows.append(assistant("Next answer"))
+    engine.ingest(rows)
+    engine.note_turn_complete()
+    engine.test_clock[0] += 60
+    rows.append(user("Another question"))
+    engine.ingest(rows)
+    _compress(engine, rows, fixed)
+    assert _sources(engine)

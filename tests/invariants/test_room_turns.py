@@ -6,14 +6,14 @@ from tests import test_issue_3448_long_turn as turns
 from tests.harness import ScriptedSummarizer, engine_context, pin_char_counter
 
 
-@pytest.mark.parametrize("burst", [False, True], ids=["steady", "parallel-bursts"])
+@pytest.mark.parametrize("fixed,burst", [(24_000, False), (24_000, True), (23_000, False), (40_000, False)])
 @pytest.mark.parametrize("system", [False, True], ids=["no-system", "system"])
-def test_a_long_tool_turn_gets_an_answer(tmp_path, monkeypatch, burst, system):
+def test_a_long_tool_turn_gets_an_answer(tmp_path, monkeypatch, fixed, burst, system):
     pin_char_counter(monkeypatch)
     monkeypatch.setattr(turns, "WINDOW", 64_000)
     ScriptedSummarizer().install(monkeypatch)
     with engine_context(tmp_path, window=64_000) as engine:
-        host = turns.Host(engine, system=system, fixed=24_000)
+        host = turns.Host(engine, system=system, fixed=fixed)
         host.attempts, host.changed = 0, False
         question = "Question 1: please check every file. " + turns.prose(300, seed=1)
         host.add(turns.user(question))
@@ -32,7 +32,7 @@ def test_a_long_tool_turn_gets_an_answer(tmp_path, monkeypatch, burst, system):
         assert host.passes
         for entry in host.passes:
             view = entry["after"]
-            assert view and any(question in row["content"] for row in view)
+            assert view and any(row["content"] == question for row in view)
             calls, results = turns.pairs(view)
             assert calls == results and set(calls.values()) == {1}
             assert view[-1]["tool_call_id"] == entry["before"][-1]["tool_call_id"]

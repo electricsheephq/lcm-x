@@ -276,6 +276,8 @@ class _CompressionState:
     sweep_target_tokens: int = 0
     room_tokens: int = 0
     prompt_overhead: int = 0
+    running_exchange: frozenset[int] = frozenset()
+    replay_exchange: list = field(default_factory=list)
     sweep_summary_prefix_before: int = 0
     started_oversized: bool = False
     depth_target_tokens: int = 0
@@ -4123,6 +4125,15 @@ class CompactionMixin:
         # capped estimate. A stale host count must not turn a free exit into paid work.
         if overhead >= self.threshold_tokens:
             return
+        # A single stale count can leave less than half a tail for a short chat.
+        # Wait for the next request to confirm such a large external load.
+        previous = getattr(self, "_last_room_load", None)
+        binding = (self._store.db_path, self._hold_conversation_key(), self.context_length)
+        high = overhead > self.context_length // 2 and self.threshold_tokens - overhead < 12_000
+        self._last_room_load = (binding, overhead) if high else None
+        if high and (not previous or previous[0] != binding or previous[1] < overhead * .9):
+            self._no_progress_candidate = False  # Let the next request confirm it.
+            return
         state.prompt_overhead = overhead
         system = sum(count_message_tokens(row) for row in rows if row.get("role") == "system")
         fixed = state.prompt_overhead + system
@@ -4134,18 +4145,38 @@ class CompactionMixin:
         running_tool = bool(live and live[-1].get("role") == "tool")
         question = next((i for i in reversed(range(len(live))) if live[i].get("role") == "user"), None)
         limit = max(1, room // 4)
-        # Keep normal tool replay if the full tail fits (#2863) or the question alone
-        # would exceed its new share (#1221). Rewriting the objective cannot buy that space.
-        if running_tool and (room > config.fresh_tail_max_tokens
-                             or question is not None and count_message_tokens(live[question]) > limit):
-            return
+        # #2863: replacing oversized results at ingest can already put the
+        # replay below the trigger. Keep the existing free replay in that case.
+        if running_tool and question is not None and not isinstance(live[question].get("content"), list):
+            if state.ingest_cleanup_changed_active_context and count_messages_tokens(live) < room:
+                return
+            if count_message_tokens(live[question]) > limit:
+                return  # #1221: rewriting an oversized objective cannot buy that space.
         state.room_tokens = room
         state.depth_target_tokens = fixed + room // 2
-        # Share the landing space between summaries and recent messages. The existing per-pass
-        # bound retreats to the opening call if it lands between results. During a long tool turn
-        # assembly also carries the active objective, so earlier completed steps can be summarized.
-        if not running_tool and question is not None:
-            limit = max(limit, count_messages_tokens(live[question:]))
+        if question is not None:
+            # Hermes can append a question before preflight. Include the exchange
+            # ending at the last answer, even when the new question has tools underway.
+            answer = next((i for i in reversed(range(len(live)))
+                           if live[i].get("role") == "assistant" and not live[i].get("tool_calls")), None)
+            start = question
+            if answer is not None and answer < question:
+                start = next((i for i in reversed(range(answer)) if live[i].get("role") == "user"), answer)
+            if running_tool:
+                # The tail boundary retreats to the opener of the newest group.
+                # Earlier steps can leave without turning a picture into a text objective.
+                if count_messages_tokens(live[start:question + 1]) > config.fresh_tail_max_tokens:
+                    start = question
+                state.running_exchange = frozenset(map(id, live[start:question + 1]))
+                # When one result fills the share, wait for a round of excess
+                # pressure or repeated small leaves can exhaust the call budget.
+                excess = state.observed_prompt_tokens - self.threshold_tokens
+                if count_message_tokens(live[-1]) >= limit > excess:
+                    self._no_progress_candidate = False
+                    return
+            else:
+                state.budget.exchange_rows = len(live) - start
+                limit = max(limit, count_messages_tokens(live[start:]))
         self._pressure_yield_tail_token_limit = min(config.fresh_tail_max_tokens, limit)
 
     def _sweep_prefix_limit(self, state: _CompressionState, **kwargs) -> int:
@@ -5402,6 +5433,9 @@ class CompactionMixin:
         # the same total pass/deadline budget as its leaf work.
         if self._compaction_is_closing():
             return "return", state.host_messages
+        if state.replay_exchange:
+            start = self._leading_anchor_count(state.working_messages)
+            state.working_messages[start:start] = state.replay_exchange
         state.pre_condensation_context = self._assemble_committed_compaction_context(
             state.working_messages,
             state.anchor_source_messages,
@@ -6057,6 +6091,11 @@ class CompactionMixin:
         # A carrier's summary prefix is rendered again after the leaf.
         credited_rows = []
         for row in leaf.source_lookup_chunk:
+            # Keep source coverage when this exchange eventually leaves. Replay
+            # the original rows once, after the sweep, without crediting a saving.
+            if id(row) in state.running_exchange:
+                state.replay_exchange.append(row)
+                continue
             remainder = self._generated_context_carrier_remainder(row)
             credited_rows.append(row if remainder is None else {**row, "content": remainder})
         credited = count_messages_tokens(credited_rows)
