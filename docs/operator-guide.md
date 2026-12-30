@@ -2677,7 +2677,10 @@ In `pre_llm_call`, Hermes can hold two texts for the current user message: the
 clean one in `user_message`, and the one the model sees in the last user row of
 `conversation_history` (with an image description, a quoted reply or a restart
 note, for example). LCM-X stores one or the other, depending on when it first
-reads the turn. If the two differ, make a key for each and try both.
+reads the turn. If the two differ, make a key for each and try both. If both keys
+answer and the rows differ, treat the message as unresolved: nothing says which one
+is right. For a message with an image link that also got context from a plugin, it
+can happen that neither key answers.
 
 Use `b` if you stamp before storage. It returns the earliest match from 5 seconds
 before the stamp to 24 hours after it. Use `a` if you stamp after storage. It
@@ -2688,7 +2691,9 @@ a copy stored again at a restart can be the answer. It holds the same text.
 An answer names a stored message with the same session, role and text. If that
 text occurs more than once in the window, it can be another occurrence: a "Done."
 repeated within 5 seconds of the stamp, or an earlier or later one when the
-message itself was not stored with the same text.
+message itself was not stored with the same text. The 12 hex digits are the start of
+a hash. They make a chance match very unlikely, but they don't prove that the text
+is the same. If it matters, open the row with `lcm_expand` and compare.
 
 Some messages can remain unresolved because storage changes the content: text of
 more than about 100,000 characters or 25,000 tokens, tool results over the
