@@ -258,7 +258,6 @@ Both native context-engine schemas and plugin-registry registration advertise th
 - `LCM_RECALL_RECENCY_FLOOR` (float, default `0.5`; YAML `lcm.recall_recency_floor`, nonblank environment wins): lower bound in `0..1` for recall's 30-day half-life multiplier. Missing or zero timestamps receive the floor. Set `1.0` to disable recency decay. Out-of-range, non-numeric, boolean and non-finite values warn and fall back to `0.5`; YAML accepts numbers and the environment accepts numeric strings.
 - Full-text `lcm_grep` starts with the words as typed and can go on with other word forms when the stem index is ready.
   Pass `sort: "relevance"` to rank by relevance. FMP still accepts `--recall-option recall_recency_floor=1.0`.
-- `LCM_RECALL_GUIDANCE` (default `v1`; YAML `lcm.recall_guidance`, environment takes precedence): `look` keeps the tool descriptions of `v1` and adds one paragraph (about 350 tokens) to LCM-X's section of the system prompt that says when to search the store before writing something; it is left out when `LCM_DISABLED_TOOLS` names `lcm_recall` or `lcm_grep`. Restart Hermes after a change; new sessions then get it. `v2` adds guidance for questions spanning conversations on all three schema paths and advertises `lcm_load_session` anchor parameters. Pass `anchor_store_id` with its owning `session_id`; a foreign anchor returns an error without rows. `before` defaults to 6 and `after` to 12, each clamped to 0..40. Existing role and inclusive stored-write-time filters apply within the window. When `has_more` is true, continue using `after_store_id=next_cursor` without the anchor; otherwise the cursor is null. With `detail="answer_ready"`, `lcm_recall` adds `provenance.answer_ready.sessions_delivered` and `sessions_in_pool` (distinct sessions in the ranked pool). Compare the counts; when fewer sessions were delivered than are in the pool, call again with `exclude_session_ids` set to the sessions already read. Values are stripped and lowercased; unknown values use `v1`; defaults keep existing output and schemas.
 
 - `LCM_RECALL_ARM_WEIGHTS` (default `fts=0.5,summary=1.0,chunk=1.0`): per-arm RRF weights for `lcm_recall`; see [docs/retrieval-tools.md](https://github.com/electricsheephq/lcm-x/blob/main/docs/retrieval-tools.md).
 
@@ -426,7 +425,7 @@ The operator guide and the prose above explain behavior and coupled settings.
 | `LCM_RECALL_LATER_STATEMENTS` | `int` | `0` | — | Removed v0.36.0; ignored |
 | `LCM_RECALL_MIN_SESSIONS` | `int` | `0` | — | Removed v0.36.0; ignored |
 | `LCM_RECALL_SESSION_HINTS` | `bool` | `false` | — | Removed v0.36.0; ignored |
-| `LCM_RECALL_GUIDANCE` | `str` | `"v1"` | — | — |
+| `LCM_RECALL_GUIDANCE` | `str` | `"v1"` | — | Removed v0.36.0; ignored |
 | `LCM_RECALL_FTS_ANCHOR` | `bool` | `true` | — | — |
 | `LCM_RECALL_RECENCY_FLOOR` | `float` | `0.5` | — | — |
 | `LCM_RECALL_GREP_STEMMED` | `bool` | `false` | — | Removed v0.36.0; ignored |

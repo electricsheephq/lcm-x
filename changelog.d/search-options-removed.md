@@ -21,8 +21,7 @@
 - Removed: `LCM_RECALL_LATER_STATEMENTS` (a later message on the same subject placed behind a hit). A trial with the
   bench judge found no gain (#1590). A hit shows when it was said (`event_time`) or the day it was stored (`stored`), if that is known.
 - Removed: `LCM_RECALL_MIN_SESSIONS` (a default for how many chats a page of `lcm_recall` must cover). Together with
-  the session hints it gained 0.6 of 100 questions, where 4 was the line. The argument `min_sessions` of a single
-  call works as before; the model is told about it with `LCM_RECALL_GUIDANCE=v2`.
+  the session hints it gained 0.6 of 100 questions, where 4 was the line.
 - Removed: `LCM_RERANK_WINDOW_LIMIT` and `LCM_RERANK_MARGIN` (a smaller window for the reranker, and a lead it
   needed before it could change the first hit). `LCM_RERANK_ENABLED` works as before and uses the reranker's order
   as it is.
