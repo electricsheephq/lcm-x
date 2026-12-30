@@ -1411,9 +1411,11 @@ class _LeafPrep:
                 joined_behind.add(row["store_id"])
         # Hermes puts a late result back at its call and joins the answers on either side.
         # With joined questions next, neither host row maps singly to mark the cut between them.
-        for left, result, right in zip(rows, rows[1:], rows[2:]):
-            if (left["role"] == right["role"] == "assistant" and not left.get("tool_calls")
-                    and result["role"] == "tool"):
+        left = None
+        for result, right in zip(rows, rows[1:]):
+            if result["role"] != "tool":
+                left = result
+            elif left and left["role"] == right["role"] == "assistant" and not left.get("tool_calls"):
                 joined_behind.add(result["store_id"])
                 question = following[right["store_id"]]
                 if question and question["role"] == "user" and question["store_id"] in joined_behind:
