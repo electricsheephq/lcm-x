@@ -197,6 +197,12 @@ def _without_inline_data(text: str) -> str:
         return f"[inline data, {len(data)} characters]{payload[len(data):]}"
 
     text = _DATA_URI_BASE64_RE.sub(lambda m: mark(m[0]), text)
+    if r"\/" in text:  # JSON may escape each slash. Keep the spelling of paths and ordinary arguments.
+        def unescaped(match):
+            data = match[0].replace(r"\/", "/")
+            return mark(data) if looks_like_long_base64(data) else match[0]
+
+        text = re.sub(r"(?<![A-Za-z0-9+/=_-])(?:[A-Za-z0-9+/=_-]|\\/){4096,}", unescaped, text)
     text = _BASE64_RUN_RE.sub(lambda m: mark(m[0]) if looks_like_long_base64(m[0]) else m[0], text)
     return _replace_wrapped_base64_blocks(text, mark)
 
