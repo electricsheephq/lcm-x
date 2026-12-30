@@ -23,9 +23,9 @@ Removed in v0.36.0 (#1246) and ignored. Each non-default or invalid value logs o
   `lcm_recall` instead. Blocks of this kind in stored messages are still recognized.
 - `LCM_ADAPTIVE_RETRIEVAL_ENABLED`: the tool `lcm_retrieve`, which chose between the other searches. The agent calls
   `lcm_recall`, `lcm_expand` and `lcm_compile_evidence` itself. Its stored answers still count as the agent's own.
-- `LCM_QUERY_VIEWS_ENABLED`: the evidence for a question, kept in the store for seven days. `lcm_evidence_pack` and
+- `LCM_QUERY_VIEWS_ENABLED`: a saved view of a question's evidence could be reused for seven days. `lcm_evidence_pack` and
   `lcm_compile_evidence` read the messages each time. The five `lcm_query_*` tables stay in the database, with the
-  exact quotes in them, also when a message is deleted. Three triggers go on adding a small row for each message (ids,
+  exact quotes in them after those seven days and even if a message is deleted. Three triggers add a small row for each message (ids,
   role, source and times, no text), so that an older version finds its tables complete.
 
 ## Requirements
@@ -795,8 +795,8 @@ Useful environment variables:
 | `LCM_ROLLUP_AGGREGATE_MAX_TOKENS` | `20000` | Hard token ceiling for weekly and monthly rollups; for a week or month built the older way, the prompt names at most half of the period's input (#3778) |
 | `LCM_ROLLUP_BUILDS_PER_PASS` | `2` | Maximum rollups built by one automatic pass or `/lcm rollups rebuild` command |
 | `LCM_ROLLUP_BUILDS_PER_TURN` | `0` | Limit on how many rollups could build after each completed turn. Removed in v0.36.0. LCM-X still reads and ignores it. |
-| `LCM_ROLLUP_FROM_FIRST_LEVEL` | by store | Unset or invalid: on for a store whose rollup tables this release made, off for every store that already had them. `true` or `false` wins on every store. See [Which stores build from first-level summaries](#first-level-stores). When on, build day rollups from dated first-level summaries, weeks from ready days, and months from ready whole weeks and edge days. Existing rows stay readable. To replace older rows for a month, rebuild its content days first, its whole weeks second, and the month last. Each `/lcm rollups rebuild` command takes one date, in the days of the store. |
-| `LCM_LOCAL_DAYS` | by store | Unset or invalid: a store that Hermes opens empty and with rollups on counts in its own time zone, every other store in UTC days. `true`: the days of `LCM_SUMMARY_TIME_ZONE` on every store. `false`: UTC days on every store. See [Local days](#local-days). |
+| `LCM_ROLLUP_FROM_FIRST_LEVEL` | by store | Unset or invalid: on for a store whose rollup tables this release made or that [moved to its own days](#existing-stores), off for other stores. `true` or `false` wins on every store. See [Which stores build from first-level summaries](#first-level-stores). When on, build day rollups from dated first-level summaries, weeks from ready days, and months from ready whole weeks and edge days. Existing rows stay readable. To replace older rows for a month, rebuild its content days first, its whole weeks second, and the month last. Each `/lcm rollups rebuild` command takes one date, in the days of the store. |
+| `LCM_LOCAL_DAYS` | by store | Unset or invalid: with rollups on, the store counts in its own time zone. Existing stores [move once](#existing-stores) if both day settings are unset. `true`: the days of `LCM_SUMMARY_TIME_ZONE` on every store. `false`: UTC days on every store. See [Local days](#local-days). |
 | `LCM_RECENT_OTHER_CHATS` | `true` | `lcm_recent` also brings the text of the other local chats at the computer, and of the earlier sessions of the same conversation elsewhere. `false`: nothing is added, it reads the running chat with its last finished session only. See [whose chats count](retrieval-tools.md#other-chats). |
 | `LCM_COVER_NOTES_ENABLED` | `false` | If hidden stored messages exceed the threshold (80,000 tokens at defaults), write cover notes so compaction can reach the visible chat sooner. A note records the date range and message count. Each pass writes up to eight notes. |
 | `LCM_ROLLUP_LOOKBACK_DAYS` | `90` | Limit on how far back those post-turn passes searched for closed days. Removed in v0.36.0. LCM-X still reads and ignores it. |
@@ -910,7 +910,7 @@ The move leaves the dates and offsets in earlier summaries as written.
 
 ### Local days
 
-Hermes tells your agent the date in your time zone. A store that Hermes opens empty counts in the same days:
+Hermes tells your agent the date in your time zone. Your store counts in the same days:
 "yesterday" is your yesterday, and what you said at one in the morning stands under the day it was for you.
 
 **A new store has its own time zone.** When LCM-X opens an empty store with rollups on, it notes one zone in it.
@@ -927,8 +927,7 @@ It takes the first of these that it finds:
 **To change it,** set `timezone` in Hermes' `config.yaml`, for example `timezone: Asia/Bangkok`. If you have set
 `LCM_SUMMARY_TIME_ZONE`, change that instead, because it goes first. Then restart everything of Hermes that runs with
 this profile: the gateway, open terminals and the desktop app. The store takes the new zone when a restarted process
-opens it. A new zone costs about one model call for each day, week and month with content, because the rollups are
-built again.
+opens it. Stores that moved automatically use the [bounded rebuild below](#existing-stores).
 
 A gateway that was started with another `timezone` can hand the old one to the processes it starts, such as cron jobs
 (`HERMES_TIMEZONE`). Each of them then moves the store back, the next start with the new setting moves it forward
@@ -937,16 +936,35 @@ zone that LCM-X only found on the machine never changes the store: a laptop that
 Hermes tells your agent travels with the machine, though. Set `timezone` if both should stay together. For UTC days
 set `LCM_LOCAL_DAYS=false`.
 
-**A store that existed before this release stays as it is** and counts in UTC days; `/lcm rollups` says so in one line.
-So does a store made with rollups off, and one that something else filled before Hermes opened it, such as an import
-script or the Claude Code adapter. Only a store that holds no messages and never had rollups on still counts as new. To
-use your own days in an existing store, set both `LCM_LOCAL_DAYS=true` and `LCM_SUMMARY_TIME_ZONE`, for example to
-`Asia/Bangkok`, in the profile's `.env`, and restart Hermes. The cost is the same.
+<a id="existing-stores"></a>
+
+**Existing stores start using your time zone when LCM-X opens them after the update.** This applies with rollups on
+and both `LCM_LOCAL_DAYS` and `LCM_ROLLUP_FROM_FIRST_LEVEL` unset. Set either to `true` or `false` to keep your choice.
+If you are in UTC, there is no move.
+
+- "Yesterday" means your yesterday from the first question. Until the new texts are ready, `lcm_recent` uses that day's
+  evidence. Late messages follow the same [send-time rules](retrieval-tools.md) as on a new store.
+- The automatic batch covers up to 45 texts across the store, including the newest days across all chats and their
+  weeks and months. That was about 36 day texts in the offline replay. Older weeks and months can tell you less
+  until you ask. The answer says when it is incomplete. Asking for a month requests all its waiting days, including
+  in finished chats the answer reads. The week or month text follows as its days become ready.
+- Messages and conversation summaries stay as they were. A new day text replaces the old one. If no message falls
+  on that day in your time zone, the old text is removed.
+- `/lcm rollups` shows progress, for example `moving there: 12 of 36 days ready`.
+- **Restart every Hermes process for this profile after the update.** An older process can move the rollup texts back
+  to UTC days. If both versions keep running, they can rewrite the same texts and spend model calls again every
+  24 hours. While the new version waits, it still answers in your days. `/lcm rollups` shows when the texts can come back.
+- The first new time zone you set can take effect immediately. Further changes from competing processes wait out the
+  same 24-hour interval.
+
+To go back to UTC days, set `LCM_LOCAL_DAYS=false` on this version and restart every Hermes process for the profile.
+This keeps the bounded batch. Going back to v0.34.2 instead rebuilds all periods from its older summary sources and
+can spend a model call for every period with content. Its answers can also contain less detail for the days you ask about.
 
 **`LCM_LOCAL_DAYS` wins on every store.** `true` means the days of `LCM_SUMMARY_TIME_ZONE`, `false` means UTC days. A
-store that is made while it is set gets no zone of its own; without the setting it counts in UTC.
+store gets no zone of its own while it is set.
 
-One store has one zone. If processes start with two different zones set, each start moves the store once. If this
+One store has one zone. Run all processes for the profile in the same time zone. If this
 machine does not know the store's zone, `lcm_recent` answers in UTC days from summaries, says so in `time_zone_note`,
 and no rollup is built or changed. New summaries follow the stored day zone. Without a zone of its own,
 the store uses `LCM_SUMMARY_TIME_ZONE` for summary display, falling back to UTC.
@@ -974,15 +992,16 @@ summaries with the reason `time_zone`. After it, each section of an answer uses 
 or summaries with the usual reasons, such as `rollups_unavailable` or `stale`. So a missing `time_zone`
 reason does not mean that the rebuild is done; `/lcm rollups` counts what is left for the current
 session. Except where Hermes allows [one compression call at a time](#rollups-one-compression-call), background passes
-do the rebuild. It costs about one model call for each period with content and follows the usual
-build limits; periods without content are removed without a call. `/lcm rollups` shows `time_zone`, and a note while the rollups belong to another zone.
+do the rebuild under the usual build limits, with the [45-text batch](#existing-stores) on stores that moved automatically.
+For new stores and with `LCM_LOCAL_DAYS=true`, a zone change costs about one model call for each period with content.
+Periods without content are removed without a call. `/lcm rollups` shows `time_zone`, and a note while the rollups belong to another zone.
 `/lcm rollups rebuild` then takes a local date and prints the zone.
 
 With `LCM_LOCAL_DAYS=true`, two processes with different zones on the same store move it back and forth,
 and each move rebuilds the rollups. Turning the setting off is a change to UTC and works the same way.
 
-A release from v0.33.1 on that does not know the store's own zone moves the rollups to UTC days, and this release
-moves them back to the store's days when you return. Each way costs about one model call for each period with content.
+A release from v0.33.1 on that does not know the store's own zone moves the rollups to UTC days and can rebuild every
+period. When you return to this release, a store that moved automatically uses the bounded batch again.
 Before you go back to a release older than v0.33.1, set `LCM_LOCAL_DAYS=false`, let one maintenance pass run and
 check that `/lcm rollups` shows `time_zone: UTC`. Such a release does not read the note and
 would serve rollups of local days as UTC days.
@@ -1264,7 +1283,8 @@ decides. LCM-X notes a store as new just before it first creates the rollup
 tables there, and such a store builds its rollups from first-level summaries.
 This includes a store with a long history in which rollups were never on, and one
 whose broken rollup tables a schema repair removed. A store that already had the
-tables keeps the older way, also if they are empty, and nothing is written to it.
+tables changes to the new way when it [moves to its own days](#existing-stores). With
+`LCM_LOCAL_DAYS` set it does not move and keeps the older way.
 `true` or `false` wins on every store. The line `days_built_from` in
 `/lcm rollups` shows which way a store builds and whether the store or the
 setting decided it; `lcm_inspect` has the same field.

@@ -17,6 +17,29 @@ from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError, backu
 from bench.instruments.history_card.run import load_cells
 
 
+@pytest.mark.parametrize("name", ["mcp_lcm-x_lcm_retrieve", "mcp__lcm-x__lcm_retrieve"])
+def test_draw_excludes_named_and_inferred_mcp_answers(name):
+    load_cells()
+    from bench.instruments.exact_rerun_rehearsal import draw
+
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.execute("CREATE TABLE messages (session_id, store_id, role, tool_call_id, tool_calls, tool_name, content)")
+        calls = json.dumps([{"id": "call", "function": {"name": name}}])
+        conn.executemany("INSERT INTO messages VALUES ('s', ?, ?, ?, ?, ?, ?)", [
+            (1, "assistant", None, calls, None, None),
+            (2, "tool", "call", None, None, "inferred echo"),
+            (3, "tool", None, None, name, "named echo"),
+            (4, "tool", None, None, "mcp__lcm-x__external_lookup", "real output"),
+        ])
+        broken = json.dumps([{"id": "broken", "function": {"name": 7}}])  # a model can write this, and the store keeps it
+        conn.executemany("INSERT INTO messages VALUES ('s', ?, ?, ?, ?, ?, ?)", [
+            (5, "assistant", None, broken, None, None), (6, "tool", "broken", None, None, "output of a broken call"),
+        ])
+        excluded, unresolved = draw.unnamed_tool_exclusions(conn)
+        assert excluded == {2} and unresolved == 0
+        assert list(draw.messages(conn, excluded)) == [(4, "real output"), (6, "output of a broken call")]
+
+
 @pytest.fixture(scope="module")
 def tiny(tmp_path_factory):
     load_cells()

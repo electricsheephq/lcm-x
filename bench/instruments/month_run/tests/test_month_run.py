@@ -92,6 +92,7 @@ def month(cell=NEW_YORK, **more):
     this.engine = SimpleNamespace()
     this.cell, this.zone, this.said, this.session, this.view = cell, ZoneInfo(cell.zone), [], "chat-00000", []
     this.used, this.at_once, this.of_another_day, this.active, this.prompt, this.chat = {}, 0, 0, NEVER, "lcm_recall", []
+    this.upgrading = False
     this.clock = SimpleNamespace(now=people.FIRST_DAY.timestamp() + 40 * 86400)
     this.__dict__.update(more)
     return this
@@ -454,3 +455,14 @@ def test_a_month_is_as_recorded(cell, tmp_path):
     done = subprocess.run([sys.executable, "-B", "-m", "bench.instruments.month_run.run", "--work", str(tmp_path), "--cells", cell],
                           cwd=tmp_path, env=os.environ | {"PYTHONPATH": str(run.REPO)}, capture_output=True, text=True)
     assert done.returncode == 0, done.stdout + done.stderr
+    if people.CELLS[cell].older:
+        result, = tmp_path.glob(f"run-*/0-{cell}/result-1.json")
+        upgrade = json.loads(result.read_text())["upgrade"]
+        assert set(upgrade) == {"first minute", "after one compaction", "a week later"}
+        for step, floor in zip(("first minute", "after one compaction", "a week later"), (22, 30, 33)):
+            reads = upgrade[step]
+            assert all(row["right window"] and not row["other"] for row in reads.values()), reads
+            assert reads["today"]["found"] == reads["today"]["due"] == 2, reads
+            assert reads["yesterday"]["found"] == reads["yesterday"]["due"] == 5, reads
+            week, = (row for period, row in reads.items() if period.startswith("week:"))
+            assert floor <= week["found"] <= week["due"] == 35, reads
