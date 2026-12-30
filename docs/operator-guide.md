@@ -2336,7 +2336,7 @@ All commands, once unlocked:
 - `/lcm` or `/lcm status` - current runtime/session status
 - `/lcm doctor` - read-only health checks
 - `/lcm doctor clean` - read-only scan for obvious junk/noise session candidates
-- `/lcm doctor clean apply` - backup-first cleanup for safe pattern-matched candidates; requires `LCM_DOCTOR_CLEAN_APPLY_ENABLED=true`
+- `/lcm doctor clean apply` - backup-first cleanup for safe pattern-matched candidates; requires `LCM_DOCTOR_CLEAN_APPLY_ENABLED=true`. **Deleted words can stay in the file for a while.** The command deletes the messages and summaries of these chats from the database, but SQLite doesn't blank the space at once: their words can still lie in the word index and in freed pages of `lcm.db` until something else is written there. LCM-X doesn't show them any more; a program that reads the raw file can. The backup made before the cleanup keeps these chats on purpose; it goes away only when you delete that backup file. Hermes has its own copy of every chat in its own database, and LCM-X never deletes anything there.
 - `/lcm doctor clean lifecycle` - read-only scan for lifecycle rows with zero messages/nodes
 - `/lcm doctor clean lifecycle apply` - backup-first cleanup of empty lifecycle rows; requires `LCM_DOCTOR_CLEAN_APPLY_ENABLED=true`
 - `/lcm doctor dedupe` - read-only report of exact-copy markers: rows, rows hashed and not yet hashed, marked copies by role, and markers no longer in effect.
