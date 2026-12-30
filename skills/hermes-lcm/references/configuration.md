@@ -78,7 +78,7 @@ model remains empty; only fastembed supplies the effective default
 model-only input stays unconfigured. Non-local providers require an explicit
 model and `LCM_EMBEDDINGS_ENABLED=true`. Invalid enable values resolve OFF with a
 warning; a set-but-blank value also resolves OFF, without a warning. config.yaml `lcm.embeddings_enabled` is ignored; use the environment key.
-Non-local proactive overrides also require explicit enablement. A held cloud
+A held cloud
 profile requires restoring its settings with `LCM_EMBEDDINGS_ENABLED=true`, or
 switching to the local model with `/lcm embed warmup`; no automatic takeover occurs.
 Set `LCM_EMBEDDINGS_ENABLED=false` to opt out without loading/downloading a model.
@@ -100,7 +100,7 @@ This includes summaries-only fallback, reports `cpu_limited`, and keeps backgrou
 catch-up running. Explicit `LCM_EMBEDDINGS_ENABLED` values and programmatic
 configs take precedence. `embeddings_enabled_explicit` is internal loader
 provenance, not an environment/YAML setting. Neither recall timeout nor scan budget changes.
-Proactive recall stays inert on these hosts unless a nonblank provider override is set. Doctor
+Doctor
 separates model readiness from index coverage and treats preparation/healthy CPU limits as
 information. For an explicit opt-in on a small host:
 
@@ -221,7 +221,7 @@ Use [docs/operator-guide.md](https://github.com/electricsheephq/lcm-x/blob/main/
 - `LCM_RECORDER_ENABLED` (default `false`, needs Python 3.12 or newer, #2243): opt-in event recorder that writes the engine calls Hermes makes, the message views and the state they read to local files under the profile, for offline replay; `LCM_RECORDER_DIR` (default `<resolved Hermes home>/lcm-recorder/` via `resolve_hermes_home()`, falling back to `~/.hermes/lcm-recorder/` when no host or `HERMES_HOME` is available) sets where and `LCM_RECORDER_MAX_BYTES` (default 20 GiB) caps all recorder writes (events, blobs, snapshots, payload copies, manifests, checkpoints and status) across every recording under `LCM_RECORDER_DIR`. Recording preserves what LCM stores and returns during ordinary calls; KeyboardInterrupt propagates and the recorder logs its own diagnostics. With the flag off nothing is imported or created. The files hold message content. See [docs/recorder.md](https://github.com/electricsheephq/lcm-x/blob/main/docs/recorder.md);
 - `LCM_NATIVE_RECOVERY` (default `false`): removed in v0.25.0; ignored if set
 - `LCM_SURVIVAL_FIT` (default `true`) and `LCM_SURVIVAL_RESERVE` (default `0.15`): when compaction cannot bring the list under the model window, the oldest whole user turns leave live context (an oversized newest turn is projected; after the provider has rejected a request, or from the second compaction of that turn on that stored no summary over the threshold, finished tool steps of it can leave too, oldest first) so the session survives; rows stay stored and searchable, a WARNING `LCM survival fit applied` is logged, the user is warned once (`LCM_SURVIVAL_FIT_NOTICE=log`, default `chat`, keeps that warning out of the chat) and `/lcm doctor` reports `survival_fit` as history without changing its status. The `lcm_doctor` tool returns that history in its top-level `survival_fit` field (null when no fit is recorded); it is not a health check and does not affect `overall`. `lcm_status.last_survival_fit` describes the latest fit in the current session, or null, including `cause` when recorded; doctor history retains `last_cause`. The reserve is the share of the window kept free;
-- `LCM_HOST_MESSAGE_UID` (default `shadow`; `off`, `shadow`, `on`; env only): on a host whose messages carry `message_uid`, record which stored row each uid was bound to in the droppable `host_uid_bindings` table and count agreement with the existing identity matching. `shadow` writes bindings and never skips a row on a uid alone. Right before messages are stored, one whose uid is already bound to a stored row that says literally the same (the forms the host itself makes of a text count as the same: its task list joined behind a message, its own rewrite of a prompt, and a large output that LCM-X or Hermes keeps in a file) is left out, a tool call and its results only together (#1674). LCM-X's own summary block, when it comes back as a user message under the id LCM-X gave it, is left out too. Neither applies while `LCM_IGNORE_MESSAGE_PATTERNS` is set, or while the store still holds replies to messages it ignored. The bindings are also read as evidence: store-complete copy exclusion (#1124), the NULL-stamp audit proof (#1403), the tail-rewind veto for a bound stored row, and tool-segment replay binding. In every mode, an incoming `message_uid` on a row vetoes the stamp-tail rewind. `/lcm doctor` reports `host_uid_*` counts. `off`: no capture, no table writes, no counts, no log line. Under `shadow` and `on`, canonical uid evidence can also exclude a proven hidden re-ingest copy of an assistant message from leaf summary input (the row stays stored and searchable); `off` disables that. `on` is opt-in in this release. It adds byte-proven UID replay recognition, maps live rows to their bound store rows first, removes node-covered live rows when a leaf publishes, excludes UID-proven copies from summariser input, and bounds the cold cursor search. With `on`, a tool result that comes back under the same message id with text equal to Hermes' saved form of the stored image result is kept once. When you edit an earlier message in Hermes' terminal interface, Hermes can give a new tool result the id of an older one. If the new result has exactly the same text, LCM-X keeps it once, as Hermes does. This match applies only to tool results. If Hermes sends back a user message with pictures and changed content under the same id, LCM-X stores it again, as before. Both modes record count-only alias UID-conflict diagnostics. `off` performs no UID/binding reads on this diagnostic path. One read is not gated: bindings stored by an earlier `shadow` run are still read as occurrence proof for NULL-stamp audit copies (#1403) after a switch to `off`. Unknown values behave as `shadow` and warn once. No-op on hosts without uids;
+- `LCM_HOST_MESSAGE_UID` (default `shadow`; `off`, `shadow`, `on`; env only): on a host whose messages carry `message_uid`, record which stored row each uid was bound to in the droppable `host_uid_bindings` table and count agreement with the existing identity matching. `shadow` writes bindings and never skips a row on a uid alone. Right before messages are stored, one whose uid is already bound to a stored row that says literally the same (the forms the host itself makes of a text count as the same: its task list joined behind a message, its own rewrite of a prompt, and a large output that LCM-X or Hermes keeps in a file) is left out, a tool call and its results only together (#1674). LCM-X's own summary block, when it comes back as a user message under the id LCM-X gave it, is left out too. Neither applies while `LCM_IGNORE_MESSAGE_PATTERNS` is set, or while the store still holds replies to messages it ignored. The bindings are also read as evidence: store-complete copy exclusion (#1124), the NULL-stamp audit proof (#1403), the tail-rewind veto for a bound stored row, tool-segment replay binding, and matching a saved picture or voice message joined to a summary after an emergency cut (#4013). With `off`, if the cut skipped an uncovered turn, LCM-X stores the joined message again as before. In every mode, an incoming `message_uid` on a row vetoes the stamp-tail rewind. `/lcm doctor` reports `host_uid_*` counts. `off`: no capture, no table writes, no counts, no log line. Under `shadow` and `on`, canonical uid evidence can also exclude a proven hidden re-ingest copy of an assistant message from leaf summary input (the row stays stored and searchable); `off` disables that. `on` is opt-in in this release. It adds byte-proven UID replay recognition, maps live rows to their bound store rows first, removes node-covered live rows when a leaf publishes, excludes UID-proven copies from summariser input, and bounds the cold cursor search. With `on`, a tool result that comes back under the same message id with text equal to Hermes' saved form of the stored image result is kept once. When you edit an earlier message in Hermes' terminal interface, Hermes can give a new tool result the id of an older one. If the new result has exactly the same text, LCM-X keeps it once, as Hermes does. This match applies only to tool results. If Hermes sends back a user message with pictures and changed content under the same id, LCM-X stores it again, as before. Both modes record count-only alias UID-conflict diagnostics. `off` performs no UID/binding reads on this diagnostic path. One read is not gated: bindings stored by an earlier `shadow` run are still read as occurrence proof for NULL-stamp audit copies (#1403) after a switch to `off`. Unknown values behave as `shadow` and warn once. No-op on hosts without uids;
 - `FASTEMBED_CACHE_PATH` (fastembed's own variable, not an `LCM_*` key): the model cache the local `fastembed` provider loads from (default: the user cache directory); it may be a shared, read-only cache. A read-only cache must be pre-seeded, because preparation cannot download into it. Bge-small uses one ONNX Runtime intra-op thread; other models use two;
 - `LCM_IGNORE_SESSION_PATTERNS` and `LCM_STATELESS_SESSION_PATTERNS`: storage ownership boundaries;
 - `LCM_INGEST_LEDGER` (default `shadow`; `off`, `shadow`; env only): write foreground ingest bindings, stamp observations and view vectors in the ingest transaction. On a cold or reconciled start, `shadow` also uses the ledger's occurrence-proven prefix as a cursor candidate. It can only move the cursor forward past rows proven stored or skipped by `LCM_IGNORE_MESSAGE_PATTERNS`, so it can change which incoming rows are stored. Ordinary isolated ledger failures fail open; busy errors still retry the ingest, and a lost owner transaction or savepoint error still rolls it back. `off` disables setup, ledger writes and the candidate, and restores the legacy cursor choice. Unknown values mean `shadow` and warn once per process. Tail drain, delegated children and compaction write no ledger rows at P1b-2b;
@@ -272,12 +272,7 @@ Before rolling back to v0.35.0 or older with an index built under `LCM_EMBEDDING
 
 ### Tool exposure
 
-Both native context-engine schemas and plugin-registry registration advertise
-13 tools by default. `LCM_ADAPTIVE_RETRIEVAL_ENABLED=true` exposes `lcm_retrieve`. Restart after
-changing these loaded process flags. `LCM_DISABLED_TOOLS` (comma-separated
-names) hides any tool, including a flag-enabled one, and refuses direct calls.
-Calls through a cached dormant schema retain the existing disabled response.
-The manifest continues to declare all 14 tools.
+Both native context-engine schemas and plugin-registry registration advertise the 13 tools declared in the manifest. `LCM_DISABLED_TOOLS` hides named tools and refuses direct calls.
 
 ### Raw-message dates
 
@@ -305,7 +300,7 @@ The manifest continues to declare all 14 tools.
 
 - `LCM_RECALL_ARM_WEIGHTS` (default `fts=0.5,summary=1.0,chunk=1.0`): per-arm RRF weights for `lcm_recall`; see [docs/retrieval-tools.md](https://github.com/electricsheephq/lcm-x/blob/main/docs/retrieval-tools.md).
 
-- `LCM_RECALL_FTS_ANCHOR` (default `true`, #950): with two or more arms, keeps the full-text arm's best match inside the `lcm_recall` ranked window when fusion pushed it out (at most one session displaced). The hit keeps its own score; `provenance.fts_anchor = {fired, position, delivered}` reports the move and whether the anchored hit is in the returned hits after `answer_ready` selection and the response cap (`delivered` is `null` when the anchor did not fire). Embeddings-off output is unchanged, and an `fts` weight of `0` turns it off. It is inert for `limit` below `4` (displacing one of three or fewer hits costs more than it gains; frozen in #950), and proactive recall does not use it. Set `false` to restore the previous order. Managed (evaOS fleet) profiles can set it only after a provisioning release adds it to the environment allowlist.
+- `LCM_RECALL_FTS_ANCHOR` (default `true`, #950): with two or more arms, keeps the full-text arm's best match inside the `lcm_recall` ranked window when fusion pushed it out (at most one session displaced). The hit keeps its own score; `provenance.fts_anchor = {fired, position, delivered}` reports the move and whether the anchored hit is in the returned hits after `answer_ready` selection and the response cap (`delivered` is `null` when the anchor did not fire). Embeddings-off output is unchanged, and an `fts` weight of `0` turns it off. It is inert for `limit` below `4` (displacing one of three or fewer hits costs more than it gains; frozen in #950). Set `false` to restore the previous order. Managed (evaOS fleet) profiles can set it only after a provisioning release adds it to the environment allowlist.
 
 ### Summary circuit
 
@@ -416,8 +411,8 @@ without changing its behavior until removal.
 | `LCM_EXTRACTION_OUTPUT_PATH` | `str` | `""` | — | Removed v0.36.0; ignored |
 | `LCM_ENTITIES_ENABLED` | `bool` | `false` | — | Removed v0.36.0; ignored |
 | `LCM_ASSERTIONS_ENABLED` | `bool` | `false` | — | Removed v0.36.0; ignored |
-| `LCM_QUERY_VIEWS_ENABLED` | `bool` | `false` | — | — |
-| `LCM_ADAPTIVE_RETRIEVAL_ENABLED` | `bool` | `false` | — | — |
+| `LCM_QUERY_VIEWS_ENABLED` | `bool` | `false` | — | Removed v0.36.0; ignored |
+| `LCM_ADAPTIVE_RETRIEVAL_ENABLED` | `bool` | `false` | — | Removed v0.36.0; ignored |
 | `LCM_ASSERTION_EXTRACTION_ENABLED` | `bool` | `false` | — | Removed v0.36.0; ignored |
 | `LCM_ASSERTION_EXTRACTION_MODEL` | `str` | `""` | — | Removed v0.36.0; ignored |
 | `LCM_ASSERTION_EXTRACTION_MAX_SOURCES_PER_PASS` | `int` | `4` | — | Removed v0.36.0; ignored |
@@ -476,10 +471,10 @@ without changing its behavior until removal.
 | `LCM_RECALL_FTS_ANCHOR` | `bool` | `true` | — | — |
 | `LCM_RECALL_RECENCY_FLOOR` | `float` | `0.5` | — | — |
 | `LCM_RECALL_GREP_STEMMED` | `bool` | `false` | — | — |
-| `LCM_PROACTIVE_RECALL_ENABLED` | `bool` | `false` | — | — |
-| `LCM_PROACTIVE_RECALL_MIN_SCORE` | `float` | `0.01` | — | — |
-| `LCM_PROACTIVE_RECALL_BUDGET_TOKENS` | `int` | `500` | — | — |
-| `LCM_PROACTIVE_RECALL_PROVIDER` | `str` | `""` | — | — |
+| `LCM_PROACTIVE_RECALL_ENABLED` | `bool` | `false` | — | Removed v0.36.0; ignored |
+| `LCM_PROACTIVE_RECALL_MIN_SCORE` | `float` | `0.01` | — | Removed v0.36.0; ignored |
+| `LCM_PROACTIVE_RECALL_BUDGET_TOKENS` | `int` | `500` | — | Removed v0.36.0; ignored |
+| `LCM_PROACTIVE_RECALL_PROVIDER` | `str` | `""` | — | Removed v0.36.0; ignored |
 | `LCM_PREANSWER_EVIDENCE_ENABLED` | `bool` | `false` | — | — |
 | `LCM_PREANSWER_EVIDENCE_MODE` | `str` | `""` | `"off"`, `"legacy_selective"`, `"requirements_v1"` | — |
 | `LCM_SELECTIVE_COMPILER_ENABLED` | `bool` | `false` | — | — |

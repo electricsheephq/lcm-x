@@ -380,7 +380,7 @@ at the rc tag) — never a developer working tree. Two configurations, both driv
 
 Matrix: EVERY registered `lcm_*` tool (enumerate from the tool registry at run time — currently
 lcm_recall, lcm_status, lcm_doctor, lcm_expand, lcm_expand_query, lcm_describe, lcm_grep,
-lcm_inspect, lcm_recent, lcm_retrieve, lcm_load_session, lcm_compute,
+lcm_inspect, lcm_recent, lcm_load_session, lcm_compute,
 lcm_compile_evidence, lcm_evidence_pack — the runner FAILS if it finds a registered tool with no
 matrix row, so new tools cannot ship untested) × both postures. Each row asserts a real
 post-condition (hits returned, status fields present, doctor clean), never just "no exception".
@@ -395,8 +395,7 @@ accepts that partial shape with a real dispatch (any error still fails), and the
 that did dispatch. Opt-out proves `privacy:off`
 preserves byte-identical provider input. Durable-redaction enables both durable sensitive patterns
 and the opt-in embedding privacy filter for its redaction and placeholder checks. Misconfiguration uses an
-invalid pattern catalog to prove lcm_recall raises, the proactive counter increments, status exposes
-privacy_policy_errors, and assembly never breaks. Its negative control checks recall on the cloud-default matrix engine.
+invalid pattern catalog to prove lcm_recall raises. Its negative control checks recall on the cloud-default matrix engine.
 
 The `auto-catchup` battery exercises the default install path. Its engine sets only the database
 path, enables embeddings, and selects the provider and model. All other settings use product defaults,

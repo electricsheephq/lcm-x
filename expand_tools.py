@@ -431,14 +431,16 @@ def lcm_expand(args: Dict[str, Any], **kwargs: Any) -> str:
     if externalized_ref:
         if session_id_explicit:
             payload = _tools._get_externalized_payload(
-                engine, externalized_ref,
+                engine, externalized_ref, report_damage=True,
                 allowed_session_ids=_tools._session_and_lineage(engine, session_id),
                 require_profile_containment=True,
             )
             if payload is None:
                 return _tools.json.dumps({"error": f"Externalized payload {externalized_ref} not found in session {session_id}"})  # type: ignore[attr-defined, no-any-return]
         else:
-            payload = _tools._get_externalized_payload(engine, externalized_ref)
+            payload = _tools._get_externalized_payload(engine, externalized_ref, report_damage=True)
+        if payload and "error" in payload:
+            return json.dumps(payload)
         if payload is None:
             origins = _branch_origins(engine)
             payload = _branch_origin_payload(engine, externalized_ref, origins) if origins else None

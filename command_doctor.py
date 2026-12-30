@@ -400,7 +400,8 @@ def collect_doctor(engine: Any) -> DoctorFacts:
         })
     if clean_scan["candidates"]:
         triage_checks.append({"check": "cleanup_candidates", "status": "warn", "detail": clean_scan})
-    if payload_storage_error or missing_externalized_refs or any(payload_risks.get(key) for key in (
+    damaged = externalized_stats.get("externalized_payload_damaged", 0)
+    if damaged or payload_storage_error or missing_externalized_refs or any(payload_risks.get(key) for key in (
         "suspicious_data_uri_content_rows",
         "suspicious_data_uri_tool_calls_rows",
         "suspicious_base64_like_rows",
@@ -408,6 +409,8 @@ def collect_doctor(engine: Any) -> DoctorFacts:
         "heartbeat_noise_rows",
     )):
         detail = {**payload_risks, **externalized_integrity}
+        if damaged:
+            detail["externalized_payload_damaged"] = damaged
         if payload_storage_error:
             detail["error"] = payload_storage_error
         triage_checks.append({
@@ -666,6 +669,11 @@ def render_doctor(facts: DoctorFacts) -> str:
         recommended_actions.append(
             "inspect missing externalized payload refs and restore from backups if needed"
         )
+    if damaged := facts.externalized_stats.get("externalized_payload_damaged"):
+        if "payload_storage" not in issues:
+            issues.append("payload_storage")
+        observations.append(f"payload_storage: {damaged} saved file(s) damaged or unreadable; the chat goes on without them")
+        recommended_actions.append("restore damaged payload files from a backup if one has them; nothing else needs a repair")
     if suspicious_payload_rows:
         observations.append(
             f"payload_storage: {suspicious_payload_rows} suspicious inline/base64 payload row(s) need review"
@@ -869,6 +877,8 @@ def render_doctor(facts: DoctorFacts) -> str:
         f"externalized_payload_dir: {facts.externalized_stats['externalized_payload_dir']}",
         f"externalized_payload_count: {facts.externalized_stats['externalized_payload_count']}",
         f"externalized_payload_bytes: {facts.externalized_stats['externalized_payload_bytes']}",
+        *([f"externalized_payload_damaged: {n}"]
+          if (n := facts.externalized_stats.get("externalized_payload_damaged")) else []),
         f"externalized_payload_chars: {facts.externalized_stats['externalized_payload_chars']}",
         f"latest_externalized_payload_path: {facts.externalized_stats['latest_externalized_payload_path'] or '(none)'}",
         f"externalized_payload_refs_total: {facts.externalized_integrity['externalized_payload_refs_total']}",

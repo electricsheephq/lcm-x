@@ -63,7 +63,6 @@ def test_folded_tail_write_invalidates_attempt(engines, monkeypatch, writer):
             monkeypatch.setattr(engine, "_assemble_committed_compaction_context", assemble)
             engine._config.large_output_active_replay_stubbing_enabled = True
             engine._config.large_output_externalization_enabled = True
-            engine._config.proactive_recall_enabled = False
             assert engine._stub_first_exit([row], [row], [row], [row], 1) is None
         assert store._ingest_folded_tail_reads is None
         expected = writer == "restore"

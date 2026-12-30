@@ -1,8 +1,5 @@
 {
   "attributes": {
-    "_adaptive_retrieval": [
-      "engine.py"
-    ],
     "_assertion_extraction_batches_scheduled": [
       "engine.py"
     ],
@@ -541,24 +538,6 @@
     "_pressure_yield_tail_token_limit": [
       "engine.py"
     ],
-    "_proactive_recall_injected_count": [
-      "engine.py"
-    ],
-    "_proactive_recall_privacy_error_count": [
-      "engine.py"
-    ],
-    "_proactive_recall_privacy_warned": [
-      "engine.py"
-    ],
-    "_proactive_recall_skipped_count": [
-      "engine.py"
-    ],
-    "_proactive_recall_timeout_count": [
-      "engine.py"
-    ],
-    "_query_views": [
-      "engine.py"
-    ],
     "_rollup_maintenance_owner": [
       "engine.py"
     ],
@@ -948,14 +927,6 @@
       "detail": "getattr(self._config,\"assertion_extraction_timeout_seconds\",",
       "line": 1029
     },
-    "engine.py::LCMEngine._bind_storage::getattr(self._config,\"adaptive_retrieval_enabled\",#1": {
-      "detail": "getattr(self._config,\"adaptive_retrieval_enabled\",",
-      "line": 965
-    },
-    "engine.py::LCMEngine._bind_storage::getattr(self._config,\"adaptive_retrieval_enabled\",#2": {
-      "detail": "getattr(self._config,\"adaptive_retrieval_enabled\",",
-      "line": 971
-    },
     "engine.py::LCMEngine._bind_storage::getattr(self._config,\"assertion_extraction_enabled\",#1": {
       "detail": "getattr(self._config,\"assertion_extraction_enabled\",",
       "line": 977
@@ -963,30 +934,6 @@
     "engine.py::LCMEngine._bind_storage::getattr(self._config,\"assertions_enabled\",#1": {
       "detail": "getattr(self._config,\"assertions_enabled\",",
       "line": 959
-    },
-    "engine.py::LCMEngine._bind_storage::getattr(self._config,\"query_views_enabled\",#1": {
-      "detail": "getattr(self._config,\"query_views_enabled\",",
-      "line": 964
-    },
-    "engine.py::LCMEngine._build_proactive_recall_message::getattr(config,\"embeddings_enabled\",#1": {
-      "detail": "getattr(config,\"embeddings_enabled\",",
-      "line": 7778
-    },
-    "engine.py::LCMEngine._build_proactive_recall_message::getattr(config,\"proactive_recall_budget_tokens\",#1": {
-      "detail": "getattr(config,\"proactive_recall_budget_tokens\",",
-      "line": 7790
-    },
-    "engine.py::LCMEngine._build_proactive_recall_message::getattr(config,\"proactive_recall_enabled\",#1": {
-      "detail": "getattr(config,\"proactive_recall_enabled\",",
-      "line": 7774
-    },
-    "engine.py::LCMEngine._build_proactive_recall_message::getattr(config,\"proactive_recall_min_score\",#1": {
-      "detail": "getattr(config,\"proactive_recall_min_score\",",
-      "line": 7789
-    },
-    "engine.py::LCMEngine._build_proactive_recall_message::getattr(config,\"proactive_recall_provider\",#1": {
-      "detail": "getattr(config,\"proactive_recall_provider\",",
-      "line": 7793
     },
     "engine.py::LCMEngine._condense_summary_nodes::getattr(self._config,\"summary_prompt_version\",#1": {
       "detail": "getattr(self._config,\"summary_prompt_version\",",
@@ -1188,10 +1135,6 @@
       "detail": "getattr(engine._config,\"recall_scan_rows\",",
       "line": 5557
     },
-    "tools.py::_resolve_recall_provider::getattr(config,\"embedding_model\",#1": {
-      "detail": "getattr(config,\"embedding_model\",",
-      "line": 3905
-    },
     "tools.py::lcm_expand_query::getattr(engine._config,\"expansion_context_tokens\",#1": {
       "detail": "getattr(engine._config,\"expansion_context_tokens\",",
       "line": 7431
@@ -1248,22 +1191,6 @@
       "detail": "getattr(engine._config,\"leaf_target_ratio\",",
       "line": 8735
     },
-    "tools.py::lcm_status::getattr(engine._config,\"proactive_recall_budget_tokens\",#1": {
-      "detail": "getattr(engine._config,\"proactive_recall_budget_tokens\",",
-      "line": 8772
-    },
-    "tools.py::lcm_status::getattr(engine._config,\"proactive_recall_enabled\",#1": {
-      "detail": "getattr(engine._config,\"proactive_recall_enabled\",",
-      "line": 8770
-    },
-    "tools.py::lcm_status::getattr(engine._config,\"proactive_recall_min_score\",#1": {
-      "detail": "getattr(engine._config,\"proactive_recall_min_score\",",
-      "line": 8771
-    },
-    "tools.py::lcm_status::getattr(engine._config,\"proactive_recall_provider\",#1": {
-      "detail": "getattr(engine._config,\"proactive_recall_provider\",",
-      "line": 8773
-    },
     "tools.py::lcm_status::getattr(engine._config,\"summary_prompt_version\",#1": {
       "detail": "getattr(engine._config,\"summary_prompt_version\",",
       "line": 8762
@@ -1273,7 +1200,6 @@
     "command.py",
     "dag.py",
     "db_bootstrap.py",
-    "query_view_store.py",
     "scope_storage.py",
     "store.py",
     "teams/catalog.py",
@@ -1281,8 +1207,8 @@
   ],
   "ddl_operations": {
     "ALTER TABLE": 27,
-    "CREATE INDEX": 52,
-    "CREATE TABLE": 50,
+    "CREATE INDEX": 49,
+    "CREATE TABLE": 45,
     "CREATE UNIQUE INDEX": 4
   },
   "ddl_outside_schema": {
@@ -1341,38 +1267,6 @@
     "dag.py::SummaryDAG._init_db::CREATE TABLE:a12c1a6b45f1e816#3": {
       "detail": "CREATE TABLE",
       "line": 192
-    },
-    "query_view_store.py::_ensure_query_view_schema::CREATE INDEX:4dbbb2cfadeb495d#1": {
-      "detail": "CREATE INDEX",
-      "line": 303
-    },
-    "query_view_store.py::_ensure_query_view_schema::CREATE INDEX:4dbbb2cfadeb495d#2": {
-      "detail": "CREATE INDEX",
-      "line": 303
-    },
-    "query_view_store.py::_ensure_query_view_schema::CREATE INDEX:4dbbb2cfadeb495d#3": {
-      "detail": "CREATE INDEX",
-      "line": 303
-    },
-    "query_view_store.py::_ensure_query_view_schema::CREATE TABLE:4dbbb2cfadeb495d#1": {
-      "detail": "CREATE TABLE",
-      "line": 303
-    },
-    "query_view_store.py::_ensure_query_view_schema::CREATE TABLE:4dbbb2cfadeb495d#2": {
-      "detail": "CREATE TABLE",
-      "line": 303
-    },
-    "query_view_store.py::_ensure_query_view_schema::CREATE TABLE:4dbbb2cfadeb495d#3": {
-      "detail": "CREATE TABLE",
-      "line": 303
-    },
-    "query_view_store.py::_ensure_query_view_schema::CREATE TABLE:4dbbb2cfadeb495d#4": {
-      "detail": "CREATE TABLE",
-      "line": 303
-    },
-    "query_view_store.py::_ensure_query_view_schema::CREATE TABLE:4dbbb2cfadeb495d#5": {
-      "detail": "CREATE TABLE",
-      "line": 303
     },
     "scope_storage.py::ensure_scope_columns::ALTER TABLE:f0560c2202299ced#1": {
       "detail": "ALTER TABLE",
@@ -1592,7 +1486,6 @@
     "access_policy/resolution.py": 371,
     "access_policy/teams_policy.py": 435,
     "access_policy/trusted_owner.py": 67,
-    "adaptive_retrieval.py": 1400,
     "answer_contract.py": 724,
     "assertion_extraction.py": 722,
     "assertion_rebuild.py": 182,
@@ -1772,7 +1665,7 @@
     "preanswer_evidence.py": 761,
     "prefix_matching.py": 387,
     "presets.py": 432,
-    "query_view_store.py": 1274,
+    "query_view_store.py": 91,
     "reasoning.py": 1577,
     "reconcile.py": 3411,
     "requirements_compiler.py": 2285,
@@ -1828,7 +1721,6 @@
     "tests/test_access_context_v1_validation.py": 475,
     "tests/test_active_context_alternation.py": 111,
     "tests/test_active_tool_stubbing.py": 547,
-    "tests/test_adaptive_retrieval.py": 695,
     "tests/test_answer_contract.py": 155,
     "tests/test_assertion_extraction_state.py": 539,
     "tests/test_assertion_lifecycle_tools.py": 524,
@@ -2049,7 +1941,6 @@
     "tests/test_plugin_identity.py": 239,
     "tests/test_preanswer_evidence.py": 365,
     "tests/test_prescreen_flip_blackout.py": 227,
-    "tests/test_proactive_recall_injection.py": 434,
     "tests/test_probe_carrier_leaf_input.py": 78,
     "tests/test_probe_prrt_lu3v9.py": 82,
     "tests/test_query_backfill_batch.py": 90,
@@ -2057,7 +1948,6 @@
     "tests/test_query_host_uid_index.py": 35,
     "tests/test_query_retention.py": 75,
     "tests/test_query_session_exists.py": 51,
-    "tests/test_query_view_store.py": 717,
     "tests/test_r3_authorization_findings.py": 255,
     "tests/test_rc4_no_progress_hold_ceiling_sweeps.py": 48,
     "tests/test_real_host_bypass_cooldown_wire.py": 141,
@@ -3060,279 +2950,6 @@
       "line": 54,
       "loc": 2,
       "statements": 0
-    },
-    "adaptive_retrieval.py::AdaptiveRetrievalRegistry.__init__": {
-      "branches": 0,
-      "cc": 1,
-      "line": 756,
-      "loc": 4,
-      "statements": 3
-    },
-    "adaptive_retrieval.py::AdaptiveRetrievalRegistry._apply_resolutions": {
-      "branches": 9,
-      "cc": 10,
-      "line": 991,
-      "loc": 26,
-      "statements": 18
-    },
-    "adaptive_retrieval.py::AdaptiveRetrievalRegistry._budget_payload": {
-      "branches": 0,
-      "cc": 1,
-      "line": 792,
-      "loc": 14,
-      "statements": 0
-    },
-    "adaptive_retrieval.py::AdaptiveRetrievalRegistry._get": {
-      "branches": 4,
-      "cc": 5,
-      "line": 839,
-      "loc": 19,
-      "statements": 13
-    },
-    "adaptive_retrieval.py::AdaptiveRetrievalRegistry._now": {
-      "branches": 0,
-      "cc": 1,
-      "line": 762,
-      "loc": 2,
-      "statements": 0
-    },
-    "adaptive_retrieval.py::AdaptiveRetrievalRegistry._open_slot_ids": {
-      "branches": 0,
-      "cc": 1,
-      "line": 1019,
-      "loc": 6,
-      "statements": 0
-    },
-    "adaptive_retrieval.py::AdaptiveRetrievalRegistry._operand_citation": {
-      "branches": 4,
-      "cc": 5,
-      "line": 1158,
-      "loc": 20,
-      "statements": 10
-    },
-    "adaptive_retrieval.py::AdaptiveRetrievalRegistry._persist_view": {
-      "branches": 8,
-      "cc": 9,
-      "line": 1179,
-      "loc": 85,
-      "statements": 22
-    },
-    "adaptive_retrieval.py::AdaptiveRetrievalRegistry._purge": {
-      "branches": 2,
-      "cc": 3,
-      "line": 771,
-      "loc": 12,
-      "statements": 5
-    },
-    "adaptive_retrieval.py::AdaptiveRetrievalRegistry._requirements_payload": {
-      "branches": 0,
-      "cc": 1,
-      "line": 785,
-      "loc": 5,
-      "statements": 0
-    },
-    "adaptive_retrieval.py::AdaptiveRetrievalRegistry._state_payload": {
-      "branches": 0,
-      "cc": 1,
-      "line": 807,
-      "loc": 31,
-      "statements": 0
-    },
-    "adaptive_retrieval.py::AdaptiveRetrievalRegistry.abandon": {
-      "branches": 0,
-      "cc": 1,
-      "line": 1392,
-      "loc": 9,
-      "statements": 7
-    },
-    "adaptive_retrieval.py::AdaptiveRetrievalRegistry.clear": {
-      "branches": 0,
-      "cc": 1,
-      "line": 765,
-      "loc": 3,
-      "statements": 2
-    },
-    "adaptive_retrieval.py::AdaptiveRetrievalRegistry.finish": {
-      "branches": 21,
-      "cc": 20,
-      "line": 1265,
-      "loc": 116,
-      "statements": 64
-    },
-    "adaptive_retrieval.py::AdaptiveRetrievalRegistry.search": {
-      "branches": 20,
-      "cc": 20,
-      "line": 1026,
-      "loc": 130,
-      "statements": 85
-    },
-    "adaptive_retrieval.py::AdaptiveRetrievalRegistry.start": {
-      "branches": 13,
-      "cc": 13,
-      "line": 859,
-      "loc": 130,
-      "statements": 57
-    },
-    "adaptive_retrieval.py::AdaptiveRetrievalRegistry.status": {
-      "branches": 0,
-      "cc": 1,
-      "line": 1382,
-      "loc": 9,
-      "statements": 3
-    },
-    "adaptive_retrieval.py::EvidenceRequirement.parse": {
-      "branches": 8,
-      "cc": 9,
-      "line": 161,
-      "loc": 40,
-      "statements": 22
-    },
-    "adaptive_retrieval.py::EvidenceRequirement.public_dict": {
-      "branches": 0,
-      "cc": 1,
-      "line": 202,
-      "loc": 8,
-      "statements": 0
-    },
-    "adaptive_retrieval.py::ExactEvidence.public_dict": {
-      "branches": 1,
-      "cc": 2,
-      "line": 247,
-      "loc": 17,
-      "statements": 3
-    },
-    "adaptive_retrieval.py::RetrievalRound.public_dict": {
-      "branches": 0,
-      "cc": 1,
-      "line": 295,
-      "loc": 15,
-      "statements": 0
-    },
-    "adaptive_retrieval.py::SearchLead.public_dict": {
-      "branches": 0,
-      "cc": 1,
-      "line": 273,
-      "loc": 6,
-      "statements": 0
-    },
-    "adaptive_retrieval.py::_bounded_tool_args": {
-      "branches": 8,
-      "cc": 12,
-      "line": 393,
-      "loc": 43,
-      "statements": 31
-    },
-    "adaptive_retrieval.py::_bounded_tool_args.bounded_int": {
-      "branches": 2,
-      "cc": 3,
-      "line": 410,
-      "loc": 9,
-      "statements": 7
-    },
-    "adaptive_retrieval.py::_bounded_tool_metadata": {
-      "branches": 12,
-      "cc": 13,
-      "line": 639,
-      "loc": 41,
-      "statements": 20
-    },
-    "adaptive_retrieval.py::_candidate_from_item": {
-      "branches": 13,
-      "cc": 14,
-      "line": 438,
-      "loc": 82,
-      "statements": 37
-    },
-    "adaptive_retrieval.py::_canonical_json": {
-      "branches": 2,
-      "cc": 3,
-      "line": 92,
-      "loc": 14,
-      "statements": 6
-    },
-    "adaptive_retrieval.py::_evidence_from_view_dependency": {
-      "branches": 1,
-      "cc": 2,
-      "line": 711,
-      "loc": 40,
-      "statements": 6
-    },
-    "adaptive_retrieval.py::_extract_exact_evidence": {
-      "branches": 0,
-      "cc": 8,
-      "line": 522,
-      "loc": 17,
-      "statements": 11
-    },
-    "adaptive_retrieval.py::_extract_exact_evidence.visit": {
-      "branches": 6,
-      "cc": 7,
-      "line": 525,
-      "loc": 11,
-      "statements": 8
-    },
-    "adaptive_retrieval.py::_extract_search_leads": {
-      "branches": 0,
-      "cc": 18,
-      "line": 541,
-      "loc": 96,
-      "statements": 33
-    },
-    "adaptive_retrieval.py::_extract_search_leads.bounded_value": {
-      "branches": 4,
-      "cc": 5,
-      "line": 567,
-      "loc": 10,
-      "statements": 4
-    },
-    "adaptive_retrieval.py::_extract_search_leads.visit": {
-      "branches": 11,
-      "cc": 12,
-      "line": 578,
-      "loc": 56,
-      "statements": 22
-    },
-    "adaptive_retrieval.py::_normalize_question_date": {
-      "branches": 2,
-      "cc": 3,
-      "line": 132,
-      "loc": 8,
-      "statements": 5
-    },
-    "adaptive_retrieval.py::_parse_identity": {
-      "branches": 4,
-      "cc": 5,
-      "line": 353,
-      "loc": 38,
-      "statements": 13
-    },
-    "adaptive_retrieval.py::_parse_requirements": {
-      "branches": 3,
-      "cc": 4,
-      "line": 339,
-      "loc": 12,
-      "statements": 8
-    },
-    "adaptive_retrieval.py::_tool_metadata_payload": {
-      "branches": 3,
-      "cc": 4,
-      "line": 682,
-      "loc": 27,
-      "statements": 10
-    },
-    "adaptive_retrieval.py::_validate_argument_keys": {
-      "branches": 5,
-      "cc": 6,
-      "line": 142,
-      "loc": 10,
-      "statements": 7
-    },
-    "adaptive_retrieval.py::requirements_digest": {
-      "branches": 0,
-      "cc": 1,
-      "line": 212,
-      "loc": 16,
-      "statements": 1
     },
     "answer_contract.py::AnswerContract.as_dict": {
       "branches": 0,
@@ -18097,13 +17714,6 @@
       "loc": 7,
       "statements": 2
     },
-    "engine.py::LCMEngine._build_proactive_recall_message": {
-      "branches": 22,
-      "cc": 23,
-      "line": 7757,
-      "loc": 140,
-      "statements": 68
-    },
     "engine.py::LCMEngine._cached_active_replay_messages": {
       "branches": 2,
       "cc": 3,
@@ -18726,13 +18336,6 @@
       "line": 8490,
       "loc": 6,
       "statements": 0
-    },
-    "engine.py::LCMEngine._newest_user_message_text": {
-      "branches": 3,
-      "cc": 4,
-      "line": 7742,
-      "loc": 14,
-      "statements": 5
     },
     "engine.py::LCMEngine._next_leaf_rescue_chunk": {
       "branches": 6,
@@ -19461,13 +19064,6 @@
       "line": 6472,
       "loc": 22,
       "statements": 13
-    },
-    "engine.py::LCMEngine._wrap_relevant_memories": {
-      "branches": 0,
-      "cc": 1,
-      "line": 7899,
-      "loc": 3,
-      "statements": 1
     },
     "engine.py::LCMEngine._write_retained_user_anchor": {
       "branches": 4,
@@ -20526,13 +20122,6 @@
       "loc": 8,
       "statements": 0
     },
-    "evidence_compiler.py::_persist_compiled_view": {
-      "branches": 6,
-      "cc": 7,
-      "line": 945,
-      "loc": 89,
-      "statements": 30
-    },
     "evidence_compiler.py::_retrieval_delta": {
       "branches": 9,
       "cc": 10,
@@ -20560,13 +20149,6 @@
       "line": 396,
       "loc": 111,
       "statements": 49
-    },
-    "evidence_compiler.py::_view_identity": {
-      "branches": 2,
-      "cc": 3,
-      "line": 911,
-      "loc": 32,
-      "statements": 10
     },
     "evidence_compiler.py::_word_number": {
       "branches": 1,
@@ -23948,244 +23530,6 @@
       "line": 427,
       "loc": 6,
       "statements": 1
-    },
-    "query_view_store.py::QueryEvidenceDependency.citation": {
-      "branches": 0,
-      "cc": 1,
-      "line": 234,
-      "loc": 2,
-      "statements": 0
-    },
-    "query_view_store.py::QueryViewIdentity.as_dict": {
-      "branches": 0,
-      "cc": 1,
-      "line": 188,
-      "loc": 19,
-      "statements": 1
-    },
-    "query_view_store.py::QueryViewIdentity.canonical_json": {
-      "branches": 0,
-      "cc": 1,
-      "line": 209,
-      "loc": 4,
-      "statements": 0
-    },
-    "query_view_store.py::QueryViewIdentity.normalized": {
-      "branches": 8,
-      "cc": 9,
-      "line": 135,
-      "loc": 52,
-      "statements": 23
-    },
-    "query_view_store.py::QueryViewIdentity.view_id": {
-      "branches": 0,
-      "cc": 1,
-      "line": 215,
-      "loc": 2,
-      "statements": 0
-    },
-    "query_view_store.py::QueryViewStore.__del__": {
-      "branches": 1,
-      "cc": 2,
-      "line": 1270,
-      "loc": 5,
-      "statements": 4
-    },
-    "query_view_store.py::QueryViewStore.__init__": {
-      "branches": 3,
-      "cc": 4,
-      "line": 535,
-      "loc": 26,
-      "statements": 21
-    },
-    "query_view_store.py::QueryViewStore._dependencies_for": {
-      "branches": 0,
-      "cc": 1,
-      "line": 985,
-      "loc": 8,
-      "statements": 1
-    },
-    "query_view_store.py::QueryViewStore._now": {
-      "branches": 0,
-      "cc": 1,
-      "line": 576,
-      "loc": 2,
-      "statements": 0
-    },
-    "query_view_store.py::QueryViewStore._shape_view": {
-      "branches": 0,
-      "cc": 1,
-      "line": 1150,
-      "loc": 32,
-      "statements": 0
-    },
-    "query_view_store.py::QueryViewStore._validate_dependency_current": {
-      "branches": 6,
-      "cc": 7,
-      "line": 753,
-      "loc": 46,
-      "statements": 14
-    },
-    "query_view_store.py::QueryViewStore._validated_payloads": {
-      "branches": 6,
-      "cc": 11,
-      "line": 708,
-      "loc": 44,
-      "statements": 20
-    },
-    "query_view_store.py::QueryViewStore._validated_payloads._forbidden": {
-      "branches": 3,
-      "cc": 4,
-      "line": 716,
-      "loc": 8,
-      "statements": 3
-    },
-    "query_view_store.py::QueryViewStore._write_transaction": {
-      "branches": 2,
-      "cc": 3,
-      "line": 563,
-      "loc": 11,
-      "statements": 10
-    },
-    "query_view_store.py::QueryViewStore.claim_build": {
-      "branches": 2,
-      "cc": 3,
-      "line": 656,
-      "loc": 50,
-      "statements": 13
-    },
-    "query_view_store.py::QueryViewStore.close": {
-      "branches": 2,
-      "cc": 3,
-      "line": 1259,
-      "loc": 10,
-      "statements": 9
-    },
-    "query_view_store.py::QueryViewStore.commit": {
-      "branches": 0,
-      "cc": 1,
-      "line": 1251,
-      "loc": 3,
-      "statements": 2
-    },
-    "query_view_store.py::QueryViewStore.connection": {
-      "branches": 0,
-      "cc": 1,
-      "line": 1256,
-      "loc": 2,
-      "statements": 0
-    },
-    "query_view_store.py::QueryViewStore.corpus_snapshot": {
-      "branches": 1,
-      "cc": 2,
-      "line": 579,
-      "loc": 12,
-      "statements": 3
-    },
-    "query_view_store.py::QueryViewStore.delta_events": {
-      "branches": 0,
-      "cc": 1,
-      "line": 994,
-      "loc": 10,
-      "statements": 2
-    },
-    "query_view_store.py::QueryViewStore.expire_views": {
-      "branches": 1,
-      "cc": 2,
-      "line": 1183,
-      "loc": 19,
-      "statements": 8
-    },
-    "query_view_store.py::QueryViewStore.lookup": {
-      "branches": 14,
-      "cc": 15,
-      "line": 1005,
-      "loc": 143,
-      "statements": 45
-    },
-    "query_view_store.py::QueryViewStore.mark_failed": {
-      "branches": 0,
-      "cc": 1,
-      "line": 949,
-      "loc": 20,
-      "statements": 3
-    },
-    "query_view_store.py::QueryViewStore.prune_corpus_events": {
-      "branches": 0,
-      "cc": 1,
-      "line": 1228,
-      "loc": 22,
-      "statements": 7
-    },
-    "query_view_store.py::QueryViewStore.publish_ready": {
-      "branches": 14,
-      "cc": 15,
-      "line": 800,
-      "loc": 148,
-      "statements": 42
-    },
-    "query_view_store.py::QueryViewStore.purge_expired": {
-      "branches": 1,
-      "cc": 2,
-      "line": 1203,
-      "loc": 24,
-      "statements": 9
-    },
-    "query_view_store.py::QueryViewStore.reclaim_expired_builds": {
-      "branches": 0,
-      "cc": 1,
-      "line": 970,
-      "loc": 14,
-      "statements": 3
-    },
-    "query_view_store.py::QueryViewStore.snapshot_dependency": {
-      "branches": 8,
-      "cc": 9,
-      "line": 592,
-      "loc": 63,
-      "statements": 24
-    },
-    "query_view_store.py::_bounded_key": {
-      "branches": 2,
-      "cc": 3,
-      "line": 91,
-      "loc": 7,
-      "statements": 5
-    },
-    "query_view_store.py::_bounded_text": {
-      "branches": 1,
-      "cc": 2,
-      "line": 100,
-      "loc": 5,
-      "statements": 3
-    },
-    "query_view_store.py::_canonical_json": {
-      "branches": 2,
-      "cc": 3,
-      "line": 75,
-      "loc": 14,
-      "statements": 6
-    },
-    "query_view_store.py::_ensure_query_view_schema": {
-      "branches": 0,
-      "cc": 1,
-      "line": 301,
-      "loc": 168,
-      "statements": 2
-    },
-    "query_view_store.py::_iso_day": {
-      "branches": 1,
-      "cc": 2,
-      "line": 107,
-      "loc": 6,
-      "statements": 4
-    },
-    "query_view_store.py::_sha256_text": {
-      "branches": 0,
-      "cc": 1,
-      "line": 71,
-      "loc": 2,
-      "statements": 0
     },
     "query_view_store.py::_verify_query_view_schema": {
       "branches": 4,
@@ -31579,202 +30923,6 @@
       "loc": 15,
       "statements": 0
     },
-    "tests/test_adaptive_retrieval.py::_append": {
-      "branches": 0,
-      "cc": 1,
-      "line": 35,
-      "loc": 15,
-      "statements": 4
-    },
-    "tests/test_adaptive_retrieval.py::_call": {
-      "branches": 0,
-      "cc": 1,
-      "line": 75,
-      "loc": 2,
-      "statements": 0
-    },
-    "tests/test_adaptive_retrieval.py::_engine": {
-      "branches": 0,
-      "cc": 1,
-      "line": 24,
-      "loc": 9,
-      "statements": 2
-    },
-    "tests/test_adaptive_retrieval.py::_identity": {
-      "branches": 0,
-      "cc": 1,
-      "line": 52,
-      "loc": 13,
-      "statements": 2
-    },
-    "tests/test_adaptive_retrieval.py::_operand": {
-      "branches": 0,
-      "cc": 1,
-      "line": 112,
-      "loc": 9,
-      "statements": 0
-    },
-    "tests/test_adaptive_retrieval.py::_requirements": {
-      "branches": 0,
-      "cc": 1,
-      "line": 67,
-      "loc": 6,
-      "statements": 0
-    },
-    "tests/test_adaptive_retrieval.py::_search": {
-      "branches": 0,
-      "cc": 1,
-      "line": 100,
-      "loc": 10,
-      "statements": 0
-    },
-    "tests/test_adaptive_retrieval.py::_start": {
-      "branches": 0,
-      "cc": 1,
-      "line": 79,
-      "loc": 19,
-      "statements": 1
-    },
-    "tests/test_adaptive_retrieval.py::test_benchmark_metadata_and_unknown_fields_fail_closed": {
-      "branches": 1,
-      "cc": 1,
-      "line": 679,
-      "loc": 17,
-      "statements": 9
-    },
-    "tests/test_adaptive_retrieval.py::test_cached_view_is_not_reused_across_different_requirement_descriptions": {
-      "branches": 1,
-      "cc": 1,
-      "line": 365,
-      "loc": 39,
-      "statements": 17
-    },
-    "tests/test_adaptive_retrieval.py::test_candidate_and_context_caps_apply_before_return": {
-      "branches": 1,
-      "cc": 2,
-      "line": 637,
-      "loc": 32,
-      "statements": 17
-    },
-    "tests/test_adaptive_retrieval.py::test_candidate_and_context_caps_apply_before_return.many_exact_refs": {
-      "branches": 0,
-      "cc": 1,
-      "line": 643,
-      "loc": 7,
-      "statements": 0
-    },
-    "tests/test_adaptive_retrieval.py::test_corpus_advance_during_retrieval_rejects_view_publication": {
-      "branches": 1,
-      "cc": 1,
-      "line": 435,
-      "loc": 23,
-      "statements": 12
-    },
-    "tests/test_adaptive_retrieval.py::test_corpus_advance_requires_bounded_delta_search": {
-      "branches": 1,
-      "cc": 1,
-      "line": 406,
-      "loc": 27,
-      "statements": 17
-    },
-    "tests/test_adaptive_retrieval.py::test_default_off_and_env_opt_in_are_provider_neutral": {
-      "branches": 2,
-      "cc": 2,
-      "line": 142,
-      "loc": 31,
-      "statements": 24
-    },
-    "tests/test_adaptive_retrieval.py::test_default_off_and_env_opt_in_are_provider_neutral.provider_call_forbidden": {
-      "branches": 0,
-      "cc": 1,
-      "line": 157,
-      "loc": 2,
-      "statements": 1
-    },
-    "tests/test_adaptive_retrieval.py::test_exact_slot_closure_compute_finish_and_warm_reuse": {
-      "branches": 1,
-      "cc": 1,
-      "line": 175,
-      "loc": 98,
-      "statements": 41
-    },
-    "tests/test_adaptive_retrieval.py::test_invalid_computation_returns_evidence_only_fallback": {
-      "branches": 1,
-      "cc": 1,
-      "line": 480,
-      "loc": 36,
-      "statements": 16
-    },
-    "tests/test_adaptive_retrieval.py::test_max_sized_requirements_validate_and_digest": {
-      "branches": 1,
-      "cc": 1,
-      "line": 337,
-      "loc": 26,
-      "statements": 11
-    },
-    "tests/test_adaptive_retrieval.py::test_no_progress_terminates_and_incomplete_finish_falls_back": {
-      "branches": 1,
-      "cc": 1,
-      "line": 460,
-      "loc": 18,
-      "statements": 13
-    },
-    "tests/test_adaptive_retrieval.py::test_persisted_slot_refs_include_only_selected_evidence": {
-      "branches": 1,
-      "cc": 1,
-      "line": 275,
-      "loc": 38,
-      "statements": 18
-    },
-    "tests/test_adaptive_retrieval.py::test_profile_rebind_clears_ephemeral_controller_state": {
-      "branches": 1,
-      "cc": 1,
-      "line": 611,
-      "loc": 24,
-      "statements": 16
-    },
-    "tests/test_adaptive_retrieval.py::test_requirement_description_rejects_surrogate_code_points": {
-      "branches": 0,
-      "cc": 1,
-      "line": 328,
-      "loc": 7,
-      "statements": 2
-    },
-    "tests/test_adaptive_retrieval.py::test_requirements_digest_distinguishes_descriptions": {
-      "branches": 0,
-      "cc": 1,
-      "line": 315,
-      "loc": 11,
-      "statements": 4
-    },
-    "tests/test_adaptive_retrieval.py::test_retrieve_schema_matches_strict_runtime_contract": {
-      "branches": 0,
-      "cc": 1,
-      "line": 123,
-      "loc": 17,
-      "statements": 9
-    },
-    "tests/test_adaptive_retrieval.py::test_round_budget_and_session_ownership_are_enforced": {
-      "branches": 2,
-      "cc": 2,
-      "line": 565,
-      "loc": 44,
-      "statements": 21
-    },
-    "tests/test_adaptive_retrieval.py::test_summary_handle_is_bounded_lead_progress_not_evidence": {
-      "branches": 1,
-      "cc": 2,
-      "line": 518,
-      "loc": 45,
-      "statements": 18
-    },
-    "tests/test_adaptive_retrieval.py::test_summary_handle_is_bounded_lead_progress_not_evidence.summary_only": {
-      "branches": 0,
-      "cc": 1,
-      "line": 523,
-      "loc": 15,
-      "statements": 0
-    },
     "tests/test_answer_contract.py::test_ambiguous_or_unsupported_forms_fail_closed": {
       "branches": 0,
       "cc": 1,
@@ -36164,13 +35312,6 @@
       "loc": 12,
       "statements": 8
     },
-    "tests/test_disabled_tools.py::test_cached_dormant_tool_call_preserves_disabled_response": {
-      "branches": 1,
-      "cc": 1,
-      "line": 117,
-      "loc": 7,
-      "statements": 7
-    },
     "tests/test_disabled_tools.py::test_disabled_tool_names_parsing": {
       "branches": 0,
       "cc": 1,
@@ -36205,13 +35346,6 @@
       "line": 54,
       "loc": 7,
       "statements": 4
-    },
-    "tests/test_disabled_tools.py::test_schema_exposure_uses_loaded_config_not_current_env": {
-      "branches": 1,
-      "cc": 1,
-      "line": 84,
-      "loc": 17,
-      "statements": 12
     },
     "tests/test_drive_hermes_oneshot.py::_base_args": {
       "branches": 2,
@@ -38705,20 +37839,6 @@
       "loc": 40,
       "statements": 19
     },
-    "tests/test_evidence_compiler.py::test_persist_compiled_view_cleanup_failure_does_not_escape": {
-      "branches": 1,
-      "cc": 1,
-      "line": 876,
-      "loc": 38,
-      "statements": 15
-    },
-    "tests/test_evidence_compiler.py::test_persist_compiled_view_releases_lease_on_publish_failure": {
-      "branches": 1,
-      "cc": 1,
-      "line": 823,
-      "loc": 51,
-      "statements": 21
-    },
     "tests/test_evidence_compiler.py::test_public_proposal_schema_does_not_require_code_derived_operation": {
       "branches": 1,
       "cc": 1,
@@ -38732,20 +37852,6 @@
       "line": 703,
       "loc": 34,
       "statements": 13
-    },
-    "tests/test_evidence_compiler.py::test_selective_persistence_rejects_generic_or_ungrounded_state": {
-      "branches": 1,
-      "cc": 1,
-      "line": 916,
-      "loc": 29,
-      "statements": 14
-    },
-    "tests/test_evidence_compiler.py::test_selective_query_view_persistence_is_same_db_and_default_off": {
-      "branches": 1,
-      "cc": 1,
-      "line": 785,
-      "loc": 36,
-      "statements": 19
     },
     "tests/test_evidence_compiler.py::test_selector_schema_rejects_adversarial_outputs": {
       "branches": 1,
@@ -41770,20 +40876,6 @@
       "line": 206,
       "loc": 14,
       "statements": 13
-    },
-    "tests/test_host_uid_engine_uids.py::test_recall_uid_stable_when_earlier_copy_is_absent": {
-      "branches": 1,
-      "cc": 1,
-      "line": 102,
-      "loc": 14,
-      "statements": 13
-    },
-    "tests/test_host_uid_engine_uids.py::test_recompress_with_carried_recall_has_unique_uids": {
-      "branches": 2,
-      "cc": 2,
-      "line": 69,
-      "loc": 16,
-      "statements": 14
     },
     "tests/test_host_uid_engine_uids.py::test_repeated_fallback_marker_has_unique_uids": {
       "branches": 1,
@@ -48147,13 +47239,6 @@
       "line": 153,
       "loc": 58,
       "statements": 21
-    },
-    "tests/test_issue_3_retained_user_anchor.py::test_generated_context_order_and_query_survive_retained_user.proactive_recall": {
-      "branches": 0,
-      "cc": 1,
-      "line": 172,
-      "loc": 10,
-      "statements": 1
     },
     "tests/test_issue_3_retained_user_anchor.py::test_normal_compaction_retains_sole_real_user_with_lineage": {
       "branches": 1,
@@ -57255,13 +56340,6 @@
       "loc": 11,
       "statements": 8
     },
-    "tests/test_issue_671_stub_first_exit.py::test_proactive_recall_runs_once_on_a_taken_exit_and_never_in_the_trial": {
-      "branches": 0,
-      "cc": 1,
-      "line": 424,
-      "loc": 15,
-      "statements": 13
-    },
     "tests/test_issue_671_stub_first_exit.py::test_the_exit_is_a_partial_stop_in_lcm_status_and_the_doctor": {
       "branches": 0,
       "cc": 1,
@@ -61616,13 +60694,6 @@
       "loc": 17,
       "statements": 15
     },
-    "tests/test_issue_922_no_self_defeating_leaf.py::test_objective_only_noop_reserves_no_proactive_recall": {
-      "branches": 0,
-      "cc": 1,
-      "line": 167,
-      "loc": 29,
-      "statements": 21
-    },
     "tests/test_issue_922_no_self_defeating_leaf.py::test_objective_only_writes_leaf_when_anchor_exceeds_assembly_cap": {
       "branches": 0,
       "cc": 1,
@@ -61755,20 +60826,6 @@
       "line": 227,
       "loc": 19,
       "statements": 14
-    },
-    "tests/test_issue_930_prefix_bound.py::test_prefix_bound_reserves_proactive_recall": {
-      "branches": 0,
-      "cc": 1,
-      "line": 248,
-      "loc": 16,
-      "statements": 11
-    },
-    "tests/test_issue_930_prefix_bound.py::test_prefix_bound_reserves_recall_only_when_it_can_run": {
-      "branches": 0,
-      "cc": 1,
-      "line": 291,
-      "loc": 12,
-      "statements": 11
     },
     "tests/test_issue_930_prefix_bound.py::test_rebind_clears_gate_observation_and_matches_fresh_assembly": {
       "branches": 1,
@@ -81818,223 +80875,6 @@
       "loc": 34,
       "statements": 21
     },
-    "tests/test_proactive_recall_injection.py::MockProvider.__init__": {
-      "branches": 0,
-      "cc": 1,
-      "line": 62,
-      "loc": 2,
-      "statements": 1
-    },
-    "tests/test_proactive_recall_injection.py::MockProvider.embed_query": {
-      "branches": 0,
-      "cc": 1,
-      "line": 65,
-      "loc": 2,
-      "statements": 0
-    },
-    "tests/test_proactive_recall_injection.py::_add_summary": {
-      "branches": 0,
-      "cc": 1,
-      "line": 85,
-      "loc": 16,
-      "statements": 0
-    },
-    "tests/test_proactive_recall_injection.py::_import_lcm_engine": {
-      "branches": 3,
-      "cc": 5,
-      "line": 25,
-      "loc": 24,
-      "statements": 17
-    },
-    "tests/test_proactive_recall_injection.py::_import_lcm_engine.ContextEngine.on_session_reset": {
-      "branches": 0,
-      "cc": 1,
-      "line": 40,
-      "loc": 2,
-      "statements": 0
-    },
-    "tests/test_proactive_recall_injection.py::_make_engine": {
-      "branches": 0,
-      "cc": 1,
-      "line": 69,
-      "loc": 14,
-      "statements": 3
-    },
-    "tests/test_proactive_recall_injection.py::_seed_cross_session_hit": {
-      "branches": 0,
-      "cc": 1,
-      "line": 121,
-      "loc": 4,
-      "statements": 2
-    },
-    "tests/test_proactive_recall_injection.py::_seed_summary_vectors": {
-      "branches": 2,
-      "cc": 2,
-      "line": 103,
-      "loc": 9,
-      "statements": 8
-    },
-    "tests/test_proactive_recall_injection.py::_tail": {
-      "branches": 0,
-      "cc": 1,
-      "line": 127,
-      "loc": 2,
-      "statements": 0
-    },
-    "tests/test_proactive_recall_injection.py::provider": {
-      "branches": 0,
-      "cc": 1,
-      "line": 115,
-      "loc": 4,
-      "statements": 2
-    },
-    "tests/test_proactive_recall_injection.py::test_assemble_context_default_off_has_no_block": {
-      "branches": 0,
-      "cc": 1,
-      "line": 398,
-      "loc": 10,
-      "statements": 5
-    },
-    "tests/test_proactive_recall_injection.py::test_assemble_context_places_block_between_summary_and_tail": {
-      "branches": 0,
-      "cc": 1,
-      "line": 376,
-      "loc": 20,
-      "statements": 11
-    },
-    "tests/test_proactive_recall_injection.py::test_block_respects_token_budget": {
-      "branches": 1,
-      "cc": 2,
-      "line": 324,
-      "loc": 19,
-      "statements": 8
-    },
-    "tests/test_proactive_recall_injection.py::test_budget_zero_is_inert": {
-      "branches": 0,
-      "cc": 1,
-      "line": 317,
-      "loc": 5,
-      "statements": 3
-    },
-    "tests/test_proactive_recall_injection.py::test_dedupe_drops_current_session_hits": {
-      "branches": 0,
-      "cc": 1,
-      "line": 218,
-      "loc": 7,
-      "statements": 4
-    },
-    "tests/test_proactive_recall_injection.py::test_dedupe_drops_summary_prefix_node_ids": {
-      "branches": 0,
-      "cc": 1,
-      "line": 227,
-      "loc": 6,
-      "statements": 3
-    },
-    "tests/test_proactive_recall_injection.py::test_disabled_is_inert": {
-      "branches": 0,
-      "cc": 1,
-      "line": 190,
-      "loc": 7,
-      "statements": 5
-    },
-    "tests/test_proactive_recall_injection.py::test_injected_block_is_stripped_before_ingest": {
-      "branches": 0,
-      "cc": 1,
-      "line": 150,
-      "loc": 9,
-      "statements": 4
-    },
-    "tests/test_proactive_recall_injection.py::test_injection_appears_for_cross_session_relevant_memory": {
-      "branches": 0,
-      "cc": 1,
-      "line": 134,
-      "loc": 14,
-      "statements": 10
-    },
-    "tests/test_proactive_recall_injection.py::test_min_score_floor_drops_weak_hits": {
-      "branches": 0,
-      "cc": 1,
-      "line": 238,
-      "loc": 6,
-      "statements": 4
-    },
-    "tests/test_proactive_recall_injection.py::test_no_user_turn_is_inert": {
-      "branches": 0,
-      "cc": 1,
-      "line": 207,
-      "loc": 6,
-      "statements": 4
-    },
-    "tests/test_proactive_recall_injection.py::test_privacy_policy_error_is_counted_and_warned_not_silent": {
-      "branches": 0,
-      "cc": 2,
-      "line": 410,
-      "loc": 25,
-      "statements": 15
-    },
-    "tests/test_proactive_recall_injection.py::test_privacy_policy_error_is_counted_and_warned_not_silent.raising_recall": {
-      "branches": 0,
-      "cc": 1,
-      "line": 422,
-      "loc": 4,
-      "statements": 1
-    },
-    "tests/test_proactive_recall_injection.py::test_proactive_recall_dates_memory": {
-      "branches": 1,
-      "cc": 2,
-      "line": 172,
-      "loc": 13,
-      "statements": 9
-    },
-    "tests/test_proactive_recall_injection.py::test_proactive_recall_does_not_use_the_fts_anchor": {
-      "branches": 0,
-      "cc": 2,
-      "line": 269,
-      "loc": 43,
-      "statements": 28
-    },
-    "tests/test_proactive_recall_injection.py::test_proactive_recall_does_not_use_the_fts_anchor._spy": {
-      "branches": 0,
-      "cc": 1,
-      "line": 298,
-      "loc": 4,
-      "statements": 2
-    },
-    "tests/test_proactive_recall_injection.py::test_recall_exception_injects_nothing": {
-      "branches": 0,
-      "cc": 2,
-      "line": 360,
-      "loc": 11,
-      "statements": 7
-    },
-    "tests/test_proactive_recall_injection.py::test_recall_exception_injects_nothing._boom": {
-      "branches": 0,
-      "cc": 1,
-      "line": 364,
-      "loc": 2,
-      "statements": 1
-    },
-    "tests/test_proactive_recall_injection.py::test_rerank_keeps_proactive_floor_on_reported_rrf_score": {
-      "branches": 0,
-      "cc": 1,
-      "line": 246,
-      "loc": 21,
-      "statements": 6
-    },
-    "tests/test_proactive_recall_injection.py::test_timeout_injects_nothing": {
-      "branches": 0,
-      "cc": 1,
-      "line": 348,
-      "loc": 10,
-      "statements": 5
-    },
-    "tests/test_proactive_recall_injection.py::test_unwarmed_embeddings_is_inert": {
-      "branches": 0,
-      "cc": 1,
-      "line": 199,
-      "loc": 6,
-      "statements": 4
-    },
     "tests/test_probe_carrier_leaf_input.py::_turn": {
       "branches": 0,
       "cc": 1,
@@ -82179,216 +81019,6 @@
       "branches": 1,
       "cc": 1,
       "line": 10,
-      "loc": 9,
-      "statements": 9
-    },
-    "tests/test_query_view_store.py::_append": {
-      "branches": 0,
-      "cc": 1,
-      "line": 35,
-      "loc": 7,
-      "statements": 0
-    },
-    "tests/test_query_view_store.py::_dependency": {
-      "branches": 0,
-      "cc": 1,
-      "line": 73,
-      "loc": 4,
-      "statements": 2
-    },
-    "tests/test_query_view_store.py::_identity": {
-      "branches": 0,
-      "cc": 1,
-      "line": 44,
-      "loc": 12,
-      "statements": 1
-    },
-    "tests/test_query_view_store.py::_manifest": {
-      "branches": 0,
-      "cc": 1,
-      "line": 79,
-      "loc": 9,
-      "statements": 0
-    },
-    "tests/test_query_view_store.py::_publish": {
-      "branches": 0,
-      "cc": 1,
-      "line": 90,
-      "loc": 20,
-      "statements": 2
-    },
-    "tests/test_query_view_store.py::test_assertion_dependency_invalidation_fails_closed_without_raw_mutation": {
-      "branches": 1,
-      "cc": 1,
-      "line": 379,
-      "loc": 42,
-      "statements": 22
-    },
-    "tests/test_query_view_store.py::test_computation_trace_citations_must_be_exact_and_answer_is_rejected": {
-      "branches": 0,
-      "cc": 1,
-      "line": 592,
-      "loc": 46,
-      "statements": 15
-    },
-    "tests/test_query_view_store.py::test_concurrent_build_tokens_and_mid_build_corpus_changes_cannot_publish": {
-      "branches": 0,
-      "cc": 1,
-      "line": 447,
-      "loc": 23,
-      "statements": 13
-    },
-    "tests/test_query_view_store.py::test_corpus_event_pruning_preserves_active_negative_space_watermarks": {
-      "branches": 1,
-      "cc": 2,
-      "line": 667,
-      "loc": 30,
-      "statements": 16
-    },
-    "tests/test_query_view_store.py::test_correction_reversal_and_cancellation_are_bounded_delta_events": {
-      "branches": 0,
-      "cc": 1,
-      "line": 423,
-      "loc": 22,
-      "statements": 12
-    },
-    "tests/test_query_view_store.py::test_default_off_and_env_opt_in_do_not_call_a_provider": {
-      "branches": 2,
-      "cc": 1,
-      "line": 112,
-      "loc": 33,
-      "statements": 20
-    },
-    "tests/test_query_view_store.py::test_engine_backup_and_rotation_preserve_query_view_versions": {
-      "branches": 3,
-      "cc": 2,
-      "line": 190,
-      "loc": 32,
-      "statements": 25
-    },
-    "tests/test_query_view_store.py::test_engine_flag_binds_same_db_rebinds_profiles_and_closes": {
-      "branches": 1,
-      "cc": 1,
-      "line": 147,
-      "loc": 41,
-      "statements": 26
-    },
-    "tests/test_query_view_store.py::test_exact_positive_source_mutation_fails_closed": {
-      "branches": 2,
-      "cc": 2,
-      "line": 356,
-      "loc": 21,
-      "statements": 15
-    },
-    "tests/test_query_view_store.py::test_exact_typed_repeat_hits_promotes_and_near_miss_never_reuses": {
-      "branches": 1,
-      "cc": 2,
-      "line": 243,
-      "loc": 22,
-      "statements": 13
-    },
-    "tests/test_query_view_store.py::test_expiry_purge_and_dependency_bound_keep_state_bounded": {
-      "branches": 0,
-      "cc": 1,
-      "line": 640,
-      "loc": 25,
-      "statements": 16
-    },
-    "tests/test_query_view_store.py::test_failed_and_expired_build_leases_recover_without_serving_partial_state": {
-      "branches": 0,
-      "cc": 1,
-      "line": 472,
-      "loc": 34,
-      "statements": 19
-    },
-    "tests/test_query_view_store.py::test_hit_confirmation_rechecks_generation_after_source_mutation": {
-      "branches": 0,
-      "cc": 2,
-      "line": 267,
-      "loc": 26,
-      "statements": 16
-    },
-    "tests/test_query_view_store.py::test_hit_confirmation_rechecks_generation_after_source_mutation.snapshot_then_mutate": {
-      "branches": 0,
-      "cc": 1,
-      "line": 278,
-      "loc": 8,
-      "statements": 3
-    },
-    "tests/test_query_view_store.py::test_legacy_database_migrates_in_place_and_seeds_corpus_state": {
-      "branches": 1,
-      "cc": 1,
-      "line": 224,
-      "loc": 17,
-      "statements": 14
-    },
-    "tests/test_query_view_store.py::test_malformed_same_name_schema_fails_without_publishing_marker": {
-      "branches": 1,
-      "cc": 1,
-      "line": 699,
-      "loc": 19,
-      "statements": 16
-    },
-    "tests/test_query_view_store.py::test_new_evidence_invalidates_negative_space_and_delta_refresh_versions": {
-      "branches": 0,
-      "cc": 1,
-      "line": 327,
-      "loc": 26,
-      "statements": 21
-    },
-    "tests/test_query_view_store.py::test_partial_views_and_cached_prose_never_serve_as_warm_truth": {
-      "branches": 0,
-      "cc": 1,
-      "line": 574,
-      "loc": 16,
-      "statements": 10
-    },
-    "tests/test_query_view_store.py::test_publication_source_cas_serializes_a_concurrent_source_update": {
-      "branches": 0,
-      "cc": 5,
-      "line": 508,
-      "loc": 64,
-      "statements": 47
-    },
-    "tests/test_query_view_store.py::test_publication_source_cas_serializes_a_concurrent_source_update.paused_validate": {
-      "branches": 0,
-      "cc": 1,
-      "line": 524,
-      "loc": 4,
-      "statements": 3
-    },
-    "tests/test_query_view_store.py::test_publication_source_cas_serializes_a_concurrent_source_update.publish": {
-      "branches": 1,
-      "cc": 2,
-      "line": 531,
-      "loc": 11,
-      "statements": 4
-    },
-    "tests/test_query_view_store.py::test_publication_source_cas_serializes_a_concurrent_source_update.update_source": {
-      "branches": 1,
-      "cc": 1,
-      "line": 543,
-      "loc": 11,
-      "statements": 8
-    },
-    "tests/test_query_view_store.py::test_relative_time_reanchors_while_absolute_time_reuses": {
-      "branches": 0,
-      "cc": 1,
-      "line": 295,
-      "loc": 30,
-      "statements": 12
-    },
-    "tests/test_query_view_store.py::test_requirements_digest_is_part_of_strict_identity": {
-      "branches": 0,
-      "cc": 1,
-      "line": 58,
-      "loc": 13,
-      "statements": 11
-    },
-    "tests/test_query_view_store.py::view_db": {
-      "branches": 1,
-      "cc": 1,
-      "line": 24,
       "loc": 9,
       "statements": 9
     },
@@ -94103,20 +92733,6 @@
       "loc": 57,
       "statements": 25
     },
-    "tools.py::lcm_retrieve": {
-      "branches": 12,
-      "cc": 13,
-      "line": 1110,
-      "loc": 94,
-      "statements": 27
-    },
-    "tools.py::lcm_retrieve.dispatch": {
-      "branches": 0,
-      "cc": 1,
-      "line": 1142,
-      "loc": 2,
-      "statements": 0
-    },
     "tools.py::lcm_status": {
       "branches": 2,
       "cc": 3,
@@ -95394,13 +94010,13 @@
   },
   "headline": {
     "alter_table": 27,
-    "c901_over_10": 320,
-    "config_getattr": 131,
-    "ddl_modules": 8,
-    "engine_attributes": 214,
+    "c901_over_10": 306,
+    "config_getattr": 117,
+    "ddl_modules": 7,
+    "engine_attributes": 207,
     "engine_loc": 9232,
     "import_violations": 0,
-    "private_refs": 7791
+    "private_refs": 7668
   },
   "imports": {},
   "private_refs": {
@@ -95823,50 +94439,6 @@
     "tests/test_active_tool_stubbing.py::test_token_threshold_can_force_externalization_below_character_threshold::engine._hermes_home#1": {
       "detail": "engine._hermes_home",
       "line": 151
-    },
-    "tests/test_adaptive_retrieval.py::_append::engine._store#1": {
-      "detail": "engine._store",
-      "line": 36
-    },
-    "tests/test_adaptive_retrieval.py::_append::engine._store#2": {
-      "detail": "engine._store",
-      "line": 45
-    },
-    "tests/test_adaptive_retrieval.py::_append::engine._store#3": {
-      "detail": "engine._store",
-      "line": 48
-    },
-    "tests/test_adaptive_retrieval.py::_append::engine._store._conn#1": {
-      "detail": "engine._store._conn",
-      "line": 45
-    },
-    "tests/test_adaptive_retrieval.py::_append::engine._store._conn#2": {
-      "detail": "engine._store._conn",
-      "line": 48
-    },
-    "tests/test_adaptive_retrieval.py::test_exact_slot_closure_compute_finish_and_warm_reuse::engine._adaptive_retrieval#1": {
-      "detail": "engine._adaptive_retrieval",
-      "line": 236
-    },
-    "tests/test_adaptive_retrieval.py::test_exact_slot_closure_compute_finish_and_warm_reuse::engine._query_views#1": {
-      "detail": "engine._query_views",
-      "line": 237
-    },
-    "tests/test_adaptive_retrieval.py::test_profile_rebind_clears_ephemeral_controller_state::engine._adaptive_retrieval#1": {
-      "detail": "engine._adaptive_retrieval",
-      "line": 621
-    },
-    "tests/test_adaptive_retrieval.py::test_profile_rebind_clears_ephemeral_controller_state::engine._adaptive_retrieval#2": {
-      "detail": "engine._adaptive_retrieval",
-      "line": 624
-    },
-    "tests/test_adaptive_retrieval.py::test_profile_rebind_clears_ephemeral_controller_state::engine._query_views#1": {
-      "detail": "engine._query_views",
-      "line": 632
-    },
-    "tests/test_adaptive_retrieval.py::test_profile_rebind_clears_ephemeral_controller_state::engine._rebind_storage_for_home#1": {
-      "detail": "engine._rebind_storage_for_home",
-      "line": 623
     },
     "tests/test_assertion_lifecycle_tools.py::test_lcm_query_state_response_cap_omits_whole_rows_never_partial_quotes::engine._assertions#1": {
       "detail": "engine._assertions",
@@ -98116,30 +96688,6 @@
       "detail": "engine._store",
       "line": 245
     },
-    "tests/test_evidence_compiler.py::test_persist_compiled_view_cleanup_failure_does_not_escape::engine._config#1": {
-      "detail": "engine._config",
-      "line": 878
-    },
-    "tests/test_evidence_compiler.py::test_persist_compiled_view_cleanup_failure_does_not_escape::engine._query_views#1": {
-      "detail": "engine._query_views",
-      "line": 879
-    },
-    "tests/test_evidence_compiler.py::test_persist_compiled_view_cleanup_failure_does_not_escape::engine._store#1": {
-      "detail": "engine._store",
-      "line": 910
-    },
-    "tests/test_evidence_compiler.py::test_persist_compiled_view_releases_lease_on_publish_failure::engine._config#1": {
-      "detail": "engine._config",
-      "line": 829
-    },
-    "tests/test_evidence_compiler.py::test_persist_compiled_view_releases_lease_on_publish_failure::engine._query_views#1": {
-      "detail": "engine._query_views",
-      "line": 830
-    },
-    "tests/test_evidence_compiler.py::test_persist_compiled_view_releases_lease_on_publish_failure::engine._store#1": {
-      "detail": "engine._store",
-      "line": 871
-    },
     "tests/test_evidence_compiler.py::test_public_proposal_schema_does_not_require_code_derived_operation::engine._store#1": {
       "detail": "engine._store",
       "line": 779
@@ -98147,30 +96695,6 @@
     "tests/test_evidence_compiler.py::test_registered_tool_uses_the_product_compiler_path::engine._store#1": {
       "detail": "engine._store",
       "line": 730
-    },
-    "tests/test_evidence_compiler.py::test_selective_persistence_rejects_generic_or_ungrounded_state::engine._config#1": {
-      "detail": "engine._config",
-      "line": 918
-    },
-    "tests/test_evidence_compiler.py::test_selective_persistence_rejects_generic_or_ungrounded_state::engine._query_views#1": {
-      "detail": "engine._query_views",
-      "line": 919
-    },
-    "tests/test_evidence_compiler.py::test_selective_persistence_rejects_generic_or_ungrounded_state::engine._store#1": {
-      "detail": "engine._store",
-      "line": 935
-    },
-    "tests/test_evidence_compiler.py::test_selective_query_view_persistence_is_same_db_and_default_off::engine._config#1": {
-      "detail": "engine._config",
-      "line": 787
-    },
-    "tests/test_evidence_compiler.py::test_selective_query_view_persistence_is_same_db_and_default_off::engine._query_views#1": {
-      "detail": "engine._query_views",
-      "line": 788
-    },
-    "tests/test_evidence_compiler.py::test_selective_query_view_persistence_is_same_db_and_default_off::engine._store#1": {
-      "detail": "engine._store",
-      "line": 813
     },
     "tests/test_evidence_compiler.py::test_selector_schema_rejects_adversarial_outputs::engine._store#1": {
       "detail": "engine._store",
@@ -99591,10 +98115,6 @@
     "tests/test_host_uid_engine_uids.py::test_positive_host_uid_lookup_is_batched_lineage_scoped_and_fail_open::engine._store#4": {
       "detail": "engine._store",
       "line": 361
-    },
-    "tests/test_host_uid_engine_uids.py::test_recall_uid_stable_when_earlier_copy_is_absent::engine._assemble_context#1": {
-      "detail": "engine._assemble_context",
-      "line": 111
     },
     "tests/test_host_uid_engine_uids.py::test_repeated_fallback_marker_has_unique_uids::engine._fallback_tail_compaction#1": {
       "detail": "engine._fallback_tail_compaction",
@@ -108436,10 +106956,6 @@
       "detail": "engine._assemble_context",
       "line": 356
     },
-    "tests/test_issue_652_653_no_fragments_bounded_prefix.py::test_t8_summary_budget_keeps_the_newest_parts::engine._build_proactive_recall_message#1": {
-      "detail": "engine._build_proactive_recall_message",
-      "line": 351
-    },
     "tests/test_issue_665_bypass_hold.py::test_t5_a_bypassed_session_refusal_does_not_hold_the_foreground::engine._automatic_compression_blocked#1": {
       "detail": "engine._automatic_compression_blocked",
       "line": 65
@@ -109291,10 +107807,6 @@
     "tests/test_issue_671_stub_first_exit.py::test_no_stub_inside_a_protected_tool_group::engine._assemble_context#1": {
       "detail": "engine._assemble_context",
       "line": 419
-    },
-    "tests/test_issue_671_stub_first_exit.py::test_proactive_recall_runs_once_on_a_taken_exit_and_never_in_the_trial::engine._stub_first_exit_now#1": {
-      "detail": "engine._stub_first_exit_now",
-      "line": 429
     },
     "tests/test_issue_671_stub_first_exit.py::test_the_exit_needs_no_summary_route::engine._stub_first_exit_now#1": {
       "detail": "engine._stub_first_exit_now",
@@ -111823,50 +110335,6 @@
     "tests/test_issue_930_prefix_bound.py::test_prefix_bound_reserves_missing_tool_result_stub::engine._survival_ceiling#3": {
       "detail": "engine._survival_ceiling",
       "line": 243
-    },
-    "tests/test_issue_930_prefix_bound.py::test_prefix_bound_reserves_proactive_recall::engine._assemble_context#1": {
-      "detail": "engine._assemble_context",
-      "line": 259
-    },
-    "tests/test_issue_930_prefix_bound.py::test_prefix_bound_reserves_proactive_recall::engine._config#1": {
-      "detail": "engine._config",
-      "line": 249
-    },
-    "tests/test_issue_930_prefix_bound.py::test_prefix_bound_reserves_proactive_recall::engine._config#2": {
-      "detail": "engine._config",
-      "line": 250
-    },
-    "tests/test_issue_930_prefix_bound.py::test_prefix_bound_reserves_proactive_recall::engine._config#3": {
-      "detail": "engine._config",
-      "line": 251
-    },
-    "tests/test_issue_930_prefix_bound.py::test_prefix_bound_reserves_proactive_recall::engine._config#4": {
-      "detail": "engine._config",
-      "line": 252
-    },
-    "tests/test_issue_930_prefix_bound.py::test_prefix_bound_reserves_proactive_recall::engine._survival_ceiling#1": {
-      "detail": "engine._survival_ceiling",
-      "line": 263
-    },
-    "tests/test_issue_930_prefix_bound.py::test_prefix_bound_reserves_recall_only_when_it_can_run::engine._config#1": {
-      "detail": "engine._config",
-      "line": 292
-    },
-    "tests/test_issue_930_prefix_bound.py::test_prefix_bound_reserves_recall_only_when_it_can_run::engine._config#2": {
-      "detail": "engine._config",
-      "line": 297
-    },
-    "tests/test_issue_930_prefix_bound.py::test_prefix_bound_reserves_recall_only_when_it_can_run::engine._config#3": {
-      "detail": "engine._config",
-      "line": 298
-    },
-    "tests/test_issue_930_prefix_bound.py::test_prefix_bound_reserves_recall_only_when_it_can_run::engine._config#4": {
-      "detail": "engine._config",
-      "line": 299
-    },
-    "tests/test_issue_930_prefix_bound.py::test_prefix_bound_reserves_recall_only_when_it_can_run::engine._survival_ceiling#1": {
-      "detail": "engine._survival_ceiling",
-      "line": 302
     },
     "tests/test_issue_930_prefix_bound.py::test_rebind_clears_gate_observation_and_matches_fresh_assembly::engine._config#1": {
       "detail": "engine._config",
@@ -122412,10 +120880,6 @@
       "detail": "engine._config",
       "line": 1120
     },
-    "tests/test_lcm_engine_runtime.py::test_shutdown_attempts_all_cleanup_and_remains_retryable_after_failure::engine._adaptive_retrieval#1": {
-      "detail": "engine._adaptive_retrieval",
-      "line": 375
-    },
     "tests/test_lcm_engine_runtime.py::test_shutdown_attempts_all_cleanup_and_remains_retryable_after_failure::engine._dag#1": {
       "detail": "engine._dag",
       "line": 381
@@ -124748,154 +123212,6 @@
       "detail": "store._current_profile",
       "line": 164
     },
-    "tests/test_proactive_recall_injection.py::_add_summary::engine._dag#1": {
-      "detail": "engine._dag",
-      "line": 86
-    },
-    "tests/test_proactive_recall_injection.py::_seed_summary_vectors::engine._config#1": {
-      "detail": "engine._config",
-      "line": 104
-    },
-    "tests/test_proactive_recall_injection.py::_seed_summary_vectors::engine._store#1": {
-      "detail": "engine._store",
-      "line": 104
-    },
-    "tests/test_proactive_recall_injection.py::test_assemble_context_default_off_has_no_block::engine._assemble_context#1": {
-      "detail": "engine._assemble_context",
-      "line": 403
-    },
-    "tests/test_proactive_recall_injection.py::test_assemble_context_places_block_between_summary_and_tail::engine._assemble_context#1": {
-      "detail": "engine._assemble_context",
-      "line": 387
-    },
-    "tests/test_proactive_recall_injection.py::test_block_respects_token_budget::engine._build_proactive_recall_message#1": {
-      "detail": "engine._build_proactive_recall_message",
-      "line": 338
-    },
-    "tests/test_proactive_recall_injection.py::test_block_respects_token_budget::engine._proactive_recall_injected_count#1": {
-      "detail": "engine._proactive_recall_injected_count",
-      "line": 342
-    },
-    "tests/test_proactive_recall_injection.py::test_budget_zero_is_inert::engine._build_proactive_recall_message#1": {
-      "detail": "engine._build_proactive_recall_message",
-      "line": 321
-    },
-    "tests/test_proactive_recall_injection.py::test_dedupe_drops_current_session_hits::engine._build_proactive_recall_message#1": {
-      "detail": "engine._build_proactive_recall_message",
-      "line": 223
-    },
-    "tests/test_proactive_recall_injection.py::test_dedupe_drops_current_session_hits::engine._proactive_recall_skipped_count#1": {
-      "detail": "engine._proactive_recall_skipped_count",
-      "line": 224
-    },
-    "tests/test_proactive_recall_injection.py::test_dedupe_drops_summary_prefix_node_ids::engine._build_proactive_recall_message#1": {
-      "detail": "engine._build_proactive_recall_message",
-      "line": 232
-    },
-    "tests/test_proactive_recall_injection.py::test_disabled_is_inert::engine._build_proactive_recall_message#1": {
-      "detail": "engine._build_proactive_recall_message",
-      "line": 194
-    },
-    "tests/test_proactive_recall_injection.py::test_disabled_is_inert::engine._proactive_recall_injected_count#1": {
-      "detail": "engine._proactive_recall_injected_count",
-      "line": 195
-    },
-    "tests/test_proactive_recall_injection.py::test_disabled_is_inert::engine._proactive_recall_skipped_count#1": {
-      "detail": "engine._proactive_recall_skipped_count",
-      "line": 196
-    },
-    "tests/test_proactive_recall_injection.py::test_injected_block_is_stripped_before_ingest::engine._build_proactive_recall_message#1": {
-      "detail": "engine._build_proactive_recall_message",
-      "line": 154
-    },
-    "tests/test_proactive_recall_injection.py::test_injection_appears_for_cross_session_relevant_memory::engine._build_proactive_recall_message#1": {
-      "detail": "engine._build_proactive_recall_message",
-      "line": 138
-    },
-    "tests/test_proactive_recall_injection.py::test_injection_appears_for_cross_session_relevant_memory::engine._proactive_recall_injected_count#1": {
-      "detail": "engine._proactive_recall_injected_count",
-      "line": 147
-    },
-    "tests/test_proactive_recall_injection.py::test_min_score_floor_drops_weak_hits::engine._build_proactive_recall_message#1": {
-      "detail": "engine._build_proactive_recall_message",
-      "line": 242
-    },
-    "tests/test_proactive_recall_injection.py::test_min_score_floor_drops_weak_hits::engine._proactive_recall_skipped_count#1": {
-      "detail": "engine._proactive_recall_skipped_count",
-      "line": 243
-    },
-    "tests/test_proactive_recall_injection.py::test_no_user_turn_is_inert::engine._build_proactive_recall_message#1": {
-      "detail": "engine._build_proactive_recall_message",
-      "line": 212
-    },
-    "tests/test_proactive_recall_injection.py::test_privacy_policy_error_is_counted_and_warned_not_silent::engine._build_proactive_recall_message#1": {
-      "detail": "engine._build_proactive_recall_message",
-      "line": 429
-    },
-    "tests/test_proactive_recall_injection.py::test_privacy_policy_error_is_counted_and_warned_not_silent::engine._build_proactive_recall_message#2": {
-      "detail": "engine._build_proactive_recall_message",
-      "line": 430
-    },
-    "tests/test_proactive_recall_injection.py::test_privacy_policy_error_is_counted_and_warned_not_silent::engine._proactive_recall_privacy_error_count#1": {
-      "detail": "engine._proactive_recall_privacy_error_count",
-      "line": 431
-    },
-    "tests/test_proactive_recall_injection.py::test_privacy_policy_error_is_counted_and_warned_not_silent::engine._proactive_recall_skipped_count#1": {
-      "detail": "engine._proactive_recall_skipped_count",
-      "line": 432
-    },
-    "tests/test_proactive_recall_injection.py::test_proactive_recall_dates_memory::engine._build_proactive_recall_message#1": {
-      "detail": "engine._build_proactive_recall_message",
-      "line": 179
-    },
-    "tests/test_proactive_recall_injection.py::test_proactive_recall_does_not_use_the_fts_anchor::engine._build_proactive_recall_message#1": {
-      "detail": "engine._build_proactive_recall_message",
-      "line": 304
-    },
-    "tests/test_proactive_recall_injection.py::test_proactive_recall_does_not_use_the_fts_anchor::engine._build_proactive_recall_message#2": {
-      "detail": "engine._build_proactive_recall_message",
-      "line": 306
-    },
-    "tests/test_proactive_recall_injection.py::test_proactive_recall_does_not_use_the_fts_anchor::engine._config#1": {
-      "detail": "engine._config",
-      "line": 287
-    },
-    "tests/test_proactive_recall_injection.py::test_proactive_recall_does_not_use_the_fts_anchor::engine._config#2": {
-      "detail": "engine._config",
-      "line": 305
-    },
-    "tests/test_proactive_recall_injection.py::test_proactive_recall_does_not_use_the_fts_anchor::engine._store#1": {
-      "detail": "engine._store",
-      "line": 282
-    },
-    "tests/test_proactive_recall_injection.py::test_recall_exception_injects_nothing::engine._build_proactive_recall_message#1": {
-      "detail": "engine._build_proactive_recall_message",
-      "line": 369
-    },
-    "tests/test_proactive_recall_injection.py::test_recall_exception_injects_nothing::engine._proactive_recall_skipped_count#1": {
-      "detail": "engine._proactive_recall_skipped_count",
-      "line": 370
-    },
-    "tests/test_proactive_recall_injection.py::test_rerank_keeps_proactive_floor_on_reported_rrf_score::engine._build_proactive_recall_message#1": {
-      "detail": "engine._build_proactive_recall_message",
-      "line": 263
-    },
-    "tests/test_proactive_recall_injection.py::test_timeout_injects_nothing::engine._build_proactive_recall_message#1": {
-      "detail": "engine._build_proactive_recall_message",
-      "line": 356
-    },
-    "tests/test_proactive_recall_injection.py::test_timeout_injects_nothing::engine._proactive_recall_timeout_count#1": {
-      "detail": "engine._proactive_recall_timeout_count",
-      "line": 357
-    },
-    "tests/test_proactive_recall_injection.py::test_unwarmed_embeddings_is_inert::engine._build_proactive_recall_message#1": {
-      "detail": "engine._build_proactive_recall_message",
-      "line": 203
-    },
-    "tests/test_proactive_recall_injection.py::test_unwarmed_embeddings_is_inert::engine._proactive_recall_injected_count#1": {
-      "detail": "engine._proactive_recall_injected_count",
-      "line": 204
-    },
     "tests/test_probe_carrier_leaf_input.py::test_carrier_prefix_never_reaches_leaf_summarizer::engine._dag#1": {
       "detail": "engine._dag",
       "line": 60
@@ -125103,58 +123419,6 @@
     "tests/test_query_session_exists.py::test_exists_probes_preserve_rebind_and_ingest::engine._store#3": {
       "detail": "engine._store",
       "line": 49
-    },
-    "tests/test_query_view_store.py::test_default_off_and_env_opt_in_do_not_call_a_provider::engine._query_views#1": {
-      "detail": "engine._query_views",
-      "line": 135
-    },
-    "tests/test_query_view_store.py::test_default_off_and_env_opt_in_do_not_call_a_provider::engine._store#1": {
-      "detail": "engine._store",
-      "line": 138
-    },
-    "tests/test_query_view_store.py::test_default_off_and_env_opt_in_do_not_call_a_provider::engine._store._conn#1": {
-      "detail": "engine._store._conn",
-      "line": 138
-    },
-    "tests/test_query_view_store.py::test_engine_backup_and_rotation_preserve_query_view_versions::engine._query_views#1": {
-      "detail": "engine._query_views",
-      "line": 200
-    },
-    "tests/test_query_view_store.py::test_engine_backup_and_rotation_preserve_query_view_versions::engine._store#1": {
-      "detail": "engine._store",
-      "line": 203
-    },
-    "tests/test_query_view_store.py::test_engine_flag_binds_same_db_rebinds_profiles_and_closes::engine._query_views#1": {
-      "detail": "engine._query_views",
-      "line": 156
-    },
-    "tests/test_query_view_store.py::test_engine_flag_binds_same_db_rebinds_profiles_and_closes::engine._query_views#2": {
-      "detail": "engine._query_views",
-      "line": 171
-    },
-    "tests/test_query_view_store.py::test_engine_flag_binds_same_db_rebinds_profiles_and_closes::engine._query_views#3": {
-      "detail": "engine._query_views",
-      "line": 172
-    },
-    "tests/test_query_view_store.py::test_engine_flag_binds_same_db_rebinds_profiles_and_closes::engine._query_views#4": {
-      "detail": "engine._query_views",
-      "line": 173
-    },
-    "tests/test_query_view_store.py::test_engine_flag_binds_same_db_rebinds_profiles_and_closes::engine._query_views#5": {
-      "detail": "engine._query_views",
-      "line": 181
-    },
-    "tests/test_query_view_store.py::test_engine_flag_binds_same_db_rebinds_profiles_and_closes::engine._store#1": {
-      "detail": "engine._store",
-      "line": 158
-    },
-    "tests/test_query_view_store.py::test_engine_flag_binds_same_db_rebinds_profiles_and_closes::engine._store#2": {
-      "detail": "engine._store",
-      "line": 160
-    },
-    "tests/test_query_view_store.py::test_engine_flag_binds_same_db_rebinds_profiles_and_closes::engine._store#3": {
-      "detail": "engine._store",
-      "line": 172
     },
     "tests/test_rc4_no_progress_hold_ceiling_sweeps.py::_leaves::engine._dag#1": {
       "detail": "engine._dag",

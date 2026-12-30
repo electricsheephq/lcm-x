@@ -1,6 +1,6 @@
 """#2856: the tool-call payload lookup reads its candidate files only, and still equals the sorted scan.
 
-The oracle below is the lookup as it stood on 0d01c2acd (main), scan included; every case compares
+The oracle below is the lookup from 0d01c2acd with damaged files skipped; every case compares
 ``find_externalized_tool_result_content_for_call`` with it on synthetic folders. The index keys each
 file by the call id stored in it, so names and contents may disagree freely here.
 """
@@ -42,7 +42,7 @@ def oracle_lookup(
     config,
     hermes_home="",
 ):
-    """The pre-#2856 lookup, verbatim apart from its name."""
+    """Keep the original sorted scan independent of the product decoder."""
     if not tool_call_id:
         return None
     if (expected_chars is not None or persisted_output_source_path) and not persisted_output_preview_sha256:
@@ -53,7 +53,9 @@ def oracle_lookup(
     for path in sorted(storage_dir.glob("*.json")):
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):
+            continue
+        if not isinstance(payload, dict):
             continue
         if payload.get("kind", "tool_result") != "tool_result":
             continue

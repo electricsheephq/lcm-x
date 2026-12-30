@@ -1,6 +1,5 @@
 """``lcm_recent`` gives the words of the messages no summary covers in its first answer (#3280)."""
 
-import json
 from datetime import timedelta
 from unittest.mock import patch
 
@@ -194,17 +193,6 @@ def test_a_longer_window_gives_only_its_newest_uncovered_day(reader):
 
     assert "said on the day" in section(result)["messages"][1]
     assert "messages" not in section(result, "date:2026-07-14")
-
-
-def test_the_retrieval_episode_keeps_its_own_leads(reader):
-    engine, _ = reader
-    for minute in range(6):
-        say(engine, minute, f"message {minute}")
-
-    day = section(json.loads(tools._recent.lcm_recent({"period": PERIOD}, engine=engine, require_summary_leads=True)))
-
-    assert "messages" not in day
-    assert day["uncovered"]["load_rest"]
 
 
 def test_a_day_that_was_not_read_to_the_end_still_names_the_call(reader, monkeypatch):

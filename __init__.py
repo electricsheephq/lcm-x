@@ -1192,7 +1192,7 @@ def _finish_register_plugin(
     selected = local_day_schemas(selected, engine.tool_calendar())
     _TOOLS = [(name, schema, emoji) for (name, _, emoji), schema in zip(_TOOLS, selected)]
     # Share the loaded-config filter with the native context-engine path:
-    # explicitly disabled and flag-dormant tools cost no schema tokens.
+    # explicitly disabled tools cost no schema tokens.
     _disabled = engine._omitted_tool_names()
     if _disabled:
         _TOOLS = [t for t in _TOOLS if t[0] not in _disabled]

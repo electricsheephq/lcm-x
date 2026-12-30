@@ -14,7 +14,6 @@ from hermes_lcm.engine import LCMEngine
 from hermes_lcm.mcp_reader import StoreReader
 from hermes_lcm.retrieval_core import fuse_candidates
 from hermes_lcm.rollup_periods import RollupCalendar
-from tests.test_adaptive_retrieval import _identity, _requirements
 from tests.test_lcm_recall import (  # noqa: F401 - recall_engine is a fixture
     CURRENT,
     MockProvider,
@@ -34,7 +33,7 @@ K = retrieval_core._LCM_RECALL_WORDS_ONLY_RRF_K
 def engine(tmp_path):
     """120 days old: a fact, the best match, and twenty weaker ones. Of today: twelve remarks that share one word."""
     made = LCMEngine(config=LCMConfig(
-        database_path=str(tmp_path / "lcm.db"), embeddings_enabled=False, adaptive_retrieval_enabled=True))
+        database_path=str(tmp_path / "lcm.db"), embeddings_enabled=False))
     made._store.append("older", {"role": "user", "content": FACT}, conversation_id="older")
     for number in range(20):
         made._store.append(f"older-{number}", {"role": "user", "content": f"The kiln did not fire on day {number}."})
@@ -186,11 +185,6 @@ def test_the_stored_dates_take_only_the_room_that_is_left(monkeypatch, room, dat
     assert longer.replace(', "stored": "2001-09-09"', "") == encoded
 
 
-def unasked_memory(engine, monkeypatch):
-    monkeypatch.setattr(engine, "_proactive_recall_eligible", lambda: True)
-    return engine._build_proactive_recall_message([{"role": "user", "content": QUESTION}], "user", set())
-
-
 def before_the_answer(engine, monkeypatch):
     return _preanswer_recall(engine, {"query": QUESTION})
 
@@ -213,22 +207,12 @@ def compile_proposal(engine, monkeypatch):
     return tools.lcm_compile_evidence({"question": QUESTION}, engine=engine)
 
 
-def retrieve(engine, monkeypatch):
-    started = json.loads(engine.handle_tool_call("lcm_retrieve", {
-        "action": "start", "question": QUESTION, "identity": _identity(conversation_id="now"),
-        "requirements": _requirements()}))
-    assert "retrieval_id" in started, started
-    return engine.handle_tool_call("lcm_retrieve", {
-        "action": "search", "retrieval_id": started["retrieval_id"], "missing_slot": "visits",
-        "tool": "lcm_recall", "tool_args": {"query": QUESTION}})
-
-
 def direct(engine, monkeypatch):
     return tools.lcm_recall({"query": QUESTION}, engine=engine)
 
 
 @pytest.mark.parametrize(
-    "caller", [unasked_memory, before_the_answer, pack, compile_auto, compile_proposal, retrieve, direct],
+    "caller", [before_the_answer, pack, compile_auto, compile_proposal, direct],
     ids=lambda caller: caller.__name__)
 def test_every_other_caller_keeps_the_constant_of_60(engine, monkeypatch, constants, caller):
     answer = caller(engine, monkeypatch)

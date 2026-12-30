@@ -193,34 +193,6 @@
     }
   },
   {
-    "id": "retrieval-lcm-retrieve",
-    "category": "retrieval",
-    "module": "tools.py",
-    "entry_point": "lcm_retrieve",
-    "authority_requirement": "read_scoped",
-    "discloses": [
-      "existence",
-      "count",
-      "ranking",
-      "content"
-    ],
-    "notes": "Durable retrieval is the primary scoped disclosure path.",
-    "hook": {
-      "required": true,
-      "sites": [
-        "engine.py:LCMEngine.handle_tool_call"
-      ]
-    },
-    "target_binding": {
-      "args": [
-        "identity",
-        "tool_args",
-        "selected_refs",
-        "computation"
-      ]
-    }
-  },
-  {
     "id": "retrieval-lcm-describe",
     "category": "retrieval",
     "module": "tools.py",

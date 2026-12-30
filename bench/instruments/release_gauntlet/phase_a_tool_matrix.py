@@ -21,10 +21,9 @@ import sys
 import tempfile
 import time
 from types import ModuleType
-# This is an all-tools subject (14), not the stock default exposure (13).
-# _engine() opts into all dormant tools so their live scenarios remain covered.
+# Exercise all 13 tools in both postures.
 SCENARIOS = {
-    "lcm_grep", "lcm_recall", "lcm_compute", "lcm_compile_evidence", "lcm_evidence_pack", "lcm_retrieve", "lcm_recent",
+    "lcm_grep", "lcm_recall", "lcm_compute", "lcm_compile_evidence", "lcm_evidence_pack", "lcm_recent",
     "lcm_load_session", "lcm_describe", "lcm_expand", "lcm_expand_query", "lcm_status", "lcm_inspect", "lcm_doctor",
     "lcm_doctor (prepared)",  # Additional local scenario, not a registry tool.
 }
@@ -182,7 +181,6 @@ def _engine(
         embedding_provider=provider, embedding_model=model,
         sensitive_patterns_enabled=patterns,
         embedding_privacy_enabled=embedding_privacy,
-        adaptive_retrieval_enabled=True, proactive_recall_enabled=True,
     )
     if manual_cloud:
         config.embedding_auto_catchup_enabled = False
@@ -264,10 +262,6 @@ def _scenario(engine, tool, ctx, *, patterns, posture):
         proposal = {"version": "evidence-selector-v1", "selections": [{"claim_id": "atlas", "facet": "decision", **ref}], "missing_facets": []}
         value = _payload(engine, tool, {"question": "What was the Atlas decision?", "baseline_refs": [ref], "proposal": proposal})
         assert "Atlas decision is approved" in json.dumps(value["evidence"])
-    elif tool == "lcm_retrieve":
-        started = _payload(engine, tool, {"action": "start", "question": "What did Atlas decide?", "identity": {"intent_type": "release decision", "operation": "evidence_only"}, "requirements": [{"slot_id": "decision", "description": "Atlas decision"}]})
-        found = _payload(engine, tool, {"action": "search", "retrieval_id": started["retrieval_id"], "missing_slot": "decision", "tool": "lcm_expand", "tool_args": {"store_id": atlas["store_id"]}})
-        assert "Atlas decision is approved" in json.dumps(found["evidence"])
     elif tool == "lcm_recent":
         assert "gauntlet" in json.dumps(_payload(engine, tool, {"period": "today"})["sections"]).lower()
     elif tool == "lcm_load_session":
@@ -287,7 +281,6 @@ def _scenario(engine, tool, ctx, *, patterns, posture):
             status["store"]["messages"] == 10
             and status["lifecycle_fragmentation"]["messages_total"] == 30
             and status["ingest_protection"]["enabled"] is patterns
-            and status["proactive_recall"]["privacy_policy_errors"] == 0
         )
     elif tool == "lcm_inspect":
         inspected = _payload(engine, tool, {})
@@ -638,15 +631,11 @@ def _misconfiguration(mod, state: Path):
         _seed(mod, engine)
         error = mod["ingest_protection"].EmbeddingPrivacyPolicyError
         try:
-            engine.handle_tool_call("lcm_recall", {"query": "Constellation anchor"})
+            _payload(engine, "lcm_recall", {"query": "Constellation anchor"})
         except error:
             pass
         else:
             raise AssertionError("lcm_recall did not raise EmbeddingPrivacyPolicyError")
-        before = engine._proactive_recall_privacy_error_count
-        assert engine._build_proactive_recall_message([{"role": "user", "content": "Constellation anchor"}], "system", set()) is None
-        status = _payload(engine, "lcm_status", {})
-        assert status["proactive_recall"]["privacy_policy_errors"] == before + 1
     finally:
         engine.shutdown()
 def _key_gate(mod, provider: str):

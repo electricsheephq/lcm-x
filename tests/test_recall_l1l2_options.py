@@ -302,7 +302,7 @@ def test_r2_stemmed_env_source(monkeypatch, raw):
         ["invalid env LCM_RECALL_GREP_STEMMED ignored; expected bool"] if raw == "maybe" else [])
 
 
-@pytest.mark.parametrize("consumer", ["proactive", "baseline", "requirements", "pack", "proposal", "auto"])
+@pytest.mark.parametrize("consumer", ["baseline", "requirements", "pack", "proposal", "auto"])
 def test_r2_internal_callers_keep_recency_floor(engine, monkeypatch, consumer):
     from hermes_lcm import answer_contract, evidence_compiler, evidence_pack
     from hermes_lcm.engine import LCMEngine
@@ -336,15 +336,7 @@ def test_r2_internal_callers_keep_recency_floor(engine, monkeypatch, consumer):
     monkeypatch.setattr(evidence_compiler, "compile_preanswer_evidence", consume)
     engine._disabled_tool_names = lambda: set()
     engine.handle_tool_call = lambda name, recall_args, **kw: LCMEngine.handle_tool_call(engine, name, recall_args, **kw)
-    if consumer == "proactive":
-        engine._proactive_recall_eligible = lambda: True
-        engine._newest_user_message_text = LCMEngine._newest_user_message_text
-        engine._wrap_relevant_memories = LCMEngine._wrap_relevant_memories
-        engine._proactive_recall_skipped_count = engine._proactive_recall_injected_count = 0
-        engine._config.proactive_recall_min_score = 0.0
-        assert LCMEngine._build_proactive_recall_message(
-            engine, [{"role": "user", "content": "cake"}], "user", set())
-    elif consumer in {"baseline", "requirements"}:
+    if consumer in {"baseline", "requirements"}:
         spec = importlib.util.spec_from_file_location("hermes_lcm.l1l2_hook", Path(tools.__file__).with_name("__init__.py"))
         spec.submodule_search_locations = None
         plugin = importlib.util.module_from_spec(spec)

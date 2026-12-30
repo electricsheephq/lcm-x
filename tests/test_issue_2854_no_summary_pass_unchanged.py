@@ -491,25 +491,6 @@ def test_replayed_head_keeps_a_summary_with_an_internal_separator(open_engine, m
     assert_unchanged(engine, view, output, snapshot)
 
 
-def test_replayed_head_is_reassembled_for_proactive_recall(open_engine, monkeypatch, summaries):
-    engine = open_engine(survival_fit=False, dynamic_leaf_chunk_enabled=False)
-    previous = published_head(engine)
-    engine._config.proactive_recall_enabled = True
-    engine._config.embeddings_enabled = True
-    engine._config.proactive_recall_provider = "fastembed"
-    assert engine._proactive_recall_eligible()
-    recall = "<relevant-memories>\nA synthetic memory.\n</relevant-memories>"
-    monkeypatch.setattr(engine, "_build_proactive_recall_message",
-                        lambda *args: {"role": "user", "content": recall})
-
-    view = [*previous, user_row(0)]
-    assert all(row["content"] != recall for row in view)
-    output = engine.compress(view, current_tokens=4_000)
-    assert engine._last_compress_leaves[1] == 0
-    assert output is not view
-    assert sum(row["content"] == recall for row in output) == 1
-
-
 def test_redaction_is_still_returned(open_engine, summaries):
     engine = open_engine(fresh_tail_count=64, sensitive_patterns_enabled=True, sensitive_patterns=["api_key"])
     view = [{"role": "user", "content": "api_key=sk-synthetic-value"}, {"role": "assistant", "content": "ack"}]

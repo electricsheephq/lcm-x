@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SCHEMA_BYTES = (Path(__file__).with_name("tool_registry_schema_bytes.json")).read_bytes().rstrip(b"\n")
 FROZEN_SCHEMAS = json.loads(SCHEMA_BYTES)
 NAMES = [schema["name"] for schema in FROZEN_SCHEMAS]
-EMOJIS = ["🔍", "🧠", "🧮", "🧷", "📦", "🧭", "🕒", "📋", "📊", "🔎", "❓", "💚", "🧭", "🏥"]
+EMOJIS = ["🔍", "🧠", "🧮", "🧷", "📦", "🕒", "📋", "📊", "🔎", "❓", "💚", "🧭", "🏥"]
 
 
 @pytest.fixture(scope="module")
@@ -48,16 +48,11 @@ def isolated_env(tmp_path, monkeypatch):
     monkeypatch.setenv("LCM_EMBEDDINGS_ENABLED", "false")
 
 
-@pytest.mark.parametrize("disabled_count", [0, 1, 3, 14])
-@pytest.mark.parametrize("adaptive", [None, False, True])
-def test_exposure_bytes_and_registration_sequence(plugin, monkeypatch, adaptive, disabled_count):
-    if adaptive is not None:
-        monkeypatch.setenv("LCM_ADAPTIVE_RETRIEVAL_ENABLED", str(adaptive).lower())
+@pytest.mark.parametrize("disabled_count", [0, 1, 3, 13])
+def test_exposure_bytes_and_registration_sequence(plugin, monkeypatch, disabled_count):
     if disabled_count:
         monkeypatch.setenv("LCM_DISABLED_TOOLS", ",".join(NAMES[:disabled_count]))
     omitted = set(NAMES[:disabled_count])
-    if not adaptive:
-        omitted.add("lcm_retrieve")
     expected = [schema for schema in FROZEN_SCHEMAS if schema["name"] not in omitted]
     calls = []
 
@@ -109,11 +104,9 @@ def test_registered_tools_name_the_stores_own_zone(plugin, monkeypatch):
         ctx.engine.shutdown()
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-def test_dispatch_resolves_every_handler_after_construction(tmp_path, monkeypatch, enabled):
+def test_dispatch_resolves_every_handler_after_construction(tmp_path, monkeypatch):
     engine = LCMEngine(config=LCMConfig(
         database_path=str(tmp_path / "dispatch.db"),
-        adaptive_retrieval_enabled=enabled,
     ))
     calls = []
 

@@ -515,7 +515,6 @@ def lcm_recent(args: Dict[str, Any], **kwargs: Any) -> str:
 
     return _read_recent_snapshot(
         engine, window, now, requested_limit, limit, deadline,
-        require_summary_leads=kwargs.get("require_summary_leads", False),
     )
 
 
@@ -759,10 +758,10 @@ def _text_messages(conn, config, scope, day, rollup_id, mark, calendar):
 
 
 def _probe_recent_day(conn, family, start, end, closed, enabled, family_known, own,
-                      calendar=UTC_CALENDAR, config=None, span=None, wide=False, leads=False, spans=None):
+                      calendar=UTC_CALENDAR, config=None, span=None, wide=False, spans=None):
     lo, hi = start.timestamp(), end.timestamp()
     sources = day_sources(conn, family, lo, hi, cap=_tools._LCM_RECENT_FRONTIER_WORK_LIMIT,
-                          own=None if leads else own, span=span, wide=wide, spans=spans)  # A shared summary is a lead, too.
+                          own=own, span=span, wide=wide, spans=spans)
     if not family_known:
         sources = replace(sources, uncertain=True)
     raw = day_coverage(conn, family, lo, hi, sources, sample=_DAY_SAMPLE, own=own)
@@ -783,8 +782,6 @@ def _probe_recent_day(conn, family, start, end, closed, enabled, family_known, o
                     day.held = held
         else:
             day.miss = "family"
-    if leads:  # They come from the summaries; the miss status is kept for maintenance seeding.
-        day.rollup, day.held = None, sources.covered_ids
     day.beside = tuple(pair for pair in sources.mixed if pair[0] not in day.held)
     return day
 
@@ -1048,7 +1045,7 @@ def _unread_recent(window, now, newest, count, requested_limit, limit, failure):
     return _encode_recent(result)
 
 
-def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline, *, require_summary_leads=False):
+def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline):
     scope = str(engine.current_session_id or "")
     enabled = engine._config.temporal_rollups_enabled and not window.subday
     event_time_dates = getattr(engine._config, "event_time_dates", True)
@@ -1080,7 +1077,7 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                     conn.execute("BEGIN DEFERRED")
                 store = _SnapshotStoreReads(conn)
                 said_here = _said_here(_RecentDayQueries(conn, deadline), engine)
-                adds, refused = not require_summary_leads and getattr(engine._config, "recent_other_chats", True), set()
+                adds, refused = getattr(engine._config, "recent_other_chats", True), set()
                 source_times = own_times(conn, calendar, None, ()) if event_time_dates or said_here else None
                 timed = event_time_dates and source_times is not None
 
@@ -1109,8 +1106,6 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                         AND period_start BETWEEN ? AND ? ORDER BY period_start DESC LIMIT ?
                     """, (scope, calendar.day(window.start).isoformat(),
                           calendar.day(window.end - timedelta(microseconds=1)).isoformat(), _MAX_SEEDS)) or ()
-                if require_summary_leads and rollups:
-                    rollups, reason = [], "rollups_without_summary_leads"
                 leaf_family_error = None
                 if not rollups:
                     # Main resolves the family again on the leaf path, including
@@ -1173,7 +1168,7 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                                 day = _probe_recent_day(
                                     queries, family, max(window.start, start), min(now, end),
                                     end <= now, enabled, family_known, own, calendar, engine._config, span, window.subday,
-                                    require_summary_leads, spans,
+                                    spans,
                                 )
                             if mismatch:
                                 day.miss = "time_zone"
@@ -1198,8 +1193,7 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                                 enabled, requested_limit, limit, newest, count, deadline,
                             )
                             _recent_load_rest(queries, sections[:limit], event_time_dates)
-                            if not require_summary_leads:
-                                _recent_read_messages(queries, sections[:limit], event_time_dates, own, conversation_id)
+                            _recent_read_messages(queries, sections[:limit], event_time_dates, own, conversation_id)
                 except _RecentQueryDeadline:
                     if not days and rollups:
                         return _lead_legacy(legacy_bytes, _recent_incomplete(

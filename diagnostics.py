@@ -258,7 +258,9 @@ def doctor_guidance_for_check(check: dict[str, Any]) -> dict[str, Any] | None:
         heartbeat_rows = 0
         suspicious_rows = 0
         if isinstance(detail, dict):
-            missing_refs = int(detail.get("externalized_payload_refs_missing", 0) or 0)
+            # A damaged file is as unreadable as a missing one: harmless rows beside it are no all-clear.
+            missing_refs = int(detail.get("externalized_payload_refs_missing", 0) or 0) + int(
+                detail.get("externalized_payload_damaged", 0) or 0)
             heartbeat_rows = len(detail.get("heartbeat_noise_rows") or [])
             suspicious_rows = sum(
                 len(detail.get(key) or [])

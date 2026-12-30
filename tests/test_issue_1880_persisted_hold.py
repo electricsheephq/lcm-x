@@ -360,7 +360,7 @@ def test_leaf_target_invalidation_and_bound_store_identity(tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize("setting", ["l2_budget_ratio", "summary_prompt_version", "model", "provider", "api_mode",
-                                     "stub_first_exit_target_ratio", "proactive_recall_enabled", "proactive_recall_budget_tokens",
+                                     "stub_first_exit_target_ratio",
                                      "embeddings_enabled"])
 def test_effective_settings_and_route_only_invalidate(tmp_path, setting):
     view, before = arm(tmp_path)

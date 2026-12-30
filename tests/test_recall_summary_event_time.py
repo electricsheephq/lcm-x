@@ -385,7 +385,7 @@ def _internal_fixture(e, monkeypatch):
     e.injected = [summary_entry(e, n)]
 
 
-@pytest.mark.parametrize("consumer", ["pack", "proposal", "auto", "requirements", "adaptive", "baseline"])
+@pytest.mark.parametrize("consumer", ["pack", "proposal", "auto", "requirements", "baseline"])
 def test_internal_consumers_pinned_off(internal_recall, monkeypatch, consumer):
     from hermes_lcm import answer_contract, evidence_compiler, evidence_pack
     e, plugin = internal_recall
@@ -402,14 +402,9 @@ def test_internal_consumers_pinned_off(internal_recall, monkeypatch, consumer):
                         lambda *a: SimpleNamespace(status="planned"))
     e._config.preanswer_evidence_enabled = True
     e._config.preanswer_evidence_mode = "requirements_v1"
-    e._adaptive_retrieval = SimpleNamespace(search=lambda dispatch, **kw:
-        consume(retrieve=lambda recall_args: dispatch("lcm_recall", recall_args)))
-
     def invoke():
         if consumer == "baseline":
             return plugin._answer_ready_baseline(e, "needle", {})
-        if consumer == "adaptive":
-            return json.loads(tools.lcm_retrieve({"action": "search"}, engine=e))
         if consumer == "requirements":
             return plugin._pre_llm_context(e, {"user_message": "needle", "baseline_refs": []})
         if consumer == "pack":
@@ -422,37 +417,6 @@ def test_internal_consumers_pinned_off(internal_recall, monkeypatch, consumer):
     own = summaries(json.loads(tools.lcm_recall(args, engine=e)))
     assert own and own[0]["event_time_start"] == iso(1_600_000_000)
     assert invoke() == before
-
-
-def test_proactive_pinned_off(recall_engine, monkeypatch):
-    e = recall_engine
-    e._config.embeddings_enabled = False
-    e._config.proactive_recall_min_score = 0
-    _internal_fixture(e, monkeypatch)
-    msg(e, "needle plain", 1_600_000_100)
-    monkeypatch.setattr(tools.time, "time", lambda: 1700000000)
-    monkeypatch.setattr(e, "_proactive_recall_eligible", lambda: True, raising=False)
-    monkeypatch.setattr(e, "_newest_user_message_text", lambda _: "needle", raising=False)
-    monkeypatch.setattr(e, "_proactive_recall_privacy_warned", False, raising=False)
-    monkeypatch.setattr(e, "_proactive_recall_trust_warned", False, raising=False)
-    e._wrap_relevant_memories = LCMEngine._wrap_relevant_memories
-    e._proactive_recall_injected_count = 0
-    e._proactive_recall_skipped_count = 0
-    original = tools.lcm_recall
-    responses = []
-
-    def capture(*args, **kwargs):
-        responses.append(original(*args, **kwargs))
-        return responses[-1]
-
-    monkeypatch.setattr(tools, "lcm_recall", capture)
-    before = LCMEngine._build_proactive_recall_message(e, [], "system", set())
-    setattr(e._config, FLAG, True)
-    assert LCMEngine._build_proactive_recall_message(e, [], "system", set()) == before
-    assert len(responses) == 2 and responses[0] == responses[1]
-    assert summaries(json.loads(responses[0]))
-    own = summaries(json.loads(original({"query": "needle"}, engine=e)))
-    assert own[0]["event_time_start"] == iso(1_600_000_000)
 
 
 def test_benchmark_callers_pin_off():

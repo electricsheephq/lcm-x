@@ -17,12 +17,12 @@ from hermes_lcm.search_query import (
     _ASCII_CASE_FOLD, build_recall_or_query, contains_emoji, extract_quoted_phrases, extract_search_terms,
     is_identifier_shaped_query, limit_like_terms, requires_like_fallback, sanitize_fts5_query, sanitize_like_query,
 )
-from hermes_lcm.tool_registry import TOOL_REGISTRY
+from hermes_lcm.store import _OWN_TOOL_NAMES
 
 from .read import QUOTAS, SEED
 IDENTIFIERS = re.compile(r"\w+(?:[.-]\w+)*")
 PHRASE_WORDS = re.compile(r"[^\W\d_]+(?:['’][^\W\d_]+)*")
-LCM_TOOLS = tuple(spec.name for spec in TOOL_REGISTRY)
+LCM_TOOLS = tuple(sorted(_OWN_TOOL_NAMES))  # with the removed ones: old chats hold their answers
 
 
 def kind_of(query):

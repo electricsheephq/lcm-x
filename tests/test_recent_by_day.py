@@ -11,7 +11,6 @@ from unittest.mock import patch
 import pytest
 
 from hermes_lcm import recent, tools
-from hermes_lcm.adaptive_retrieval import _extract_search_leads
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryDAG, SummaryNode
 from hermes_lcm.lifecycle_state import LifecycleStateStore
@@ -113,10 +112,10 @@ def _sections(result):
 
 
 def _leads(result):
-    return [
-        lead.payload for lead in _extract_search_leads(result, exact_store_ids=set())
-        if "node_id" in lead.payload
-    ]
+    sections = [*result["sections"], result] if "sections" in result else [result]
+    return [lead for part in sections
+            for lead in ([{"node_id": part["node_id"], "session_id": part["session_id"]}]
+                         if "node_id" in part else part.get("leads", ()))]
 
 
 def _legacy(engine, period, limit=10):
