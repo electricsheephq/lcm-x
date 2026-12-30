@@ -227,3 +227,25 @@ def test_a_chat_without_preparation_ends_its_mark_too(engine, end):
     else:
         engine.on_session_end("S", [])
     assert not leaf_prep._LEAF_PREP._foreground_active()
+
+
+class UnprotectedTurn(AssertionError):
+    """The first turn is still running when the second one completes."""
+
+
+@pytest.mark.parametrize("first,second", [("one", "two"), ("", "")], ids=["distinct", "empty"])
+@pytest.mark.xfail(strict=True, raises=UnprotectedTurn, reason="#3185: a second turn replaces a live mark")
+def test_preparation_waits_for_both_turns_on_one_session(hooks, first, second):
+    # An overlapping request and a lost end can give the same three callbacks.
+    ctx, _, prep = hooks
+    pre = ctx.hooks["pre_llm_call"][0]
+    post = ctx.hooks["post_llm_call"][0]
+    pre(session_id="S", turn_id=first)
+    pre(session_id="S", turn_id=second)
+    assert prep._LEAF_PREP._foreground_active()
+    post(session_id="S", turn_id=second)
+    protected = prep._LEAF_PREP._foreground_active()
+    post(session_id="S", turn_id=first)
+    assert not prep._LEAF_PREP._foreground_active()
+    if not protected:
+        raise UnprotectedTurn("another chat can start a summary during the first turn")
