@@ -66,26 +66,41 @@ def test_preflight_keeps_the_finished_tool_exchange_and_new_question(make_engine
     assert out[1 - len(last):] == last[1:]
 
 
-@pytest.mark.parametrize("system", [False, True])
-def test_running_question_keeps_its_picture_and_latest_round(make_engine, system):  # noqa: F811
+@pytest.mark.parametrize("tail", [
+    [tool("a", "result")],
+    [assistant("Checking", calls=[call("a")])],
+    [user("Check"), assistant("Checking", calls=[call("a")]), assistant("Still checking")],
+    [user("Check"), tool("a", "result"), assistant("Still checking")],
+    [user("Check"), assistant(prose(110_000)), user("What next?")],
+], ids=["tool", "call", "earlier-call", "earlier-result", "over-cap"])
+def test_room_rule_leaves_running_or_oversized_exchanges_alone(make_engine, tail):  # noqa: F811
+    from hermes_lcm.compaction import _CompressionState
+
     engine = make_engine(64_000)
-    rows = [dict(role="system", content="Check files.")] if system else []
-    rows.extend([user("Earlier history"), assistant(prose(28_000))])
-    last = [user("First question"), assistant(prose(4_000))]
-    rows.extend(last)
-    question = user([{"type": "text", "text": "Rebuild this page"},
-                     {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "A" * 3000}}])
-    rows.append(question)
-    for i in range(5):
-        rows.extend([assistant(f"Step {i}", calls=[call(str(i))]), tool(str(i), prose(10_000, i))])
-    engine.ingest(rows)
-    out = _compress(engine, rows, 28_000)
-    assert _sources(engine)
-    assert question in out
-    assert last[-1] in out
-    assert any(r["content"].endswith(last[0]["content"]) for r in out if isinstance(r["content"], str))
-    assert not _out_of_view(engine, out)
-    assert out[-2:] == rows[-2:]
+    engine._survival_pass_observed = True
+    state = _CompressionState(host_messages=tail, working_messages=tail, budget=engine._new_foreground_budget(),
+                              observed_prompt_tokens=count_messages_tokens(tail) + 26_000)
+    # Even remembering a count here could confirm a later spurious observation.
+    previous = engine._last_room_load = object()
+    engine._allow_for_fixed_text(state)
+    assert engine._last_room_load is previous
+    assert not state.room_tokens and not state.prompt_overhead and not state.depth_target_tokens
+
+
+def test_room_rule_includes_the_follow_up_in_the_cap(make_engine):  # noqa: F811
+    from hermes_lcm.compaction import _CompressionState
+
+    engine = make_engine(64_000)
+    engine._survival_pass_observed = True
+    rows = [user("Q"), assistant("A"), user("Why")]
+    rows[1]["content"] += " pad" * (24_000 - count_messages_tokens(rows))
+    for size in (24_000, 24_001):
+        assert count_messages_tokens(rows) == size
+        state = _CompressionState(host_messages=rows, working_messages=rows, budget=engine._new_foreground_budget(),
+                                  observed_prompt_tokens=size + 26_000)
+        engine._allow_for_fixed_text(state)
+        assert bool(state.room_tokens) == (size == 24_000)
+        rows[-1]["content"] += " now"
 
 
 def test_short_chat_needs_a_second_high_count(make_engine):  # noqa: F811
@@ -104,3 +119,96 @@ def test_short_chat_needs_a_second_high_count(make_engine):  # noqa: F811
     engine.ingest(rows)
     _compress(engine, rows, fixed)
     assert _sources(engine)
+
+
+def _tool_chat(engine, fixed, answer, result, steps, picture, system):
+    """Hermes checks the new question, then each tool step. A count below the trigger restores all three tries."""
+    def body(tag, size):
+        seed = sum(map(ord, tag)) % 997
+        return tag + " " + " ".join(f"{seed}x{i}" for i in range(size // 2))
+
+    rows = [dict(role="system", content="You are a helpful assistant.")] if system else []
+    said = []
+
+    def add(message):
+        uid = len(said) + 1
+        row = dict(message, message_uid=f"u{uid}", timestamp=60.0 + uid)
+        said.append(row)
+        rows.append(row)
+        return row
+
+    for turn in range(1, 13):
+        text = f"[user turn {turn}] change point three"
+        image = {"url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg" + "A" * 3000}
+        question = add(user([{"type": "text", "text": text}, {"type": "image_url", "image_url": image}]
+                            if picture else text))
+        attempts = 0
+        for step in range(steps + 1):
+            engine.ingest(rows)
+            engine.test_clock[0] += 20
+            size = count_messages_tokens(rows) + fixed
+            if attempts < 3 and engine.should_compress(size) and not engine._automatic_compression_blocked():
+                attempts += 1
+                before = rows
+                rows = _compress(engine, rows, fixed)
+                yield turn, step, said, question, before, rows
+                size = count_messages_tokens(rows) + fixed
+            if size > engine.context_length:
+                return
+            if size < engine.threshold_tokens:
+                attempts = 0
+            if step < steps:
+                key = f"{turn}.{step}"
+                add(assistant(f"step {step}", calls=[call(f"c{key}")]))
+                add(tool(f"c{key}", body(f"[res {key}]", result)))
+        add(assistant(body(f"[reply {turn}]", answer)))
+        engine.ingest(rows)
+
+
+# Main's first refusal, in messages received, and picture misses up to that point.
+# Each pair gives the no-system and system cases. Plain questions always survived.
+@pytest.mark.parametrize("window,fixed,answer,result,steps,plain_stop,picture_stop,misses", [
+    (64_000, 26_000, 7_000, 2_000, 14, (47, 47), (47, 47), (1, 0)),
+    (64_000, 26_000, 3_000, 1_500, 14, (83, 83), (57, 55), (1, 0)),
+    (64_000, 26_000, 1_500, 1_200, 14, (117, 117), (117, 117), (2, 2)),
+    (128_000, 75_000, 3_000, 2_000, 14, (115, 89), (89, 89), (0, 0)),
+    (128_000, 60_000, 5_000, 2_500, 20, (111, 111), (111, 111), (8, 7)),
+])
+@pytest.mark.parametrize("picture", [False, True])
+@pytest.mark.parametrize("system", [False, True])
+def test_tool_chat_preserves_progress_and_stores_each_message_once(
+    make_engine, window, fixed, answer, result, steps, plain_stop, picture_stop, misses, picture, system,  # noqa: F811
+):
+    from hermes_lcm.engine import _LCM_SUMMARY_PART_HEADER_RE
+    from tests.test_issue_3448_long_turn import pairs
+
+    engine = make_engine(window)
+    stop = (picture_stop if picture else plain_stop)[system]
+    missing = 0
+    for turn, step, said, question, before, rows in _tool_chat(engine, fixed, answer, result, steps, picture, system):
+        assert rows, (turn, step)
+        headers = [m.group() for row in rows for m in _LCM_SUMMARY_PART_HEADER_RE.finditer(str(row["content"]))]
+        assert len(headers) == len(set(headers)), (turn, step)
+        if len(said) <= stop:
+            # A summary or objective heading can share a row with a plain question.
+            content = question["content"]
+            missing += not any(row["role"] == "user" and (row["content"] == content or
+                               (not picture and content in str(row["content"]))) for row in rows)
+        calls, results = pairs(rows)
+        assert calls == results and all(n == 1 for n in calls.values())
+        if step:
+            assert rows[-1]["tool_call_id"] == before[-1]["tool_call_id"]
+    assert len(said) >= stop
+    assert missing <= (misses[system] if picture else 0)
+    stored = [r for r in engine._store.get_session_messages("S") if r["role"] != "system"]
+    assert len(stored) == len(said)
+    for actual, expected in zip(stored, said):
+        assert actual["role"] == expected["role"]
+        if expected["role"] == "tool":
+            assert actual["tool_call_id"] == expected["tool_call_id"]
+        elif expected.get("tool_calls"):
+            assert actual["tool_calls"] == expected["tool_calls"]
+        else:
+            content = expected["content"]
+            text = content[0]["text"] if isinstance(content, list) else content
+            assert text in actual["content"]

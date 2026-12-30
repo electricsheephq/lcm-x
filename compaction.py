@@ -276,8 +276,6 @@ class _CompressionState:
     sweep_target_tokens: int = 0
     room_tokens: int = 0
     prompt_overhead: int = 0
-    running_exchange: frozenset[int] = frozenset()
-    replay_exchange: list = field(default_factory=list)
     sweep_summary_prefix_before: int = 0
     started_oversized: bool = False
     depth_target_tokens: int = 0
@@ -4119,6 +4117,24 @@ class CompactionMixin:
         if self.threshold_tokens <= config.fresh_tail_max_tokens:
             return
         rows = state.host_messages
+        # A tool turn must use the ordinary sweep, even for the observation that
+        # would otherwise confirm a high fixed cost on the next request.
+        question = next((i for i in reversed(range(len(rows))) if rows[i].get("role") == "user"), None)
+        if any(row.get("role") == "tool" or row.get("tool_calls")
+               for row in rows[question + 1 if question is not None else -1:]):
+            return
+        start = question
+        if question is not None:
+            # Preflight may already include the next question. Never split the
+            # preceding exchange to fit a smaller tail.
+            answer = next((i for i in reversed(range(len(rows)))
+                           if rows[i].get("role") == "assistant" and not rows[i].get("tool_calls")), None)
+            if answer is not None and answer < question:
+                start = next((i for i in reversed(range(answer)) if rows[i].get("role") == "user"), answer)
+        exchange = rows[start:] if start is not None else []
+        tokens = count_messages_tokens(exchange)
+        if tokens > config.fresh_tail_max_tokens:
+            return
         # Use this request, not the peak of an earlier request with different tools.
         overhead = max(0, state.observed_prompt_tokens - self._survival_measure(rows))
         # If the observation leaves no room even for an empty list, keep the existing
@@ -4141,43 +4157,10 @@ class CompactionMixin:
         if (not fixed or not 0 < room < config.fresh_tail_max_tokens + config.leaf_chunk_tokens
                 or not config.fresh_tail_pressure_yield_enabled):
             return
-        live = state.working_messages
-        running_tool = bool(live and live[-1].get("role") == "tool")
-        question = next((i for i in reversed(range(len(live))) if live[i].get("role") == "user"), None)
-        limit = max(1, room // 4)
-        # #2863: replacing oversized results at ingest can already put the
-        # replay below the trigger. Keep the existing free replay in that case.
-        if running_tool and question is not None and not isinstance(live[question].get("content"), list):
-            if state.ingest_cleanup_changed_active_context and count_messages_tokens(live) < room:
-                return
-            if count_message_tokens(live[question]) > limit:
-                return  # #1221: rewriting an oversized objective cannot buy that space.
         state.room_tokens = room
         state.depth_target_tokens = fixed + room // 2
-        if question is not None:
-            # Hermes can append a question before preflight. Include the exchange
-            # ending at the last answer, even when the new question has tools underway.
-            answer = next((i for i in reversed(range(len(live)))
-                           if live[i].get("role") == "assistant" and not live[i].get("tool_calls")), None)
-            start = question
-            if answer is not None and answer < question:
-                start = next((i for i in reversed(range(answer)) if live[i].get("role") == "user"), answer)
-            if running_tool:
-                # The tail boundary retreats to the opener of the newest group.
-                # Earlier steps can leave without turning a picture into a text objective.
-                if count_messages_tokens(live[start:question + 1]) > config.fresh_tail_max_tokens:
-                    start = question
-                state.running_exchange = frozenset(map(id, live[start:question + 1]))
-                # When one result fills the share, wait for a round of excess
-                # pressure or repeated small leaves can exhaust the call budget.
-                excess = state.observed_prompt_tokens - self.threshold_tokens
-                if count_message_tokens(live[-1]) >= limit > excess:
-                    self._no_progress_candidate = False
-                    return
-            else:
-                state.budget.exchange_rows = len(live) - start
-                limit = max(limit, count_messages_tokens(live[start:]))
-        self._pressure_yield_tail_token_limit = min(config.fresh_tail_max_tokens, limit)
+        state.budget.exchange_rows = len(exchange)
+        self._pressure_yield_tail_token_limit = max(1, room // 4, tokens)
 
     def _sweep_prefix_limit(self, state: _CompressionState, **kwargs) -> int:
         target = self._summary_sweep_target_tokens(state.working_messages, **kwargs)
@@ -5433,9 +5416,6 @@ class CompactionMixin:
         # the same total pass/deadline budget as its leaf work.
         if self._compaction_is_closing():
             return "return", state.host_messages
-        if state.replay_exchange:
-            start = self._leading_anchor_count(state.working_messages)
-            state.working_messages[start:start] = state.replay_exchange
         state.pre_condensation_context = self._assemble_committed_compaction_context(
             state.working_messages,
             state.anchor_source_messages,
@@ -6091,11 +6071,6 @@ class CompactionMixin:
         # A carrier's summary prefix is rendered again after the leaf.
         credited_rows = []
         for row in leaf.source_lookup_chunk:
-            # Keep source coverage when this exchange eventually leaves. Replay
-            # the original rows once, after the sweep, without crediting a saving.
-            if id(row) in state.running_exchange:
-                state.replay_exchange.append(row)
-                continue
             remainder = self._generated_context_carrier_remainder(row)
             credited_rows.append(row if remainder is None else {**row, "content": remainder})
         credited = count_messages_tokens(credited_rows)
