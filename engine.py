@@ -7205,7 +7205,8 @@ class LCMEngine(
             return None, "gate 1: missing or provisional lineage"
         path = self._state_db_path(hermes_home=tail["hermes_home"], db_path=store.db_path)
         home_tag = hashlib.sha256(str(path.resolve()).encode()).hexdigest()[:16]
-        if lineage.split(":", 1)[0] != home_tag:
+        if (lineage.split(":", 1)[0] != home_tag and
+                self._host_uid_lineage_key(session, hermes_home=tail["hermes_home"], store=store)[0] != lineage):
             return None, "gate 1: foreign home"
         if tail.get("fallback_lineage", lineage) != lineage:
             return None, "gate 1: changed lineage"
