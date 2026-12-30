@@ -328,6 +328,7 @@ class _CompressionState:
     typed_low_water: float = 0.0
     sweep_status_before: Any = None
     prep_stop_line: float = 0.0  # #3439: set once the pass ends on prepared work alone
+    prepared_exit_fits: bool = False
 
     sweep_step_seconds: Dict[str, float] = field(default_factory=dict)
     preexisting_dependent_reply_records: list[dict[str, str]] = field(default_factory=list)
@@ -4250,7 +4251,23 @@ class CompactionMixin:
         recall = int(self._config.proactive_recall_budget_tokens) if self._config.proactive_recall_enabled else 0
         prompt = state.estimated_active_tokens + state.depth_load_addend + recall
         if prompt - int(round(max(0, saved) * state.depth_token_scale)) > line:
-            return False
+            # Aged tool results can shrink again at assembly. Try the whole remaining list after
+            # promotion, before paying for a leaf or merge. Never count an eviction as a saving.
+            if state.leaf_passes != state.promoted_leaves:
+                return False
+            if not state.prepared_exit_fits:
+                cap = self._effective_assembly_token_cap()
+                trial = self._assemble_committed_compaction_context(
+                    state.working_messages, state.anchor_source_messages, None if cap is None else sys.maxsize,
+                    persist=False,
+                )
+                overhead = self._survival_host_overhead(state.host_messages, state.observed_prompt_tokens)
+                ceiling = self._survival_fit_budget(state.host_messages, state.observed_prompt_tokens)
+                size = self._survival_measure(trial) + recall
+                if (not trial or size + overhead > line or (ceiling is not None and size > ceiling)
+                        or (cap is not None and count_messages_tokens(trial) + recall > cap)):
+                    return False
+                state.prepared_exit_fits = True
         state.prep_stop_line = line
         return True
 
@@ -4258,7 +4275,7 @@ class CompactionMixin:
         """#3439: the pass used ready leaves, and the one behind them was refused. It makes one leaf there itself, up to this
         row: the background would prepare the same leaf again, and the next pass, starting with it, would lose everything
         behind it."""
-        if state.forced:
+        if state.forced or state.prepared_exit_fits:
             return None  # a typed /compress answers at once
         try:
             binding = self._lifecycle.get_by_conversation(self._conversation_id)
@@ -4267,7 +4284,7 @@ class CompactionMixin:
         return leaf_prep.refused_piece_ahead(getattr(binding, "current_frontier_store_id", None))
 
     def _due_merge_waits(self, state: _CompressionState) -> bool:
-        return (state.typed_on_prepared
+        return (state.typed_on_prepared or state.prepared_exit_fits
                 or self._summary_frontier_tokens() <= _DUE_MERGE_WAITS_BELOW * state.sweep_target_tokens)
 
     def _update_depth_catchup(self, state: _CompressionState) -> None:
