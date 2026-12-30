@@ -1751,6 +1751,7 @@ class TestHandleGrepExternalizedPayloads:
     def test_externalized_scope_returns_bounded_recoverable_match(self, externalized_search_engine):
         content = "first line\nsecond needle line\n" + ("tail " * 100)
         ref = self._externalize(externalized_search_engine, content)
+        externalized_search_engine._store.append("test-session", dict(role="user", content=f"Saved result: {ref}"))
 
         result = json.loads(
             externalized_search_engine.handle_tool_call(
@@ -1889,6 +1890,7 @@ class TestHandleGrepExternalizedPayloads:
             externalized_search_engine,
             f"nested-content-{'explicit' if explicit_refs else 'auto'}.json",
         )
+        externalized_search_engine._store.append("test-session", dict(role="user", content=f"Saved result: {ref}"))
         args: dict[str, object] = {"query": "real payload", "content_scope": "externalized"}
         if explicit_refs:
             args["externalized_refs"] = [ref]

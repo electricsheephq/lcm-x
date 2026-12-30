@@ -220,9 +220,9 @@ def test_inventory(tmp_path, route, monkeypatch):
     s.close()
     after = scan(tmp_path, words)
     print("closed", after)
-    allowed = {"mixed", "file", "meta"}
+    allowed = {"mixed", "meta"}
     if route == "store":
-        allowed.update(("summary", "note", "day", "week", "month"))
+        allowed.update(("summary", "note", "day", "week", "month", "file"))
     assert set().union(*(set(d) for d in after.values())) == allowed
 
 
@@ -367,3 +367,46 @@ def test_paired_append(tmp_path, monkeypatch):
     finally:
         for store in stores:
             store.close()
+
+
+def test_file_stores(tmp_path):
+    from tests.test_deleted_files import exercise_files
+
+    for seed in range(200):
+        exercise_files(tmp_path / str(seed), seed)
+
+
+@pytest.mark.parametrize("defect", ["open_loose", "skip_move", "ignore_prepared", "lose_shared", "keep_vectors"])
+def test_file_controls(tmp_path, monkeypatch, defect):
+    from hermes_lcm import maintenance
+    from tests import test_deleted_files as checks
+
+    e = checks.make_engine(tmp_path)
+    try:
+        if defect == "open_loose":
+            monkeypatch.setattr(maintenance, "stored_original", lambda *args: True)
+            with pytest.raises(AssertionError):
+                checks.test_expand_refuses_a_loose_file_even_with_its_original_session(e)
+        if defect == "skip_move":
+            monkeypatch.setattr(command.shutil, "move", lambda *args: None)
+            with pytest.raises(AssertionError):
+                checks.test_no_candidates_still_moves_old_files_and_rebuilds_indexes(e)
+        if defect == "ignore_prepared":
+            refs = command.file_references
+            monkeypatch.setattr(command, "file_references", lambda s: ((i, r) for i, r in refs(s) if i is not None))
+            with pytest.raises(AssertionError):
+                checks.exercise_files(tmp_path / "prepared", 1)
+        if defect == "lose_shared":
+            def skip(c, scope):
+                c.execute("CREATE TEMP TABLE clean_shared(id INTEGER PRIMARY KEY)")
+                return 0
+            monkeypatch.setattr(command, "_shared_summaries", skip)
+            with pytest.raises(AssertionError):
+                checks.test_deleted_vectors_are_gone_and_mixed_summaries_stay(e, False)
+        if defect == "keep_vectors":
+            monkeypatch.setattr(VectorStore, "purge_embedding_batch_on_connection", lambda *args: 0)
+            with pytest.raises(AssertionError):
+                checks.test_deleted_vectors_are_gone_and_mixed_summaries_stay(e, False)
+    finally:
+        e._dag.close()
+        e._store.close()

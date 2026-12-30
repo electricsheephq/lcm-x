@@ -36,6 +36,7 @@ def inventory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
                      escalation_level=1 if i == 3 else None, model="fixture")
     payload = dict(content="café payload " * 50, session_id="session", created_at=100,
                    content_chars=650, content_bytes=700, kind="tool_result")
+    store.append("archive", dict(role="user", content="Saved result: payload.txt"))
     monkeypatch.setattr(tools, "load_externalized_payload",
                         lambda ref, **kw: payload if ref == "payload.txt" else None)
     try:

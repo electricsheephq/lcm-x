@@ -927,6 +927,12 @@ def delete_message_rows(conn, predicate, args=()):
     if blank:
         blanked = conn.execute(f"UPDATE messages SET {blank} WHERE {predicate}", args).rowcount
     cur = conn.execute(f"DELETE FROM messages WHERE {predicate}", args)
+    if _records_has_table(conn, "lcm_chunk_meta"):
+        gone = "SELECT chunk_id,identity_hash FROM lcm_chunk_meta WHERE store_id NOT IN (SELECT store_id FROM messages)"
+        for table in ("lcm_chunk_vectors", "lcm_chunk_binary", "lcm_chunk_meta"):
+            if _records_has_table(conn, table):
+                conn.execute(f"DELETE FROM {table} WHERE (chunk_id,identity_hash) IN ({gone})")
+        conn.execute("UPDATE lcm_embedding_profile SET data_version=data_version+1")
     if blank and blanked != cur.rowcount:
         raise sqlite3.IntegrityError("incomplete session deletion")
     return cur
@@ -997,20 +1003,22 @@ def _resume_deleted_words(conn):
         logger.warning("LCM deletion committed. Word cleanup deferred (%s).", type(exc).__name__)
 
 
-def session_purges_committed(conn: sqlite3.Connection) -> None:
+def session_purges_committed(conn: sqlite3.Connection, *, doctor=False) -> None:
     """Both delete paths call this once the deletion is stored: only now does no other process see the rows any more.
     A purge with something left to do then has it as its ``after_commit``."""
     if TransactionOwner.owns_connection(conn):
         owner = next(item for item in TransactionOwner._active_owners.get() if item.owns(conn))
         owner.on_commit.append(lambda: session_purges_committed(conn))
         return
-    for purge in tuple(_SESSION_PURGES.values()):
+    for name, purge in tuple(_SESSION_PURGES.items()):
+        if doctor and name == "prepared_summaries":
+            continue
         getattr(purge, "after_commit", lambda _conn: None)(conn)
     _resume_deleted_words(conn)
 
 
 def run_session_purges(
-    conn: sqlite3.Connection, sessions_sql: str, args: tuple = (), *, preserve_summary_nodes: bool = False,
+    conn: sqlite3.Connection, sessions_sql: str, args: tuple = (), *, preserve_summary_nodes: bool = False, doctor=False
 ) -> None:
     if not preserve_summary_nodes and _records_has_table(conn, "lcm_rollups"):
         # Invalidating a rollup alone leaves its full text in the live row.
@@ -1019,6 +1027,9 @@ def run_session_purges(
                          f"(SELECT rollup_id FROM lcm_rollups WHERE scope IN ({sessions_sql}))", args)
         conn.execute(f"DELETE FROM lcm_rollups WHERE scope IN ({sessions_sql})", args)
     for name, purge in tuple(_SESSION_PURGES.items()):
+        # Doctor deletes coverage with each node and checks prepared pieces against the surviving rows.
+        if doctor and name in ("legacy_coverage_line", "prepared_summaries"):
+            continue
         if preserve_summary_nodes and name == "legacy_coverage_line":
             continue
         purge(conn, sessions_sql, args)

@@ -42,6 +42,8 @@ def _externalize(engine, session_id, content):
         config=engine._config,
         hermes_home=engine._hermes_home,
     )
+    engine._store.append(session_id, dict(role="tool", content=result["placeholder"],
+                                          tool_call_id=f"call-{session_id}"))
     return result["path"].name
 
 

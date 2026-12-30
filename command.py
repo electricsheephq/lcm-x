@@ -15,6 +15,7 @@ import logging
 import math
 import re
 import sqlite3
+import shutil
 import threading
 import time
 from typing import Any
@@ -27,6 +28,7 @@ from .config import (
 )
 from .command_auth import CommandInvocation, Decision, authorize
 from .store_owner import StoreOwnerRefused
+from .externalize import get_large_output_storage_dir, is_generated_payload_ref_name, load_externalized_payload
 from .doctor_dedupe import _doctor_dedupe_mark_text as _doctor_dedupe_mark_text
 from .doctor_dedupe import _doctor_dedupe_text as _doctor_dedupe_text
 from .command_doctor import (
@@ -39,7 +41,7 @@ from .command_status import (
     _embedding_maintenance_status_lines as _embedding_maintenance_status_lines,
 )
 from .db_bootstrap import (
-    _create_stem_fts,
+    _create_stem_fts, get_existing_table_names,
     check_external_content_fts_integrity,
     external_content_fts_needs_repair,
     inspect_lcm_schema_health as inspect_lcm_schema_health,
@@ -87,6 +89,7 @@ from .presets import (
     unsupported_runtime_fields_text,
 )
 from .maintenance import backup_database, externalized_payload_inventory, rotate_backup_database
+from .maintenance import file_references, stored_original
 from .level3_repair import repair_level3_fragments, scan_level3_fragments
 from . import rollup_builder
 from .rollup_periods import SET_ZONE_SOURCES, engine_calendar, host_zone, resolve_first_level, stored_day_move, stored_rollup_zone, SET_MOVE
@@ -1405,6 +1408,7 @@ def _doctor_clean_text(engine) -> str:
     candidates = scan["candidates"]
     lines = [
         "LCM doctor clean",
+        "Run clean apply only while the agent is quiet. Rebuilding search can pause writes for more than two seconds.",
         f"status: {'candidates-found' if candidates else 'ok'}",
         f"candidate_sessions: {len(candidates)}",
         f"ignored_pattern_matches: {scan['ignored_count']}",
@@ -1553,7 +1557,58 @@ def _doctor_retention_archive_text(engine) -> str:
     return "\n".join(lines)
 
 
-def _delete_clean_candidates_atomically(engine, session_ids: set[str]) -> dict[str, int]:
+def _shared_summaries(conn, scope):
+    # Propagate both sets of owners up the tree before deleting even the first leaf.
+    conn.execute("CREATE TEMP TABLE IF NOT EXISTS clean_shared(id INTEGER PRIMARY KEY)")
+    conn.execute("DELETE FROM clean_shared")
+    if "source_ids" in {r[1] for r in conn.execute("PRAGMA table_info(summary_nodes)")}:
+        conn.execute(f"""INSERT INTO clean_shared WITH RECURSIVE
+            edges(parent,kind,child) AS MATERIALIZED (
+                SELECT node_id,source_type,j.value FROM summary_nodes,json_each(source_ids) j),
+            owners(id,removed) AS (
+                SELECT node_id,session_id IN (SELECT session_id FROM {scope}) FROM summary_nodes
+                UNION SELECT parent,session_id IN (SELECT session_id FROM {scope})
+                    FROM edges JOIN messages ON store_id=child WHERE kind='messages'
+                UNION SELECT parent,removed FROM edges JOIN owners ON child=owners.id WHERE kind='nodes')
+            SELECT id FROM owners GROUP BY id HAVING min(removed)<>max(removed)""")
+    return conn.execute("SELECT count(*) FROM clean_shared").fetchone()[0]
+
+
+def _clean_files(engine, files, sessions):
+    home, store = getattr(engine, "_hermes_home", ""), engine._store
+    pairs = set(file_references(store)) if files else set()
+    refs = {ref for _, ref in pairs}
+    for path in files:
+        if sessions or path.name not in refs:
+            item = load_externalized_payload(path.name, config=engine._config, hermes_home=home)
+            if item and (path.name not in refs or item["session_id"] in sessions) and stored_original(store, item):
+                pairs.add((item["session_id"], path.name))
+    return {ref for _, ref in pairs}, {ref for owner, ref in pairs if owner in sessions}
+
+
+def _finish_clean(engine, directory, backup, names):
+    # Only a committed deletion can reach here. A restart retries the same folder and checks new references.
+    store, folder = engine._store, Path(str(backup) + ".files")
+    moved = failed = 0
+    with store.atomic(immediate=True):
+        files = [directory / n for n in names if Path(n).name == n and is_generated_payload_ref_name(n)
+                 and not (directory / n).is_symlink() and (directory / n).is_file()]
+        live, _ = _clean_files(engine, files, set())
+        for path in files:
+            if path.name not in live:
+                try:
+                    shutil.move(str(path), str(folder / path.name))
+                    moved += 1
+                except OSError:
+                    failed += 1
+        if not failed:
+            store.connection.execute("DELETE FROM metadata WHERE key='clean_files_pending'")
+    store.connection.execute("VACUUM")
+    session_purges_committed(store.connection, doctor=True)
+    return f"Moved {moved} files to {folder}. {failed} could not be moved and stayed in place."
+
+
+def _delete_clean_candidates_atomically(engine, session_ids: set[str], *, cleanup=None) -> dict[str, int]:
     """Delete cleanup candidates in one SQLite transaction.
 
     All LCM tables live in the same SQLite database, but the store, DAG, and
@@ -1570,7 +1625,7 @@ def _delete_clean_candidates_atomically(engine, session_ids: set[str]) -> dict[s
     protected_session_ids = {getattr(engine, "_session_id", "")}
     protected_session_ids = {str(s) for s in protected_session_ids if s}
     session_ids = {str(s) for s in session_ids if s and str(s) not in protected_session_ids}
-    if not session_ids:
+    if not session_ids and cleanup is None:
         return {
             "messages_deleted": 0,
             "nodes_deleted": 0,
@@ -1584,17 +1639,10 @@ def _delete_clean_candidates_atomically(engine, session_ids: set[str]) -> dict[s
     with session_deletion(store):
         SummaryDAG.stage_delete_session_scope(conn, session_ids)
         scope_table = SummaryDAG.DELETE_SESSION_SCOPE_TABLE
-        # Capture the store_ids about to be deleted so their raw-history chunks
-        # can be archived in this same transaction (chunks map to messages by
-        # store_id; a deleted message's chunks must drop from ranking).
-        deleted_store_ids = [
-            int(row[0])
-            for row in conn.execute(
-                f"SELECT store_id FROM messages WHERE EXISTS ("
-                f"SELECT 1 FROM {scope_table} AS scope "
-                "WHERE scope.session_id = messages.session_id)"
-            ).fetchall()
-        ]
+        shared = _shared_summaries(conn, scope_table)
+        if cleanup:
+            files = cleanup["files"]
+            before, targets = _clean_files(engine, files, session_ids)
         delete_ingest_ledger_rows(conn, (
             f"SELECT store_id FROM messages WHERE EXISTS ("
             f"SELECT 1 FROM {scope_table} AS scope "
@@ -1620,11 +1668,8 @@ def _delete_clean_candidates_atomically(engine, session_ids: set[str]) -> dict[s
             "WHERE scope.session_id = messages.session_id)"
         ))
         delete_session_lineage(conn, f"SELECT session_id FROM {scope_table}")
-        run_session_purges(conn, f"SELECT session_id FROM {scope_table}")
+        run_session_purges(conn, f"SELECT session_id FROM {scope_table}", doctor=bool(cleanup))
         msg_cur = delete_message_rows(conn, f"session_id IN (SELECT session_id FROM {scope_table})")
-        archive_chunks = getattr(engine, "_archive_chunks_for_messages", None)
-        if callable(archive_chunks) and deleted_store_ids:
-            archive_chunks(deleted_store_ids, connection=conn)
         nodes_deleted = 0
         purge = getattr(engine, "_purge_embeddings_for_nodes", None)
         while True:
@@ -1695,7 +1740,27 @@ def _delete_clean_candidates_atomically(engine, session_ids: set[str]) -> dict[s
             )
             lifecycle_deleted += cur.rowcount if cur.rowcount is not None else 0
         lifecycle_skipped = scoped_count - lifecycle_deleted
-    session_purges_committed(conn)
+        if cleanup:
+            from .leaf_prep import forget
+            from .vector_store import VectorStore
+            forget(store.db_path, conn)
+            if get_existing_table_names(conn, ["lcm_embedding_meta"]):
+                rows = conn.execute("SELECT DISTINCT embedded_id FROM lcm_embedding_meta "
+                                    "WHERE embedded_id NOT IN (SELECT node_id FROM summary_nodes)").fetchall()
+                for start in range(0, len(rows), 256):
+                    VectorStore.purge_embedding_batch_on_connection(conn, [r[0] for r in rows[start:start + 256]])
+            indexes = ("messages_fts", "messages_fts_stem", "nodes_fts", "messages_fts_tri")
+            for table in get_existing_table_names(conn, indexes):
+                conn.execute(f"INSERT INTO {table}({table}) VALUES('rebuild')")
+            if getattr(store, "_trigram_usable", False):
+                conn.execute("DELETE FROM tri_changes")
+            live, _ = _clean_files(engine, files, set())
+            names = {path.name for path in files}
+            cleanup.update(shared=shared, kept=len(names & live & targets), old=len(names - before), loose=names - live)
+            conn.execute("INSERT INTO metadata VALUES('clean_files_pending',?)",
+                         (json.dumps([cleanup["backup_path"].name, sorted(cleanup["loose"])]),))
+    if not cleanup:
+        session_purges_committed(conn)
 
     return {
         "messages_deleted": msg_cur.rowcount if msg_cur.rowcount is not None else 0,
@@ -1726,15 +1791,24 @@ def _doctor_clean_apply_text(engine) -> str:
 
     candidates = [item for item in scan["candidates"]
                   if not item["session_id"].startswith(SIDECAR_SESSION_PREFIX)]
-    if not candidates:
-        return "\n".join([
-            "LCM doctor clean apply",
-            "status: ok",
-            "candidate_sessions: 0",
-            "result: no safe cleanup candidates detected",
-            "note: nothing was deleted",
-        ])
-
+    store, conn, resumed = engine._store, engine._store.connection, ""
+    try:
+        size = conn.execute("SELECT page_count * page_size FROM pragma_page_count,pragma_page_size").fetchone()[0]
+        if shutil.disk_usage(store.db_path).free < 3 * size:
+            return "LCM doctor clean apply\nstatus: error\nNeed free space for three database copies. Nothing changed."
+        logging.getLogger(__name__).warning("Keep the agent quiet. Cleanup can pause writes for over two seconds.")
+        directory = get_large_output_storage_dir(engine._config, getattr(engine, "_hermes_home", ""), create=False)
+        pending = conn.execute("SELECT value FROM metadata WHERE key='clean_files_pending'").fetchone()
+        if pending:
+            name, names = json.loads(pending[0])
+            with store._write_lock:
+                resumed = _finish_clean(engine, directory, engine.backup_dir() / Path(name).name, names)
+            if conn.execute("SELECT 1 FROM metadata WHERE key='clean_files_pending'").fetchone():
+                return "LCM doctor clean apply\nstatus: error\n" + resumed
+        files = [p for p in directory.glob("*.json") if is_generated_payload_ref_name(p.name)
+                 and not p.is_symlink() and p.is_file()]
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        return f"LCM doctor clean apply\nstatus: error\n{exc}"
     backup = backup_database(engine)
     if not backup["ok"]:
         return "\n".join([
@@ -1747,8 +1821,10 @@ def _doctor_clean_apply_text(engine) -> str:
 
     session_ids = {item["session_id"] for item in candidates}
     try:
-        deleted = _delete_clean_candidates_atomically(engine, session_ids)
-    except (sqlite3.Error, RecordsFormatError) as exc:
+        Path(str(backup["backup_path"]) + ".files").mkdir(mode=0o700)
+        backup["files"] = files
+        deleted = _delete_clean_candidates_atomically(engine, session_ids, cleanup=backup)
+    except (sqlite3.Error, RecordsFormatError, OSError, ValueError) as exc:
         return "\n".join([
             "LCM doctor clean apply",
             "status: error",
@@ -1759,6 +1835,11 @@ def _doctor_clean_apply_text(engine) -> str:
             "note: cleanup apply rolled back; restore from the backup if you need to inspect pre-apply state",
         ])
 
+    try:
+        with store._write_lock:
+            result = _finish_clean(engine, directory, backup["backup_path"], backup["loose"])
+    except (sqlite3.Error, OSError) as exc:
+        return f"Cleanup committed. Run clean apply again to finish. Backup: {backup['backup_path']}. {exc}"
     return "\n".join([
         "LCM doctor clean apply",
         "status: ok",
@@ -1770,8 +1851,10 @@ def _doctor_clean_apply_text(engine) -> str:
         f"nodes_deleted: {deleted['nodes_deleted']}",
         f"lifecycle_rows_deleted: {deleted['lifecycle_deleted']}",
         f"lifecycle_rows_skipped: {deleted['lifecycle_skipped']}",
-        "note: the backup at backup_path still contains the deleted chats",
-        "note: saved outputs, shared summaries and busy journals can still contain chat text",
+        f"Deleted {deleted['messages_deleted']} messages and {deleted['nodes_deleted']} summaries and their vectors.",
+        f"{resumed} {result} Found {backup['old']} already unreferenced files.",
+        f"Kept {backup['kept']} shared files and {backup['shared']} shared summaries. Hermes keeps its own history.",
+        "The backup still contains chat data. Remove it, its .files folder and any .records copy to discard it.",
     ])
 
 

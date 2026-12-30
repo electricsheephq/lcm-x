@@ -1574,7 +1574,9 @@ def test_t12_externalized_payload_stays_session_scoped_by_default(fx):
     payload = json.loads(lcm_tools.lcm_expand({"externalized_ref": fx.ref}, engine=mock_engine))
     assert "error" in payload  # a truthy mock attribute does not widen the reach
     engine.current_session_id = "s2"
-    assert json.loads(lcm_tools.lcm_expand({"externalized_ref": fx.ref}, engine=engine))["session_id"] == "s2"
+    with closing(MessageStore(fx.db, ingest_protection_config=fx.config, hermes_home=str(fx.home))) as store:
+        engine._store = store
+        assert json.loads(lcm_tools.lcm_expand({"externalized_ref": fx.ref}, engine=engine))["session_id"] == "s2"
 
 
 def test_t12_only_construction_site_is_the_engine_bound_class(fx, monkeypatch):

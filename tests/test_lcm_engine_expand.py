@@ -1119,6 +1119,7 @@ class TestEngineTools:
             {"role": "tool", "tool_call_id": "call_big", "content": content}
         ])
         ref = next((tmp_path / "hermes" / "lcm-large-outputs").glob("*.json")).name
+        engine._store.append("test-session", dict(role="user", content=f"Saved result: {ref}"))
 
         result = json.loads(engine.handle_tool_call("lcm_expand", {"externalized_ref": ref}))
 
@@ -1144,6 +1145,7 @@ class TestEngineTools:
             {"role": "tool", "tool_call_id": "call_big", "content": content}
         ])
         ref = next((tmp_path / "hermes" / "lcm-large-outputs").glob("*.json")).name
+        engine._store.append("test-session", dict(role="user", content=f"Saved result: {ref}"))
 
         result = json.loads(engine.handle_tool_call("lcm_expand", {"externalized_ref": ref, "max_tokens": 10}))
 
@@ -1167,6 +1169,7 @@ class TestEngineTools:
             {"role": "tool", "tool_call_id": "call_big", "content": content}
         ])
         ref = next((tmp_path / "hermes" / "lcm-large-outputs").glob("*.json")).name
+        engine._store.append("test-session", dict(role="user", content=f"Saved result: {ref}"))
 
         first = json.loads(engine.handle_tool_call("lcm_expand", {"externalized_ref": ref, "max_tokens": 10}))
         assert first["has_more"] is True
@@ -1206,6 +1209,7 @@ class TestEngineTools:
             {"role": "tool", "tool_call_id": "call_tiny", "content": content}
         ])
         ref = next((tmp_path / "hermes" / "lcm-large-outputs").glob("*.json")).name
+        engine._store.append("test-session", dict(role="user", content=f"Saved result: {ref}"))
 
         first = json.loads(engine.handle_tool_call("lcm_expand", {"externalized_ref": ref, "max_tokens": 1}))
 

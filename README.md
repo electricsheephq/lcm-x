@@ -735,8 +735,9 @@ All commands, once unlocked:
 - `/lcm` or `/lcm status` - current runtime/session status
 - `/lcm doctor` - read-only health checks
 - `/lcm doctor clean` - read-only scan for obvious junk/noise session candidates
-- `/lcm doctor clean apply` - backup-first cleanup for safe pattern-matched
-  candidates; requires `LCM_DOCTOR_CLEAN_APPLY_ENABLED=true`
+- `/lcm doctor clean apply` removes eligible chats and cleans up earlier deletions.
+  Run while idle with `LCM_DOCTOR_CLEAN_APPLY_ENABLED=true`. The backup and its `.files` folder
+  retain chat data ([what stays, and where](docs/operator-guide.md#slash-commands)).
 - `/lcm doctor dedupe` - read-only report of exact-copy markers
 - `/lcm doctor dedupe mark` - resumable backfill of stored content hashes and copy
   markers; deletes nothing
