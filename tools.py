@@ -294,6 +294,7 @@ def _get_externalized_payload(
     ref: str,
     *,
     allowed_session_ids: set[str] | None = None,
+    report_damage: bool = False,
     require_profile_containment: bool = False,
 ) -> dict[str, Any] | None:
     # The reader reads any session's payload only when the caller gives no session filter (an explicit
@@ -312,6 +313,10 @@ def _get_externalized_payload(
             return None
     payload = load_externalized_payload(ref, config=engine._config, hermes_home=engine._hermes_home)
     if payload is None:
+        if report_damage and ref and Path(ref).name == ref:
+            folder = get_large_output_storage_dir(engine._config, hermes_home=engine._hermes_home, create=False)
+            if (folder / ref).exists():
+                return {"error": "The saved file is damaged or unreadable."}
         return None
     payload.pop("structured", None)
     payload_session_id = payload.get("session_id") or ""
@@ -7328,6 +7333,7 @@ def lcm_doctor(args: Dict[str, Any], **kwargs) -> str:
             + len(payload_risks["heartbeat_noise_rows"])
         )
         missing_externalized_refs = int(externalized_integrity.get("externalized_payload_refs_missing", 0) or 0)
+        suspicious_count += externalized_stats.get("externalized_payload_damaged", 0)
         checks.append({
             "check": "payload_storage",
             "status": "warn" if suspicious_count or missing_externalized_refs else "pass",
