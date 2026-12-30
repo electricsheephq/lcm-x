@@ -3676,7 +3676,8 @@ class LCMEngine(
             and self._sweep_budget_hold_active())
 
     def _sweep_budget_hold_applies(self, tokens: Optional[int], *, managed_scope: bool = False) -> bool:
-        """#608: at the survival ceiling a held sweep can fit the request. #651 lets a sweep run there."""
+        """#608: the hold never applies at or over the survival ceiling, whose fit only compress() runs.
+        #651: the no-progress hold applies the same way."""
         # A true flag belongs only to this synchronous invocation's completed bypass check.
         if not managed_scope and self._bypasses_lcm_context_management():
             return False
@@ -3688,10 +3689,6 @@ class LCMEngine(
         if ceiling is None or tokens is None:
             return True
         if tokens >= ceiling:
-            # #3448: Hermes gives a turn three attempts. A repeat fit cannot make a summary
-            # during the sweep hold, so save the attempt until the request outgrows the window.
-            if self._passes_over_threshold and tokens <= self.context_length and self._sweep_budget_hold_active():
-                return True
             logger.debug("LCM sweep budget hold not applied: %d tokens >= survival ceiling %d", tokens, ceiling)
             return False
         return True

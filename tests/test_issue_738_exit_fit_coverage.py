@@ -214,8 +214,6 @@ def test_t3_sweep_on_output_is_byte_identical_to_rc1(tmp_path, monkeypatch, summ
         else:
             view = _turns(40)
             engine.ingest(view)
-            # Keep the original cut and threshold pinned where the 800 host tokens put it over the window.
-            engine.context_length = engine._survival_measure(view)
             engine._start_sweep_budget_hold()  # rc4: this unchanged fit-only pin belongs to #608 only
             outputs.append(engine.compress(view, current_tokens=engine._survival_measure(view) + 800))
         assert _digest(engine, outputs) == _SWEEP_ON_RC1[cell]
