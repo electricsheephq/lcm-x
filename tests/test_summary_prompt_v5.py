@@ -125,7 +125,7 @@ def _capture_leaf(tmp_path, monkeypatch, *, prepared, stamps, sender, failure=""
 
     monkeypatch.setattr(escalation, "_invoke_summary_llm", provider)
     instance = _engine(tmp_path, summary_prompt_version=5, summary_input_stamps=stamps,
-                       background_leaf_prep_enabled=prepared, leaf_chunk_tokens=2200, dynamic_leaf_chunk_enabled=False,
+                       background_leaf_prep_enabled=prepared, leaf_chunk_tokens=2200,
                        **({"summary_sender_platforms": "*"} if failure else {}))
     try:
         view = _crossing_view(instance)
@@ -215,7 +215,7 @@ def test_prepared_promotion_revalidates_origin(tmp_path, monkeypatch, initial_se
     case = tmp_path / f"initial-{initial_sender}-late-{late_sender}"
     case.mkdir()
     instance = _engine(case, summary_prompt_version=5, summary_input_stamps=True,
-                       leaf_chunk_tokens=3300, dynamic_leaf_chunk_enabled=False, embeddings_enabled=False)
+                       leaf_chunk_tokens=3300, embeddings_enabled=False)
     try:
         view = _crossing_view(instance)
         view[3]["content"] = "Latest user request. " + view[3]["content"]
@@ -273,7 +273,7 @@ def test_host_merge_append_uses_all_source_ids_and_senders(tmp_path, monkeypatch
     case.mkdir()
     instance = _engine(case, summary_prompt_version=5, summary_input_stamps=True,
                        background_leaf_prep_enabled=prepared, leaf_chunk_tokens=3300,
-                       dynamic_leaf_chunk_enabled=False, embeddings_enabled=False)
+                       embeddings_enabled=False)
     chain_input = sender_state in {"chain", "late-chain"}
     late_sender = sender_state in {"late", "late-chain"}
     try:
@@ -340,7 +340,7 @@ def test_prepared_promotion_revalidates_stamp_times(tmp_path, monkeypatch, caplo
     provider = Mock(return_value="Prepared turns.")
     monkeypatch.setattr(escalation, "_invoke_summary_llm", provider)
     instance = _engine(tmp_path, summary_prompt_version=4 if stamps_on else 1, summary_input_stamps=stamps_on,
-                       leaf_chunk_tokens=3300, dynamic_leaf_chunk_enabled=False, embeddings_enabled=False)
+                       leaf_chunk_tokens=3300, embeddings_enabled=False)
     try:
         view = _crossing_view(instance)
         instance.ingest(view)

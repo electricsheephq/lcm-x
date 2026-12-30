@@ -887,12 +887,12 @@
       "reason": "R3a: event-span columns written at publication (#3333)"
     },
     "deferred-critical-small-backlog": {
-      "outcome_sha": "a4f4573660cdd7701dc659757b59e4ebc49f1f14831f869b82471b776af4e774",
-      "reason": "#3072. The observed 190,000 exceeds the effective 100,000 cap even though the list counts 5,147. B2 raises recovery cap 1 → 50,000, so committed assembly writes replay metadata before debt clears."
+      "outcome_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "reason": "#1246 removes this opt-in dynamic-leaf or deferred-maintenance scenario."
     },
     "deferred-maintenance": {
-      "outcome_sha": "a1707609cf02871cfaef0afb00698151007077615adf5703a0fd8a684236221f",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "reason": "#1246 removes this opt-in dynamic-leaf or deferred-maintenance scenario."
     },
     "dependent-nonreply-barrier": {
       "outcome_sha": "a8a3290d35b009d5cb4f109c49bff03f7f4739840b32dcfd160de6a3799d4682",
@@ -903,28 +903,28 @@
       "reason": "R3a: event-span columns written at publication (#3333)"
     },
     "dynamic-forced-overflow": {
-      "outcome_sha": "88574cb23b5c93ca7c4d7db85f996e26cb858362264238bbd452f7af58991e69",
-      "reason": "#3072. B2 raises recovery cap 1 → 1,000, allowing the committed view and its replay metadata to precede the leaf-finish log."
+      "outcome_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "reason": "#1246 removes this opt-in dynamic-leaf or deferred-maintenance scenario."
     },
     "dynamic-fresh-tail-yield": {
-      "outcome_sha": "51fb168979a37bc564500038a8d65d6a02bf482bc71dc0fd5fe07b151548fdfc",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "reason": "#1246 removes this opt-in dynamic-leaf or deferred-maintenance scenario."
     },
     "dynamic-leaf-passes": {
-      "outcome_sha": "b60ef2ade9c621881e6b061cd347b27a14c8a8346dc4b242a4bb8033b87f531b",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "reason": "#1246 removes this opt-in dynamic-leaf or deferred-maintenance scenario."
     },
     "dynamic-raw-drained": {
-      "outcome_sha": "93dae49821c93eff7cf972e37ff7d45395da4f3769e74de8d55367fea40e29aa",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "reason": "#1246 removes this opt-in dynamic-leaf or deferred-maintenance scenario."
     },
     "dynamic-small-backlog-yields": {
-      "outcome_sha": "96d6fca59733a1fdc1e07d084f1c24b360b4d3da13f5da605c05dc84804bed36",
-      "reason": "R3a: event-span columns written at publication (#3333); #3586: generated rows carry display_metadata.model_only, as on Hermes >=1.0.3"
+      "outcome_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "reason": "#1246 removes this opt-in dynamic-leaf or deferred-maintenance scenario."
     },
     "dynamic-threshold-reached": {
-      "outcome_sha": "4a8d35bd9eef593387eba2471aac071344409f7ea1cfdef77ae671f7160592ab",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "reason": "#1246 removes this opt-in dynamic-leaf or deferred-maintenance scenario."
     },
     "escalation-level-three": {
       "outcome_sha": "5c6e9da2dd111db400276822a07c789c6a3b30cc2348578210cf646d18c6e5a3",
@@ -1083,12 +1083,12 @@
       "reason": "R3a: event-span columns written at publication (#3333)"
     },
     "publish-advance-deferred-short": {
-      "outcome_sha": "06dd3e176762c6f2066a9a3bbfd1f87586a9fa54a81e49ab416183a926136a31",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "reason": "#1246 removes this opt-in dynamic-leaf or deferred-maintenance scenario."
     },
     "publish-advance-dynamic-empty": {
-      "outcome_sha": "12c96cc6768ca9e6cbb667acfba3d486855bf55f220960d98356f555536d6d16",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "reason": "#1246 removes this opt-in dynamic-leaf or deferred-maintenance scenario."
     },
     "publish-advance-hidden-drain": {
       "outcome_sha": "4e1354aa0ba5e5508fa97d01c550ec11d35729f5da5f8c8cb18e9069e190b156",
@@ -1147,12 +1147,12 @@
       "reason": "R3a: event-span columns written at publication (#3333)"
     },
     "selection-deferred-critical-False": {
-      "outcome_sha": "4e5a77643bd2a9327b32581670b8420e5d77f567f7c3c0ccdb8b0d9401a2c7bd",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "reason": "#1246 removes this opt-in dynamic-leaf or deferred-maintenance scenario."
     },
     "selection-deferred-critical-True": {
-      "outcome_sha": "4e5a77643bd2a9327b32581670b8420e5d77f567f7c3c0ccdb8b0d9401a2c7bd",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "reason": "#1246 removes this opt-in dynamic-leaf or deferred-maintenance scenario."
     },
     "selection-prepared-hidden": {
       "outcome_sha": "906608cd66e52bcfa940b772dd48a4793e59dce4d243dfcdbc703837466b0fe2",
@@ -1257,6 +1257,14 @@
     "stop-overflow-no-leaf-trim": {
       "outcome_sha": "2020f31ff1e0f1987180eba47542f8b91f0b8512743ce1fb5b0f09bb28f38a4a",
       "reason": "#3072: a forced cap below the whole view still takes the no-leaf trim and retains the latest user turn."
+    },
+    "dynamic-below-minimum": {
+      "outcome_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "reason": "#1246 removes this opt-in dynamic-leaf or deferred-maintenance scenario."
+    },
+    "dynamic-below-minimum-no-fit": {
+      "outcome_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "reason": "#1246 removes this opt-in dynamic-leaf or deferred-maintenance scenario."
     }
   },
   "reconcile": {

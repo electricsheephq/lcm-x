@@ -32,8 +32,7 @@ def test_session_end_todo_replay(tmp_path, monkeypatch, stamped, nonzero, last, 
     if last:
         view[-2:] = [view[-1], todo]
     new = {"role": "assistant", "content": "A2", "timestamp": 105.0}
-    with engine_context(tmp_path, window=200_000, embeddings_enabled=False,
-                        deferred_maintenance_enabled=False) as engine:
+    with engine_context(tmp_path, window=200_000, embeddings_enabled=False) as engine:
         if nonzero:
             engine.ingest(deepcopy(view[:2]))
         assert engine._ingest_cursor == (2 if nonzero else 0)
@@ -70,8 +69,7 @@ def test_new_todo_snapshot_is_not_linked(tmp_path, monkeypatch, ledger, change):
         fresh["timestamp"] = 106.0
     view = [{"role": "user", "content": "U1", "timestamp": 101.0},
             {"role": "assistant", "content": "A1", "timestamp": 102.0}, todo]
-    with engine_context(tmp_path, window=200_000, embeddings_enabled=False,
-                        deferred_maintenance_enabled=False) as engine:
+    with engine_context(tmp_path, window=200_000, embeddings_enabled=False) as engine:
         engine.on_session_end("S", deepcopy(view))
         before = stored_rows(engine)
         engine.on_session_start("S", context_length=200_000, platform="cli")
@@ -89,8 +87,7 @@ def test_each_earlier_todo_occurrence_supplies_one_link(tmp_path):
     """Three byte-equal todo copies at one stamp: R2 -> R1 already, so R3 links to R2, never a second link to R1."""
     todo = {"role": "user", "content": _PRESERVED_TODO_CONTEXT_PREFIX + "\n- [ ] 1. task (pending)",
             "timestamp": 103.0}
-    with engine_context(tmp_path, window=200_000, embeddings_enabled=False,
-                        deferred_maintenance_enabled=False) as engine:
+    with engine_context(tmp_path, window=200_000, embeddings_enabled=False) as engine:
         store = engine._store
         conversation = engine._conversation_id or ""
         r1, r2, r3 = (store.append("S", deepcopy(todo), conversation_id=conversation) for _ in range(3))

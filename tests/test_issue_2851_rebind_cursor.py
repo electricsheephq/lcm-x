@@ -87,7 +87,7 @@ def _exercise(tmp_path, monkeypatch, where, first, *, anchor="default", grow=Fal
     if where == "stub-first-gap":
         config.update(
             leaf_chunk_tokens=1_000, fresh_tail_pressure_yield_enabled=False,
-            deferred_maintenance_enabled=True, large_output_externalization_enabled=True,
+            large_output_externalization_enabled=True,
             large_output_externalization_threshold_chars=1_000_000,
             large_output_active_replay_stubbing_enabled=True,
         )

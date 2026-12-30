@@ -8,6 +8,8 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
+import pytest
+
 from hermes_lcm import command, tools as lcm_tools
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
@@ -332,4 +334,20 @@ def test_ordinary_error_keeps_warning(tmp_path, monkeypatch):
     instance.compress([{"role": "user", "content": "hi"}], current_tokens=2)
     assert instance._last_compression_status == "error"
     assert instance._last_overflow_recovery_failed
+    assert instance._last_overflow_recovery_failed_at == when
+
+
+@pytest.mark.parametrize("status, clears", [("compacted", True), ("noop", False)])
+def test_compress_on_request_clears_the_warning_only_when_it_wrote_a_summary(tmp_path, monkeypatch, status, clears):
+    instance = _build_guardrail_engine(tmp_path, monkeypatch)
+    instance._set_overflow_recovery_failed(True)
+    when = instance._last_overflow_recovery_failed_at
+
+    def finish(messages, **kwargs):
+        instance._last_compression_status = status
+        return messages
+
+    monkeypatch.setattr(instance, "_compress_impl", finish)
+    instance.compress([{"role": "user", "content": "hi"}], current_tokens=2, bypass_cooldown=True)
+    assert instance._last_overflow_recovery_failed is not clears
     assert instance._last_overflow_recovery_failed_at == when

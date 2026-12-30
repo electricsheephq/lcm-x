@@ -360,7 +360,6 @@ def test_leaf_target_invalidation_and_bound_store_identity(tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize("setting", ["l2_budget_ratio", "summary_prompt_version", "model", "provider", "api_mode",
-                                     "stub_first_exit_target_ratio",
                                      "embeddings_enabled"])
 def test_effective_settings_and_route_only_invalidate(tmp_path, setting):
     view, before = arm(tmp_path)
@@ -681,3 +680,26 @@ def test_r1_committed_condensation_clears_scoped_record(tmp_path):
         assert engine._store.read_metadata_json(KEY) is None
     finally:
         engine.shutdown()
+
+def config_part_of_the_fingerprint(tmp_path, monkeypatch):
+    view, _ = arm(tmp_path)
+    engine, seen, dumps = rebuild(tmp_path), [], json.dumps
+    try:
+        engine._ingest_messages(view)
+        engine.should_compress(10_000)
+        monkeypatch.setattr(json, "dumps", lambda value, **options: seen.append(value) or dumps(value, **options))
+        assert engine._no_progress_fingerprint(managed_scope=True)
+        return dumps(seen[-1][-1])
+    finally:
+        monkeypatch.undo()
+        engine.shutdown()
+
+
+def test_a_hold_of_the_version_before_the_removed_settings_is_still_known(tmp_path, monkeypatch):
+    """The settings' part of the fingerprint as the last version before v0.36.0's removals wrote it."""
+    assert config_part_of_the_fingerprint(tmp_path, monkeypatch) == json.dumps([
+        1, 24000, False, 3, 1, 0.2, 2000, 2000, 0.5, 1, 0.0, False, 500, True, False, 400, 3, 4, False, 2,
+        False, 0, 512, True, 0.15, 0, 0, False, 4, 0.0, 60.0, 0.0, '', [], '', 120000, [], False, ['api_key',
+        'bearer_token', 'password_assignment', 'private_key'], True, 12000, True, 10000, 2000,
+        ['depth_target_ratio', 0.6],
+    ])

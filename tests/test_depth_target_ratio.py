@@ -71,7 +71,6 @@ def _sweep_engine(make_engine, view, **overrides):
     prefix_ratio = overrides.pop("summary_prefix_target_ratio", 0.0)
     settings = {
         "leaf_chunk_tokens": _leaf_tokens(view),
-        "dynamic_leaf_chunk_enabled": False,
         "fresh_tail_pressure_yield_enabled": False,
         "large_output_externalization_enabled": False,
         "large_output_active_replay_stubbing_enabled": False,

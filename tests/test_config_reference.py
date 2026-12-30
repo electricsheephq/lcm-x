@@ -51,21 +51,6 @@ def test_reference_diagnostic_choices():
     }
 
 
-@pytest.mark.parametrize("key,removal", (
-    ("LCM_DEFERRED_MAINTENANCE_ENABLED", "v0.36.0"),
-))
-def test_reference_deprecation_warning_bytes(monkeypatch, key, removal):
-    for name in tuple(config.os.environ):
-        if name.startswith("LCM_"):
-            monkeypatch.delenv(name)
-    monkeypatch.setattr(config, "_load_hermes_config_yaml", lambda: {})
-    monkeypatch.setenv(key, "true")
-    assert config.LCMConfig.from_env().config_source_warnings == [
-        f"deprecated: {key} is set; this experiment is removed in {removal} (#1246). "
-        "Until then it behaves as before."
-    ]
-
-
 @pytest.fixture
 def reference():
     from scripts import gen_config_reference

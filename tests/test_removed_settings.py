@@ -36,6 +36,17 @@ ONCE = {
     "recall_snippet_window_hits": "3",
     "rollup_builds_per_turn": "3",
     "rollup_lookback_days": "1",
+    "dynamic_leaf_chunk_enabled": "true",
+    "deferred_maintenance_enabled": "true",
+    "deferred_maintenance_max_passes": "2",
+    "critical_budget_pressure_ratio": "0.9",
+    "stub_first_exit_target_ratio": "0.5",
+    "turn_start_defer_ceiling": "0.8",
+    "recall_grep_stemmed": "true",
+    "native_recovery": "true",
+    "cache_friendly_condensation_enabled": "true",
+    "cache_friendly_min_debt_groups": "3",
+    "large_output_transcript_gc_enabled": "true",
     "extraction_enabled": "true",
     "extraction_model": "test-model",
     "extraction_output_path": "test-notes",
@@ -48,8 +59,12 @@ ONCE = {
 }
 
 
+EARLIER = {"native_recovery": "v0.25.0", "cache_friendly_condensation_enabled": "v0.30.0",
+           "cache_friendly_min_debt_groups": "v0.30.0", "large_output_transcript_gc_enabled": "v0.30.0"}
+
+
 def line(name):
-    return f"LCM_{name.upper()} was removed in v0.36.0 and has no effect"
+    return f"LCM_{name.upper()} was removed in {EARLIER.get(name, 'v0.36.0')} and has no effect"
 
 
 def said(caplog):
@@ -80,6 +95,14 @@ def test_a_removed_setting_is_read_and_named(monkeypatch, caplog, name):
     monkeypatch.setenv(f"LCM_{name.upper()}", ONCE[name])
     warn_removed_settings(LCMConfig.from_env())
     assert said(caplog) == [line(name)]
+
+
+@pytest.mark.parametrize("name", sorted(ONCE))
+def test_a_removed_setting_at_its_shipped_value_is_quiet(monkeypatch, caplog, name):
+    default = getattr(LCMConfig(), name)
+    monkeypatch.setenv(f"LCM_{name.upper()}", str(default))
+    warn_removed_settings(LCMConfig.from_env())
+    assert said(caplog) == []
 
 
 @pytest.mark.parametrize("name", sorted(ONCE))
@@ -120,7 +143,15 @@ def test_the_engine_says_it_once_and_every_answer_stays_the_same(monkeypatch, tm
                 engine._store.append(session, {"role": role, "content": text}, conversation_id=session)
             raw = [engine.handle_tool_call("lcm_recall", {"query": "kiln glaze", "detail": detail, "limit": 2})
                    for detail in ("snippets", "answer_ready")]
-            assert all(json.loads(answer)["hits"] for answer in raw)
+            raw.extend(engine.handle_tool_call("lcm_grep", {"query": query, "session_scope": "all"})
+                       for query in ("glaze", "glazes", "glaze OR kiln", '"blue glaze"', "missing"))
+            status = json.loads(engine.handle_tool_call("lcm_status", {}))
+            assert status["config"].keys().isdisjoint({
+                "dynamic_leaf_chunk_enabled", "deferred_maintenance_enabled", "deferred_maintenance_max_passes",
+                "critical_budget_pressure_ratio", "stub_first_exit_target_ratio", "turn_start_defer_ceiling",
+                "cache_friendly_condensation_enabled", "cache_friendly_min_debt_groups",
+            })
+            assert all(json.loads(answer)["hits"] for answer in raw[:2])
             return raw, engine.get_tool_schemas()
 
     for name, value in ONCE.items():
