@@ -22,7 +22,7 @@ import types
 import unicodedata
 import uuid
 import weakref
-from contextlib import closing, contextmanager, suppress
+from contextlib import closing, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
@@ -161,6 +161,10 @@ class ExternalContentFtsSpec:
         indexed_column: str,
         trigger_sqls: Sequence[str],
         tokenize: str = "",
+        state_key: str = "fts_stem",
+        partial: bool = False,
+        write_lock=None,
+        setup_sql: str = "",
     ) -> None:
         self.table_name = table_name
         self.content_table = content_table
@@ -168,6 +172,11 @@ class ExternalContentFtsSpec:
         self.indexed_column = indexed_column
         self.trigger_sqls = tuple(trigger_sqls)
         self.tokenize = tokenize
+        # The optional indexes built in the background (stem, trigram): the prefix of their metadata keys, whether
+        # ``content_table`` holds only some of the messages, and what must exist before the index.
+        self.state_key = state_key
+        self.partial, self.write_lock = partial, write_lock
+        self.setup_sql = setup_sql
 
 
 def _is_sqlite_lock_error(exc: BaseException) -> bool:
@@ -1053,8 +1062,8 @@ def classify_version_mismatch(conn: sqlite3.Connection) -> str:
     # The feature table's *internal* shape is intentionally NOT checked here — an
     # early-variant feature table is still an interim stamp, repaired on apply.
     allowed = set(_V5_CORE_TABLE_COLUMNS) | set(_V5_CORE_PRESENCE_ONLY)
-    allowed.add("messages_fts_stem")
-    for fts in (*_V5_CORE_PRESENCE_ONLY, "messages_fts_stem"):
+    allowed.update(("messages_fts_stem", "messages_fts_tri"))
+    for fts in (*_V5_CORE_PRESENCE_ONLY, "messages_fts_stem", "messages_fts_tri"):
         allowed.update(get_fts_shadow_table_names(fts))
     for table in tables:
         if table in allowed:
@@ -3116,7 +3125,7 @@ def _dispatch_background_integrity_scan(
         return True
 
 
-def join_background_integrity_scans(timeout: float | None = None) -> None:
+def join_background_integrity_scans(timeout: float | None = None, *, include_backfills: bool = True) -> None:
     """Block until in-flight background integrity scans finish.
 
     Test/diagnostic helper so callers can deterministically observe the marker or
@@ -3125,7 +3134,8 @@ def join_background_integrity_scans(timeout: float | None = None) -> None:
         threads = list(_integrity_scan_threads.values())
     for thread in threads:
         thread.join(timeout)
-    join_background_stem_backfills(timeout)
+    if include_backfills:
+        join_background_stem_backfills(timeout)
 
 
 def _fts_needs_rebuild(
@@ -3295,10 +3305,14 @@ def _fts_tokenize_clause(spec: ExternalContentFtsSpec) -> str:
 
 
 def _create_stem_fts(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> None:
+    if spec.setup_sql:
+        conn.execute(spec.setup_sql)
     conn.execute(
         f"CREATE VIRTUAL TABLE IF NOT EXISTS {spec.table_name} USING fts5("
-        f"content, content='messages', content_rowid='store_id'{_fts_tokenize_clause(spec)})"
+        f"content, content='{spec.content_table}', content_rowid='store_id'{_fts_tokenize_clause(spec)})"
     )
+    if spec.partial:
+        conn.execute("INSERT INTO messages_fts_tri(messages_fts_tri, rank) VALUES('secure-delete', 1)")
     for sql in spec.trigger_sqls:
         conn.execute(sql)
 
@@ -3310,14 +3324,14 @@ def _stem_metadata(conn: sqlite3.Connection, key: str, value: str | None = None)
     return str(row[0]) if row else ""
 
 
-def _mark_stem_ready(conn: sqlite3.Connection) -> None:
-    _stem_metadata(conn, "fts_stem_state", "ready")
+def _mark_stem_ready(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> None:
+    _stem_metadata(conn, f"{spec.state_key}_state", "ready")
     if not get_existing_table_names(conn, ["lcm_migration_state"]):
-        logger.warning("Stem index ready; migration history table missing, skipping marker")
+        logger.warning("%s ready; migration history table missing, skipping marker", spec.table_name)
         return
     conn.execute(
         "INSERT OR IGNORE INTO lcm_migration_state(step_name, completed_at) "
-        "VALUES('fts_stem_v1', strftime('%s','now'))"
+        "VALUES(?, strftime('%s','now'))", (f"{spec.state_key}_v1",),
     )
 
 
@@ -3360,7 +3374,7 @@ def ensure_message_stem_fts(conn: sqlite3.Connection, spec: ExternalContentFtsSp
                 _stem_metadata(conn, "fts_stem_state", "backfilling")
             elif (state != "ready" and _stem_metadata(conn, "fts_stem_reset") != "1"
                   and not conn.execute("SELECT 1 FROM messages LIMIT 1").fetchone()):
-                _mark_stem_ready(conn)
+                _mark_stem_ready(conn, spec)
             elif not state:
                 _stem_metadata(conn, "fts_stem_state", "backfilling")
     except sqlite3.OperationalError as exc:
@@ -3376,7 +3390,105 @@ def ensure_message_stem_fts(conn: sqlite3.Connection, spec: ExternalContentFtsSp
     return True
 
 
+_failed_trigrams: set[str] = set()
+
+
+def trigram_supported() -> bool:
+    return sqlite3.sqlite_version_info >= (3, 42)
+
+
+def drop_trigrams(conn: sqlite3.Connection) -> None:
+    """Discard only derived data. Filtered copies must not carry even the deleted postings."""
+    if (get_existing_table_names(conn, ["messages_fts_tri_data"])
+            and not conn.execute("SELECT 1 FROM messages_fts_tri_data WHERE id=1").fetchone()):
+        # FTS5 needs the structure record even to DROP a damaged table.
+        conn.execute("CREATE VIRTUAL TABLE temp.tri_blank USING fts5(content, tokenize='trigram')")
+        conn.execute("INSERT OR REPLACE INTO messages_fts_tri_data SELECT * FROM temp.tri_blank_data")
+        conn.execute("DROP TABLE temp.tri_blank")
+    _drop_fts_table(conn, "messages_fts_tri")
+    conn.execute("DROP VIEW IF EXISTS messages_tri_text")
+    conn.execute("DELETE FROM metadata WHERE key GLOB 'fts_tri_*'")
+    if get_existing_table_names(conn, ["lcm_migration_state"]):
+        conn.execute("DELETE FROM lcm_migration_state WHERE step_name='fts_tri_v1'")
+
+
+def ensure_message_trigram_fts(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> bool:
+    if not trigram_supported() or _database_path_for_connection(conn) in _failed_trigrams:
+        return False
+    try:
+        if conn.execute("PRAGMA query_only").fetchone()[0]:
+            return True
+        conn.execute("PRAGMA secure_delete=ON")
+        state = _stem_metadata(conn, "fts_tri_state")
+        if (not state or not get_existing_table_names(conn, [spec.table_name])
+                or not conn.execute("SELECT 1 FROM messages_fts_tri_data WHERE id=1").fetchone()):
+            from .sqlite_util import _temporary_sqlite_busy_timeout
+            with conn, _temporary_sqlite_busy_timeout([conn], INTEGRITY_SCAN_CLAIM_BUSY_TIMEOUT_MS):
+                conn.execute("BEGIN IMMEDIATE")
+                if state:
+                    drop_trigrams(conn)
+                _create_stem_fts(conn, spec)
+                if conn.execute("SELECT 1 FROM messages LIMIT 1").fetchone():
+                    state = _stem_metadata(conn, "fts_tri_state", "backfilling")
+                else:
+                    _mark_stem_ready(conn, spec)
+        # Keep the first pre-image across repeated changes. A savepoint rollback undoes its queue too.
+        conn.execute("CREATE TEMP TABLE IF NOT EXISTS tri_changes(id INTEGER PRIMARY KEY, prior TEXT)")
+        from .search_query import TRIGRAM_SCRIPT_RANGES
+        # Skip the Unicode range test for ASCII text, especially during bulk deletes.
+        script = f"GLOB '*[{TRIGRAM_SCRIPT_RANGES}]*'"
+        for op, event, extra in (("delete", "DELETE", ""), ("update", "UPDATE OF content", f" OR new.content {script}")):
+            conn.execute(f"""CREATE TEMP TRIGGER IF NOT EXISTS msg_fts_tri_{op} AFTER {event} ON main.messages
+                WHEN length(CAST(old.content AS BLOB)) != length(old.content) AND old.content {script}{extra} BEGIN
+                    INSERT INTO tri_changes VALUES(old.store_id, old.content) ON CONFLICT DO NOTHING;
+                END""")
+        if state in ("backfilling", "reset"):
+            dispatch_background_stem_backfill(conn, spec)
+        return True
+    except sqlite3.Error as exc:
+        logger.warning("Trigram setup skipped: %s", exc)
+        return False
+
+
+def trigram_tail(conn: sqlite3.Connection) -> bool:
+    # A short tail without a posting needs neither a thread nor a commit. Recheck at most 63 rows after restart.
+    from .search_query import TRIGRAM_SCRIPT_RANGES
+    return bool(conn.execute(f"""SELECT count(*) = 64 OR max(CASE WHEN
+        length(CAST(content AS BLOB)) != length(content) THEN content GLOB '*[{TRIGRAM_SCRIPT_RANGES}]*' END) FROM
+        (SELECT content FROM messages WHERE store_id > COALESCE(
+            (SELECT CAST(value AS INTEGER) FROM metadata WHERE key='fts_tri_through'),0) LIMIT 64)""").fetchone()[0])
+
+
+# A page also ends after so many characters (about 50 ms): a turn, a session's end or a search can be waiting for it.
+_TRIGRAM_PAGE_CHARS = 200_000
+
+
+def catch_up_trigrams(conn: sqlite3.Connection, spec: ExternalContentFtsSpec, *, background=False) -> bool:
+    """Advance the cursor and postings together. Competing processes resume from the last committed page."""
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute("UPDATE metadata SET value='backfilling' WHERE key='fts_tri_state' AND value='reset'").rowcount:
+            conn.execute("INSERT INTO messages_fts_tri(messages_fts_tri) VALUES('delete-all')")
+            conn.execute("DELETE FROM metadata WHERE key='fts_tri_through'")
+        last = int(_stem_metadata(conn, "fts_tri_through") or 0)
+        end = conn.execute("""SELECT max(store_id) FROM (SELECT store_id, sum(length(content)) OVER (ORDER BY store_id
+            ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS before FROM (SELECT store_id, content FROM messages
+            WHERE store_id > ? ORDER BY store_id LIMIT ?)) WHERE COALESCE(before, 0) < ?""",
+                           (last, 100 if background else 300, _TRIGRAM_PAGE_CHARS)).fetchone()[0]
+        if end is not None:
+            conn.execute("""INSERT INTO messages_fts_tri(rowid,content) SELECT store_id,content FROM messages_tri_text
+                WHERE store_id > ? AND store_id <= ? AND NOT EXISTS
+                (SELECT 1 FROM messages_fts_tri_docsize WHERE id=store_id)""", (last, end))
+            _stem_metadata(conn, "fts_tri_through", str(end))
+        if trigram_tail(conn):
+            return False
+        if _stem_metadata(conn, "fts_tri_state") != "ready":
+            _mark_stem_ready(conn, spec)
+        return True
+
+
 _stem_threads: dict[str, threading.Thread] = {}
+_stem_next: dict[str, dict[str, tuple[ExternalContentFtsSpec, str]]] = {}
 _stem_lock = threading.Lock()
 
 
@@ -3389,6 +3501,20 @@ def _run_stem_backfill(db_path: str, spec: ExternalContentFtsSpec, stamp: str) -
                 logger.warning("Low disk space: stem backfill skipped")
                 return False
 
+            if spec.partial:
+                conn.execute("PRAGMA secure_delete=ON")
+                # Yield to the same lock as foreground ingest, including its reads before BEGIN IMMEDIATE.
+                conn.execute("PRAGMA busy_timeout=0")
+                while disk_available():
+                    try:
+                        with spec.write_lock or nullcontext():
+                            if catch_up_trigrams(conn, spec, background=True):
+                                break
+                    except sqlite3.OperationalError as exc:
+                        if not _is_sqlite_lock_error(exc):
+                            raise
+                    time.sleep(0.03)
+                return
             if not disk_available():
                 return
             conn.execute("BEGIN IMMEDIATE")
@@ -3425,7 +3551,7 @@ def _run_stem_backfill(db_path: str, spec: ExternalContentFtsSpec, stamp: str) -
                 indexed = conn.execute("SELECT COUNT(*) FROM messages_fts_stem_docsize").fetchone()[0]
                 total = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
                 if indexed == total and _stem_metadata(conn, "fts_stem_reset") != "1":
-                    _mark_stem_ready(conn)
+                    _mark_stem_ready(conn, spec)
                     conn.commit()
                     return
                 conn.commit()
@@ -3434,26 +3560,39 @@ def _run_stem_backfill(db_path: str, spec: ExternalContentFtsSpec, stamp: str) -
         logger.exception("Background stem backfill failed; leaving state backfilling")
     finally:
         try:
-            with closing(writer_connection(db_path, timeout=0.05)) as cleanup:
-                cleanup.execute("DELETE FROM metadata WHERE key='fts_stem_claim' AND value=?", (stamp,))
-                cleanup.commit()
+            if stamp:
+                with closing(writer_connection(db_path, timeout=0.05)) as cleanup:
+                    cleanup.execute("DELETE FROM metadata WHERE key='fts_stem_claim' AND value=?", (stamp,))
+                    cleanup.commit()
         except sqlite3.Error:
             logger.warning("Could not clear stem backfill claim; it will expire")
+
+
+def _fill_indexes(db_path: str) -> None:
+    # Each store has one worker. A request during the last page must not be lost.
+    while True:
         with _stem_lock:
-            if _stem_threads.get(db_path) is threading.current_thread():
-                _stem_threads.pop(db_path, None)
+            queue = _stem_next[db_path]
+            if not queue:
+                del _stem_threads[db_path], _stem_next[db_path]
+                return
+            spec, stamp = queue.pop(next(iter(queue)))
+        _run_stem_backfill(db_path, spec, stamp)
 
 
-def dispatch_background_stem_backfill(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> None:
+def dispatch_background_stem_backfill(conn: sqlite3.Connection | str, spec: ExternalContentFtsSpec) -> None:
     if background_db_workers_suppressed():
         return
-    db_path = _database_path_for_connection(conn)
-    if not db_path or db_path == ":memory:":
+    db_path = conn if isinstance(conn, str) else _database_path_for_connection(conn)
+    if not db_path or db_path.startswith(":memory:"):
         return
     with _stem_lock:
         if background_db_workers_suppressed():
             return
-        if db_path in _stem_threads and _stem_threads[db_path].is_alive():
+        if spec.partial:
+            _schedule_index(db_path, spec, "")
+            return
+        if spec.table_name in _stem_next.get(db_path, {}):
             return
         stamp = str(time.time())
         try:
@@ -3469,7 +3608,13 @@ def dispatch_background_stem_backfill(conn: sqlite3.Connection, spec: ExternalCo
             return
         if background_db_workers_suppressed():
             return
-        thread = threading.Thread(target=_run_stem_backfill, args=(db_path, spec, stamp), daemon=True)
+        _schedule_index(db_path, spec, stamp)
+
+
+def _schedule_index(db_path: str, spec: ExternalContentFtsSpec, stamp: str) -> None:
+    _stem_next.setdefault(db_path, {})[spec.table_name] = spec, stamp
+    if db_path not in _stem_threads:
+        thread = threading.Thread(target=_fill_indexes, args=(db_path,), name="_run_stem_backfill", daemon=True)
         _stem_threads[db_path] = thread
         thread.start()
 
@@ -3522,13 +3667,17 @@ def join_background_db_workers_for_paths(db_paths: Iterable[str | Path], timeout
 
 
 def stem_index_status(conn: sqlite3.Connection | None) -> str:
+    """The word-form index's state, with the trigram index's behind it while that one is being filled."""
     try:
-        state = _stem_metadata(conn, "fts_stem_state")
+        state = _stem_metadata(conn, "fts_stem_state") or "absent"
         if state == "backfilling":
             indexed = conn.execute("SELECT COUNT(*) FROM messages_fts_stem_docsize").fetchone()[0]
             total = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
-            return f"backfilling {indexed}/{total}"
-        return state or "absent"
+            state = f"backfilling {indexed}/{total}"
+        if trigram_supported() and _stem_metadata(conn, "fts_tri_state") == "backfilling":
+            indexed = conn.execute("SELECT COUNT(*) FROM messages_fts_tri_docsize").fetchone()[0]
+            state += f"; for Arabic, Thai, Korean, Japanese and Chinese: backfilling, {indexed} messages so far"
+        return state
     except (sqlite3.Error, AttributeError, TypeError):
         return "absent"
 

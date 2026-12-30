@@ -38,6 +38,7 @@ from .db_bootstrap import (
     read_existing_schema_version,
     read_store_uuid,
     refuse_schema_version_too_new,
+    trigram_supported,
     verify_chunk_schema,
     verify_embedding_schema,
 )
@@ -330,6 +331,8 @@ class ReadOnlyMessageStore(_CloseWithoutCheckpoint, MessageStore):
         self._transaction_owner = TransactionOwner(self._write_lock)
         self._manual_chunk_backlog_pending = False
         self._stem_usable = bool(stem_usable)
+        self._trigram_readonly = True
+        self._trigram_usable = trigram_supported() and bool(get_existing_table_names(conn, ["messages_fts_tri"]))
         self._fts_usable = bool(fts_usable)
         self._last_fts_index = "plain"
         self.ingest_prelock_counts, self._ingest_prelock_state = Counter(), None  # #2293 stock fields (never ingests)

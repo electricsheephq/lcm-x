@@ -652,6 +652,38 @@ Both host paths advertise 13 tools. `LCM_DISABLED_TOOLS` hides any named tool.
 
 ## Recall skill and policy
 
+For a question such as `什么时候重启服务器的？`, the word search in `lcm_recall` can match
+`重启` and `服务器` inside a longer message. It uses overlapping groups of three
+characters for Chinese, Japanese, Korean, Thai and Arabic. This works even
+when search by meaning is unavailable. Try distinctive words if a paraphrase misses.
+
+This needs FTS5 and SQLite 3.42 or newer in the Python that runs the plugin.
+Check with `python -c "import sqlite3; print(sqlite3.sqlite_version)"`.
+Debian 12's system Python uses SQLite 3.40. There, messages still save and
+the previous search still works. A whole question may miss a phrase inside a
+longer word. Try two distinctive words. An index brought from another machine
+stays untouched on that Python.
+
+There is no setting. The first pass reads existing messages in the background
+and indexes only those containing these scripts. New messages catch up after
+a turn. With only English text, it saves its place every 64 messages and may
+check up to 63 again after restart. A search can catch up 300 rows itself.
+Until then, a read-only reader or a search with a larger backlog uses the
+previous search. An earlier answer from a recall tool leaves room for the
+original message. A common fragment can still push a better answer down.
+
+If an index update fails after an edit, the next background pass normally
+rebuilds from the saved messages. If the index has lost its structure record,
+run `/lcm doctor repair apply` or restart. A crash between commits or an edit by an older
+writer can leave old entries. Recall checks the current text but may miss
+the replacement. Use `/lcm doctor repair apply` on a supported SQLite to rebuild.
+
+When a forgotten session must be removed from a replica, use this version
+with SQLite 3.42 or newer. Older SQLite can refuse a filtered copy with
+`view_unsupported_table` if it cannot discard the index. Older LCM-X can refuse
+one with `view_unsupported_table` even for an English-only store. Retry on
+the newer reader. A full copy still contains the index.
+
 LCM-X ships `skills/hermes-lcm/SKILL.md` plus progressive-disclosure
 references for configuration, architecture, diagnostics, recall routing, and
 session lifecycle. The installer links that directory into the active Hermes
@@ -881,8 +913,8 @@ describes index fallback and timestamp handling.
 | `LCM_LOCAL_DAYS` | by store | Unset: with rollups on, the store counts in the time zone Hermes shows your agent. An existing store [moves once](docs/operator-guide.md#existing-stores) if this setting and `LCM_ROLLUP_FROM_FIRST_LEVEL` are both unset. `false` means UTC days on every store. With `true`, the days, weeks and months of the rollups and of `lcm_recent` are those of `LCM_SUMMARY_TIME_ZONE` instead of UTC, and `lcm_recent` names the zone in `time_zone`. The store notes the zone its rollups were built for. After a change of zone or this setting, maintenance marks the old texts stale. A store that moved automatically uses the 45-text batch. For new stores and with `LCM_LOCAL_DAYS=true`, a zone change costs about one model call for each period with content. Hermes can pause building when it allows [one compression call at a time](docs/operator-guide.md#rollups-one-compression-call). While texts rebuild, `lcm_recent` answers from dated evidence. One store has one zone. Environment only. |
 | `LCM_RECENT_OTHER_CHATS` | `true` | `lcm_recent` also brings the text of the other local chats at the computer, and of the earlier sessions of the same conversation elsewhere. `false`: nothing is added, it reads the running chat with its last finished session only. |
 | `LCM_NATIVE_RECOVERY` | `false` | removed in v0.25.0; ignored if set (`true` logs one WARNING each time the plugin loads) |
-| `LCM_SURVIVAL_FIT` | `true` | When compaction cannot bring the returned list under the model window (a publication failure, a sweep deadline, a lock), drop the oldest whole user turns from live context until it fits; an oversized newest turn gets a bounded projection. After the provider has rejected a request, finished tool steps of the newest turn can leave it too, oldest first. They also leave from the second compaction of one turn on that stored no summary while the request is over the threshold, because Hermes allows a turn three compactions and can close the chat after that (#3448). Nothing is deleted: the rows stay stored and reachable with `lcm_grep` / `lcm_load_session`. Logs `LCM survival fit applied`, warns the user once, and `/lcm doctor` reports `survival_fit` as history without changing its status. The `lcm_doctor` tool returns it in the top-level `survival_fit` field, or null when no fit is recorded |
-| `LCM_SURVIVAL_FIT_NOTICE` | `chat` | Where the one-time warning about a survival fit goes. `chat` posts it into the conversation; `log` leaves it out of the chat, also in unattended runs. Either way every shortening fit is logged (`LCM survival fit applied`) and counted by `/lcm doctor`. An unsupported value warns and uses `chat` |
+| `LCM_SURVIVAL_FIT` | `true` | When compaction cannot bring the returned list under the model window (a publication failure, a sweep deadline, a lock), drop the oldest whole user turns from live context until it fits; an oversized newest turn gets a bounded projection. After the provider has rejected a request, finished tool steps of the newest turn can leave it too, oldest first. They also leave from the second compaction of one turn on that stored no summary while the request is over the threshold, because Hermes allows a turn three compactions and can close the chat after that (#3448). Nothing is deleted: the rows stay stored and reachable with `lcm_grep` / `lcm_load_session`. Logs `LCM survival fit applied`, warns only when messages leave the prompt, and `/lcm doctor` reports `survival_fit` as history without changing its status. The `lcm_doctor` tool returns it in the top-level `survival_fit` field, or null when no fit is recorded |
+| `LCM_SURVIVAL_FIT_NOTICE` | `chat` | Hermes v1.1.0 asks for the `chat` warning before its next automatic compaction. A new cut can warn again once summaries cover all messages in the first cut. `log` leaves the warning out of the chat, also in unattended runs. Either way every shortening fit is logged (`LCM survival fit applied`) and counted by `/lcm doctor`. An unsupported value warns and uses `chat` |
 | `LCM_SURVIVAL_RESERVE` | `0.15` | Share of the model window the survival fit keeps free for the response and host overhead (the fit target is window x (1 - reserve), minus the observed host overhead) |
 | `LCM_EXPANSION_TIMEOUT_MS` | `120000` | Timeout for one `lcm_expand_query` synthesis call |
 | `LCM_CRITICAL_BUDGET_PRESSURE_RATIO` | `0.0` | Disabled at `0.0`; when set, permits critical-pressure bypasses for bounded deferred catch-up only |

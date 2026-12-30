@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from .db_bootstrap import SQLITE_WAL_RESET_ACTION, sqlite_wal_reset_affected, sqlite_wal_reset_warning
-from .diagnostics import cover_note_opportunity, hidden_rows_left_observation
+from .diagnostics import compaction_progress_lines, cover_note_opportunity, hidden_rows_left_observation
 
 
 logger = logging.getLogger(__name__)
@@ -157,6 +157,7 @@ def render_status(facts: StatusFacts) -> str:
         f"total_compactions: {status.get('total_compactions', 0)}",
         f"total_compactions_scope: {status.get('total_compactions_scope', 'current_conversation')}",
         *facts.stuck_window_lines,
+        *compaction_progress_lines(status.get("zero_leaf_streak"), status.get("no_progress_hold")),
         *([facts.cover_notes] if facts.cover_notes else []),
         f"last_compression_status: {status.get('last_compression_status', 'idle')}",
         f"last_compression_noop_reason: {status.get('last_compression_noop_reason', '') or '(none)'}",

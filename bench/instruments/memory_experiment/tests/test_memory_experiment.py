@@ -1276,7 +1276,9 @@ def test_store_shaped_like_a_real_one(main, tmp_path):
     assert rows(built, "SELECT store_id FROM host_uid_bindings") == [(3,)]
     tables = {name for (name,) in rows(built, "SELECT name FROM sqlite_master WHERE type = 'table'")}
     assert not tables & (set(asof.DROP) - {"lcm_lifecycle_state"}) and not rows(built, "SELECT * FROM lcm_lifecycle_state")
-    assert set(rows(db, "SELECT step_name FROM lcm_migration_state")) <= set(
+    # The copy leaves out the index of character groups, which holds words of later messages, and its step with it.
+    assert "messages_fts_tri" not in tables
+    assert set(rows(db, "SELECT step_name FROM lcm_migration_state")) - {("fts_tri_v1",)} <= set(
         rows(built, "SELECT step_name FROM lcm_migration_state"))
     assert check.verify(tmp_path / "c", WORDS) == []
     assert call_all(built, tmp_path / "c" / asof.HOME, main.t_time, CALLS["handover"][:1])[0][1]["total_results"] > 0

@@ -1402,8 +1402,8 @@ class LCMEngine(
         self._largest_fresh_tail = ("", 0, 0)  # #2854: (conversation id, tokens, tokens a turn)
         self._survival_pass_observed = False  # #1107: this compress() recorded the host's figure for its own list
         self._last_survival_fit: Optional[Dict[str, Any]] = None
-        self._survival_fit_pending_warning: Optional[tuple[str, str]] = None  # (conversation key, text)
-        self._survival_fit_warned: set = set()
+        self._survival_fit_pending_warning: Optional[tuple[str, str, set[int]]] = None
+        self._survival_fit_warned: dict[str, set[int]] = {}
         self.quiet_mode = True
         self.summary_model = self._config.summary_model
         self._summary_circuit_breaker = SummaryCircuitBreaker(
@@ -2320,7 +2320,7 @@ class LCMEngine(
         if store is not None:
             store.clear_context_windows()
         # R6-4: survival-fit warnings belong to the store they were raised on.
-        self._survival_fit_pending_warning, self._survival_fit_warned = None, set()
+        self._survival_fit_pending_warning, self._survival_fit_warned = None, {}
         self._survival_overhead_observation = None  # #1012 F4: an overhead peak never crosses profile homes
         self._day_zone = None  # #3280: the last reading of another profile's store
         self._largest_fresh_tail = ("", 0, 0)
@@ -3706,6 +3706,7 @@ class LCMEngine(
                     and not self._bypasses_lcm_context_management()):
                 self._no_progress_hold = None
                 logger.info("LCM automatic compaction hold ended at turn end: %s", hold[1])
+            self._store._index_after_turn()
         except Exception:
             pass  # a notification must never break a completed turn
 
@@ -7220,7 +7221,8 @@ class LCMEngine(
             return None, "gate 1: missing or provisional lineage"
         path = self._state_db_path(hermes_home=tail["hermes_home"], db_path=store.db_path)
         home_tag = hashlib.sha256(str(path.resolve()).encode()).hexdigest()[:16]
-        if lineage.split(":", 1)[0] != home_tag:
+        if (lineage.split(":", 1)[0] != home_tag and
+                self._host_uid_lineage_key(session, hermes_home=tail["hermes_home"], store=store)[0] != lineage):
             return None, "gate 1: foreign home"
         if tail.get("fallback_lineage", lineage) != lineage:
             return None, "gate 1: changed lineage"
