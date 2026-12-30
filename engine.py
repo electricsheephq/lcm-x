@@ -21,7 +21,6 @@ from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict, deque
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
-from datetime import datetime
 from functools import cached_property, lru_cache, wraps
 from pathlib import Path
 from time import perf_counter as _perf_counter
@@ -133,7 +132,6 @@ from .summary_input_clip import (
     externalized_preview,
 )
 from .ingest_protection import (
-    EmbeddingPrivacyPolicyError,
     _expected_persisted_output_chars,
     _has_lossy_sensitive_redaction,
     _contains_media_payload,
@@ -152,7 +150,7 @@ from .ingest_protection import (
     sensitive_pattern_status,
 )
 from .plugin_identity import ENGINE_NAME, LEGACY_ENGINE_NAME, PLUGIN_NAME
-from .sidecar_ingest import SIDECAR_SESSION_PREFIX, persist_sidecar_messages
+from .sidecar_ingest import persist_sidecar_messages
 from .tool_pairs import repair_tool_pairs
 from .runtime_identity import (
     _PLUGIN_ROOT,
@@ -168,8 +166,6 @@ from .rollup_builder import (
     run_rollup_maintenance,
 )
 from .rollup_periods import RollupCalendar, engine_calendar, unopened_calendar
-from .adaptive_retrieval import AdaptiveRetrievalRegistry
-from .query_view_store import QueryViewStore
 from .tool_registry import TOOL_REGISTRY
 from .sanitize import (
     _clean_active_assistant_message,
@@ -1079,6 +1075,7 @@ def summarize_leaf_chunk_with_rescue(
     raise RuntimeError("adaptive leaf rescue exhausted without a valid chunk")
 
 
+# Recognize the header in stored context from older versions.
 _PROACTIVE_RECALL_HEADER = (
     "Possibly relevant memories (retrieved from earlier conversations — "
     "context only, not asserted as fact):"
@@ -1469,16 +1466,6 @@ class LCMEngine(
         self._ingest_failure_count = 0
         self._consecutive_ingest_failures = 0
         self._sidecar_recovery_failures = (0, 0.0)
-        # Proactive-recall injection telemetry (SPEC F). Store-scoped counters so
-        # a session reset does not zero the operator's running totals; surfaced
-        # through lcm_status. injected = a block was placed this assembly;
-        # skipped = ran but nothing survived the floor/dedupe; timeout = the
-        # recall query hit its deadline (inject nothing, never block assembly).
-        self._proactive_recall_injected_count = 0
-        self._proactive_recall_skipped_count = 0
-        self._proactive_recall_timeout_count = 0
-        self._proactive_recall_privacy_error_count = 0
-        self._proactive_recall_privacy_warned = False
         self._last_ingest_error = ""
         self._last_ingest_error_time: float = 0
         # Cooldown timestamp to prevent compression cascade after boundary skip.
@@ -1740,11 +1727,9 @@ class LCMEngine(
     _store = _lazy_storage_property("_store")
     _dag = _lazy_storage_property("_dag")
     _lifecycle = _lazy_storage_property("_lifecycle")
-    _query_views = _lazy_storage_property("_query_views")
-    _adaptive_retrieval = _lazy_storage_property("_adaptive_retrieval")
 
-    _SQLITE_OPEN_ORDER = ("_store", "_dag", "_lifecycle", "_query_views")
-    _SQLITE_RELEASE_ORDER = ("_dag", "_lifecycle", "_query_views", "_store")
+    _SQLITE_OPEN_ORDER = ("_store", "_dag", "_lifecycle")
+    _SQLITE_RELEASE_ORDER = ("_dag", "_lifecycle", "_store")
 
     def _has_open_physical_connections(self) -> bool:
         if str(self._db_path) != ":memory:":
@@ -2227,8 +2212,6 @@ class LCMEngine(
 
     def _bind_storage(self, db_path: str | Path, hermes_home: str = "") -> None:
         """Bind store/DAG/lifecycle helpers to one SQLite database."""
-        self._query_views = None
-        self._adaptive_retrieval = None
         owner = StoreGuard(self._config.database_path, hermes_home, self._config.allow_shared_database)
         self._storage_owner = owner
         with close_opened_connections_on_error():
@@ -2259,19 +2242,6 @@ class LCMEngine(
                     # this engine can publish or delete a DAG node.
                     initialize_rollup_invalidation_outbox(self._dag, self._config)
                 self._lifecycle = LifecycleStateStore(bound_path, stuck_window_keys=self._store._stuck_window_keys)
-                self._query_views = (
-                    QueryViewStore(bound_path)
-                    if bool(getattr(self._config, "query_views_enabled", False))
-                    or bool(getattr(self._config, "adaptive_retrieval_enabled", False))
-                    else None
-                )
-                self._adaptive_retrieval = (
-                    AdaptiveRetrievalRegistry(self._query_views)
-                    if bool(
-                        getattr(self._config, "adaptive_retrieval_enabled", False)
-                    )
-                    else None
-                )
             except BaseException:
                 self._close_storage()
                 raise
@@ -2290,7 +2260,7 @@ class LCMEngine(
         return store.get_context_window_tokens(session_id)
 
     # The message store comes last: its locks cover the others (#3534).
-    _CLOSING_ORDER = ("_adaptive_retrieval", "_dag", "_lifecycle", "_query_views", "_store")
+    _CLOSING_ORDER = ("_dag", "_lifecycle", "_store")
 
     def _close_storage(self) -> None:
         """Best-effort close of currently bound SQLite helpers."""
@@ -2354,9 +2324,6 @@ class LCMEngine(
         self._pending_after_pass_prompt = None
         self.__dict__.pop("_retained_stop_backoffs", None)  # #2815: retained-stop holds never cross homes
         self.emit_automatic_compaction_status = False
-        adaptive = self.__dict__.get("_adaptive_retrieval")
-        if adaptive is not None:
-            adaptive.clear()
         self._unregister_active_engine_binding()
         self._host_session_db = None  # #2624: a host reader never crosses profile homes
         self._pending_host_session_id = ""
@@ -3359,7 +3326,7 @@ class LCMEngine(
             "fresh_tail_pressure_yield_min_observations", "leaf_chunk_tokens",
             "leaf_target_ratio", "leaf_target_min_tokens", "leaf_target_max_tokens",
             "l2_budget_ratio", "summary_prompt_version",
-            "stub_first_exit_target_ratio", "proactive_recall_enabled", "proactive_recall_budget_tokens", "embeddings_enabled",
+            "stub_first_exit_target_ratio", "embeddings_enabled",
             "dynamic_leaf_chunk_enabled", "dynamic_leaf_chunk_max", "incremental_max_depth",
             "condensation_fanin", "cache_friendly_condensation_enabled", "cache_friendly_min_debt_groups",
             "threshold_full_sweep_enabled", "summary_prefix_target_tokens", "l3_truncate_tokens",
@@ -3403,6 +3370,9 @@ class LCMEngine(
                 "SELECT COALESCE(MAX(node_id), 0) FROM summary_nodes WHERE session_id = ?",
                 (self._session_id,)).fetchone()[0]
             config_values = [getattr(self._config, name) for name in names]
+            # Preserve the v1 fingerprint for holds recorded with memory injection off.
+            legacy_slots = names.index("embeddings_enabled")
+            config_values[legacy_slots:legacy_slots] = [False, 500]
             for name in ("depth_target_ratio", "summary_prefix_target_ratio"):
                 value = getattr(self._config, name)
                 if value != 0:
@@ -8137,12 +8107,7 @@ class LCMEngine(
         return unopened_calendar(getattr(self, "_db_path", ""), getattr(self, "_config", None))
 
     def _omitted_tool_names(self) -> set[str]:
-        """Hide explicitly disabled and flag-dormant tools on both host paths."""
-        omitted = self._disabled_tool_names()
-        for spec in TOOL_REGISTRY:
-            if spec.dormant_unless and not getattr(self._config, spec.dormant_unless):
-                omitted.add(spec.name)
-        return omitted
+        return self._disabled_tool_names()
 
     @staticmethod
     def _disabled_tool_names() -> set[str]:
@@ -8184,7 +8149,6 @@ class LCMEngine(
                 tool_args = canonical_value(args)
                 tool_kwargs = {k: v for k, v in kwargs.items() if k in {
                     "summary_event_time", "min_sessions", "recall_guidance", "recency_floor",
-                    "require_summary_leads",
                 }}
                 if name in {"lcm_recall", "lcm_grep"} and (live_messages := native_compaction.behind_last_item(messages)):
                     tool_kwargs["live_messages"] = live_messages
@@ -13745,173 +13709,6 @@ class LCMEngine(
             return [self._build_preserved_objective_summary_part(message)]
         return []
 
-    @staticmethod
-    def _newest_user_message_text(messages: List[Dict[str, Any]]) -> str:
-        """Return the newest real user turn's text (SPEC F injection query).
-
-        Scans from the tail so the block reflects the turn the host is about to
-        answer. Returns "" when the tail carries no user text (e.g. a tool-only
-        continuation) — the caller then leaves the feature inert.
-        """
-        for message in reversed(messages):
-            if not isinstance(message, dict) or message.get("role") != "user":
-                continue
-            text = (text_content_for_pattern_matching(message.get("content")) or "").strip()
-            if text:
-                return text
-        return ""
-
-    def _proactive_recall_eligible(self) -> bool:
-        config = self._config
-        override = str(config.proactive_recall_provider or "").strip()
-        return bool(config.proactive_recall_enabled and config.embeddings_enabled
-                    and (override.lower() in {"", "fastembed", "fast-embed"}
-                         or (config.embeddings_enabled_explicit and config._embeddings_enabled_supplied))
-                    and (override or not lcm_tools.default_semantic_cpu_limited(config)))
-
-    def _build_proactive_recall_message(
-        self,
-        tail_messages: List[Dict[str, Any]],
-        summary_role: str,
-        active_node_ids: set,
-    ) -> Optional[Dict[str, Any]]:
-        """Build the single proactive "relevant memories" block, or None.
-
-        SPEC F: at assembly time embed the newest user message, run the
-        lcm_recall pipeline (k=6, moderate scope bias), drop hits already in the
-        active context (summary-prefix node ids + current session) and hits
-        below the relevance floor, then render ONE budget-capped block. Any
-        failure or timeout injects nothing — assembly is never blocked. Wrapped
-        in <relevant-memories> so it is stripped before ingest/summarization and
-        never re-enters the lossless store as a real turn.
-        """
-        config = self._config
-        if not self._proactive_recall_eligible():
-            return None
-        provider_override = str(getattr(config, "proactive_recall_provider", "") or "").strip()
-
-        query = self._newest_user_message_text(tail_messages)
-        if not query:
-            return None
-
-        # SPEC F retrieval constants: small k, moderate scope bias (favor — never
-        # hard-filter — the current conversation).
-        recall_k = 6
-        scope_bias = 0.3
-        min_score = float(getattr(config, "proactive_recall_min_score", 0.01) or 0.0)
-        budget_tokens = int(getattr(config, "proactive_recall_budget_tokens", 500) or 0)
-        if budget_tokens <= 0:
-            return None
-
-        try:
-            raw = lcm_tools.lcm_recall(
-                {
-                    "query": query,
-                    "limit": recall_k,
-                    "scope_bias": scope_bias,
-                    "include": "all",
-                },
-                engine=self,
-                provider_override=provider_override,
-                # The FTS anchor (#950) is a tool-path ordering rule: here the
-                # relevance floor below filters the 6 hits without refill, so an
-                # FTS-only anchor under the floor would displace an eligible hit.
-                fts_anchor=False,
-                recall_guidance="v1", recency_floor=0.5,
-                # The block has a fixed budget: a filled piece (#2224) would leave room for fewer memories.
-                fill_snippets=False,
-                summary_event_time=False,
-            )
-            payload = json.loads(raw)
-        except EmbeddingPrivacyPolicyError as exc:
-            # A privacy-policy error is a deterministic configuration error
-            # (#367/#370): the assembly contract still holds (inject nothing,
-            # never break the turn), but the operator must be able to SEE it —
-            # a dedicated counter plus one WARNING per process, not an
-            # every-turn DEBUG line.
-            if not self._proactive_recall_privacy_warned:
-                self._proactive_recall_privacy_warned = True
-                logger.warning(
-                    "LCM proactive recall disabled by embedding privacy policy "
-                    "error (recurring until the configuration is fixed): %s",
-                    exc,
-                )
-            self._proactive_recall_privacy_error_count += 1
-            return None
-        except Exception:  # noqa: BLE001 - never let recall break assembly
-            logger.debug("LCM proactive recall failed; injecting nothing", exc_info=True)
-            self._proactive_recall_skipped_count += 1
-            return None
-
-        if payload.get("timeout"):
-            # Deadline hit: inject nothing this turn (contract), count it.
-            self._proactive_recall_timeout_count += 1
-            return None
-
-        surviving: list[dict] = []
-        for hit in payload.get("hits", []):
-            if not isinstance(hit, dict):
-                continue
-            # Dedupe: skip anything already represented in the active context —
-            # the current session (its summary prefix + recent tail window) and
-            # any summary node already placed in the prefix.
-            if hit.get("from_current_session") or str(hit.get("session_id") or "").startswith(SIDECAR_SESSION_PREFIX):
-                continue
-            node_id = hit.get("node_id")
-            if node_id is not None and node_id in active_node_ids:
-                continue
-            # Relevance floor.
-            if float(hit.get("score") or 0.0) < min_score:
-                continue
-            snippet = (hit.get("snippet") or "").strip()
-            if not snippet:
-                continue
-            surviving.append(hit)
-
-        if not surviving:
-            self._proactive_recall_skipped_count += 1
-            return None
-
-        # Render 1-3 items inside the token budget. The header labels the block
-        # as retrieved memory (provenance-honest, never asserted as fact).
-        header = _PROACTIVE_RECALL_HEADER
-        rendered_lines: list[str] = []
-        for hit in surviving[:3]:
-            # #1008: prefer the host's event time; label LCM's write time as stored.
-            try:
-                when = datetime.strptime(hit.get("event_time"), "%Y-%m-%dT%H:%M:%SZ").strftime("%Y-%m-%d %H:%M UTC")
-            except (TypeError, ValueError):
-                when = "unknown time"
-                ts = hit.get("timestamp")
-                if ts:
-                    try:
-                        when = "stored " + time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(float(ts)))
-                    except (TypeError, ValueError, OSError):
-                        pass
-            snippet = (hit.get("snippet") or "").strip().replace("\n", " ")
-            expand = hit.get("expand_hint") or ""
-            line = f"- [{when}] {snippet}"
-            if expand:
-                line += f" (expand: {expand})"
-            candidate_lines = rendered_lines + [line]
-            block = self._wrap_relevant_memories(header, candidate_lines)
-            if count_message_tokens({"role": summary_role, "content": block}) > budget_tokens:
-                break
-            rendered_lines = candidate_lines
-
-        if not rendered_lines:
-            self._proactive_recall_skipped_count += 1
-            return None
-
-        content = self._wrap_relevant_memories(header, rendered_lines)
-        self._proactive_recall_injected_count += 1
-        return {"role": summary_role, "content": content}
-
-    @staticmethod
-    def _wrap_relevant_memories(header: str, lines: List[str]) -> str:
-        body = "\n".join([header, *lines])
-        return f"<relevant-memories>\n{body}\n</relevant-memories>"
-
     def _without_known_head_copies(
         self, messages, *, resolve_uids=False, rebuilt_heads=None, recovered_sources=None,
         project_carriers=False, preserve_carriers=False, summary_node_ids=(), leading_messages=(),
@@ -14527,8 +14324,7 @@ class LCMEngine(
                 part_keys.append((-1, None))
                 break
 
-        # Node ids placed in the summary prefix — used to dedupe proactive-recall
-        # injection against summaries already visible in the active context.
+        # Node ids placed in the summary prefix, used to identify already visible context.
         active_summary_node_ids: set = set()
         # #750: every depth in the session, deepest first; get_session_nodes() stops at 1000 rows.
         depths = self._dag.get_session_depths(self._session_id)[::-1]
@@ -14587,29 +14383,6 @@ class LCMEngine(
                 _render_escape_leaves=_render_escape_leaves, _anchor_source=anchor_source,
                 **({"_choose_stub_replay": _choose_stub_replay} if _choose_stub_replay is not None else {}))
 
-        # Proactive memory injection (SPEC F, default-off). One bounded block is
-        # placed adjacent to the summary prefix — a stable position below the
-        # cache-stable summaries and above the volatile fresh tail — so the
-        # already-volatile tail region absorbs its per-turn variability and the
-        # cached summary prefix is left intact. Never inside the fresh tail.
-        proactive_query_messages = tail_messages
-        if retained_user_msg is not None:
-            proactive_query_messages = [retained_user_msg, *tail_messages]
-        proactive_msg = self._build_proactive_recall_message(
-            proactive_query_messages,
-            summary_role,
-            active_summary_node_ids,
-        ) if persist else None
-        if proactive_msg is not None:
-            if retained_user_msg is not None:
-                proactive_content = normalize_content_value(
-                    proactive_msg.get("content")
-                ) or ""
-                if proactive_content:
-                    retained_generated_context_parts.append(proactive_content)
-            else:
-                result.append(proactive_msg)
-
         if summary_message is not None and compaction._compaction_binding_check.get()[0] is self:
             rebuilt_heads = getattr(getattr(self._thread_context, "foreground_budget", None), "replayed_head_parts", ())
             redundant_heads = {
@@ -14638,7 +14411,7 @@ class LCMEngine(
             source_id if tail_selected and tail_selected[0] is unwrapped else None, **trial_verification,
         )
         self._mint_assembled_engine_uids(result, emission_candidates, summary_message, carried_tail,
-                                         proactive_msg, generated_context_row, tail_selected)
+                                         generated_context_row, tail_selected)
         if omitted:
             witnesses = set().union(*omitted.values())
 
@@ -14684,7 +14457,7 @@ class LCMEngine(
         result.extend(tail_selected)
 
         generated_rows = [row for row in result if any(row is source for source in
-                          (summary_message, proactive_msg, generated_context_row))]
+                          (summary_message, generated_context_row))]
         # ── Active-context cleanup / tool-pair guardrail ──
         # Drop assistant turns that carry only blank/internal structured content,
         # then ensure provider-valid tool-call/result sequencing.
@@ -14875,9 +14648,7 @@ class LCMEngine(
                 ceiling=ceiling, overhead=overhead, leading_tokens=count_messages_tokens(result),
                 tail_tokens=count_messages_tokens(tail_selected),
                 repaired_tail_tokens=count_messages_tokens(measurement_tail),
-                recall_budget_tokens=self._config.proactive_recall_budget_tokens,
-                proactive_recall_enabled=self._proactive_recall_eligible(),
-                embeddings_enabled=self._config.embeddings_enabled, survival_fit=self._config.survival_fit,
+                survival_fit=self._config.survival_fit,
             )
             full_prefix = {"role": summary_role, "content": "\n\n---\n\n".join(summary_parts)}
             if count_message_tokens(full_prefix) > default_budget:
@@ -15093,7 +14864,7 @@ class LCMEngine(
                 candidate.update(row=folded, full_identity=_emission_identity(folded))
         return True
 
-    def _mint_assembled_engine_uids(self, result, candidates, summary_message, carried_tail, recall_row,
+    def _mint_assembled_engine_uids(self, result, candidates, summary_message, carried_tail,
                                     context_row, tail_selected) -> None:
         """B2 (R4-1, R3-5 site 2; B1's gate): engine uids on the rows this assembly generated, in emitted order.
         A carrier keeps the summary's uid and absorbs the tail user row's identity as the host's
@@ -15107,8 +14878,6 @@ class LCMEngine(
             kind = "objective" if content.lstrip().startswith(_PRESERVED_OBJECTIVE_CONTEXT_PREFIX) else "summary"
             specs[id(carrier or summary_message)] = (kind, hashlib.sha256(content.encode("utf-8")).hexdigest(),
                                                      "carrier" if carrier is not None else kind)
-        if recall_row is not None:
-            specs[id(recall_row)] = ("recall", None, "recall")
         if context_row is not None:
             specs[id(context_row)] = ("generated_context", None, "generated_context")
         generated = [(row, *specs[id(row)]) for row in result if id(row) in specs]

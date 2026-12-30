@@ -1,12 +1,12 @@
 """S0 additive shape, write-once isolation, and old-store classifier contracts."""
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 import sqlite3
 
 import pytest
 
 from hermes_lcm import db_bootstrap
 from hermes_lcm.dag import SummaryDAG
-from hermes_lcm.query_view_store import _ensure_query_view_schema
 from hermes_lcm.store import MessageStore
 from tests.legacy_facts import add_assertion_tables
 
@@ -50,7 +50,7 @@ def prepare_derived(store):
     conn = store.connection
     db_bootstrap.ensure_chunk_tables(conn)
     add_assertion_tables(conn)
-    _ensure_query_view_schema(conn)
+    conn.executescript(Path(__file__).with_name("fixtures").joinpath("query_views_v0350.sql").read_text())
     conn.execute("INSERT OR REPLACE INTO metadata VALUES ('chunk_gapfill_scan:S', '7')")
     conn.execute("INSERT OR REPLACE INTO metadata VALUES ('chunk_policy_revision_through:S', '8')")
     conn.commit()

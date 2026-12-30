@@ -21,7 +21,7 @@ def replay_shape(make_engine, stable_payload_names):
     regular = probe._assemble_committed_compaction_context(working, working, None, persist=False)
     spliced = probe._assemble_committed_compaction_context(
         working, working, None, persist=False,
-        choose_stub_replay=partial(probe._choose_stub_replay, view, None, 0, probe.threshold_tokens, 0),
+        choose_stub_replay=partial(probe._choose_stub_replay, view, None, 0, probe.threshold_tokens),
     )
     # The ordinary assembly adds the LCM system note. The splice keeps the host's system row.
     assert regular[0] != view[0] == spliced[0]

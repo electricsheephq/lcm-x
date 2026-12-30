@@ -44,7 +44,7 @@ the per-session summary-node maximum of every R1-S / R1-L store is recorded (§2
   - One product sha: at launch the three sub-rows' product commit shas must be equal. If they cannot be, each sub-row
     is labelled with its own sha and the sub-rows are never reported as one row.
   - Recall path since `v0.24.9`: record `git diff --stat v0.24.9 <GA>` over the recall modules (`tools.py`,
-    `retrieval_core.py`, `search_query.py`, `adaptive_retrieval.py`, `store.py`, `vector_store.py`, `dag.py`,
+    `retrieval_core.py`, `search_query.py`, `store.py`, `vector_store.py`, `dag.py`,
     `db_bootstrap.py`, `config.py`, `message_content.py`). From `v0.24.9` to `v0.25.0` it is a comment in `config.py`
     and a depth query in `dag.py` that condensation and context assembly use, outside recall retrieval (#750).
     For a session with fewer than 1,000 summary nodes the new query returns the same depth set as the previous capped

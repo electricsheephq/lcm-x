@@ -330,7 +330,7 @@ class Arms:
             provider_name = "voyage"
         self.record["model"] = model
         self.settings = dict(embeddings_enabled=True, embedding_provider=provider_name, embedding_model=model,
-                             proactive_recall_enabled=True, recall_query_timeout_s=timeout)
+                             recall_query_timeout_s=timeout)
 
     def providers(self):
         model = self.record["model"]
@@ -421,36 +421,6 @@ class Arms:
             result.update(hits=len(hits), message_ranks=ranks(moment, hits, targets),
                           summary_ranks=ranks(moment, hits, targets, summaries=True))
         return result
-
-    def block(self, moment, query, found, targets):
-        from hermes_lcm.sidecar_ingest import SIDECAR_SESSION_PREFIX
-        from hermes_lcm.tokens import count_message_tokens
-
-        engine = moment.engine
-        counters = {name: getattr(engine, f"_proactive_recall_{name}_count") for name in ("injected", "skipped", "timeout", "privacy_error")}
-        lines = []
-        wrap = engine._wrap_relevant_memories
-
-        def capture(header, items):
-            lines.append(len(items))
-            return wrap(header, items)
-
-        self.include = "all"
-        with self.observe(moment, vectors=True) as (payloads, *_), patch.object(engine, "_wrap_relevant_memories", capture):
-            message = engine._build_proactive_recall_message([{"role": "user", "content": query}], "system", set(found.nodes))
-        why = next((name for name, before in counters.items() if getattr(engine, f"_proactive_recall_{name}_count") > before), "ineligible")
-        why = "privacy" if why == "privacy_error" else why
-        hits = []
-        if message:  # what the product delivered, also when a reason says that the vectors were not all there
-            hits = [h for h in payloads[0]["hits"] if not h.get("from_current_session")
-                    and not str(h.get("session_id") or "").startswith(SIDECAR_SESSION_PREFIX) and h.get("node_id") not in found.nodes
-                    and float(h.get("score") or 0) >= engine._config.proactive_recall_min_score and (h.get("snippet") or "").strip()][:lines[-1]]
-        return dict(self.diag, injected=bool(message),
-                    why="vector_failed" if "reason" in self.diag and not message else why, items=len(hits),
-                    tokens=count_message_tokens(message) if hits else 0,
-                    hit_ranks={key: min((r for r in (ranks(moment, hits, {key: ids})[key],
-                                                   ranks(moment, hits, {key: ids}, summaries=True)[key]) if r is not None), default=None)
-                               for key, ids in targets.items()})
 
     def eligible(self, moment, found):
         end = moment.engine._dag.coverage_end(moment.frontier())
@@ -630,7 +600,6 @@ class Arms:
                 eligible, entry["neither"] = self.eligible(moment, found)
                 shown = {(row["role"], row["content"] or "") for i in found.tail if (row := moment.engine._store.get(i))}
                 shown.add(("user", query))  # the turn itself is in the prompt too
-                entry["block"] = self.block(moment, query, found, targets)
                 entry["changed"] = self.changed(moment, query, eligible, covered, targets, shown)
                 if not case or case.get("trigger"):
                     entry["reminders"], entry["calls"] = self.reminders(moment, entry["turn"], case, eligible, covered, targets, shown)

@@ -41,10 +41,9 @@ flowchart TD
 | A′ | The measured list plus fixed load | `_stub_first_exit()` and survival fit use `_survival_measure()` and `_survival_host_overhead()` |
 | E | Pass estimate after the net savings from leaves and, with an active depth target, condensations | `_prepare_compression_sweep()` initializes it, `_admit_leaf_and_adopt_replay()` adjusts for a resumed prefix, and publication credits the savings |
 
-The depth check adds the proactive recall budget when recall is enabled. It
-also adds the observed fixed load when the host supplied no prompt figure for
+The depth check adds the observed fixed load when the host supplied no prompt figure for
 this pass. `whole_prompt_tokens_after` is the plugin's estimate of the final
-list, including any recall block, plus fixed load.
+list plus fixed load.
 `provider_prompt_tokens_next_request` records the first positive provider prompt
 count from a main-path response after the pass. A response without a positive
 count leaves the field `null` while it waits for a later response. If another

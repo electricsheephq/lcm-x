@@ -298,9 +298,9 @@ LCM_COMPUTE = {
     "name": "lcm_compute",
     "description": (
         "Execute a supported date, count, compatible-unit sum, directed/absolute "
-        "difference, ordering, or latest-state operation over exact cited LCM evidence. "
+        "difference, or ordering operation over exact cited LCM evidence. "
         "The operation is inferred from the question; this tool never calls a model. "
-        "Supply only exact message spans (or assertion IDs) whose values, units, labels, "
+        "Supply only exact message spans whose values, units, labels, "
         "keys, and dates are explicit in the cited evidence. Unsupported, incomplete, "
         "mixed-unit, conflicting, or unverifiable inputs fail closed to the ordinary "
         "evidence-only answer path."
@@ -333,10 +333,6 @@ LCM_COMPUTE = {
                 "items": {
                     "type": "object",
                     "properties": {
-                        "assertion_id": {
-                            "type": "string",
-                            "description": "Optional exact V4 assertion SHA-256 ID.",
-                        },
                         "store_id": {"type": "integer"},
                         "span_start": {"type": "integer"},
                         "span_end": {"type": "integer"},
@@ -386,7 +382,6 @@ LCM_COMPUTE = {
                                     "enum": [
                                         "explicit",
                                         "relative_to_session",
-                                        "derived_assertion",
                                         "unknown",
                                     ],
                                 },
@@ -644,14 +639,6 @@ LCM_COMPILE_EVIDENCE = {
                     },
                 },
             },
-            "persist_view": {
-                "type": "boolean",
-                "default": False,
-                "description": (
-                    "Default-off. Persist only validated high-value operational evidence "
-                    "as an exact-dependency query view in the same lcm.db."
-                ),
-            },
             "budgets": {
                 "type": "object",
                 "additionalProperties": False,
@@ -703,190 +690,6 @@ LCM_COMPILE_EVIDENCE = {
             },
         },
         "required": ["question", "baseline_refs"],
-    },
-}
-
-LCM_RETRIEVE = {
-    "name": "lcm_retrieve",
-    "description": (
-        "Coordinate a bounded evidence-retrieval episode inside the current "
-        "answerer's existing tool turn. Start with a typed intent and named "
-        "evidence requirements, make at most three targeted calls to existing "
-        "LCM retrieval tools, then finish with exact selected refs and an optional "
-        "provider-neutral lcm_compute trace. The controller contains no model "
-        "client; dispatched retrieval tools retain their own provider behavior "
-        "and provenance. It never accepts benchmark metadata or persists final prose. It is "
-        "available only when LCM_ADAPTIVE_RETRIEVAL_ENABLED is true."
-    ),
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "action": {
-                "type": "string",
-                "enum": ["start", "search", "finish", "status", "abandon"],
-            },
-            "retrieval_id": {
-                "type": "string",
-                "description": "Controller ID returned by the start action.",
-            },
-            "question": {
-                "type": "string",
-                "description": "The user's question, unchanged.",
-            },
-            "question_date": {
-                "type": "string",
-                "description": "Optional ISO date anchoring relative-time intent.",
-            },
-            "identity": {
-                "type": "object",
-                "additionalProperties": False,
-                "properties": {
-                    "intent_type": {"type": "string"},
-                    "operation": {
-                        "type": "string",
-                        "enum": [
-                            "evidence_only",
-                            "date_interval",
-                            "date_filter",
-                            "count_distinct",
-                            "sum",
-                            "difference",
-                            "order",
-                            "latest_fact",
-                        ],
-                    },
-                    "subject_key": {"type": "string"},
-                    "predicate_key": {"type": "string"},
-                    "role_key": {"type": "string"},
-                    "scope_key": {"type": "string"},
-                    "conversation_id": {"type": "string"},
-                    "unit": {"type": "string"},
-                    "distinct_policy": {"type": "string"},
-                    "time_mode": {
-                        "type": "string",
-                        "enum": ["none", "absolute", "relative"],
-                    },
-                    "question_anchor": {"type": "string"},
-                    "window_start": {"type": "string"},
-                    "window_end": {"type": "string"},
-                    "policy_version": {"type": "string"},
-                },
-                "required": ["intent_type"],
-            },
-            "requirements": {
-                "type": "array",
-                "minItems": 1,
-                "maxItems": 12,
-                "description": (
-                    "Required only for action=start. Use this exact top-level key; "
-                    "each item names one evidence slot and its exact-reference cardinality."
-                ),
-                "items": {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "properties": {
-                        "slot_id": {"type": "string"},
-                        "description": {"type": "string"},
-                        "minimum_refs": {
-                            "type": "integer",
-                            "minimum": 1,
-                            "maximum": 40,
-                            "default": 1,
-                        },
-                    },
-                    "required": ["slot_id", "description"],
-                },
-            },
-            "missing_slot": {"type": "string"},
-            "tool": {
-                "type": "string",
-                "enum": [
-                    "lcm_recall",
-                    "lcm_recent",
-                    "lcm_load_session",
-                    "lcm_expand",
-                ],
-            },
-            "tool_args": {"type": "object"},
-            "resolved_slots": {
-                "type": "array",
-                "maxItems": 12,
-                "items": {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "properties": {
-                        "slot_id": {"type": "string"},
-                        "evidence_refs": {
-                            "type": "array",
-                            "minItems": 1,
-                            "maxItems": 40,
-                            "items": {"type": "string"},
-                        },
-                    },
-                    "required": ["slot_id", "evidence_refs"],
-                },
-            },
-            "selected_refs": {
-                "type": "array",
-                "minItems": 1,
-                "maxItems": 40,
-                "items": {"type": "string"},
-            },
-            "computation": {
-                "type": "object",
-                "additionalProperties": False,
-                "description": (
-                    "Optional only for action=finish. Every operand must copy the exact "
-                    "quote and either its assertion_id or its raw store_id/span offsets "
-                    "from evidence returned by this retrieval episode."
-                ),
-                "properties": {
-                    "operands": {
-                        "type": "array",
-                        "minItems": 1,
-                        "maxItems": 50,
-                        "items": {
-                            "type": "object",
-                            "additionalProperties": False,
-                            "properties": {
-                                "assertion_id": {"type": "string"},
-                                "store_id": {"type": "integer"},
-                                "span_start": {"type": "integer"},
-                                "span_end": {"type": "integer"},
-                                "quote": {"type": "string"},
-                                "value": {
-                                    "anyOf": [
-                                        {"type": "number"},
-                                        {"type": "string"},
-                                        {"type": "null"},
-                                    ],
-                                },
-                                "unit": {"type": "string"},
-                                "key": {"type": "string"},
-                                "label": {"type": "string"},
-                                "date": {"type": "string"},
-                                "occurrence_time": {"type": "object"},
-                            },
-                            "required": ["quote"],
-                            "anyOf": [
-                                {"required": ["assertion_id"]},
-                                {
-                                    "required": [
-                                        "store_id",
-                                        "span_start",
-                                        "span_end",
-                                    ]
-                                },
-                            ],
-                        },
-                    },
-                    "candidate_answer": {"type": "string"},
-                },
-                "required": ["operands"],
-            },
-        },
-        "required": ["action"],
-        "additionalProperties": False,
     },
 }
 

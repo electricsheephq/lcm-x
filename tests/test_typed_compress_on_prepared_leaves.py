@@ -237,7 +237,7 @@ def test_a_large_block_of_summaries_is_not_counted_as_messages(tmp_path, provide
 
         provider.result = answer
         engine = LCMEngine(config=LCMConfig(
-            database_path=str(tmp_path / f"{on}.db"), proactive_recall_enabled=False, embeddings_enabled=False, incremental_max_depth=0))
+            database_path=str(tmp_path / f"{on}.db"), embeddings_enabled=False, incremental_max_depth=0))
         try:
             engine.on_session_start("S", platform="telegram", context_length=200_000, conversation_id="conv")
             view, number = [{"role": "system", "content": "system prompt"}], 0
@@ -544,7 +544,7 @@ def test_from_a_quiet_pause_to_the_next_question(tmp_path, monkeypatch, provider
     """Shipped settings with both preparations and a depth target. A chat grows to 60 % of its window, five minutes pass, the
     person types /compress: no call. The next question finds a detail of what is a summary now."""
     config = LCMConfig(database_path=str(tmp_path / "lcm.db"), background_leaf_prep_enabled=True, background_merge_prep_enabled=True,
-                       depth_target_ratio=0.33, proactive_recall_enabled=False, embeddings_enabled=False)
+                       depth_target_ratio=0.33, embeddings_enabled=False)
     in_front = []
 
     def answer(_prompt):

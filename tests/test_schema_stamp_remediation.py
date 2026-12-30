@@ -26,7 +26,6 @@ from hermes_lcm.db_bootstrap import (
     remediate_interim_schema_stamp,
 )
 from hermes_lcm.engine import LCMEngine
-from hermes_lcm.query_view_store import QueryViewStore
 from hermes_lcm.rollup_store import RollupStore
 from hermes_lcm.store import MessageStore
 from hermes_lcm.trajectory_store import CorpusIdentity, TrajectoryStore
@@ -122,8 +121,9 @@ def _add_early_chunk_tables(path: Path) -> None:
 
 
 def _add_current_query_and_trajectory_tables(path: Path, asset_root: Path) -> None:
-    query_views = QueryViewStore(path)
-    query_views.close()
+    with sqlite3.connect(path) as conn:
+        conn.executescript(Path(__file__).with_name("fixtures").joinpath("query_views_v0350.sql").read_text())
+    conn.close()
     trajectories = TrajectoryStore(
         path,
         CorpusIdentity(

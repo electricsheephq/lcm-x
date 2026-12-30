@@ -25,9 +25,9 @@ FORMS = ["same", "replace", "replace_noop", "replace_change", "asdict", "json", 
 
 def _copy(config, form):
     if form.startswith("replace"):
-        return replace(config, **({"proactive_recall_budget_tokens": config.proactive_recall_budget_tokens}
+        return replace(config, **({"fresh_tail_count": config.fresh_tail_count}
                                  if form == "replace_noop" else
-                                 {"proactive_recall_budget_tokens": 400} if form == "replace_change" else {}))
+                                 {"fresh_tail_count": 7} if form == "replace_change" else {}))
     if form in {"asdict", "json"}:
         data = asdict(config)
         return LCMConfig(**(json.loads(json.dumps(data)) if form == "json" else data))
@@ -49,13 +49,12 @@ def test_copy_forms_preserve_consent_egress(tmp_path, monkeypatch, transport, fo
         if warmed:
             assert isinstance(command._embedding_register_profiles(warm, warm.database_path, allow_download=False), dict)
             assert "error" not in str(maintenance.run_incremental_embedding_pass(warm.database_path, warm))
-        config = LCMConfig(embedding_provider="fastembed", embedding_model=model,
-                           proactive_recall_enabled=True, proactive_recall_provider=provider,
+        config = LCMConfig(embedding_provider=provider, embedding_model=model,
                            **({} if enabled is None else {"embeddings_enabled": enabled}))
         engine._config = _copy(config, form)
         sent, sockets = transport
         sent.clear()
-        engine._assemble_context(None, [{"role": "user", "content": MARK}])
+        tools.lcm_recall({"query": MARK, "include": "summaries"}, engine=engine)
         assert engine._config._embeddings_enabled_supplied is (enabled is not None)
         assert sockets == []
         assert any(row["carries_mark"] for row in sent) is (enabled is True)
@@ -79,29 +78,6 @@ def test_env_copy_forms_preserve_provenance(monkeypatch, enabled, form):
     assert cloned._embeddings_enabled_supplied == config._embeddings_enabled_supplied
 
 
-@pytest.mark.parametrize("cpus", [1, 8])
-def test_inert_override_preserves_assembled_bytes(tmp_path, monkeypatch, transport, cpus):
-    from hermes_lcm.dag import SummaryNode
-    monkeypatch.setattr(tools, "effective_cpus", lambda: cpus)
-    config = LCMConfig.from_env()
-    config.proactive_recall_enabled = False
-    engine = _engine(tmp_path, config)
-    try:
-        engine.on_session_start("new", context_length=12000)
-        for i in range(200):
-            engine._dag.add_node(SummaryNode(session_id="new", depth=1,
-                summary=f"memory {i} " + "detailed fact " * 60, token_count=180, created_at=float(i)))
-        tail = [{"role": "user", "content": MARK}]
-        baseline = engine._assemble_context(None, tail, persist=False)
-        config.proactive_recall_enabled = True
-        config.proactive_recall_provider = "voyage"
-        inert = engine._assemble_context(None, tail, persist=False)
-        assert inert == baseline
-        assert transport == ([], [])
-    finally:
-        engine.shutdown()
-
-
 @pytest.mark.parametrize("provider", ["", "   ", None])
 @pytest.mark.parametrize("model", ["", "fixture-model"])
 def test_blank_constructor_matches_omitted(provider, model):
@@ -114,19 +90,6 @@ def test_held_guidance_uses_own_remedy():
         "detail": {"available": True, "reason": remedy, "readiness": "model: preparing;"}})
     assert result["operator_action"] == remedy
     assert "companion" not in result["operator_action"]
-
-
-def test_doctor_names_inert_override(tmp_path, monkeypatch):
-    config = LCMConfig(proactive_recall_enabled=True, proactive_recall_provider="voyage")
-    engine = _engine(tmp_path, config)
-    monkeypatch.setattr(tools, "probe_provider_availability", lambda config: {
-        "available": True, "provider": "fastembed", "model": "test", "detail": "configured"})
-    try:
-        result = tools._embedding_provider_health_check(engine)
-        assert "voyage" in result["detail"]["proactive_recall_note"]
-        assert "LCM_EMBEDDINGS_ENABLED=true" in result["detail"]["proactive_recall_note"]
-    finally:
-        engine.shutdown()
 
 
 def test_prepare_start_failure_logs_unlocked_and_backs_off(tmp_path, monkeypatch):
@@ -240,13 +203,12 @@ def test_reset_to_omitted_drops_consent(tmp_path, monkeypatch, transport, form, 
         if warmed:
             assert isinstance(command._embedding_register_profiles(warm, warm.database_path, allow_download=False), dict)
             assert "error" not in str(maintenance.run_incremental_embedding_pass(warm.database_path, warm))
-        fields = dict(embedding_provider="fastembed", embedding_model=model,
-                      proactive_recall_enabled=True, proactive_recall_provider=provider)
+        fields = dict(embedding_provider=provider, embedding_model=model)
         cloned = _reset_to_omitted(LCMConfig(**fields, embeddings_enabled=enabled), form)
         engine._config = cloned
         sent, sockets = transport
         sent.clear()
-        engine._assemble_context(None, [{"role": "user", "content": MARK}])
+        tools.lcm_recall({"query": MARK, "include": "summaries"}, engine=engine)
         assert sockets == []
         assert sent == []
         assert asdict(cloned) == asdict(LCMConfig(**fields))

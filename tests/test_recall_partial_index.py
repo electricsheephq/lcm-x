@@ -602,34 +602,6 @@ def test_a_cut_search_still_comes_first(engine, monkeypatch):
     assert [hit["session_id"] for hit in result["hits"]] == ["recent"]
 
 
-def test_unasked_memory_keeps_its_word_hits_too(engine):
-    old = say(engine, "older", "The kiln had to fire at 1240 degrees.", age_days=200)
-    history(engine)
-    say(engine, "recent", *(f"{SAME_MEANING} Day {number}." for number in range(9)), age_days=1)
-    index(engine, limit=20)
-    result = json.loads(tools.lcm_recall({"query": QUESTION, "limit": 4}, engine=engine, fts_anchor=False))
-    assert shown(result)[0] == old[0] and len(result["hits"]) == 4
-
-
-def test_unasked_memory_gets_the_score_of_both_searches(engine):
-    """Proactive recall drops hits by their score; that of the words alone lies under its floor."""
-    engine._config.proactive_recall_enabled = True
-    history(engine)
-    say(engine, "recent", "The pottery kiln did fire at 1240 degrees.", age_days=1)
-    index(engine, limit=8)
-    note = engine._build_proactive_recall_message([{"role": "user", "content": QUESTION}], "assistant", set())
-    assert note and "The pottery kiln did fire at 1240 degrees." in note["content"]
-
-
-def test_unasked_memory_gives_this_chat_no_places(engine, monkeypatch):
-    say(engine, "older", *(f"The kiln did fire at {number} degrees." for number in range(1100, 1106)), age_days=1)
-    index(engine)
-    say(engine, engine.current_session_id or "now", "We sold the kiln to Ada.")
-    record(engine, remaining=True)
-    monkeypatch.setattr(tools, "keep_word_hits", lambda *_a, **_k: pytest.fail("it drops hits by their own score"))
-    assert json.loads(tools.lcm_recall({"query": QUESTION}, engine=engine, fts_anchor=False))["hits"]
-
-
 def entries(*ids):
     return [{"hit": {"store_id": i}} for i in ids]
 

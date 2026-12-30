@@ -17,7 +17,7 @@ import hermes_lcm.survival_fit as survival_fit
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.lifecycle_state import LifecycleBindingChangedError, LifecyclePublicationConflictError
-from hermes_lcm.tokens import count_message_tokens, count_messages_tokens, count_tokens
+from hermes_lcm.tokens import count_messages_tokens, count_tokens
 from hermes_lcm.tools import lcm_status
 from tests.test_issue_457_resume_controls import _HostCancel, _spy_resumes
 from tests.test_issue_605_foreground_budget import _provider
@@ -777,51 +777,6 @@ def test_deep_pass_keeps_committed_leaves_after_a_third_leaf_lock(make_engine, m
     assert _stored_row_hashes(engine) == before
     assert _sweep(engine)["stop_reason"] == "sqlite_publication_locked"
     assert _sweep(engine)["depth_target_met"] is False
-
-
-@pytest.mark.parametrize("raw_ratio, recall, prepared, expected_leaves", [
-    ("depth", True, False, 3), ("depth", False, False, 2),
-    ("depth", True, True, 3), ("0", True, False, 4), (None, True, False, 4),
-])
-def test_depth_stop_reserves_proactive_recall(
-    make_engine, summaries, monkeypatch, raw_ratio, recall, prepared, expected_leaves,
-):
-    view = _view()
-    observed, target = count_messages_tokens(view), _target_after(view, 2) + 100
-    window = 12_000 if prepared else WINDOW  # prepared leaves require a trigger above 45% of the window
-    if raw_ratio is None:
-        monkeypatch.delenv("LCM_DEPTH_TARGET_RATIO", raising=False)
-    else:
-        monkeypatch.setenv("LCM_DEPTH_TARGET_RATIO", str(target / window) if raw_ratio == "depth" else raw_ratio)
-    recall_text = "<relevant-memories>\n" + payload_of(300) + "\n</relevant-memories>"
-    recall_cost = count_message_tokens({"role": "user", "content": recall_text})
-    engine = _sweep_engine(make_engine, view, depth_target_ratio=LCMConfig.from_env().depth_target_ratio,
-                           proactive_recall_enabled=recall, proactive_recall_budget_tokens=recall_cost,
-                           background_leaf_prep_enabled=prepared)
-    engine.context_length = window
-    if prepared:
-        _seed_prepared_chain(engine, view, monkeypatch, expected_leaves)
-
-    def build_recall(tail, role, active_ids):
-        return {"role": role, "content": recall_text} if recall else None
-
-    monkeypatch.setattr(engine, "_build_proactive_recall_message", build_recall)
-    result = engine.compress(view, current_tokens=observed)
-
-    assert len(_leaves(engine)) == expected_leaves
-    status = _sweep(engine)
-    assert status.get("promoted_leaves", 0) == (expected_leaves if prepared else 0)
-    assert len(summaries) == expected_leaves - status.get("promoted_leaves", 0)
-    assert any(recall_text in row["content"] for row in result) is recall
-    if raw_ratio == "depth":
-        assert status["depth_target_met"] is True
-        assert status["whole_prompt_tokens_after"] == engine._survival_measure(result) <= target
-        if recall:
-            estimate_after_two = _target_after(view, 2) - 100
-            assert estimate_after_two <= target < estimate_after_two + recall_cost
-    else:
-        assert DEPTH_KEYS.isdisjoint(status)
-        assert set(status) == MAIN_SWEEP_KEYS | {"hidden_rows"}
 
 
 @pytest.mark.parametrize("first_lock", ["_publish_leaf_node", "_condense_summary_nodes"])

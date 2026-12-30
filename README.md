@@ -171,7 +171,7 @@ Core capabilities:
 - **Summary DAG** - builds depth-aware summary nodes over compacted history
 - **Bounded recovery** - pages raw messages, child summaries, and externalized
   payloads instead of dumping everything into the prompt
-- **Agent tools** - `lcm_grep`, `lcm_recall`, `lcm_compute`, `lcm_compile_evidence`, `lcm_evidence_pack`, `lcm_retrieve`, `lcm_recent`, `lcm_load_session`,
+- **Agent tools** - `lcm_grep`, `lcm_recall`, `lcm_compute`, `lcm_compile_evidence`, `lcm_evidence_pack`, `lcm_recent`, `lcm_load_session`,
   `lcm_describe`, `lcm_expand`, `lcm_expand_query`, `lcm_status`, `lcm_inspect`,
   and `lcm_doctor`
 - **Source-aware retrieval** - filters raw rows and summaries by descendant
@@ -220,9 +220,7 @@ installed stable product.
 
 Releases are cut from a `release/*` branch, so the version a `main` checkout reports
 (`plugin.yaml`) can be older than the latest release. Verify a release by its tag and commit.
-The manifest declares 14 tools; runtime discovery advertises 13 by default.
-`LCM_ADAPTIVE_RETRIEVAL_ENABLED` adds `lcm_retrieve`: 14 with it on,
-unless `LCM_DISABLED_TOOLS` hides tools.
+The manifest and runtime discovery list 13 tools. `LCM_DISABLED_TOOLS` can hide any of them.
 
 By default, LCM-X prepares summaries and merges between turns on known hosted
 routes. Ready summaries shorten the wait when a long chat fills up. This sends
@@ -406,15 +404,15 @@ Expected signals:
 - tool list includes `lcm_grep`, `lcm_recall`, `lcm_recent`,
   `lcm_load_session`, `lcm_describe`, `lcm_expand`, `lcm_expand_query`,
   `lcm_compute`, `lcm_compile_evidence`, `lcm_evidence_pack`,
-  `lcm_status`, `lcm_inspect`, and `lcm_doctor` (13 by default)
+  `lcm_status`, `lcm_inspect`, and `lcm_doctor` (13 tools)
 - the normal available-skills index includes `hermes-lcm`; current hosts can
   also resolve the explicit plugin-qualified skill `hermes-lcm-x:hermes-lcm`
 
-On the `main` line, output with `LCM_ADAPTIVE_RETRIEVAL_ENABLED=true` is:
+On the `main` line, the plugin list shows:
 
 ```text
 Plugins (1):
-  ✓ hermes-lcm-x v0.30.0 (14 tools)
+  ✓ hermes-lcm-x v0.30.0 (13 tools)
 
 Provider Plugins:
   Context Engine: lcm-x
@@ -614,7 +612,7 @@ The scanner also lists these lower-severity (medium/low) findings:
   maintainer skills and config examples that reference `AGENTS.md`,
   `config.yaml`, or loopback endpoints.
 
-`hermes plugins validate` also warns that the 14 `provides_tools` are not
+`hermes plugins validate` also warns that the 13 `provides_tools` are not
 registered by `register()`: LCM-X serves its tools through the context-engine
 tool schemas (`ContextEngine.get_tool_schemas`), which is the intended path.
 
@@ -626,10 +624,7 @@ Use these tools for recall after compaction; their default scopes differ
 (see [Retrieval contract](#retrieval-contract)). Use Hermes `session_search`
 for cross-session history outside the LCM database.
 
-Both host paths hide `lcm_retrieve` until `LCM_ADAPTIVE_RETRIEVAL_ENABLED=true`. The other 13
-schemas remain advertised by default. `LCM_DISABLED_TOOLS` hides any named
-tool, including a flag-enabled tool. Restart after changing the loaded flags.
-The manifest still declares all 14 tools.
+Both host paths advertise 13 tools. `LCM_DISABLED_TOOLS` hides any named tool.
 
 | Tool | Use |
 |------|-----|
@@ -638,7 +633,6 @@ The manifest still declares all 14 tools.
 | `lcm_compute` | Execute supported dates, distinct counts, compatible-unit sums, directed/absolute differences, and ordering over exact cited evidence. Planning, arithmetic, and trace verification are dependency-free and provider-neutral; ambiguous or incomplete inputs fail closed. |
 | `lcm_compile_evidence` | Validate one bounded provider-neutral semantic proposal against exact stored refs and return a compact evidence brief with explicit sufficiency state and an optional canonical computation. It never returns final prose or treats model claims as finite-coverage proof. |
 | `lcm_evidence_pack` | Hydrate and validate bounded baseline exact refs in the same `lcm.db`, repair only unique in-window quote spans, preserve occurrence/observation time separation, and optionally emit an immutable canonical computation trace without prose. |
-| `lcm_retrieve` | Opt-in bounded controller for one continuous answerer tool turn. It tracks typed evidence slots, permits at most three targeted calls to existing retrieval tools, accepts only exact observed refs, caps the evidence context, and can finish through `lcm_compute`. It persists evidence views and traces, never final prose. |
 | `lcm_recent` | Retrieve recent summaries by day, week or month in the store's time zone (a store that Hermes opens empty has the zone of Hermes, every other one UTC), preferring ready rollups and transparently falling back to time-bounded leaf summaries. |
 | `lcm_load_session` | Load one ordered raw-message transcript page for an explicit `session_id`. Continues with `after_store_id` from `next_cursor`; opt into exact slice refs with `include_exact_ref=true`. |
 | `lcm_describe` | Inspect the current-session DAG or preview an `externalized_ref` without loading full content. |
@@ -1274,7 +1268,6 @@ Default scopes in Hermes (all reads stay within this profile's local LCM store):
 | `lcm_expand_query` | Current session; explicit `session_ids` selects up to 20 sessions. |
 | `lcm_compute` | Supplied exact evidence refs. |
 | `lcm_compile_evidence`, `lcm_evidence_pack` | Baseline exact refs; any retrieval probe uses cross-conversation `lcm_recall`. |
-| `lcm_retrieve` (opt-in) | Uses the scope of each retrieval tool it dispatches. |
 
 Payload reads also include compression-rotation predecessors; node expansion can follow source rows from earlier sessions.
 

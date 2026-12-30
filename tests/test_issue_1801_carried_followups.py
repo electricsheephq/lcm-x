@@ -59,7 +59,7 @@ def test_auto_sqlite_boundary(tmp_path, monkeypatch, entry, site):
         assert result["reason_code"] == "store_unavailable"
         assert result["next_path"] == "evidence_only"
         assert not result.get("context") and not result.get("computation")
-        assert not result.get("evidence") and not result.get("query_view")
+        assert not result.get("evidence")
         assert engine._store.connection.total_changes == before
 
 

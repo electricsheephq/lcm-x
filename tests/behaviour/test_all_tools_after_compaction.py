@@ -368,7 +368,6 @@ def _assert_health(responses, rows, nodes):
     assert status["session_id"] == SESSION and status["store"]["messages"] == len(rows)
     assert status["dag"]["total_nodes"] == len(nodes)
     assert status["last_compression_status"] == "compacted", status["last_compression_status"]
-    assert status["proactive_recall"]["timeout"] == 0
     sweep = status["threshold_full_sweep"]
     assert sweep["summary_prefix_tokens_after"] <= sweep["summary_prefix_target_tokens"], sweep
     inspect = responses["lcm_inspect"]

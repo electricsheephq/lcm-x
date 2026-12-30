@@ -348,20 +348,15 @@ def test_t7_assembly_renders_the_newest_nodes_oldest_first(tmp_path, monkeypatch
 
 # -- T8: a summary budget keeps the newest parts of a depth --------------------------------------------------
 
-def test_t8_summary_budget_keeps_the_newest_parts(tmp_path, monkeypatch):
+def test_t8_summary_budget_keeps_the_newest_parts(tmp_path):
     engine = _engine(tmp_path, threshold_full_sweep_enabled=False)
     ids = _depth_0_nodes(engine, 10, token_count=60, text="group" + " summary words" * 40)
     tail = _turn("tail", 5000.0)
-    seen: list[set] = []
-    original = engine._build_proactive_recall_message
-    monkeypatch.setattr(engine, "_build_proactive_recall_message",
-                        lambda messages, role, active: seen.append(set(active)) or original(messages, role, active))
     try:
         tail_tokens = tokens.count_messages_tokens(tail)
         result = engine._assemble_context(None, tail, assembly_cap_override=tail_tokens + 450)
         rendered = [node_id for _depth, node_id in _rendered(result)]
         assert 0 < len(rendered) < len(ids)
         assert rendered == ids[-len(rendered):]  # the newest parts, in today's order
-        assert seen == [set(rendered)]  # the dedupe set is exactly the rendered nodes
     finally:
         engine.shutdown()

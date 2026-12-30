@@ -154,7 +154,6 @@ def test_modes_that_choose_messages_by_what_is_shown_stay_as_they_were(recall, s
 
 
 @pytest.mark.parametrize("kwargs, args", [
-    ({"fts_anchor": False}, {}),  # proactive recall
     ({}, {"include": "verbatim"}),
 ])
 def test_other_calls_do_not_swap(recall, kwargs, args):

@@ -331,7 +331,7 @@ def test_3081_e_zero_streak_before_and_after_normal_compaction(engine):
         "context_threshold", "context_threshold_source", "context_threshold_autoraised", "threshold_tokens",
         "last_prompt_tokens", "last_input_tokens", "last_output_tokens", "last_cache_read_tokens",
         "last_cache_write_tokens", "last_reasoning_tokens", "cache_metrics_available", "cache_read_ratio",
-        "store", "dag", "config", "proactive_recall", "config_sources", "config_source_warnings",
+        "store", "dag", "config", "config_sources", "config_source_warnings",
         "ignored_config_yaml_lcm_keys", "session_filters", "source_lineage", "ingest_protection",
         "preset_suggestion", "ingest_reconciliation", "runtime_identity", "token_counter",
         "identity_migration", "lifecycle", "lifecycle_fragmentation", "summary_route", "embeddings",

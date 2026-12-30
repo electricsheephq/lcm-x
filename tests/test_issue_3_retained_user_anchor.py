@@ -167,25 +167,6 @@ def test_generated_context_order_and_query_survive_retained_user(
     )
     monkeypatch.setattr(lcm_engine, "summarize_with_escalation", _summary)
     user_prompt = {"role": "user", "content": "query this retained prompt"}
-    seen_query_messages: list[dict] = []
-
-    def proactive_recall(
-        messages: list[dict],
-        summary_role: str,
-        _active_node_ids: set,
-    ) -> dict:
-        seen_query_messages.extend(messages)
-        return {
-            "role": summary_role,
-            "content": "<relevant-memories>\nvolatile recall\n</relevant-memories>",
-        }
-
-    monkeypatch.setattr(
-        engine,
-        "_build_proactive_recall_message",
-        proactive_recall,
-    )
-
     try:
         result = engine.compress(
             [
@@ -199,13 +180,7 @@ def test_generated_context_order_and_query_survive_retained_user(
         engine.shutdown()
 
     folded_content = result[2]["content"]
-    assert seen_query_messages[0] == user_prompt
-    assert folded_content.index("[Recent Summary") < folded_content.index(
-        "<relevant-memories>"
-    )
-    assert folded_content.index("<relevant-memories>") < folded_content.index(
-        "working step"
-    )
+    assert folded_content.index("[Recent Summary") < folded_content.index("working step")
     assert id(result[2]) in mapped
     _assert_provider_sequence(result)
 

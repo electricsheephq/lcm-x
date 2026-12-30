@@ -31,7 +31,7 @@ COMPUTED_IMPORTS = {
 # Newly reached exclusions need their written reason re-audited before adding them;
 # remove exclusions that are no longer reached.
 ENGINE_REACHED_EXCLUSIONS = frozenset({
-    "adaptive_retrieval.py", "answer_contract.py", "chunking.py",
+    "answer_contract.py", "chunking.py",
     "command.py", "command_auth.py", "command_doctor.py", "command_router.py", "command_status.py",
     "command_map.py", "command_public.py",
     "day_sources.py", "doctor_dedupe.py", "message_copy.py",
