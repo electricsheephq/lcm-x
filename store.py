@@ -37,6 +37,7 @@ from .db_bootstrap import (
     ensure_external_content_fts,
     ensure_message_stem_fts,
     ensure_message_trigram_fts,
+    _failed_trigrams,
     existing_sqlite_target,
     held_checkpoint,
     require_existing_db,
@@ -717,26 +718,7 @@ def build_message_trigram_fts_spec() -> ExternalContentFtsSpec:
         state_key="fts_tri", partial=True,
         setup_sql="CREATE VIEW IF NOT EXISTS messages_tri_text AS "
                   f"SELECT store_id, content || '  ' AS content FROM messages WHERE content {script}",
-        trigger_sqls=(
-            f"""CREATE TRIGGER IF NOT EXISTS msg_fts_tri_insert AFTER INSERT ON messages
-                WHEN new.content {script} BEGIN
-                INSERT INTO messages_fts_tri(rowid, content) VALUES(new.store_id, new.content || '  ');
-            END;""",
-            f"""CREATE TRIGGER IF NOT EXISTS msg_fts_tri_delete AFTER DELETE ON messages
-                WHEN old.content {script} BEGIN
-                INSERT INTO messages_fts_tri(messages_fts_tri, rowid, content)
-                SELECT 'delete', old.store_id, old.content || '  '
-                WHERE EXISTS (SELECT 1 FROM messages_fts_tri_docsize WHERE id=old.store_id);
-            END;""",
-            f"""CREATE TRIGGER IF NOT EXISTS msg_fts_tri_update AFTER UPDATE OF content ON messages
-                WHEN old.content {script} OR new.content {script} BEGIN
-                INSERT INTO messages_fts_tri(messages_fts_tri, rowid, content)
-                SELECT 'delete', old.store_id, old.content || '  '
-                WHERE EXISTS (SELECT 1 FROM messages_fts_tri_docsize WHERE id=old.store_id);
-                INSERT INTO messages_fts_tri(rowid, content)
-                SELECT new.store_id, new.content || '  ' WHERE new.content {script};
-            END;""",
-        ),
+        trigger_sqls=(),  # No reader or other writer depends on a trigram tokenizer.
     )
 
 
@@ -1409,6 +1391,10 @@ class MessageStore:
                 value TEXT
             );
         """)
+        # Before even a migration can update a message on an older SQLite.
+        if self._conn.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name GLOB 'msg_fts_tri_*'").fetchone():
+            for event in ("insert", "update", "delete"):
+                self._conn.execute(f"DROP TRIGGER IF EXISTS main.msg_fts_tri_{event}")
         if not self._conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_msg_session_tool_call'"
         ).fetchone():
@@ -1430,7 +1416,8 @@ class MessageStore:
         self._conn.commit()
         # False: a busy writer deferred stem init, so this handle reads only the plain index.
         self._stem_usable = ensure_message_stem_fts(self._conn, build_message_stem_fts_spec())
-        self._trigram_usable = ensure_message_trigram_fts(self._conn, build_message_trigram_fts_spec())
+        self._tri_pending = threading.Event()
+        self._trigram_usable = ensure_message_trigram_fts(self._conn, build_message_trigram_fts_spec(), self._tri_pending)
 
     def _ensure_source_column(self) -> None:
         columns = {
@@ -1717,6 +1704,7 @@ class MessageStore:
                 owner_active=self._transaction_owner.owns_connection(conn),
             )
             if ids:
+                self._flush_trigrams()
                 self._mark_manual_chunk_backlog()
             return ids
 
@@ -3121,6 +3109,35 @@ class MessageStore:
     def _commit(self) -> None:
         """Commit a standalone helper; an enclosing atomic block owns its commit."""
         self._transaction_owner.commit(self._conn)
+        self._flush_trigrams()
+
+    def _flush_trigrams(self):
+        # Even SQLITE_FULL can roll the transaction back. Wait for the outermost commit.
+        conn = self._conn
+        if not getattr(self, "_trigram_usable", False) or not self._tri_pending.is_set():
+            return
+        if self.db_identity in _failed_trigrams or conn.in_transaction:
+            return
+        try:
+            self._tri_pending.clear()
+            if not conn.execute("SELECT 1 FROM tri_changes LIMIT 1").fetchone():
+                return
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("""INSERT INTO messages_fts_tri(messages_fts_tri, rowid, content)
+                    SELECT 'delete', id, prior || '  ' FROM tri_changes WHERE prior IS NOT NULL
+                    AND id IN (SELECT id FROM messages_fts_tri_docsize)""")
+                conn.execute("""INSERT INTO messages_fts_tri(rowid, content)
+                    SELECT store_id, content FROM messages_tri_text WHERE store_id IN (SELECT id FROM tri_changes)
+                    AND store_id NOT IN (SELECT id FROM messages_fts_tri_docsize)""")
+                conn.execute("DELETE FROM tri_changes")
+        except sqlite3.Error as exc:
+            self._trigram_usable = False
+            _failed_trigrams.add(self.db_identity)
+            logger.warning("Trigram writes disabled until restart: %s", exc)
+            with suppress(sqlite3.Error):
+                for event in ("insert", "update", "delete"):
+                    conn.execute(f"DROP TRIGGER IF EXISTS temp.msg_fts_tri_{event}")
 
     def _ingest_transaction_lost(self, conn=None):
         """True when a required transaction is gone (SQLite aborted it). A lazy ingest attempt before its first
@@ -3390,6 +3407,7 @@ class MessageStore:
                     raise
                 if not self._transaction_owner.owns_connection(conn):
                     self._publish_ingest_schemas()
+                    self._flush_trigrams()
                 if self._manual_chunk_backlog_pending:
                     self._mark_manual_chunk_backlog()
         return marked()
@@ -4262,6 +4280,13 @@ class MessageStore:
                 raise _HeadCopySearchNeeded(session_id)
             hits: List[Dict[str, Any]] = []
             for store_id, (score, held) in best.items():
+                # Another writer can change or delete a hit before the next background check.
+                if store_id not in found:
+                    continue
+                text = (found[store_id][4] or "").lower()
+                if _pieces.indexed and not any(piece.lower() in text for piece in held) and not any(
+                        store_id in self._messages_with_word(word, store_id, store_id) for word in _pieces.words):
+                    continue
                 # A word that stands there in another form is shown by its beginning.
                 texts = terms if by_places else [*held, *(text[:max(3, len(text) * 2 // 3)] for text in held)]
                 snippet, start, end = build_snippet_with_span(found[store_id][4], texts)

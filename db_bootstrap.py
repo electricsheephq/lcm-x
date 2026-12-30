@@ -3389,25 +3389,41 @@ def ensure_message_stem_fts(conn: sqlite3.Connection, spec: ExternalContentFtsSp
     return True
 
 
-def ensure_message_trigram_fts(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> bool:
-    """``ensure_message_stem_fts`` for the trigram index, which SQLite before 3.34 cannot write.
+_failed_trigrams: set[str] = set()
 
-    There a store that a newer SQLite gave the triggers must lose them, or no message could be stored. The
-    next open under a newer SQLite finds them missing and fills the index anew."""
-    if trigram_supported():
-        return ensure_message_stem_fts(conn, spec)
-    if not conn.execute("PRAGMA query_only").fetchone()[0] and conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ?", (_extract_trigger_name(spec.trigger_sqls[0]),)
-    ).fetchone():
-        try:
-            with conn:
-                _drop_fts_triggers(conn, spec.trigger_sqls)
-                # For a newer SQLite still at work: neither trust the index nor call it ready.
-                _stem_metadata(conn, f"{spec.state_key}_state", "backfilling")
-                _stem_metadata(conn, f"{spec.state_key}_reset", "1")
-        except sqlite3.OperationalError as exc:
-            logger.warning("%s triggers not dropped, the next open tries again: %s", spec.table_name, exc)
-    return False
+
+def ensure_message_trigram_fts(conn: sqlite3.Connection, spec: ExternalContentFtsSpec, pending=None) -> bool:
+    path = _database_path_for_connection(conn)
+    if not trigram_supported() or path in _failed_trigrams:
+        return False
+    try:
+        if conn.execute("PRAGMA query_only").fetchone()[0]:
+            return True
+        ready = _stem_metadata(conn, "fts_tri_state") == "ready"
+        if not ensure_message_stem_fts(conn, spec):
+            return False
+        # The first pre-image survives repeated edits. SQLite undoes the queue with its savepoint.
+        conn.execute("CREATE TEMP TABLE IF NOT EXISTS tri_changes(id INTEGER PRIMARY KEY, prior TEXT)")
+        from .search_query import TRIGRAM_SCRIPT_RANGES
+        conn.create_function("tri_changed", 0, pending.set if pending else lambda: None)
+        script = f"GLOB '*[{TRIGRAM_SCRIPT_RANGES}]*'"
+        for op, row, prior in (("insert", "new", "NULL"), ("delete", "old", "old.content"),
+                               ("update", "old", "old.content")):
+            event = "UPDATE OF content" if op == "update" else op
+            test = f"{row}.content {script}" + (f" OR new.content {script}" if op == "update" else "")
+            conn.execute(f"""CREATE TEMP TRIGGER IF NOT EXISTS msg_fts_tri_{op} AFTER {event} ON main.messages
+                WHEN {test} BEGIN
+                    INSERT INTO tri_changes VALUES({row}.store_id, {prior}) ON CONFLICT DO NOTHING;
+                    SELECT tri_changed();
+                END""")
+        if ready and (conn.execute("SELECT 1 FROM messages LIMIT 1").fetchone()
+                      or conn.execute("SELECT 1 FROM messages_fts_tri_docsize LIMIT 1").fetchone()):
+            dispatch_background_stem_backfill(conn, spec)
+        return True
+    except sqlite3.Error as exc:
+        _failed_trigrams.add(path)
+        logger.warning("Trigram writes disabled until restart: %s", exc)
+        return False
 
 
 def trigram_supported() -> bool:
@@ -3433,6 +3449,10 @@ def _run_stem_backfill(db_path: str, spec: ExternalContentFtsSpec, stamp: str) -
             if not disk_available():
                 return
 
+            if (spec.partial and not stamp and not conn.execute(f"SELECT 1 FROM {table}_docsize LIMIT 1").fetchone()
+                    and not conn.execute(f"SELECT 1 FROM {spec.content_table} LIMIT 1").fetchone()):
+                return
+
             def emptied() -> bool:
                 if _stem_metadata(conn, f"{key}_reset") != "1":
                     return False
@@ -3442,6 +3462,14 @@ def _run_stem_backfill(db_path: str, spec: ExternalContentFtsSpec, stamp: str) -
 
             for _ in range(2):
                 conn.execute("BEGIN IMMEDIATE")
+                if spec.partial and not conn.execute(f"SELECT 1 FROM {table}_data WHERE id=1").fetchone():
+                    # FTS5 cannot even DROP a table whose structure record is gone. Supply an empty
+                    # structure from this SQLite in the same transaction that discards the damaged index.
+                    conn.execute("CREATE VIRTUAL TABLE temp.tri_blank USING fts5(content, tokenize='trigram')")
+                    conn.execute(f"INSERT OR REPLACE INTO {table}_data SELECT * FROM temp.tri_blank_data")
+                    _drop_fts_table(conn, table)
+                    _create_stem_fts(conn, spec)
+                    _stem_metadata(conn, f"{key}_state", "backfilling")
                 emptied()
                 conn.commit()
                 # Page by key, 1000 existing rows at a time: sparse or imported store_ids cost no
@@ -3484,12 +3512,27 @@ def _run_stem_backfill(db_path: str, spec: ExternalContentFtsSpec, stamp: str) -
                     return
                 conn.execute("BEGIN IMMEDIATE")
                 if spec.partial:
-                    # Counting the wanted rows would read every message under the write lock. The pages covered
-                    # every id up to ``last``, and the triggers every message stored or changed since the start.
+                    # Another writer can append past the last page.
                     complete = conn.execute(f"SELECT 1 {missing} LIMIT 1", (last, 2**63 - 1)).fetchone() is None
                 else:
                     complete = (conn.execute(f"SELECT COUNT(*) FROM {table}_docsize").fetchone()
                                 == conn.execute("SELECT COUNT(*) FROM messages").fetchone())
+                if (spec.partial and complete and _stem_metadata(conn, f"{key}_reset") != "1"
+                        and conn.execute(f"SELECT 1 FROM {table}_docsize LIMIT 1").fetchone()):
+                    # The word index retains no old text. FTS5 compares postings with the live view,
+                    # including edits with unchanged lengths and row counts, after filling missing ids.
+                    try:
+                        conn.execute(f"INSERT INTO {table}({table}, rank) VALUES('integrity-check', 1)")
+                    except sqlite3.DatabaseError as exc:
+                        if not _is_fts_corruption_error(str(exc)):
+                            raise
+                        conn.rollback()
+                        conn.execute("BEGIN IMMEDIATE")
+                        _drop_fts_table(conn, table)
+                        _create_stem_fts(conn, spec)
+                        _stem_metadata(conn, f"{key}_state", "backfilling")
+                        conn.commit()
+                        continue
                 if complete and _stem_metadata(conn, f"{key}_reset") != "1" and not _fts_missing_triggers(conn, spec):
                     _mark_stem_ready(conn, spec)
                     conn.commit()
@@ -3500,9 +3543,10 @@ def _run_stem_backfill(db_path: str, spec: ExternalContentFtsSpec, stamp: str) -
         logger.exception("Background %s backfill failed; leaving state backfilling", table)
     finally:
         try:
-            with closing(writer_connection(db_path, timeout=0.05)) as cleanup:
-                cleanup.execute("DELETE FROM metadata WHERE key=? AND value=?", (f"{key}_claim", stamp))
-                cleanup.commit()
+            if stamp:
+                with closing(writer_connection(db_path, timeout=0.05)) as cleanup:
+                    cleanup.execute("DELETE FROM metadata WHERE key=? AND value=?", (f"{key}_claim", stamp))
+                    cleanup.commit()
         except sqlite3.Error:
             logger.warning("Could not clear %s backfill claim; it will expire", table)
         with _stem_lock:
@@ -3522,12 +3566,19 @@ def dispatch_background_stem_backfill(conn: sqlite3.Connection, spec: ExternalCo
         running = _stem_threads.get((db_path, spec.table_name))
         if running is not None and running.is_alive():
             return
+        if spec.partial and _stem_metadata(conn, "fts_tri_state") == "ready":
+            # A settled store can need only reads. Don't take the writer lock just to find out.
+            thread = threading.Thread(target=_run_stem_backfill, args=(db_path, spec, ""), daemon=True)
+            _stem_threads[(db_path, spec.table_name)] = thread
+            thread.start()
+            return
         stamp = str(time.time())
         try:
             with closing(writer_connection(db_path, timeout=INTEGRITY_SCAN_CLAIM_BUSY_TIMEOUT_MS / 1000)) as claim:
                 claim.execute("BEGIN IMMEDIATE")
                 previous = _stem_metadata(claim, f"{spec.state_key}_claim")
-                if previous and float(stamp) - float(previous) < INTEGRITY_SCAN_STALE_SECONDS:
+                # Trigram pages recheck missing ids under the lock. A killed writer's claim need not delay them.
+                if not spec.partial and previous and float(stamp) - float(previous) < INTEGRITY_SCAN_STALE_SECONDS:
                     return
                 _stem_metadata(claim, f"{spec.state_key}_claim", stamp)
                 claim.commit()

@@ -44,7 +44,8 @@ def test_older_release_writes_a_store_with_the_index(tmp_path, old_tree, host_ro
     report = run_old(old_tree(release, PINS), tmp_path, host_root, OLD_WRITER)
     assert report["had_index"] and report["ids"][0] in report["found"] and report["ids"][3] in report["english"]
     with closing(MessageStore(path)) as store:
-        assert complete(store.connection)  # the triggers worked under the old release: nothing to fill
+        boot.join_background_stem_backfills(30)
+        assert complete(store.connection)
         hits = store.search("旧版本修改过了", allow_operators=True, stemmed=True, sort="relevance")
         assert hits[0]["store_id"] == report["ids"][1] and store._last_fts_index == "trigram"
 

@@ -108,12 +108,12 @@ def test_only_messages_in_these_scripts_are_indexed_and_changes_follow(tmp_path)
         ids = fill(store, *NOISE, *FACTS.values())
         conn = store.connection
         assert len(indexed(conn)) == WANTED and complete(conn)
-        conn.execute("UPDATE messages SET content = 'now English' WHERE store_id = ?", (ids[0],))
-        conn.execute("UPDATE messages SET content = '现在是中文' WHERE store_id = ?", (ids[5],))
-        conn.execute("UPDATE messages SET content = '第二次修改' WHERE store_id = ?", (ids[5],))
-        conn.execute("UPDATE messages SET content = NULL WHERE store_id = ?", (ids[1],))
-        conn.execute("DELETE FROM messages WHERE store_id IN (?, ?)", (ids[2], ids[6]))
-        conn.commit()
+        with store.atomic():
+            conn.execute("UPDATE messages SET content = 'now English' WHERE store_id = ?", (ids[0],))
+            conn.execute("UPDATE messages SET content = '现在是中文' WHERE store_id = ?", (ids[5],))
+            conn.execute("UPDATE messages SET content = '第二次修改' WHERE store_id = ?", (ids[5],))
+            conn.execute("UPDATE messages SET content = NULL WHERE store_id = ?", (ids[1],))
+            conn.execute("DELETE FROM messages WHERE store_id IN (?, ?)", (ids[2], ids[6]))
         assert len(indexed(conn)) == WANTED - 2 and complete(conn)
 
 
@@ -171,7 +171,7 @@ def test_messages_the_index_leaves_out_never_cost_the_write_lock(tmp_path, monke
         assert not any("COUNT(*)" in sql.upper() for sql in statements)
 
 
-def test_a_ready_store_opens_with_reads_only(tmp_path):
+def test_a_ready_store_sets_up_only_temporary_objects_on_the_opening_connection(tmp_path):
     path = tmp_path / "lcm.db"
     with closing(MessageStore(path)) as store:
         fill(store, *FACTS.values())
@@ -179,7 +179,7 @@ def test_a_ready_store_opens_with_reads_only(tmp_path):
         statements = []
         conn.set_trace_callback(statements.append)
         assert boot.ensure_message_trigram_fts(conn, build_message_trigram_fts_spec())
-        assert len(statements) <= 4 and all(sql.lstrip().upper().startswith(("SELECT", "PRAGMA")) for sql in statements)
+        assert all(sql.lstrip().upper().startswith(("SELECT", "PRAGMA", "CREATE TEMP ")) for sql in statements)
 
 
 def test_a_missing_trigger_empties_and_fills_the_index_again(tmp_path):
@@ -202,8 +202,7 @@ def test_sqlite_without_trigram_stores_and_searches_as_before(tmp_path, monkeypa
     with monkeypatch.context() as old:
         old.setattr(boot, "trigram_supported", lambda: False)
         with closing(MessageStore(path)) as store:
-            # Another process must neither trust the index nor call it ready.
-            assert [store._index_state(f"fts_tri_{key}") for key in ("state", "reset")] == ["backfilling", "1"]
+            assert not store.connection.execute("SELECT 1 FROM sqlite_temp_master WHERE name LIKE 'msg_fts_tri%'").fetchone()
             assert not store.connection.execute("SELECT 1 FROM sqlite_master WHERE name LIKE 'msg_fts_tri%'").fetchone()
             fill(store, "没有这个分词器也能保存重启")
             assert store.search("重启", allow_operators=True, stemmed=True) and store._last_fts_index == "plain"
@@ -604,7 +603,7 @@ def test_the_read_only_reader_uses_a_ready_index_only(engine):
     conn.execute("PRAGMA query_only=ON")  # as for the reads of a running engine: it stays on
     assert engine._store._piece_list("row") and conn.execute("PRAGMA query_only").fetchone()[0] == 1
     conn.execute("PRAGMA query_only=OFF")
-    conn.execute("DROP TRIGGER msg_fts_tri_insert")  # the state still says ready
+    boot._stem_metadata(conn, "fts_tri_state", "backfilling")
     conn.commit()
     assert index() == "plain"
 
@@ -631,10 +630,8 @@ def test_filling_takes_small_pages_and_sees_a_message_missed_at_the_end(unfilled
     def at_the_end(db_path):
         pages.append(len(indexed(conn)))
         if len(pages) == 6:  # one look at the start, four pages, and the one before the final check
-            conn.execute("DROP TRIGGER msg_fts_tri_insert")
-            fill(unfilled, "触发器没有看到的消息")
-            conn.execute(spec.trigger_sqls[0])
-            conn.commit()
+            with closing(sqlite3.connect(unfilled.db_path)) as other, other:
+                other.execute("INSERT INTO messages(session_id, role, content, timestamp) VALUES('s','user','新增消息',1)")
         return real(db_path)
 
     def pause(seconds):
@@ -676,23 +673,13 @@ def test_a_repair_does_not_wait_for_the_filling_which_begins_again(unfilled, mon
         boot.join_background_integrity_scans(but="messages_fts_tri")
 
 
-def test_an_index_that_lost_its_triggers_meanwhile_is_not_called_ready(unfilled, monkeypatch):
-    conn, spec, seen = unfilled.connection, build_message_trigram_fts_spec(), []
-
-    def pause(seconds):
-        seen.append(seconds)
-        if len(seen) == 2:  # another process with an older SQLite opens the store
-            with monkeypatch.context() as older:
-                older.setattr(boot, "trigram_supported", lambda: False)
-                assert not boot.ensure_message_trigram_fts(conn, spec)
-
-    monkeypatch.setattr(boot.time, "sleep", pause)
+def test_an_older_writer_cannot_remove_the_live_writers_triggers(unfilled, monkeypatch):
+    conn, spec = unfilled.connection, build_message_trigram_fts_spec()
+    with closing(sqlite3.connect(unfilled.db_path)) as older, monkeypatch.context() as old:
+        old.setattr(boot, "trigram_supported", lambda: False)
+        assert not boot.ensure_message_trigram_fts(older, spec)
     boot._run_stem_backfill(str(unfilled.db_path), spec, "one")
-    fill(unfilled, "触发器没有看到的消息")
-    assert unfilled._index_state("fts_tri_state") == "backfilling"
-    assert unfilled.search("触发器", allow_operators=True, stemmed=True)  # by the scan
-    with closing(MessageStore(unfilled.db_path)):
-        boot.join_background_stem_backfills(30)
+    fill(unfilled, "触发器看到的消息")
     assert len(indexed(conn)) == 351 and complete(conn)
 
 
@@ -757,3 +744,54 @@ def test_closing_one_store_waits_for_both_its_indexes_only(tmp_path, monkeypatch
     stem.join.assert_called_once()
     tri.join.assert_called_once()
     other.join.assert_not_called()
+
+
+def test_only_this_writer_sees_the_triggers_and_old_ones_are_removed(tmp_path):
+    path = tmp_path / "lcm.db"
+    with closing(MessageStore(path)) as store:
+        with closing(sqlite3.connect(path)) as other:
+            for op in ("insert", "update", "delete"):
+                other.execute(f"CREATE TRIGGER IF NOT EXISTS msg_fts_tri_{op} AFTER {op} ON messages BEGIN SELECT 1; END")
+    with closing(MessageStore(path)) as store, closing(sqlite3.connect(path)) as other:
+        assert not other.execute("SELECT name FROM sqlite_master WHERE name LIKE 'msg_fts_tri_%'").fetchall()
+        assert len(store.connection.execute("SELECT name FROM sqlite_temp_master WHERE name LIKE 'msg_fts_tri_%'").fetchall()) == 3
+
+
+def test_a_damaged_index_cannot_abort_a_message_transaction(tmp_path, caplog):
+    path = tmp_path / "lcm.db"
+    with closing(MessageStore(path)) as store:
+        conn = store.connection
+        first, second = fill(store, "昨日的消息", "要删除的消息")
+        conn.execute("DELETE FROM messages_fts_tri_data")
+        conn.commit()
+        third, = fill(store, "新增的消息")
+        with store.atomic():
+            conn.execute("UPDATE messages SET content='修改的消息' WHERE store_id=?", (first,))
+            conn.execute("DELETE FROM messages WHERE store_id=?", (second,))
+        conn.execute("DELETE FROM messages")
+        conn.rollback()
+        assert conn.execute("SELECT store_id, content FROM messages ORDER BY store_id").fetchall() == [
+            (first, "修改的消息"), (third, "新增的消息")]
+        assert len([r for r in caplog.records if "trigram" in r.message.lower()]) == 1
+    # A fresh process can repair the index. Other handles here must leave it alone.
+    with closing(MessageStore(path)) as other:
+        assert not other._trigram_usable
+    boot._failed_trigrams.discard(str(path.resolve()))
+    with closing(MessageStore(path)) as repaired:
+        boot.join_background_stem_backfills(10)
+        assert complete(repaired.connection)
+
+
+def test_an_outdated_hit_is_not_shown_even_before_reopening(tmp_path, monkeypatch):
+    path = tmp_path / "lcm.db"
+    monkeypatch.setattr(MessageStore, "_index_is_quicker", lambda *a: True)
+    with closing(MessageStore(path)) as store:
+        fill(store, "昨日的消息", "昨日的消息")
+        with closing(sqlite3.connect(path)) as old, old:
+            old.execute("UPDATE messages SET content='今天的通知' WHERE store_id=1")
+            old.execute("DELETE FROM messages WHERE store_id=2")
+        assert not ids(store, "昨日的消息")
+    with closing(MessageStore(path)) as store:
+        boot.join_background_stem_backfills(10)
+        assert complete(store.connection)
+        assert ids(store, "今天的通知") == [1]

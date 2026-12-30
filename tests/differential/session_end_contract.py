@@ -43,7 +43,6 @@ EVENT_SPAN_INDEX = (
 TRIGRAM_OBJECTS = {
     *(('table', 'messages_fts_tri' + part, 'messages_fts_tri' + part)
       for part in ('', '_config', '_data', '_docsize', '_idx')),
-    *(('trigger', 'msg_fts_tri_' + event, 'messages') for event in ('delete', 'insert', 'update')),
     ('view', 'messages_tri_text', 'messages_tri_text'),
 }
 TRIGRAM_ROWS = {'metadata': ('fts_tri_state', 'ready'), 'lcm_migration_state': ('fts_tri_v1',)}

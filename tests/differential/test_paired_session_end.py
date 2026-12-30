@@ -466,7 +466,7 @@ def test_schema_delta_allows_only_the_exact_tool_call_index(change, accepted):
 
 
 @pytest.mark.parametrize('change, error', (
-    ('exact', None), ('trigger missing', 'schema changed'), ('extra trigger', 'schema changed'),
+    ('exact', None), ('persistent trigger', 'schema changed'), ('extra trigger', 'schema changed'),
     ('unfinished', 'tables changed'), ('message changed', 'tables changed'),
 ))
 def test_schema_delta_allows_only_the_whole_trigram_index(tmp_path, change, error):
@@ -476,8 +476,8 @@ def test_schema_delta_allows_only_the_whole_trigram_index(tmp_path, change, erro
     conn = store.connection
     try:
         store.append('s', {'role': 'user', 'content': 'plain'})
-        if change == 'trigger missing':
-            conn.execute('DROP TRIGGER msg_fts_tri_update')
+        if change == 'persistent trigger':
+            conn.execute('CREATE TRIGGER main.msg_fts_tri_update AFTER UPDATE ON messages BEGIN SELECT 1; END')
         if change == 'extra trigger':
             conn.execute('CREATE TRIGGER msg_fts_tri_more AFTER INSERT ON messages BEGIN SELECT 1; END')
         if change == 'unfinished':

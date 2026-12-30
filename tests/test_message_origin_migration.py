@@ -21,15 +21,15 @@ SHAPES = ("no-origin", "no-source", "column", "nullable", "indexed")
 # Captured on the pre-refactor tree, with the same assertions and fixtures below.
 # S0 DECLARE: regenerated for two nullable sender TEXT columns, schema_version still 5.
 # #2975 adds the partial tool-call index to each shape with schema_version still 5.
-# The trigram index adds its table, view and triggers to each shape with schema_version still 5.
+# The trigram index adds its table and view to each shape with schema_version still 5.
 SCHEMA_HASHES = {
-    "no-origin": "ff9f1878c8791206d444ee27aa31cd429a15b8bc1aa031e46ec7c5c8a99e8386",
-    "no-source": "a50322bcc7febcfee45f70296784da1d3822814c98b47e738a016dfd48bc123d",
-    "column": "7bcd32333b0f97f09145d52688a3204084412813d983ffe856b024188f58d871",
-    "nullable": "a5c444d51910cbf669a87f03665770c78f0ce69d6e26010eafaddde257d9888e",
-    "indexed": "7bcd32333b0f97f09145d52688a3204084412813d983ffe856b024188f58d871",
-    "fresh": "1310a2a45093c2f2f8f53ca73a7ce247ef6bd6ea5a732c2cb77d8c38ce8d35a0",
-    "v0.26.2": "47b0198675d501b8799df96adecc6a2c191dfe8e90a72b649dc20a1c11b2cb01",
+    "no-origin": "c136d8330faa3062836f8d2df46ad52e96ad159d13cb2686d171e889e66d42d4",
+    "no-source": "36e546828480d30b661a1478a70aaa6f8ba2d0da85dedb168b6eeef250f427c1",
+    "column": "491ce5cd4fb79aa1a0c6750ac39be1d827608e3fb2de7a6780d62b8d31744cc0",
+    "nullable": "57c010eb469217dcb6b17619701ad27bf9ea8d4ea1fc25cf40cbea6faeb93a5c",
+    "indexed": "491ce5cd4fb79aa1a0c6750ac39be1d827608e3fb2de7a6780d62b8d31744cc0",
+    "fresh": "d9454a913d9d11543a5b749c9f054413e3fefce0a050dfdfcca3bf165662fb4b",
+    "v0.26.2": "c7d8eda8e983ff61335aa05f393ee92d7a63f62a4f4de77c878044b4d74655a9",
 }
 
 
