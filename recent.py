@@ -2448,7 +2448,14 @@ def _read_other_chats(conn, engine, said_here, window, now, family, enabled, tim
         indexed = timed and has_event_time_index(conn)
         reach = [(window.calendar.day(max(first, lo)), window.calendar.day(min(last, hi - 0.001))) for session in refused for first, last in conn.rows(
             "SELECT coalesce(earliest_at, created_at), coalesce(latest_at, created_at) FROM summary_nodes WHERE session_id = ? "
-            "AND coalesce(earliest_at, created_at) < ? AND coalesce(latest_at, created_at) >= ?", (session, hi, lo))]
+            "AND coalesce(earliest_at, created_at) < ? AND coalesce(latest_at, created_at) >= ? AND EXISTS ("
+            "WITH RECURSIVE sources(kind, ids) AS (SELECT summary_nodes.source_type, summary_nodes.source_ids "
+            "UNION SELECT n.source_type, n.source_ids FROM sources s CROSS JOIN "
+            "json_each(CASE WHEN json_valid(s.ids) THEN s.ids END) j "
+            "JOIN summary_nodes n ON n.node_id = j.value WHERE s.kind = 'nodes' AND j.type = 'integer') "
+            "SELECT 1 FROM sources s CROSS JOIN json_each(CASE WHEN json_valid(s.ids) THEN s.ids END) j "
+            "JOIN messages m ON m.store_id = j.value WHERE s.kind = 'messages' AND j.type = 'integer' "
+            "AND m.conversation_id = ?)", (session, hi, lo, conversation))]
         spans = {first + n * _DAY for first, last in reach for n in range((last - first).days + 1)}
         if not adds:
             for session in _snapshot_raw_sessions(conn, sorted(refused), engine)[0]:
