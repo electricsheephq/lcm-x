@@ -174,17 +174,16 @@ def test_a_move_costs_at_most_45_texts_and_older_days_come_when_asked_for(older)
 
 
 def test_periods_from_an_invalidation_already_queued_wait_while_new_events_release_them(older):
-    """Rollups were turned on late: without this an old week would bring its days, they the next week, and so on."""
+    """An old day beyond the 45 waits, also if it only stands in the queue: its week would bring its days, and so on."""
     h = older(60)
     with h.store.connection as conn:
-        conn.execute("DELETE FROM lcm_rollups WHERE period_kind='day' AND period_start<'2026-05-27'")
         conn.execute("DELETE FROM lcm_rollups WHERE (period_kind, period_start) IN "
                      "(('week', '2026-04-06'), ('month', '2026-04-01'))")
     pending_day = date(2026, 4, 8)
     h.leaf(days._ts(pending_day, 4), "An invalidation pending at the update.")
     h.update()
     h.settle()
-    assert min(start for kind, start in _texts(h) if kind == "day") == "2026-05-27" and len(h.calls) < 20
+    assert min(start for kind, start in _texts(h) if kind == "day") > "2026-05-01" and len(h.calls) <= 45
     targets = (("day", str(pending_day)), ("week", "2026-04-06"), ("month", "2026-04-01"))
 
     def fingerprints():
@@ -197,6 +196,29 @@ def test_periods_from_an_invalidation_already_queued_wait_while_new_events_relea
     assert fingerprints() == [None] * 3
     h.settle()
     assert ("day", str(pending_day)) in _texts(h)
+
+
+def test_the_newest_days_count_for_the_batch_also_when_they_only_stand_in_the_queue_of_changes(older):
+    """A day that no pass has seen has no row yet. It comes before older days that have one."""
+    h = older(3)
+    conn = h.dag.connection
+    with conn:
+        conn.execute("DELETE FROM lcm_rollups WHERE period_kind='day' AND period_start='2026-06-11'")
+    h.leaf(days._ts(LAST, 3), "Only in the queue.")
+    h.leaf(days._ts(LAST - timedelta(days=60), 3), "Queued, too, and old.")
+    h.update()
+    h.settle()
+    assert {("day", "2026-06-11"), ("day", "2026-04-12")} <= _texts(h) and len(h.calls) < 45
+
+
+def test_the_older_way_of_building_leaves_parked_days_alone(older):
+    h = older(120)
+    h.update()
+    h.settle()
+    h.calls.clear()
+    h.config.rollup_from_first_level = False
+    h.settle()
+    assert len(h.calls) <= 2  # The day that ends while the clock runs on, and nothing of the parked history.
 
 
 def test_going_back_to_utc_days_costs_no_more_than_the_way_there(older):

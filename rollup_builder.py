@@ -76,6 +76,7 @@ _PENDING_ROLLUPS_SQL = """
     FROM lcm_rollups
     WHERE scope = ?
       AND status = 'stale'
+      AND source_fingerprint IS NOT 'waits:'
       AND period_kind = 'day'
       AND period_start < ?
       AND (built_at IS NULL OR built_at <= ?)
@@ -88,6 +89,7 @@ _CATCHUP_ROLLUPS_SQL = """
     FROM lcm_rollups
     WHERE scope = ?
       AND status = 'stale'
+      AND source_fingerprint IS NOT 'waits:'
       AND {period_filter}
       AND period_start < ?
       AND built_at > ?
@@ -105,6 +107,7 @@ _PENDING_AGGREGATES_SQL = """
     FROM lcm_rollups
     WHERE scope = ?
       AND status = 'stale'
+      AND source_fingerprint IS NOT 'waits:'
       AND period_kind IN ('week', 'month')
       AND period_start < ?
       AND (built_at IS NULL OR built_at <= ?)

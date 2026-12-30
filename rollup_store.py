@@ -313,7 +313,23 @@ class RollupStore:
 
     def _limit_move(self) -> None:
         """Queue at most 45 periods across the store, counting each day's parents."""
-        conn, keep = self._conn, set()
+        conn, keep, queued = self._conn, set(), set()
+        # A day that so far stands only in the queue of changes has no row yet. In a chat with day texts it counts, too;
+        # a finished chat that never had any gets none here, so it must not take the place of others.
+        for scope, first, last in conn.execute(
+            "SELECT scope, MIN(covered_start, covered_end), MAX(covered_start, covered_end) FROM lcm_rollup_invalidations "
+            "WHERE scope IN (SELECT scope FROM lcm_rollups WHERE summary <> '') ORDER BY 3 DESC LIMIT 256",
+        ).fetchall():
+            day, first = self.calendar.day(float(last)), self.calendar.day(float(first))
+            while day >= first and len(queued) < _DAY_MOVE_PERIODS:
+                queued.add((day, scope))
+                day -= timedelta(days=1)
+        conn.executemany(
+            "INSERT OR IGNORE INTO lcm_rollups(period_kind, period_start, scope, status, source_fingerprint) "
+            "VALUES (?, ?, ?, 'stale', ?)", (
+                (kind, start, scope, WAITS_FINGERPRINT) for day, scope in queued
+                for kind, start in zip(("day", "week", "month"), self._period_starts_for_day(day))),
+        )
         rows = conn.execute("""
             SELECT period_start, scope FROM lcm_rollups
             WHERE period_kind='day' ORDER BY period_start DESC, scope

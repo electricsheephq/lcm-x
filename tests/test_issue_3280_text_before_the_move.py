@@ -4,12 +4,13 @@ import json
 import re
 import sqlite3
 from contextlib import closing
-from datetime import date
+from datetime import date, datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 
-from hermes_lcm import rollup_builder
-from hermes_lcm.rollup_periods import stored_rollup_zone
+from hermes_lcm import recent, rollup_builder
+from hermes_lcm.rollup_periods import RollupCalendar, stored_rollup_zone
 from tests import test_issue_3280_local_days as days
 from tests.test_issue_3280_existing_stores import older  # noqa: F401
 from tests.test_issue_3280_own_day import BKK, host, opened  # noqa: F401
@@ -135,6 +136,19 @@ def test_yesterday_recovers_all_60_facts_from_a_finished_computer_chat(older, op
     assert restored == facts and "following-day-fact" not in json.dumps(answer)
     assert len(calls) == before + 1
     assert not any(scope == closed for scope, _ in scheduled)
+
+
+def test_a_question_asks_again_for_a_day_of_a_finished_chat_whose_text_failed(older):  # noqa: F811
+    h = older(3)
+    h.update()
+    h.settle()
+    conn = h.store.connection
+    with conn:
+        conn.execute("UPDATE lcm_rollups SET status='failed', failed_at=built_at WHERE period_kind='day' AND period_start='2026-06-10'")
+    window = SimpleNamespace(calendar=RollupCalendar(BKK), start=datetime(2026, 6, 9, 17, tzinfo=timezone.utc),
+                             end=datetime(2026, 6, 11, 17, tzinfo=timezone.utc))
+    assert ("day", "2026-06-10") in recent._moved_day_seeds(conn, days.SCOPE, window, 16, include_queued=True)
+    assert not recent._moved_day_seeds(conn, days.SCOPE, window, 16)
 
 
 def test_parked_history_alone_does_not_schedule_a_follow_up(older):  # noqa: F811
