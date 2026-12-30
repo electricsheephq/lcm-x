@@ -3807,8 +3807,12 @@ class CompactionMixin:
         self._compaction_request.below_threshold_cleanup_only = False
         self._compaction_request.automatic_request = False
         self._compaction_request.hold_fit_only_requested = False
-        published = self.__dict__.pop("_prepared_publication", None)
+        published = self.__dict__.get("_prepared_publication")
         state.prepared_since_pass = published is not None and published == self._emission_binding()
+        # A held return can grow by the new summaries alone. Hermes may keep the previous
+        # list, so offer those summaries again on the next pass of the same conversation.
+        if not (state.hold_fit_only_requested and state.prepared_since_pass):
+            self.__dict__.pop("_prepared_publication", None)
 
         if not messages:
             self._last_compression_status = "noop"

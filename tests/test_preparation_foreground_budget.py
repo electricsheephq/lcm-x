@@ -344,10 +344,13 @@ def test_hidden_gap_publishes_in_the_job_that_closes_it_only_if_current(
             monkeypatch.setattr(engine, "_hold_fit_only_applies", lambda *_: True)
             shown = history[:int(system)] + history[int(system) + len(first.covered_store_ids):]
             provider.calls.clear()
-            result = engine.compress(shown, current_tokens=175_000)
-            assert not provider.calls and engine._last_compression_noop_reason == "held"
-            assert result[-2:] == shown[-2:]
-            assert all(f"node {node.node_id})]" in str(result) for node in engine._summary_frontier_nodes())
+            # Hermes can send the old list again when adding the summary did not shorten it.
+            for _ in range(2):
+                result = engine.compress(shown, current_tokens=175_000)
+                assert not provider.calls and engine._last_compression_noop_reason == "held"
+                assert result[-2:] == shown[-2:]
+                for node in engine._summary_frontier_nodes():
+                    assert str(result).count(f"node {node.node_id})]") == 1
     finally:
         engine.shutdown()
 

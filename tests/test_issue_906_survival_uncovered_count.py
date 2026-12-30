@@ -54,6 +54,8 @@ def test_held_ceiling_plain_fit_counts_actual_dropped_rows(tmp_path, monkeypatch
             for label in ("Earlier turns", "Earlier turns again"):
                 engine._dag.add_node(SummaryNode(session_id="S", summary=label, source_ids=all_ids))
         calls = _capture_record(engine, monkeypatch)
+        # A plain fit is needed only when the request, including host overhead, exceeds the window.
+        engine.context_length = engine._survival_measure(view)
         engine._start_sweep_budget_hold()
         with caplog.at_level(logging.INFO, logger="hermes_lcm"):
             result = engine.compress(view, current_tokens=engine._survival_measure(view) + 800)

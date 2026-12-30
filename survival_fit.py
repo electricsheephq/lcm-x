@@ -460,6 +460,13 @@ class SurvivalFitMixin:
                 retry[1] is not None and self._survival_measure(result[_survival_list_start(result):]) <= retry[1])):
             return result
         at_risk, plan = exit_fit and window_budget is not None and before > window_budget, None
+        # A held pass cannot make a summary. While the request fits, keep the coverage check
+        # even inside the reserve. Neither a plain fit nor a repeated step cut requires coverage.
+        if (fit_cause == "held" and (observed_tokens or 0) <= self.context_length
+                and before + self._survival_host_overhead(messages, observed_tokens) <= self.context_length):
+            if not exit_fit:
+                return result
+            at_risk = drop_steps = False
         doubt = retry or refit_without_omission or after_exception or self._last_compression_status == "error"
         lighter = result if doubt or not any(isinstance(row, dict) and row.get("role") == "tool" for row in result) else (
             self._stub_large_tool_results_for_active_replay(result))
