@@ -32,7 +32,7 @@ def test_three_ready_pieces_and_thirteen_shortened_results(tmp_path, monkeypatch
         engine.shutdown()
 
 
-def test_a_missed_trial_writes_nothing_and_waits_for_the_next_leaf(tmp_path, monkeypatch):
+def test_a_missed_trial_writes_nothing_and_is_not_repeated(tmp_path, monkeypatch):
     engine = _engine(tmp_path, background_merge_prep_enabled=True, proactive_recall_enabled=False)
     try:
         state = _CompressionState(prep_enabled=True, promoted_leaves=1, leaf_passes=1, depth_target_tokens=20_000,
@@ -44,9 +44,9 @@ def test_a_missed_trial_writes_nothing_and_waits_for_the_next_leaf(tmp_path, mon
             return []
 
         monkeypatch.setattr(engine, "_assemble_committed_compaction_context", assemble)
-        # Condensation and leaf admission see the same miss. A paid leaf changes the list.
+        # Condensation and leaf admission see the same miss. After a paid leaf the pass goes on to its ordinary end.
         for state.leaf_passes in (1, 1, 2):
             assert not engine._prepared_work_is_enough(state)
-        assert attempts == [(1, False), (2, False)]
+        assert attempts == [(1, False)]
     finally:
         engine.shutdown()

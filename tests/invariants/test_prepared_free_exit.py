@@ -70,14 +70,14 @@ def test_a_failed_payload_write_keeps_the_ordinary_pass(prepared_engine, provide
     assert provider.calls and result[-2:] == view[-2:]
 
 
-def test_one_paid_leaf_is_enough_for_a_near_miss(prepared_engine, provider):
+def test_a_pass_that_has_to_pay_goes_on_to_its_ordinary_end(prepared_engine, provider):
+    """Stopping after one leaf left the chat just below the line: more compactions, and more of them with a wait."""
     engine = prepared_engine
     view = tool_view(pairs=5, prefix=_view(40)[1:])
     _prepare(engine, view, 1)
     provider.calls.clear()
     result = engine.compress(view, current_tokens=count_messages_tokens(view))
-    assert len(provider.calls) == 1
-    assert len(_leaf_sources(engine)) == 2 and count_messages_tokens(result) <= 39_000
+    assert len(provider.calls) == 11 and count_messages_tokens(result) <= 39_000
 
 
 def test_a_refused_second_piece_gets_its_replacement(prepared_engine, provider, monkeypatch):
@@ -95,7 +95,7 @@ def test_a_refused_second_piece_gets_its_replacement(prepared_engine, provider, 
     monkeypatch.setattr(engine, "_prepared_chunk_consumption", refuse_second)
     provider.calls.clear()
     engine.compress(view, current_tokens=count_messages_tokens(view))
-    promoted, replacement = _leaf_sources(engine)
+    promoted, replacement, *_later = _leaf_sources(engine)
     assert promoted == list(first.covered_store_ids)
     assert replacement[:len(second.covered_store_ids)] == list(second.covered_store_ids)
     assert provider.calls

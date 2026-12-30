@@ -3355,8 +3355,8 @@ class CompactionMixin:
             for key, value in zip(keys, saved):
                 self._write_compaction_metadata(key, json.dumps(value, sort_keys=True), skip_unchanged=True)
             self._pending_emission_candidates = pending
-            logger.warning("LCM stub-first exit: the final assembly missed the target (tokens=%d, target=%d); "
-                           "taking the normal path", after, target)
+            logger.warning("LCM %s exit: the final assembly missed the target (tokens=%d, target=%d); "
+                           "taking the normal path", "prepared" if leaf else "stub-first", after, target)
             return None
         if leaf:  # Committed leaves still take the ordinary condensation and completion path.
             return candidate
@@ -4256,7 +4256,9 @@ class CompactionMixin:
         if prompt - int(round(max(0, saved) * state.depth_token_scale)) > line:
             # Aged tool results can shrink again at assembly. Try the whole remaining list after
             # promotion, before paying for a leaf or merge. Never count an eviction as a saving.
-            if state.leaf_passes == state.prepared_trial_pass and not state.prepared_exit_fits:
+            # Not after a paid leaf: stopping just below the line would make the chat wait again a few turns later.
+            if not state.prepared_exit_fits and (state.leaf_passes != state.promoted_leaves
+                                                 or state.leaf_passes == state.prepared_trial_pass):
                 return False
             if not state.prepared_exit_fits:
                 state.prepared_trial_pass = state.leaf_passes
@@ -6041,7 +6043,7 @@ class CompactionMixin:
             state.cover_notes_written += 1
             state.max_leaf_passes += 1
         state.leaf_passes += 1
-        state.prepared_exit_fits = False
+        state.prepared_exit_fits, state.pre_condensation_context = False, []
         # A carrier's summary prefix is rendered again after the leaf.
         credited_rows = []
         for row in leaf.source_lookup_chunk:
