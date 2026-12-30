@@ -336,7 +336,9 @@ class SurvivalFitMixin:
     """Mixed into LCMEngine; reads ``self._store``, ``self._config`` and ``self.context_length``."""
 
     def _in_tool_turn(self, messages):
-        return next((row.get("role") != "user" for row in reversed(messages)
+        # A user row right after a tool result can be a notice in the same turn.
+        return next((row.get("role") != "user" or (i < len(messages) and messages[-i - 1].get("role") == "tool")
+                     for i, row in enumerate(reversed(messages), 1)
                      if row.get("role") in ("user", "tool") or row.get("tool_calls")), False)
 
     def _survival_measure(self, messages, budget=None) -> int:

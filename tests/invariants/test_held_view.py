@@ -138,6 +138,21 @@ def test_covered_turns_leave_room_for_the_next_turns(tmp_path, _isolated, system
         engine.shutdown()
 
 
+def test_user_after_tool_result_stays_in_tool_turn_even_for_a_new_question_after_a_cutoff(tmp_path, _isolated):
+    engine = _engine(tmp_path, background_leaf_prep_enabled=False)
+    try:
+        question = {"role": "user", "content": "check the files"}
+        turn = [question, *tool_pair("read", "contents")]
+        answer = {"role": "assistant", "content": "all checked"}
+        followup = {"role": "user", "content": "what changed?"}
+        assert not engine._in_tool_turn([question])
+        assert not engine._in_tool_turn([*turn, answer, followup])
+        assert engine._in_tool_turn([*turn, {"role": "user", "content": "background job done"}])
+        assert engine._in_tool_turn([*turn, followup])
+    finally:
+        engine.shutdown()
+
+
 @pytest.mark.parametrize("old,words,step", [(8, 3500, 2400), (12, 2300, 2400), (6, 4800, 1600),
                                             (12, 2300, 1200), (20, 1500, 3000)])
 def test_held_tool_turn_finishes_with_three_attempts(tmp_path, _isolated, provider, old, words, step):
