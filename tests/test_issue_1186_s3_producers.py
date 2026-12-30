@@ -226,9 +226,9 @@ def test_bridge_config_matches_the_measured_tree_fields(bridge_module, tmp_path,
     config = bridge_module.Bridge()._config(tmp_path / "store.db")
     assert config.database_path == str(tmp_path / "store.db") and config.embeddings_enabled is False
     if older:
-        assert not hasattr(config, "recall_delivery_unit") and not hasattr(config, "embeddings_enabled_explicit")
+        assert not hasattr(config, "embeddings_enabled_explicit")
     else:
-        assert config.recall_delivery_unit == "hits" and config.embeddings_enabled_explicit is True
+        assert config.embeddings_enabled_explicit is True
 
 
 def test_bridge_certifies_trees_without_the_longmemeval_helper(bridge_module, monkeypatch):
@@ -272,7 +272,7 @@ def test_longmemeval_config_omits_only_newer_settings(monkeypatch, older):
     if older:
         monkeypatch.setattr(config_module, "LCMConfig", _older_tree_config())
     config = lme._measured_config(database_path="store.db", embeddings_enabled=False,
-                                  embeddings_enabled_explicit=True, recall_delivery_unit="hits")
+                                  embeddings_enabled_explicit=True)
     assert config.database_path == "store.db" and config.embeddings_enabled is False
     assert hasattr(config, "embeddings_enabled_explicit") is not older
     # Only the named newer settings are omitted; anything else unknown still fails loudly.

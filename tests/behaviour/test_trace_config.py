@@ -61,8 +61,8 @@ def test_baseline_lists_every_config_field():
     That changes no golden (a field at its baseline default is omitted), and a later change to
     that default then moves the fingerprint instead of tracking the live default silently.
     """
-    from tests.behaviour.trace_config import BASELINE
-    fields = {field.name for field in dataclasses.fields(LCMConfig)}
+    from tests.behaviour.trace_config import BASELINE, REMOVED_FIELDS
+    fields = {field.name for field in dataclasses.fields(LCMConfig)} - REMOVED_FIELDS
     missing, stale = sorted(fields - set(BASELINE["defaults"])), sorted(set(BASELINE["defaults"]) - fields)
     assert not missing and not stale, (
         f"update tests/fixtures/trace_config_baseline.json: add {missing} at their defaults, remove {stale}")

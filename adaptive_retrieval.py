@@ -68,7 +68,6 @@ _FORBIDDEN_ARGUMENT_KEYS = frozenset({
 _ALLOWED_RETRIEVAL_TOOLS = frozenset({
     "lcm_recall",
     "lcm_recent",
-    "lcm_query_state",
     "lcm_load_session",
     "lcm_expand",
 })
@@ -77,10 +76,6 @@ _TOOL_ARGUMENT_KEYS: dict[str, frozenset[str]] = {
         "query", "limit", "scope_bias", "include", "detail", "time_from", "time_to",
     }),
     "lcm_recent": frozenset({"period", "scope", "limit"}),
-    "lcm_query_state": frozenset({
-        "subject_key", "predicate_key", "kinds", "scope_key", "speaker_role",
-        "as_of", "limit",
-    }),
     "lcm_load_session": frozenset({
         "session_id", "limit", "max_content_chars", "after_store_id", "roles",
         "time_from", "time_to",
@@ -430,8 +425,6 @@ def _bounded_tool_args(tool: str, raw: Any) -> dict[str, Any]:
         args["limit"] = bounded_int("limit", 8, 8)
     elif tool == "lcm_recent":
         args["limit"] = bounded_int("limit", 8, 8)
-    elif tool == "lcm_query_state":
-        args["limit"] = bounded_int("limit", 20, 20)
     elif tool == "lcm_load_session":
         args["limit"] = bounded_int("limit", 8, 8)
         args["max_content_chars"] = bounded_int(

@@ -83,7 +83,7 @@ class TestMessageFiltering:
         assert nodes == []
         assert engine._ignored_message_count == 1
 
-    def test_ignored_backlog_is_filtered_before_auto_focus_derivation(self, tmp_path, monkeypatch):
+    def test_ignored_backlog_does_not_reach_the_summary_request(self, tmp_path, monkeypatch):
         engine = self._make_engine(
             tmp_path,
             "lcm_msg_ignore_focus.db",
@@ -109,8 +109,7 @@ class TestMessageFiltering:
 
         assert "visible backlog objective" in captured["text"]
         assert "SECRET" not in captured["text"]
-        assert "visible backlog objective" in captured["focus_topic"]
-        assert "SECRET" not in captured["focus_topic"]
+        assert captured["focus_topic"] == ""
 
     def test_ignored_rows_after_replayed_scaffolds_are_not_summarized(self, tmp_path, monkeypatch):
         engine = self._make_engine(
@@ -285,42 +284,6 @@ class TestMessageFiltering:
         assert "LCM active replay placeholder: message ignored" in str(appended_replay[0].get("content", ""))
         assert "sk-ignore" not in str(appended_replay[0].get("content", ""))
         assert appended_replay[1]["content"] == "visible appended turn"
-
-    def test_extraction_uses_same_ignored_dependency_filtered_view_as_summary(self, tmp_path, monkeypatch):
-        engine = self._make_engine(
-            tmp_path,
-            "lcm_msg_ignore_extraction_filtered_view.db",
-            fresh_tail_count=1,
-            leaf_chunk_tokens=10,
-            ignore_message_patterns=["SECRET"],
-            extraction_enabled=True,
-        )
-        captured: dict[str, str] = {}
-
-        def capture_extraction(**kwargs):
-            captured["serialized"] = kwargs["serialized_messages"]
-
-        def capture_summary(**kwargs):
-            captured["summary_text"] = kwargs["text"]
-            return "visible summary\n[Expand for details: visible]", 1
-
-        monkeypatch.setattr(lcm_engine, "extract_before_compaction", capture_extraction)
-        monkeypatch.setattr(lcm_engine, "summarize_with_escalation", capture_summary)
-        messages = [
-            {"role": "user", "content": "SECRET ignored backlog must not extract " + "x" * 200},
-            {"role": "assistant", "content": "dependent assistant reply must not extract"},
-            {"role": "user", "content": "visible backlog should extract " + "y" * 200},
-            {"role": "assistant", "content": "fresh tail"},
-        ]
-
-        engine.compress(messages, current_tokens=count_messages_tokens(messages))
-
-        assert "visible backlog should extract" in captured["serialized"]
-        assert "visible backlog should extract" in captured["summary_text"]
-        assert "SECRET" not in captured["serialized"]
-        assert "dependent assistant reply" not in captured["serialized"]
-        assert "SECRET" not in captured["summary_text"]
-        assert "dependent assistant reply" not in captured["summary_text"]
 
     def test_source_ids_exclude_historical_rows_ignored_by_current_filter(self, tmp_path, monkeypatch):
         db_path = tmp_path / "lcm_msg_ignore_source_ids_exclude_historical.db"
@@ -2625,7 +2588,7 @@ class TestMessageFiltering:
         assert "SECRET" not in result_text
         assert result == messages[1:]  # #4009: dropping the reply would empty the chat.
 
-    def test_ignored_fresh_tail_does_not_feed_auto_focus(self, tmp_path, monkeypatch):
+    def test_ignored_fresh_tail_does_not_reach_the_summary_request(self, tmp_path, monkeypatch):
         engine = self._make_engine(
             tmp_path,
             "lcm_msg_ignore_fresh_tail_focus.db",
@@ -2650,8 +2613,7 @@ class TestMessageFiltering:
 
         assert "visible backlog objective" in captured["text"]
         assert "SECRET" not in captured["text"]
-        assert "visible backlog objective" in captured["focus_topic"]
-        assert "SECRET" not in captured["focus_topic"]
+        assert captured["focus_topic"] == ""
 
     def test_triple_bracket_wrapper_variant_dropped(self, tmp_path):
         engine = self._make_engine(
