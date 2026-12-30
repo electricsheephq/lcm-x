@@ -115,18 +115,16 @@ from .summary_stamps import (
     citation_dates_enabled,
     leaf_input_label,
     leaf_policy_context,
-    legacy_coverage_line,
     origin_tags_enabled,
     quote_summary_label_lines as _quote_summary_label_lines,
     record_summary_dates,
-    strip_leading_coverage_lines,
     stamp_label,
     stamped_leaf_cost,
     summary_date_audit,
     summary_policy_context,
     summary_zone,
     warn_summary_annotation,
-    with_coverage_line,
+    with_citation_dates,
 )
 from .summary_input_clip import (
     clip_to_budget,
@@ -253,7 +251,7 @@ from .head_copy import has_head_copy_shape, known_head_copy_parts
 from .store import MessageStore, _normalize_conversation_id_value, _normalize_observed_at
 from .store_owner import StoreGuard, StoreOwnerRefused, opener_profile
 from .summary_prefix import (
-    _LCM_SUMMARY_PART_HEADER_RE, _summary_part_text, complete_summary_coverage, legacy_coverage_key, legacy_summary_digest,
+    _LCM_SUMMARY_PART_HEADER_RE, _summary_part_text, complete_summary_coverage,
     is_cover_note, read_legacy_coverage_entry, verify_summary_prefix,
 )
 from .tokens import _get_encoder, count_message_tokens, count_messages_tokens, count_tokens
@@ -13122,18 +13120,15 @@ class LCMEngine(
             if getattr(self._config, "summary_prompt_version", 1) == 5 else None
         )
         unannotated_summary = summary_text
-        if getattr(self._config, "summary_coverage_line", False):
+        if (level != 3 and citation_dates_enabled(self._config)
+                and (prepared is None or prepared.route_fingerprint == leaf_prep.route_fingerprint(self._config))):
             try:
                 with self._dag._db_lock:
-                    numbered = prepared is None or prepared.route_fingerprint == leaf_prep.route_fingerprint(self._config)
-                    summary_text = with_coverage_line(
-                        self._dag.connection, source_ids, "nodes", summary_text,
-                        summary_zone_name(self._config),
-                        **({"deterministic": True} if level == 3 else {}),
-                        **({"citation_dates": True} if numbered and citation_dates_enabled(self._config) else {}),
+                    summary_text = with_citation_dates(
+                        self._dag.connection, source_ids, "nodes", summary_text, summary_zone_name(self._config),
                     )
             except Exception as exc:
-                warn_summary_annotation("merged coverage line", exc)
+                warn_summary_annotation("merged citation dates", exc)
         summary_tokens = count_tokens(summary_text)
         condensed_node = SummaryNode(
             session_id=self._session_id,
@@ -13200,76 +13195,9 @@ class LCMEngine(
         return count_message_tokens({"role": "user", "content": "\n\n---\n\n".join(parts)}) if parts else 0
 
     def _render_summary_part(self, node, *, persist=False, trial_lines=None):
-        if getattr(self._config, "summary_coverage_line_legacy", False):
-            if line := self._legacy_summary_coverage(node, persist=persist, trial_lines=trial_lines):
-                rendered = copy.copy(node)
-                rendered.legacy_coverage_line = line
-                return _summary_part_text(rendered)
         if getattr(node, "legacy_coverage_line", None):
             return _summary_part_text(node, include_legacy=False)
         return _summary_part_text(node)
-
-    def _legacy_summary_coverage(self, node, *, persist, trial_lines):
-        if is_cover_note(node.summary):
-            return None
-        if (not node.source_ids or (node.summary.startswith("Covers: ")
-                                   and strip_leading_coverage_lines(node.summary) != node.summary)):
-            return None
-        store = self._store
-        zone = summary_zone_name(self._config)
-        budget = getattr(self._thread_context, "foreground_budget", None)
-        try:
-            conn = store.connection
-            if entry := read_legacy_coverage_entry(conn, node):
-                return entry["line"]
-            line = self._derive_legacy_coverage_line(node, zone, budget)
-            if line and persist:
-                if not store._write_lock.acquire(blocking=False):
-                    return None
-                try:
-                    with _temporary_sqlite_busy_timeout([conn], 0), store.atomic(immediate=True):
-                        # A concurrent deletion or summary rewrite must not leave an orphan entry.
-                        if conn.execute(
-                            "SELECT 1 FROM summary_nodes AS n WHERE n.node_id = ? AND n.summary = ? "
-                            "AND NOT EXISTS (SELECT 1 FROM metadata WHERE key = 'capture:forgotten:' || n.session_id)",
-                            (node.node_id, node.summary),
-                        ).fetchone() is None:
-                            return None
-                        saved = read_legacy_coverage_entry(conn, node)
-                        if saved is not None:
-                            return saved["line"]
-                        entry = {"line": line, "zone": zone, "summary_sha256": legacy_summary_digest(node)}
-                        store.write_metadata_json([legacy_coverage_key(node.node_id)], json.dumps(entry))
-                finally:
-                    store._write_lock.release()
-            elif trial_lines is not None:
-                # A second writer may have stored its line during the source lookup.
-                if entry := read_legacy_coverage_entry(conn, node):
-                    return entry["line"]
-                if line:
-                    trial_lines[node.node_id, node.summary] = line
-            return line or None
-        except (sqlite3.Error, TimeoutError, ValueError, TypeError) as exc:
-            warn_summary_annotation("legacy coverage line", exc)
-            return None
-
-    def _derive_legacy_coverage_line(self, node, zone, budget):
-        db_path = self._store.db_path
-        deadline = time.monotonic() + 0.1  # Optional annotation gets a short budget even outside compress.
-        if budget is not None:
-            deadline = min(deadline, budget.step_deadline)
-        if time.monotonic() >= deadline:
-            raise TimeoutError("summary coverage lookup expired")
-        if str(db_path) == ":memory:":
-            line = legacy_coverage_line(self._store.connection, node, zone, deadline=deadline)
-        else:
-            uri = Path(db_path).resolve().as_uri() + "?mode=ro"
-            with closing(sqlite3.connect(uri, uri=True, timeout=max(0, deadline - time.monotonic()))) as conn:
-                conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
-                line = legacy_coverage_line(conn, node, zone, deadline=deadline)
-        if time.monotonic() >= deadline:
-            raise TimeoutError("summary coverage lookup expired")
-        return line
 
     def _select_threshold_sweep_condensation_group(self) -> List[SummaryNode]:
         return self._select_sweep_condensation_group(self._summary_frontier_nodes())
@@ -13978,9 +13906,7 @@ class LCMEngine(
 
     def _render_existing_summary_part(self, node_id):
         node = self._dag.get_node(node_id)
-        if getattr(self._config, "summary_coverage_line_legacy", False):
-            self._load_legacy_coverage_line(node)
-        return _summary_part_text(node)
+        return self._render_summary_part(node)
 
     @staticmethod
     def _has_independent_api_content(row):

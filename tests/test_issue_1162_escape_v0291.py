@@ -498,7 +498,7 @@ def test_b7_padded_ids_keep_escape_group_whole(tmp_path, summaries, lines, rever
                 if "[Tool calls:" in text:
                     # Base may repair a moved result with a stub; check the actual
                     # leaf input, rather than requiring that stub's stored ID.
-                    assert "[TOOL RESULT a]:" in text
+                    assert (" · TOOL RESULT _a_]:" if reverse else "[TOOL RESULT a]:") in text
             calls = Counter(str(c.get("id") or "").strip()
                             for m in view for c in m.get("tool_calls") or ())
             results = Counter(str(m.get("tool_call_id") or "").strip()
@@ -879,7 +879,9 @@ def test_2007_summariser_reads_a_reordered_leaf_in_store_order(tmp_path, lines, 
 
 
 def test_2007_in_order_leaf_serialized_as_given(tmp_path, lines, monkeypatch):
-    engine = _engine(tmp_path, False, leaf_chunk_tokens=4000, dynamic_leaf_chunk_max=4000)
+    # Compare against the plain serializer byte for byte.
+    engine = _engine(tmp_path, False, leaf_chunk_tokens=4000, dynamic_leaf_chunk_max=4000,
+                     summary_input_stamps=False, summary_prompt_version=1)
     stored = _hidden_row_and_tool_group()
     view = [row for i, row in enumerate(stored) if i != 1]  # row 2 hidden, the rest in store order
     texts, _consumed = _leaf_calls(monkeypatch, engine, fail_first=False)

@@ -1,5 +1,8 @@
 # Real summaries for the date-default comparison
 
+This describes the earlier all-on experiment. The smaller candidates reuse its writer replies.
+Do not repeat the writer stage to choose between them.
+
 Use the paired inputs in the CX-DATES worktree. Read [the frozen rules](BARS.md) first.
 Only the owner runs the model. From the root of that worktree, keep the same source through replay.
 
@@ -24,8 +27,7 @@ The build command sends the synthetic writer replies to the Linux test runner. I
 original writer requests and uses LCM-X to render what the reader will see. Its checksum includes
 the first replies. If replay fails, keep the job number and both input and output files. Do not edit
 answers, replace rejected outputs, change a cutoff or continue to the reader stage with missing data.
-The scorer's pass flag covers this comparison only. The extra-call cases outside this set still block
-the default change.
+The scorer's pass flag covers this comparison only. The smaller variants are scored separately against the frozen all-on results.
 
 The worktree holds the generated files separately from Git. The original, pre-reply Linux capture
 comes from `tests/test_real_date_requests.py::test_export_real_requests -s` on the date candidate.

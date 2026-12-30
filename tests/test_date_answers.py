@@ -22,12 +22,8 @@ from tests.test_summary_input_stamps import _stub_summary_provider, _summary_rep
 
 
 STAMP = dict(summary_input_stamps=True)
-COVER = dict(summary_coverage_line=True)
-CITE = dict(summary_citation_dates=True)
-SPAN = dict(recall_summary_event_time=True)
-DATED = dict(**STAMP, **COVER, **SPAN, summary_prompt_version=4)
-ARMS = dict(main={}, stamps=STAMP, cover=COVER, cite=CITE, span=SPAN,
-            pair={**STAMP, **COVER}, without=DATED, together={**DATED, **CITE})
+DATED = dict(**STAMP, recall_summary_event_time=True, summary_prompt_version=4)
+ARMS = dict(main={}, dated={**DATED, "summary_citation_dates": True})
 PLACES = ("summary", "search", "both")
 INSTRUCTION = (
     "Use no tools. Read only the supplied fictional log. Answer in {zone} local calendar days. "

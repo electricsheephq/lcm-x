@@ -606,7 +606,7 @@ def test_date_counter_once_on_publication(tmp_path, monkeypatch, caplog, kind):
         else:
             assert instance._condense_summary_nodes(_seed_merge(instance)) is not None
             nodes = [node for node in instance._dag.get_session_nodes("S") if node.depth == 1]
-        assert nodes and all(node.summary.startswith("Covers:") and node.summary.endswith(reply) for node in nodes)
+        assert nodes and all(node.summary == reply for node in nodes)
         assert summary_stamps._summary_dates_seen == summary_stamps._summary_dates_without_source == len(nodes)
         assert [line for line in caplog.messages if "LCM summary dates:" in line] == [
             f"LCM summary dates: depth={node.depth} seen=1 without_source=1" for node in nodes

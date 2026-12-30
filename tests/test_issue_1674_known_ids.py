@@ -818,7 +818,8 @@ def test_next_turn_compacts_and_restarts_after_omitted_rows(tmp_path, summaries)
     chat, path = Chat(), tmp_path / "chat"
     before = lived(path, chat)
     rows = question_taken_back(chat)
-    config = dict(fresh_tail_count=4, leaf_chunk_tokens=200, threshold_full_sweep_enabled=True, context_threshold=0.1)
+    # This case needs the sweep to finish the older rows, including their input labels.
+    config = dict(fresh_tail_count=4, leaf_chunk_tokens=320, threshold_full_sweep_enabled=True, context_threshold=0.1)
     turn = chat.turn("next")
     with opened(path, **config) as engine:
         engine.ingest(deepcopy(rows))

@@ -1282,8 +1282,12 @@ def _run_scan_cap_leaves(tmp_path, monkeypatch, caplog, cap, call_pos, parallel=
     engine = _engine(tmp_path, leaf_chunk_tokens=500_000)
     serialized: list[list] = []
     real = engine._serialize_messages_with_clip
-    monkeypatch.setattr(engine, "_serialize_messages_with_clip",
-                        lambda messages, session_id=None: serialized.append(list(messages)) or real(messages, session_id))
+
+    def record(messages, *args, **kwargs):
+        serialized.append(list(messages))
+        return real(messages, *args, **kwargs)
+
+    monkeypatch.setattr(engine, "_serialize_messages_with_clip", record)
     try:
         tail, call_id = _scan_cap_store(engine, call_pos, parallel, calls)
         if covered_before:  # every row before the call is already covered by a summary (excluded, not in the leaf)
@@ -1325,8 +1329,8 @@ def test_rc2_b_group_1_scan_cap_ends_the_leaf_before_an_unread_tool_group(tmp_pa
     assert max(first) == call_id - 1 and call_id not in first, (sorted(first), call_id)
     assert "cut=True" in lines[0], lines
     assert {call_id, call_id + 1} <= covered, (sorted(covered), call_id)
-    assert not summaries[1].startswith("[TOOL RESULT"), summaries[1][:200]  # never the orphan result
-    assert -1 < summaries[1].find("read_file") < summaries[1].find("[TOOL RESULT"), summaries[1][:200]
+    assert "TOOL RESULT" not in summaries[1].split("]:", 1)[0], summaries[1][:200]  # never the orphan result
+    assert -1 < summaries[1].find("read_file") < summaries[1].find("TOOL RESULT"), summaries[1][:200]
     assert serialized and not any(_unmatched_calls(messages) for messages in serialized)
 
 
@@ -1362,7 +1366,7 @@ def test_rc2_b_group_1_a_first_group_at_the_scan_cap_is_read_whole(tmp_path, sum
     results = 1 if covered_before else 12
     assert set(range(call_id, call_id + results + 1)) <= first, (sorted(first)[-5:], call_id)
     assert serialized and not any(_unmatched_calls(messages) for messages in serialized)
-    assert "[TOOL RESULT" not in summaries[1].split("\n\n")[0], summaries[1][:200]  # next leaf: no orphan result
+    assert "TOOL RESULT" not in summaries[1].split("\n\n")[0], summaries[1][:200]  # next leaf: no orphan result
 
 
 class _Heartbeat:

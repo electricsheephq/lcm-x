@@ -175,31 +175,23 @@ def _run_summary_zone_arm(out, monkeypatch, *, zone, stamped):
             patch.delenv("LCM_SUMMARY_TIME_ZONE", raising=False)
         else:
             patch.setenv("LCM_SUMMARY_TIME_ZONE", zone)
-        for name in ("LCM_SUMMARY_INPUT_STAMPS", "LCM_SUMMARY_COVERAGE_LINE"):
-            if stamped:
-                patch.setenv(name, "true")
-            else:
-                patch.delenv(name, raising=False)
+        patch.setenv("LCM_SUMMARY_INPUT_STAMPS", str(stamped).lower())
+        patch.delenv("LCM_SUMMARY_COVERAGE_LINE", raising=False)
         patch.setattr(cell, "_build", record_build)
         assert cell.main(["--out", str(out), "--seed", "7"]) == 0
 
     data = json.loads((out / "boundary.json").read_text())
     assert settings
-    assert settings == [(zone or "UTC", stamped, stamped)] * len(data["builds"])
+    assert settings == [(zone or "UTC", stamped, False)] * len(data["builds"])
     assert data["summary_settings"] == {
-        "time_zone": zone or "UTC", "input_stamps": stamped, "coverage_line": stamped,
+        "time_zone": zone or "UTC", "input_stamps": stamped, "coverage_line": False,
     }
     return data
 
 
 # Reference node ids, per-arm summary lists and listed summary diagnostics vary
-# between identical runs, even before the summary zone existed. With stamps and
-# the coverage line on, an offset adds a few characters to stored summaries.
-# Near-identical summaries rank differently in capped reference lists, and one
-# synthetic store adds a merge, so per-arm outcomes are omitted there. Verdict and
-# replay still cover summary flags and replay-cell outcomes. Day windows use the
-# fixture's zone and UTC. Evidence comes from raw, served, reasons, coverage and every default outcome.
-def _boundary_results(report, *, include_outcomes):
+# between identical runs, even before the summary zone existed.
+def _boundary_results(report):
     from bench.instruments.compaction_probe.track_s.boundary.cell import CELL_KEYS
 
     cells = report["cells"]
@@ -210,17 +202,11 @@ def _boundary_results(report, *, include_outcomes):
         for cell in cells if "bounds" in cell["arms"]["L"]
     )
 
-    arm_fields = ("bounds", "raw", "served", "reasons", "coverage")
-    if include_outcomes:
-        arm_fields += ("outcome",)
+    arm_fields = ("bounds", "raw", "served", "reasons", "coverage", "outcome")
     cell_fields = (*CELL_KEYS, "reference_limit", "reference_truncated")
-    # A failure names its arms' outcomes, and its rule follows from U's; leave them out where outcomes are left out.
-    failures = report["failures"] if include_outcomes else [
-        {key: value for key, value in failure.items() if key not in ("U", "local", "rule")} for failure in report["failures"]
-    ]
     return {
         **{field: report[field] for field in ("verdict", "pending", "replay")},
-        "failures": failures,
+        "failures": report["failures"],
         "builds": [
             {field: build[field] for field in ("store", "shape", "level", "roles")}
             for build in report["builds"]
@@ -240,16 +226,16 @@ def _boundary_results(report, *, include_outcomes):
 
 def test_summary_time_zone_preserves_boundary_report(report, tmp_path, monkeypatch):
     unset, markdown = report
-    assert unset["summary_settings"] == {"time_zone": "UTC", "input_stamps": False, "coverage_line": False}
-    assert "Summary settings · time_zone=UTC, input_stamps=false, coverage_line=false" in markdown.splitlines()
-    tokyo = _run_summary_zone_arm(tmp_path, monkeypatch, zone="Asia/Tokyo", stamped=False)
-    assert _boundary_results(tokyo, include_outcomes=True) == _boundary_results(unset, include_outcomes=True)
+    assert unset["summary_settings"] == {"time_zone": "UTC", "input_stamps": True, "coverage_line": False}
+    assert "Summary settings · time_zone=UTC, input_stamps=true, coverage_line=false" in markdown.splitlines()
+    tokyo = _run_summary_zone_arm(tmp_path, monkeypatch, zone="Asia/Tokyo", stamped=True)
+    assert _boundary_results(tokyo) == _boundary_results(unset)
 
 
-def test_summary_time_zone_with_stamps_and_coverage(tmp_path, monkeypatch):
-    unset = _run_summary_zone_arm(tmp_path / "unset", monkeypatch, zone=None, stamped=True)
-    tokyo = _run_summary_zone_arm(tmp_path / "tokyo", monkeypatch, zone="Asia/Tokyo", stamped=True)
-    assert _boundary_results(tokyo, include_outcomes=False) == _boundary_results(unset, include_outcomes=False)
+def test_summary_time_zone_without_stamps(tmp_path, monkeypatch):
+    unset = _run_summary_zone_arm(tmp_path / "unset", monkeypatch, zone=None, stamped=False)
+    tokyo = _run_summary_zone_arm(tmp_path / "tokyo", monkeypatch, zone="Asia/Tokyo", stamped=False)
+    assert _boundary_results(tokyo) == _boundary_results(unset)
 
 
 def test_compaction_crosses_both_boundaries(report):

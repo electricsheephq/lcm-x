@@ -6,14 +6,14 @@ from hermes_lcm import rollup_periods, summary_stamps
 from hermes_lcm.config import LCMConfig
 from tests.harness import engine_context
 
-SWITCHES = ("summary_input_stamps", "summary_coverage_line", "summary_citation_dates", "recall_summary_event_time")
+SWITCHES = ("summary_input_stamps", "summary_citation_dates", "recall_summary_event_time")
 
 
 def test_date_defaults_and_each_opt_out(monkeypatch):
     for config in (LCMConfig(), LCMConfig.from_env()):
         assert config.summary_prompt_version == 4
         assert all(getattr(config, key) for key in SWITCHES)
-        assert not config.summary_coverage_line_legacy
+        assert not config.summary_coverage_line_legacy and not config.summary_coverage_line
     for key in SWITCHES:
         with monkeypatch.context() as patch:
             patch.setenv("LCM_" + key.upper(), "false")

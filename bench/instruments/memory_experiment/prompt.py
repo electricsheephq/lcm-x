@@ -9,11 +9,9 @@ import json
 import re
 import shutil
 import sqlite3
-import time
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field, fields
 from pathlib import Path
-from types import SimpleNamespace
 
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
 
@@ -152,12 +150,18 @@ def plain(content):
     return stripped[:-len(hint)] + STUB_PLAIN.format(ref=ref) if stripped.endswith(hint) else content
 
 
+# Keep the historical dated control reproducible after v0.36.0 retired these lines.
+_COVERAGE_ID_RANGE = r"\(#[0-9]+ to #[0-9]+\)"
+_COVERAGE_CLOCK = r"~?[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}"
+_COVERAGE_ZONE = r"(?:Z|[+-][0-9]{2}(?::[0-9]{2})?)"
+_COVERAGE_TIME = rf"{_COVERAGE_CLOCK}{_COVERAGE_ZONE}"
+_COVERAGE_LINE = re.compile(rf"Covers: (?:time unknown|{_COVERAGE_TIME} to {_COVERAGE_TIME}) {_COVERAGE_ID_RANGE}\.")
+
+
 def undated(part):
     """A summary part without the dates of the coverage lines the product wrote (by its own pattern, in their place:
     right after the part's header); the source id range stays. A line of the summary's body is never changed, also
     when it starts with "Covers:"."""
-    from hermes_lcm.summary_stamps import _COVERAGE_ID_RANGE, _COVERAGE_LINE
-
     lines = part.split("\n")
     out, start = lines[:1], 1
     if start < len(lines) and _COVERAGE_LINE.fullmatch(lines[start].rstrip()):
@@ -237,18 +241,30 @@ class Prompt:
         return count(self.system) + count(json.dumps(self.tools)) + count(self.user)
 
 
-def undeadlined(derive):
-    """The product gives a summary's date lookup 100 ms; a loaded machine must not take arm A's dates away."""
-    from unittest.mock import patch
+def _dated_part(engine, node, **kwargs):
+    """The experiment's old UTC control, only on the rebuilt read-only store."""
+    from datetime import datetime, timezone
 
-    def call(*args, **kwargs):
-        from hermes_lcm import engine as engine_module, summary_stamps
+    from hermes_lcm.summary_prefix import _summary_part_text, is_cover_note
+    from hermes_lcm.summary_stamps import committed_stamp_times
 
-        still = SimpleNamespace(**{**vars(time), "monotonic": lambda: 0.0})
-        with patch.object(engine_module, "time", still), patch.object(summary_stamps, "time", still):
-            return derive(*args, **kwargs)
+    part = _summary_part_text(node)
+    header, body = part.split("\n", 1)
+    if is_cover_note(node.summary) or _COVERAGE_LINE.fullmatch(body.split("\n", 1)[0].rstrip()):
+        return part
+    ids = engine._dag.source_message_ids(node.node_id, limit=2**63 - 1)
+    rows = committed_stamp_times(engine._store._conn, ids)
+    times = [(epoch, exact) for _, epoch, exact in rows if epoch is not None]
+    if not times:
+        return part  # sourced_undated refuses this case
 
-    return call
+    def stamp(pair):
+        epoch, exact = pair
+        return ("" if exact else "~") + datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%d %H:%MZ")
+
+    first = min(times, key=lambda pair: (pair[0], not pair[1]))
+    line = f"Covers: {stamp(first)} to {stamp(max(times))} (#{rows[0][0]} to #{rows[-1][0]})."
+    return f"{header}\n{line}\n{body}"
 
 
 class Moment:
@@ -270,7 +286,7 @@ class Moment:
         from .meaning import MODEL
 
         local = {"embedding_provider": "fastembed", "embedding_model": MODEL} if vectors else {}
-        return LCMConfig(database_path=str(self.db), embeddings_enabled=vectors, summary_coverage_line_legacy=True, **local)
+        return LCMConfig(database_path=str(self.db), embeddings_enabled=vectors, **local)
 
     def __enter__(self):
         from hermes_lcm.engine import LCMEngine
@@ -291,7 +307,7 @@ class Moment:
         engine._lifecycle = engine._assertions = None
         engine._storage_ready = True
         engine._session_id = self.session
-        engine._derive_legacy_coverage_line = undeadlined(engine._derive_legacy_coverage_line)
+        engine._render_summary_part = lambda node, **kw: _dated_part(engine, node, **kw)
         self.engine, self.conn = engine, store_conn
         return self
 
@@ -459,8 +475,6 @@ def summaries(moment, nodes, arm):
 
 def sourced_undated(moment, nodes):
     from datetime import datetime
-
-    from hermes_lcm.summary_stamps import _COVERAGE_LINE
 
     def dated(n):
         line_ = moment.part(n).split("\n")[1]

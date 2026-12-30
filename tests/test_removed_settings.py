@@ -15,6 +15,8 @@ from tests.test_issue_622_slow_load import _Ctx, _Manager, _install_host, _load_
 
 # One value for each removed setting that did something while the setting was alive.
 ONCE = {
+    "summary_coverage_line": "true",
+    "summary_coverage_line_legacy": "true",
     "proactive_recall_enabled": "true",
     "proactive_recall_min_score": "0.025",
     "proactive_recall_budget_tokens": "250",

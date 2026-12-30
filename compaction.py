@@ -107,7 +107,7 @@ from .summary_stamps import (
     stamped_leaf_transcript_cap,
     summary_policy_context,
     warn_summary_annotation,
-    with_coverage_line,
+    with_citation_dates,
 )
 from .survival_fit import _RECOVERY_THRESHOLD_SHARE
 from .tokens import count_message_tokens, count_messages_tokens, count_tokens
@@ -5848,17 +5848,15 @@ class CompactionMixin:
         leaf.remaining_messages = state.working_messages[leaf.leading_anchor_count + leaf.selected_raw_len:]
         earliest_at, latest_at = note.time_bounds if note is not None else self._store.get_time_bounds(leaf.source_store_ids)
         unannotated_summary = leaf.summary_text
-        if note is None and getattr(self._config, "summary_coverage_line", False) and leaf.summary_input_chunk:
+        if (note is None and leaf.level != 3 and leaf.input_stamped and leaf.summary_input_chunk
+                and citation_dates_enabled(self._config)):
             try:
-                leaf.summary_text = with_coverage_line(
+                leaf.summary_text = with_citation_dates(
                     self._store.connection, leaf.source_store_ids, "messages", leaf.summary_text,
                     summary_zone_name(self._config),
-                    **({"deterministic": True} if leaf.level == 3 else {}),
-                    **({"citation_dates": True} if leaf.input_stamped and citation_dates_enabled(self._config)
-                       else {}),
                 )
             except Exception as exc:
-                warn_summary_annotation("leaf coverage line", exc)
+                warn_summary_annotation("leaf citation dates", exc)
         leaf.summary_tokens = count_tokens(leaf.summary_text)
 
         leaf.node = SummaryNode(

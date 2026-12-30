@@ -73,8 +73,6 @@ CONFIG_ROWS = (
     ('event_time_dates', 'LCM_EVENT_TIME_DATES', 'bool', True),
     ('background_merge_prep_enabled', 'LCM_BACKGROUND_MERGE_PREP_ENABLED', 'bool', False),
     ('summary_input_stamps', 'LCM_SUMMARY_INPUT_STAMPS', 'bool', True),
-    ('summary_coverage_line', 'LCM_SUMMARY_COVERAGE_LINE', 'bool', True),
-    ('summary_coverage_line_legacy', 'LCM_SUMMARY_COVERAGE_LINE_LEGACY', 'bool', False),
     ('rollup_paged_read_enabled', 'LCM_ROLLUP_PAGED_READ_ENABLED', 'bool', True),
     ('rollup_from_first_level', 'LCM_ROLLUP_FROM_FIRST_LEVEL', 'bool', None),
     ('local_days', 'LCM_LOCAL_DAYS', 'bool', None),

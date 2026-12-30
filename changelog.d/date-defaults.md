@@ -1,4 +1,4 @@
-New summaries show when the conversation happened. The writer sees message times in the store's
-time zone, and dates beside message numbers help distinguish a plan from a later change.
-Search shows the time range of a summary's messages. Old summaries keep their wording and dates.
-You can turn each feature off separately.
+- New summaries use message times to make dates like “yesterday” clearer. Search shows the time
+  range of the messages behind a summary. Existing summaries keep their text. LCM-X no longer adds
+  a `Covers:` line. To restore the old defaults, set
+  `LCM_SUMMARY_PROMPT_VERSION=1`, `LCM_SUMMARY_INPUT_STAMPS=false`, `LCM_SUMMARY_CITATION_DATES=false`, `LCM_RECALL_SUMMARY_EVENT_TIME=false` and restart.

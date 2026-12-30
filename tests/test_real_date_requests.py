@@ -23,7 +23,7 @@ from tests.test_summary_input_stamps import _stub_summary_provider, _summary_rep
 RUN = Path(__file__).resolve().parents[1] / "candidate-runs/CX-DATES/real"
 MAIN = dict(summary_prompt_version=1, summary_input_stamps=False, summary_coverage_line=False,
             summary_citation_dates=False, recall_summary_event_time=False)
-ON = dict(summary_prompt_version=4, summary_input_stamps=True, summary_coverage_line=True,
+ON = dict(summary_prompt_version=4, summary_input_stamps=True, summary_coverage_line=False,
           summary_citation_dates=True, recall_summary_event_time=True)
 PROJECTS = ("book fair|ceramics market|sewing class|food drive|comedy night|puppet show|choir rehearsal|seed swap|"
             "craft auction|school play|print exhibition|language club|tool library|bicycle clinic|garden walk|art sale|"

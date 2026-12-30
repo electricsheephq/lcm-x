@@ -1153,8 +1153,8 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("custom_instructions", "LCM_CUSTOM_INSTRUCTIONS", str),
     _EnvFieldSpec("summary_prompt_version", "LCM_SUMMARY_PROMPT_VERSION", int),
     _EnvFieldSpec("summary_input_stamps", "LCM_SUMMARY_INPUT_STAMPS", bool),
-    _EnvFieldSpec("summary_coverage_line", "LCM_SUMMARY_COVERAGE_LINE", bool),
-    _EnvFieldSpec("summary_coverage_line_legacy", "LCM_SUMMARY_COVERAGE_LINE_LEGACY", bool),
+    _EnvFieldSpec("summary_coverage_line", "LCM_SUMMARY_COVERAGE_LINE", bool, removed="v0.36.0"),
+    _EnvFieldSpec("summary_coverage_line_legacy", "LCM_SUMMARY_COVERAGE_LINE_LEGACY", bool, removed="v0.36.0"),
     _EnvFieldSpec("summary_citation_dates", "LCM_SUMMARY_CITATION_DATES", bool),
     _EnvFieldSpec("summary_time_zone", "LCM_SUMMARY_TIME_ZONE", str),
     _EnvFieldSpec("summary_sender_platforms", "LCM_SUMMARY_SENDER_PLATFORMS", str),
@@ -1784,7 +1784,7 @@ class LCMConfig:
     background_merge_prep_enabled: bool = False
 
     summary_input_stamps: bool = True
-    summary_coverage_line: bool = True
+    summary_coverage_line: bool = False  # Removed in v0.36.0; read and ignored.
     summary_time_zone: str = "UTC"
     summary_sender_platforms: str = DEFAULT_SUMMARY_SENDER_PLATFORMS
     # The history switches came after the summary fields; appended last for the same reason.
@@ -1794,7 +1794,7 @@ class LCMConfig:
     summary_citation_dates: bool = True
     rollup_builds_per_turn: int = 0  # Removed in v0.36.0; read and ignored.
     rollup_lookback_days: int = 90  # Removed in v0.36.0; read and ignored.
-    summary_coverage_line_legacy: bool = False  # Appended for positional compatibility.
+    summary_coverage_line_legacy: bool = False  # Removed in v0.36.0; read and ignored.
     rollup_from_first_level: bool | None = None  # None: on only for a store whose rollup tables this release made
     local_days: bool | None = None  # None: the days of the store's own zone, where it keeps one
     cover_notes_enabled: bool = False
@@ -2154,10 +2154,10 @@ class LCMConfig:
                 "without it the summariser is not told the current date"
             )
         if c.summary_citation_dates and (
-            not c.summary_coverage_line or not c.summary_input_stamps or c.summary_prompt_version not in (4, 5)
+            not c.summary_input_stamps or c.summary_prompt_version not in (4, 5)
         ):
             config_source_warnings.append(
-                "LCM_SUMMARY_CITATION_DATES has no effect unless LCM_SUMMARY_COVERAGE_LINE=true, "
+                "LCM_SUMMARY_CITATION_DATES has no effect unless "
                 "LCM_SUMMARY_INPUT_STAMPS=true and LCM_SUMMARY_PROMPT_VERSION is 4 or 5"
             )
 

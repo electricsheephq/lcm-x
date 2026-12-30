@@ -203,7 +203,7 @@ def _read_no_progress_holds(engine):
 
 
 @pytest.mark.parametrize("coverage_on", [False, True])
-def test_repair_uses_own_coverage_and_strips_copied_child_line(engine, monkeypatch, coverage_on):
+def test_repair_does_not_add_coverage_to_the_writer_reply(engine, monkeypatch, coverage_on):
     engine._config.summary_coverage_line = coverage_on
     first, second = _rows(engine, "s1", 2)
     epoch = 1795503900
@@ -213,7 +213,6 @@ def test_repair_uses_own_coverage_and_strips_copied_child_line(engine, monkeypat
     start, end = "~2026-11-24 07:05Z", "~2026-11-24 07:06Z"
     leaf_line = f"Covers: {start} to {start} (#{first} to #{first})."
     child_line = f"Covers: {end} to {end} (#{second} to #{second})."
-    parent_line = f"Covers: {start} to {end} (#{first} to #{second})."
     fragment = _node(engine, "s1", 0, leaf_line + "\nFragment." + _L3_TRUNCATION_MARKER, [first])
     sibling = _node(engine, "s1", 0, child_line + "\nHealthy.", [second])
     parent = _node(engine, "s1", 1, "Old parent.", [fragment, sibling], "nodes")
@@ -244,52 +243,29 @@ def test_repair_uses_own_coverage_and_strips_copied_child_line(engine, monkeypat
             "WITH RECURSIVE sources(kind, id)",
         ))
     ]
-    if coverage_on:
-        begin = statements.index("BEGIN IMMEDIATE")
-        commit = statements.index("COMMIT", begin + 1)
-        assert any(statement.startswith("UPDATE summary_nodes SET summary") for statement in statements[begin:commit])
-        assert len(coverage_queries) == 2
-        assert all(index < begin for index in coverage_queries)
-    else:
-        assert not coverage_queries
+    assert not coverage_queries
     leaf = engine._dag.get_node(fragment)
     merged = engine._dag.get_node(parent)
-    assert leaf.summary == (leaf_line + "\n" + leaf_text if coverage_on else leaf_text)
-    assert merged.summary == ((parent_line if coverage_on else child_line) + "\n" + parent_text)
+    assert leaf.summary == leaf_text
+    assert merged.summary == child_line + "\n" + parent_text
     assert leaf.token_count == count_tokens(leaf.summary) and merged.token_count == count_tokens(merged.summary)
     assert (leaf.expand_hint, merged.expand_hint) == ("leaf", "parent")
 
 
 @pytest.mark.parametrize("coverage_on", [False, True])
-def test_repair_writes_entire_group_when_one_coverage_line_fails(engine, monkeypatch, coverage_on):
+def test_repair_preserves_writer_text_through_the_entire_group(engine, monkeypatch, coverage_on):
     engine._config.summary_coverage_line = coverage_on
     ids = _build_store(engine)
     group = [ids["truncated"], ids["parent"], ids["grandparent"]]
     _fake_route(monkeypatch)
-    annotate = level3_repair.with_coverage_line
-    attempts = []
-
-    def fail_for_parent(conn, source_ids, source_type, summary, time_zone):
-        attempts.append(summary)
-        if source_type == "nodes" and source_ids == [ids["truncated"], ids["verbatim"]]:
-            raise sqlite3.OperationalError("coverage query failed")
-        return annotate(conn, source_ids, source_type, summary, time_zone)
-
-    monkeypatch.setattr(level3_repair, "with_coverage_line", fail_for_parent)
     result = level3_repair.repair_level3_fragments(engine)
 
     assert [entry["outcome"] for entry in result["groups"]] == ["repaired"]
     expected = [f"Model summary {depth + 1} at d{depth}.\nExpand for details about: repaired {depth + 1}"
                 for depth in range(len(group))]
-    assert attempts == (expected if coverage_on else [])
     for node_id, text in zip(group, expected):
         node = engine._dag.get_node(node_id)
-        if coverage_on and node_id != ids["parent"]:
-            line, body = node.summary.split("\n", 1)
-            assert line.startswith("Covers: ")
-            assert body == text
-        else:
-            assert node.summary == text
+        assert node.summary == text
         assert node.token_count == count_tokens(node.summary)
 
 

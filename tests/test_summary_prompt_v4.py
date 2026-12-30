@@ -71,10 +71,7 @@ def test_policy_context_uses_one_clock_and_the_configured_zone(monkeypatch):
         "When you write such a time, keep the ~ in front of it. "
         "Take times only from these brackets and from dates written in the content. Never invent a date."
     )
-    assert merge == (
-        CONTEXT + '\nA source summary may begin with a line "Covers: ..." written by the system. '
-        "Do not copy those lines; the system writes one for your summary."
-    )
+    assert merge == CONTEXT
     config.summary_coverage_line = False
     assert summary_stamps.summary_policy_context(config, merge=True) == CONTEXT
     config.summary_input_stamps = False
@@ -423,7 +420,7 @@ def test_rollup_prompt_contract(monkeypatch, version):
 
 
 @pytest.mark.parametrize("coverage_on", [False, True])
-def test_rollup_strips_only_exact_leading_coverage_line(coverage_on):
+def test_retired_switch_keeps_rollup_text(coverage_on):
     copied = "Covers: time unknown (#1 to #2)."
     body = f"Rollup body.\n{copied}\nCovers: free prose."
     reply = f"{copied}\r\n{body}"
@@ -432,7 +429,7 @@ def test_rollup_strips_only_exact_leading_coverage_line(coverage_on):
         TEXT, target_tokens=80, max_tokens=120, config=config, summarizer=Mock(return_value=(reply, 1)),
         circuit_breaker=None, spend_guard=None,
     )
-    expected = body if coverage_on else reply
+    expected = reply
     assert result == (expected, rollup_builder.count_tokens(expected))
 
 

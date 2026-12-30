@@ -101,7 +101,7 @@ def test_c_stamped_saved_preview_promotes(worker, monkeypatch):
     engine.compress(view, current_tokens=engine.threshold_tokens + 1)
     assert prepared and len(prompts) == calls and state.counters["promoted"]
     nodes = engine._dag.get_session_nodes("S")
-    assert any(node.source_ids == list(prepared[0].covered_store_ids) and node.summary.startswith("Covers:")
+    assert any(node.source_ids == list(prepared[0].covered_store_ids) and node.summary == prepared[0].summary
                for node in nodes)
 
 
@@ -253,14 +253,12 @@ def test_g_published_stamps_use_rematched_sources(tmp_path, monkeypatch, lines, 
         assert rematches
         checked = 0
         for node in engine._dag.get_session_nodes("S"):
-            coverage, _, marker = node.summary.partition("\n")
+            marker = node.summary
             if node.depth != 0 or node.summary not in rematched_summaries or marker not in prompts:
                 continue
             labels = re.findall(r"^\[([^\]\n]+)\]:", prompts[marker], re.MULTILINE)
             labelled = {int(source) for label in labels for source in re.findall(r"#(\d+)", label)}
             assert labelled and labelled <= set(node.source_ids)
-            assert coverage.startswith("Covers: ")
-            assert coverage.endswith(f"(#{min(node.source_ids)} to #{max(node.source_ids)}).")
             checked += 1
         assert checked
     finally:

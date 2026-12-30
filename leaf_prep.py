@@ -212,8 +212,6 @@ def route_fingerprint(config) -> str:
     ]
     if getattr(config, "summary_input_stamps", False):
         values.extend((True, summary_zone_name(config)))
-    if getattr(config, "summary_coverage_line", False):
-        values.append("summary_coverage_line")
     if origin_tags_enabled(config):
         values.append(config.summary_sender_platforms)
     payload = json.dumps(values, ensure_ascii=False, separators=(",", ":"), default=str)
@@ -224,13 +222,12 @@ def route_matches(piece, config, fingerprint: str) -> bool:
     """Keep the original fingerprint, including for a v1 piece carried across the date switch."""
     if piece.route_fingerprint == fingerprint:
         return True
-    if not (config.summary_prompt_version == 4 and config.summary_input_stamps and config.summary_coverage_line
-            and config.summary_citation_dates):
+    if not (config.summary_prompt_version == 4 and config.summary_input_stamps):
         return False
     # Change only the old date defaults. The model, sizing, policy, privacy settings and all source checks still apply.
     previous = copy.copy(config)
     previous.summary_prompt_version = 1
-    previous.summary_input_stamps = previous.summary_coverage_line = False
+    previous.summary_input_stamps = False
     return piece.route_fingerprint == route_fingerprint(previous)
 
 
@@ -2167,7 +2164,7 @@ def _enqueue(engine, history, tokens: int, threshold: int, window: int) -> bool:
 
 def _cut_publisher(engine, job, cut):
     from .sqlite_util import _is_ingest_busy_error, _temporary_sqlite_busy_timeout
-    from .summary_stamps import citation_dates_enabled, with_coverage_line
+    from .summary_stamps import citation_dates_enabled, with_citation_dates
 
     owner, call, turn = weakref.ref(engine), engine._compress_calls, _LEAF_PREP._turn_ends.get(job.key)
     def publish(leaf, rows):
@@ -2197,11 +2194,11 @@ def _cut_publisher(engine, job, cut):
                     or _LEAF_PREP._turn_ends.get(job.key) != turn or not e._config.background_leaf_prep_enabled):
                 return False
             text = leaf.summary
-            if job.config.summary_coverage_line:
-                text = with_coverage_line(e._store.connection, ids, "messages", text, summary_zone_name(job.config),
-                                          deterministic=leaf.level == 3,
-                                          citation_dates=bool(getattr(leaf, "stamp_times", None))
-                                          and citation_dates_enabled(job.config))
+            if leaf.level != 3 and getattr(leaf, "stamp_times", None) and citation_dates_enabled(job.config):
+                try:
+                    text = with_citation_dates(e._store.connection, ids, "messages", text, summary_zone_name(job.config))
+                except Exception as exc:
+                    warn_summary_annotation("prepared citation dates", exc)
             first, last = e._store.get_time_bounds(ids)
             node = SummaryNode(session_id=job.session_id, summary=text, source_ids=ids, token_count=count_tokens(text),
                                source_token_count=leaf.source_tokens, earliest_at=first, latest_at=last,
