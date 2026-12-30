@@ -6,7 +6,7 @@ The [roadmap](../ROADMAP.md) says what each release holds and, where one is fixe
 
 - **A date means "no later than".** It is the day on which a change is ready, not the day of a release. v0.36.0 is the release after v0.35.0.
 - **On for everyone, or not in the product.** A feature that needs a setting to be useful isn't finished. It is switched on when its number is good, or it goes out.
-- **All figures come from made-up chats** with one agent model, because there we know the right answers. What they can't show stands at the end.
+- **All figures come from made-up chats**, because there we know the right answers. They were counted with one agent model; where a stronger one was counted, too, the line says so. What they can't show stands at the end.
 
 *Hermes* is the program that runs the agent; LCM-X is a plugin for it. `main` is the development version. *Messenger* means Telegram and the like, where one chat can run for months. *At the computer* means Hermes' own window or terminal, where people open many chats.
 
@@ -68,4 +68,4 @@ What makes it more than one more test:
 
 ## What these figures can't show
 
-Made-up chats are clear, well-spelled English with one agent model. They say which of two versions is better, not how often a real agent is right. None of these figures was counted in another language, and the search by meaning that LCM-X brings along understands English only ([what a test found](embeddings-setup.md)); you can choose another model. Answers in real chats come after that, and only with a yes from the person whose chats they are.
+Made-up chats are clear, well-spelled English, counted with one agent model and, for changed values, with a second one. They say which of two versions is better, not how often a real agent is right. None of these figures was counted in another language, and the search by meaning that LCM-X brings along understands English only ([what a test found](embeddings-setup.md)); you can choose another model. Answers in real chats come after that, and only with a yes from the person whose chats they are.
