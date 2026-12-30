@@ -895,9 +895,9 @@ connection from another host."
   another session still reads, plus copied payload bytes where hard links fail. Two view folders can exist during a
   refresh; only the one `view.json` names is served, and V2 holds for it because a refresh leaves the digests
   unchanged unless the new lineage lists new removals. Floors: refresh keeps 4.1's. A build checks its floor only
-  before it clones or copies the database or copies payload files: 5 GB free plus 2S, whether it clones or copies
-  (the deletes can change every page of a clone, and their journal can hold as much again), plus the kept files'
-  bytes when it must copy them. Below it the copy stays unavailable (`view_disk_floor`); the no-rebuild path and
+  before it clones or copies the database or copies payload files: 5 GB free plus 3S for a filtered copy (which runs
+  `VACUUM`, holding the copy, its temp copy, and its rollback journal) or 2S for an unfiltered copy, whether it clones
+  or copies, plus the kept files' bytes when it must copy them. Below it the copy stays unavailable (`view_disk_floor`); the no-rebuild path and
   hard links write almost nothing and need no floor. Builds and refreshes of every copy in a home, and the
   uploader's staging copy (3.3), take `replicas/space.lock` (an exclusive OS file lock) for their floor or free-disk
   check and hold it until the space they checked for is in use: a build until its deletes commit and its payloads
