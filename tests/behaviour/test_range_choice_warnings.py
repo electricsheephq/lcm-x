@@ -13,6 +13,7 @@ def isolated_env(monkeypatch, tmp_path):
         if key.startswith("LCM_"):
             monkeypatch.delenv(key)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text("model:\n  provider: openrouter\n")
 
 
 # key suffix, field, raw, value used, warning before this fix, warning after.
@@ -38,7 +39,7 @@ ROWS = [
 ] + [
     (key, field, raw, value, malformed, warns)
     for key, field, default in [
-        ("LEAF_CHUNK_TOKENS", "leaf_chunk_tokens", 24000),
+        ("LEAF_CHUNK_TOKENS", "leaf_chunk_tokens", 40000),
         ("SUMMARY_TIMEOUT_MS", "summary_timeout_ms", 120000),
     ]
     for raw, value, malformed, warns in [
@@ -56,10 +57,6 @@ ROWS = [
             ("voyage", False), ("ollama", False), ("fastembed", False),
             ("fast-embed", False), ("openai-compatible", False),
             ("openai", False), ("siliconflow", False), ("voyge", True),
-        ]),
-        ("PREANSWER_EVIDENCE_MODE", "preanswer_evidence_mode", "", [
-            (None, False), ("", False), (" \t", False), ("off", False),
-            (" LEGACY_SELECTIVE ", False), ("requirements_v1", False), ("bogus", True),
         ]),
         ("EMBEDDING_STORAGE_DTYPE", "embedding_storage_dtype", "float32", [
             (None, False), ("", False), (" \t", False), ("float32", False),
@@ -148,9 +145,8 @@ def test_parsers_keep_dictionary_contract(caplog):
     ("SURVIVAL_RESERVE", "nan", "clamped to 0.0"),
     ("LEAF_CHUNK_TOKENS", "0", "treated as 1 for leaf sizing"),
     ("SUMMARY_TIMEOUT_MS", "0", "summary calls receive a timeout of <=0 s"),
-    ("SUMMARY_TIMEOUT_MS", "-5000", "only pre-compaction extraction is floored at 0.001 s"),
+    ("SUMMARY_TIMEOUT_MS", "-5000", "summary calls receive a timeout of <=0 s"),
     ("EMBEDDING_PROVIDER", "voyge", "ProviderUnavailable"),
-    ("PREANSWER_EVIDENCE_MODE", "bogus", "ignored; using 'off'"),
     ("EMBEDDING_STORAGE_DTYPE", "float8", "ignored; using 'float32'"),
 ])
 def test_warning_names_raw_and_consumer_effect(monkeypatch, key, raw, effect):
@@ -163,7 +159,6 @@ def test_warning_names_raw_and_consumer_effect(monkeypatch, key, raw, effect):
 @pytest.mark.parametrize("key,accepted", [
     ("EMBEDDING_PROVIDER", ["voyage", "voyageai", "ollama", "fastembed", "fast-embed",
                             "openai-compatible", "openai", "siliconflow"]),
-    ("PREANSWER_EVIDENCE_MODE", ["off", "legacy_selective", "requirements_v1"]),
     ("EMBEDDING_STORAGE_DTYPE", ["float32", "int8"]),
 ])
 def test_choice_warning_lists_accepted_set_and_bounds_raw(monkeypatch, key, accepted):

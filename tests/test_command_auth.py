@@ -17,14 +17,7 @@ def test_authorize_ownership_table(raw, is_read, case):
         **case.kwargs,
     )
     if case.refusal == PROFILE_REFUSAL:
-        # Unresolved cross-profile reads take the cold-read decision (#2125);
-        # writes and resolved mismatches stay PROFILE_MISMATCH. Plain doctor
-        # and doctor retention are excluded from the cold allowance (FTS
-        # INSERT path; retention needs a bound session scope).
-        if is_read and not case.kwargs.get("session_engine_resolved") and (raw or "").strip().lower() not in ("doctor", "doctor retention"):
-            expected = Decision.ALLOW_COLD_PROFILE_READ
-        else:
-            expected = Decision.PROFILE_MISMATCH
+        expected = Decision.PROFILE_MISMATCH
     elif not is_read and not case.write_allowed:
         expected = Decision.OWNERSHIP_UNPROVEN
     elif case.disclose:
@@ -32,3 +25,21 @@ def test_authorize_ownership_table(raw, is_read, case):
     else:
         expected = Decision.ALLOW
     assert authorize(invocation) is expected
+
+
+@pytest.mark.parametrize("raw,is_read", COMMANDS)
+def test_only_registered_cold_status_and_doctor_can_request_a_profile_read(raw, is_read):
+    from dataclasses import replace
+
+    invocation = CommandInvocation(
+        command=tuple((raw or "").split()), session_engine_resolved=False, session_context_present=True,
+        session_profile="session", engine_profile="launch", context_session_id="fresh-session",
+    )
+    assert authorize(invocation) is Decision.PROFILE_MISMATCH
+    registered = replace(invocation, cold_profile_available=True)
+    if is_read and (raw or "").strip().lower() in ("", "status", "doctor"):
+        assert authorize(registered) is Decision.ALLOW_COLD_PROFILE_READ
+    else:
+        assert authorize(registered) is Decision.PROFILE_MISMATCH
+    assert authorize(replace(registered, session_engine_resolved=True)) is Decision.PROFILE_MISMATCH
+    assert authorize(replace(registered, session_context_present=False)) is Decision.PROFILE_MISMATCH

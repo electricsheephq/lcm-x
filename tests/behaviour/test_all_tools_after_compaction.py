@@ -266,6 +266,8 @@ def _reports_degradation(key, value, path):
             "ready",          # lcm_recent
             "pass",           # lcm_status
         )
+    if path == "background_leaf_prep" and key == "rejected" and isinstance(value, dict):
+        return any(value.values())  # A visible table of zero counters is healthy.
     if path == "temporal_rollups" and key == "oldest_stale_age_seconds":
         return False  # The rollup counts are fixed by the fixture. The age comes from the real clock.
     if path == "preset_suggestion.provenance.metric_summary":
@@ -366,7 +368,6 @@ def _assert_health(responses, rows, nodes):
     assert status["session_id"] == SESSION and status["store"]["messages"] == len(rows)
     assert status["dag"]["total_nodes"] == len(nodes)
     assert status["last_compression_status"] == "compacted", status["last_compression_status"]
-    assert status["proactive_recall"]["timeout"] == 0
     sweep = status["threshold_full_sweep"]
     assert sweep["summary_prefix_tokens_after"] <= sweep["summary_prefix_target_tokens"], sweep
     inspect = responses["lcm_inspect"]

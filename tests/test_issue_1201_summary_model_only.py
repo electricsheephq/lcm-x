@@ -1,6 +1,5 @@
 """#1201: display-only summaries, visible carriers, and auxiliary prompt isolation."""
 
-import hashlib
 import json
 import os
 import sqlite3
@@ -13,11 +12,10 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from hermes_lcm import assertion_extraction, escalation, extraction, selective_compiler
+from hermes_lcm import escalation
 from hermes_lcm import expand_query_tools
 from tests.harness import make_engine
 from hermes_lcm import engine as engine_module
-from hermes_lcm.assertion_store import SourceSnapshot
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.engine import LCMEngine
@@ -54,7 +52,7 @@ def host(monkeypatch):
 def engine(tmp_path, monkeypatch):
     instance = LCMEngine(config=LCMConfig(
         database_path=str(tmp_path / "l.db"), fresh_tail_count=4,
-        leaf_chunk_tokens=100, extraction_enabled=False,
+        leaf_chunk_tokens=100,
         temporal_rollups_enabled=False,
     ), hermes_home=str(tmp_path / "home"))
     instance.on_session_start("issue-1201", platform="cli", context_length=200_000)
@@ -68,7 +66,7 @@ def engine(tmp_path, monkeypatch):
 def expansion_engine(tmp_path, monkeypatch):
     instance = make_engine(
         tmp_path, window=200_000, session_id="issue-1201", fresh_tail_count=4,
-        leaf_chunk_tokens=100, extraction_enabled=False, temporal_rollups_enabled=False,
+        leaf_chunk_tokens=100, temporal_rollups_enabled=False,
     )
     monkeypatch.setattr(engine_module, "summarize_with_escalation",
                         lambda *a, **k: ("Earlier work completed.\nExpand for details about: work", 1))
@@ -265,43 +263,6 @@ def test_r5_pinned_host_sentinel_merge_keeps_human_visible(monkeypatch, key, sen
     assert not merged[0].get("display_metadata", {}).get(key), "merged human text was hidden"
     assert not merged[0].get("display_metadata", {}).get("model_only")
     assert merged[0]["display_metadata"]["origin"] == "lcm"
-
-
-def _r3_generated_merge_group_display(engine, monkeypatch, human):
-    _seed(engine)
-    monkeypatch.setattr(engine, "_build_proactive_recall_message", lambda *a: {
-        "role": "user", "content": "<relevant-memories>Retrieved context.</relevant-memories>",
-        "display_metadata": {"origin": "recall"},
-    })
-    tail = [{"role": "assistant", "content": "A human-visible reply."},
-            {"role": "user", "content": "Newest human request."}]
-    if human:
-        tail.insert(0, {"role": "user", "content": "Human prompt absorbed by the group."})
-    before = deepcopy(tail)
-    output = engine._assemble_context(None, tail, persist=True)
-    assert _summary_rows(output) == [output[0]]
-    assert "relevant-memories" in output[1]["content"]
-    assert all(bool(row.get("display_metadata", {}).get("model_only")) is not human
-               for row in output[:2])
-    assert tail == before
-    return output
-
-
-@pytest.mark.parametrize("human", [False, True], ids=["generated-only", "absorbs-human"])
-def test_r3_generated_merge_group_display(engine, monkeypatch, human):
-    _r3_generated_merge_group_display(engine, monkeypatch, human)
-
-
-@pytest.mark.skipif(not os.environ.get("LCM_REAL_HERMES_SRC"), reason="no real Hermes source supplied")
-@pytest.mark.parametrize("human", [False, True], ids=["generated-only", "absorbs-human"])
-def test_r3_generated_merge_group_display_real_host(engine, monkeypatch, tmp_path, human):
-    output = _r3_generated_merge_group_display(engine, monkeypatch, human)
-    result = _real_merge(output, tmp_path)
-    merged = result["merged"]
-    assert result["repairs"] == (2 if human else 1)
-    assert bool(merged[0].get("display_metadata", {}).get("model_only")) is not human
-    visible = [row for row in merged if not row.get("display_metadata", {}).get("model_only")]
-    assert any("Human prompt absorbed" in row["content"] for row in visible) is human
 
 
 @pytest.mark.skipif(not os.environ.get("LCM_REAL_HERMES_SRC"), reason="no real Hermes source supplied")
@@ -505,6 +466,7 @@ def _r2_survival_fit_standalone_summary(engine, monkeypatch, key, path):
 @pytest.mark.usefixtures("old_joined_rows")
 @pytest.mark.parametrize("key", ["model_only"])
 @pytest.mark.parametrize("path", ["direct", "normal-compress", "exception-compress"])
+@pytest.mark.usefixtures("local_token_estimate")
 def test_r2_survival_fit_stamps_standalone_summary(engine, monkeypatch, key, path):
     _r2_survival_fit_standalone_summary(engine, monkeypatch, key, path)
 
@@ -512,6 +474,7 @@ def test_r2_survival_fit_stamps_standalone_summary(engine, monkeypatch, key, pat
 @pytest.mark.skipif(not os.environ.get("LCM_REAL_HERMES_SRC"), reason="no real Hermes source supplied")
 @pytest.mark.parametrize("key", ["model_only"])
 @pytest.mark.parametrize("path", ["direct", "normal-compress", "exception-compress"])
+@pytest.mark.usefixtures("local_token_estimate")
 def test_r2_survival_fit_standalone_summary_real_host(engine, monkeypatch, tmp_path, key, path):
     fitted = _r2_survival_fit_standalone_summary(engine, monkeypatch, key, path)
     merged = _real_merge(fitted, tmp_path)
@@ -617,28 +580,18 @@ def test_t3_human_carriers_stay_visible(engine, shape):
     assert all(not row.get("display_metadata", {}).get("model_only") for row in output)
 
 
-@pytest.mark.parametrize("site", ["recall", "generated-context", "anchor", "assistant-merge"])
+@pytest.mark.parametrize("site", ["generated-context", "anchor"])
 @pytest.mark.parametrize("cap", [None, 160], ids=["uncapped", "fit-candidates"])
 def test_t1_other_standalone_consumers(engine, monkeypatch, site, cap):
     tail = [{"role": "user", "content": "A real request."}]
     retained = None
-    if site in {"recall", "assistant-merge"}:
-        _seed(engine)
-        monkeypatch.setattr(engine, "_build_proactive_recall_message", lambda *a: {
-            "role": "user", "content": "<relevant-memories>Retrieved context.</relevant-memories>",
-            "display_metadata": {"origin": "recall"},
-        })
-    elif site == "generated-context":
+    if site == "generated-context":
         _seed(engine)
         retained = {"role": "user", "content": "The sole user objective."}
         tail = [{"role": "user", "content": "Another real request."}]
     else:
         monkeypatch.setattr(engine, "_latest_user_context_anchor_candidates",
                             lambda *a: [f"{_PRESERVED_OBJECTIVE_CONTEXT_PREFIX}\nAn omitted objective."])
-    if site == "assistant-merge":
-        tail = [{"role": "assistant", "content": "A real assistant reply."}]
-        monkeypatch.setattr(engine, "_build_proactive_recall_message", lambda *a: {
-            "role": "assistant", "content": "Retrieved context."})
     measured = []
     count = engine_module.count_message_tokens
     def measure(row):
@@ -649,34 +602,12 @@ def test_t1_other_standalone_consumers(engine, monkeypatch, site, cap):
     generated = [row for row in output if not any(
         text in str(row["content"]) for text in ("A real", "Another real", "sole user"))]
     assert generated
-    # Recall/anchor user rows will absorb the plain user tail in the host.
-    expected_stamp = site not in {"recall", "anchor"}
+    # The objective anchor will absorb the plain user tail in the host.
+    expected_stamp = site != "anchor"
     assert all(bool(row.get("display_metadata", {}).get("model_only")) == expected_stamp for row in generated)
     assert all(not row.get("display_metadata", {}).get("model_only")
                for row in output if "A real" in str(row["content"]))
     assert all(not row.get("display_metadata", {}).get("model_only") for row in measured)
-
-
-def test_t1_cleanup_copy_of_standalone_recall_is_marked(engine, monkeypatch):
-    _seed(engine)
-    monkeypatch.setattr(engine, "_build_proactive_recall_message", lambda *a: {
-        "role": "assistant", "content": "<think>Internal reasoning.</think>Retrieved context."})
-    output = engine._assemble_context(None, [{"role": "user", "content": "A real request."}])
-    recall = next(row for row in output if row["content"] == "Retrieved context.")
-    assert recall["display_metadata"] == {"model_only": True}
-
-
-def test_t3_same_text_host_cleanup_copy_stays_visible(engine, monkeypatch):
-    _seed(engine)
-    monkeypatch.setattr(engine, "_build_proactive_recall_message", lambda *a: {
-        "role": "assistant", "content": "Retrieved context."})
-    tail = [{"role": "assistant", "content": "<think>Internal reasoning.</think>Retrieved context.",
-             "finish_reason": "incomplete"}, {"role": "user", "content": "A real request."}]
-    output = engine._assemble_context(None, tail)
-    human = next(row for row in output if row.get("finish_reason") == "incomplete")
-    recall = next(row for row in output if row["content"] == "Retrieved context." and row is not human)
-    assert "display_metadata" not in human
-    assert recall["display_metadata"] == {"model_only": True}
 
 
 def test_t4_host_display_projection_keeps_each_human_turn_once(engine):
@@ -729,22 +660,8 @@ def test_t5_metadata_does_not_change_identity_or_reconciliation(engine, tmp_path
     assert results[0] == results[1]
 
 
-def test_t6_existing_metadata(engine, monkeypatch):
-    _seed(engine)
-    metadata = {"origin": "recall", "model_only": False}
-    recall = {"role": "user", "content": "Retrieved context.", "display_metadata": metadata}
-    monkeypatch.setattr(engine, "_build_proactive_recall_message", lambda *a: recall.copy())
-    tail = [{"role": "user", "content": [{"type": "text", "text": "A real request."}],
-             "display_metadata": {"origin": "human"}}]
-    output = engine._assemble_context(None, tail)
-    assert next(row for row in output if row["content"] == recall["content"])["display_metadata"] == {
-        "origin": "recall", "model_only": True}
-    assert output[-1]["display_metadata"] == tail[0]["display_metadata"]
-    assert metadata == {"origin": "recall", "model_only": False}
-
-
-@pytest.mark.parametrize("builder", ["summary-l1", "summary-l2", "extraction", "assertion",
-                                    "selective", "expansion"])
+@pytest.mark.parametrize("builder", ["summary-l1", "summary-l2",
+                                    "expansion"])
 def test_t7_auxiliary_prompt_builders_never_forward_live_rows(expansion_engine, monkeypatch, tmp_path, builder):
     engine = expansion_engine
     rows = [{"role": "user", "content": "A synthetic decision to preserve.",
@@ -763,19 +680,6 @@ def test_t7_auxiliary_prompt_builders_never_forward_live_rows(expansion_engine, 
         prompt = (escalation._build_l1_prompt(serialized, 100, 0) if builder == "summary-l1"
                   else escalation._build_l2_prompt(serialized, 100))
         escalation._call_llm_for_summary(prompt, 100)
-    elif builder == "extraction":
-        extraction.extract_before_compaction(serialized, str(tmp_path / "notes"))
-    elif builder == "assertion":
-        content = rows[0]["content"]
-        snapshot = SourceSnapshot(1, "issue-1201", "cli", "user", content, 1,
-                                  hashlib.sha256(content.encode()).hexdigest())
-        prompt = assertion_extraction.build_structured_assertion_prompt(snapshot, SimpleNamespace(query_assertions=lambda **k: []))
-        assertion_extraction._call_structured_assertion_llm(prompt, "", 1)
-    elif builder == "selective":
-        selective_compiler.call_selective_auxiliary_selector({
-            "status": "selector_required", "prompt": selective_compiler._prompt(
-                {"operation": "latest_state", "facet": "decision"},
-                [{**rows[0], "handle": "h1", "quote": rows[0]["content"], "date": None}])})
     else:
         expand_query_tools._synthesize_expansion_answer(prompt="What was decided?", context_blocks=rows,
                                           model="", max_tokens=100, timeout=1)

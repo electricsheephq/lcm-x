@@ -83,7 +83,6 @@ def probe(tree: Path, work: Path, rows: int, trace: bool = False) -> dict[str, A
         driver.offline_setup(engine_module)
         config = config_module.LCMConfig(
             database_path=str(work / "lcm.db"), embeddings_enabled=False,
-            extraction_enabled=False, assertion_extraction_enabled=False,
             background_leaf_prep_enabled=False, fresh_tail_count=6, leaf_chunk_tokens=400,
             large_output_externalization_path=str(work / "externalized"),
         )

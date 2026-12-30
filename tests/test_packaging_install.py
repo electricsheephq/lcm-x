@@ -1,4 +1,3 @@
-from datetime import datetime, timezone
 from pathlib import Path
 import importlib
 import importlib.util
@@ -22,9 +21,6 @@ def _isolate_plugin_registration_storage(tmp_path, monkeypatch):
     hermes_home = tmp_path / "hermes-home"
     monkeypatch.setenv("HERMES_HOME", str(hermes_home))
     monkeypatch.delenv("LCM_DATABASE_PATH", raising=False)
-    monkeypatch.delenv("LCM_ENTITIES_ENABLED", raising=False)
-    monkeypatch.delenv("LCM_ASSERTIONS_ENABLED", raising=False)
-    monkeypatch.delenv("LCM_ADAPTIVE_RETRIEVAL_ENABLED", raising=False)
     monkeypatch.delenv("LCM_DISABLED_TOOLS", raising=False)
     return hermes_home
 
@@ -46,7 +42,6 @@ EXPECTED_LCM_TOOLS = {
 }
 
 
-ALL_LCM_TOOLS = EXPECTED_LCM_TOOLS | {"lcm_query_state", "lcm_retrieve", "lcm_memory"}
 
 
 def _load_plugin_entrypoint_module(module_name: str):
@@ -373,7 +368,7 @@ def test_plugin_manifest_lists_all_registered_tools():
     requires_env = manifest.split("requires_env:", 1)[1].split("\n\n", 1)[0] if "requires_env:" in manifest else ""
     assert "VOYAGE_API_KEY" not in requires_env and "LCM_EMBEDDING_API_KEY" not in requires_env
 
-    for tool_name in ALL_LCM_TOOLS:
+    for tool_name in EXPECTED_LCM_TOOLS:
         assert f"  - {tool_name}\n" in manifest
 
 
@@ -665,10 +660,7 @@ def test_plugin_entrypoint_registers_lcm_context_engine(_isolate_plugin_registra
     assert tool_names == EXPECTED_LCM_TOOLS
 
 
-def test_plugin_entrypoint_registers_declared_lcm_tools(monkeypatch):
-    monkeypatch.setenv("LCM_ENTITIES_ENABLED", "true")
-    monkeypatch.setenv("LCM_ASSERTIONS_ENABLED", "true")
-    monkeypatch.setenv("LCM_ADAPTIVE_RETRIEVAL_ENABLED", "true")
+def test_plugin_entrypoint_registers_declared_lcm_tools():
     module = _load_plugin_entrypoint_module("hermes_lcm_packaging_tool_registration")
     registered = []
 
@@ -697,7 +689,7 @@ def test_plugin_entrypoint_registers_declared_lcm_tools(monkeypatch):
     module.register(ctx)
 
     assert ctx.engine is not None
-    assert {entry["name"] for entry in registered} == ALL_LCM_TOOLS
+    assert {entry["name"] for entry in registered} == EXPECTED_LCM_TOOLS
     assert {entry["toolset"] for entry in registered} == {"context_engine"}
     for entry in registered:
         assert entry["schema"]["name"] == entry["name"]
@@ -826,465 +818,6 @@ def test_plugin_entrypoint_registers_bundled_skill_and_keeps_recall_policy_out_o
     ctx.engine.shutdown()
 
 
-def test_pre_llm_hook_disabled_toolset_is_identical_and_routed_adds_exact_session_evidence(
-    tmp_path, monkeypatch
-):
-    module = _load_plugin_entrypoint_module("hermes_lcm_packaging_preanswer_hook")
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes-home"))
-    monkeypatch.setenv("LCM_PREANSWER_EVIDENCE_ENABLED", "true")
-    monkeypatch.setenv("LCM_EMBEDDINGS_ENABLED", "false")
-    hooks = {}
-
-    class _Ctx:
-        def __init__(self):
-            self.engine = None
-
-        def register_context_engine(self, engine):
-            self.engine = engine
-
-        def register_hook(self, name, callback):
-            hooks.setdefault(name, []).append(callback)
-
-    ctx = _Ctx()
-    module.register(ctx)
-    hook = hooks["pre_llm_call"][0]
-    ctx.engine.on_session_start("active-session", platform="cli")
-    source_text = "I was preparing to move away from Austin."
-    source_id = ctx.engine._store.append(
-        "prior-session",
-        {
-            "role": "user",
-            "content": source_text,
-            "timestamp": 1_712_275_200,
-        },
-    )
-    current_text = "I moved to Denver and live there now."
-    current_id = ctx.engine._store.append(
-        "prior-session",
-        {"role": "user", "content": current_text, "timestamp": 1_712_275_260},
-    )
-
-    disabled = hook(
-        session_id="active-session",
-        user_message="Where do I live now?",
-        enabled_toolsets=[],
-    )
-    active = hook(
-        session_id="active-session",
-        user_message="Where do I live now?",
-        baseline_refs=[
-            {
-                "exact_ref": f"lcm:{source_id}:0-{len(source_text)}",
-                "quote": source_text,
-            }
-        ],
-        conversation_history=[
-            {
-                "role": "user",
-                "content": "Where do I live now?",
-                "timestamp": 1_712_361_600,
-            }
-        ],
-    )
-
-    assert disabled is None
-    assert active["context"].startswith(
-        "[Hermes-LCM selective session evidence"
-    ), ctx.engine._last_preanswer_evidence_trace
-    assert "Denver" in active["context"]
-    assert f"lcm:{current_id}:0-{len(current_text)}" in active["context"]
-    trace = ctx.engine._last_preanswer_evidence_trace
-    assert trace["status"] == "augmented"
-    assert trace["provenance"]["selector_calls"] == 0
-    assert trace["provenance"]["provider_calls"] == 0
-    ctx.engine.shutdown()
-
-
-def test_pre_llm_hook_ordinary_path_makes_no_recall_or_selector_call(
-    tmp_path, monkeypatch
-):
-    module = _load_plugin_entrypoint_module("hermes_lcm_packaging_host_envelope")
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes-home"))
-    monkeypatch.setenv("LCM_PREANSWER_EVIDENCE_ENABLED", "true")
-    monkeypatch.setenv("LCM_EMBEDDINGS_ENABLED", "false")
-    hooks = {}
-
-    class _Ctx:
-        def __init__(self):
-            self.engine = None
-
-        def register_context_engine(self, engine):
-            self.engine = engine
-
-        def register_hook(self, name, callback):
-            hooks.setdefault(name, []).append(callback)
-
-    ctx = _Ctx()
-    module.register(ctx)
-    recall_calls = []
-
-    def handle(tool, args, **_kwargs):
-        recall_calls.append((tool, args))
-        raise AssertionError("ordinary path must make no product call")
-
-    monkeypatch.setattr(ctx.engine, "handle_tool_call", handle)
-    ctx.engine.on_session_start("active-session", platform="cli")
-    response = hooks["pre_llm_call"][0](
-        session_id="active-session",
-        user_message="Who owns the Atlas rollout?",
-        question_date="2026-07-20",
-        enabled_toolsets=["context_engine"],
-    )
-
-    assert recall_calls == []
-    assert response is None
-    assert not hasattr(ctx.engine, "_last_preanswer_evidence_trace")
-    ctx.engine.shutdown()
-
-
-def test_pre_llm_hook_routed_path_creates_one_answer_ready_baseline(tmp_path, monkeypatch):
-    module = _load_plugin_entrypoint_module("hermes_lcm_packaging_selective_baseline")
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes-home"))
-    monkeypatch.setenv("LCM_PREANSWER_EVIDENCE_ENABLED", "true")
-    monkeypatch.setenv("LCM_EMBEDDINGS_ENABLED", "false")
-    hooks = {}
-
-    class _Ctx:
-        def __init__(self):
-            self.engine = None
-
-        def register_context_engine(self, engine):
-            self.engine = engine
-
-        def register_hook(self, name, callback):
-            hooks.setdefault(name, []).append(callback)
-
-    ctx = _Ctx()
-    module.register(ctx)
-    lead = "I was preparing the Atlas ownership handoff."
-    lead_id = ctx.engine._store.append(
-        "prior-session", {"role": "user", "content": lead}
-    )
-    fact = "Maya took ownership of Atlas on July 15."
-    fact_id = ctx.engine._store.append(
-        "prior-session", {"role": "user", "content": fact}
-    )
-    calls = []
-
-    def handle(tool, args, **_kwargs):
-        calls.append((tool, args))
-        assert tool == "lcm_recall"
-        return json.dumps(
-            {
-                "hits": [
-                    {
-                        "store_id": lead_id,
-                        "content_offset": 0,
-                        "content": lead,
-                    }
-                ]
-            }
-        )
-
-    monkeypatch.setattr(ctx.engine, "handle_tool_call", handle)
-    ctx.engine.on_session_start("active-session", platform="cli")
-    response = hooks["pre_llm_call"][0](
-        session_id="active-session",
-        user_message="When did Maya take ownership of Atlas?",
-        question_date="2026-07-20",
-        enabled_toolsets=["context_engine"],
-    )
-
-    assert len(calls) == 1
-    assert calls[0][1]["detail"] == "answer_ready"
-    assert f"lcm:{fact_id}:0-{len(fact)}" in response["context"]
-    assert ctx.engine._last_preanswer_evidence_trace["status"] == "augmented"
-    ctx.engine.shutdown()
-
-
-def test_pre_llm_hook_selective_compiler_uses_existing_auxiliary_seam_and_fails_open(
-    tmp_path, monkeypatch
-):
-    module = _load_plugin_entrypoint_module("hermes_lcm_packaging_selective_compiler")
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes-home"))
-    monkeypatch.setenv("LCM_PREANSWER_EVIDENCE_ENABLED", "true")
-    monkeypatch.setenv("LCM_SELECTIVE_COMPILER_ENABLED", "true")
-    monkeypatch.setenv("LCM_SELECTIVE_COMPILER_MODEL", "selector-test-model")
-    monkeypatch.setenv("LCM_EMBEDDINGS_ENABLED", "false")
-    hooks = {}
-
-    class _Ctx:
-        def __init__(self):
-            self.engine = None
-
-        def register_context_engine(self, engine):
-            self.engine = engine
-
-        def register_hook(self, name, callback):
-            hooks.setdefault(name, []).append(callback)
-
-    ctx = _Ctx()
-    module.register(ctx)
-    first = "The first of the two purchases cost $20."
-    second = "The second purchase cost $30."
-    # Pin the observation time before the pinned question_date ("2026-07-20"):
-    # an unpinned append is observed "now", which crosses the as_of boundary
-    # once the wall clock passes the pinned date, so grounding rejects the
-    # operands and the hook fails open without the selective-evidence block.
-    observed_at = datetime(2026, 7, 19, 9, tzinfo=timezone.utc).timestamp()
-    first_id = ctx.engine._store.append(
-        "purchase-a", {"role": "user", "content": first, "timestamp": observed_at}
-    )
-    second_id = ctx.engine._store.append(
-        "purchase-b", {"role": "user", "content": second, "timestamp": observed_at}
-    )
-    refs = [
-        {"exact_ref": f"lcm:{first_id}:0-{len(first)}", "quote": first},
-        {"exact_ref": f"lcm:{second_id}:0-{len(second)}", "quote": second},
-    ]
-    selective = importlib.import_module(f"{module.__name__}.selective_compiler")
-    calls = []
-
-    def select(prepared, *, model, timeout_seconds):
-        calls.append((prepared["request"], model, timeout_seconds))
-        return (
-            {
-                "version": "selective-evidence-selector-v1",
-                "selections": [
-                    {
-                        "handle": "e01",
-                        "quote": "$20",
-                        "facet": "operand",
-                        "value": 20,
-                        "unit": "usd",
-                    },
-                    {
-                        "handle": "e02",
-                        "quote": "$30",
-                        "facet": "operand",
-                        "value": 30,
-                        "unit": "usd",
-                    },
-                ],
-            },
-            {"provider": "test", "model": model, "calls": 1},
-        )
-
-    monkeypatch.setattr(selective, "call_selective_auxiliary_selector", select)
-    hook = hooks["pre_llm_call"][0]
-    ctx.engine.on_session_start("active-session", platform="cli")
-    compiled = hook(
-        session_id="active-session",
-        user_message="What was the total cost of the two purchases?",
-        question_date="2026-07-20",
-        enabled_toolsets=["context_engine"],
-        baseline_refs=refs,
-    )
-
-    assert len(calls) == 1, (
-        ctx.engine._config.selective_compiler_enabled,
-        compiled,
-        getattr(ctx.engine, "_last_preanswer_evidence_trace", None),
-    )
-    assert calls[0][0]["operation"] == "sum"
-    assert calls[0][1:] == ("selector-test-model", 8.0)
-    assert "lcm-selective-evidence" in compiled["context"]
-    assert ctx.engine._last_preanswer_evidence_trace["computation"]["result_value"] == 50
-
-    def fail(*_args, **_kwargs):
-        raise TimeoutError("selector deadline")
-
-    monkeypatch.setattr(selective, "call_selective_auxiliary_selector", fail)
-    fallback = hook(
-        session_id="active-session",
-        user_message="What was the total cost of the two purchases?",
-        question_date="2026-07-20",
-        enabled_toolsets=["context_engine"],
-        baseline_refs=refs,
-    )
-    assert fallback is None
-    ctx.engine.shutdown()
-
-
-def test_pre_llm_hook_requirements_mode_uses_compiler_without_selector(
-    tmp_path, monkeypatch
-):
-    _ensure_agent_context_engine_importable(monkeypatch)
-    module = _load_plugin_entrypoint_module("hermes_lcm_packaging_requirements_v1")
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes-home"))
-    monkeypatch.setenv("LCM_PREANSWER_EVIDENCE_ENABLED", "true")
-    monkeypatch.setenv("LCM_PREANSWER_EVIDENCE_MODE", "requirements_v1")
-    monkeypatch.setenv("LCM_SELECTIVE_COMPILER_ENABLED", "true")
-    monkeypatch.setenv("LCM_EMBEDDINGS_ENABLED", "false")
-    hooks = {}
-
-    class _Ctx:
-        def __init__(self):
-            self.engine = None
-
-        def register_context_engine(self, engine):
-            self.engine = engine
-
-        def register_hook(self, name, callback):
-            hooks.setdefault(name, []).append(callback)
-
-    ctx = _Ctx()
-    module.register(ctx)
-    prompt = "How long is your commute?"
-    answer = "My commute is 35 minutes."
-    observed_before_question = datetime(
-        2026, 7, 19, tzinfo=timezone.utc
-    ).timestamp()
-    prompt_id = ctx.engine._store.append(
-        "prior-session",
-        {
-            "role": "user",
-            "content": prompt,
-            "timestamp": observed_before_question,
-        },
-    )
-    answer_id = ctx.engine._store.append(
-        "prior-session",
-        {
-            "role": "assistant",
-            "content": answer,
-            "timestamp": observed_before_question,
-        },
-    )
-    baseline = [{"exact_ref": f"lcm:{prompt_id}:0-{len(prompt)}", "quote": prompt}]
-    product_calls = []
-
-    def handle(tool, args, **_kwargs):
-        product_calls.append((tool, args))
-        raise AssertionError("adjacent exact closure must not call retrieval")
-
-    monkeypatch.setattr(ctx.engine, "handle_tool_call", handle)
-    ctx.engine.on_session_start("active-session", platform="cli")
-    response = hooks["pre_llm_call"][0](
-        session_id="active-session",
-        user_message="How long is my commute?",
-        question_date="2026-07-20",
-        enabled_toolsets=["context_engine"],
-        baseline_refs=baseline,
-    )
-
-    assert product_calls == []
-    assert "lcm-answer-brief" in response["context"]
-    assert "35 minutes" in response["context"]
-    assert f"lcm:{answer_id}:" in response["context"]
-    trace = ctx.engine._last_preanswer_evidence_trace
-    assert trace["state"] == "answer_sufficient"
-    assert trace["provenance"]["selector_calls"] == 0
-    ctx.engine.shutdown()
-
-
-def test_pre_llm_hook_renders_internally_recalled_answer_sufficient_fact(
-    tmp_path, monkeypatch
-):
-    _ensure_agent_context_engine_importable(monkeypatch)
-    module = _load_plugin_entrypoint_module(
-        "hermes_lcm_packaging_requirements_internal_baseline"
-    )
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes-home"))
-    monkeypatch.setenv("LCM_PREANSWER_EVIDENCE_ENABLED", "true")
-    monkeypatch.setenv("LCM_PREANSWER_EVIDENCE_MODE", "requirements_v1")
-    monkeypatch.setenv("LCM_EMBEDDINGS_ENABLED", "false")
-    hooks = {}
-
-    class _Ctx:
-        def __init__(self):
-            self.engine = None
-
-        def register_context_engine(self, engine):
-            self.engine = engine
-
-        def register_hook(self, name, callback):
-            hooks.setdefault(name, []).append(callback)
-
-    ctx = _Ctx()
-    module.register(ctx)
-    assert ctx.engine is not None
-    fact = "You need 15 points to redeem the reward."
-    fact_id = ctx.engine._store.append(
-        "prior-session", {"role": "user", "content": fact, "timestamp": 100.0}
-    )
-
-    def handle(tool, args, **_kwargs):
-        assert tool == "lcm_recall"
-        return json.dumps(
-            {
-                "hits": [
-                    {
-                        "exact_ref": f"lcm:{fact_id}:0-{len(fact)}",
-                        "content": fact,
-                    }
-                ]
-            }
-        )
-
-    monkeypatch.setattr(ctx.engine, "handle_tool_call", handle)
-    ctx.engine.on_session_start("active-session", platform="cli")
-    response = hooks["pre_llm_call"][0](
-        session_id="active-session",
-        user_message="How many points do I need to redeem the reward?",
-        enabled_toolsets=["context_engine"],
-    )
-
-    assert "lcm-answer-brief" in response["context"]
-    assert "15 point" in response["context"]
-    assert f"lcm:{fact_id}:9-18" in response["context"]
-    trace = ctx.engine._last_preanswer_evidence_trace
-    assert trace["state"] == "answer_sufficient"
-    assert trace["reason_code"] == "baseline_already_answer_sufficient"
-    ctx.engine.shutdown()
-
-
-def test_pre_llm_hook_requirements_ordinary_and_disabled_toolset_are_byte_identical(
-    tmp_path, monkeypatch
-):
-    _ensure_agent_context_engine_importable(monkeypatch)
-    module = _load_plugin_entrypoint_module("hermes_lcm_packaging_requirements_noop")
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes-home"))
-    monkeypatch.setenv("LCM_PREANSWER_EVIDENCE_ENABLED", "true")
-    monkeypatch.setenv("LCM_PREANSWER_EVIDENCE_MODE", "requirements_v1")
-    monkeypatch.setenv("LCM_EMBEDDINGS_ENABLED", "false")
-    hooks = {}
-
-    class _Ctx:
-        def __init__(self):
-            self.engine = None
-
-        def register_context_engine(self, engine):
-            self.engine = engine
-
-        def register_hook(self, name, callback):
-            hooks.setdefault(name, []).append(callback)
-
-    ctx = _Ctx()
-    module.register(ctx)
-
-    def fail(*_args, **_kwargs):
-        raise AssertionError("no product retrieval is allowed")
-
-    monkeypatch.setattr(ctx.engine, "handle_tool_call", fail)
-    ctx.engine.on_session_start("active-session", platform="cli")
-    hook = hooks["pre_llm_call"][0]
-    ordinary = hook(
-        session_id="active-session",
-        user_message="Tell me about the Atlas project",
-        enabled_toolsets=["context_engine"],
-    )
-    disabled = hook(
-        session_id="active-session",
-        user_message="How long is my commute?",
-        enabled_toolsets=[],
-    )
-
-    assert ordinary is None
-    assert disabled is None
-    ctx.engine.shutdown()
-
-
 def test_plugin_entrypoint_gracefully_degrades_without_skill_or_hook_registration(
     tmp_path, monkeypatch
 ):
@@ -1332,9 +865,6 @@ def test_register_gracefully_degrades_when_register_tool_hook_raises():
 
 
 def test_registered_tool_handlers_route_through_engine_handle_tool_call(monkeypatch):
-    monkeypatch.setenv("LCM_ENTITIES_ENABLED", "true")
-    monkeypatch.setenv("LCM_ASSERTIONS_ENABLED", "true")
-    monkeypatch.setenv("LCM_ADAPTIVE_RETRIEVAL_ENABLED", "true")
     module = _load_plugin_entrypoint_module("hermes_lcm_packaging_tool_handler_route")
     registered = {}
 
@@ -1361,7 +891,7 @@ def test_registered_tool_handlers_route_through_engine_handle_tool_call(monkeypa
     ctx = _Ctx()
     module.register(ctx)
     assert ctx.engine is not None
-    assert set(registered) == ALL_LCM_TOOLS
+    assert set(registered) == EXPECTED_LCM_TOOLS
 
     calls = []
 
@@ -1376,7 +906,7 @@ def test_registered_tool_handlers_route_through_engine_handle_tool_call(monkeypa
         args = {"query": "current turn"}
         assert ctx.registry_dispatch(tool_name, args, messages) == f"handled:{tool_name}"
 
-    assert {name for name, _, _ in calls} == ALL_LCM_TOOLS
+    assert {name for name, _, _ in calls} == EXPECTED_LCM_TOOLS
     for name, args, kwargs in calls:
         assert args == {"query": "current turn"}
         assert kwargs["messages"] == messages
@@ -2019,28 +1549,19 @@ def test_post_llm_hook_registers_through_ctx_register_hook(monkeypatch, tmp_path
 
     ctx = _CtxWithHooks()
     module.register(ctx)
-    gate_ctx = None
     try:
         assert len(ctx.hooks.get("post_llm_call", [])) == 1
         assert manager._hooks == {}
-        # The turn-start defer gate adds post_api_request; the manifest declares every hook the plugin
-        # can register, not only the default set (the catalog review, #3407).
-        monkeypatch.setenv("LCM_TURN_START_DEFER_CEILING", "0.70")
-        gate_ctx = _CtxWithHooks()
-        module.register(gate_ctx)
-        assert "post_api_request" not in ctx.hooks
-        assert len(gate_ctx.hooks.get("post_api_request", [])) == 1
         manifest = (Path(__file__).resolve().parent.parent / "plugin.yaml").read_text(encoding="utf-8")
         declared = set(
             line.strip()[2:]
             for line in manifest.split("provides_hooks:", 1)[1].splitlines()
             if line.strip().startswith("- ")
         )
-        assert declared == set(ctx.hooks) | set(gate_ctx.hooks)
+        assert declared == set(ctx.hooks)
+        assert "post_api_request" not in ctx.hooks
     finally:
         ctx.engine.shutdown()
-        if gate_ctx is not None and gate_ctx.engine is not None:
-            gate_ctx.engine.shutdown()
 
 
 @pytest.mark.parametrize("plugin_dir", ["hermes-lcm", "hermes-lcm-x"])

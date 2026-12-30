@@ -60,7 +60,7 @@ def test_valid_env_warning_consumers(monkeypatch, tmp_path, caplog, extra):
     for key, value in {
         "LCM_CONTEXT_THRESHOLD": "0.75", "LCM_LEAF_CHUNK_TOKENS": "24000",
         "LCM_SUMMARY_TIMEOUT_MS": "120000", "LCM_EMBEDDING_PROVIDER": "voyage",
-        "LCM_PREANSWER_EVIDENCE_MODE": "off", "LCM_EMBEDDING_STORAGE_DTYPE": "float32",
+        "LCM_EMBEDDING_STORAGE_DTYPE": "float32",
         "LCM_EMPTY_LIFECYCLE_GC_MAX_AGE_HOURS": "24",
         "LCM_RECALL_ARM_WEIGHTS": "fts=.5", "LCM_MODEL_THRESHOLDS": "model:.75",
     }.items():
@@ -105,9 +105,10 @@ def test_uniform_warning_table(monkeypatch, key, field, raw, value):
 @pytest.mark.usefixtures("isolated_env")
 @pytest.mark.parametrize("spec", [
     spec for spec in config.ENV_FIELD_SPECS
-    if spec.name not in config._SOURCE_TRACKED_ENV_FIELDS and spec.py_type in (int, float, bool)
+    if not spec.removed and spec.name not in config._SOURCE_TRACKED_ENV_FIELDS and spec.py_type in (int, float, bool)
 ], ids=lambda spec: spec.env_key)
 def test_every_uniform_typed_field_warns(monkeypatch, spec):
+    monkeypatch.setattr(config, "_load_hermes_config_yaml", lambda: {"model": {"provider": "openrouter"}})
     monkeypatch.setenv(spec.env_key, "invalid")
     c = config.LCMConfig.from_env()
     default = False if spec.name == "embeddings_enabled" else getattr(config.LCMConfig(), spec.name)
@@ -155,7 +156,6 @@ def test_invalid_env_uses_existing_consumers_without_logging(monkeypatch, tmp_pa
     ("LCM_LEAF_CHUNK_TOKENS", "leaf_chunk_tokens", "-5", -5),
     ("LCM_SUMMARY_TIMEOUT_MS", "summary_timeout_ms", "0", 0),
     ("LCM_EMBEDDING_PROVIDER", "embedding_provider", "voyge", "voyge"),
-    ("LCM_PREANSWER_EVIDENCE_MODE", "preanswer_evidence_mode", "bogus", "bogus"),
     ("LCM_EMBEDDING_STORAGE_DTYPE", "embedding_storage_dtype", "float8", "float8"),
     ("LCM_SUMMARY_MODEL", "summary_model", "", ""),
     ("LCM_SUMMARY_MODEL", "summary_model", " \t", " \t"),

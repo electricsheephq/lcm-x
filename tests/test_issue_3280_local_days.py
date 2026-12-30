@@ -5,7 +5,6 @@ import logging
 import re
 import sqlite3
 from datetime import date, datetime, timedelta, timezone
-from pathlib import Path
 from time import perf_counter
 from types import SimpleNamespace
 
@@ -295,10 +294,8 @@ def test_skipped_date_does_not_hide_the_next_days_replays(h):
             (SCOPE, stamp + 3 * 86_400, stamp),
         )
     intervals = [(start.timestamp(), end.timestamp()) for start, end in (last, skipped, before)]
-    rows = day_sources.observed_rows_by_day(
-        h.dag.connection, (SCOPE,), intervals, sample=4, conversation_id=None, check_deadline=lambda: None,
-        mixed_starts={intervals[0][0]}, calendar=calendar,
-    )
+    own = day_sources.own_times(h.dag.connection, calendar, "", [SCOPE])
+    rows = day_sources.late_rows_by_day(h.dag.connection, (SCOPE,), intervals, own, lambda: None)
     assert list(rows) == [intervals[0][0]]
 
 
@@ -309,7 +306,7 @@ PERIODS = ("date:2026-05-31", "date:2026-06-01", "date:2026-06-02", "week:2026-W
 
 
 def _check(h, zone, *, served=None):
-    zones = h.served(PERIODS) + h.served(PERIODS[:3], require_summary_leads=True)
+    zones = h.served(PERIODS)
     assert set(zones) <= {zone}, zones
     if served is not None:
         assert bool(zones) is served
@@ -455,7 +452,7 @@ def test_engine_publication_passes_its_calendar(tmp_path, monkeypatch):
     assert calendars == [RollupCalendar(BKK, True)]
 
 
-# Proof 5: everything comes back, for both builders and all three ways a pass starts.
+# Proof 5: everything comes back after a compaction or bind, for both builders.
 
 def _history(h, start, days, step):
     stamps = []
@@ -477,23 +474,14 @@ def rebuild_numbers(h, mode, first_level):
     fresh = _ts(NOW.date() - timedelta(days=1), 3)
     h.leaf(fresh, "Fresh entry.")
     stamps.append(fresh)
-    if mode == "per_turn":
-        h.config.rollup_builds_per_turn = 2
-    # Passes run a minute apart; turns come every 5 minutes, compactions and binds every 30.
-    gap = timedelta(minutes=5 if mode == "per_turn" else 30)
+    # Passes run a minute apart; compactions and binds come every 30 minutes.
+    gap = timedelta(minutes=30)
     bkk = RollupCalendar(BKK, True)
     started, clock_start, passes, triggers, follow_ups = perf_counter(), h.clock.current, 0, 0, []
-    key = (str(Path(h.dag.db_path).resolve()), SCOPE)
     while not _closed(_expected_periods(stamps, bkk), bkk, h.clock.current) <= _ready(h) and triggers < 300:
         if triggers:
             h.clock.current += gap
         triggers += 1
-        if mode == "per_turn":
-            rollup_builder._set_turn_allowance(key, 2)
-            h.run()
-            passes += 1
-            h.clock.current += timedelta(minutes=1)
-            continue
         follow_ups.append(True)
         first = True
         while follow_ups:
@@ -515,14 +503,14 @@ def rebuild_numbers(h, mode, first_level):
     )
 
 
-@pytest.mark.parametrize("mode", ["compaction", "bind", "per_turn"])
+@pytest.mark.parametrize("mode", ["compaction", "bind"])
 @pytest.mark.parametrize("first_level", [False, True], ids=["default", "first_level"])
 def test_every_period_comes_back(h, mode, first_level):
     numbers = rebuild_numbers(h, mode, first_level)
     print("PROOF5", mode, "first_level" if first_level else "default", json.dumps(numbers))
     assert numbers["never_ready"] == [] and numbers["outside_window"] > 10
     # One compaction, or one bind, and the follow-ups it asks for bring everything back.
-    assert numbers["triggers"] == 1 or mode == "per_turn"
+    assert numbers["triggers"] == 1
     assert numbers["first_build"] == ("day", numbers["fresh_day"])
     # About one call per period with content, and none for periods without it.
     assert numbers["calls"] <= numbers["periods"] + 8
@@ -744,12 +732,10 @@ def test_a_local_day_counts_replays_from_its_own_end(h):
                 (SCOPE, name, stored.timestamp(), (start + timedelta(hours=10)).timestamp()),
             ).lastrowid
     lo, hi = start.timestamp(), end.timestamp()
-    indexed = day_sources._indexed_replays(h.dag.connection, (SCOPE,), lo, hi, 8, None, lambda: None, calendar)
+    own = day_sources.own_times(h.dag.connection, calendar, "", [SCOPE])
+    indexed = day_sources.late_rows(h.dag.connection, (SCOPE,), lo, hi, "", own, lambda: None)
     assert [store_id for store_id, _ in indexed[SCOPE]] == [rows["replayed"]]
-    scanned = day_sources.observed_rows_by_day(
-        h.dag.connection, (SCOPE,), [(lo, hi)], sample=8, conversation_id=None, check_deadline=lambda: None,
-        mixed_starts={lo}, calendar=calendar,
-    )
+    scanned = day_sources.late_rows_by_day(h.dag.connection, (SCOPE,), [(lo, hi)], own, lambda: None)
     assert [store_id for store_id, _ in scanned[lo][SCOPE]] == [rows["replayed"]]
 
 
@@ -952,8 +938,8 @@ def test_a_replay_after_a_skipped_date_is_read_once(h):
             "INSERT INTO messages(session_id, role, content, timestamp, observed_at, conversation_id) "
             "VALUES (?, 'user', 'Late.', ?, ?, '')", (SCOPE, observed + 2 * 86_400, observed))
     week = h.recent("7d")
-    # Read on its stored day and once on its observed day; the skipped date stays empty.
-    assert [section["period"] for section in week["sections"]] == ["date:2012-01-02", "date:2011-12-31"]
+    # Read once, on the day it was sent (#3333); the skipped date stays empty.
+    assert [section["period"] for section in week["sections"]] == ["date:2011-12-31"]
     assert any(empty["start"] <= "2011-12-30" <= empty["end"] for empty in week["empty_ranges"])
 
 

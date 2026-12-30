@@ -357,25 +357,10 @@ def test_toolset_is_production_registration_under_effective_config(stores, quest
     with stores.engine(question) as (engine, _):
         names = [s["function"]["name"] for s in delivery.schemas(engine)]
         assert "lcm_expand_query" not in names and not {"lcm_status", "lcm_inspect", "lcm_doctor"} & set(names)
-        assert "lcm_query_state" not in names and "lcm_compile_evidence" in names
-        engine._config.assertions_enabled = True
-        assert "lcm_query_state" in [s["function"]["name"] for s in delivery.schemas(engine)]
+        assert "lcm_compile_evidence" in names
     production = [s["name"] for s in LCMEngine.get_tool_schemas(SimpleNamespace(_omitted_tool_names=set))]
     assert set(names) < set(production)
     assert delivery.dispatch("lcm_expand_query", {}, None, delivery.schemas(engine)).startswith('{"error"')
-
-
-def test_toolset_serves_recall_guidance_v2(stores, question):
-    from hermes_lcm.engine import LCMEngine
-    stores.build(question)
-    with stores.engine(question) as (engine, _):
-        engine._config.recall_guidance = "v2"
-        served = {s["function"]["name"]: s["function"] for s in delivery.schemas(engine)}
-        production = {s["name"]: s for s in LCMEngine.get_tool_schemas(
-            SimpleNamespace(_config=engine._config, _omitted_tool_names=set))}
-    assert served["lcm_recall"] == production["lcm_recall"]
-    assert "For questions that combine or compare" in served["lcm_recall"]["description"]
-    assert "anchor_store_id" in served["lcm_load_session"]["parameters"]["properties"]
 
 
 def test_tools_run_at_question_date(stores, question):

@@ -28,6 +28,7 @@ from tests.test_787_slice1_background_leaf_prep import (
     _isolated,  # noqa: F401 (pytest fixture)
     _leaf_sources,
     _turn_end,
+    _use_up_the_calls,
 )
 
 IMAGE_BYTES = "xY4z" * 4_000
@@ -446,6 +447,7 @@ def test_ordinary_chunk_keeps_every_whole_saved_preview(engine):
 
 
 def test_many_large_results_cap_whole_previews_newest_first(engine, monkeypatch):
+    engine._config.leaf_chunk_tokens = 24_000  # The fixture builds a 24k chunk with a 3k preview allowance.
     rows, preview = _one_stored_chunk(engine, many_large=True)
     tool_ids = [row["tool_call_id"] for row in rows if row["role"] == "tool"]
     # The worker fixture patches message sizing, while preview clipping keeps its own counter.
@@ -723,7 +725,7 @@ def test_held_worker_counts_cached_media_without_opening_files(worker_engine, mo
     assert reads and not prompts
     reads.clear()
     engine._config.leaf_chunk_tokens = 4_000
-    monkeypatch.setattr(escalation.SummarySpendGuard, "allows", lambda _: False)
+    _use_up_the_calls(engine)
     _turn_end(engine, view, tokens_now=50_000)
     assert leaf_prep._LEAF_PREP.counters["held_by_spend_guard"] == 1
     assert not reads and not prompts
@@ -1088,7 +1090,7 @@ def test_held_worker_reads_no_payload(worker_engine, monkeypatch):
     view, prompts = _worker_case(monkeypatch, {0: _picture("large landscape", IMAGE_BYTES)})
     view[1]["content"] = MEDIA_SHAPES["text_first"]
     reads = _record_payload_reads(monkeypatch)
-    monkeypatch.setattr(escalation.SummarySpendGuard, "allows", lambda _: False)
+    _use_up_the_calls(worker_engine)
     _turn_end(worker_engine, view[:4], tokens_now=50_000)  # no full chunk yet, so nothing is held
     assert leaf_prep._LEAF_PREP.counters["held_by_spend_guard"] == 0
     _turn_end(worker_engine, view, tokens_now=50_000)
@@ -1179,6 +1181,7 @@ def test_worker_opens_only_the_missing_file_again(worker_engine, monkeypatch):
         reads.clear()
         _turn_end(engine, view[:16], tokens_now=40_000)
         assert reads == [path.name] and not prompts
+    assert leaf_prep._LEAF_PREP._saved_sizes.keys() == leaf_prep._LEAF_PREP._preview_sizes.keys()
 
 
 def test_worker_retries_a_failed_size_read(worker_engine, monkeypatch):

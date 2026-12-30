@@ -12,7 +12,7 @@ import pytest
 import hermes_lcm.leaf_prep as leaf_prep
 import hermes_lcm.tokens as tokens
 from tests import test_787_slice1_background_leaf_prep as prep_cases
-from tests.test_787_slice1_background_leaf_prep import PAD, _turn_end
+from tests.test_787_slice1_background_leaf_prep import PAD, _crossing_view, _turn_end
 
 _isolated, engine, provider = prep_cases._isolated, prep_cases.engine, prep_cases.provider
 
@@ -176,6 +176,15 @@ def test_only_a_chain_with_nothing_left_to_use_counts_as_passed_over(_isolated):
     assert dict(_isolated._refused_passes) == {("db", "conv"): 1}
 
 
+def test_a_pass_whose_count_fails_still_wakes_the_worker(_isolated, monkeypatch):
+    woken = []
+    monkeypatch.setattr(_isolated, "settle_pass", lambda _used: 1 / 0)
+    monkeypatch.setattr(_isolated._condition, "notify_all", lambda: woken.append(1))
+    with pytest.raises(ZeroDivisionError), leaf_prep.compress_in_flight(_On):
+        pass
+    assert woken and _isolated._compressing == 0
+
+
 def test_the_same_chat_name_in_another_store_is_another_chat(_isolated):
     for _ in range(2):
         with leaf_prep.compress_in_flight(_On):
@@ -186,3 +195,78 @@ def test_the_same_chat_name_in_another_store_is_another_chat(_isolated):
 
 class _On:
     background_leaf_prep_enabled = True
+
+
+def test_a_job_that_waits_for_the_end_of_the_compaction_finds_the_brake_on(engine, provider, _isolated, monkeypatch):
+    """The end of the compaction wakes the worker, and by then the refusal counts. The refused leaves don't come back from
+    their file, which still holds them at that moment."""
+    view = _crossing_view(engine)
+    _turn_end(engine, view)
+    key, settle = (str(engine._store.db_path), "conv"), _isolated.settle_pass
+    chain = leaf_prep.ready_chain(*key, 0)
+    assert len(chain) > 1
+    calls = provider.on("lcm-leaf-prep")
+    _isolated._refused_passes[key] = 1
+    locked = []  # the woken worker can't look at the brake before this pass is counted
+    monkeypatch.setattr(_isolated, "settle_pass", lambda used: (locked.append(_isolated._condition._is_owned()), settle(used)))
+    with leaf_prep.compress_in_flight(_On):
+        leaf_prep.reject(*key, chain, "host_unit_split")
+        engine._prepare_leaves_after_turn(view)  # another agent of the same chat ends its turn just now
+        assert not leaf_prep.ready_chain(*key, 0)
+    assert locked == [True] and _isolated.wait_idle(60)
+    assert provider.on("lcm-leaf-prep") == calls + 1  # made again, not read from the file
+    assert len(leaf_prep.ready_chain(*key, 0)) == 1 and _isolated.counters["brake_trips"] == 1
+
+
+def test_two_overtaken_pieces_pause_only_this_chat_until_a_longer_pause(engine, provider, _isolated, monkeypatch):
+    now = [1000.]
+    monkeypatch.setattr(leaf_prep.time, "monotonic", lambda: now[0])
+    key = str(engine._store.db_path), engine._conversation_id
+    view = _crossing_view(engine)
+    _isolated.turn_ended(key)
+    for _ in range(2):
+        now[0] += 12
+        engine.note_turn_started()
+        _turn_end(engine, view)
+        assert _isolated.has_cached_leaf(*key, None)
+        assert not _isolated.ready_chain(*key, 99999)
+    provider.calls.clear()
+    now[0] += 12
+    engine.note_turn_started()
+    now[0] += 37  # time spent in the foreground is not time the worker could have used
+    _turn_end(engine, view)
+    assert not provider.calls
+    now[0] += 45
+    with _isolated._condition:  # Wake the timer without starting another turn.
+        _isolated._condition.notify_all()
+    assert _isolated.wait_idle(10) and provider.calls
+    engine.note_turn_started()
+    _turn_end(engine, view)
+    assert provider.calls and _isolated.has_cached_leaf(*key, None)
+
+
+def test_worker_discovers_the_second_late_piece_inside_the_job(engine, provider, _isolated, monkeypatch):
+    key = str(engine._store.db_path), engine._conversation_id
+    view = _crossing_view(engine)
+    _isolated.turn_ended(key)
+    engine.note_turn_started()
+    _turn_end(engine, view)
+    assert _isolated.has_cached_leaf(*key, None)
+    _isolated._passed_over(key)
+    ready = _isolated.ready_chain
+    # The worker, not compress(), can be the first to look again after the frontier advances.
+    monkeypatch.setattr(_isolated, "ready_chain", lambda db, chat, start: ready(db, chat, 99999))
+    provider.calls.clear()
+    _turn_end(engine, view)
+    assert _isolated._overtaken[key] == 2
+    assert not provider.calls
+
+
+def test_ten_minutes_always_releases_a_paused_chat(_isolated, monkeypatch):
+    key = ("db", "conversation")
+    _isolated._idle_gaps[key] = 3600
+    _isolated._overtaken[key] = 2
+    _isolated._turn_ends[key] = 100
+    monkeypatch.setattr("hermes_lcm.leaf_prep.time.monotonic", lambda: 700)
+    _isolated.turn_started(key)
+    assert key not in _isolated._overtaken

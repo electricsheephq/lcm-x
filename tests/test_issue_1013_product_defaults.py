@@ -22,9 +22,7 @@ def test_defaults_match_the_deployed_configuration():
     assert config.context_threshold == 0.75
     assert config.fresh_tail_count == 24
     assert config.fresh_tail_max_tokens == 24_000
-    # v0.27.0 phase 0: leaf chunk 24,000 and target cap 2,000;
-    # the fleet's managed config follows at the v0.27.0 pin.
-    assert config.leaf_chunk_tokens == 24_000
+    assert config.leaf_chunk_tokens == 40_000
     assert config.leaf_target_max_tokens == 2_000
     assert config.threshold_full_sweep_enabled is True
     # #1013 parts B and C: rollups, externalization and active-replay stubbing match the deployed defaults.
@@ -60,14 +58,15 @@ def test_threshold_full_sweep_is_active_by_default(tmp_path, monkeypatch):
     engine.threshold_tokens = 24_000  # A realistic threshold keeps the default prefix target above the fake leaves.
     messages = [{"role": "system", "content": "system"}]
     # Keep multiple sweep passes with the larger default leaf chunk.
-    for index in range(100):
+    for index in range(200):
         messages.append({
             "role": "user" if index % 2 == 0 else "assistant",
             "content": f"FACT-{index} " + (f"dense-{index} " * 150),
         })
     calls = []
 
-    def fake_leaf(chunk, focus_topic=None, deadline=None):
+    def fake_leaf(chunk, focus_topic=None, deadline=None, *, ordinary_budget=None):
+        assert ordinary_budget == 24_000
         del focus_topic, deadline
         source_tokens = count_messages_tokens(chunk)
         calls.append(source_tokens)
@@ -81,7 +80,7 @@ def test_threshold_full_sweep_is_active_by_default(tmp_path, monkeypatch):
         engine.shutdown()
 
     assert len(calls) > 1
-    assert all(tokens <= 24_000 for tokens in calls)
+    assert all(tokens <= 40_000 for tokens in calls)
     assert telemetry["status"] == "completed"
     assert telemetry["leaf_passes"] == len(calls)
     assert telemetry["budget_exhausted"] is False

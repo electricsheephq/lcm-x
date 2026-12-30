@@ -17,6 +17,11 @@ import re
 import time
 from typing import Any, Callable, Mapping, Sequence
 
+from .externalize import (
+    _RAW_PAYLOAD_PREVIEW_JOINER, _media_payload_preview_content, _raw_payload_preview_text,
+    extract_externalized_ref, get_large_output_storage_dir, is_externalized_placeholder,
+)
+from .head_copy import QUOTE_FROM_SUMMARY, evidence_start, known_head_copies_in_rows, without_mark
 from .store import get_recall_message
 from .answer_contract import (
     AnswerContract,
@@ -287,7 +292,8 @@ def _source_session_date(
         return None, "unknown"
 
 
-def _normalize_ref(raw: Any, *, engine: Any, origin: str, contract: AnswerContract | None = None) -> dict[str, Any] | None:
+def _normalize_ref(raw: Any, *, engine: Any, origin: str, contract: AnswerContract | None = None,
+                   refused: list[dict[str, str]] | None = None) -> dict[str, Any] | None:
     if isinstance(raw, str):
         candidate = {"exact_ref": raw}
     elif isinstance(raw, Mapping):
@@ -313,10 +319,13 @@ def _normalize_ref(raw: Any, *, engine: Any, origin: str, contract: AnswerContra
     if row is None:
         return None
     content = str(row.get("content") or "")
+    begins = evidence_start(getattr(engine._store, "connection", None), row)
+    shown = str(candidate.get("quote") or candidate.get("content") or "")
+    proposed = without_mark(shown, content, begins)
+    declared_end = declared_end if proposed == shown else min(declared_end, len(content))  # The mark counted as text.
     if declared_start < 0 or declared_end <= declared_start or declared_end > len(content):
         return None
     window = content[declared_start:declared_end]
-    proposed = str(candidate.get("quote") or candidate.get("content") or "")
     if proposed:
         first = window.find(proposed)
         if first < 0 or window.find(proposed, first + 1) >= 0:
@@ -326,7 +335,10 @@ def _normalize_ref(raw: Any, *, engine: Any, origin: str, contract: AnswerContra
         quote = proposed
     else:
         start, end, quote = declared_start, declared_end, window
-    if not quote or _SECRET_RE.search(quote):
+    if end <= begins and refused is not None:
+        refused.append({"exact_ref": f"lcm:{store_id}:{start}-{end}", "reason_code": QUOTE_FROM_SUMMARY})
+    start = max(start, begins)
+    if not (quote := content[start:end]) or _SECRET_RE.search(quote):
         return None
     observed = row.get("observed_at")
     try:
@@ -1293,7 +1305,6 @@ def _compute(
     grounding = ground_evidence(
         raw_operands,
         messages=engine._store,
-        assertions=getattr(engine, "_assertions", None),
         as_of=question_date_as_of_epoch(contract.question_as_of),
         session_dates=getattr(engine, "_session_occurrence_dates", None),
         withhold_mixed=_date_dependent(contract),
@@ -1528,9 +1539,10 @@ def _adjacent_sources(
             role = str(row.get("role") or "unknown")
             if anchor_role in {"user", "assistant"} and role == anchor_role:
                 continue
-            content = str(row.get("content") or "")[: limits.max_quote_chars]
+            begins = evidence_start(getattr(engine._store, "connection", None), row)
+            content = str(row.get("content") or "")[begins : begins + limits.max_quote_chars]
             raw = {
-                "exact_ref": f"lcm:{store_id}:0-{len(content)}",
+                "exact_ref": f"lcm:{store_id}:{begins}-{begins + len(content)}",
                 "quote": content,
             }
             hydrated = _normalize_ref(raw, engine=engine, origin="adjacent_role_partner", contract=contract)
@@ -1726,25 +1738,16 @@ def _material_clauses(content: str, unit: str | None) -> list[tuple[int, int, st
         re.IGNORECASE,
     )
     clauses: list[tuple[int, int, str]] = []
-    for match in matcher.finditer(content):
-        start = max(
-            content.rfind(".", 0, match.start()),
-            content.rfind("!", 0, match.start()),
-            content.rfind("?", 0, match.start()),
-            content.rfind("\n", 0, match.start()),
-        ) + 1
-        endings = [
-            value
-            for marker in (".", "!", "?", "\n")
-            if (value := content.find(marker, match.end())) >= 0
-        ]
-        end = min(endings) + 1 if endings else len(content)
+    for sentence in re.finditer(r"[^.!?\n]+[.!?\n]?", content):
+        start, end = sentence.span()
+        if not matcher.search(content, start, end):
+            continue
         while start < end and content[start].isspace():
             start += 1
         while end > start and content[end - 1].isspace():
             end -= 1
         clause = content[start:end]
-        if clause and not any(existing[0] == start and existing[1] == end for existing in clauses):
+        if clause:
             clauses.append((start, end, clause))
     return clauses
 
@@ -1840,6 +1843,38 @@ def _source_event_clause(
     )
 
 
+def _picture_caption(engine, row, content):
+    from .tools import _payload_storage_contained, _reader_payload_search
+
+    ref = extract_externalized_ref(content)
+    home = getattr(engine, "_hermes_home", "")
+    if not ref or not home or not row.get("session_id"):
+        return None
+    try:
+        directory = get_large_output_storage_dir(engine._config, hermes_home=home, create=False)
+        if _payload_storage_contained(engine, directory, ref):
+            payload = _reader_payload_search(directory / ref, 1 << 20, lambda owner: owner == row["session_id"],
+                                             content_bytes=1 << 20)
+            if payload["status"] == "ok" and payload.get("kind") == "media_payload" and payload.get("role") == "user":
+                text = payload["content"]
+                if payload["scan_truncated"]:
+                    # The image can run past the read limit. Keep only complete parts of the stored JSON list.
+                    if not text.startswith("["):
+                        return None
+                    decoder, end = json.JSONDecoder(), 1
+                    try:
+                        _, end = decoder.raw_decode(text, end)
+                        while text.startswith(", ", end):
+                            _, end = decoder.raw_decode(text, end + 2)
+                    except json.JSONDecodeError:
+                        pass
+                    text = text[:end] + "]"
+                return _media_payload_preview_content(text)
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return None
+
+
 def _finite_enumeration(
     question: str,
     contract: AnswerContract,
@@ -1876,10 +1911,45 @@ def _finite_enumeration(
     uncertain_window_exclusion = False
     time_bases: set[str] = set()
     carried = engine._store.get_carried_stamp_ids([int(r["store_id"]) for r in scan.get("rows") or []])
+    copies = known_head_copies_in_rows(getattr(engine._store, "connection", None), scan.get("rows") or [])
+    files_left = 8  # Only cut pictures without a saved host view. Each read includes metadata in its 1 MiB budget.
     for row in scan.get("rows") or []:
         content = str(row.get("content") or "")
+        begins = evidence_start(getattr(engine._store, "connection", None), row)
+        # A saved picture may match its original without adding a row. Its full caption can disprove coverage,
+        # but only the preview has exact row offsets, so never use the saved text as an operand.
+        if (not begins and row.get("role") == "user" and content.startswith("[Externalized payload: kind=media_payload;")
+                and _RAW_PAYLOAD_PREVIEW_JOINER in content and is_externalized_placeholder(content)):
+            read_saved = getattr(engine, "_host_rewrite_override_content", None)
+            saved = read_saved(row) if read_saved else None
+            if (not saved or is_externalized_placeholder(saved)) and files_left:
+                files_left -= 1
+                saved = _picture_caption(engine, row, content)
+            if not saved or is_externalized_placeholder(saved):
+                saved = ""  # No evidence against the preview. Still count its visible events below.
+            visible = [part for _, _, part in _material_clauses(content, contract.requested_unit)
+                       if _source_event_clause(part, role="user", unit=contract.requested_unit, question=question)]
+            for _, _, clause in _material_clauses(saved, contract.requested_unit):
+                if not _source_event_clause(clause, role="user", unit=contract.requested_unit, question=question):
+                    continue
+                preview = _raw_payload_preview_text(clause)
+                if any(preview in part for part in visible):
+                    continue
+                session_date, source = _source_session_date(engine, row)
+                occurrence = resolve_occurrence_time(clause, observed_at=row.get("observed_at"),
+                                                     session_date=session_date)
+                event = {"quote": clause, "occurrence_time": occurrence, "session_date": session_date,
+                         "session_date_source": source}
+                if row["store_id"] in carried:
+                    event["time_uncertain"] = "carried"
+                    if not _carried_known_day(event):
+                        return None, [], certificate, "uncertain_source_observation_time"
+                day, _ = _candidate_event_day(event)
+                if day is None or contract.temporal_window.start <= day < contract.temporal_window.end:
+                    certificate["truncated"] = True
+                    return None, [], certificate, "finite_scan_truncated"
         for start, end, clause in _material_clauses(content, contract.requested_unit):
-            if not _source_event_clause(
+            if start < begins or row["store_id"] in copies or not _source_event_clause(
                 clause,
                 role=row.get("role"),
                 unit=contract.requested_unit,
@@ -1982,7 +2052,6 @@ def _finite_enumeration(
     grounding = ground_evidence(
         raw_operands,
         messages=engine._store,
-        assertions=getattr(engine, "_assertions", None),
         as_of=question_date_as_of_epoch(contract.question_as_of),
         session_dates=getattr(engine, "_session_occurrence_dates", None),
         withhold_mixed=_date_dependent(contract),
@@ -2099,9 +2168,7 @@ def _deliver(
 def _record_baseline_fact(
     result: dict[str, Any],
     candidate: Mapping[str, Any],
-    contract: AnswerContract,
     *,
-    render_context: bool,
     time_basis_field: str | None = None,
 ) -> None:
     direct_fact = {
@@ -2112,17 +2179,6 @@ def _record_baseline_fact(
     }
     if time_basis_field is not None:
         direct_fact["time_basis"] = candidate.get(time_basis_field)
-    if render_context:
-        _deliver(
-            result,
-            state="answer_sufficient",
-            reason_code="baseline_already_answer_sufficient",
-            context=_render_fact(candidate, contract),
-            evidence=[candidate],
-            novel_refs=(),
-        )
-        result["direct_fact"] = direct_fact
-        return
     result.update(
         {
             "state": "answer_sufficient",
@@ -2143,7 +2199,6 @@ def compile_preanswer_evidence(
     question_date: Any = None,
     retrieve: Callable[[dict[str, Any]], Any] | None = None,
     enabled: bool = False,
-    render_baseline_context: bool = False,
     budgets: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compile one bounded exact evidence brief or return an unchanged baseline."""
@@ -2157,8 +2212,9 @@ def compile_preanswer_evidence(
     ranked_baseline_input = _rank_baseline_inputs(baseline_input, contract)
     baseline: list[dict[str, Any]] = []
     seen: set[str] = set()
+    refused: list[dict[str, str]] = []
     for raw in ranked_baseline_input[: limits.max_candidates]:
-        hydrated = _normalize_ref(raw, engine=engine, origin="baseline", contract=contract)
+        hydrated = _normalize_ref(raw, engine=engine, origin="baseline", contract=contract, refused=refused)
         if hydrated is not None and hydrated["exact_ref"] not in seen:
             seen.add(hydrated["exact_ref"])
             baseline.append(hydrated)
@@ -2172,6 +2228,8 @@ def compile_preanswer_evidence(
         started=started,
         reason_code=decision.reason_code,
     )
+    if refused:
+        result["exclusions"] = refused
     if not enabled:
         result["reason_code"] = "feature_disabled"
         return _finish(result, started=started)
@@ -2187,22 +2245,12 @@ def compile_preanswer_evidence(
     if contract.operation == "scalar":
         direct, reason = _select_scalar(baseline_candidates, contract)
         if direct is not None:
-            _record_baseline_fact(
-                result,
-                direct,
-                contract,
-                render_context=render_baseline_context,
-            )
+            _record_baseline_fact(result, direct)
             return _finish(result, started=started)
     elif contract.operation in {"sum", "difference", "date_interval", "order"}:
         direct, _ = _select_scalar(baseline_candidates, contract)
         if direct is not None:
-            _record_baseline_fact(
-                result,
-                direct,
-                contract,
-                render_context=render_baseline_context,
-            )
+            _record_baseline_fact(result, direct)
             return _finish(result, started=started)
         computation, operands, reason = _compute(
             str(question), contract, baseline_candidates, engine=engine
@@ -2224,8 +2272,6 @@ def compile_preanswer_evidence(
             _record_baseline_fact(
                 result,
                 chosen,
-                contract,
-                render_context=render_baseline_context,
                 time_basis_field="selection_time_basis",
             )
             return _finish(result, started=started)
@@ -2235,20 +2281,13 @@ def compile_preanswer_evidence(
             _record_baseline_fact(
                 result,
                 chosen,
-                contract,
-                render_context=render_baseline_context,
                 time_basis_field="temporal_match_basis",
             )
             return _finish(result, started=started)
     else:
         direct, reason = _select_text(baseline_candidates, contract)
         if direct is not None:
-            _record_baseline_fact(
-                result,
-                direct,
-                contract,
-                render_context=render_baseline_context,
-            )
+            _record_baseline_fact(result, direct)
             return _finish(result, started=started)
 
     active_baseline = _active_baseline_frontier(

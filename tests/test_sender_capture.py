@@ -65,7 +65,6 @@ def hook_context(tmp_path, monkeypatch):
     ctx = register(tmp_path, monkeypatch)
     ctx.engine.on_session_start("S", platform="telegram", context_length=128000, conversation_id="conv")
     assert ctx.engine.drain_rollup_maintenance(timeout=5)
-    monkeypatch.setattr(ctx.module, "_pre_llm_context", lambda *_: None)
     try:
         yield ctx
     finally:
@@ -182,14 +181,11 @@ MATRIX = [
     ("invalid-platform", {"platform": "not a platform"}, {}, False),
     ("missing-turn", {"turn_id": ""}, {}, False),
     ("wrong-session", {"session_id": "other"}, {}, False),
-    ("preanswer-off", {}, {}, True),
 ]
 
 
 @pytest.mark.parametrize("scenario,overrides,row_extra,stamped", MATRIX, ids=[r[0] for r in MATRIX])
-def test_t6_transport_matrix(hook_context, monkeypatch, scenario, overrides, row_extra, stamped):
-    if scenario == "preanswer-off":
-        monkeypatch.setenv("LCM_PREANSWER", "off")
+def test_t6_transport_matrix(hook_context, scenario, overrides, row_extra, stamped):
     ctx, view = hook_context, [message(**row_extra)]
     values = payload(view)
     values.update(overrides)
@@ -305,13 +301,17 @@ def test_t7_hook_thread_and_cold_prototype_share_registry(tmp_path):
             assert_capture(cold, [expected()])
 
 
-def test_t7_ingest_while_preanswer_hook_thread_is_running(hook_context, monkeypatch):
+def test_t7_ingest_while_sender_hook_thread_is_running(hook_context, monkeypatch):
     ctx, view = hook_context, [message(message_uid="e" * 32)]
     ready, release = threading.Event(), threading.Event()
-    def preanswer(*_):
+    capture_sender = ctx.engine._capture_pending_sender
+
+    def delayed_capture(payload):
+        capture_sender(payload)
         ready.set()
         release.wait(2)
-    monkeypatch.setattr(ctx.module, "_pre_llm_context", preanswer)
+
+    monkeypatch.setattr(ctx.engine, "_capture_pending_sender", delayed_capture)
     thread = threading.Thread(target=lambda: ctx.hooks["pre_llm_call"](**payload(view)))
     thread.start()
     assert ready.wait(2)

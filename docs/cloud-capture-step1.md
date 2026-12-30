@@ -818,7 +818,7 @@ connection from another host."
   contract). It then builds that store's view without one of its sessions and runs the lane's independent scanner
   over it, so a new key family, a new value shape or a new session column also fails the test. After its deletes
   the build runs every condition again on the collected sets, because a delete trigger can write a row that names
-  the session (query_view_store.py:431-443), and puts back `metadata` rows that a trigger removed and that name no
+  the session (the legacy query-corpus triggers), and puts back `metadata` rows that a trigger removed and that name no
   session of R (db_bootstrap.py:1811-1816). Before the rename it requires zero matches, `integrity_check` ok, a
   rollback journal and no sidecar file. The merger runs as its own standard-library process and imports no sibling
   module, so it and the view module each read the forgotten set (the merger's query is cloud_reader.py:194-201
@@ -895,9 +895,9 @@ connection from another host."
   another session still reads, plus copied payload bytes where hard links fail. Two view folders can exist during a
   refresh; only the one `view.json` names is served, and V2 holds for it because a refresh leaves the digests
   unchanged unless the new lineage lists new removals. Floors: refresh keeps 4.1's. A build checks its floor only
-  before it clones or copies the database or copies payload files: 5 GB free plus 2S, whether it clones or copies
-  (the deletes can change every page of a clone, and their journal can hold as much again), plus the kept files'
-  bytes when it must copy them. Below it the copy stays unavailable (`view_disk_floor`); the no-rebuild path and
+  before it clones or copies the database or copies payload files: 5 GB free plus 3S for a filtered copy (which runs
+  `VACUUM`, holding the copy, its temp copy, and its rollback journal) or 2S for an unfiltered copy, whether it clones
+  or copies, plus the kept files' bytes when it must copy them. Below it the copy stays unavailable (`view_disk_floor`); the no-rebuild path and
   hard links write almost nothing and need no floor. Builds and refreshes of every copy in a home, and the
   uploader's staging copy (3.3), take `replicas/space.lock` (an exclusive OS file lock) for their floor or free-disk
   check and hold it until the space they checked for is in use: a build until its deletes commit and its payloads

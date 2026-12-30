@@ -1,12 +1,12 @@
 [
   {
-    "db_dump_sha256": "ef1d88c502aded7975d0b4cf5aca5537698a1e9ef384c3d24483b0d20ef472de",
-    "delivery": "[2025-01-01T22:30:00+00:00] Bo: Ada: keep this literal prefix\n[2025-01-01T22:30:00+00:00] Ada: teal key 0\n[2025-01-03T12:00:00+00:00] Ada: key in the drawer",
-    "speakers": "{\n  \"1\": \"Ada\",\n  \"2\": \"Bo\",\n  \"3\": \"Ada\"\n}\n"
+    "db_dump_sha256": "24f3d162a4c3a6be96f8f18d1603cd34165d31f7e3e6142d376c836d0e50f339",
+    "speakers": "{\n  \"1\": \"Ada\",\n  \"2\": \"Bo\",\n  \"3\": \"Ada\"\n}\n",
+    "delivery": "[2025-01-01T22:30:00+00:00] Bo: Ada: keep this literal prefix\n[2025-01-01T22:30:00+00:00] Ada: teal key 0\n[2025-01-03T12:00:00+00:00] Ada: key in the drawer"
   },
   {
-    "db_dump_sha256": "d915263dd5cda319c9e0b704589a5789bc21c5e646287f6d6b8251b949503863",
-    "delivery": "[2025-01-01T22:30:00+00:00] Bo: Ada: keep this literal prefix\n[2025-01-01T22:30:00+00:00] Ada: teal key 1\n[2025-01-03T12:00:00+00:00] Ada: key in the drawer",
-    "speakers": "{\n  \"1\": \"Ada\",\n  \"2\": \"Bo\",\n  \"3\": \"Ada\"\n}\n"
+    "db_dump_sha256": "0997a8bb5d46d76761165b55e6d4186112ec653d8195bd19874b643b56fd522d",
+    "speakers": "{\n  \"1\": \"Ada\",\n  \"2\": \"Bo\",\n  \"3\": \"Ada\"\n}\n",
+    "delivery": "[2025-01-01T22:30:00+00:00] Bo: Ada: keep this literal prefix\n[2025-01-01T22:30:00+00:00] Ada: teal key 1\n[2025-01-03T12:00:00+00:00] Ada: key in the drawer"
   }
 ]

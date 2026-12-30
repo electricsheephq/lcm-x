@@ -321,7 +321,6 @@ def run(cell: str, directory: Path, config_module: Any, engine_module: Any,
     capture.records.clear()
     config = config_module.LCMConfig(
         database_path=str(directory / "lcm.db"), embeddings_enabled=False,
-        extraction_enabled=False, assertion_extraction_enabled=False,
         background_leaf_prep_enabled=False, fresh_tail_count=6, leaf_chunk_tokens=400,
         large_output_externalization_path=str(directory / "externalized"),
     )

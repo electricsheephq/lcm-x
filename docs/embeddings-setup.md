@@ -7,8 +7,7 @@ model stays empty: only FastEmbed supplies this built-in default. An explicit
 the historical missing-provider rejection and stays inert when enable is unset.
 Non-local providers (including Ollama) require `LCM_EMBEDDINGS_ENABLED=true` and
 their own explicit model, retaining their privacy and consent requirements.
-This consent rule also applies to a non-local proactive recall override and to
-programmatic constructors; an omitted enable boolean never consents to cloud use.
+For programmatic constructors, an omitted enable boolean never consents to cloud use.
 Unrecognized enable values resolve OFF with a warning. A set-but-blank value also
 resolves OFF, without a warning; leave the variable unset to keep the local default. The ignored config.yaml
 key `lcm.embeddings_enabled` does not opt out; use `LCM_EMBEDDINGS_ENABLED=false`.
@@ -22,8 +21,7 @@ actual coverage; doctor explains the limit. Effective capacity respects affinity
 and cgroup quotas (including ancestor limits and fractional CPUs), cached per
 process. Background catch-up continues. An explicit `LCM_EMBEDDINGS_ENABLED`
 value or programmatic config keeps control; explicit semantic `lcm_grep` is
-unchanged. Proactive recall stays inert on these hosts unless a nonblank provider
-override is set. Doctor still checks provider availability and readiness; a
+unchanged. Doctor still checks provider availability and readiness; a
 healthy CPU-limited host needs only an explicit opt-in if semantic recall is wanted.
 
 ## TL;DR
@@ -103,6 +101,14 @@ For a named profile, write `hermes -p` and its name. Accept the host's question 
 check, have the agent call `lcm_doctor`, or type `/lcm doctor` in Hermes' terminal or
 desktop app.
 
+If your agent or a script runs the command, Hermes can't ask. It then installs the plugin but leaves it switched off,
+and says so. Run this as well, for the same profile (`hermes -p` and its name, if it is a named one), then restart
+Hermes:
+
+```bash
+hermes plugins enable hermes-lcm-x-local-embeddings
+```
+
 The commit is fixed: this folder rarely changes, so the same command fits every LCM-X release that names it. While
 the package is missing, `lcm_doctor` prints the command for your profile. The agent's first `lcm_recall` answer
 in a store carries it too, so that the agent can tell you once; not after a search written mostly in non-Latin letters
@@ -127,7 +133,10 @@ complete after connectivity returns. A missing/disabled companion and an uncache
 or loading model keep `lcm_recall` on full text, with `degraded=true`, a precise
 reason and actual coverage. An incomplete index is used together with full text,
 also with `degraded=true` and the reason; only a summaries-only request keeps to
-full text until the index of the summaries is complete. Full-text coverage of `none` is not a successful fallback.
+full text until the index of the summaries is complete. Three other cases keep a question
+on full text during the build: `LCM_EMBED_CONTENT_POLICY=full`, which proves no finished part; a
+question for which counting the finished part fails or takes too long; and a vector that somebody
+deleted, until an indexing pass has checked the finished part anew. Full-text coverage of `none` is not a successful fallback.
 `lcm_doctor` reports preparing, unavailable (with the remedy), or model ready
 with separate summary coverage and chunk coverage/backlog. Model ready does not
 mean index ready. Manual `/lcm embed warmup` and `/lcm embed backfill --apply`

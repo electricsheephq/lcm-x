@@ -101,6 +101,7 @@ scratch folder lies under it): an existence test only, nothing is opened (`exact
 - A saved result's owner session and metadata merged into it after T are today's; files found only by call id
   (no message names them) are not copied.
 - The new store's own keys (`schema_version`, `fts_stem_state`, `fts_integrity_checked_at:*`) carry build time.
+- The as-of and vector-free copies discard the optional three-character index and vacuum before use.
 
 ## Clocks on the reading path (found in stage 1; what stage 2 does with each is in its section)
 
@@ -118,8 +119,7 @@ and `datetime('now')`; `time_ns` used only to name new files is left out:
 - File times: `tools.py:1785` orders old-style saved-result names (without a date in the name) by the file's
   modification time; the build keeps those times when it copies.
 - Not on the five tools' path, listed for stage 2 to judge: `tools.py:6272` and `tools.py:6292` (embedding
-  health, read by the doctor command), `adaptive_retrieval.py:771` (how long an adaptive retrieval state lives,
-  in the engine), `query_view_store.py:586` (query views, left empty in the new store), `command.py:622`
+  health, read by the doctor command), and `command.py:622`
   (retention scan). Stamps that only write a new row's time are left out.
 - Deadlines use `time.monotonic` (for example `tools.py:497`); they bound work, not what counts as now.
 
@@ -329,8 +329,7 @@ a missing rank there is not a miss.
   the first message hit that is a target row, or a stored copy of one, and apart from it the rank of the first summary
   that covers one; the arms that ran, coverage, timeouts, seconds, queries the model cut. A text search that did not
   run is `text_not_run`.
-- **`block`**: the block that the product builds today, as delivered: injected or why not, items, tokens, target ranks.
-  The product leaves out hits from the current conversation. A `reason` beside it says that its vectors were incomplete.
+- **`block`**: older runs recorded the built-in memory block, and new runs omit this arm after its removal in v0.36.0.
 - **`changed`**: a proposed block. Raw message rows only, each once, ordered by the cosine of the row's best chunk; the
   first ten are listed. A row still in the prompt is left out, and so is a row whose exact text is (`copies_in_prompt`;
   `in_prompt` names the kinds of target of which at least one row's words are there). The turn's own message is part
@@ -669,8 +668,7 @@ wall clock (`time.time`, `time_ns`), the `datetime.now`/`utcnow` of every produc
   only dates a new summary's input; the prompt's coverage lines read no "now").
 - `externalize.py:1436` (`time_ns`): set to T.
 - File times (`tools.py:1785`): the build kept them; no clock.
-- `tools.py:6272`, `6292`, `adaptive_retrieval.py:771`, `query_view_store.py:586`, `command.py:622`: off in every
-  arm (no doctor, no engine retrieval state, query views empty, no retention scan).
+- `tools.py:6272`, `6292`, `command.py:622`: off in every arm (no doctor or retention scan).
 - Deadlines (`time.monotonic`) still bound work. The one that could change a prompt, the 100 ms date lookup of
   arm A, is lifted, and a case whose A summary lacks its date is left out.
 

@@ -832,7 +832,10 @@ def test_cold_tail_retry_stays_eager(tmp_path, monkeypatch):
     assert seen and not any(seen)
 
 
-def test_switch_defaults_on_and_off_restores_eager_begin(tmp_path):
+def test_switch_defaults_on_and_off_restores_eager_begin(tmp_path, monkeypatch):
+    from tests.behaviour.reconcile_trace_harness import without_send_times
+
+    without_send_times(monkeypatch)  # Observe the ingest read, not the optional send-time lookup.
     assert MessageStore._ingest_prelock is True
     order = {}
     for mode in (False, True):

@@ -198,6 +198,25 @@ def test_a_recommended_action_names_the_way_to_it():
     assert command_public._WHAT_TO_DO not in ask("ok", "telegram") + ask("action-recommended", "cli")
 
 
+@pytest.mark.parametrize("advice, locked", [
+    ("run `/lcm embed warmup` if preparation fails", True), ("run /lcm backup before `/lcm doctor repair apply`", True),
+    ("`/lcm embed backfill --corpus chunks --apply`", True), ("inspect candidate sessions with `/lcm doctor clean`", True),
+    ("rerun `/lcm doctor` with read-write SQLite access", False), ("/lcm doctor reports why", False), ("nothing to do", False)])
+def test_advice_that_names_a_locked_command_says_how_to_unlock_it(advice, locked):
+    text = f"LCM doctor\n- {advice}"
+    said = command_public.answer("doctor", "cli", lambda: text)
+    assert said.startswith(text) and ("LCM_ENABLE_SLASH_COMMAND 1" in said) is locked and (said == text) is not locked
+
+
+def test_the_doctor_of_a_store_with_a_broken_word_index_names_the_way(plugin, monkeypatch, engine):
+    engine._store.connection.execute("DELETE FROM messages_fts_docsize WHERE id = (SELECT max(id) FROM messages_fts_docsize)")
+    engine._store.connection.commit()
+    ask = handler(plugin, monkeypatch, engine)
+    assert "/lcm doctor repair apply" in (said := ask("doctor", platform="cli")) and "LCM_ENABLE_SLASH_COMMAND 1" in said
+    unlocked = handler(plugin, monkeypatch, engine, unlocked=True)("doctor", platform="cli")
+    assert "/lcm doctor repair apply" in unlocked and "LCM_ENABLE_SLASH_COMMAND 1" not in unlocked
+
+
 def test_the_map_of_a_shared_chat_names_no_store():
     assert command_public.answer("map", "telegram", lambda: "Prompt\nstore: /Users/real.name/lcm.db") == "Prompt"
 
@@ -266,10 +285,10 @@ def test_the_doctor_reports_why_as_the_warning_in_the_chat_says(plugin, monkeypa
     ask = handler(plugin, monkeypatch, engine)
     assert "survival_fit" not in ask("doctor", platform="telegram")
     for summary_failure, cause in (("", "raw store lineage is missing"), ("summary call timed out", "")):
-        engine._survival_fit_warned = set()
         engine._survival_record("window_overflow", 3, [1, 2, 3], 900, 100, 500, 0, None,
                                 summary_failure=summary_failure, fit_cause=cause)
-        warning = engine._survival_fit_pending_warning[1]
+        warning = engine.get_automatic_compaction_status_message(phase="compress", default_message="")
+        engine._survival_fit_warned.clear()
         assert "/lcm doctor reports " in warning and ("in time" in warning) is bool(summary_failure)
         answer = ask("doctor", platform="telegram")
         assert f" time(s); last reason window_overflow; last cause {summary_failure or cause}\n" in answer, answer
@@ -339,3 +358,15 @@ def test_the_setting_unlocks_or_takes_away(plugin, monkeypatch, tmp_path, value,
         monkeypatch.setattr(plugin, "_session_context_value", lambda key: "")
         assert ("- /lcm backup" in ask("help", platform="telegram")) is unlocked
         assert (command_public._UNKNOWN in ask("preset show", platform="telegram")) is not unlocked
+
+
+def test_shared_chat_explains_overflow_recovery(plugin, monkeypatch, engine):
+    engine._set_overflow_recovery_failed(True)
+    run = handler(plugin, monkeypatch, engine)
+    status = run("status", platform="telegram")
+    assert "overflow_recovery_failed: yes" in status.splitlines()
+    assert "overflow_recovery_failed_at: " in status
+    doctor = run("doctor", platform="telegram")
+    assert "status: action-recommended" in doctor.splitlines()
+    assert doctor.count("overflow_recovery: warn") == 1
+    assert "Nothing stored is lost." in doctor

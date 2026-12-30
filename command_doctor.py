@@ -12,7 +12,15 @@ from typing import Any
 from .config import companion_command
 from .command_status import cover_note_observation
 from .db_bootstrap import SQLITE_WAL_RESET_ACTION, check_external_content_fts_structure, sqlite_wal_reset_warning
-from .diagnostics import cover_note_opportunity, fresh_sqlite_check, hidden_rows_left_observation, sqlite_wal_reset_check
+from .diagnostics import (
+    OVERFLOW_RECOVERY_ACTION,
+    OVERFLOW_RECOVERY_REASON,
+    cover_note_opportunity,
+    format_utc_iso_timestamp,
+    fresh_sqlite_check,
+    hidden_rows_left_observation,
+    sqlite_wal_reset_check,
+)
 from .lifecycle_state import LifecycleOtherWindowConflictError
 from .native_compaction import ADVICE as NATIVE_COMPACTION_ADVICE, status as native_compaction_status
 from .store import _MESSAGE_SELECT_COLUMNS
@@ -176,6 +184,8 @@ class DoctorFacts:
     cover_notes: str = ""
     cover_note_opportunity: str = ""
     native_compaction: tuple[str, str] = ("pass", "")
+    overflow_recovery_failed: bool = False
+    overflow_recovery_failed_at: float | None = None
 
 
 def collect_doctor(engine: Any) -> DoctorFacts:
@@ -400,7 +410,8 @@ def collect_doctor(engine: Any) -> DoctorFacts:
         })
     if clean_scan["candidates"]:
         triage_checks.append({"check": "cleanup_candidates", "status": "warn", "detail": clean_scan})
-    if payload_storage_error or missing_externalized_refs or any(payload_risks.get(key) for key in (
+    damaged = externalized_stats.get("externalized_payload_damaged", 0)
+    if damaged or payload_storage_error or missing_externalized_refs or any(payload_risks.get(key) for key in (
         "suspicious_data_uri_content_rows",
         "suspicious_data_uri_tool_calls_rows",
         "suspicious_base64_like_rows",
@@ -408,6 +419,8 @@ def collect_doctor(engine: Any) -> DoctorFacts:
         "heartbeat_noise_rows",
     )):
         detail = {**payload_risks, **externalized_integrity}
+        if damaged:
+            detail["externalized_payload_damaged"] = damaged
         if payload_storage_error:
             detail["error"] = payload_storage_error
         triage_checks.append({
@@ -474,6 +487,8 @@ def collect_doctor(engine: Any) -> DoctorFacts:
     sqlite_version = command.sqlite3.sqlite_version
     if wal_reset_affected:
         triage_checks.append(sqlite_wal_reset_check(sqlite_version))
+    overflow_recovery_failed = bool(getattr(engine, "_last_overflow_recovery_failed", False))
+    overflow_recovery_failed_at = getattr(engine, "_last_overflow_recovery_failed_at", None)
     triage_guidance = command.doctor_guidance_for_checks(triage_checks)
 
     # Keep these P4 reads after guidance, in their original order.
@@ -528,6 +543,8 @@ def collect_doctor(engine: Any) -> DoctorFacts:
         cover_notes=cover_note_observation(engine) if isinstance(total_nodes, int) and total_nodes else "",
         cover_note_opportunity=cover_note_opportunity(engine, hidden_only.get("hidden_only_last_pass") or {})
         if hidden_only.get("hidden_only_streak", 0) >= 3 else "",
+        overflow_recovery_failed=overflow_recovery_failed,
+        overflow_recovery_failed_at=overflow_recovery_failed_at,
         inactive_process=inactive_process,
         inactive_action=inactive_action,
         native_compaction=native_compaction_status(),
@@ -641,10 +658,9 @@ def render_doctor(facts: DoctorFacts) -> str:
     if facts.debt_rows:
         first = facts.debt_rows[0]
         observations.append(
-            f"maintenance_debt: {len(facts.debt_rows)} conversation(s) currently carry deferred maintenance debt; first={first[0]} kind={first[1]} size={first[2]}"
-        )
-        recommended_actions.append(
-            "let normal compaction turns reduce maintenance debt before attempting broader cleanup"
+            f"maintenance_debt: {first[0]}" if facts.probe_errors.get("lifecycle_state") else
+            f"maintenance_debt: {len(facts.debt_rows)} conversation(s) carry an old deferred maintenance note "
+            f"that has no effect; first={first[0]} kind={first[1]} size={first[2]}"
         )
 
     if facts.clean_scan["error"]:
@@ -666,6 +682,11 @@ def render_doctor(facts: DoctorFacts) -> str:
         recommended_actions.append(
             "inspect missing externalized payload refs and restore from backups if needed"
         )
+    if damaged := facts.externalized_stats.get("externalized_payload_damaged"):
+        if "payload_storage" not in issues:
+            issues.append("payload_storage")
+        observations.append(f"payload_storage: {damaged} saved file(s) damaged or unreadable; the chat goes on without them")
+        recommended_actions.append("restore damaged payload files from a backup if one has them; nothing else needs a repair")
     if suspicious_payload_rows:
         observations.append(
             f"payload_storage: {suspicious_payload_rows} suspicious inline/base64 payload row(s) need review"
@@ -820,7 +841,7 @@ def render_doctor(facts: DoctorFacts) -> str:
         recommended_actions.append(NATIVE_COMPACTION_ADVICE)
 
     doctor_status = "issues-found" if not facts.integrity_ok or issues else (
-        "action-recommended" if recommended_actions else "ok"
+        "action-recommended" if recommended_actions or facts.overflow_recovery_failed else "ok"
     )
     lines = [
         "LCM doctor",
@@ -869,6 +890,8 @@ def render_doctor(facts: DoctorFacts) -> str:
         f"externalized_payload_dir: {facts.externalized_stats['externalized_payload_dir']}",
         f"externalized_payload_count: {facts.externalized_stats['externalized_payload_count']}",
         f"externalized_payload_bytes: {facts.externalized_stats['externalized_payload_bytes']}",
+        *([f"externalized_payload_damaged: {n}"]
+          if (n := facts.externalized_stats.get("externalized_payload_damaged")) else []),
         f"externalized_payload_chars: {facts.externalized_stats['externalized_payload_chars']}",
         f"latest_externalized_payload_path: {facts.externalized_stats['latest_externalized_payload_path'] or '(none)'}",
         f"externalized_payload_refs_total: {facts.externalized_integrity['externalized_payload_refs_total']}",
@@ -924,10 +947,12 @@ def render_doctor(facts: DoctorFacts) -> str:
     for item in observations:
         lines.append(f"- {item}")
     lines.append("recommended_actions:")
-    if recommended_actions:
-        for item in recommended_actions:
-            lines.append(f"- {item}")
-    else:
+    if facts.overflow_recovery_failed:
+        when = format_utc_iso_timestamp(facts.overflow_recovery_failed_at) or "(unknown)"
+        lines.append(f"overflow_recovery: warn — At {when} {OVERFLOW_RECOVERY_REASON} {OVERFLOW_RECOVERY_ACTION}")
+    for item in recommended_actions:
+        lines.append(f"- {item}")
+    if not recommended_actions and not facts.overflow_recovery_failed:
         lines.append("- none")
     lines.append("triage_guidance:")
     if facts.triage_guidance:
@@ -945,11 +970,14 @@ def render_doctor(facts: DoctorFacts) -> str:
 
 def _doctor_text(engine: Any) -> str:
     from .ingest_policy import embedding_prefix_status
+    from .diagnostics import compaction_progress_lines
     from .stuck_window import status_lines
 
     prefix = embedding_prefix_status(engine._config)
     note = ("\nconfig_note: config.yaml lcm.embeddings_enabled is ignored; use LCM_EMBEDDINGS_ENABLED=true/false"
             if "embeddings_enabled" in getattr(engine._config, "ignored_config_yaml_lcm_keys", []) else "")
     text = render_doctor(collect_doctor(engine)) + note
-    return text + "".join(f"\n{line}" for line in status_lines(engine)) + "".join(
+    progress = compaction_progress_lines(getattr(engine, "_zero_leaf_streak_status", lambda: None)(),
+                                         getattr(engine, "_no_progress_hold_status", lambda: None)())
+    return text + "".join(f"\n{line}" for line in (*status_lines(engine), *progress)) + "".join(
         f"\nembedding_prefix_{key}: {value}" for key, value in prefix.get("embedding_prefix", {}).items())

@@ -49,7 +49,8 @@ import tests.conftest  # noqa: F401
 from tests.behaviour.frontier_observer import HOLDER_NAME, frontier_fields, observed_attribute
 from tests.behaviour.trace_config import LCMConfig, trace_config
 from tests.phase0_hygiene import product_env_keys
-from tests.harness import engine_context, pin_char_counter
+from tests.harness.engine import trace_engine_context as engine_context  # noqa: E402
+from tests.harness import pin_char_counter
 
 engine_module: Any = importlib.import_module("hermes_lcm.engine")
 dag_module: Any = importlib.import_module("hermes_lcm.dag")
@@ -63,12 +64,10 @@ PAD = " alpha beta gamma delta epsilon" * 40
 OBSERVED_ATTRIBUTES = frozenset({
     '_LCM_SUMMARY_PART_HEADER_RE', '_compiled_ignore_message_patterns', '_compress_run',
     '_config', '_conversation_id', '_current_compress_placeholder_identity_counts',
-    '_dag', '_hermes_home', '_kept_reply_mark', '_last_compacted_store_id', '_last_gate_tokens',
+    '_dag', '_foreground_budget', '_hermes_home', '_kept_reply_mark', '_last_compacted_store_id', '_last_gate_tokens',
     '_pending_context_anchor_messages', '_pending_emission_candidates', '_prepared_retained_user_anchor',
     '_pressure_yield_tail_token_limit',
-    '_proactive_recall_injected_count', '_proactive_recall_privacy_error_count',
-    '_proactive_recall_privacy_warned', '_proactive_recall_skipped_count',
-    '_proactive_recall_timeout_count', '_retained_escape_enabled', '_retained_escape_memos',
+    '_retained_escape_enabled', '_retained_escape_memos',
     '_session_id', '_store', '_thread_context', 'compression_count',
     'context_length', 'last_prompt_tokens',
     '_host_rewrite_overrides', '_host_rewrite_store', '_host_rewrite_watch',
@@ -204,7 +203,6 @@ class Scenario:
     window: int = 0
     identity: bool = True
     metadata: bool = True
-    recall: bool = False
     external: bool = False
     caller: str = ''
     fault: bool = False
@@ -241,9 +239,6 @@ SCENARIOS = (
     *[Scenario(f'prefix-{cap}', 9, cap=cap, depths=(0, 0, 1)) for cap in (10, 150, 3000)],
     Scenario('objective', 9, shape='objective', cap=500, depths=(0,)),
     Scenario('recall-off', 10),
-    Scenario('recall-on', 10, recall=True),
-    Scenario('recall-trial', 10, recall=True, persist=False),
-    Scenario('recall-retained', 10, recall=True, retained=True),
     Scenario('fold-string', 11, shape='fold', retained=True, depths=(0,)),
     Scenario('fold-structured', 11, shape='fold-blocks', retained=True, depths=(0,)),
     Scenario('fold-no-lineage', 11, shape='fold', retained=True, depths=(0,), stored=False),
@@ -254,11 +249,10 @@ SCENARIOS = (
     Scenario('carrier-leading', 12, depths=(0,)),
     Scenario('identity-off', 13, leading='none', depths=(0,), identity=False),
     Scenario('identity-on', 13, leading='none', depths=(0,)),
-    Scenario('leading-strip', 14, leading='none', shape='fold'),
+    Scenario('leading-reply-kept', 14, leading='none', shape='fold'),
     Scenario('objective-overcap-without-objective', 14, shape='objective', cap=1),
     Scenario('objective-trim', 14, shape='trim', cap=1),
     Scenario('objective-trim-parts', 14, shape='trim-parts', cap=1, depths=(0,)),
-    Scenario('objective-trim-generated', 14, shape='trim-recall', cap=1, recall=True),
     Scenario('metadata-absent', 15, depths=(0,), metadata=False),
     Scenario('metadata-present', 15, depths=(0,)),
     Scenario('trial-fold', 16, shape='fold', retained=True, depths=(0,), persist=False),
@@ -285,13 +279,6 @@ def pair(index: int = 1, size: int = 20) -> list[Message]:
     return [{'role': 'assistant', 'content': '', 'tool_calls': [{'id': f'call-{index}', 'type': 'function',
              'function': {'name': 'inspect', 'arguments': '{"path":"synthetic"}'}}]},
             {'role': 'tool', 'tool_call_id': f'call-{index}', 'content': 'data' * size}]
-
-
-class Provider:
-    provider_id, model_id, dim = 'mock', 'mock-model', 2
-
-    def embed_query(self, text: str) -> list[float]:
-        return [1.0, 0.0]
 
 
 class Logs(logging.Handler):
@@ -388,26 +375,6 @@ def setup(engine: Any, case: Scenario, patch: pytest.MonkeyPatch) -> tuple[Messa
         engine._pending_context_anchor_messages = [message('user', objective), *tail]
     elif case.shape == 'reply':
         engine._pending_context_anchor_messages = [message('user', 'Earlier objective'), *tail]
-    if case.shape == 'trim-recall':
-        engine._pending_context_anchor_messages = [message('user', 'Earlier objective'), *tail]
-    if case.recall:
-        tools: Any = importlib.import_module('hermes_lcm.tools')
-        vectors: Any = importlib.import_module('hermes_lcm.vector_store')
-        patch.setattr(tools, 'resolve_provider', lambda _config: Provider())
-        recall_summary = 'kanban dashboard sprint plan'
-        if case.shape == 'trim-recall':
-            recall_summary += '\n\n---\n\n' + OBJECTIVE + '\nquoted objective'
-        node_id = engine._dag.add_node(dag_module.SummaryNode(
-            session_id='earlier-session', depth=0, summary=recall_summary, token_count=20,
-            source_token_count=40, source_ids=[], source_type='messages', created_at=1700000000.0))
-        store = vectors.VectorStore(engine._store.db_path, config=engine._config)
-        try:
-            store.register_profile('mock-model', 'mock', 2)
-            identity = store.capture_identity('mock-model', provider='mock')
-            store.record_embedding(str(node_id), 'summary', 'mock-model', [1.0, 0.0], identity=identity)
-        finally:
-            store.close()
-        engine._config.embeddings_enabled = True
     if case.shape == 'lineage-existing':
         source = engine._get_store_id_map_for_messages(tail)[id(tail[0])]
         assert engine._write_folded_tail_lineage(tail[0], source)
@@ -437,6 +404,11 @@ def snapshot(engine: Any, canonical: Canonical, result: Any = None) -> dict[str,
         if name == '_thread_context':
             continue  # As in the compaction trace, inventory the thread-local container only.
         value = observed_attribute(engine, name)
+        if name == '_foreground_budget':
+            # Tail selection reads only the extra row count for a finished exchange.
+            value = getattr(engine._foreground_budget, 'exchange_rows', 0)
+            if not value:
+                continue
         # Record escape state when it can affect selection. SQL tracing still
         # observes an attempt to load an empty memo.
         if name == '_retained_escape_enabled' and value is True:
@@ -501,7 +473,7 @@ def observe(case: Scenario, root: Path) -> Trace:
         settings = dict(embeddings_enabled=False, temporal_rollups_enabled=False,
                         fresh_tail_count=1, fresh_tail_max_tokens=0, leaf_chunk_tokens=800,
                         max_assembly_tokens=case.effective_cap, reserve_tokens_floor=0,
-                        proactive_recall_enabled=case.recall, embedding_provider='mock', embedding_model='mock-model',
+                        embedding_provider='mock', embedding_model='mock-model',
                         large_output_externalization_enabled=case.external,
                         large_output_externalization_threshold_chars=100,
                         large_output_active_replay_stubbing_enabled=case.external,

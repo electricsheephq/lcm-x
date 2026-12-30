@@ -245,7 +245,8 @@ def test_round2_no_background_ddl(tmp_path, monkeypatch, scenario):
         conn = sqlite3.connect(str(db))
         lock = threading.RLock()  # #2345: repair apply runs under the store write lock and owner
         owner = TransactionOwner(lock)
-        obj = SimpleNamespace(connection=conn, db_path=db, _write_lock=lock,
+        obj = SimpleNamespace(connection=conn, _conn=conn, db_path=db, db_identity=str(db), _write_lock=lock,
+                              _setup_trigrams=lambda: MessageStore._setup_trigrams(obj),
                               atomic=lambda immediate=False: owner.atomic(conn, immediate=immediate))
         dag = SummaryDAG(db)
         monkeypatch.setattr(command, "backup_database", lambda _: {

@@ -978,3 +978,71 @@ def test_same_name_malformed_trigger_is_verified_and_repaired(tmp_path):
         assert db_bootstrap.verify_temporal_rollup_schema(dag.connection) == []
     finally:
         dag.close()
+
+
+def test_drain_invalidations_sets_aside_out_of_range_entry(tmp_path, caplog):
+    db_path = tmp_path / "oor-invalidation.db"
+    dag = SummaryDAG(db_path)
+    store = RollupStore(db_path)
+    try:
+        store.connection.execute(
+            "INSERT INTO lcm_rollup_invalidations(node_id, scope, covered_start, covered_end, operation) "
+            "VALUES (7, 'bad-scope', 1776686410000.0, 1776686410000.0, 'insert')"
+        )
+        store.connection.execute(
+            "INSERT INTO lcm_rollup_invalidations(node_id, scope, covered_start, covered_end, operation) "
+            "VALUES (8, 'mixed-end-scope', 1776686410.0, 1776686410000.0, 'insert')"
+        )
+        store.connection.execute(
+            "INSERT INTO lcm_rollup_invalidations(node_id, scope, covered_start, covered_end, operation) "
+            "VALUES (9, 'mixed-start-scope', -1776686410000.0, 1776686410.0, 'insert')"
+        )
+        store.connection.execute(
+            "INSERT INTO lcm_rollup_invalidations(node_id, scope, covered_start, covered_end, operation) "
+            "VALUES (10, 'good-scope', 1776686410.0, 1776686410.0, 'insert')"
+        )
+        store.connection.commit()
+
+        with caplog.at_level("WARNING"):
+            processed = store.drain_invalidations()
+
+        assert processed == 3
+        assert store.connection.execute("SELECT COUNT(*) FROM lcm_rollup_invalidations").fetchone()[0] == 0
+        for scope in ("mixed-end-scope", "mixed-start-scope", "good-scope"):
+            assert [
+                tuple(row)
+                for row in store.connection.execute(
+                    "SELECT scope, period_kind, status FROM lcm_rollups WHERE scope=? ORDER BY period_kind",
+                    (scope,),
+                ).fetchall()
+            ] == [
+                (scope, "day", "stale"),
+                (scope, "month", "stale"),
+                (scope, "week", "stale"),
+            ]
+        assert "outside the supported date range" in caplog.text
+        assert "node_id=7" in caplog.text
+        assert "covered_start=1776686410000.0" in caplog.text
+
+        # Over 256 out-of-range invalidation rows must not starve a valid row in _limit_move.
+        store.connection.execute(
+            "UPDATE lcm_rollups SET summary='existing' WHERE scope='good-scope' AND period_kind='day'"
+        )
+        store.connection.executemany(
+            "INSERT INTO lcm_rollup_invalidations(scope, covered_start, covered_end, operation) "
+            "VALUES ('good-scope', 1776686410000.0, 1776686410000.0, 'insert')",
+            [() for _ in range(260)],
+        )
+        store.connection.execute(
+            "INSERT INTO lcm_rollup_invalidations(scope, covered_start, covered_end, operation) "
+            "VALUES ('good-scope', 1776772810.0, 1776772810.0, 'insert')"
+        )
+        store.connection.commit()
+        store._limit_move()
+        assert store.connection.execute(
+            "SELECT source_fingerprint FROM lcm_rollups "
+            "WHERE scope='good-scope' AND period_kind='day' AND period_start='2026-04-21'"
+        ).fetchone()[0] is None
+    finally:
+        store.close()
+        dag.close()

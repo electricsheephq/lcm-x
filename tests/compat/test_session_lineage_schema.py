@@ -3,6 +3,7 @@
 import hashlib
 import sqlite3
 
+from hermes_lcm.db_bootstrap import join_background_stem_backfills
 from tests.compat.helpers import PREVIOUS_GA, READERS, open_engine, run_old
 
 VIEW = [{"role": "user", "content": "Synthetic lineage request.", "timestamp": 1.0},
@@ -44,6 +45,7 @@ def test_previous_ga_store_gains_lineage_without_row_changes(tmp_path, old_tree,
         tables = {r[0] for r in conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
         assert "session_lineage" not in tables
+        join_background_stem_backfills(30)  # the trigram index is newer than that store
         before = _snapshot(conn, tables)
         version = conn.execute("SELECT value FROM metadata WHERE key='schema_version'").fetchone()
         store.record_session_lineage("child", "S", source="subagent_start")

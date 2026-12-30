@@ -3,6 +3,7 @@
 import json
 import sqlite3
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -542,6 +543,51 @@ def test_a_word_search_without_weight_gets_no_page(engine):
     assert set(shown(ask(engine))) <= set(meant)
 
 
+def test_a_search_by_meaning_without_weight_gets_no_places(engine):
+    history(engine)
+    say(engine, "recent", *(f"The kiln did fire, day {number}." for number in range(9)), age_days=1)
+    say(engine, "recent", *(f"{SAME_MEANING} Day {number}." for number in range(9)), age_days=1)
+    index(engine, limit=20)
+    engine._config.recall_arm_weights = {"fts": 1.0, "summary": 1.0, "chunk": 0.0}
+    words = words_only(engine)
+    result = ask(engine)
+    assert "indexed" in result and len(words) == 8 and shown(result) == words
+
+
+def test_a_locked_database_holds_the_count_up_no_longer_than_its_time(engine, tmp_path):
+    history(engine)
+    index(engine, limit=20)
+    copy = tmp_path / "copy.db"
+    with sqlite3.connect(copy) as target:
+        engine._store.connection.backup(target)
+    target.execute("PRAGMA journal_mode = DELETE")
+    there = SimpleNamespace(_store=SimpleNamespace(db_path=copy))
+    assert tools._recall_index_reach(there, time.monotonic() + 5)[2:] == (20, 300)
+    target.execute("BEGIN EXCLUSIVE")
+    started = time.monotonic()
+    assert tools._recall_index_reach(there, started + 0.3) is None
+    assert time.monotonic() - started < 1.5
+    target.close()
+
+
+def test_a_deleted_vector_takes_the_range_with_it_until_the_next_pass(engine):
+    history(engine)
+    [fact] = say(engine, "recent", SAME_MEANING, age_days=1)
+    say(engine, "recent", *(f"The kiln did fire, day {number}." for number in range(9)), age_days=1)
+    index(engine, limit=20)
+    assert fact in shown(ask(engine))
+    with sqlite3.connect(engine._store.db_path) as conn:
+        assert conn.execute("DELETE FROM lcm_chunk_meta WHERE store_id = ?", (fact,)).rowcount == 1
+
+    result = ask(engine)
+
+    assert "indexed" not in result and result["provenance"]["arms_run"] == ["fts"]
+    assert result["degraded_reason"] == FILLING
+    for _ in range(3):
+        command._chunk_backfill_run(engine._config, engine._store.db_path, limit=20, policy="", incremental=True, apply=True, retry_uncertain=False)
+    assert "indexed" in ask(engine) and fact in shown(ask(engine))
+
+
 def test_a_cut_search_still_comes_first(engine, monkeypatch):
     history(engine)
     say(engine, "recent", "The kiln is hot.", age_days=1)
@@ -554,34 +600,6 @@ def test_a_cut_search_still_comes_first(engine, monkeypatch):
     result = json.loads(engine.handle_tool_call("lcm_recall", {"query": QUESTION}))
     assert list(result)[:3] == ["incomplete", "indexed", "query"]
     assert [hit["session_id"] for hit in result["hits"]] == ["recent"]
-
-
-def test_unasked_memory_keeps_its_word_hits_too(engine):
-    old = say(engine, "older", "The kiln had to fire at 1240 degrees.", age_days=200)
-    history(engine)
-    say(engine, "recent", *(f"{SAME_MEANING} Day {number}." for number in range(9)), age_days=1)
-    index(engine, limit=20)
-    result = json.loads(tools.lcm_recall({"query": QUESTION, "limit": 4}, engine=engine, fts_anchor=False))
-    assert shown(result)[0] == old[0] and len(result["hits"]) == 4
-
-
-def test_unasked_memory_gets_the_score_of_both_searches(engine):
-    """Proactive recall drops hits by their score; that of the words alone lies under its floor."""
-    engine._config.proactive_recall_enabled = True
-    history(engine)
-    say(engine, "recent", "The pottery kiln did fire at 1240 degrees.", age_days=1)
-    index(engine, limit=8)
-    note = engine._build_proactive_recall_message([{"role": "user", "content": QUESTION}], "assistant", set())
-    assert note and "The pottery kiln did fire at 1240 degrees." in note["content"]
-
-
-def test_unasked_memory_gives_this_chat_no_places(engine, monkeypatch):
-    say(engine, "older", *(f"The kiln did fire at {number} degrees." for number in range(1100, 1106)), age_days=1)
-    index(engine)
-    say(engine, engine.current_session_id or "now", "We sold the kiln to Ada.")
-    record(engine, remaining=True)
-    monkeypatch.setattr(tools, "keep_word_hits", lambda *_a, **_k: pytest.fail("it drops hits by their own score"))
-    assert json.loads(tools.lcm_recall({"query": QUESTION}, engine=engine, fts_anchor=False))["hits"]
 
 
 def entries(*ids):

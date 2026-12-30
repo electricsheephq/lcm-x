@@ -32,7 +32,7 @@ def engine(tmp_path, monkeypatch):
         database_path=str(tmp_path / "lcm.db"), context_threshold=0.001,
         fresh_tail_count=8, fresh_tail_max_tokens=0,
         leaf_chunk_tokens=1000, dynamic_leaf_chunk_max=1000,
-        dynamic_leaf_chunk_enabled=False, threshold_full_sweep_enabled=False,
+        threshold_full_sweep_enabled=False,
         incremental_max_depth=0, l3_truncate_tokens=50,
         fresh_tail_pressure_yield_enabled=False, embeddings_enabled=False,
         temporal_rollups_enabled=False, empty_lifecycle_gc_enabled=False,
@@ -331,10 +331,11 @@ def test_3081_e_zero_streak_before_and_after_normal_compaction(engine):
         "context_threshold", "context_threshold_source", "context_threshold_autoraised", "threshold_tokens",
         "last_prompt_tokens", "last_input_tokens", "last_output_tokens", "last_cache_read_tokens",
         "last_cache_write_tokens", "last_reasoning_tokens", "cache_metrics_available", "cache_read_ratio",
-        "store", "dag", "config", "proactive_recall", "config_sources", "config_source_warnings",
+        "store", "dag", "config", "config_sources", "config_source_warnings",
         "ignored_config_yaml_lcm_keys", "session_filters", "source_lineage", "ingest_protection",
         "preset_suggestion", "ingest_reconciliation", "runtime_identity", "token_counter",
         "identity_migration", "lifecycle", "lifecycle_fragmentation", "summary_route", "embeddings",
+        "overflow_recovery_failed", "overflow_recovery_failed_at",
     }
     for status in (before, after):
         assert set(status) == base_keys | {"hidden_only_streak"}

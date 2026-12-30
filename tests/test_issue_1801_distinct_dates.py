@@ -4,7 +4,6 @@ import json
 import pytest
 
 from hermes_lcm import tools
-from hermes_lcm.evidence_compiler import compile_preanswer_evidence
 from tests.harness import engine_context
 from tests.test_issue_1801_carried_followups import REASON, args, plant
 from tests.test_issue_1801_twin_parity import QUESTIONS, normalize
@@ -29,11 +28,8 @@ def exercise(tmp_path, first, second, operation, month):
         request = args(refs, question, "2023-03-22")
         before = engine._store.connection.total_changes
         result = json.loads(tools.lcm_compile_evidence(request, engine=engine))
-        hook = compile_preanswer_evidence(question, engine=engine,
-            question_date=request["question_date"], baseline_refs=refs, enabled=True,
-            render_baseline_context=True, budgets={"max_retrieval_calls": 0})
         assert engine._store.connection.total_changes == before
-        return result, hook
+        return result
 
 
 def assert_withheld(result):
@@ -50,17 +46,13 @@ def assert_withheld(result):
 def test_distinct_named_dates_match_full_iso_twin(tmp_path, pair, operation, month):
     iso = exercise(tmp_path / "iso", "2023-01-01", "2023-02-10", operation, month)
     named = exercise(tmp_path / "named", *pair, operation, month)
-    for iso_result, named_result in zip(iso, named):
-        assert_withheld(iso_result)
-        assert_withheld(named_result)
-        normalized = normalize(normalize(named_result, pair[0], "2023-01-01"), pair[1])
-        expected = normalize(iso_result, "")
-        assert normalized == expected
-    assert named[1]["context"] is None
+    assert_withheld(iso)
+    assert_withheld(named)
+    assert normalize(normalize(named, pair[0], "2023-01-01"), pair[1]) == normalize(iso, "")
+    assert named["context"] is None
 
 
 def test_exact_thread_4343710383_january_vacation(tmp_path):
-    result, hook = exercise(tmp_path, *PAIRS[0], "date_filter", "January")
+    result = exercise(tmp_path, *PAIRS[0], "date_filter", "January")
     assert_withheld(result)
-    assert_withheld(hook)
-    assert hook["context"] is None
+    assert result["context"] is None

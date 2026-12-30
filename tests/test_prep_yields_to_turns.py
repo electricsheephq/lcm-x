@@ -47,15 +47,16 @@ def test_hook_yields_to_turn_and_resumes_after_interruption(hooks, provider, mon
         engine._prepare_leaves_after_turn(view)
         assert prep._LEAF_PREP.wait_idle(10)
 
+    with monkeypatch.context() as patch:
+        patch.setattr(prep, "_TURN_MARK_MAX_SECONDS", 0)
+        pre(session_id="OTHER", turn_id="missing-end")  # an expired mark cannot strand preparation
     pre(session_id="S", turn_id="one")
     run_job()
     assert not provider.calls
-    post(session_id="S", turn_id="one")  # even a post hook without history balances pre
-    with monkeypatch.context() as patch:
-        patch.setattr(prep, "_TURN_MARK_MAX_SECONDS", 0)
-        pre(session_id="S", turn_id="missing-end")  # an expired mark cannot strand preparation
+    # Set before the turn ends: the waiting job starts at that moment, not with the next one.
     provider.hook = lambda: pre(session_id="S", turn_id="two")
-    run_job()
+    post(session_id="S", turn_id="one")  # even a post hook without history balances pre
+    assert prep._LEAF_PREP.wait_idle(10)
     assert provider.on("lcm-leaf-prep") == 1  # the admitted call finished, its successors yielded
     provider.hook = None
     engine.on_turn_complete(view, interrupted=True, turn_id="two")  # Hermes omits post here
@@ -173,3 +174,78 @@ def test_quota_classifier_preserves_existing_shapes(message, status, legacy, quo
             summary_attempt.is_summary_context_length_error(error),
             summary_attempt.is_summary_content_filter_error(error)) == legacy
     assert summary_attempt.is_summary_quota_error(error) is quota
+
+
+def test_compression_rotation_moves_the_active_turn_mark(hooks):
+    ctx, engine, prep = hooks
+    engine._config.background_merge_prep_enabled = True
+    engine.on_session_start("S", platform="telegram", conversation_id="conv", context_length=240_000)
+    view = prep_cases._view(185)
+    ctx.hooks["pre_llm_call"][0](session_id="S", turn_id="first")
+    engine.ingest(view)
+    engine.compress(list(view), current_tokens=180_001)
+    engine.on_session_end("S", view)
+    engine.on_session_start("S2", old_session_id="S", boundary_reason="compression",
+                            platform="telegram", conversation_id="conv", context_length=240_000)
+    assert prep._LEAF_PREP._foreground_active()
+    ctx.hooks["post_llm_call"][0](session_id="S2", turn_id="first")
+    assert not prep._LEAF_PREP._foreground_active()
+
+
+def test_a_turn_is_marked_even_if_preparation_was_off_when_hermes_started(tmp_path, monkeypatch, provider):
+    # Each agent has its own copy of the config, and /model can turn preparation on there.
+    monkeypatch.delenv("LCM_BACKGROUND_LEAF_PREP_ENABLED", raising=False)
+    _install_host(monkeypatch, tmp_path)
+    module = _load_plugin("hermes_lcm_prep_off_at_start")
+    config = importlib.import_module(f"{module.__name__}.config")
+    monkeypatch.setattr(config, "_load_hermes_config_yaml", lambda *a: {"model": {"provider": "minimax-oauth"}})
+    prep = importlib.import_module(f"{module.__name__}.leaf_prep")
+    ctx = _Ctx(_Manager())
+    module.register(ctx)
+    agent = ctx.offered.clone_for_agent()
+    try:
+        assert not agent._config.background_leaf_prep_enabled
+        agent.update_model("m", WINDOW, base_url="https://api.minimax.io/anthropic", provider="minimax-oauth")
+        assert agent._config.background_leaf_prep_enabled and not ctx.offered._config.background_leaf_prep_enabled
+        ctx.hooks["pre_llm_call"][0](session_id="S", turn_id="one")
+        assert prep._LEAF_PREP._foreground_active()
+        ctx.hooks["post_llm_call"][0](session_id="S", turn_id="one")
+        assert not prep._LEAF_PREP._foreground_active()
+    finally:
+        agent.shutdown()
+        ctx.offered.shutdown()
+
+
+@pytest.mark.parametrize("end", ["interrupted", "session"])
+def test_a_chat_without_preparation_ends_its_mark_too(engine, end):
+    # Every turn is marked, so every end must take the mark away, or all chats' background would wait for an hour.
+    engine._config.background_leaf_prep_enabled = False
+    leaf_prep._LEAF_PREP.mark_turn("S", "one", active=True)
+    assert leaf_prep._LEAF_PREP._foreground_active()
+    if end == "interrupted":
+        engine.on_turn_complete([], interrupted=True, turn_id="one")
+    else:
+        engine.on_session_end("S", [])
+    assert not leaf_prep._LEAF_PREP._foreground_active()
+
+
+class UnprotectedTurn(AssertionError):
+    """The first turn is still running when the second one completes."""
+
+
+@pytest.mark.parametrize("first,second", [("one", "two"), ("", "")], ids=["distinct", "empty"])
+@pytest.mark.xfail(strict=True, raises=UnprotectedTurn, reason="#3185: a second turn replaces a live mark")
+def test_preparation_waits_for_both_turns_on_one_session(hooks, first, second):
+    # An overlapping request and a lost end can give the same three callbacks.
+    ctx, _, prep = hooks
+    pre = ctx.hooks["pre_llm_call"][0]
+    post = ctx.hooks["post_llm_call"][0]
+    pre(session_id="S", turn_id=first)
+    pre(session_id="S", turn_id=second)
+    assert prep._LEAF_PREP._foreground_active()
+    post(session_id="S", turn_id=second)
+    protected = prep._LEAF_PREP._foreground_active()
+    post(session_id="S", turn_id=first)
+    assert not prep._LEAF_PREP._foreground_active()
+    if not protected:
+        raise UnprotectedTurn("another chat can start a summary during the first turn")

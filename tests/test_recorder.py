@@ -256,6 +256,9 @@ def copy_home(src, dst):
 
 def run_scenario(lab, home, *, record):
     lab.mp.setattr(time, "time", lambda: FROZEN)
+    # update_model's dotted host enables preparation, but replay knows only that a URL was set.
+    # Pin the same decision in both legs so the full status and its counters stay comparable.
+    lab.mp.setenv("LCM_BACKGROUND_LEAF_PREP_ENABLED", "true")
     module, ctx = lab.load(home, record=record)
     out = scenario(lab, module, ctx, home)
     status = normalize(ctx.offered.get_status())
@@ -2540,20 +2543,20 @@ def test_2263_08_real_embedding_table_excluded(tmp_path):
 
 @needs312
 def test_2263_08_fresh_table_inventory(lab):
+    from tests.legacy_facts import add_assertion_tables, add_entity_tables
     from tests.recorder_replay import EXCLUDED_TABLE_PREFIXES
     home = prepared_home(lab)
     bootstrap = importlib.import_module(lab.modules[-1].__name__ + ".db_bootstrap")
     with sqlite3.connect(home / "lcm.db") as conn:
         for ensure in (bootstrap.ensure_embedding_tables, bootstrap.ensure_chunk_tables,
-                       bootstrap.ensure_assertion_tables, bootstrap.ensure_entity_tables):
+                       add_assertion_tables, add_entity_tables):
             ensure(conn)
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     conn.close()
     compared = {"messages", "metadata", "summary_nodes", "summary_node_provenance", "node_message_links",
                 "node_parent_links", "session_graphs", "lcm_migration_state", "lcm_lifecycle_state",
                 "ledger_meta", "ledger_emissions", "occurrence_bindings", "stamp_observations", "lineage_marks", "ingest_views",
-                "host_uid_bindings", "session_lineage", "message_relations", "lcm_query_corpus_state",
-                "lcm_query_views", "lcm_query_view_sources", "lcm_query_view_versions"}
+                "host_uid_bindings", "session_lineage", "message_relations"}
     assert {t for t in tables if not t.startswith(EXCLUDED_TABLE_PREFIXES)} <= compared
     assert all(t.startswith(EXCLUDED_TABLE_PREFIXES) for t in tables if t.startswith("lcm_embedding_"))
 

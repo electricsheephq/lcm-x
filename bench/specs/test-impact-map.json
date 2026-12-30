@@ -147,7 +147,6 @@
   "reconcile.py",
   "escalation.py",
   "answer_contract.py",
-  "assertion_*.py",
   "cloud_*.py",
   "codex_routing.py",
   "command_auth.py",
@@ -158,7 +157,6 @@
   "cpu_capacity.py",
   "doctor_dedupe.py",
   "engine_registry.py",
-  "entity_*.py",
   "evidence_compiler.py",
   "evidence_pack.py",
   "expansion_evidence.py",
@@ -177,7 +175,6 @@
   "recorder_read.py",
   "requirements_compiler.py",
   "scope_storage.py",
-  "selective_compiler.py",
   "sender_capture.py",
   "trajectory_store.py",
   "access_context/**",
@@ -554,9 +551,6 @@
     "guidance.py",
     "config.py",
     "retrieval_context.py",
-    "recall_session.py",
-    "adaptive_retrieval.py",
-    "selective_recall.py",
     "rollup_periods.py",
     "ingest_policy.py",
     "ingest_protection.py",
@@ -573,8 +567,6 @@
     "sanitize_fts5_query",
     "build_recall_or_query",
     "MessageStore.search",
-    "_build_proactive_recall_message",
-    "_pre_llm_context",
     "get_recall_policy"
    ]
   },
@@ -702,7 +694,7 @@
   {
    "id": "M17",
    "name": "Tool registry, schemas and handlers",
-   "behaviour": "Registers every lcm_* tool with its schema and dormancy rule, dispatches calls, and each handler meets its postconditions in local and cloud postures.",
+   "behaviour": "Registers every lcm_* tool with its schema, dispatches calls, and each handler meets its postconditions in local and cloud postures.",
    "paths": [
     "tool_registry.py",
     "schemas.py",
@@ -712,7 +704,6 @@
     "inspect_tools.py",
     "recent.py",
     "day_sources.py",
-    "memory_tools.py",
     "evidence_tools.py",
     "expand_query_tools.py",
     "tools.py",
@@ -721,7 +712,6 @@
    "symbols": [
     "ToolSpec",
     "TOOL_REGISTRY",
-    "recall_guidance_schemas",
     "get_tool_schemas",
     "handle_tool_call",
     "register",

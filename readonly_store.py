@@ -38,6 +38,7 @@ from .db_bootstrap import (
     read_existing_schema_version,
     read_store_uuid,
     refuse_schema_version_too_new,
+    trigram_supported,
     verify_chunk_schema,
     verify_embedding_schema,
 )
@@ -82,6 +83,9 @@ def wal_sidecars_missing(db_path: str | Path) -> bool:
     files when the directory is writable (a filesystem write, possibly as the wrong user),
     or fail when it is not. Stock SQLite deletes both when the last connection closes.
     """
+    # Both files suffice in either journal mode. Avoid pinning a header descriptor for each live plugin import.
+    if Path(f"{db_path}-wal").exists() and Path(f"{db_path}-shm").exists():
+        return False
     return _wal_header_state(db_path) is True  # an unreadable or short file opens as before
 
 
@@ -141,7 +145,8 @@ def _store_offline(db_path: str | Path) -> bool:
 
 
 def open_readonly_connection(
-    db_path: str | Path, *, row_factory: Any = None, timeout: float = BUSY_TIMEOUT_MS / 1000
+    db_path: str | Path, *, row_factory: Any = None, timeout: float = BUSY_TIMEOUT_MS / 1000,
+    readonly_shm: bool = False,
 ) -> sqlite3.Connection:
     """Open ``file:<abs>?mode=ro`` in autocommit; raise StoreOfflineError for a stopped WAL store.
 
@@ -149,10 +154,12 @@ def open_readonly_connection(
     header without sidecars is re-read once before refusing (``_store_offline``). A writer
     that stops between the check and the open is a residual race (see the operator guide).
     The open is forced with one schema read so a failure surfaces here, not inside a tool.
+    readonly_shm requests a read-only Unix WAL index. Only the first mapping in a process controls this.
     """
     if _store_offline(db_path):
         raise StoreOfflineError(_OFFLINE_MESSAGE)
-    conn = sqlite3.connect(f"{Path(db_path).resolve().as_uri()}?mode=ro", uri=True, timeout=timeout,
+    uri = f"{Path(db_path).resolve().as_uri()}?mode=ro"
+    conn = sqlite3.connect(uri + ("&readonly_shm=1" if readonly_shm else ""), uri=True, timeout=timeout,
                            isolation_level=None, check_same_thread=False)
     try:
         conn.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
@@ -327,6 +334,8 @@ class ReadOnlyMessageStore(_CloseWithoutCheckpoint, MessageStore):
         self._transaction_owner = TransactionOwner(self._write_lock)
         self._manual_chunk_backlog_pending = False
         self._stem_usable = bool(stem_usable)
+        self._trigram_readonly = True
+        self._trigram_usable = trigram_supported() and bool(get_existing_table_names(conn, ["messages_fts_tri"]))
         self._fts_usable = bool(fts_usable)
         self._last_fts_index = "plain"
         self.ingest_prelock_counts, self._ingest_prelock_state = Counter(), None  # #2293 stock fields (never ingests)
@@ -371,6 +380,12 @@ class ReadOnlySummaryDAG(_CloseWithoutCheckpoint, SummaryDAG):
     def __init__(self, db_path: str | Path, conn: sqlite3.Connection, *, fts_usable: bool = True,
                  provenance_table: bool = True, event_time_dates: bool = True) -> None:
         self.db_path = Path(db_path)
+        try:
+            self._resolved_db_path = (
+                self.db_path if str(self.db_path) == ":memory:" else self.db_path.resolve()
+            )
+        except (OSError, RuntimeError, ValueError):
+            self._resolved_db_path = self.db_path
         self._event_time_dates = event_time_dates
         self._conn = conn
         self._db_lock = threading.RLock()
@@ -455,7 +470,6 @@ class ReadOnlyVectorStore(_CloseWithoutCheckpoint, VectorStore):
         self.bounded_scan_rows = (resolved_config.embedding_bounded_scan_rows if bounded_scan_rows is None
                                   else int(bounded_scan_rows))
         self.knn_prescreen_multiplier = max(1, int(getattr(resolved_config, "knn_prescreen_multiplier", 4) or 4))
-        self._write_binary_prescreen = bool(getattr(resolved_config, "embedding_binary_prescreen", False))
         self._conn = None
         self._write_lock = threading.RLock()
         self._cache_lock = threading.RLock()

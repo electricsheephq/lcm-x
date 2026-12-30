@@ -275,7 +275,7 @@ def test_lcm_status_does_not_report_invalid_env_as_effective_source(tmp_path, mo
 
     payload = json.loads(lcm_tools.lcm_status({}, engine=engine))
 
-    assert payload["config"]["leaf_chunk_tokens"] == 24000
+    assert payload["config"]["leaf_chunk_tokens"] == 24_000  # Unknown endpoint keeps foreground size.
     assert payload["config_sources"]["leaf_chunk_tokens"] == "default"
     assert any("LCM_LEAF_CHUNK_TOKENS" in warning for warning in payload["config_source_warnings"])
 
@@ -880,7 +880,10 @@ def test_lcm_doctor_distinguishes_observations_from_recommended_actions(tmp_path
     engine._session_platform = "telegram"
     engine._conversation_id = "live-session"
     engine._lifecycle.bind_session("live-session")
-    engine._lifecycle.record_debt("live-session", kind="raw_backlog", size_estimate=321)
+    engine._lifecycle.connection.execute(
+        "UPDATE lcm_lifecycle_state SET debt_kind='raw_backlog', debt_size_estimate=321 WHERE conversation_id='live-session'"
+    )
+    engine._lifecycle.connection.commit()
     engine._store.append("cron_20260414", {"role": "user", "content": "scheduled report"}, token_estimate=12)
 
     result = handle_lcm_command("doctor", engine)
@@ -1061,6 +1064,7 @@ def test_lcm_doctor_command_payload_warning_drives_action_recommended(engine, mo
     assert "payload_storage: inspect warning-only" in result
 
 
+@pytest.mark.usefixtures("no_native_compaction_setting")
 def test_lcm_doctor_reports_legacy_blank_source_as_observation_without_warning(engine):
     engine._store.append("sess-known", {"role": "user", "content": "cli message"}, source="cli")
     engine._store.append("sess-unknown", {"role": "user", "content": "unknown message"})
@@ -1200,6 +1204,7 @@ def test_lcm_doctor_reports_lifecycle_fragmentation_as_read_only_observation(eng
     assert engine._lifecycle.row_count() == 2
 
 
+@pytest.mark.usefixtures("no_native_compaction_setting")
 def test_lcm_doctor_reports_lcm_sessions_without_lifecycle_references_as_observations(engine):
     engine.on_session_start("current-session", platform="cli", context_length=200000)
     engine._store.append("current-session", {"role": "user", "content": "covered"}, source="cli")
@@ -1227,6 +1232,7 @@ def test_lcm_doctor_reports_lcm_sessions_without_lifecycle_references_as_observa
     assert "triage_guidance:\n- none" in result
 
 
+@pytest.mark.usefixtures("no_native_compaction_setting")
 def test_lcm_doctor_does_not_warn_on_last_finalized_message_session(engine):
     engine.on_session_start(
         "current-session",

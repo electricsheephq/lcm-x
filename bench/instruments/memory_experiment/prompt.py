@@ -288,7 +288,7 @@ class Moment:
         engine._dag = ReadOnlySummaryDAG(self.db, dag_conn, fts_usable=caps.fts_nodes,
                                          provenance_table=caps.summary_node_provenance,
                                          event_time_dates=config.event_time_dates)
-        engine._lifecycle = engine._assertions = engine._query_views = None
+        engine._lifecycle = engine._assertions = None
         engine._storage_ready = True
         engine._session_id = self.session
         engine._derive_legacy_coverage_line = undeadlined(engine._derive_legacy_coverage_line)

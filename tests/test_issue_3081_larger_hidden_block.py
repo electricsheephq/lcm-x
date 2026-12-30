@@ -34,7 +34,7 @@ def make_engine(tmp_path, monkeypatch):
     config = LCMConfig(
         database_path=str(tmp_path / "lcm.db"), context_threshold=0.001,
         fresh_tail_count=8, fresh_tail_max_tokens=0, leaf_chunk_tokens=N,
-        dynamic_leaf_chunk_enabled=False, threshold_full_sweep_enabled=False,
+        threshold_full_sweep_enabled=False,
         incremental_max_depth=0, l3_truncate_tokens=50, survival_fit=False,
         fresh_tail_pressure_yield_enabled=False, embeddings_enabled=False,
         temporal_rollups_enabled=False, empty_lifecycle_gc_enabled=False,
@@ -556,20 +556,6 @@ def test_large_shown_row_keeps_the_normal_selection_and_prompt(make_engine):
         assert _sources(engine) == [ids[:110]]
         observed.append(prompts.call_args.args[0])
     assert observed[0] == observed[1]
-
-
-@pytest.mark.parametrize("option", ["extraction_enabled", "assertion_extraction_enabled"])
-def test_extraction_keeps_the_normal_leaf_size(make_engine, monkeypatch, option):
-    make, prompts = make_engine
-    engine = make(**{option: True})
-    extract = Mock()
-    name = "_run_pre_compaction_extraction" if option == "extraction_enabled" else "_schedule_pre_compaction_assertions"
-    monkeypatch.setattr(engine, name, extract)
-    host, ids = _seed(engine, _rows(125), hidden=84)
-    _compress(engine, host)
-    assert _prompt_sizes(prompts) == [24]
-    assert _sources(engine) == [ids[:24]]
-    assert len(extract.call_args.args[0]) == 24
 
 
 def test_all_routes_unavailable_leaves_no_larger_refusal(make_engine):

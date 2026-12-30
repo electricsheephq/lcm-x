@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from .db_bootstrap import SQLITE_WAL_RESET_ACTION, sqlite_wal_reset_affected, sqlite_wal_reset_warning
-from .diagnostics import cover_note_opportunity, hidden_rows_left_observation
+from .diagnostics import compaction_progress_lines, cover_note_opportunity, format_utc_iso_timestamp, hidden_rows_left_observation
 
 
 logger = logging.getLogger(__name__)
@@ -101,12 +101,12 @@ def render_status(facts: StatusFacts) -> str:
 
     status = facts.status
     hidden_streak = status.get("hidden_only_streak", 0)
-    defer_ceiling = status.get("turn_start_defer_ceiling")
     db_path = facts.db_path
     db_exists = facts.db_exists
     db_size = facts.db_size
     session_bound = bool(facts.session_id)
-    defer_ceiling_tokens = status.get("turn_start_defer_ceiling_tokens") if session_bound else None
+    overflow_failed = bool(status.get("overflow_recovery_failed"))
+    overflow_failed_at = format_utc_iso_timestamp(status.get("overflow_recovery_failed_at"))
     source_stats = status.get("source_lineage") or {}
     runtime_identity = status.get("runtime_identity") or {}
     source_stats = {
@@ -157,6 +157,7 @@ def render_status(facts: StatusFacts) -> str:
         f"total_compactions: {status.get('total_compactions', 0)}",
         f"total_compactions_scope: {status.get('total_compactions_scope', 'current_conversation')}",
         *facts.stuck_window_lines,
+        *compaction_progress_lines(status.get("zero_leaf_streak"), status.get("no_progress_hold")),
         *([facts.cover_notes] if facts.cover_notes else []),
         f"last_compression_status: {status.get('last_compression_status', 'idle')}",
         f"last_compression_noop_reason: {status.get('last_compression_noop_reason', '') or '(none)'}",
@@ -167,6 +168,10 @@ def render_status(facts: StatusFacts) -> str:
         ] if hidden_streak >= 1 else []),
         *([f"last_compression_failure_reason: {status['last_compression_failure_reason']}"]
           if status.get("last_compression_failure_reason") else []),
+        *([
+            f"overflow_recovery_failed: {_fmt_bool(overflow_failed)}",
+            f"overflow_recovery_failed_at: {overflow_failed_at or '(unknown)'}",
+        ] if overflow_failed or overflow_failed_at is not None else []),
         f"context_length: {facts.context_length if session_bound else '(uninitialized)'}",
         f"raw_context_length: {status.get('raw_context_length', 0) if session_bound else '(uninitialized)'}",
         f"context_length_source: {context_length_source}",
@@ -175,11 +180,6 @@ def render_status(facts: StatusFacts) -> str:
         f"context_threshold_source: {status.get('context_threshold_source', config_sources.get('context_threshold', 'manual_or_default'))}",
         f"context_threshold_autoraised: {status.get('context_threshold_autoraised') or '(none)'}",
         f"threshold_tokens: {facts.threshold_tokens if session_bound else '(uninitialized)'}",
-        *([
-            f"turn_start_defer_ceiling: {defer_ceiling}",
-            f"turn_start_defer_ceiling_tokens: {defer_ceiling_tokens or uninitialized}",
-            f"turn_start_deferred_checks: {status['turn_start_deferred_checks']}",
-        ] if defer_ceiling else []),
         f"cache_metrics_available: {_fmt_bool(status.get('cache_metrics_available'))}",
         f"last_input_tokens: {status.get('last_input_tokens', 0)}",
         f"last_output_tokens: {status.get('last_output_tokens', 0)}",
@@ -265,7 +265,10 @@ def render_status(facts: StatusFacts) -> str:
 def _status_text(engine: Any) -> str:
     from .ingest_policy import embedding_prefix_status
     prefix = embedding_prefix_status(engine._config)
-    return render_status(collect_status(engine)) + "".join(
+    reason = getattr(engine._config, "_preparation_off_reason", "")
+    note = (f"\nBackground preparation is off because {reason}. "
+            "To enable it anyway, set LCM_BACKGROUND_LEAF_PREP_ENABLED=true and restart Hermes." if reason else "")
+    return render_status(collect_status(engine)) + note + "".join(
         f"\nembedding_prefix_{key}: {value}" for key, value in prefix.get("embedding_prefix", {}).items())
 
 
@@ -326,9 +329,7 @@ def local_index_note(engine: Any, conn: sqlite3.Connection, chunk_profile: Any) 
         try:
             if "chunk" in waiting:
                 used = ""  # without a proven range in the record lcm_recall keeps to words for every message
-                named = conn.execute("SELECT json_extract(value, '$.indexed_through') FROM metadata WHERE key = ?",
-                                     (f"embedding_catchup:chunk:{chunk_profile['identity_hash']}",)).fetchone()
-                if named and named[0] is not None:
+                if command._proven_chunk_range(conn, chunk_profile["identity_hash"]):
                     used = "; meanwhile lcm_recall finds the others by their words only"
                 done = conn.execute("SELECT COUNT(DISTINCT store_id) FROM lcm_chunk_meta WHERE identity_hash = ?",
                                     (chunk_profile["identity_hash"],)).fetchone()[0]

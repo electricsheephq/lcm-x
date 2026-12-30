@@ -27,10 +27,7 @@ def _engine(tmp_path: Path, name: str = "lcm.db") -> LCMEngine:
         config=LCMConfig(
             database_path=str(tmp_path / name),
             embeddings_enabled=False,
-            assertions_enabled=True,
-            entities_enabled=True,
-            adaptive_retrieval_enabled=True,
-            large_output_externalization_enabled=True,
+                large_output_externalization_enabled=True,
             large_output_externalization_threshold_chars=200,
         ),
         hermes_home=str(tmp_path / f"home-{name}"),
@@ -108,7 +105,6 @@ def _proposal(**fields):
 
 # (tool, base args, path of the optional array parameter, documented exception or None)
 _CASES = [
-    ("lcm_memory", {"action": "lookup", "name": "kanban"}, ("aliases",), None),
     ("lcm_grep", {"query": "kanban"}, ("externalized_refs",), None),
     (
         "lcm_grep",
@@ -128,7 +124,6 @@ _CASES = [
         "seen_refs schema: supplied with detail='answer_ready' it is the delta cursor "
         "(exact-ref-delta-v1); omitting it preserves the baseline response bytes",
     ),
-    ("lcm_query_state", {"subject_key": "user:self"}, ("kinds",), None),
     ("lcm_load_session", {"session_id": CURRENT}, ("roles",), None),
     (
         "lcm_expand_query",
@@ -312,13 +307,8 @@ def test_grep_non_empty_externalized_refs_with_history_scope_still_errors(seeded
     assert payload == {"error": "externalized_refs requires content_scope=externalized or both"}
 
 
-def test_query_state_and_expand_query_still_reject_malformed_arrays(seeded):
+def test_expand_query_still_rejects_malformed_arrays(seeded):
     engine, _seed_data = seeded
-    kinds = json.loads(
-        engine.handle_tool_call(
-            "lcm_query_state", {"subject_key": "user:self", "kinds": "fact"}
-        )
-    )
     session_ids = json.loads(
         engine.handle_tool_call(
             "lcm_expand_query",
@@ -326,7 +316,6 @@ def test_query_state_and_expand_query_still_reject_malformed_arrays(seeded):
         )
     )
 
-    assert kinds == {"error": "kinds must be a non-empty array"}
     assert session_ids == {"error": "session_ids must be a non-empty array of strings"}
 
 
@@ -343,126 +332,6 @@ def test_recall_seen_refs_still_rejects_non_empty_cursor_without_answer_ready(se
 
 
 
-# lcm_retrieve keeps episode state, so every call variant replays the episode on
-# its own fresh store (store ids and refs are identical across replays).
-def _retrieve(engine: LCMEngine, **args) -> dict:
-    return json.loads(engine.handle_tool_call("lcm_retrieve", args))
-
-
-_IDENTITY = {
-    "intent_type": "workshop memory",
-    "operation": "evidence_only",
-    "subject_key": "user:self",
-    "conversation_id": "conversation-a",
-    "time_mode": "none",
-    "policy_version": "adaptive-v1",
-}
-_START = {
-    "action": "start",
-    "question": "Where is the kanban workshop?",
-    "identity": _IDENTITY,
-    "requirements": [{"slot_id": "venue", "description": "workshop venue"}],
-}
-
-
-def _episode(root: Path, final: str, final_args: dict) -> dict:
-    """start -> search, then ``final`` with ``final_args`` (CITATION = first ref)."""
-    root.mkdir()
-    engine = _engine(root)
-    try:
-        seed = _seed(engine)
-        if final == "start":
-            return _retrieve(engine, **final_args)
-        retrieval_id = _retrieve(engine, **_START)["retrieval_id"]
-        searched = _retrieve(
-            engine,
-            action="search",
-            retrieval_id=retrieval_id,
-            missing_slot="venue",
-            tool="lcm_expand",
-            tool_args={"store_id": seed["store_ids"][0]},
-        )
-        citation = searched["evidence"][0]["citation"]
-        resolved = [{"slot_id": "venue", "evidence_refs": [citation]}]
-        final_args = json.loads(
-            json.dumps(final_args)
-            .replace('"<citation>"', json.dumps(citation))
-            .replace('"<resolved>"', json.dumps(resolved))
-        )
-        if final == "search":
-            final_args = {
-                "missing_slot": "venue",
-                "tool": "lcm_expand",
-                "tool_args": {"store_id": seed["store_ids"][1]},
-                **final_args,
-            }
-        elif not final_args.get("resolved_slots"):
-            # An earlier search resolves the slot, so finish may omit it or send [].
-            _retrieve(
-                engine,
-                action="search",
-                retrieval_id=retrieval_id,
-                missing_slot="venue",
-                tool="lcm_expand",
-                tool_args={"store_id": seed["store_ids"][1]},
-                resolved_slots=resolved,
-            )
-        return _retrieve(engine, action=final, retrieval_id=retrieval_id, **final_args)
-    finally:
-        engine.shutdown()
-
-
-# (final action, args with the parameter omitted, args with it empty, documented exception)
-_RETRIEVE_CASES = [
-    # requirements is required for action=start (minItems 1): [] and omission both error.
-    (
-        "start",
-        {key: value for key, value in _START.items() if key != "requirements"},
-        {**_START, "requirements": []},
-        None,
-    ),
-    ("search", {}, {"resolved_slots": []}, None),
-    ("finish", {"resolved_slots": "<resolved>"}, {"resolved_slots": "<resolved>", "selected_refs": []}, None),
-    ("finish", {"selected_refs": ["<citation>"]}, {"selected_refs": ["<citation>"], "resolved_slots": []}, None),
-    # evidence_refs is required in each resolved_slots item (minItems 1): both error alike.
-    (
-        "finish",
-        {"resolved_slots": [{"slot_id": "venue"}]},
-        {"resolved_slots": [{"slot_id": "venue", "evidence_refs": []}]},
-        None,
-    ),
-    (
-        "finish",
-        {"resolved_slots": "<resolved>", "computation": {}},
-        {"resolved_slots": "<resolved>", "computation": {"operands": []}},
-        "computation schema: operands is required (minItems 1); an empty operand "
-        "list is a computation request, not an omitted parameter",
-    ),
-]
-
-
-@pytest.mark.parametrize(
-    ("final", "omitted", "empty", "exception"),
-    _RETRIEVE_CASES,
-    ids=["start-requirements", "search-resolved_slots", "finish-selected_refs",
-         "finish-resolved_slots", "finish-evidence_refs", "finish-operands"],
-)
-def test_retrieve_empty_optional_array_matches_omission(
-    tmp_path, final, omitted, empty, exception
-):
-    runs = iter(range(3))
-
-    def call(final_args):
-        return _episode(tmp_path / f"run-{next(runs)}", final, final_args)
-
-    changed, with_empty = _empty_vs_omitted(call, omitted, empty, literal_digests=False)
-
-    if exception is None:
-        assert changed == set(), with_empty
-    else:
-        assert changed
-
-
 def test_bundled_reference_documents_empty_array_contract():
     root = Path(__file__).resolve().parents[1]
     reference = (root / 'skills/hermes-lcm/references/recall-tools.md').read_text()
@@ -470,6 +339,5 @@ def test_bundled_reference_documents_empty_array_contract():
     externalized_note = source.split('- `externalized_refs` is optional,', 1)[1].split('\n\n', 1)[0]
     assert '- `externalized_refs` is optional,' + externalized_note in reference
     note = reference.split('## Empty optional arrays\n', 1)[1].split('\n## ', 1)[0]
-    assert all(f'`{arg}' in note for arg in ('externalized_refs', 'lcm_query_state(kinds=[]',
-                                          'lcm_expand_query(session_ids=[]', 'seen_refs=[]'))
+    assert all(f'`{arg}' in note for arg in ('externalized_refs', 'lcm_expand_query(session_ids=[]', 'seen_refs=[]'))
     assert "`detail='answer_ready'`" in note and 'cursor contract, even when empty' in note

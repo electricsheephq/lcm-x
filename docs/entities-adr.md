@@ -1,6 +1,9 @@
 # ADR: entity identity, aliases, merge/split and tenancy (Entities v1, E0)
 
-Status: ACCEPTED by the release manager on 2026-10-22, with review amendments A1–A6 folded in. Findings from the pending cross-model architecture review land as an amendment before E2 is dispatched. Tracking: #1862. Refs #1191, #1171, #995, #75.
+**The entity layer was removed in v0.36.0** (#1246): it was never on by default and its use was never measured. This record
+stays for the next design; stores that have the tables keep them.
+
+Status before the removal: ACCEPTED by the release manager on 2026-10-22, with review amendments A1–A6 folded in. Findings from the pending cross-model architecture review land as an amendment before E2 is dispatched. Tracking: #1862. Refs #1191, #1171, #995, #75.
 
 This ADR fixes the parts of the entity layer that are hard to reverse once rows exist:
 - how an entity is identified;

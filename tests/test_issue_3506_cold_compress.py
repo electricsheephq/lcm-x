@@ -20,7 +20,7 @@ SUMMARY = "Earlier turns.\nExpand for details about: turns"
 def make_engine(home, **overrides):
     options = dict(
         database_path=str(home / "lcm.db"), fresh_tail_count=8, fresh_tail_max_tokens=0,
-        leaf_chunk_tokens=1000, dynamic_leaf_chunk_max=1000, dynamic_leaf_chunk_enabled=False,
+        leaf_chunk_tokens=1000, dynamic_leaf_chunk_max=1000,
         threshold_full_sweep_enabled=False, incremental_max_depth=0, l3_truncate_tokens=50,
         fresh_tail_pressure_yield_enabled=False, embeddings_enabled=False, temporal_rollups_enabled=False,
         empty_lifecycle_gc_enabled=False,
@@ -292,8 +292,9 @@ def test_unaffected_compress_paths_and_cold_repair_answer(make):
     never_bound = make()
     unchanged_route = force(never_bound, copy.deepcopy(view))
     assert not never_bound._session_id
-    assert never_bound._last_compression_status == "sanitized"
-    assert not unchanged_route[0]["content"].startswith("[Recent Summary ")
+    # Without a session the old summary row leaves, as before. #4009: the first answer behind it stays.
+    assert never_bound._last_compression_status == "noop"
+    assert [row["content"] for row in unchanged_route] == [row["content"] for row in view[1:]]
     bind_cold(live, "unused")
     assert live._session_id == SESSION
     assert_summary(force(live, view))

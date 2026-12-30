@@ -9,6 +9,15 @@ from hermes_lcm.engine import LCMEngine
 from hermes_lcm.tokens import count_messages_tokens
 
 
+# Also used by standalone trace regeneration. Keep the recorded inputs, never rewrite their fingerprints.
+FOREGROUND_DEFAULTS = dict(background_leaf_prep_enabled=False, background_merge_prep_enabled=False,
+                           background_leaf_prep_max_calls=8, depth_target_ratio=0.0, leaf_chunk_tokens=24_000)
+
+
+def trace_engine_context(*args, **settings):
+    return engine_context(*args, **{**FOREGROUND_DEFAULTS, **settings})
+
+
 def make_engine(tmp_path, *, window=None, session_id="S", conversation_id=None,
                 platform="cli", **overrides) -> LCMEngine:
     """Use shipped defaults, isolated storage, and explicit config overrides only."""

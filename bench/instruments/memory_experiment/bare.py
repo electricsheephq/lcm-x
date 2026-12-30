@@ -35,7 +35,8 @@ SYSTEM_CUTS = tuple((re.compile(pattern), text) for pattern, text in (
 # The product's own fields that may say how to call a tool again (the tests take the names from the product). A name that
 # only ends like one of them is no field of the product: a message may be JSON itself.
 OWN = ("expand_hint", "externalized_expand_hint", "session_hint", "load_rest", "externalized_note", "scope_note",
-       "search_terms_note", "shortened_sections_note", "proactive_recall_note", "sweep_note")
+       "search_terms_note", "shortened_sections_note", "sweep_note",
+       "other_chats_note")
 FIELD = re.compile(rf'"({"|".join(OWN)})"\s*:\s*')
 # What a harness puts around a whole answer, up to the text that is the answer. No other text inside an answer is
 # opened: it quotes a stored message, whose words stay.
@@ -48,11 +49,11 @@ START = r"(?:(?<![A-Za-z0-9_])|(?<=\\[bfnrt])|(?<=\\u[0-9a-fA-F]{4}))"
 
 @lru_cache(maxsize=1)
 def names():
-    """Every tool name the product has, as a word, with a server's prefix or without."""
-    from hermes_lcm.tool_registry import TOOL_REGISTRY
+    """Every tool name the product has or had, as a word, with a server's prefix or without: old chats hold old calls."""
+    from hermes_lcm.store import _OWN_TOOL_NAMES
 
-    known = sorted((spec.name for spec in TOOL_REGISTRY), key=len, reverse=True)
-    return re.compile(rf"{START}(?:mcp__\w+?__)?(?:{'|'.join(known)})(?![A-Za-z0-9_])")
+    known = sorted(_OWN_TOOL_NAMES, key=lambda name: (-len(name), name))
+    return re.compile(rf"{START}(?:mcp_[\w-]+?_)?(?:{'|'.join(known)})(?![A-Za-z0-9_])")
 
 
 def _cut(text, rules):

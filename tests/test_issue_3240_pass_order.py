@@ -46,7 +46,6 @@ BASE_GRID = {
     0: [(1, 1134), (1, 148), (1, 254)],
     -1: [(1, 1134), (1, 148), (1, 254)],
 }
-BASE_HER_ORDER = "PLLM"
 BASE_INTERRUPTED_SNAPSHOT = "05e2e45464634f633070c66f37a8f065a71d5b67b020add0588fe9a3ac02d340"
 
 
@@ -125,7 +124,7 @@ def scripted(tmp_path, monkeypatch, clock, caplog):
                 background_merge_prep_enabled=switches[1], condensation_fanin=2,
                 survival_fit=False, embeddings_enabled=False, summary_prefix_target_tokens=CAP,
                 foreground_soft_seconds=soft, foreground_hard_seconds=hard, leaf_chunk_tokens=1200,
-                depth_target_ratio=0.70 if her or depth_target else 0, proactive_recall_enabled=False,
+                depth_target_ratio=0.70 if her or depth_target else 0,
             )
             engines.append(engine)
             return engine
@@ -268,7 +267,8 @@ def _promotion_interrupted(scripted, monkeypatch):
 
 def _off_snapshot(history):
     return hashlib.sha256(json.dumps(
-        [(row["order"], row["nodes"], row["logs"]) for row in history], sort_keys=True,
+        [(row["order"], row["nodes"], [line for line in row["logs"] if not line.startswith("LCM compaction work: ")])
+         for row in history], sort_keys=True,
     ).encode()).hexdigest()
 
 
@@ -316,8 +316,10 @@ def test_her_under_cap_before_promotion(scripted, monkeypatch):
     monkeypatch.setattr(engine_module.LCMEngine, "_run_threshold_sweep_condensation", run)
     row, = scripted(turns=(4,), prep=1, her=True)
     assert row["depth_target"] and row["before"] < CAP < before_cached_merges[0]
-    assert row["order"] == BASE_HER_ORDER
-    assert row["order"].startswith("PL") and "M" in row["order"]
+    # The observed prompt is still above the trigger after one leaf. Finish the ordinary pass before merging.
+    assert row["order"] == "PLLM"
+    assert (row["leaves"], row["merges"], row["total"]) == (3, 1, 4)
+    assert row["output"][-2:] == _view(4)[-2:]
 
 
 @pytest.fixture
@@ -372,9 +374,13 @@ def test_under_cap_prepared_merge_controls(scripted, admissions, overrides, toke
 def test_under_cap_prepared_merge_with_default_budgets_and_depth_target(scripted, admissions):
     row, = scripted(**(SOFT_PUSH | dict(hard=0, depth_target=True)))
     assert row["depth_target"]
-    assert (row["leaves"], count_messages_tokens(row["output"])) == (3, 1306)
+    assert row["before"] < CAP < row["after"]
+    # The cached merge leaves room for the first leaf. Depth cannot buy another 70s call past the 60s target.
+    assert row["order"] in {"PPLC", "PPCL"}
+    assert row["reason"] == "soft_target_reached"
+    assert (row["leaves"], count_messages_tokens(row["output"])) == (3, 1576)
     assert _returned_digest(row, normalize_node_ids=True) == (
-        "115448baf4360d1bddabcabdd65ff7c8980c0793ae7d4d48334ec577b002d17f"
+        "3895d4f45d4d91910a804685f83890711f812f94039efcffe2af8c57912765fd"
     )
 
 

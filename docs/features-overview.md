@@ -117,8 +117,7 @@ marker, and a session without summaries gives full-text hits with a `note`; filt
 rather than approximate results; source-lineage checks fail closed.
 A stale or missing cloud embedding identity also degrades to full-text, with an
 `embedding_identity_stale:` reason and a doctor warning. Invalid embedding-privacy
-policies remain deterministic configuration faults, so `lcm_recall` raises instead of degrading, and
-proactive recall counts it in `privacy_policy_errors` rather than injecting nothing quietly (#370).
+policies remain deterministic configuration faults, so `lcm_recall` raises instead of degrading (#370).
 
 Known cloud providers receive unfiltered input by default under the
 `privacy:off` revision. Set `LCM_EMBEDDING_PRIVACY_ENABLED=true` to opt in to

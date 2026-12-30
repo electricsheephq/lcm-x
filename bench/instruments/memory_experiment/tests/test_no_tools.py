@@ -91,6 +91,13 @@ def test_no_tool_name_and_no_hint_of_the_product_is_left(shown):
     assert shown.quote in shown.s.user
 
 
+@pytest.mark.parametrize("name", ["lcm_memory", "lcm_query_state", "lcm_retrieve"])
+def test_an_old_chat_can_hold_calls_of_removed_tools(name):
+    for form in (name, f"mcp_memory_{name}", f"mcp__lcm-x__{name}"):
+        assert bare.names().fullmatch(form)
+        assert bare.tool_name(form) == "tool"
+
+
 def test_the_rest_of_the_prompt_is_As_word_for_word(shown):
     """S only cuts: every word of its summaries and newest messages stands in A's in the same order, and what is cut
     is a hint, never a date, a topic or a word of a message."""

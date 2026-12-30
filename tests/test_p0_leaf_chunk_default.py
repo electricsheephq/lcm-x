@@ -12,7 +12,7 @@ from hermes_lcm.tokens import count_messages_tokens
 
 def test_p0_leaf_chunk_and_summary_defaults():
     config = LCMConfig()
-    assert config.leaf_chunk_tokens == 24_000
+    assert config.leaf_chunk_tokens == 40_000
     assert config.leaf_target_max_tokens == 2_000
     engine = SimpleNamespace(_config=config)
     assert [LCMEngine._leaf_target_tokens(engine, n) for n in (8_000, 20_000, 100_000)] == [2_000] * 3
@@ -30,7 +30,8 @@ def threshold_sweep(tmp_path, monkeypatch, request):
         for i in range(48)
     ] + [{"role": "user" if i % 2 == 0 else "assistant", "content": f"tail {i}"} for i in range(24)]
 
-    def fake_leaf(chunk, focus_topic=None, deadline=None):
+    def fake_leaf(chunk, focus_topic=None, deadline=None, *, ordinary_budget=None):
+        assert ordinary_budget == 24_000
         return chunk, count_messages_tokens(chunk), "Earlier facts.\nExpand for details about: facts", 1, 0
 
     monkeypatch.setattr(engine, "_summarize_leaf_chunk_with_rescue", fake_leaf)
@@ -63,7 +64,7 @@ def test_p0_sweep_prefix_target_capped_by_threshold(threshold_sweep):
     messages = [{**message, "content": message["content"] * longer} for message in messages]
     engine.compress(messages, current_tokens=max(engine.threshold_tokens, count_messages_tokens(messages)))
     telemetry = engine.get_status()["threshold_full_sweep"]
-    assert engine._config.leaf_chunk_tokens == 24_000
+    assert engine._config.leaf_chunk_tokens == 40_000
     assert telemetry["summary_prefix_target_tokens"] == min(24_000, int(0.25 * engine.threshold_tokens))
 
 
@@ -94,8 +95,8 @@ def test_p0_small_window_sweep_condenses_to_a_quarter_of_threshold(threshold_swe
 
 def test_p0_default_leaf_rescue_shrinks_below_the_chunk_for_a_small_context_summariser(tmp_path, monkeypatch, caplog):
     """A route that accepts at most half of the first transcript (a small-context summariser) still gets a summary
-    within the three rescue attempts at the 24,000-token default: the last attempt shrinks to 8,000 tokens
-    (24k -> 18k -> 8k; 24k -> 18k -> 13.5k never fits)."""
+    within the three rescue attempts at the 40,000-token default: the last attempt shrinks to 8,000 tokens
+    (40k -> 30k -> 8k; 40k -> 30k -> 22.5k never fits)."""
     import logging
     import re
     import sys
@@ -131,8 +132,8 @@ def test_p0_default_leaf_rescue_shrinks_below_the_chunk_for_a_small_context_summ
         engine.ingest(view)
         with caplog.at_level(logging.INFO, logger="hermes_lcm"):
             engine.compress(view, current_tokens=engine.threshold_tokens + 1)
-        assert engine._config.leaf_chunk_tokens == 24_000
-        assert min(calls) <= calls[0] * 0.5, calls  # the third attempt fits (24k -> 18k -> 8k sources)
+        assert engine._config.leaf_chunk_tokens == 40_000
+        assert min(calls) <= calls[0] * 0.5, calls  # the third attempt fits (40k -> 30k -> 8k sources)
         nodes = [n for n in engine._dag.get_session_nodes("S", limit=1000) if n.depth == 0]
         assert nodes and "deterministic truncation" not in nodes[0].summary, calls
         assert nodes[0].summary.startswith("Older turns"), calls

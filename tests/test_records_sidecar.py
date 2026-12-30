@@ -600,6 +600,16 @@ def test_purge_during_large_canonical_backup_releases_records_and_keeps_cut(
                 ('x' * (512 * 1024), float(i + 10)))
     original = sm.records_read_cut
     outcome = {}
+    clean_words, cleaning = sm._finish_deleted_words, []
+
+    def timed_cleaning(path):
+        start = monotonic()
+        try:
+            clean_words(path)
+        finally:
+            cleaning.append(monotonic() - start)
+
+    monkeypatch.setattr(sm, '_finish_deleted_words', timed_cleaning)
 
     def purge():
         start = monotonic()
@@ -641,8 +651,10 @@ def test_purge_during_large_canonical_backup_releases_records_and_keeps_cut(
         assert dest.execute("SELECT count(*) FROM messages WHERE session_id='S'").fetchone()[0] == 1
     assert outcome and store.get_session_messages('S') == []
     assert counts(writer) == (0, 0)
+    assert cleaning, 'the deleted words are cleaned while the backup runs'
     if latency_check:
-        assert outcome['elapsed'] < sm.RECORDS_PURGE_BUSY_MS / 1000
+        # Cleaning the deleted words out of the indexes is work after the commit, not a wait for the backup.
+        assert outcome['elapsed'] - sum(cleaning) < sm.RECORDS_PURGE_BUSY_MS / 1000
     monkeypatch.setattr(sm, 'records_read_cut', original)
     assert read(target)[0][0]['payload'] == 'record', 'the copy retains the records from its cut'
 
@@ -1145,17 +1157,3 @@ def test_backup_folder_fcntl_unavailable_warns_once(pair, tmp_path, monkeypatch,
     warnings = [record for record in caplog.records if record.name == maintenance.__name__]
     assert len(warnings) == 1 and warnings[0].levelno == logging.WARNING
     assert 'continuing unlocked' in warnings[0].message
-
-
-def test_plugin_standalone_sidecar_prefix_matches_the_module():
-    """The plugin's standalone fallback (no package context) names the same companion-session prefix."""
-    import importlib.util
-    from pathlib import Path
-
-    from hermes_lcm import sidecar_ingest
-
-    spec = importlib.util.spec_from_file_location(
-        "hermes_lcm_standalone_probe", Path(sidecar_ingest.__file__).with_name("__init__.py"))
-    plugin = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(plugin)
-    assert plugin._SIDECAR_SESSION_PREFIX == sidecar_ingest.SIDECAR_SESSION_PREFIX

@@ -5,6 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 
+NO_PROFILE_DATABASE = "This profile has no LCM-X database yet."
+OPEN_PROFILE = "Open this profile in Hermes once, then try again while it is running."
+
 
 # Unknown paths default to WRITE. Plain doctor changes nothing: SQLite's FTS
 # integrity-check INSERT is taken back in its savepoint. So it also answers in a
@@ -22,7 +25,7 @@ WRITE_LCM_SUBCOMMANDS = frozenset({
     "doctor repair level3 apply", "doctor repair stuck-window",
     "doctor repair stuck-window apply", "doctor repair schema-stamp",
     "doctor repair schema-stamp apply", "doctor source apply", "backup",
-    "rotate apply", "rollups rebuild", "assertions rebuild", "preset apply",
+    "rotate apply", "rollups rebuild", "preset apply",
     "embed warmup", "embed backfill",
 })
 
@@ -41,6 +44,7 @@ class CommandInvocation:
     bound_session_id: str | None = None
     bound_conversation_id: str = ""
     resident_engine_present: bool | None = None
+    cold_profile_available: bool = False
 
 
 class Decision(Enum):
@@ -76,22 +80,15 @@ def authorize(invocation: CommandInvocation) -> Decision:
     """
     profiles_known = bool(invocation.session_profile and invocation.engine_profile)
     path = _normalized_command_path(invocation.command)
-    cold_profile_read = (
-        profiles_known
-        and invocation.session_profile != invocation.engine_profile
-        and not invocation.session_engine_resolved
-        and path in READ_LCM_SUBCOMMANDS
-        # Plain doctor and doctor retention stay gated cold: doctor's FTS
-        # check is an INSERT (savepoint rollback aside), and retention
-        # reports from a session scope a cold clone does not have, which
-        # would read as a false empty result. Same-profile behavior is
-        # unchanged.
-        and path not in ("doctor", "doctor retention")
-    )
     if profiles_known and invocation.session_profile != invocation.engine_profile:
-        return Decision.ALLOW_COLD_PROFILE_READ if cold_profile_read else Decision.PROFILE_MISMATCH
+        # This permits a separate, verified read, never dispatch on the mismatched engine.
+        if (invocation.cold_profile_available and invocation.session_context_present
+                and not invocation.session_engine_resolved
+                and (invocation.context_session_id or invocation.context_conversation_id)
+                and path in READ_LCM_SUBCOMMANDS and path in ("status", "doctor")):
+            return Decision.ALLOW_COLD_PROFILE_READ
+        return Decision.PROFILE_MISMATCH
     if invocation.session_context_present:
-        path = _normalized_command_path(invocation.command)
         if invocation.bound_session_id is None:
             return Decision.READ_BINDINGS
         bound_to_invoker = bool(

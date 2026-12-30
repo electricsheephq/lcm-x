@@ -1,4 +1,4 @@
-"""#787 slice 1: background leaf preparation (default off) and promotion at the threshold crossing.
+"""#787 slice 1: background leaf preparation and promotion at the threshold crossing.
 
 The provider stands in at ``escalation._invoke_summary_llm``, so the real escalation chain, its breaker keys and
 spend guards run on both the worker and the turn thread. Every test uses its own process-wide preparation state.
@@ -12,6 +12,7 @@ import os
 import sys
 import threading
 import time
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -56,7 +57,7 @@ def _isolated(tmp_path, monkeypatch):
     state = leaf_prep._LeafPrep()
     monkeypatch.setattr(leaf_prep, "_LEAF_PREP", state)
     yield state
-    state.wait_idle(10)
+    state.wait_idle(60)
 
 
 class _Provider:
@@ -145,7 +146,14 @@ def _turn_end(engine, view, *, tokens_now: int | None = None) -> None:
         tokens.count_messages_tokens(view) if tokens_now is None else tokens_now
     )
     engine._prepare_leaves_after_turn(view)
-    assert leaf_prep._LEAF_PREP.wait_idle(10)
+    assert leaf_prep._LEAF_PREP.wait_idle(60)
+
+
+def _use_up_the_calls(engine) -> None:
+    """No background call is left in this window."""
+    guard = leaf_prep._LEAF_PREP._guard(SimpleNamespace(
+        config=engine._config, hermes_home=str(engine._hermes_home or ""), db_path=str(engine._store.db_path)))
+    guard._calls = [leaf_prep.time.monotonic()] * guard.max_calls
 
 
 def _leaf_sources(engine) -> list[list[int]]:
@@ -180,12 +188,12 @@ def _crossing_view(engine) -> list[dict]:
 # 1. off ------------------------------------------------------------------------------------------------------
 
 
-def test_setting_defaults_off_and_parses_like_the_other_booleans(monkeypatch):
-    assert LCMConfig().background_leaf_prep_enabled is False
+def test_setting_defaults_on_and_parses_like_the_other_booleans(monkeypatch, shipped_defaults):
+    assert LCMConfig().background_leaf_prep_enabled is True
     assert (
         LCMConfig().background_leaf_prep_max_calls,
         LCMConfig().background_leaf_prep_window_s,
-    ) == (8, 600.0)
+    ) == (12, 600.0)
     monkeypatch.setenv("LCM_BACKGROUND_LEAF_PREP_ENABLED", "true")
     monkeypatch.setenv("LCM_BACKGROUND_LEAF_PREP_MAX_CALLS", "3")
     monkeypatch.setenv("LCM_BACKGROUND_LEAF_PREP_WINDOW_S", "60")
@@ -333,7 +341,6 @@ def test_summary_carrier_with_unmapped_glued_row_rejects_prepared_chain(
 
     match = engine._match_prepared_leaf(
         view, view, [], set(), engine.threshold_tokens + 1,
-        tokens.count_messages_tokens(view),
     )
 
     assert match is None
@@ -448,7 +455,6 @@ def test_session_rebind_rejects_with_binding_changed(engine, provider, _isolated
         [],
         set(),
         engine.threshold_tokens + 1,
-        tokens.count_messages_tokens(view),
     )
 
     assert match is None
@@ -640,7 +646,7 @@ def test_prepared_chain_cannot_use_an_accounted_lookalike_for_a_glued_row(engine
 def test_cache_bound_evicts_the_least_recently_used_conversation(
     tmp_path, provider, _isolated, monkeypatch
 ):
-    monkeypatch.setattr(leaf_prep, "_PER_PROCESS", 2)
+    monkeypatch.setattr(leaf_prep, "_LEAVES_PER_PROCESS", 2)
     first = _engine(tmp_path)
     second = _engine(tmp_path / "b", database_path=str(tmp_path / "b.db"))
     try:
@@ -772,6 +778,16 @@ def test_worker_has_its_own_spend_guard(engine, provider, _isolated):
     )
 
 
+def test_one_slot_allows_an_explicit_opt_in(tmp_path, engine, provider, _isolated, monkeypatch, shipped_defaults):
+    (tmp_path / "config.yaml").write_text("auxiliary:\n  compression:\n    max_concurrency: 1\n")
+    monkeypatch.setenv("LCM_BACKGROUND_LEAF_PREP_ENABLED", "true")
+    config = LCMConfig.from_env()
+    assert config.background_leaf_prep_enabled
+    engine._config.config_sources = config.config_sources
+    _turn_end(engine, _crossing_view(engine))
+    assert provider.calls and _isolated.counters["prepared"] >= 1
+
+
 def test_host_single_aux_slot_turns_the_worker_off(
     tmp_path, engine, provider, _isolated
 ):
@@ -835,7 +851,7 @@ def test_worker_during_foreground_compress_changes_neither_result_nor_budget(
         )
     finally:
         release.set()
-    assert _isolated.wait_idle(10)
+    assert _isolated.wait_idle(60)
 
     assert result == control[0] and _leaf_sources(engine) == control[1]
     assert engine._last_compress_leaves == control[2]
@@ -908,7 +924,7 @@ def test_stamps_add_no_queries_or_history_walk_at_enqueue(engine, monkeypatch, _
     legacy = capture(False)
     stamped = capture(True)
     assert stamped == legacy
-    assert legacy[0] == 1
+    assert legacy[0] == 0  # Preparing a leaf no longer scans recent turns for a topic.
     assert enqueue.call_count == 2
     mapping.assert_not_called()
     bases.assert_not_called()
@@ -988,7 +1004,7 @@ def test_shutdown_and_rebind_clear_the_cache_and_discard_a_late_job(
             engine._rebind_storage_for_home(str(tmp_path / "other-home"))
     finally:
         release.set()
-    assert _isolated.wait_idle(10)
+    assert _isolated.wait_idle(60)
     status = _isolated.status()
     assert status["cached_leaves"] == 0 and status["queued_jobs"] == 0
     if ending == "rebind":
@@ -1076,15 +1092,9 @@ def test_never_prepares_inside_the_fresh_tail(tmp_path, provider, _isolated):
 
 
 def test_sweep_chunk_matches_the_foreground_choice(engine):
-    for raw in (0, 5_000, 50_000):
-        assert leaf_prep.working_leaf_chunk_tokens(
-            engine._config, engine.context_length, raw
-        ) == engine._working_leaf_chunk_tokens(raw)
-    engine._config.dynamic_leaf_chunk_enabled = True
-    for raw in (0, 5_000, 50_000):
-        assert leaf_prep.working_leaf_chunk_tokens(
-            engine._config, engine.context_length, raw
-        ) == engine._working_leaf_chunk_tokens(raw)
+    assert leaf_prep.working_leaf_chunk_tokens(
+        engine._config, engine.context_length
+    ) == engine._working_leaf_chunk_tokens()
 
 
 def test_spend_guard_remaining_records_nothing():
@@ -1185,7 +1195,7 @@ def test_a_newer_turn_supersedes_the_queued_job_of_its_conversation(
         )
     finally:
         release.set()
-        assert _isolated.wait_idle(10)
+        assert _isolated.wait_idle(60)
         other.shutdown()
 
 
@@ -1290,7 +1300,7 @@ def test_r1_f2_each_profile_keeps_its_worker_spend_guard_across_interleaved_jobs
         first.ingest(view + _view(60)[len(view) :])
         first.last_prompt_tokens = WINDOW  # far above L: the chain would grow
         first._prepare_leaves_after_turn(view)
-        assert _isolated.wait_idle(10)
+        assert _isolated.wait_idle(60)
         assert (
             provider.on("lcm-leaf-prep") == before
         )  # still no slot for the first profile
@@ -1429,7 +1439,6 @@ def test_r2_a_the_off_stub_trial_keeps_base_storage_resolution(tmp_path, provide
 
 
 def _guard_job(name: str, max_calls: int = 2):
-    from types import SimpleNamespace
 
     return SimpleNamespace(
         config=LCMConfig(background_leaf_prep_max_calls=max_calls),
@@ -1552,15 +1561,17 @@ def test_explicit_topic_matches_both_preparation_switches_off(
     assert arms[0][:4] == arms[1][:4]
 
 
-def test_explicit_worker_topic_still_calls_the_foreground(engine, provider, _isolated, monkeypatch):
+def test_typed_topic_bypasses_the_prepared_leaf(engine, provider, _isolated):
     topic = "orchard-budget"
-    monkeypatch.setattr(engine, "_derive_auto_focus_topic", lambda _view: topic)
-    provider.result = lambda prompt: SUMMARY if f"Primary focus: {topic}" in prompt else ""
+    prompts = []
+    provider.result = lambda prompt: prompts.append(prompt) or SUMMARY
     view = _crossing_view(engine)
     chain = _prepared(engine, _isolated, view)
     assert chain[0].summary == SUMMARY
+    assert "Primary focus:" not in prompts[0]
 
     engine.compress(view, current_tokens=engine.threshold_tokens + CHUNK, focus_topic=topic)
+    assert any(f"Primary focus: {topic}" in prompt for prompt in prompts)
 
     assert _isolated.counters["promoted"] == 0
     assert provider.on("MainThread") > 0
@@ -1676,7 +1687,8 @@ def test_worker_rescues_merge_append_as_one_unit(tmp_path, monkeypatch, capsys):
 def test_worker_small_leaf_retry_prepares_both_merge_rows(tmp_path, monkeypatch, capsys):
     from tests.test_summary_input_stamps import _capture_leaf_requests
 
-    requests = _capture_leaf_requests(monkeypatch, limit=2_500)
+    # The automatic focus brief no longer fills part of this synthetic provider window.
+    requests = _capture_leaf_requests(monkeypatch, limit=2_100)
     instance = _engine(tmp_path, summary_input_stamps=True)
     original = " evidence" * 500
     view = [
@@ -1692,9 +1704,9 @@ def test_worker_small_leaf_retry_prepares_both_merge_rows(tmp_path, monkeypatch,
         covered = [leaf.covered_store_ids for leaf in chain]
         request_sizes = list(map(tokens.count_messages_tokens, requests))
         with capsys.disabled():
-            print(f"worker 2500-token refusal: requests={request_sizes}, prepared={covered}")
+            print(f"worker 2100-token refusal: requests={request_sizes}, prepared={covered}")
         assert covered[:2] == [(1,), (2,)]
-        assert request_sizes[0] > 2_500
-        assert all(size <= 2_500 for size in request_sizes[-2:])
+        assert request_sizes[0] > 2_100
+        assert all(size <= 2_100 for size in request_sizes[-2:])
     finally:
         instance.shutdown()

@@ -178,7 +178,6 @@ def test_b5_automatic_drain_without_clearing_holds(tmp_path, summaries, lines, s
         view = [*live, retained]
         engine._ingest_cursor = len(view)
     try:
-        engine._config.dynamic_leaf_chunk_enabled = False
         engine._config.context_threshold = 0.003
         engine.update_model(engine.model, 200_000)
         trace = []
@@ -343,7 +342,6 @@ def test_t4_bounded_drain(tmp_path, summaries, lines, backlog):
             engine._ingest_cursor = len(view)
         # Choose a threshold that the protected tail alone can fit, and disable
         # dynamic sizing so the bound uses the actual configured leaf budget.
-        engine._config.dynamic_leaf_chunk_enabled = False
         engine._config.context_threshold = 0.003
         engine.update_model(engine.model, 200_000)
         assert engine.threshold_tokens == 600
@@ -920,8 +918,7 @@ def test_t11_prepared_escape_promotes(tmp_path, summaries, lines, monkeypatch):
             1, "stub", count_messages_tokens([retained, a, b]), 20)
         monkeypatch.setattr(leaf_prep, "ready_chain", lambda *_args: [prepared])
         engine._store_complete_escaped = [(999, "user", "shown")]
-        matched = engine._match_prepared_leaf([a, b, carrier], view, [], set(), 200_000,
-                                               count_messages_tokens([a, b, carrier]))
+        matched = engine._match_prepared_leaf([a, b, carrier], view, [], set(), 200_000)
         assert matched and matched[0] is prepared
         assert engine._store_complete_escaped == [(999, "user", "shown")]
         state = _CompressionState(working_messages=view, budget=engine._new_foreground_budget())

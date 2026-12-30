@@ -21,11 +21,10 @@ import sys
 import tempfile
 import time
 from types import ModuleType
-# This is an all-tools subject (16), not the stock default exposure (13).
-# _engine() opts into all dormant tools so their live scenarios remain covered.
+# Exercise all 13 tools in both postures.
 SCENARIOS = {
-    "lcm_grep", "lcm_recall", "lcm_query_state", "lcm_compute", "lcm_compile_evidence", "lcm_evidence_pack", "lcm_retrieve", "lcm_recent",
-    "lcm_load_session", "lcm_describe", "lcm_expand", "lcm_expand_query", "lcm_status", "lcm_inspect", "lcm_doctor", "lcm_memory",
+    "lcm_grep", "lcm_recall", "lcm_compute", "lcm_compile_evidence", "lcm_evidence_pack", "lcm_recent",
+    "lcm_load_session", "lcm_describe", "lcm_expand", "lcm_expand_query", "lcm_status", "lcm_inspect", "lcm_doctor",
     "lcm_doctor (prepared)",  # Additional local scenario, not a registry tool.
 }
 # PEM armor markers are built by string concatenation so the Hermes plugin install
@@ -151,7 +150,7 @@ def _load_inner(worktree, hermes_repo, release, snapshot, inserted_path):
             del sys.modules[name]
     package = importlib.util.module_from_spec(importlib.util.spec_from_file_location("hermes_lcm", worktree / "__init__.py", submodule_search_locations=[str(worktree)]))
     sys.modules["hermes_lcm"] = package
-    names = ("assertion_store", "command", "config", "dag", "embedding_provider", "engine", "ingest_protection", "tools")
+    names = ("command", "config", "dag", "embedding_provider", "engine", "ingest_protection", "tools")
     modules = {name: importlib.import_module(f"hermes_lcm.{name}") for name in names}
     if (worktree / "maintenance_scheduler.py").is_file():
         # Trees from the scheduler move on keep the process-wide schedulers there.
@@ -181,8 +180,7 @@ def _engine(
         database_path=str(state / "lcm.db"), embeddings_enabled=True,
         embedding_provider=provider, embedding_model=model,
         sensitive_patterns_enabled=patterns,
-        embedding_privacy_enabled=embedding_privacy, assertions_enabled=True,
-        adaptive_retrieval_enabled=True, entities_enabled=True, proactive_recall_enabled=True,
+        embedding_privacy_enabled=embedding_privacy,
     )
     if manual_cloud:
         config.embedding_auto_catchup_enabled = False
@@ -224,15 +222,6 @@ def _seed(mod, engine):
     context["finance"] = rows[0]
     atlas = engine._store.search("Atlas", session_id="gauntlet-a")[0]
     context["atlas"] = atlas
-    context["entity_name"] = "Atlas"
-    snapshot = engine._assertions.snapshot_source(int(atlas["store_id"]))
-    quote = "Atlas decision is approved"
-    start = snapshot.content.index(quote)
-    candidate = mod["assertion_store"].AssertionCandidate(
-        start, start + len(quote), "project:atlas", "release.decision",
-        "approved", "approved", "status",
-    )
-    engine._assertions.publish_source(snapshot, [candidate])
     return context
 def _payload(engine, tool, args):
     value = json.loads(engine.handle_tool_call(tool, args))
@@ -262,12 +251,6 @@ def _scenario(engine, tool, ctx, *, patterns, posture):
         assert "Constellation anchor" in json.dumps(_payload(engine, tool, {"query": "Constellation anchor"})["results"])
     elif tool == "lcm_recall":
         assert "Constellation anchor" in json.dumps(_payload(engine, tool, {"query": "Constellation anchor"})["hits"]).replace(">>>", "").replace("<<<", "")
-    elif tool == "lcm_memory":
-        value = _payload(engine, tool, {"action": "lookup", "name": ctx["entity_name"]})
-        assert value["mention_count"] == 1 and value["facts"][0]["source_store_id"] == atlas["store_id"]
-        assert _payload(engine, tool, {"action": "list"})["entities"][0]["subject_key"] == "project:atlas"
-    elif tool == "lcm_query_state":
-        assert "approved" in json.dumps(_payload(engine, tool, {"subject_key": "project:atlas"})["assertions"])
     elif tool == "lcm_compute":
         value = _payload(engine, tool, {"question": "What is the difference between the taxi and train fares?", "operands": operands})
         assert value["status"] == "computed" and value["trace"]["result"] == "$40" and value["trace"]["result_value"] == 40 and value["answer"].startswith("$40 ")
@@ -279,10 +262,6 @@ def _scenario(engine, tool, ctx, *, patterns, posture):
         proposal = {"version": "evidence-selector-v1", "selections": [{"claim_id": "atlas", "facet": "decision", **ref}], "missing_facets": []}
         value = _payload(engine, tool, {"question": "What was the Atlas decision?", "baseline_refs": [ref], "proposal": proposal})
         assert "Atlas decision is approved" in json.dumps(value["evidence"])
-    elif tool == "lcm_retrieve":
-        started = _payload(engine, tool, {"action": "start", "question": "What did Atlas decide?", "identity": {"intent_type": "release decision", "operation": "evidence_only"}, "requirements": [{"slot_id": "decision", "description": "Atlas decision"}]})
-        found = _payload(engine, tool, {"action": "search", "retrieval_id": started["retrieval_id"], "missing_slot": "decision", "tool": "lcm_expand", "tool_args": {"store_id": atlas["store_id"]}})
-        assert "Atlas decision is approved" in json.dumps(found["evidence"])
     elif tool == "lcm_recent":
         assert "gauntlet" in json.dumps(_payload(engine, tool, {"period": "today"})["sections"]).lower()
     elif tool == "lcm_load_session":
@@ -302,7 +281,6 @@ def _scenario(engine, tool, ctx, *, patterns, posture):
             status["store"]["messages"] == 10
             and status["lifecycle_fragmentation"]["messages_total"] == 30
             and status["ingest_protection"]["enabled"] is patterns
-            and status["proactive_recall"]["privacy_policy_errors"] == 0
         )
     elif tool == "lcm_inspect":
         inspected = _payload(engine, tool, {})
@@ -653,15 +631,11 @@ def _misconfiguration(mod, state: Path):
         _seed(mod, engine)
         error = mod["ingest_protection"].EmbeddingPrivacyPolicyError
         try:
-            engine.handle_tool_call("lcm_recall", {"query": "Constellation anchor"})
+            _payload(engine, "lcm_recall", {"query": "Constellation anchor"})
         except error:
             pass
         else:
             raise AssertionError("lcm_recall did not raise EmbeddingPrivacyPolicyError")
-        before = engine._proactive_recall_privacy_error_count
-        assert engine._build_proactive_recall_message([{"role": "user", "content": "Constellation anchor"}], "system", set()) is None
-        status = _payload(engine, "lcm_status", {})
-        assert status["proactive_recall"]["privacy_policy_errors"] == before + 1
     finally:
         engine.shutdown()
 def _key_gate(mod, provider: str):
@@ -896,7 +870,7 @@ def _cloud_rows(mod, state_root, registered, missing, *, expect_365_fixed):
             if default_control_error is not None:
                 raise AssertionError(f"shipped default recall failed: {_safe_detail(default_control_error)}")
             _misconfiguration(mod, Path(tempfile.mkdtemp(prefix="cloud-misconfiguration-", dir=state_root)))
-            batteries.append(("misconfiguration", "PASS", "default recall success plus raise, counter, status, assembly checks passed"))
+            batteries.append(("misconfiguration", "PASS", "lcm_recall raised EmbeddingPrivacyPolicyError"))
         except Exception as exc:
             batteries.append(("misconfiguration", "FAIL", _safe_detail(exc)))
 

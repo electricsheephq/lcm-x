@@ -786,6 +786,7 @@ def test_e_cost(factory):
         salt = target._store.ingest_ledger_salt()
         incoming = classifier.build_view(salt, view, uid_mode=mode)
         timings, pairs, row_pairs, queries = [], [], [], []
+        target._host_uid_lineage_key()  # the first look reads which home the ids belong to; the engine keeps that
         for _ in range(20):
             statements = []
             target._store._conn.set_trace_callback(statements.append)
