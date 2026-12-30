@@ -50,6 +50,9 @@ def test_a_summary_is_found_the_same_way(engine):
 
 
 @pytest.mark.parametrize("query, operands", [
+    ("Tess' key", ["Tess", "key"]), ("Mary-Ann's", ["Mary", "Ann"]), ("O'Brien's", ["O", "Brien"]),
+    # as before
+    ("it's", ["it", "s"]), ("That\u2019s", ["That", "s"]), ("l'ami", ["l", "ami"]), ("user's_id", ["user", "s", "id"]),
     ("don't call", ["don", "t", "call"]), ("the kids' room", ["the", "kids", "room"]), ("'s", ["s"]),
     ('"Kit\'s bag" Raj\'s', ['"Kit\'s bag"', "Raj"]), ("Kit's\"", ["Kit"]), ("Kit's* bag", ["Kit*", "bag"])])
 def test_what_is_searched_for(query, operands):
