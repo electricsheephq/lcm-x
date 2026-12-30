@@ -13,7 +13,7 @@ import os
 import re
 import sqlite3
 import time
-from contextlib import closing
+from contextlib import closing, suppress
 from dataclasses import asdict
 from datetime import date
 from pathlib import Path
@@ -116,11 +116,20 @@ def _tuples(fields: dict) -> dict:
     return {name: convert(value) for name, value in fields.items()}
 
 
-def clear(db_path) -> None:
+def clear(db_path, surviving=None) -> None:
     """Drop the files of all chats of this database, and nothing else that lies there."""
     if folder(db_path).is_dir():
         for file in folder(db_path).iterdir():
             if _OUR_NAMES.fullmatch(file.name):
+                if surviving is not None and file.suffix == ".json":
+                    with suppress(ValueError, KeyError, TypeError):
+                        data = json.loads(file.read_text(encoding="utf-8", errors="surrogatepass"))
+                        if all(surviving.execute(f"SELECT 1 FROM {table} WHERE {column}=?", (i,)).fetchone()
+                               for group, field, table, column in (
+                                   ("leaves", "covered_store_ids", "messages", "store_id"),
+                                   ("merges", "source_ids", "summary_nodes", "node_id"))
+                               for piece in data[group] for i in piece[field]):
+                            continue
                 file.unlink(missing_ok=True)
 
 
