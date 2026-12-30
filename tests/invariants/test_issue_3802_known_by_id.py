@@ -3,6 +3,8 @@ with another text: a message sent into a running turn, a picture question, a sto
 such a chat comes back after a compaction that Hermes dropped, the next compaction must go on (I1, I2)."""
 
 import json
+import os
+import re
 import uuid
 from copy import deepcopy
 
@@ -332,7 +334,7 @@ def _late_tool_row(chat, what, answered=True):
 LATE = "[m908] The export is done: 14 rows."
 
 
-def _nothing_lost(chat):
+def _out_of_view(chat):
     """Every stored row is under a leaf or in the list, in a form that the repair of tool pairs keeps. A question can stand in
     the row of the summaries."""
     kept = repair_tool_pairs(chat.rows, stub=lambda call: {"role": "tool", "tool_call_id": call, "content": "none"}).rows
@@ -340,20 +342,16 @@ def _nothing_lost(chat):
     asked = "\n".join(str(row["content"]) for row in kept if row["role"] == "user")
     under = {store_id for node in chat.leaves for store_id in node.source_ids}
     gone = {row["timestamp"] for row in chat.taken_back}
-    assert [(row["store_id"], row["role"], str(row["content"])[:40]) for row in chat.stored if row["store_id"] not in under
-            and row["observed_at"] not in gone and (row["role"], str(row["content"]), row.get("tool_call_id") or None) not in listed
-            and not (row["role"] == "user" and str(row["content"]).strip() in asked)] == []
+    return [row["store_id"] for row in chat.stored if row["store_id"] not in under and row["observed_at"] not in gone
+            and (row["role"], str(row["content"]), row.get("tool_call_id") or None) not in listed
+            and not (row["role"] == "user" and str(row["content"]).strip() in asked)]
 
 
-@pytest.mark.parametrize("mode, route", [("shadow", "works"), ("shadow", "refused"), ("on", "refused")])
-@pytest.mark.parametrize("what, restart", [
-    ("result", True), ("call", True), ("one of two results", True), ("a result that came later", True),
-    ("a result that came later", False), ("a call that came later", True), ("a call that came later", False)])
-def test_a_tool_row_that_was_stored_late_keeps_its_partner(chat, what, restart, mode, route, monkeypatch):
-    """#1162: the call or its result says something else after the compaction, and that is stored behind the rows the summaries
-    cover. Every row is in the list, in a form that the repair of tool pairs keeps, or under a leaf."""
-    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
-    chat = chat(2)
+def _nothing_lost(chat):
+    assert _out_of_view(chat) == []
+
+
+def _store_late_tool_row(chat, what, restart):
     shown, chat.taken_back = _late_tool_row(chat, what), []
     chat.turn()
     chat.dropped_compaction("stop")
@@ -365,6 +363,22 @@ def test_a_tool_row_that_was_stored_late_keeps_its_partner(chat, what, restart, 
     chat.say("assistant")
     chat.say("user")
     assert [row["store_id"] > frontier for row in chat.stored if row["content"] == LATE] == [True]
+
+
+LATE_FORMS = [
+    ("result", True), ("call", True), ("one of two results", True), ("a result that came later", True),
+    ("a result that came later", False), ("a call that came later", True), ("a call that came later", False)]
+
+
+@pytest.mark.parametrize("mode, route", [("shadow", "works"), ("shadow", "refused"), ("on", "refused")])
+@pytest.mark.parametrize("what, restart", LATE_FORMS)
+@pytest.mark.usefixtures("local_token_estimate")
+def test_a_tool_row_that_was_stored_late_keeps_its_partner(chat, what, restart, mode, route, monkeypatch):
+    """#1162: the call or its result says something else after the compaction, and that is stored behind the rows the summaries
+    cover. Every row is in the list, in a form that the repair of tool pairs keeps, or under a leaf."""
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+    chat = chat(2)
+    _store_late_tool_row(chat, what, restart)
     if route == "refused":
         monkeypatch.setattr(chat.engine, "_summary_route_available", lambda: False)
     chat.go_on()
@@ -375,6 +389,85 @@ def test_a_tool_row_that_was_stored_late_keeps_its_partner(chat, what, restart, 
             chat.say("user")
         chat.go_on()
     _nothing_lost(chat)
+
+
+class LatePairOutOfView(AssertionError):
+    """Only the temporary gap before the next successful summary is known."""
+
+
+def _late_pair(chat, restart, what):
+    stored = chat.stored
+    late, = [row for row in stored if row["content"] == LATE]
+    if late["role"] == "tool":
+        partners = [row for row in stored
+                    if any(call["id"] == late["tool_call_id"] for call in row["tool_calls"] or [])]
+    else:
+        call, = late["tool_calls"]
+        partners = [row for row in stored if row["tool_call_id"] == call["id"]]
+    # A restart re-stores the unchanged half with the new one, except for the call with two results.
+    copies = int(restart and what != "one of two results")
+    assert len(partners) == 1 + copies
+    assert len(stored) == len(chat.sent) + 1 + copies  # the late row is outside the original transcript
+    for key in ("observed_at", "role", "content", "tool_calls", "tool_call_id"):
+        assert partners[0][key] == partners[-1][key]
+    return late["store_id"], partners[-1]["store_id"]
+
+
+def _check_returned_chat(chat, stored, sent):
+    # The only additions since the late pair was stored are the turns we sent, once each.
+    rows = chat.stored
+    for key in ("store_id", "observed_at", "role", "content", "tool_calls", "tool_call_id"):
+        assert [r[key] for r in rows[:len(stored)]] == [r[key] for r in stored]
+    assert [(r["observed_at"], r["role"], r["content"]) for r in rows[len(stored):]] == [
+        (r["timestamp"], r["role"], r["content"]) for r in chat.sent[sent:]]
+    assert [(r["role"], r["content"].strip()) for r in chat.rows[-2:]] == [
+        (r["role"], r["content"].strip()) for r in chat.sent[-2:]]
+    # Check before repair can insert a stub or discard a lone result.
+    repaired = repair_tool_pairs(chat.rows, stub=lambda call: {})
+    assert not repaired.inserted and not repaired.dropped
+
+
+@pytest.mark.parametrize("what, restart", LATE_FORMS)
+@pytest.mark.xfail(bool(os.environ.get("LCM_REAL_HERMES_SRC")), strict=True, raises=LatePairOutOfView,
+                   reason="#3802: Hermes' emergency cut hides a late tool row and sometimes its partner")
+def test_a_late_tool_pair_stays_in_view_until_the_next_summary(chat, what, restart, monkeypatch):
+    from hermes_lcm.survival_fit import _host_estimate
+
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "on")
+    chat = chat(2)
+    _store_late_tool_row(chat, what, restart)
+    late, partner = _late_pair(chat, restart, what)
+    stored, sent = chat.stored, len(chat.sent)
+    if os.environ.get("LCM_REAL_HERMES_SRC"):
+        assert _host_estimate(chat.rows) is not None
+    with monkeypatch.context() as outage:
+        outage.setattr(chat.engine, "_summary_route_available", lambda: False)
+        before, after, reason = chat.go_on()
+    _check_returned_chat(chat, stored, sent)
+    missing = set(_out_of_view(chat))
+    if not missing:
+        assert sum(row["content"] == LATE for row in chat.rows) == 1
+        return  # The stand-in keeps the pair. On Hermes this would be a strict XPASS.
+    assert late in missing and missing <= {late, partner}, missing
+    assert chat.engine._last_survival_fit["dropped_rows"] > 0 and after < before, reason
+
+    chat.engine.note_turn_complete()
+    chat.engine._sweep_budget_hold_until = 0  # The route is back and the short sweep hold has expired.
+    for _ in range(6):
+        if chat.engine.should_compress(chat.size):
+            break
+        chat.say("assistant")  # go_on left a question. Two consecutive replies would be joined.
+        chat.say("user")
+    leaves = len(chat.leaves)
+    before, after, reason = chat.go_on()
+    assert after < before and len(chat.leaves) > leaves, reason
+    _check_returned_chat(chat, stored, sent)
+    _nothing_lost(chat)
+    # A copy under an older leaf cannot stand in for the partner that disappeared.
+    shown = {int(n) for row in chat.rows for n in re.findall(r"\(d\d+, node (\d+)\)", str(row["content"]))}
+    assert {node.node_id for node in chat.leaves} <= shown
+    assert {late, partner} <= {i for node in chat.leaves for i in node.source_ids}
+    raise LatePairOutOfView(missing)
 
 
 @pytest.mark.parametrize("mode, route", [("shadow", "works"), ("shadow", "refused"), ("on", "refused")])

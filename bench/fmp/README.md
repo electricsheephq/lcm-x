@@ -140,13 +140,14 @@ Both options are recorded in run manifests and checked for judging; the label is
 `n/a` for agentic and full-context delivery. Score keys distinguish these arm axes.
 
 Repeat `--recall-option KEY=VALUE` on `canary`, `answer`, and `judge`, for example
-`--recall-option recall_later_statements=2`, to override a selected checkout's
+`--recall-option recall_scan_max_rows=2000`, to override a selected checkout's
 `recall_` config fields using its environment parsers. Invalid keys and values
 are refused before stores or backends are built. Options affect frozen engine
 opens and MCP schemas/results; store building keeps defaults. Repeat the answer's
 options when judging. Non-empty sorted `recall_options` appear in the manifest
 and `/opt:k=v,...` arm suffix (values JSON-encoded, so a string reads `"time"`); control
-and treatment pair on the same harness. `recall_delivery_unit` is refused: use `--delivery-unit`.
+and treatment pair on the same harness. `recall_delivery_unit` is refused: use `--delivery-unit`,
+whose `session` arm needs a checkout of v0.35.0 or older (v0.36.0 took session delivery out).
 So is `recall_guidance=look`: it only changes the host's system prompt, which FMP doesn't build.
 
 For [#995 step 1](https://github.com/electricsheephq/lcm-x/issues/995):
@@ -337,8 +338,8 @@ The recall-time configuration allowlist is derived from `tools.py`'s
 `_lcm_recall_rerank` (the delivery module uses their passed values):
 `recall_scan_max_rows`, `recall_scan_budget_s`, `recall_scan_rows`,
 `recall_reference_strict`, `recall_query_timeout_s`, `recall_arm_weights`,
-`recall_fts_anchor`, `rerank_window_limit`, `rerank_enabled`, `rerank_model`,
-`rerank_margin`, `embeddings_enabled`. These and the harness-only `recall_depth`
+`recall_fts_anchor`, `rerank_enabled`, `rerank_model`,
+`embeddings_enabled`. These and the harness-only `recall_depth`
 are the only override keys. Ingestion-only `leaf_chunk_tokens`,
 `extraction_enabled`, `assertion_extraction_enabled`, unknown keys, and
 embedding identity/privacy settings are refused with a clear error: a frozen

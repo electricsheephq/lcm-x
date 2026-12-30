@@ -34,9 +34,9 @@ WRITE_COMMANDS = (
     "doctor repair", "doctor repair apply", "doctor repair level3",
     "doctor repair level3 apply", "doctor repair schema-stamp",
     "doctor repair schema-stamp apply", "doctor source apply", "backup",
-    "rotate apply", "rollups rebuild", "assertions rebuild", "preset apply",
+    "rotate apply", "rollups rebuild", "preset apply",
     "embed warmup", "embed backfill", "embed backfill --apply",
-    "assertions rebuild --dry-run", "preset apply example --dry-run",
+    "preset apply example --dry-run",
     "future-command", "status extra", "help extra", "doctor clean extra",
     "rollups extra", "preset suggest extra", "  EMBED  WARMUP  ",
 )
@@ -124,7 +124,7 @@ RENDERERS = (
     "_doctor_repair_level3_apply_text", "_doctor_repair_schema_stamp_text",
     "_doctor_repair_schema_stamp_apply_text", "_doctor_source_apply_text",
     "_backup_text", "_rotate_text", "_rotate_apply_text", "_rollups_text",
-    "_assertions_text", "_preset_text", "_embedding_warmup_text", "_embedding_backfill_text",
+    "_preset_text", "_embedding_warmup_text", "_embedding_backfill_text",
 )
 
 

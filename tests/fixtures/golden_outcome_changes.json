@@ -822,6 +822,10 @@
       "outcome_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
       "reason": "#1246 v0.30.0 removes transcript GC behavior and its writer/lock scenario."
     },
+    "ignored-tail-unanchored-eof": {
+      "outcome_sha": "32baae88ecaa76e7c6596ce444443156c5dd71b4fdb98a8bc3c893e547cbcdeb",
+      "reason": "#4009: Dropping the reply and continuation to the ignored question would empty the chat. They stay as one assistant row, so the ingest cursor follows the returned length from 0 to 1."
+    },
     "leaf-phase-rescue-keeps": {
       "outcome_sha": "d7f10b5f2700d47697d5076b68477e8c1e736a67b35594f9bf49a196981929e2",
       "reason": "#2895: head no longer nests the summary prefix: the re-assembled head carries the summary prefix once, not twice; no other outcome changed. R3a: event-span columns written at publication (#3333)"
@@ -1023,8 +1027,8 @@
       "reason": "R3a: event-span columns written at publication (#3333)"
     },
     "leaf-phase-soft-extraction": {
-      "outcome_sha": "155d7fedff145a38d644b0cac8e106908aaa4ae45a4ae57c1b01c75553d58042",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "reason": "#1246: the Markdown notes before a compaction were removed in v0.36.0, and this scenario ran them"
     },
     "legacy-filtered-backlog": {
       "outcome_sha": "037a8b55e717036ee6ad4cd7eba41c546df02468f2601be929ef8c08212f6e4a",
@@ -1047,8 +1051,8 @@
       "reason": "#3072. The cap still cannot fit the newest user in the committed view. The floor logs a shortfall and returns recovery context."
     },
     "optional-extraction-host-unavailable": {
-      "outcome_sha": "69bbaa297438df668781db47d55da0bbdf3265277f9cce8cf88ba6fdfd755583",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "reason": "#1246: the Markdown notes before a compaction were removed in v0.36.0, and this scenario ran them"
     },
     "persisted-volatile-no-pattern": {
       "outcome_sha": "5a85d6b0b0dd1b15a5d3ec1f27faab7faa13f5c0191e3bed486182571e7a99d8",
@@ -1151,8 +1155,8 @@
       "reason": "R3a: event-span columns written at publication (#3333)"
     },
     "selection-prepared-hidden": {
-      "outcome_sha": "4c0d2ee364931b396b596c95eb0bd1104cc2bf8f8561b3da17c4e9a40a83d9cc",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "906608cd66e52bcfa940b772dd48a4793e59dce4d243dfcdbc703837466b0fe2",
+      "reason": "R3a: event-span columns written at publication (#3333); then #3405: background preparation teaches the compaction the model's pace, so its one call takes eight hidden messages instead of two."
     },
     "selection-prepared-input-price-change": {
       "outcome_sha": "14f8b367d9f7a50f4a8cd54f4aa7b91b131571b7b8f85d3ca0e00e8f41c9ab13",
@@ -1269,6 +1273,14 @@
     "compress-scaffold": {
       "outcome_sha": "a12c6356a5ccc7cf5cb6d27bd66f1ab4207bea1b182e7ceebcef509fc4db5ed7",
       "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "leading-reply-kept": {
+      "outcome_sha": "29b86399ea14763a7be65a5f8b78e28b76e212e8cb76fcea1942ce77425aa915",
+      "reason": "#4009: The uncut chat now keeps the original assistant reply before the next request. No ignore pattern excluded its question."
+    },
+    "leading-strip": {
+      "outcome_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "reason": "#4009: Renamed to leading-reply-kept because assembly now preserves the opening reply in this uncut chat."
     },
     "objective-trim-generated": {
       "outcome_sha": "e00229ee50b3c7fdefc1dabf5d896eb293463df580766b8372ca899b80863c86",

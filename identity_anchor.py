@@ -244,11 +244,11 @@ class IdentityAnchorMixin:
         cached = getattr(self, "_identity_anchor_chain_cache", None)
         return cached[1] if cached is not None and cached[0] == str(self._session_id or "") else []
 
-    def _identity_anchor_chain(self) -> list[str]:
-        """The bound session's verified compression ancestors, nearest first: host state.db
+    def _identity_anchor_chain(self, session_id: str | None = None) -> list[str]:
+        """The requested or bound session's verified compression ancestors, nearest first: host state.db
         ``sessions.parent_session_id`` while the parent ended with ``end_reason='compression'``
         (written in one txn by ``publish_compression_child``). Read-only; empty when unreadable."""
-        session_id = str(self._session_id or "")
+        session_id = str(self._session_id or "") if session_id is None else session_id
         cached = getattr(self, "_identity_anchor_chain_cache", None)
         if cached is not None and cached[0] == session_id:
             return cached[1]
@@ -282,7 +282,7 @@ class IdentityAnchorMixin:
         except Exception as exc:  # host DB drift or absence: no ancestry, session scope only
             logger.debug("LCM identity-anchor ancestry read failed: %s", exc)
             chain = []
-        if read:  # T4: only a completed read is cached; a missing or failing state.db is asked again
+        if read and session_id == self._session_id:  # T4: only a completed read of the binding is cached
             self._identity_anchor_chain_cache = (session_id, chain)
         return chain
 
