@@ -78,7 +78,7 @@ def test_identical_delivered_evidence_is_incomplete():
     assert result["verdict"] == "INCOMPLETE" and result["reason"] == "no-op-arm"
 
 
-@pytest.mark.parametrize("key", ["leaf_chunk_tokens", "extraction_enabled", "assertion_extraction_enabled", "unknown_key"])
+@pytest.mark.parametrize("key", ["leaf_chunk_tokens", "unknown_key"])
 def test_ingestion_or_unknown_override_refused(key):
     with pytest.raises(ValueError, match=f"unsupported recall-time override.*{key}"):
         dev.validate_overrides({key: 1})
@@ -86,8 +86,8 @@ def test_ingestion_or_unknown_override_refused(key):
 
 def test_recall_allowlist_matches_documented_source():
     keys = {"recall_scan_max_rows", "recall_scan_budget_s", "recall_scan_rows", "recall_reference_strict",
-        "recall_query_timeout_s", "recall_arm_weights", "recall_fts_anchor", "rerank_window_limit",
-        "rerank_enabled", "rerank_model", "rerank_margin", "embeddings_enabled"}
+        "recall_query_timeout_s", "recall_arm_weights", "recall_fts_anchor",
+        "rerank_enabled", "rerank_model", "embeddings_enabled"}
     dev.validate_overrides(dict.fromkeys(keys, 1) | {"recall_depth": 50})
     assert dev.RECALL_CONFIG_KEYS == keys
 
@@ -126,10 +126,10 @@ def test_unforced_product_caps_observed_and_readback_strict(tmp_path, monkeypatc
         "lcm_recall", {"query": "synthetic", "limit": 25}, engine)))
     @contextmanager
     def engine(q):
-        yield SimpleNamespace(_config=SimpleNamespace(rerank_window_limit=13)), None
+        yield SimpleNamespace(_config=SimpleNamespace(recall_scan_max_rows=0)), None
     (tmp_path / "speakers.json").write_text("{}")
     store = SimpleNamespace(engine=engine, directory=lambda q: tmp_path)
-    value = dev.retrieve(SimpleNamespace(question_date=""), store, {"rerank_window_limit": 13})
+    value = dev.retrieve(SimpleNamespace(question_date=""), store, {"recall_scan_max_rows": 13})
     assert value["metadata"]["observed"] == dict(limit=product_cap, candidate_pool=177,
         rerank_window=13, per_session=3, expanded=7)
     assert value["metadata"]["response_limit"] == min(25, product_cap)

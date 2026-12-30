@@ -579,15 +579,11 @@ def test_sorted_rescue_prefix_keeps_stamps_attached_to_messages(tmp_path, monkey
         instance.shutdown()
 
 
-def test_extraction_and_repair_stay_unstamped(tmp_path, monkeypatch):
+def test_repair_stays_unstamped(tmp_path, monkeypatch):
     instance = _engine(tmp_path, summary_input_stamps=True)
-    extraction = Mock()
-    monkeypatch.setattr(engine, "extract_before_compaction", extraction)
     repair = Mock(return_value=("repaired", 1))
     monkeypatch.setattr(level3_repair, "summarize_with_escalation", repair)
     try:
-        instance._run_pre_compaction_extraction(MESSAGES)
-        assert extraction.call_args.kwargs["serialized_messages"] == BASE_TEXT
         source = _rows(instance, "S", 1)[0]
         rows = {10: (10, "S", 0, "old", 3, f"[{source}]", "messages")}
         result, reason = level3_repair._summarise_group(instance, rows, [10], {"calls": 0}, None)
@@ -733,7 +729,7 @@ def test_prepared_leaf_uses_base_calls_when_stamps_off_or_unavailable(tmp_path, 
             chunk, = rescue_call.args
             assert rescue_call.kwargs.keys() == {
                 "config", "focus_topic", "circuit_breaker", "spend_guard", "serialize", "leaf_target_tokens",
-                "next_rescue_chunk", "primary_route", "retry_worthy", "route_key_prefix",
+                "next_rescue_chunk", "primary_route", "retry_worthy", "route_key_prefix", "leaf_paces",
             }
             assert serialized_call.args == (chunk,)
             assert serialized_call.kwargs == {
@@ -1328,11 +1324,11 @@ def test_stamped_foreground_rescues_merge_append_as_one_unit(tmp_path, monkeypat
 
 @pytest.mark.parametrize("stamps", [False, True])
 def test_foreground_small_leaf_retry_publishes_both_merge_rows(tmp_path, monkeypatch, capsys, stamps):
-    requests = _capture_leaf_requests(monkeypatch, limit=2_500)
+    requests = _capture_leaf_requests(monkeypatch, limit=2_400)
     instance = _engine(tmp_path, summary_input_stamps=stamps, background_leaf_prep_enabled=False,
                        leaf_chunk_tokens=2_000, dynamic_leaf_chunk_max=2_000)
-    # The two rows and the stamped prompt exceed the 2,500-token provider limit
-    # under either counter. Four characters per repeat also match the estimator.
+    # Keep the stamped request over the provider limit without an automatic focus brief.
+    # Four characters per repeat also match the estimator.
     original = " box" * 1_125
     view = [
         {"role": "user", "content": original},
@@ -1345,11 +1341,11 @@ def test_foreground_small_leaf_retry_publishes_both_merge_rows(tmp_path, monkeyp
         instance.compress(view, current_tokens=instance.threshold_tokens + 1)
         leaves = [node.source_ids for node in instance._dag.get_session_nodes("S") if node.depth == 0]
         with capsys.disabled():
-            print(f"foreground 2500-token refusal stamps={stamps}: "
+            print(f"foreground 2400-token refusal stamps={stamps}: "
                   f"requests={list(map(count_messages_tokens, requests))}, leaves={leaves}")
         assert [row_id for leaf in leaves for row_id in leaf] == [1, 2]
         if stamps:
-            assert count_messages_tokens(requests[0]) > 2_500
+            assert count_messages_tokens(requests[0]) > 2_400
     finally:
         instance.shutdown()
 

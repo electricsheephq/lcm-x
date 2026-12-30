@@ -385,14 +385,14 @@ def _assert_leaf_exception_warning(caplog):
     assert len(warnings) == 1 and "leaf_summary_error" in warnings[0] and "RuntimeError" in warnings[0]
 
 
-@pytest.mark.parametrize("stage", ["_build_leaf_publication", "_run_pre_compaction_extraction", "_publish_leaf_node"])
+@pytest.mark.parametrize("stage", ["_build_leaf_publication", "_publish_leaf_node"])
 def test_c6_first_leaf_exception_keeps_free_cuts(
     make_engine, monkeypatch, summaries, tmp_path, stable_payload_names, caplog, stage,
 ):
     view = tool_view()
     observed = count_messages_tokens(view)
     baseline, engine = (exit_engine(
-        make_engine, temporal_rollups_enabled=False, extraction_enabled=stage == "_run_pre_compaction_extraction",
+        make_engine, temporal_rollups_enabled=False,
         large_output_externalization_path=str(tmp_path / f"payloads-{name}"),
     ) for name in ("ratio-zero", "depth-on"))
     engine._config.depth_target_ratio = math.nextafter(120 / engine.context_length, 1.0)

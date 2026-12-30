@@ -62,6 +62,8 @@ def _fingerprint(conn, sid, archived, revision):
 
 
 def _store_candidate(engine_cls, config, home, db_path, row, messages, window):
+    if str(db_path) != ':memory:' and not Path(db_path).is_file():
+        return False
     det = engine_cls(config=copy.deepcopy(config), hermes_home=home)
     det._discard_prepared_leaves = lambda: None
     try:
@@ -102,6 +104,8 @@ def _store_candidate(engine_cls, config, home, db_path, row, messages, window):
 def _catch_up(engine_cls, config, home, db_path, state_path, bound, platform, window, handle, profile, bind_time,
               *, marker_home=None):
     try:
+        if db_path != ':memory:' and not Path(db_path).is_file():
+            return
         with closing(writer_connection(db_path, timeout=1.0)) as store, closing(sqlite3.connect(
                 Path(state_path).resolve().as_uri() + '?mode=ro', uri=True, timeout=1.0)) as host:
             marker_home = home if marker_home is None else marker_home
@@ -195,7 +199,19 @@ class UnendedCatchupMixin:
                 args = (type(self), config, home, db_path, str(self._state_db_path()), session_id,
                         self._session_platform, self.context_length, self._host_session_db, self._entity_profile_key(db_path), now)
                 scheduler_key = tuple('unended-catchup:' + hashlib.sha256(k.encode()).hexdigest()[:16] for k in key)
-                if _HOST_ROW_RECOVERY_SCHEDULER.schedule(scheduler_key, lambda: _catch_up(*args, marker_home=marker_home)):
+                group = getattr(self, '_unload_group', None)
+                if group is not None and hasattr(group, 'schedule_host_recovery'):
+                    scheduled = group.schedule_host_recovery(
+                        _HOST_ROW_RECOVERY_SCHEDULER,
+                        scheduler_key,
+                        lambda: _catch_up(*args, marker_home=marker_home),
+                    )
+                else:
+                    scheduled = _HOST_ROW_RECOVERY_SCHEDULER.schedule(
+                        scheduler_key,
+                        lambda: _catch_up(*args, marker_home=marker_home),
+                    )
+                if scheduled:
                     _SEEN[key] = now
         except Exception:
             logger.debug('LCM unended catch-up enqueue unavailable')

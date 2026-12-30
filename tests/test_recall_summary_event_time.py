@@ -14,10 +14,10 @@ from hermes_lcm import config, presets, recall_delivery, tools
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.engine import LCMEngine
-from tests import test_lcm_recall, test_recall_session_delivery
+from tests import test_lcm_recall, test_recall_session_anchor
 
 recall_engine = test_lcm_recall.recall_engine
-internal_recall = test_recall_session_delivery.internal_recall
+internal_recall = test_recall_session_anchor.internal_recall
 FLAG = "recall_summary_event_time"
 
 
@@ -518,28 +518,6 @@ def test_no_preset_reaches_the_flag():
             {**preset.runtime_env, **preset.unsupported_runtime_fields})
 
 
-def test_session_delivery_summary_leads(engine, monkeypatch):
-    from hermes_lcm import tokens
-    monkeypatch.setattr(tokens, "_get_encoder", lambda: None)
-    e = engine
-    e._config.recall_delivery_unit = "session"
-    n = node(e, [msg(e, "needle lead a", 1_600_000_000), msg(e, "needle lead b", 1_600_000_700)])
-    e.injected = [summary_entry(e, n)]
-    e._dag.source_message_ids = lambda *a, **kw: []  # unresolved: the node comes back as a lead
-    off = tools.lcm_recall({"query": "needle"}, engine=e)
-    lead = json.loads(off)["provenance"]["delivery"]["summary_leads"][0]
-    assert lead["node_id"] == n and "event_time_start" not in lead
-    assert tools.lcm_recall({"query": "needle"}, engine=e, summary_event_time=False) == off
-    setattr(e._config, FLAG, True)
-    payload = json.loads(tools.lcm_recall({"query": "needle"}, engine=e))
-    lead = payload["provenance"]["delivery"]["summary_leads"][0]
-    assert (lead["event_time_start"], lead["event_time_end"]) == (iso(1_600_000_000), iso(1_600_000_700))
-    monkeypatch.setattr(tools, "_lcm_recall_summary_event_time_rows", lambda *a, **kw: ({}, "read_error"))
-    payload = json.loads(tools.lcm_recall({"query": "needle"}, engine=e))
-    assert payload["provenance"]["summary_event_time_unavailable"] == "read_error"
-    assert "event_time_start" not in payload["provenance"]["delivery"]["summary_leads"][0]
-
-
 def test_ten_thousand_message_summary_stays_inside_deadline(recall_engine, capsys):
     import time as clock
     e = recall_engine
@@ -574,10 +552,6 @@ IDENTITY_CASES = {
     "snippets": ({}, {}),
     "answer_ready_strict": ({}, {"detail": "answer_ready"}),
     "answer_ready_nonstrict": ({"recall_reference_strict": False}, {"detail": "answer_ready"}),
-    "snippets_time": ({"recall_delivery_order": "time"}, {}),
-    "answer_ready_nonstrict_time": ({"recall_reference_strict": False, "recall_delivery_order": "time"},
-                                    {"detail": "answer_ready"}),
-    "session": ({"recall_delivery_unit": "session"}, {}),
 }
 
 
@@ -591,10 +565,9 @@ def identity_payloads(e, monkeypatch, **overrides):
     s3, s4 = msg(e, "needle untimed", sid="s2"), msg(e, "needle other", 1_600_000_900, sid="s2")
     leaf, leaf2 = node(e, [s1, s2]), node(e, [s3, s4], sid="s2")
     top = node(e, [leaf, leaf2], source_type="nodes", sid="s2", depth=1)
-    lead = node(e, [s1], sid="s3")  # its source sits in another session: a session-delivery lead
+    lead = node(e, [s1], sid="s3")  # its source sits in another session
     e.injected = [summary_entry(e, leaf), summary_entry(e, top, 1.5), summary_entry(e, lead, 1.2)]
-    base = {k: getattr(e._config, k)
-            for k in ("recall_reference_strict", "recall_delivery_order", "recall_delivery_unit")}
+    base = {"recall_reference_strict": e._config.recall_reference_strict}
     out = {}
     for name, (cfg, args) in IDENTITY_CASES.items():
         for key, value in {**base, **cfg, **overrides}.items():
@@ -610,9 +583,8 @@ def test_flag_off_matches_main_golden(recall_engine, monkeypatch):
     assert getattr(recall_engine._config, FLAG) is False
     for name in IDENTITY_CASES:
         assert payloads[name] == golden[name], name
-    # The fixture exercises every surface: summaries, the shared-store_id edge and a lead.
+    # The fixture exercises every surface: summaries, and the shared-store_id edge.
     assert summaries(json.loads(golden["answer_ready_nonstrict"]))[0]["event_time"] == iso(1_600_000_100)
-    assert json.loads(golden["session"])["provenance"]["delivery"]["summary_leads"]
 
 
 def _without_span(payload):
@@ -623,18 +595,16 @@ def _without_span(payload):
     return payload
 
 
-def test_flag_on_scope_strict_and_time_order(recall_engine, monkeypatch):
+def test_flag_on_scope_strict_and_snippets(recall_engine, monkeypatch):
     golden = {k: json.loads(v) for k, v in json.loads(GOLDEN.read_text()).items()}
     on = {k: json.loads(v) for k, v in identity_payloads(recall_engine, monkeypatch, **{FLAG: True}).items()}
     # Scope: strict answer_ready delivers no summary hit, so nothing gains a span
     # and its summary leads are unchanged; the whole response is main's.
     assert on["answer_ready_strict"] == golden["answer_ready_strict"]
     assert "event_time_start" not in json.dumps(on["answer_ready_strict"])
-    # Time order: summaries keep their place after timed hits; only the span is added.
-    timed = on["snippets_time"]
-    assert timed["provenance"]["delivery_order"] == "time"
-    spans = {h["node_id"]: (h["event_time_start"], h["event_time_end"]) for h in summaries(timed)}
+    # Snippets: only the span is added.
+    spans = {h["node_id"]: (h["event_time_start"], h["event_time_end"]) for h in summaries(on["snippets"])}
     assert set(spans.values()) == {(iso(1_600_000_100), iso(1_600_000_500)),
                                    (iso(1_600_000_100), iso(1_600_000_900)),
                                    (iso(1_600_000_100), iso(1_600_000_100))}
-    assert _without_span(timed) == golden["snippets_time"]
+    assert _without_span(on["snippets"]) == golden["snippets"]

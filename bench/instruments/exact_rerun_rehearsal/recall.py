@@ -3,7 +3,6 @@
 import json
 import math
 import time
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -17,7 +16,7 @@ from hermes_lcm.engine import LCMEngine
 from hermes_lcm.ingest_policy import embedding_privacy_revision, embedding_provider_requires_privacy
 from hermes_lcm.vector_store import VectorStore
 
-from .read import ARMS, CODES, COVERAGE, MODES, REASONS, ROUNDS, SEMANTIC_BUSY
+from .read import CODES, COVERAGE, REASONS, SEMANTIC_BUSY
 from .safety import RehearsalError
 
 captured = ContextVar("rehearsal_timing", default=None)
@@ -160,42 +159,3 @@ def call(engine, query, arm, round_no):
         "target_ranks": [rank for rank, hit in enumerate(hits, 1) if hit.get("store_id") in query["targets"]],
         "hits": len(hits),
     }
-
-
-def wait_idle():
-    for slots in (tools._lcm_full_text_worker_slots, tools._lcm_semantic_worker_slots):
-        with slots._cond:
-            slots._cond.wait_for(lambda: slots._value == slots._initial_value)
-
-
-def exercise(engines, queries, guard):
-    wait_idle()
-    for query in queries:
-        call(engines["off"], query, "off", 0)
-        guard.check()
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        for mode in MODES:
-            records = []
-            for round_no in ROUNDS:
-                arms = ARMS if round_no % 2 else ARMS[::-1]
-                for arm in arms:
-                    wait_idle()
-                    engine = engines[arm]
-                    if mode == "serial":
-                        for query in queries:
-                            row = call(engine, query, arm, round_no)
-                            if SEMANTIC_BUSY in row["reasons"]:
-                                guard.check()
-                                wait_idle()
-                                row = dict(call(engine, query, arm, round_no), busy_attempt=row)
-                            records.append(row)
-                            guard.check()
-                    else:
-                        # Submit each four-call group together. Both engines
-                        # have a fixed arm even when workers outlive a call.
-                        for first in range(0, len(queries), 4):
-                            group = queries[first:first + 4]
-                            tasks = [pool.submit(call, engine, query, arm, round_no) for query in group]
-                            records.extend(task.result() for task in tasks)
-                            guard.check()
-            yield mode, records

@@ -59,7 +59,11 @@ the host prompt figure minus the booked fixed load, divided by the LCM-X count
 of the input list. The scale is clamped to 1–4 and defaults to 1 when the host
 figure or list count is missing. Increases use the unscaled token count.
 
-With an active depth target and the resolved foreground defaults (60 s soft,
+With both background preparations on, the sweep uses ready summaries toward
+the target without extending the foreground budget. One exception: while a
+pass has only summarized messages that are already out of view, the catch-up
+below stays open until a summary covers visible ones. Otherwise, with an
+active depth target and the resolved foreground defaults (60 s soft,
 120 s hard), a sweep that has stored a leaf or condensed node can admit
 additional calls while its estimate stays above the depth target. A call the
 base budget would refuse gets a timeout of 85% of the smaller of the configured
@@ -76,9 +80,9 @@ passes with the ratio unset or zero use the base admission budget.
 Background leaf preparation (`background_leaf_prep_enabled`, off by default)
 summarises chunks of stored rows between turns, so that a later pass can
 publish them without a model call. A prepared leaf is used only when the pass
-would have built the same leaf itself. Otherwise the whole prepared chain is
-dropped and the pass summarises that range in the foreground, as it does with
-preparation off. A pass with an explicit topic uses no prepared leaf or merge and
+would have built the same leaf itself. A refusal normally drops the rest of the
+chain, unless the worker can fill the gap as described below.
+A pass with an explicit topic uses no prepared leaf or merge and
 leaves them in the cache, because they were written without that topic.
 Before choosing a chunk, the worker restores saved lists and objects when
 the file marks their form. It reads unmarked media files as text unless the
@@ -137,8 +141,8 @@ preparation job also plan summary merges. The worker runs the leaf step first.
 Merges use at most half the shared background call window, a merge call needs more than half of the limit left and at least two calls, so a limit of 1 allows none. That changes with a depth target once the prepared leaves are enough for the next compaction: due merges then go before further leaves and may use every call left in the window. The worker can prepare merges even when the leaf level rule prepares no
 leaves. A merge that returns a last-resort result is eligible again when its
 sources or summary route change. A threshold sweep can publish matching
-in-memory merges without a model call. A cached merge keeps its original focus
-hint.
+in-memory merges without a model call. Prepared leaves and merges have no topic.
+A typed `/compress <topic>` asks the model directly for both.
 
 With a depth target as well, nobody waits for work that the background can do
 (#3439). A sweep that used prepared leaves also publishes the prepared merges of
@@ -175,11 +179,12 @@ generation must be the same as at the start of the job. Text, order, model and
 settings are checked before use, as for every prepared leaf and merge. The job
 then ends, and the next turn's job starts from the new frontier.
 
-If a prepared leaf is refused behind others that were used, an automatic sweep makes
-one leaf there itself, usually up to the end of the refused one, even if the prompt is
-low enough already (`_refused_piece_ahead`). This needs prepared merges and a depth
-target. Otherwise the background would prepare the same leaf again, and the next sweep
-would start with it and lose everything behind it. After `/undo` that can still happen.
+With both preparations and a depth target, an automatic sweep can make one leaf
+where a prepared leaf was refused after a promotion, even below low water
+(`_refused_piece_ahead`). It skips the call if the free cuts already suffice.
+For pieces larger than 24,000 tokens the ordinary call keeps its 24,000-token
+limit. If the rows continue in order, the worker can finish the gap and reuse
+the pieces behind it. It saves them in frontier order for the next restart.
 A typed `/compress` makes no call for it and leaves the place to the next compaction.
 
 Nothing that happens in another chat ends a job for good. A turn in any chat
@@ -236,8 +241,8 @@ flowchart LR
   K -->|yes| PUB{"Publish, no model call: stored?"}
   PUB -->|"yes: next prepared leaf"| K
   PUB -->|"conflict at the store"| EX["Drop the chain; the pass ends through its publication-failure exit"]
-  K -->|no| REF["Refuse: drop the rest of the chain and log the reason"]
-  REF --> FG["The foreground summarises that range"]
+  K -->|no| REF["Log the refusal and keep later pieces if the worker can fill the gap"]
+  REF --> FG["Use free cuts if sufficient, otherwise try an ordinary leaf"]
 ```
 
 The checks, in the order the pass makes them:

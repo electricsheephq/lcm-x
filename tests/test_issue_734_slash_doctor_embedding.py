@@ -74,6 +74,7 @@ def test_t2_disabled_with_active_profile(make_engine):
     assert "reinstall" not in text and "pip install" not in text
 
 
+@pytest.mark.usefixtures("no_native_compaction_setting")
 def test_t3_disabled_without_profile(make_engine):
     text = handle_lcm_command("doctor", make_engine("no_profile"))
 

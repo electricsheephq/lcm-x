@@ -33,7 +33,6 @@ HELP = """LCM command help
 - /lcm rotate apply: refused on Hermes (#1141); use /compress here N
 - /lcm rollups: show temporal-rollup status for the current session
 - /lcm rollups rebuild <day|week|month|all> [date] [apply]: synchronously rebuild a bounded UTC target set; a period can take minutes, sometimes much longer
-- /lcm assertions rebuild [--apply] [--limit N]: preview or run one bounded exact-row assertion batch
 - /lcm preset show [name]: inspect shipped preset metadata and benchmark provenance
 - /lcm preset suggest: preview the best shipped preset for the current engine state
 - /lcm preset apply <name> --dry-run: preview env-var changes without mutating live config
@@ -86,8 +85,6 @@ HANDLER_CASES = (
     ("rotate apply", "_rotate_apply_text", None),
     ("rollups", "_rollups_text", ()),
     ("rollups ReBuild DaY 2026-01-01", "_rollups_text", ("ReBuild", "DaY", "2026-01-01")),
-    ("assertions", "_assertions_text", ()),
-    ("assertions ReBuild --Limit 5", "_assertions_text", ("ReBuild", "--Limit", "5")),
     ("preset", "_preset_text", ()),
     ("preset ShOw Example", "_preset_text", ("ShOw", "Example")),
     ("preset suggest", "_preset_text", ("suggest",)),
@@ -96,7 +93,6 @@ HANDLER_CASES = (
     ("embed backfill", "_embedding_backfill_text", ()),
     ("embed backfill --Corpus Chunks --Apply", "_embedding_backfill_text", ("--Corpus", "Chunks", "--Apply")),
     ("rollups Unknown Extra", "_rollups_text", ("Unknown", "Extra")),
-    ("assertions Unknown Extra", "_assertions_text", ("Unknown", "Extra")),
     ("preset Unknown Extra", "_preset_text", ("Unknown", "Extra")),
     ("embed backfill Unknown Extra", "_embedding_backfill_text", ("Unknown", "Extra")),
 )
