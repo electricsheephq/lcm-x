@@ -316,7 +316,7 @@ def _get_externalized_payload(
         if report_damage and ref and Path(ref).name == ref:
             folder = get_large_output_storage_dir(engine._config, hermes_home=engine._hermes_home, create=False)
             if (folder / ref).exists():
-                return {"error": "The saved tool result file is damaged or unreadable."}
+                return {"error": "The saved file is damaged or unreadable."}
         return None
     payload.pop("structured", None)
     payload_session_id = payload.get("session_id") or ""

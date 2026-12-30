@@ -3,11 +3,13 @@
 import io
 import json
 import os
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
 
 from hermes_lcm import command, externalize, tools
+from hermes_lcm.diagnostics import doctor_guidance_for_check
 from tests.harness import (
     ScriptedSummarizer, assistant, call, engine_context, pin_char_counter, prose, stored_rows, tool, user,
 )
@@ -102,6 +104,29 @@ def check_compaction(engine, view, mark):
     assert [r["store_id"] for r in stored_rows(engine)] == [r["store_id"] for r in rows]
 
 
+@pytest.mark.parametrize("kind", [None, *(kind for kind, data in DAMAGE.items() if data is not None)])
+def test_new_messages_are_stored_after_a_restart_beside_a_damaged_file(tmp_path, kind):
+    """Hermes sends the raw result again. Its damaged file must not end the storing of the turns behind it."""
+    log = "".join(f"line {i} of a log file\n" for i in range(2000))
+    chat = [user("look at the log"), assistant("looking", [call("read")]), tool("read", log), assistant("done")]
+    later = [user("and now?"), assistant("still done"), user("thanks"), assistant("welcome")]
+    chat, later = ([dict(row, timestamp=1_790_000_000.0 + start + i) for i, row in enumerate(rows)]
+                   for start, rows in ((0, chat), (10, later)))
+    options = dict(window=200_000, embeddings_enabled=False)
+    with engine_context(tmp_path, **options) as engine:
+        engine.ingest(deepcopy(chat))
+        before = [(r["role"], r["content"]) for r in stored_rows(engine)]
+        folder = externalize.get_large_output_storage_dir(engine._config, hermes_home=engine._hermes_home, create=False)
+        saved, = folder.glob("*.json")
+        if kind:
+            saved.write_bytes(DAMAGE[kind])
+    for turns in (2, 4):
+        with engine_context(tmp_path, **options) as engine:
+            engine.ingest(deepcopy(chat + later[:turns]))
+            assert [(r["role"], r["content"]) for r in stored_rows(engine)] == before + [
+                (r["role"], r["content"]) for r in later[:turns]]
+
+
 def test_expand_explains_damage(damaged):
     engine, ref, _ = damaged
     for extra in ({}, {"session_id": "S"}):
@@ -126,6 +151,9 @@ def test_doctor_counts_damage(damaged):
     check = next(c for c in report["checks"] if c["check"] == "payload_storage")
     assert check["detail"].get("externalized_payload_damaged") == 1, check["status"]
     assert check["status"] == "warn"
+    for damaged_files, harmless in ((0, True), (1, False)):
+        detail = {"heartbeat_noise_rows": [1], "externalized_payload_damaged": damaged_files}
+        assert ("safe to ignore" in str(doctor_guidance_for_check({**check, "detail": detail}))) is harmless
     assert "externalized_payload_damaged: 1" in command._doctor_text(engine)
 
 
