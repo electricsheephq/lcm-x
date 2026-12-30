@@ -1122,7 +1122,6 @@ EMBEDDING_PROVIDER_SPELLINGS: dict[str, tuple[str, ...]] = {
     "fastembed": ("fastembed", "fast-embed"),
     "openai-compatible": ("openai-compatible", "openai", "siliconflow"),
 }
-PREANSWER_EVIDENCE_MODES = ("off", "legacy_selective", "requirements_v1")
 EMBEDDING_STORAGE_DTYPES = ("float32", "int8")
 
 
@@ -1203,9 +1202,6 @@ _ENV_CHOICES = {
     "embedding_provider": (
         tuple(spelling for spellings in EMBEDDING_PROVIDER_SPELLINGS.values() for spelling in spellings),
         str.lower, "provider resolution raises ProviderUnavailable when requested",
-    ),
-    "preanswer_evidence_mode": (
-        PREANSWER_EVIDENCE_MODES, str.casefold, "ignored; using 'off'",
     ),
     "embedding_storage_dtype": (EMBEDDING_STORAGE_DTYPES, str.lower, "ignored; using 'float32'"),
     "survival_fit_notice": (("chat", "log"), str.lower, "ignored; using 'chat'"),
@@ -1367,10 +1363,10 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("proactive_recall_min_score", "LCM_PROACTIVE_RECALL_MIN_SCORE", float, removed="v0.36.0"),
     _EnvFieldSpec("proactive_recall_budget_tokens", "LCM_PROACTIVE_RECALL_BUDGET_TOKENS", int, removed="v0.36.0"),
     _EnvFieldSpec("proactive_recall_provider", "LCM_PROACTIVE_RECALL_PROVIDER", str, removed="v0.36.0"),
-    _EnvFieldSpec("preanswer_evidence_enabled", "LCM_PREANSWER_EVIDENCE_ENABLED", bool),
-    _EnvFieldSpec("preanswer_evidence_mode", "LCM_PREANSWER_EVIDENCE_MODE", str),
-    _EnvFieldSpec("selective_compiler_enabled", "LCM_SELECTIVE_COMPILER_ENABLED", bool),
-    _EnvFieldSpec("selective_compiler_model", "LCM_SELECTIVE_COMPILER_MODEL", str),
+    _EnvFieldSpec("preanswer_evidence_enabled", "LCM_PREANSWER_EVIDENCE_ENABLED", bool, removed="v0.36.0"),
+    _EnvFieldSpec("preanswer_evidence_mode", "LCM_PREANSWER_EVIDENCE_MODE", str, removed="v0.36.0"),
+    _EnvFieldSpec("selective_compiler_enabled", "LCM_SELECTIVE_COMPILER_ENABLED", bool, removed="v0.36.0"),
+    _EnvFieldSpec("selective_compiler_model", "LCM_SELECTIVE_COMPILER_MODEL", str, removed="v0.36.0"),
     _EnvFieldSpec("embedding_bounded_scan_rows", "LCM_EMBEDDING_BOUNDED_SCAN_ROWS", int),
     _EnvFieldSpec("embedding_storage_dtype", "LCM_EMBEDDING_STORAGE_DTYPE", str),
     _EnvFieldSpec("embedding_store_dim", "LCM_EMBEDDING_STORE_DIM", int),
@@ -1753,20 +1749,10 @@ class LCMConfig:
     proactive_recall_min_score: float = 0.01  # Removed in v0.36.0; read and ignored.
     proactive_recall_budget_tokens: int = 500  # Removed in v0.36.0; read and ignored.
     proactive_recall_provider: str = ""  # Removed in v0.36.0; read and ignored.
-    # Product-owned automatic evidence validation at the official
-    # ``pre_llm_call`` seam. Default-off preserves the exact ordinary hook
-    # context and performs no retrieval or computation work.
-    preanswer_evidence_enabled: bool = False
-    # Empty preserves the historical boolean-only behavior: when the master
-    # flag is true it resolves to ``legacy_selective``. Explicit values are
-    # off | legacy_selective | requirements_v1. The master flag remains the
-    # default-off activation boundary.
-    preanswer_evidence_mode: str = ""
-    # Optional minimal semantic selector for code-derived closed operations.
-    # It is independent and default-off; enabling pre-answer evidence alone
-    # still performs only the provider-free session-bundle path.
-    selective_compiler_enabled: bool = False
-    selective_compiler_model: str = ""
+    preanswer_evidence_enabled: bool = False  # Removed in v0.36.0; read and ignored.
+    preanswer_evidence_mode: str = ""  # Removed in v0.36.0; read and ignored.
+    selective_compiler_enabled: bool = False  # Removed in v0.36.0; read and ignored.
+    selective_compiler_model: str = ""  # Removed in v0.36.0; read and ignored.
     embedding_provider: str | None = None  # Resolved immediately in __post_init__.
     embedding_model: str = ""
     embedding_query_prefix: str = ""

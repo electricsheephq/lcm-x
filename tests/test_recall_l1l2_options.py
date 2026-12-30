@@ -227,10 +227,9 @@ def test_6_fmp_options_reach_engine(tmp_path, monkeypatch):
             stores.parse_recall_options([f"recall_recency_floor={value}"])
 
 
-@pytest.mark.parametrize("consumer", ["baseline", "requirements", "pack", "proposal", "auto"])
+@pytest.mark.parametrize("consumer", ["pack", "proposal", "auto"])
 def test_r2_internal_callers_keep_recency_floor(engine, monkeypatch, consumer):
-    from hermes_lcm import answer_contract, evidence_compiler, evidence_pack
-    from hermes_lcm.engine import LCMEngine
+    from hermes_lcm import evidence_compiler, evidence_pack
 
     hits = [{"kind": "message_excerpt", "store_id": sid, "session_id": session,
              "timestamp": stamp, "snippet": "cake", "content_offset": 0}
@@ -259,21 +258,7 @@ def test_r2_internal_callers_keep_recency_floor(engine, monkeypatch, consumer):
     monkeypatch.setattr(evidence_pack, "build_evidence_pack", consume)
     monkeypatch.setattr(evidence_compiler, "compile_evidence", consume)
     monkeypatch.setattr(evidence_compiler, "compile_preanswer_evidence", consume)
-    engine._disabled_tool_names = lambda: set()
-    engine.handle_tool_call = lambda name, recall_args, **kw: LCMEngine.handle_tool_call(engine, name, recall_args, **kw)
-    if consumer in {"baseline", "requirements"}:
-        spec = importlib.util.spec_from_file_location("hermes_lcm.l1l2_hook", Path(tools.__file__).with_name("__init__.py"))
-        spec.submodule_search_locations = None
-        plugin = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(plugin)
-        if consumer == "baseline":
-            plugin._answer_ready_baseline(engine, "cake", {})
-        else:
-            engine._config.preanswer_evidence_enabled = True
-            engine._config.preanswer_evidence_mode = "requirements_v1"
-            monkeypatch.setattr(answer_contract, "compile_answer_contract", lambda *a: SimpleNamespace(status="planned"))
-            plugin._pre_llm_context(engine, {"user_message": "cake", "baseline_refs": []})
-    elif consumer == "pack":
+    if consumer == "pack":
         tools.lcm_evidence_pack({}, engine=engine)
     else:
         tools.lcm_compile_evidence({"mode": consumer}, engine=engine)

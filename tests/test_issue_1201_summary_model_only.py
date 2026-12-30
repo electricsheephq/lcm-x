@@ -12,7 +12,7 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from hermes_lcm import escalation, selective_compiler
+from hermes_lcm import escalation
 from hermes_lcm import expand_query_tools
 from tests.harness import make_engine
 from hermes_lcm import engine as engine_module
@@ -661,7 +661,7 @@ def test_t5_metadata_does_not_change_identity_or_reconciliation(engine, tmp_path
 
 
 @pytest.mark.parametrize("builder", ["summary-l1", "summary-l2",
-                                    "selective", "expansion"])
+                                    "expansion"])
 def test_t7_auxiliary_prompt_builders_never_forward_live_rows(expansion_engine, monkeypatch, tmp_path, builder):
     engine = expansion_engine
     rows = [{"role": "user", "content": "A synthetic decision to preserve.",
@@ -680,11 +680,6 @@ def test_t7_auxiliary_prompt_builders_never_forward_live_rows(expansion_engine, 
         prompt = (escalation._build_l1_prompt(serialized, 100, 0) if builder == "summary-l1"
                   else escalation._build_l2_prompt(serialized, 100))
         escalation._call_llm_for_summary(prompt, 100)
-    elif builder == "selective":
-        selective_compiler.call_selective_auxiliary_selector({
-            "status": "selector_required", "prompt": selective_compiler._prompt(
-                {"operation": "latest_state", "facet": "decision"},
-                [{**rows[0], "handle": "h1", "quote": rows[0]["content"], "date": None}])})
     else:
         expand_query_tools._synthesize_expansion_answer(prompt="What was decided?", context_blocks=rows,
                                           model="", max_tokens=100, timeout=1)

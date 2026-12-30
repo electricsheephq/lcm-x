@@ -358,3 +358,15 @@ def test_the_setting_unlocks_or_takes_away(plugin, monkeypatch, tmp_path, value,
         monkeypatch.setattr(plugin, "_session_context_value", lambda key: "")
         assert ("- /lcm backup" in ask("help", platform="telegram")) is unlocked
         assert (command_public._UNKNOWN in ask("preset show", platform="telegram")) is not unlocked
+
+
+def test_shared_chat_explains_overflow_recovery(plugin, monkeypatch, engine):
+    engine._set_overflow_recovery_failed(True)
+    run = handler(plugin, monkeypatch, engine)
+    status = run("status", platform="telegram")
+    assert "overflow_recovery_failed: yes" in status.splitlines()
+    assert "overflow_recovery_failed_at: " in status
+    doctor = run("doctor", platform="telegram")
+    assert "status: action-recommended" in doctor.splitlines()
+    assert doctor.count("overflow_recovery: warn") == 1
+    assert "Nothing stored is lost." in doctor

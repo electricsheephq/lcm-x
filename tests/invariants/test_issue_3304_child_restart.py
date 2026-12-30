@@ -91,7 +91,8 @@ def test_restart_after_undoing_an_edit_reuses_the_childs_original_text(tmp_path,
         engine.shutdown()
 
 
-def test_resumed_parent_matches_reordered_messages_after_child_copies(tmp_path, monkeypatch):
+@pytest.mark.parametrize("joined", [False, True])
+def test_resumed_parent_matches_reordered_messages_after_child_copies(tmp_path, monkeypatch, joined):
     with _empty_child(tmp_path, monkeypatch, restart=True) as (engine, child):
         edited, replay = child[5], child[6:10]
         _edit(child, 5, _carry(engine, CHILD))
@@ -106,11 +107,19 @@ def test_resumed_parent_matches_reordered_messages_after_child_copies(tmp_path, 
         # The edited row alone already had a child binding on main. Leave it out to isolate the copied suffix.
         omitted = _rows(engine)[parent.index(edited)]["store_id"]
         parent.remove(edited)
-        at = parent.index(replay[1])
-        parent[at], parent[at + 1] = parent[at + 1], parent[at]
+        at, other = parent.index(replay[1]), parent.index(replay[3] if joined else replay[2])
+        parent[at], parent[other] = parent[other], parent[at]
+        if joined:
+            left, right = [row for row in replay if row["role"] == "user"]
+            omitted_part = next(row["store_id"] for row in _rows(engine) if _bytes(row) == _bytes(right))
+            combined = dict(left, content=left["content"] + "\n\n" + right["content"],
+                            _absorbed_message_uids=[right["message_uid"]])
+            parent[parent.index(left)] = combined
+            parent.remove(right)
+            replay = [combined]
         drops, ids, _, _ = engine._committed_replay_drops(parent, 0)
         covered = set(_covered(engine))
-        assert {ids[id(parent[i])] for i in drops} == covered - {omitted}
+        assert {ids[id(parent[i])] for i in drops} == covered - {omitted} - ({omitted_part} if joined else set())
         assert all(parent.index(message) in drops for message in replay)
     finally:
         engine.shutdown()

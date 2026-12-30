@@ -1,18 +1,17 @@
 """T1-604 sidecar recovery through the turn and session-end entry points."""
 
-import importlib.util
+
 import json
 import sqlite3
 from contextlib import closing
-from pathlib import Path
+
 
 import pytest
 
-from hermes_lcm import evidence_compiler
 from hermes_lcm.command import handle_lcm_command
 from hermes_lcm.session_patterns import compile_session_patterns
 from hermes_lcm.tokens import count_messages_tokens
-from hermes_lcm.tools import lcm_doctor, lcm_grep, lcm_recall
+from hermes_lcm.tools import lcm_doctor, lcm_grep
 from tests.invariants.test_p0_sidecar_ingest import (
     NEEDLE,
     SESSION,
@@ -304,56 +303,3 @@ def test_companion_does_not_stall_background_leaf_publication(tmp_path, provider
         finally:
             engine.shutdown()
     assert outcomes[0] == outcomes[1]
-
-
-@pytest.mark.parametrize("targeted", [False, True], ids=["baseline", "targeted"])
-def test_preanswer_evidence_never_injects_companion_hit(tmp_path, monkeypatch, targeted):
-    fact = "My project status is green."
-    block = _block(fact)
-    question = "What is the project status?"
-    with _engine(tmp_path) as engine:
-        engine._config.preanswer_evidence_enabled = True
-        engine._config.preanswer_evidence_mode = "requirements_v1"
-        view = [_carrier(api_content=block)]
-        engine.ingest(view)
-        recalled = json.loads(lcm_recall({"query": "project status", "detail": "answer_ready"}, engine=engine))
-        companion = next(hit for hit in recalled["hits"] if hit.get("session_id") == COMPANION)
-        ref = f"lcm:{companion['store_id']}:"
-        received = []
-        compile_evidence = evidence_compiler.compile_preanswer_evidence
-        dispatch = engine.handle_tool_call
-
-        def fixed_query(tool, args, **kwargs):
-            return dispatch(tool, {**args, "query": "project status"}, **kwargs)
-
-        def capture_inputs(*args, baseline_refs, retrieve, **kwargs):
-            if not targeted:
-                received.extend(baseline_refs)
-
-            def capture_retrieval(recall_args):
-                raw = retrieve(recall_args)
-                if targeted:
-                    received.append(json.loads(raw) if isinstance(raw, str) else raw)
-                return raw
-
-            return compile_evidence(*args, baseline_refs=baseline_refs, retrieve=capture_retrieval, **kwargs)
-
-        monkeypatch.setattr(engine, "handle_tool_call", fixed_query)
-        monkeypatch.setattr(evidence_compiler, "compile_preanswer_evidence", capture_inputs)
-        assert engine._last_active_replay_messages[0]["api_content"] == block
-        payload = {"user_message": question}
-        if targeted:
-            payload["baseline_refs"] = []
-        spec = importlib.util.spec_from_file_location(
-            "hermes_lcm.sidecar_test_plugin", Path(__file__).parents[2] / "__init__.py",
-        )
-        plugin = importlib.util.module_from_spec(spec)
-        plugin.__package__ = "hermes_lcm"
-        spec.loader.exec_module(plugin)
-        result = plugin._pre_llm_context(engine, payload)
-        if targeted:
-            assert received, engine._last_preanswer_evidence_trace
-            assert all(hit.get("session_id") != COMPANION for result in received for hit in result["hits"])
-        else:
-            assert ref not in json.dumps(received)
-        assert fact not in (result or {}).get("context", "")

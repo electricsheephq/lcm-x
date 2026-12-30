@@ -585,13 +585,16 @@ def late_rows(conn, sessions, start, end, conversation_id, own, check_deadline):
 def stored_rows(conn, sessions, start, end, own):
     """The day's messages that earlier sessions stored on it."""
     grouped = {}
-    for session, store_id, stored, sent in conn.execute(
-        f"SELECT session_id, store_id, timestamp, {own.sent} FROM messages INDEXED BY idx_msg_session_ts "
-        "WHERE session_id IN (SELECT value FROM json_each(?)) AND timestamp >= ? AND timestamp < ?",
-        (json.dumps(list(sessions)), start, end),
-    ):
-        if start <= message_moment(stored, sent, own.calendar) < end:
-            grouped.setdefault(session, []).append((store_id, stored))
+    for session in sessions:
+        for store_id, stored, sent in conn.rows(
+                f"SELECT store_id, timestamp, {own.sent} FROM messages INDEXED BY idx_msg_session_ts "
+                "WHERE session_id = ? AND timestamp >= ? AND timestamp < ? ORDER BY timestamp DESC, store_id DESC",
+                (session, start, end)):
+            if start <= message_moment(stored, sent, own.calendar) < end:
+                rows = grouped.setdefault(session, [])
+                rows.append((store_id, stored))
+                if len(rows) > _EXACT_MESSAGES_PER_SESSION:  # One extra tells bounded_rows to sample.
+                    break
     return grouped
 
 

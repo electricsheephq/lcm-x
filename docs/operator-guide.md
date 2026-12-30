@@ -25,6 +25,10 @@ Removed in v0.36.0 (#1246) and ignored. Each non-default or invalid value logs o
   `lcm_compile_evidence` read the messages each time. The five `lcm_query_*` tables stay in the database, with the
   exact quotes in them after those seven days and even if a message is deleted. Three triggers add a small row for each message (ids,
   role, source and times, no text), so that an older version finds its tables complete.
+- `LCM_PREANSWER_EVIDENCE_ENABLED`, `LCM_PREANSWER_EVIDENCE_MODE`, `LCM_SELECTIVE_COMPILER_ENABLED` and
+  `LCM_SELECTIVE_COMPILER_MODEL`: stored messages put in front of the agent before it answered. The agent uses its
+  [evidence tools](#evidence-tools) itself. In older chats a person's message can still carry such a text for the model
+  (`api_content` in Hermes); it stays as it is.
 
 ## Requirements
 
@@ -507,9 +511,8 @@ best-effort git identity:
 The product-owned recall policy is distributed through the bundled
 `hermes-lcm` skill. It is deliberately not injected through the host's
 `pre_llm_call` user-context seam because current Hermes persists that context
-as user `api_content` and replays it on later turns. Bounded pre-answer
-evidence may still use the hook when explicitly enabled, but the hook never
-prepends the policy. The canonical file and digest source is
+as user `api_content` and replays it on later turns. The hook handles turn
+bookkeeping and returns no prompt context. The canonical file and digest source is
 `skills/hermes-lcm/references/recall-policy.md`.
 
 ## Troubleshooting
@@ -689,7 +692,7 @@ keep the default and appear in `config_source_warnings` in `lcm_status` JSON, in
 `LCM_SURVIVAL_FIT=flase` keeps `true` and reports the key, a representation of the
 raw value limited to 40 characters, and the value used. Empty or whitespace-only
 values in that loader keep the default without a warning.
-Range warnings (`LCM_CONTEXT_THRESHOLD`, `LCM_SURVIVAL_RESERVE`, `LCM_LEAF_CHUNK_TOKENS`, `LCM_SUMMARY_TIMEOUT_MS`), choice warnings (`LCM_EMBEDDING_PROVIDER`, `LCM_PREANSWER_EVIDENCE_MODE`, `LCM_EMBEDDING_STORAGE_DTYPE`, `LCM_SURVIVAL_FIT_NOTICE`), and dropped-input warnings (`LCM_EMPTY_LIFECYCLE_GC_MAX_AGE_HOURS`, `LCM_RECALL_ARM_WEIGHTS`, `LCM_MODEL_THRESHOLDS`) use the same channel without changing values or consumer fallbacks.
+Range warnings (`LCM_CONTEXT_THRESHOLD`, `LCM_SURVIVAL_RESERVE`, `LCM_LEAF_CHUNK_TOKENS`, `LCM_SUMMARY_TIMEOUT_MS`), choice warnings (`LCM_EMBEDDING_PROVIDER`, `LCM_EMBEDDING_STORAGE_DTYPE`, `LCM_SURVIVAL_FIT_NOTICE`), and dropped-input warnings (`LCM_EMPTY_LIFECYCLE_GC_MAX_AGE_HOURS`, `LCM_RECALL_ARM_WEIGHTS`, `LCM_MODEL_THRESHOLDS`) use the same channel without changing values or consumer fallbacks.
 LCM-X still reads the settings that were removed and ignores their values; the configuration reference names each with
 the release in which it went.
 It logs each removed setting once per process if its value differs from the shipped default or is invalid.
@@ -1122,30 +1125,28 @@ under `dag.nodes_by_escalation_level`. Nodes written before this change, and imp
 as `unrecorded`; they are not backfilled. The table sits beside `summary_nodes`, so the schema version does not
 change and a rollback to an older plugin still opens the store (the older build ignores the table).
 
-### Evidence tools and pre-answer evidence
+### Evidence tools
 
-`lcm_compute`, `lcm_compile_evidence`, and `lcm_evidence_pack` are bounded,
-provider-neutral operations over caller-supplied exact refs. `LCM_DISABLED_TOOLS`
-can hide them and refuses direct calls to disabled tools.
+`lcm_compute`, `lcm_compile_evidence`, and `lcm_evidence_pack` are bounded
+operations over exact references. `LCM_DISABLED_TOOLS` can hide them and
+refuses direct calls to disabled tools.
 
-| Variable | Default | Use |
-|----------|---------|-----|
-| `LCM_PREANSWER_EVIDENCE_ENABLED` | `false` | Enable the automatic pre-answer evidence hook. Disabled preserves the ordinary hook context and performs no retrieval or computation. |
-| `LCM_PREANSWER_EVIDENCE_MODE` | empty | When the master flag is enabled, empty selects legacy selective behavior; explicit values are `off`, `legacy_selective`, or `requirements_v1`. |
-| `LCM_SELECTIVE_COMPILER_ENABLED` | `false` | Separately opt into the semantic selector for code-derived closed operations. Disabling the selective compiler does not prevent the pre-answer hook from retrieving a baseline. |
-| `LCM_SELECTIVE_COMPILER_MODEL` | empty | Optional model override for the selective compiler. |
+They need exact references. `lcm_recall` gives them when it is called with `detail="answer_ready"` and `seen_refs=[]`:
 
-When no caller-supplied baseline is available, routed pre-answer turns may call
-`lcm_recall` to build one. If embeddings are enabled, this retrieval inherits
-the configured embedding provider and may send the current question to that
-provider. Disabling the selective compiler prevents its selector and answering
-model calls; it does not disable this retrieval path.
+```json
+{"query": "commute", "detail": "answer_ready", "seen_refs": []}
+```
 
-Embedding-backed retrieval, including automatic pre-answer baseline retrieval,
-and the optional selective compiler can send configured
-content to their selected providers. Review those provider and redaction settings before opting in. Durable sensitive-pattern
-redaction is default-off and forward-only. The separate experimental cloud embedding
-filter is opt-in and applies only to provider input.
+Each hit then has an `exact_ref` such as `lcm:412:0-25`. Pass them on as objects; `lcm_compile_evidence` in `auto` mode
+also takes the bare strings:
+
+```json
+{"question": "How long is my commute?", "baseline_refs": [{"exact_ref": "lcm:412:0-25"}]}
+```
+
+`lcm_compute` takes numbers and dates together with the exact places they stand in. When one of these tools searches by
+meaning, it uses the configured embedding provider, which then receives the question. With a cloud provider, read
+[what is sent there](../README.md#cloud-embedding-privacy) first.
 
 Advanced compaction, assembly, and extraction knobs are defined in `config.py`.
 
@@ -2245,6 +2246,8 @@ The `embedding_provider_health` check warns when the configured provider cannot 
 `lcm_status` reports `hidden_only_streak`, which counts passes that publish summaries but free no host row. It clears on a session reset, a conversation change, a pass that consumes a host row, or when pressure falls under the trigger. While the streak is positive, `hidden_only_last_pass` gives the latest `frontier_store_id`, `leaves`, `hidden_rows`, and `hidden_rows_left`. The latter is an upper bound that includes ignored messages and proven copies, or null when unknown. `/lcm status` shows the streak and how many messages are left from the first hidden-only pass.
 
 The `lcm_doctor` check `compaction_progress` warns at three hidden-only passes and shows the streak and latest pass, including `hidden_rows_left`. `/lcm doctor` shows the streak and estimate as an observation at the same point. Compaction works through these stored messages first, so the chat gets shorter only once the walk reaches messages the host still shows. Use `/new` to start a fresh chat while keeping this one searchable with `lcm_recall` or `lcm_grep` with `session_scope=all`.
+
+When the prompt is too large and the emergency shortening is not enough (only possible with `LCM_MAX_ASSEMBLY_TOKENS` or `LCM_RESERVE_TOKENS_FLOOR` set), `lcm_status` reports `overflow_recovery_failed: true` and `overflow_recovery_failed_at` (UTC ISO-8601). `/lcm status` shows both fields while a warning or a timestamp is present. `lcm_doctor` and `/lcm doctor` warn only while the flag is set. Stored messages are safe. The warning clears when the chat falls below the compaction threshold, an ordinary compaction pass or `/compress` finishes without failure, a later emergency pass succeeds, or a session starts. No new summary is required. The timestamp stays until session reset or a restart, which clear both fields.
 
 When a session has cover notes, `lcm_status` reports their node and message counts in `dag.cover_notes`. `/lcm status` and `/lcm doctor` show the same counts as `cover_notes`. The message count covers stored source rows without a summary. Cover notes are excluded from the compression ratio and summary-quality diagnostics. If the note figures cannot be read, `lcm_status` reports both `dag.compression_ratio` and `dag.cover_notes` as `"unknown"`. With cover notes off, both commands name `LCM_COVER_NOTES_ENABLED` when their hidden-backlog estimate exceeds the note threshold. The estimate uses the active session’s rows. See the setting table before opting in.
 

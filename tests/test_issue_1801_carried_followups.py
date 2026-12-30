@@ -1,8 +1,7 @@
 """Read-only carried-time follow-ups through the public auto compiler."""
-import importlib.util
+
 import inspect
 import json
-from pathlib import Path
 import sqlite3
 
 import pytest
@@ -126,29 +125,6 @@ def test_date_filter_checks_only_selected_row(tmp_path, carried_first):
             assert result["direct_fact"]["exact_ref"] == refs[0]
             assert "Bali" in result["direct_fact"]["value"]
         assert engine._store.connection.total_changes == before
-
-
-def test_preanswer_hook_fails_open_for_fallback_and_sqlite(tmp_path, monkeypatch):
-    spec = importlib.util.spec_from_file_location("hermes_lcm.issue1801_plugin", Path(__file__).parents[1] / "__init__.py")
-    plugin = importlib.util.module_from_spec(spec)
-    plugin.__package__ = "hermes_lcm"
-    spec.loader.exec_module(plugin)
-    with engine_context(tmp_path, embeddings_enabled=False) as engine:
-        refs = plant(engine, ["My project status is green."])
-        engine._config.preanswer_evidence_enabled = True
-        engine._config.preanswer_evidence_mode = "requirements_v1"
-        monkeypatch.setattr(plugin, "_answer_ready_baseline", lambda *a: refs)
-        payload = {"user_message": "What is the project status?"}
-        with pytest.MonkeyPatch.context() as patcher:
-            patcher.setattr("hermes_lcm.evidence_compiler.compile_preanswer_evidence",
-                lambda *a, **k: {"status": "fallback", "reason": REASON, "next_path": "evidence_only"})
-            assert plugin._pre_llm_context(engine, payload) is None
-
-        def fail(*a, **k):
-            raise sqlite3.OperationalError("synthetic read failure")
-
-        monkeypatch.setattr(engine._store, "get_carried_stamp_ids", fail)
-        assert plugin._pre_llm_context(engine, payload) is None
 
 
 @pytest.mark.parametrize("day", ["February 10", "yesterday"])
