@@ -229,7 +229,7 @@ def test_native_recovery_replay_proof_survives_cold_restart(tmp_path, monkeypatc
         second.shutdown()
 
 
-def test_config_opt_in(monkeypatch):
+def test_removed_native_setting_is_still_read(monkeypatch):
     monkeypatch.delenv("LCM_NATIVE_RECOVERY", raising=False)
     assert LCMConfig.from_env().native_recovery is False
     monkeypatch.setenv("LCM_NATIVE_RECOVERY", "true")

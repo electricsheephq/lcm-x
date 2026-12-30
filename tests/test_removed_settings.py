@@ -15,6 +15,7 @@ from tests.test_issue_622_slow_load import _Ctx, _Manager, _install_host, _load_
 
 # One value for each removed setting that did something while the setting was alive.
 ONCE = {
+    "recall_guidance": "look",
     "proactive_recall_enabled": "true",
     "proactive_recall_min_score": "0.025",
     "proactive_recall_budget_tokens": "250",
@@ -42,6 +43,11 @@ ONCE = {
     "critical_budget_pressure_ratio": "0.9",
     "stub_first_exit_target_ratio": "0.5",
     "turn_start_defer_ceiling": "0.8",
+    "recall_grep_stemmed": "true",
+    "native_recovery": "true",
+    "cache_friendly_condensation_enabled": "true",
+    "cache_friendly_min_debt_groups": "3",
+    "large_output_transcript_gc_enabled": "true",
     "extraction_enabled": "true",
     "extraction_model": "test-model",
     "extraction_output_path": "test-notes",
@@ -54,8 +60,12 @@ ONCE = {
 }
 
 
+EARLIER = {"native_recovery": "v0.25.0", "cache_friendly_condensation_enabled": "v0.30.0",
+           "cache_friendly_min_debt_groups": "v0.30.0", "large_output_transcript_gc_enabled": "v0.30.0"}
+
+
 def line(name):
-    return f"LCM_{name.upper()} was removed in v0.36.0 and has no effect"
+    return f"LCM_{name.upper()} was removed in {EARLIER.get(name, 'v0.36.0')} and has no effect"
 
 
 def said(caplog):
@@ -109,7 +119,7 @@ def test_invalid_removed_env_value_gets_only_the_removal_warning(monkeypatch, ca
 
 @pytest.mark.parametrize("name", sorted(set(ONCE) & config._SUPPORTED_LCM_CONFIG_YAML_KEYS))
 def test_a_removed_setting_in_config_yaml_is_read_and_named(monkeypatch, caplog, name):
-    value = {bool: True, int: 3}[type(getattr(LCMConfig(), name))]
+    value = {bool: True, int: 3, str: "look"}[type(getattr(LCMConfig(), name))]
     monkeypatch.setattr(config, "_load_hermes_config_yaml", lambda *a, **k: {"lcm": {name: value}})
     loaded = LCMConfig.from_env()
     warn_removed_settings(loaded)
@@ -117,10 +127,10 @@ def test_a_removed_setting_in_config_yaml_is_read_and_named(monkeypatch, caplog,
     assert loaded.config_sources[name] == f"config_yaml:lcm.{name}"
     assert not loaded.ignored_config_yaml_lcm_keys and not loaded.config_source_warnings
 
-    monkeypatch.setenv(f"LCM_{name.upper()}", {bool: "false", int: "2"}[type(value)])  # the environment wins
+    monkeypatch.setenv(f"LCM_{name.upper()}", {bool: "false", int: "2", str: "v2"}[type(value)])  # the environment wins
     loaded = LCMConfig.from_env()
     assert loaded.config_sources[name] == f"env:LCM_{name.upper()}"
-    assert getattr(loaded, name) == {bool: False, int: 2}[type(value)]
+    assert getattr(loaded, name) == {bool: False, int: 2, str: "v2"}[type(value)]
 
 
 def test_the_engine_says_it_once_and_every_answer_stays_the_same(monkeypatch, tmp_path, caplog):
@@ -134,12 +144,15 @@ def test_the_engine_says_it_once_and_every_answer_stays_the_same(monkeypatch, tm
                 engine._store.append(session, {"role": role, "content": text}, conversation_id=session)
             raw = [engine.handle_tool_call("lcm_recall", {"query": "kiln glaze", "detail": detail, "limit": 2})
                    for detail in ("snippets", "answer_ready")]
+            raw.extend(engine.handle_tool_call("lcm_grep", {"query": query, "session_scope": "all"})
+                       for query in ("glaze", "glazes", "glaze OR kiln", '"blue glaze"', "missing"))
             status = json.loads(engine.handle_tool_call("lcm_status", {}))
             assert status["config"].keys().isdisjoint({
                 "dynamic_leaf_chunk_enabled", "deferred_maintenance_enabled", "deferred_maintenance_max_passes",
                 "critical_budget_pressure_ratio", "stub_first_exit_target_ratio", "turn_start_defer_ceiling",
+                "cache_friendly_condensation_enabled", "cache_friendly_min_debt_groups",
             })
-            assert all(json.loads(answer)["hits"] for answer in raw)
+            assert all(json.loads(answer)["hits"] for answer in raw[:2])
             return raw, engine.get_tool_schemas()
 
     for name, value in ONCE.items():
@@ -215,3 +228,10 @@ def test_removed_rollup_setting_keeps_turn_and_maintenance_behavior(
                 assert said(caplog) == [line(setting)]
         finally:
             engine.shutdown()
+
+
+@pytest.mark.parametrize("value, said_so", [("v2", True), (" LOOK ", True), ("V1", False), ("", False)])
+def test_the_values_of_the_old_guidance(monkeypatch, caplog, value, said_so):
+    monkeypatch.setenv("LCM_RECALL_GUIDANCE", value)
+    warn_removed_settings(LCMConfig.from_env())
+    assert said(caplog) == [line("recall_guidance")] * said_so

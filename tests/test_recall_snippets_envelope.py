@@ -21,20 +21,18 @@ def dated_delivery():
     return d
 
 
-@pytest.mark.parametrize("guidance", [False, True])
-def test_fitting_responses_match_main_bytes(guidance):
+def test_fitting_responses_match_main_bytes():
     d = make_delivery((1300,) * 6)
-    raw = d.invoke(limit=4, guidance_v2=guidance)
-    assert raw == json.loads(GOLDEN.read_text())[f"{guidance}-score-plain"]
+    raw = d.invoke(limit=4)
+    assert raw == json.loads(GOLDEN.read_text())["False-score-plain"]
     assert "query_truncated" not in json.loads(raw)
 
 
-@pytest.mark.parametrize("guidance", [False, True])
-def test_fitting_5000_character_query_matches_main_bytes(guidance):
+def test_fitting_5000_character_query_matches_main_bytes():
     d = make_delivery((1300,) * 6)
-    expected = json.loads(json.loads(GOLDEN.read_text())[f"{guidance}-score-plain"])
+    expected = json.loads(json.loads(GOLDEN.read_text())["False-score-plain"])
     expected["query"] = "q" * 5000
-    raw = d.invoke(query=expected["query"], limit=4, guidance_v2=guidance)
+    raw = d.invoke(query=expected["query"], limit=4)
     assert len(raw) < 64_000
     assert raw == json.dumps(expected)
     assert "query_truncated" not in json.loads(raw)
@@ -161,8 +159,7 @@ def test_optional_event_time_marker_never_evicts_a_hit(reason):
 
 def test_fitting_refreshes_provenance_to_a_fixed_point():
     d = make_delivery((1300,) * 12)
-    kwargs = dict(session_floor_info=dict(requested=12, achieved=12, promoted=0, delivered=None),
-                  fts_anchor_info=dict(fired=True, position=12, delivered=None),
+    kwargs = dict(fts_anchor_info=dict(fired=True, position=12, delivered=None),
                   arm_order=["chunk", "fts"], arm_weights=[1.0, 1.0],
                   arm_hits={"fts": [d.entries[-1]["hit"]]})
     baseline = d.invoke(**deepcopy(kwargs))
@@ -170,7 +167,6 @@ def test_fitting_refreshes_provenance_to_a_fixed_point():
     result = json.loads(raw)
     assert len(raw) <= len(baseline) - 1
     assert result["total_results"] == len(result["hits"]) == 11
-    assert result["provenance"]["session_floor"]["delivered"] == 11
     assert result["provenance"]["fts_anchor"]["delivered"] is False
     assert result["response_cap_truncated"] is True
 

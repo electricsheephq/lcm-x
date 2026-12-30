@@ -142,7 +142,6 @@ def test_messages_the_model_still_reads_stay_last(recall):
 @pytest.mark.parametrize("settings, args", [
     ({}, {"detail": "answer_ready"}),
     ({"recall_reference_strict": False}, {"detail": "answer_ready"}),
-    ({}, {"min_sessions": 3}),
 ])
 def test_modes_that_choose_messages_by_what_is_shown_stay_as_they_were(recall, settings, args):
     assert "B" in recall.ask()[0]

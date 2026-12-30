@@ -1259,8 +1259,8 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("condensation_fanin", "LCM_CONDENSATION_FANIN", int),
     _EnvFieldSpec("dynamic_leaf_chunk_enabled", "LCM_DYNAMIC_LEAF_CHUNK_ENABLED", bool, removed="v0.36.0"),
     _EnvFieldSpec("dynamic_leaf_chunk_max", "LCM_DYNAMIC_LEAF_CHUNK_MAX", int),
-    _EnvFieldSpec("cache_friendly_condensation_enabled", "LCM_CACHE_FRIENDLY_CONDENSATION_ENABLED", bool),
-    _EnvFieldSpec("cache_friendly_min_debt_groups", "LCM_CACHE_FRIENDLY_MIN_DEBT_GROUPS", int),
+    _EnvFieldSpec("cache_friendly_condensation_enabled", "LCM_CACHE_FRIENDLY_CONDENSATION_ENABLED", bool, removed="v0.30.0"),
+    _EnvFieldSpec("cache_friendly_min_debt_groups", "LCM_CACHE_FRIENDLY_MIN_DEBT_GROUPS", int, removed="v0.30.0"),
     _EnvFieldSpec("deferred_maintenance_enabled", "LCM_DEFERRED_MAINTENANCE_ENABLED", bool, removed="v0.36.0"),
     _EnvFieldSpec("deferred_maintenance_max_passes", "LCM_DEFERRED_MAINTENANCE_MAX_PASSES", int, removed="v0.36.0"),
     _EnvFieldSpec("critical_budget_pressure_ratio", "LCM_CRITICAL_BUDGET_PRESSURE_RATIO", float, removed="v0.36.0"),
@@ -1318,12 +1318,12 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
         "LCM_LARGE_OUTPUT_ACTIVE_REPLAY_STUB_AGED_THRESHOLD_TOKENS",
         int,
     ),
-    _EnvFieldSpec("large_output_transcript_gc_enabled", "LCM_LARGE_OUTPUT_TRANSCRIPT_GC_ENABLED", bool),
+    _EnvFieldSpec("large_output_transcript_gc_enabled", "LCM_LARGE_OUTPUT_TRANSCRIPT_GC_ENABLED", bool, removed="v0.30.0"),
     _EnvFieldSpec("stub_first_exit_target_ratio", "LCM_STUB_FIRST_EXIT_TARGET_RATIO", float, removed="v0.36.0"),
     _EnvFieldSpec("depth_target_ratio", "LCM_DEPTH_TARGET_RATIO", float),
     _EnvFieldSpec("summary_prefix_target_ratio", "LCM_SUMMARY_PREFIX_TARGET_RATIO", float),
     _EnvFieldSpec("summary_model", "LCM_SUMMARY_MODEL", str),
-    _EnvFieldSpec("native_recovery", "LCM_NATIVE_RECOVERY", bool),
+    _EnvFieldSpec("native_recovery", "LCM_NATIVE_RECOVERY", bool, removed="v0.25.0"),
     _EnvFieldSpec("survival_fit", "LCM_SURVIVAL_FIT", bool),
     _EnvFieldSpec("survival_fit_notice", "LCM_SURVIVAL_FIT_NOTICE", str),
     _EnvFieldSpec("survival_reserve", "LCM_SURVIVAL_RESERVE", float),
@@ -1359,10 +1359,10 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("recall_later_statements", "LCM_RECALL_LATER_STATEMENTS", int, "v0.36.0"),
     _EnvFieldSpec("recall_min_sessions", "LCM_RECALL_MIN_SESSIONS", int, "v0.36.0"),
     _EnvFieldSpec("recall_session_hints", "LCM_RECALL_SESSION_HINTS", bool, "v0.36.0"),
-    _EnvFieldSpec("recall_guidance", "LCM_RECALL_GUIDANCE", str),
+    _EnvFieldSpec("recall_guidance", "LCM_RECALL_GUIDANCE", str, removed="v0.36.0"),
     _EnvFieldSpec("recall_fts_anchor", "LCM_RECALL_FTS_ANCHOR", bool),
     _EnvFieldSpec("recall_recency_floor", "LCM_RECALL_RECENCY_FLOOR", float),
-    _EnvFieldSpec("recall_grep_stemmed", "LCM_RECALL_GREP_STEMMED", bool),
+    _EnvFieldSpec("recall_grep_stemmed", "LCM_RECALL_GREP_STEMMED", bool, removed="v0.36.0"),
     _EnvFieldSpec("proactive_recall_enabled", "LCM_PROACTIVE_RECALL_ENABLED", bool, removed="v0.36.0"),
     _EnvFieldSpec("proactive_recall_min_score", "LCM_PROACTIVE_RECALL_MIN_SCORE", float, removed="v0.36.0"),
     _EnvFieldSpec("proactive_recall_budget_tokens", "LCM_PROACTIVE_RECALL_BUDGET_TOKENS", int, removed="v0.36.0"),
@@ -1433,8 +1433,7 @@ _PARSER_BY_TYPE = {
 # Fields whose env reading needs provenance tracking or a computed default;
 # ``from_env`` handles these explicitly, so the uniform loop skips them.
 _SOURCE_TRACKED_ENV_FIELDS = frozenset({
-    "recall_guidance",
-    "recall_recency_floor", "recall_grep_stemmed",
+    "recall_recency_floor",
     "large_output_active_replay_stub_threshold_tokens",
     "large_output_active_replay_stub_aged_threshold_tokens",
     "fresh_tail_count",
@@ -1510,9 +1509,9 @@ class LCMConfig:
     dynamic_leaf_chunk_enabled: bool = False
     # Upper bound for a single leaf outside the threshold sweep.
     dynamic_leaf_chunk_max: int = 40_000
-    # Removed in v0.30.0; parsed and ignored (#1246)
+    # Removed in v0.30.0; read and ignored.
     cache_friendly_condensation_enabled: bool = False
-    # Removed in v0.30.0; parsed and ignored (#1246)
+    # Removed in v0.30.0; read and ignored.
     cache_friendly_min_debt_groups: int = 2
     # Removed in v0.36.0; read and ignored.
     deferred_maintenance_enabled: bool = False
@@ -1618,7 +1617,7 @@ class LCMConfig:
     # stubbed from this many tokens. 0 = use the first-sight threshold above; a
     # value above the first-sight threshold is capped at it.
     large_output_active_replay_stub_aged_threshold_tokens: int = 2_000
-    # Removed in v0.30.0; parsed and ignored (#1246)
+    # Removed in v0.30.0; read and ignored.
     large_output_transcript_gc_enabled: bool = False
 
     # -- Models ---
@@ -1740,7 +1739,7 @@ class LCMConfig:
     recall_later_statements: int = 0  # Removed in v0.36.0; read and ignored.
     # Preserve today's recency prior; 1.0 disables decay, including undated hits.
     recall_recency_floor: float = 0.5
-    # Opt-in Porter-index grep and relevance ordering for an implicit-sort OR query.
+    # Removed in v0.36.0; read and ignored.
     recall_grep_stemmed: bool = False
     # lcm_recall FTS anchor slot: with two or more arms, the FTS arm's best
     # message is kept inside the delivered window (at most one session evicted).
@@ -1749,7 +1748,7 @@ class LCMConfig:
     recall_fts_anchor: bool = True
     recall_min_sessions: int = 0  # Removed in v0.36.0; read and ignored.
     recall_session_hints: bool = False  # Removed in v0.36.0; read and ignored.
-    recall_guidance: str = "v1"
+    recall_guidance: str = "v1"  # Removed in v0.36.0; read and ignored.
     proactive_recall_enabled: bool = False  # Removed in v0.36.0; read and ignored.
     proactive_recall_min_score: float = 0.01  # Removed in v0.36.0; read and ignored.
     proactive_recall_budget_tokens: int = 500  # Removed in v0.36.0; read and ignored.
@@ -1856,7 +1855,7 @@ class LCMConfig:
 
     # Appended for positional-constructor compatibility with every field that
     # predates native recovery. Keyword construction remains preferred.
-    # Removed in v0.25.0; parsed and ignored.
+    # Removed in v0.25.0; read and ignored.
     native_recovery: bool = False
     # #582: fit an over-window compress() result by dropping the oldest stored user turns (never a row).
     survival_fit: bool = True
@@ -2061,27 +2060,13 @@ class LCMConfig:
         )
         _record("recall_recency_floor", floor_source
                 if len(config_source_warnings) == warning_count else "default")
+        # Preserve default provenance shown by lcm_status for the retired YAML key.
         _record("recall_grep_stemmed", "default")
 
         for name in ("embedding_query_prefix", "embedding_document_prefix"):
             if isinstance(prefix_yaml, dict) and isinstance(prefix_yaml.get(name), str):
                 setattr(c, name, prefix_yaml[name])
 
-        for name, expected in (("recall_guidance", "v1, v2 or look"), ("recall_grep_stemmed", "bool")):
-            key = "LCM_" + name.upper()
-            raw = env.get(key, "").strip()
-            value = raw or (prefix_yaml.get(name, getattr(c, name)) if isinstance(prefix_yaml, dict) else getattr(c, name))
-            source = f"env:{key}" if raw else (f"config_yaml:lcm.{name}"
-                if isinstance(prefix_yaml, dict) and name in prefix_yaml else "default")
-            if expected == "bool" and raw:
-                value = _PARSER_BY_TYPE[bool](key, None)
-            if name == "recall_guidance" and isinstance(value, str):
-                value = value.strip().lower()
-            valid = isinstance(value, bool) if expected == "bool" else value in ("v1", "v2", "look")
-            setattr(c, name, value if valid else getattr(cls, name))
-            if raw or source != "default":
-                _record(name, source if valid else "default", None if valid else
-                        f"invalid {'env ' + key if raw else 'config.yaml lcm.' + name} ignored; expected {expected}")
 
         # Parse removed settings without normal diagnostics. The engine reports removal once.
         invalid_removed = object()

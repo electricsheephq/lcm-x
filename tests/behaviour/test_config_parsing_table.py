@@ -37,19 +37,16 @@ STRING = (D, *VALUES[1:])
 CONFIG_ROWS = (
     # config._parse_bool_env -> LCMConfig.from_env (construction time).
     ('fresh_tail_pressure_yield_enabled', 'LCM_FRESH_TAIL_PRESSURE_YIELD_ENABLED', 'bool', True),
-    ('cache_friendly_condensation_enabled', 'LCM_CACHE_FRIENDLY_CONDENSATION_ENABLED', 'bool', False),
     ('threshold_full_sweep_enabled', 'LCM_THRESHOLD_FULL_SWEEP_ENABLED', 'bool', True),
     ('sensitive_patterns_enabled', 'LCM_SENSITIVE_PATTERNS_ENABLED', 'bool', False),
     ('embedding_privacy_enabled', 'LCM_EMBEDDING_PRIVACY_ENABLED', 'bool', None),
     ('large_output_externalization_enabled', 'LCM_LARGE_OUTPUT_EXTERNALIZATION_ENABLED', 'bool', True),
     ('host_row_recovery_enabled', 'LCM_HOST_ROW_RECOVERY_ENABLED', 'bool', False),
     ('large_output_active_replay_stubbing_enabled', 'LCM_LARGE_OUTPUT_ACTIVE_REPLAY_STUBBING_ENABLED', 'bool', True),
-    ('large_output_transcript_gc_enabled', 'LCM_LARGE_OUTPUT_TRANSCRIPT_GC_ENABLED', 'bool', False),
     ('embedding_request_fill', 'LCM_EMBEDDING_REQUEST_FILL', 'float', 0.0),
     ('embedding_auto_catchup_enabled', 'LCM_EMBEDDING_AUTO_CATCHUP_ENABLED', 'bool', True),
     ('depth_target_ratio', 'LCM_DEPTH_TARGET_RATIO', 'float', 0.6),
     ('summary_prefix_target_ratio', 'LCM_SUMMARY_PREFIX_TARGET_RATIO', 'float', 0.0),
-    ('native_recovery', 'LCM_NATIVE_RECOVERY', 'bool', False),
     ('survival_fit', 'LCM_SURVIVAL_FIT', 'bool', True),
     ('survival_fit_notice', 'LCM_SURVIVAL_FIT_NOTICE', 'str', 'chat'),
     ('embeddings_enabled', 'LCM_EMBEDDINGS_ENABLED', 'bool', True),
@@ -57,9 +54,7 @@ CONFIG_ROWS = (
     ('rerank_enabled', 'LCM_RERANK_ENABLED', 'bool', False),
     ('recall_reference_strict', 'LCM_RECALL_REFERENCE_STRICT', 'bool', True),
     ('recall_recency_floor', 'LCM_RECALL_RECENCY_FLOOR', 'float', 0.5),
-    ('recall_grep_stemmed', 'LCM_RECALL_GREP_STEMMED', 'bool', False),
     ('recall_fts_anchor', 'LCM_RECALL_FTS_ANCHOR', 'bool', True),
-    ('recall_guidance', 'LCM_RECALL_GUIDANCE', 'str', 'v1'),
     ('recall_summary_event_time', 'LCM_RECALL_SUMMARY_EVENT_TIME', 'bool', False),
     ('preanswer_evidence_enabled', 'LCM_PREANSWER_EVIDENCE_ENABLED', 'bool', False),
     ('selective_compiler_enabled', 'LCM_SELECTIVE_COMPILER_ENABLED', 'bool', False),
@@ -100,7 +95,6 @@ CONFIG_ROWS = (
     ('incremental_max_depth', 'LCM_INCREMENTAL_MAX_DEPTH', 'int', 3),
     ('condensation_fanin', 'LCM_CONDENSATION_FANIN', 'int', 4),
     ('dynamic_leaf_chunk_max', 'LCM_DYNAMIC_LEAF_CHUNK_MAX', 'int', 40000),
-    ('cache_friendly_min_debt_groups', 'LCM_CACHE_FRIENDLY_MIN_DEBT_GROUPS', 'int', 2),
     ('summary_prefix_target_tokens', 'LCM_SUMMARY_PREFIX_TARGET_TOKENS', 'int', 0),
     ('l3_truncate_tokens', 'LCM_L3_TRUNCATE_TOKENS', 'int', 512),
     ('max_assembly_tokens', 'LCM_MAX_ASSEMBLY_TOKENS', 'int', 0),
@@ -182,7 +176,6 @@ SPECIAL = {
     "embeddings_enabled": FLAG,  # R3: unset local ON; invalid/blank stays OFF.
     "embedding_provider": (D, D, *VALUES[2:]),  # R4: blank provider follows unset local default.
     "survival_fit_notice": ("chat",) * 16,
-    "recall_guidance": ("v1",) * 16,
     "fresh_tail_max_tokens": (D, D, D, D, 1, 0, D, D, D, D, D, D, D, 0, D, HUGE),
     "leaf_target_ratio": (D, D, D, D, 1.0, D, D, D, D, D, D, D, D, D, 0.5, D),
     "leaf_target_min_tokens": (D, D, D, D, 1, D, D, D, D, D, D, D, D, D, D, D),
@@ -236,60 +229,6 @@ def isolated_environment(monkeypatch):
     monkeypatch.setattr(config, "_host_message_uid_mode_warned", False)
     monkeypatch.setattr(config, "_ingest_ledger_mode_warned", False)
     monkeypatch.setattr(config, "_sqlite_mmap_size_warned", False)
-
-
-@pytest.mark.parametrize("env", [False, True])
-def test_recall_guidance_yaml(monkeypatch, tmp_path, env):
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    monkeypatch.setattr(config, "_load_hermes_config_yaml", lambda *a: {
-        "lcm": {"recall_guidance": "v2"}})
-    if env:
-        monkeypatch.setenv("LCM_RECALL_GUIDANCE", "v1")
-    cfg = config.LCMConfig.from_env()
-    assert cfg.recall_guidance == ("v1" if env else "v2")
-    assert "recall_guidance" not in cfg.ignored_config_yaml_lcm_keys
-    assert cfg.config_sources["recall_guidance"] == ("env:LCM_RECALL_GUIDANCE" if env else "config_yaml:lcm.recall_guidance")
-
-
-@pytest.mark.parametrize("guidance", [2, "unknown", None])
-def test_invalid_recall_guidance_yaml(monkeypatch, guidance):
-    monkeypatch.setattr(config, "_load_hermes_config_yaml", lambda *a: {"lcm": {"recall_guidance": guidance}})
-    cfg = config.LCMConfig.from_env()
-    assert cfg.recall_guidance == "v1"
-    assert any("invalid config.yaml lcm.recall_guidance" in w for w in cfg.config_source_warnings)
-    assert cfg.config_sources["recall_guidance"] == "default"
-    assert "recall_guidance" not in cfg.ignored_config_yaml_lcm_keys
-
-
-@pytest.mark.parametrize("raw", ["V2", " v2 ", "look", " LOOK "])
-@pytest.mark.parametrize("yaml", [False, True])
-def test_recall_guidance_normalizes_case_and_spaces(monkeypatch, raw, yaml):
-    if yaml:
-        monkeypatch.setattr(config, "_load_hermes_config_yaml", lambda *a: {"lcm": {"recall_guidance": raw}})
-    else:
-        monkeypatch.setenv("LCM_RECALL_GUIDANCE", raw)
-    assert config.LCMConfig.from_env().recall_guidance == raw.strip().lower()
-
-
-@pytest.mark.parametrize("name,yaml_value,default", [
-    ("recall_guidance", "v2", "v1"),
-])
-@pytest.mark.parametrize("raw", ["", " \t", "invalid"])
-@pytest.mark.parametrize("yaml", [False, True])
-def test_recall_guidance_empty_invalid_env(monkeypatch, name, yaml_value, default, raw, yaml):
-    monkeypatch.setattr(config, "_load_hermes_config_yaml", lambda *a: {
-        "lcm": {name: yaml_value} if yaml else {}})
-    key = "LCM_" + name.upper()
-    monkeypatch.setenv(key, raw)
-    cfg = config.LCMConfig.from_env()
-    invalid = bool(raw.strip())
-    assert getattr(cfg, name) == (yaml_value if yaml and not invalid else default)
-    assert cfg.config_sources.get(name, "default") == (f"config_yaml:lcm.{name}" if yaml and not invalid else "default")
-    warnings = [w for w in cfg.config_source_warnings if key in w]
-    assert bool(warnings) is invalid
-    if invalid:
-        assert "invalid env " + key in warnings[0]
-        assert warnings[0].endswith("expected v1, v2 or look")
 
 
 @pytest.fixture(scope="module")

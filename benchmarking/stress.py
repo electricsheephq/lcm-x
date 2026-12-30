@@ -640,7 +640,6 @@ def _case_redaction_and_externalization_boundaries(run: StressRun) -> None:
         sensitive_patterns=["api_key", "bearer_token", "password_assignment", "private_key"],
         large_output_externalization_enabled=True,
         large_output_externalization_threshold_chars=500,
-        large_output_transcript_gc_enabled=True,
         fresh_tail_count=4,
         leaf_chunk_tokens=100,
     )
@@ -848,7 +847,6 @@ def _case_lifecycle_soak_and_profile_rebinds(run: StressRun) -> None:
         dynamic_leaf_chunk_max=300,
         large_output_externalization_enabled=True,
         large_output_externalization_threshold_chars=400,
-        large_output_transcript_gc_enabled=True,
         new_session_retain_depth=-1,
     )
 
@@ -1120,7 +1118,6 @@ def _profile_rebind_probe(run: StressRun, case: str) -> dict[str, Any]:
         context_threshold=0.50,
         large_output_externalization_enabled=True,
         large_output_externalization_threshold_chars=300,
-        large_output_transcript_gc_enabled=True,
     )
     engine = LCMEngine(config=cfg, hermes_home=str(profile_a))
     engine.update_model("stress-model", 4_000, provider="benchmark")
