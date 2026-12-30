@@ -95,6 +95,10 @@ def route_selective_recall(
     text = " ".join(str(question or "").casefold().split())
     # The explicit date is an anchor, not by itself a reason to expand memory.
     cues = (
+        # French: look for personal history, not every date or arithmetic question.
+        r"\b(?:te souviens-tu|tu te souviens|rappelle-moi|te rappelles-tu)\b",
+        r"\b(?:ma|mon|mes|nos|notre) (?:dernières?|derniers?|précédente?s?|préférences?|habitudes?)\b",
+        r"\b(?:quand|combien|à quelle date)\b.{0,100}\b(?:j['’]|je |on a |nous |avons-nous|ai-je|as-tu|tu |mon |ma |mes |nos |notre )",
         r"\bwhen\b",
         r"\b(?:today|yesterday|tomorrow)\b",
         r"\b(?:day|days|week|weeks|month|months|year|years)\s+ago\b",
