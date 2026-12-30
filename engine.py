@@ -4529,7 +4529,7 @@ class LCMEngine(
                 group = EngineUnloadGroup.for_engine(self)
                 unload_gate = None if post_unload_schedule else (group.closing if group is not None else None)
                 if scheduler.schedule(key, job, owner=self._rollup_maintenance_owner, gate=unload_gate,
-                                      delay=_SEED_RETRY_SECONDS if seed_retries else 0.0, defer=bool(seed)):
+                                      delay=_SEED_RETRY_SECONDS if seed_retries else 0.0, defer=True):
                     pending.after_compaction |= after_compaction
                     # A fresh compaction coalesced with a continuation still gets its initial retry.
                     pending.initial_catchup |= after_compaction and not continuation
