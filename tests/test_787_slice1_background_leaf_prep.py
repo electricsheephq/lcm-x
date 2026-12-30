@@ -1,4 +1,4 @@
-"""#787 slice 1: background leaf preparation (default off) and promotion at the threshold crossing.
+"""#787 slice 1: background leaf preparation and promotion at the threshold crossing.
 
 The provider stands in at ``escalation._invoke_summary_llm``, so the real escalation chain, its breaker keys and
 spend guards run on both the worker and the turn thread. Every test uses its own process-wide preparation state.
@@ -188,12 +188,12 @@ def _crossing_view(engine) -> list[dict]:
 # 1. off ------------------------------------------------------------------------------------------------------
 
 
-def test_setting_defaults_off_and_parses_like_the_other_booleans(monkeypatch):
-    assert LCMConfig().background_leaf_prep_enabled is False
+def test_setting_defaults_on_and_parses_like_the_other_booleans(monkeypatch, shipped_defaults):
+    assert LCMConfig().background_leaf_prep_enabled is True
     assert (
         LCMConfig().background_leaf_prep_max_calls,
         LCMConfig().background_leaf_prep_window_s,
-    ) == (8, 600.0)
+    ) == (12, 600.0)
     monkeypatch.setenv("LCM_BACKGROUND_LEAF_PREP_ENABLED", "true")
     monkeypatch.setenv("LCM_BACKGROUND_LEAF_PREP_MAX_CALLS", "3")
     monkeypatch.setenv("LCM_BACKGROUND_LEAF_PREP_WINDOW_S", "60")
@@ -341,7 +341,6 @@ def test_summary_carrier_with_unmapped_glued_row_rejects_prepared_chain(
 
     match = engine._match_prepared_leaf(
         view, view, [], set(), engine.threshold_tokens + 1,
-        tokens.count_messages_tokens(view),
     )
 
     assert match is None
@@ -456,7 +455,6 @@ def test_session_rebind_rejects_with_binding_changed(engine, provider, _isolated
         [],
         set(),
         engine.threshold_tokens + 1,
-        tokens.count_messages_tokens(view),
     )
 
     assert match is None
@@ -780,6 +778,16 @@ def test_worker_has_its_own_spend_guard(engine, provider, _isolated):
     )
 
 
+def test_one_slot_allows_an_explicit_opt_in(tmp_path, engine, provider, _isolated, monkeypatch, shipped_defaults):
+    (tmp_path / "config.yaml").write_text("auxiliary:\n  compression:\n    max_concurrency: 1\n")
+    monkeypatch.setenv("LCM_BACKGROUND_LEAF_PREP_ENABLED", "true")
+    config = LCMConfig.from_env()
+    assert config.background_leaf_prep_enabled
+    engine._config.config_sources = config.config_sources
+    _turn_end(engine, _crossing_view(engine))
+    assert provider.calls and _isolated.counters["prepared"] >= 1
+
+
 def test_host_single_aux_slot_turns_the_worker_off(
     tmp_path, engine, provider, _isolated
 ):
@@ -1084,15 +1092,9 @@ def test_never_prepares_inside_the_fresh_tail(tmp_path, provider, _isolated):
 
 
 def test_sweep_chunk_matches_the_foreground_choice(engine):
-    for raw in (0, 5_000, 50_000):
-        assert leaf_prep.working_leaf_chunk_tokens(
-            engine._config, engine.context_length, raw
-        ) == engine._working_leaf_chunk_tokens(raw)
-    engine._config.dynamic_leaf_chunk_enabled = True
-    for raw in (0, 5_000, 50_000):
-        assert leaf_prep.working_leaf_chunk_tokens(
-            engine._config, engine.context_length, raw
-        ) == engine._working_leaf_chunk_tokens(raw)
+    assert leaf_prep.working_leaf_chunk_tokens(
+        engine._config, engine.context_length
+    ) == engine._working_leaf_chunk_tokens()
 
 
 def test_spend_guard_remaining_records_nothing():

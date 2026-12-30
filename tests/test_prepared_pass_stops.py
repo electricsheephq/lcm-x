@@ -62,7 +62,7 @@ def test_a_pass_with_prepared_leaves_ends_without_a_call(ready, caplog):
     assert [(row["role"], row["content"]) for row in result][-len(kept):] == kept
     assert result[-3]["tool_calls"] == [call] and result[-2]["tool_call_id"] == call["id"]
     status = engine._last_threshold_full_sweep
-    line = leaf_prep.levels(engine.threshold_tokens, engine.context_length, engine._working_leaf_chunk_tokens(0))[1]
+    line = leaf_prep.levels(engine.threshold_tokens, engine.context_length, engine._working_leaf_chunk_tokens())[1]
     assert status["stop_reason"] == "prepared_leaves_promoted" and status["status"] == "completed"
     assert status["depth_target_met"] is False and status["prepared_stop_line_tokens"] == line
     assert status["depth_target_tokens"] < tokens.count_messages_tokens(result) <= line
@@ -124,14 +124,16 @@ def test_a_due_merge_waits_only_while_the_block_is_small(ready, times, merged):
         assert engine._last_threshold_full_sweep["stop_reason"] == "prepared_leaves_promoted"
 
 
-def test_with_one_prepared_leaf_the_pass_goes_on_to_the_stop_line_only(ready):
+def test_one_prepared_leaf_and_one_fitting_call_stop_even_above_the_low_water(ready):
     engine, view, chain, events = ready(leaves=1, times=0.9)
-    _compress(engine, view)
-    calls = events.count("leaf")
-    assert events[0] == "promote" and calls and "condense" not in events
+    before = _rows(engine)
+    result = _compress(engine, view)
+    # Reaching low water would cost another call. No survival cut is needed to return this list.
+    assert events == ["promote", "leaf"]
     status = engine._last_threshold_full_sweep
-    assert status["stop_reason"] == "prepared_leaves_promoted" and status["leaf_passes"] == calls + 1
-    assert status["whole_prompt_tokens_after"] <= status["prepared_stop_line_tokens"]
+    assert status["stop_reason"] == "soft_target_reached" and status["leaf_passes"] == 2
+    assert _rows(engine) == before and result[-2:] == view[-2:]
+    assert all(f"node {node.node_id})]" in str(result) for node in engine._summary_frontier_nodes())
 
 
 def test_prepared_merges_are_used_and_bring_the_pass_under_the_line(ready, caplog):
@@ -248,7 +250,7 @@ def test_a_compaction_with_a_topic_goes_on(ready):
 def test_what_is_low_enough(ready, target, addend, saved, enough):
     """The line is the low water, or the depth target when that is higher; the current load addend counts."""
     engine, view, chain, events = ready()
-    line = leaf_prep.levels(engine.threshold_tokens, engine.context_length, engine._working_leaf_chunk_tokens(0))[1]
+    line = leaf_prep.levels(engine.threshold_tokens, engine.context_length, engine._working_leaf_chunk_tokens())[1]
     state = compaction._CompressionState(
         promoted_leaves=1, prep_enabled=True, depth_target_tokens=target, depth_load_addend=addend, estimated_active_tokens=int(line) - 1_000)
     assert engine._prepared_work_is_enough(state, saved=saved) is enough

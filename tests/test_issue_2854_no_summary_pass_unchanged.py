@@ -164,15 +164,15 @@ def test_no_leaf_exit(open_engine, monkeypatch, uid_mode, summaries, exit_name, 
         options.update(max_assembly_tokens=100_000, l3_truncate_tokens=2,
                        large_output_externalization_enabled=False, large_output_active_replay_stubbing_enabled=False)
     if exit_name == "below-threshold-cleanup":
-        options.update(leaf_chunk_tokens=100, fresh_tail_pressure_yield_enabled=False,
-                       deferred_maintenance_enabled=True, critical_budget_pressure_ratio=0.5)
+        options.update(leaf_chunk_tokens=100, fresh_tail_pressure_yield_enabled=False)
     engine = open_engine(**options)
     observed = 24_000
     if exit_name == "below-threshold-cleanup":
         observed = count_messages_tokens(view)
         engine.threshold_tokens = 10 * observed
         engine.context_length = int(observed * 1.6)
-        assert engine.should_compress_preflight(view)
+        engine.ingest(view)
+        assert engine._mark_below_threshold_maintenance()
         assert engine._compaction_request.below_threshold_cleanup_only
     else:
         engine.ingest(deepcopy(view))
@@ -422,7 +422,7 @@ def test_new_condensation_is_assembled(open_engine, uid_mode, summaries):
 
 @pytest.mark.parametrize("repair", ["store-update", "doctor-command"])
 def test_replayed_head_refreshes_after_in_place_repair(open_engine, monkeypatch, repair):
-    engine = open_engine(survival_fit=False, dynamic_leaf_chunk_enabled=False)
+    engine = open_engine(survival_fit=False)
     original = f"Truncated earlier turns.{_L3_TRUNCATION_MARKER}\nExpand for details about: old turns"
     monkeypatch.setattr(engine_module, "summarize_with_escalation", lambda **_: (original, 3))
     previous = published_head(engine)
@@ -454,7 +454,7 @@ def test_replayed_head_refreshes_after_in_place_repair(open_engine, monkeypatch,
 
 
 def test_replayed_head_does_not_count_a_quoted_header(open_engine, monkeypatch):
-    engine = open_engine(survival_fit=False, dynamic_leaf_chunk_enabled=False)
+    engine = open_engine(survival_fit=False)
     quoted_header = "[Recent Summary (d0, node 2)]"
     summary = f"A quoted header follows.\n\n---\n\n{quoted_header}\nQuotation ends here."
     monkeypatch.setattr(engine_module, "summarize_with_escalation", lambda **_: (summary, 1))
@@ -478,7 +478,7 @@ def test_replayed_head_does_not_count_a_quoted_header(open_engine, monkeypatch):
 
 
 def test_replayed_head_keeps_a_summary_with_an_internal_separator(open_engine, monkeypatch):
-    engine = open_engine(survival_fit=False, dynamic_leaf_chunk_enabled=False)
+    engine = open_engine(survival_fit=False)
     summary = "Earlier turns.\n\n---\n\nFurther details."
     monkeypatch.setattr(engine_module, "summarize_with_escalation", lambda **_: (summary, 1))
     previous = published_head(engine)
@@ -524,7 +524,7 @@ def test_stub_first_still_rewrites(open_engine, summaries):
     engine = open_engine(leaf_chunk_tokens=1000, fresh_tail_pressure_yield_enabled=False,
                          large_output_externalization_enabled=True,
                          large_output_externalization_threshold_chars=1_000_000,
-                         large_output_active_replay_stubbing_enabled=True, deferred_maintenance_enabled=True)
+                         large_output_active_replay_stubbing_enabled=True)
     engine.threshold_tokens = 12_000
     view = tool_view()
     output = engine.compress(view, current_tokens=count_messages_tokens(view))

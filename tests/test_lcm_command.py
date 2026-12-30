@@ -275,7 +275,7 @@ def test_lcm_status_does_not_report_invalid_env_as_effective_source(tmp_path, mo
 
     payload = json.loads(lcm_tools.lcm_status({}, engine=engine))
 
-    assert payload["config"]["leaf_chunk_tokens"] == 24000
+    assert payload["config"]["leaf_chunk_tokens"] == 24_000  # Unknown endpoint keeps foreground size.
     assert payload["config_sources"]["leaf_chunk_tokens"] == "default"
     assert any("LCM_LEAF_CHUNK_TOKENS" in warning for warning in payload["config_source_warnings"])
 
@@ -880,7 +880,10 @@ def test_lcm_doctor_distinguishes_observations_from_recommended_actions(tmp_path
     engine._session_platform = "telegram"
     engine._conversation_id = "live-session"
     engine._lifecycle.bind_session("live-session")
-    engine._lifecycle.record_debt("live-session", kind="raw_backlog", size_estimate=321)
+    engine._lifecycle.connection.execute(
+        "UPDATE lcm_lifecycle_state SET debt_kind='raw_backlog', debt_size_estimate=321 WHERE conversation_id='live-session'"
+    )
+    engine._lifecycle.connection.commit()
     engine._store.append("cron_20260414", {"role": "user", "content": "scheduled report"}, token_estimate=12)
 
     result = handle_lcm_command("doctor", engine)

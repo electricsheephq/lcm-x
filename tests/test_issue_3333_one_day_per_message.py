@@ -575,7 +575,8 @@ def test_with_the_switch_off_a_day_is_built_as_before(world, monkeypatch, why):
         if why in ("unknown-size", "many-behind-a-summary"):
             conn.execute("UPDATE summary_nodes SET source_token_count = ? WHERE node_id = 1", (0 if why == "unknown-size" else 10**6,))
         if why == "long-summary":
-            conn.execute("UPDATE summary_nodes SET summary = summary || ? WHERE node_id = 1", (" word" * 25_000,))
+            oversized = " word" * (world.engine._config.leaf_chunk_tokens + 1_000)
+            conn.execute("UPDATE summary_nodes SET summary = summary || ? WHERE node_id = 1", (oversized,))
     if why == "no-file":
         def gone(*args, **kwargs):
             raise engine.LeafPrepUnavailable("no file")

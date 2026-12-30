@@ -644,10 +644,9 @@ def render_doctor(facts: DoctorFacts) -> str:
     if facts.debt_rows:
         first = facts.debt_rows[0]
         observations.append(
-            f"maintenance_debt: {len(facts.debt_rows)} conversation(s) currently carry deferred maintenance debt; first={first[0]} kind={first[1]} size={first[2]}"
-        )
-        recommended_actions.append(
-            "let normal compaction turns reduce maintenance debt before attempting broader cleanup"
+            f"maintenance_debt: {first[0]}" if facts.probe_errors.get("lifecycle_state") else
+            f"maintenance_debt: {len(facts.debt_rows)} conversation(s) carry an old deferred maintenance note "
+            f"that has no effect; first={first[0]} kind={first[1]} size={first[2]}"
         )
 
     if facts.clean_scan["error"]:

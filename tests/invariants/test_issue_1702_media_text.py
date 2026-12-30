@@ -39,7 +39,7 @@ def media_content(shape, text=TEXT):
 def test_search_expand_and_cold_replay(tmp_path, role, shape):
     message = dict(role=role, content=media_content(shape), timestamp=100.0, message_uid="1" * 32)
     options = dict(window=200_000, conversation_id="C", embeddings_enabled=False,
-                   temporal_rollups_enabled=False, deferred_maintenance_enabled=False)
+                   temporal_rollups_enabled=False)
     with engine_context(tmp_path, **options) as engine:
         engine.ingest([message])
         rows = engine._store.get_session_messages("S")

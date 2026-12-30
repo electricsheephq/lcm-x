@@ -35,7 +35,7 @@ def uid_on(monkeypatch):
 
 def _open(path, *, hermes_home=None):
     engine = LCMEngine(config=LCMConfig(
-        database_path=str(path / "lcm.db"), fresh_tail_count=8, leaf_chunk_tokens=400, dynamic_leaf_chunk_enabled=False,
+        database_path=str(path / "lcm.db"), fresh_tail_count=8, leaf_chunk_tokens=400,
         threshold_full_sweep_enabled=False, temporal_rollups_enabled=False,
         survival_fit=False, embeddings_enabled=False,
         large_output_active_replay_stubbing_enabled=False,

@@ -101,12 +101,10 @@ def render_status(facts: StatusFacts) -> str:
 
     status = facts.status
     hidden_streak = status.get("hidden_only_streak", 0)
-    defer_ceiling = status.get("turn_start_defer_ceiling")
     db_path = facts.db_path
     db_exists = facts.db_exists
     db_size = facts.db_size
     session_bound = bool(facts.session_id)
-    defer_ceiling_tokens = status.get("turn_start_defer_ceiling_tokens") if session_bound else None
     source_stats = status.get("source_lineage") or {}
     runtime_identity = status.get("runtime_identity") or {}
     source_stats = {
@@ -176,11 +174,6 @@ def render_status(facts: StatusFacts) -> str:
         f"context_threshold_source: {status.get('context_threshold_source', config_sources.get('context_threshold', 'manual_or_default'))}",
         f"context_threshold_autoraised: {status.get('context_threshold_autoraised') or '(none)'}",
         f"threshold_tokens: {facts.threshold_tokens if session_bound else '(uninitialized)'}",
-        *([
-            f"turn_start_defer_ceiling: {defer_ceiling}",
-            f"turn_start_defer_ceiling_tokens: {defer_ceiling_tokens or uninitialized}",
-            f"turn_start_deferred_checks: {status['turn_start_deferred_checks']}",
-        ] if defer_ceiling else []),
         f"cache_metrics_available: {_fmt_bool(status.get('cache_metrics_available'))}",
         f"last_input_tokens: {status.get('last_input_tokens', 0)}",
         f"last_output_tokens: {status.get('last_output_tokens', 0)}",
@@ -266,7 +259,10 @@ def render_status(facts: StatusFacts) -> str:
 def _status_text(engine: Any) -> str:
     from .ingest_policy import embedding_prefix_status
     prefix = embedding_prefix_status(engine._config)
-    return render_status(collect_status(engine)) + "".join(
+    reason = getattr(engine._config, "_preparation_off_reason", "")
+    note = (f"\nBackground preparation is off because {reason}. "
+            "To enable it anyway, set LCM_BACKGROUND_LEAF_PREP_ENABLED=true and restart Hermes." if reason else "")
+    return render_status(collect_status(engine)) + note + "".join(
         f"\nembedding_prefix_{key}: {value}" for key, value in prefix.get("embedding_prefix", {}).items())
 
 

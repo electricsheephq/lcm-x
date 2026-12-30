@@ -266,6 +266,8 @@ def _reports_degradation(key, value, path):
             "ready",          # lcm_recent
             "pass",           # lcm_status
         )
+    if path == "background_leaf_prep" and key == "rejected" and isinstance(value, dict):
+        return any(value.values())  # A visible table of zero counters is healthy.
     if path == "temporal_rollups" and key == "oldest_stale_age_seconds":
         return False  # The rollup counts are fixed by the fixture. The age comes from the real clock.
     if path == "preset_suggestion.provenance.metric_summary":

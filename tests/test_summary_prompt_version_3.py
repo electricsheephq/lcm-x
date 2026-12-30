@@ -242,7 +242,7 @@ def test_v3_rejects_v1_prepared_leaf(engine, monkeypatch):
     monkeypatch.setattr(leaf_prep, "reject", reject)
     _select_v3(engine, monkeypatch)
     candidate = [{"role": "user", "content": _TEXT}]
-    assert engine._match_prepared_leaf(candidate, candidate, set(), set(), 200_000, 20_000) is None
+    assert engine._match_prepared_leaf(candidate, candidate, set(), set(), 200_000) is None
     reject.assert_called_once_with(str(engine._store.db_path), "s1", [leaf], "route_fingerprint_mismatch")
     assert engine._dag.get_session_node_count("s1") == 0
 

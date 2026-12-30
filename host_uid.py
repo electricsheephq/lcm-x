@@ -902,6 +902,15 @@ class HostUidShadowMixin:
                     delta["bound.disagree.stored_despite_match" if hit is not None else "bound.version_new"] += 1
                     if hit is not None:
                         checks.append((uid, hit, False))
+                        # A parent match cannot stand for the child's copy after a carry edit (#3304).
+                        # An undo needs its own A even if B is bound. A second A stays a hidden-copy candidate.
+                        session = self._session_id if capture["session_id"] is None else capture["session_id"]
+                        if (host_uid_recognition_enabled() and not absorbed(messages[idx])
+                                and fetched[hit]["session_id"] != session):
+                            own = [sid for sid in bound if (fetched.get(sid) or {}).get("session_id") == session]
+                            if not own or self._host_uid_bytes_match(own, identity[idx], fetched,
+                                                                    saved_form=False, **detached) is None:
+                                bind(stored, uid, "version", "version_new")
                     else:
                         bind(stored, uid, "version", "version_new")
                 elif rows:  # #436 replayed onto one row: AGREE when it is a row bound to this uid

@@ -1133,7 +1133,8 @@ def _finish_register_plugin(
                 from .sender_capture import create_pending
 
                 session_id = str(payload.get("session_id") or "")
-                if active and config.background_leaf_prep_enabled and session_id:
+                # Always: an agent's own copy of the config can turn preparation on later (/model).
+                if active and session_id:
                     leaf_prep._LEAF_PREP.mark_turn(session_id, str(payload.get("turn_id") or ""), active=True)
                 _on_live_delegate_child_list(**payload)  # #2482; returns None, never raises
                 conversation_id = str(
@@ -1277,7 +1278,7 @@ def _finish_register_plugin(
             if not active:
                 return
             session_id = str(kwargs.get("session_id") or "")
-            if config.background_leaf_prep_enabled and session_id:
+            if session_id:
                 leaf_prep._LEAF_PREP.mark_turn(session_id, str(kwargs.get("turn_id") or ""))
             history = kwargs.get("conversation_history")
             if not history:
@@ -1311,7 +1312,7 @@ def _finish_register_plugin(
                 if (turn_ingest is not prior_ingest and turn_ingest and turn_ingest.get("rows_written")
                         and _turn_catchup_ready(active_engine)):
                     active_engine._schedule_embedding_maintenance()
-                # #787 (default off): only an enqueue runs here; the preparation runs off-turn.
+                # #787: only an enqueue runs here; the preparation runs off-turn.
                 prepare = getattr(active_engine, "_prepare_leaves_after_turn", None)
                 if callable(prepare) and not kwargs.get("interrupted"):
                     prepare(history)
@@ -1433,29 +1434,6 @@ def _finish_register_plugin(
             ctx.register_hook("pre_api_request", _on_live_delegate_child_list)
         except Exception as exc:
             logger.debug("LCM could not register the pre_api_request live delegated-child hook: %s", exc)
-        if active and config.turn_start_defer_ceiling:
-            # Hermes reports the normalized finish reason only through this hook; its usage never carries one.
-            def _on_post_api_request(*, session_id="", turn_id="", finish_reason=None, **_kwargs):
-                if active and session_id and turn_id:
-                    ok, scope_home = _hook_profile_scope()
-                    if not ok:
-                        return
-                    use_active_lcm_engine(
-                        lambda active_engine: active_engine._note_turn_start_defer_response(
-                            finish_reason, turn_id=turn_id,
-                        ),
-                        session_id=session_id,
-                        timeout=0,
-                        registry=manager_registry,
-                        hermes_home=scope_home,
-                        unloaded_hermes_home=_unloaded_hook_home(),
-                        scope_fn=_hook_profile_scope,
-                    )
-
-            try:
-                ctx.register_hook("post_api_request", _on_post_api_request)
-            except Exception as exc:
-                logger.debug("LCM could not register the post_api_request turn-phase hook: %s", exc)
     except Exception as exc:
         logger.debug("LCM could not register post_llm_call hook: %s", exc)
 

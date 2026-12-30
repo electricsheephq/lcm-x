@@ -1760,6 +1760,9 @@ class IdentityAnchorMixin:
                 logger.warning("LCM joined media: could not read the lineage; storing it as before")
                 return None
             bound = self._store.host_uid_bindings_for(lineage, joined).get(joined[0], ()) if lineage else ()
+            if host_message_uid_mode() == "on" and len(bound) > 1:
+                rows = self._store.get_batch_chunked([sid for sid, _ in bound])
+                bound = [b for b in bound if b[0] not in rows or rows[b[0]]["session_id"] == self._session_id]
             if len(bound) != 1 or bound[0][0] <= covered:
                 return None
             sid = bound[0][0]

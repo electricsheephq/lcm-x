@@ -216,26 +216,26 @@ def test_too_many_calls_in_one_message_for_a_small_chunk(chat):
 
 
 def test_a_route_that_refuses_large_inputs_gets_smaller_ones_until_one_fits(chat):
-    """A try after a refusal keeps to an eighth for them, as before. The next piece starts with its usual size again."""
+    """The retry keeps an eighth for previews. Later pieces remember the refusal on this route."""
     route = 17_000
     seen = chat(_row(40), route=route)
     assert seen.used and not seen.refused
     sizes = [REAL(prompt) for prompt in seen.prompts]
     after_a_refusal = [(size, later) for size, later in zip(sizes, sizes[1:]) if size > route]
-    assert sizes[0] > route and len(after_a_refusal) > 2 and sizes[-1] <= route
+    assert sizes[0] > route and seen.background > 3  # also tried a piece after the rescue
+    assert max(sizes[2:]) <= route  # after the first piece's detailed and short prompts
     assert all(later < size for size, later in after_a_refusal)
 
 
 @pytest.mark.parametrize("settings", [
-    {"summary_input_stamps": True, "summary_prompt_version": 5}, {"dynamic_leaf_chunk_enabled": True, "dynamic_leaf_chunk_max": 48_000},
+    {"summary_input_stamps": True, "summary_prompt_version": 5},
     {"threshold_full_sweep_enabled": False},
-], ids=["time stamps", "larger chunks", "no full sweep"])
+], ids=["time stamps", "no full sweep"])
 def test_other_ways_to_size_a_chunk(chat, settings):
     seen = chat(_row(100), **settings)
     _good(seen)
-    assert seen.background == (3 if "dynamic_leaf_chunk_max" in settings else 6)
-    assert max(REAL(prompt) for prompt in seen.prompts if "[preview: RESULT" in prompt) < (
-        46_000 if "dynamic_leaf_chunk_max" in settings else 27_500)  # 46,877, 25,968 and 27,114 when most of them stayed unread
+    assert seen.background == 6
+    assert max(REAL(prompt) for prompt in seen.prompts if "[preview: RESULT" in prompt) < 27_500
     assert min(map(len, seen.excerpts)) > 900
 
 

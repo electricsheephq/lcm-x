@@ -216,3 +216,57 @@ def test_a_job_that_waits_for_the_end_of_the_compaction_finds_the_brake_on(engin
     assert locked == [True] and _isolated.wait_idle(60)
     assert provider.on("lcm-leaf-prep") == calls + 1  # made again, not read from the file
     assert len(leaf_prep.ready_chain(*key, 0)) == 1 and _isolated.counters["brake_trips"] == 1
+
+
+def test_two_overtaken_pieces_pause_only_this_chat_until_a_longer_pause(engine, provider, _isolated, monkeypatch):
+    now = [1000.]
+    monkeypatch.setattr(leaf_prep.time, "monotonic", lambda: now[0])
+    key = str(engine._store.db_path), engine._conversation_id
+    view = _crossing_view(engine)
+    _isolated.turn_ended(key)
+    for _ in range(2):
+        now[0] += 12
+        engine.note_turn_started()
+        _turn_end(engine, view)
+        assert _isolated.has_cached_leaf(*key, None)
+        assert not _isolated.ready_chain(*key, 99999)
+    provider.calls.clear()
+    now[0] += 12
+    engine.note_turn_started()
+    now[0] += 37  # time spent in the foreground is not time the worker could have used
+    _turn_end(engine, view)
+    assert not provider.calls
+    now[0] += 45
+    with _isolated._condition:  # Wake the timer without starting another turn.
+        _isolated._condition.notify_all()
+    assert _isolated.wait_idle(10) and provider.calls
+    engine.note_turn_started()
+    _turn_end(engine, view)
+    assert provider.calls and _isolated.has_cached_leaf(*key, None)
+
+
+def test_worker_discovers_the_second_late_piece_inside_the_job(engine, provider, _isolated, monkeypatch):
+    key = str(engine._store.db_path), engine._conversation_id
+    view = _crossing_view(engine)
+    _isolated.turn_ended(key)
+    engine.note_turn_started()
+    _turn_end(engine, view)
+    assert _isolated.has_cached_leaf(*key, None)
+    _isolated._passed_over(key)
+    ready = _isolated.ready_chain
+    # The worker, not compress(), can be the first to look again after the frontier advances.
+    monkeypatch.setattr(_isolated, "ready_chain", lambda db, chat, start: ready(db, chat, 99999))
+    provider.calls.clear()
+    _turn_end(engine, view)
+    assert _isolated._overtaken[key] == 2
+    assert not provider.calls
+
+
+def test_ten_minutes_always_releases_a_paused_chat(_isolated, monkeypatch):
+    key = ("db", "conversation")
+    _isolated._idle_gaps[key] = 3600
+    _isolated._overtaken[key] = 2
+    _isolated._turn_ends[key] = 100
+    monkeypatch.setattr("hermes_lcm.leaf_prep.time.monotonic", lambda: 700)
+    _isolated.turn_started(key)
+    assert key not in _isolated._overtaken

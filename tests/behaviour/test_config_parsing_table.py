@@ -37,9 +37,7 @@ STRING = (D, *VALUES[1:])
 CONFIG_ROWS = (
     # config._parse_bool_env -> LCMConfig.from_env (construction time).
     ('fresh_tail_pressure_yield_enabled', 'LCM_FRESH_TAIL_PRESSURE_YIELD_ENABLED', 'bool', True),
-    ('dynamic_leaf_chunk_enabled', 'LCM_DYNAMIC_LEAF_CHUNK_ENABLED', 'bool', False),
     ('cache_friendly_condensation_enabled', 'LCM_CACHE_FRIENDLY_CONDENSATION_ENABLED', 'bool', False),
-    ('deferred_maintenance_enabled', 'LCM_DEFERRED_MAINTENANCE_ENABLED', 'bool', False),
     ('threshold_full_sweep_enabled', 'LCM_THRESHOLD_FULL_SWEEP_ENABLED', 'bool', True),
     ('sensitive_patterns_enabled', 'LCM_SENSITIVE_PATTERNS_ENABLED', 'bool', False),
     ('embedding_privacy_enabled', 'LCM_EMBEDDING_PRIVACY_ENABLED', 'bool', None),
@@ -47,10 +45,9 @@ CONFIG_ROWS = (
     ('host_row_recovery_enabled', 'LCM_HOST_ROW_RECOVERY_ENABLED', 'bool', False),
     ('large_output_active_replay_stubbing_enabled', 'LCM_LARGE_OUTPUT_ACTIVE_REPLAY_STUBBING_ENABLED', 'bool', True),
     ('large_output_transcript_gc_enabled', 'LCM_LARGE_OUTPUT_TRANSCRIPT_GC_ENABLED', 'bool', False),
-    ('stub_first_exit_target_ratio', 'LCM_STUB_FIRST_EXIT_TARGET_RATIO', 'float', 0.0),
     ('embedding_request_fill', 'LCM_EMBEDDING_REQUEST_FILL', 'float', 0.0),
     ('embedding_auto_catchup_enabled', 'LCM_EMBEDDING_AUTO_CATCHUP_ENABLED', 'bool', True),
-    ('depth_target_ratio', 'LCM_DEPTH_TARGET_RATIO', 'float', 0.0),
+    ('depth_target_ratio', 'LCM_DEPTH_TARGET_RATIO', 'float', 0.6),
     ('summary_prefix_target_ratio', 'LCM_SUMMARY_PREFIX_TARGET_RATIO', 'float', 0.0),
     ('native_recovery', 'LCM_NATIVE_RECOVERY', 'bool', False),
     ('survival_fit', 'LCM_SURVIVAL_FIT', 'bool', True),
@@ -69,9 +66,9 @@ CONFIG_ROWS = (
     ('doctor_clean_apply_enabled', 'LCM_DOCTOR_CLEAN_APPLY_ENABLED', 'bool', False),
     ('empty_lifecycle_gc_enabled', 'LCM_EMPTY_LIFECYCLE_GC_ENABLED', 'bool', True),
     ('temporal_rollups_enabled', 'LCM_TEMPORAL_ROLLUPS_ENABLED', 'bool', True),
-    ('background_leaf_prep_enabled', 'LCM_BACKGROUND_LEAF_PREP_ENABLED', 'bool', False),
+    ('background_leaf_prep_enabled', 'LCM_BACKGROUND_LEAF_PREP_ENABLED', 'bool', True),
     ('event_time_dates', 'LCM_EVENT_TIME_DATES', 'bool', True),
-    ('background_merge_prep_enabled', 'LCM_BACKGROUND_MERGE_PREP_ENABLED', 'bool', False),
+    ('background_merge_prep_enabled', 'LCM_BACKGROUND_MERGE_PREP_ENABLED', 'bool', True),
     ('summary_input_stamps', 'LCM_SUMMARY_INPUT_STAMPS', 'bool', False),
     ('summary_coverage_line', 'LCM_SUMMARY_COVERAGE_LINE', 'bool', False),
     ('summary_coverage_line_legacy', 'LCM_SUMMARY_COVERAGE_LINE_LEGACY', 'bool', False),
@@ -82,12 +79,10 @@ CONFIG_ROWS = (
     ('recent_other_chats', 'LCM_RECENT_OTHER_CHATS', 'bool', True),
     ('summary_citation_dates', 'LCM_SUMMARY_CITATION_DATES', 'bool', False),
     # config._parse_float_env -> LCMConfig.from_env (construction time).
-    ('critical_budget_pressure_ratio', 'LCM_CRITICAL_BUDGET_PRESSURE_RATIO', 'float', 0.0),
     ('foreground_soft_seconds', 'LCM_FOREGROUND_SOFT_SECONDS', 'float', 60.0),
     ('foreground_hard_seconds', 'LCM_FOREGROUND_HARD_SECONDS', 'float', 0.0),
     ('l2_budget_ratio', 'LCM_L2_BUDGET_RATIO', 'float', 0.5),
     ('survival_reserve', 'LCM_SURVIVAL_RESERVE', 'float', 0.15),
-    ('turn_start_defer_ceiling', 'LCM_TURN_START_DEFER_CEILING', 'float', 0.0),
     ('recall_scan_budget_s', 'LCM_RECALL_SCAN_BUDGET_S', 'float', 0.0),
     ('embedding_query_timeout_s', 'LCM_EMBEDDING_QUERY_TIMEOUT_S', 'float', 3.0),
     ('recall_query_timeout_s', 'LCM_RECALL_QUERY_TIMEOUT_S', 'float', 8.0),
@@ -106,7 +101,6 @@ CONFIG_ROWS = (
     ('condensation_fanin', 'LCM_CONDENSATION_FANIN', 'int', 4),
     ('dynamic_leaf_chunk_max', 'LCM_DYNAMIC_LEAF_CHUNK_MAX', 'int', 40000),
     ('cache_friendly_min_debt_groups', 'LCM_CACHE_FRIENDLY_MIN_DEBT_GROUPS', 'int', 2),
-    ('deferred_maintenance_max_passes', 'LCM_DEFERRED_MAINTENANCE_MAX_PASSES', 'int', 4),
     ('summary_prefix_target_tokens', 'LCM_SUMMARY_PREFIX_TARGET_TOKENS', 'int', 0),
     ('l3_truncate_tokens', 'LCM_L3_TRUNCATE_TOKENS', 'int', 512),
     ('max_assembly_tokens', 'LCM_MAX_ASSEMBLY_TOKENS', 'int', 0),
@@ -133,11 +127,11 @@ CONFIG_ROWS = (
     ('rollup_aggregate_max_tokens', 'LCM_ROLLUP_AGGREGATE_MAX_TOKENS', 'int', 20000),
     ('rollup_builds_per_pass', 'LCM_ROLLUP_BUILDS_PER_PASS', 'int', 2),
     ('rollup_maintenance_budget_ms', 'LCM_ROLLUP_MAINTENANCE_BUDGET_MS', 'int', 5000),
-    ('background_leaf_prep_max_calls', 'LCM_BACKGROUND_LEAF_PREP_MAX_CALLS', 'int', 8),
+    ('background_leaf_prep_max_calls', 'LCM_BACKGROUND_LEAF_PREP_MAX_CALLS', 'int', 12),
     # config._parse_int_env_with_source -> LCMConfig.from_env (construction time).
     ('fresh_tail_count', 'LCM_FRESH_TAIL_COUNT', 'int', 24),
     ('fresh_tail_max_tokens', 'LCM_FRESH_TAIL_MAX_TOKENS', 'int', 24000),
-    ('leaf_chunk_tokens', 'LCM_LEAF_CHUNK_TOKENS', 'int', 24000),
+    ('leaf_chunk_tokens', 'LCM_LEAF_CHUNK_TOKENS', 'int', 40000),
     ('leaf_target_min_tokens', 'LCM_LEAF_TARGET_MIN_TOKENS', 'int', 2000),
     ('leaf_target_max_tokens', 'LCM_LEAF_TARGET_MAX_TOKENS', 'int', 2000),
     ('summary_prompt_version', 'LCM_SUMMARY_PROMPT_VERSION', 'int', 1),
@@ -196,10 +190,8 @@ SPECIAL = {
     "summary_prompt_version": (1,) * 16,
     "summary_sender_platforms": (D, D, D, D, D, D, D, D, D, D, D, D, "garbage", D, D, D),
     "summary_time_zone": (D,) * 16,  # Every nonempty string in this grid is an unknown zone.
-    "stub_first_exit_target_ratio": (D, D, D, D, 1.0, 0.0, D, D, D, D, D, D, D, D, 0.5, D),
     "depth_target_ratio": (D, D, D, D, D, 0.0, D, D, D, D, D, D, D, D, 0.5, D),
     "summary_prefix_target_ratio": (D, D, D, D, D, 0.0, D, D, D, D, D, D, D, D, 0.5, D),
-    "turn_start_defer_ceiling": (D, D, D, D, D, 0.0, D, D, D, D, D, D, D, D, 0.5, D),
     # #1982: below the 500-token floor falls back to the default; the aged threshold also accepts 0.
     "large_output_active_replay_stub_threshold_tokens": (D,) * 15 + (HUGE,),
     "large_output_active_replay_stub_aged_threshold_tokens": (D, D, D, D, D, 0) + (D,) * 9 + (HUGE,),
@@ -313,6 +305,7 @@ def plugin():
 @pytest.mark.parametrize("field,key,kind,default", CONFIG_ROWS + EXTRA_CONFIG_ROWS,
                          ids=[row[1] for row in CONFIG_ROWS + EXTRA_CONFIG_ROWS])
 def test_from_env_construction_table(monkeypatch, field, key, kind, default):
+    monkeypatch.setattr(config, "_load_hermes_config_yaml", lambda: {"model": {"provider": "openrouter"}})
     before = config.LCMConfig.from_env()
     assert getattr(before, field) == default
     for index, raw in enumerate(VALUES):

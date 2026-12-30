@@ -447,6 +447,7 @@ def test_ordinary_chunk_keeps_every_whole_saved_preview(engine):
 
 
 def test_many_large_results_cap_whole_previews_newest_first(engine, monkeypatch):
+    engine._config.leaf_chunk_tokens = 24_000  # The fixture builds a 24k chunk with a 3k preview allowance.
     rows, preview = _one_stored_chunk(engine, many_large=True)
     tool_ids = [row["tool_call_id"] for row in rows if row["role"] == "tool"]
     # The worker fixture patches message sizing, while preview clipping keeps its own counter.

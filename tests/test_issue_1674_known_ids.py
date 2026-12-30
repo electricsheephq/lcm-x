@@ -37,7 +37,7 @@ def default_mode(monkeypatch):
 def opened(path, session="S", **config):
     engine = LCMEngine(config=LCMConfig(**{**dict(
         database_path=str(path / "lcm.db"), embeddings_enabled=False, temporal_rollups_enabled=False, fresh_tail_count=8,
-        leaf_chunk_tokens=1, dynamic_leaf_chunk_enabled=False, threshold_full_sweep_enabled=False, survival_fit=False), **config}),
+        leaf_chunk_tokens=1, threshold_full_sweep_enabled=False, survival_fit=False), **config}),
         hermes_home=str(path))
     engine.on_session_start(session, platform="telegram", context_length=48_000, conversation_id="conv")
     try:

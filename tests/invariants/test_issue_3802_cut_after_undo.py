@@ -29,7 +29,7 @@ class Cut(BaseException):
 
 
 class Chat:
-    """The list Hermes holds (``rows``), everything it kept (``sent``), and LCM-X at shipped defaults."""
+    """The list Hermes holds (``rows``), everything it kept (``sent``), and LCM-X across interrupted compactions."""
 
     def __init__(self, home, monkeypatch, ids=True):
         self.home, self.ids, self.rows, self.sent, self.paid, self.cut, self.clock = home, ids, [], [], [], None, 1_790_000_000.0
@@ -142,7 +142,10 @@ class Chat:
         under = {sid for node in nodes for sid in self.engine._dag.source_message_ids(node, limit=2**62)}
         seen = {(row["observed_at"], row["content"]) for row in self.stored if row["store_id"] in under}
         listed = {(row["timestamp"], str(row["content"])) for row in self.rows}
+        # A gateway notice can stand in for a stopped result or empty reply, with the original id.
+        notices = {(r.get("message_uid"), r["content"]) for r in self.rows if isinstance(r["content"], str)}
         return [row["content"][:12] for row in self.sent if "content" in row and (row["timestamp"], row["content"]) not in seen | listed
+                and not (row.get("notice") and (row["message_uid"], row["notice"]) in notices)
                 and not (_numbers(row["content"]) and row["content"] in text)]  # a numbered text is there only once
 
 

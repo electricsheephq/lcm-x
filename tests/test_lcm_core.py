@@ -1072,11 +1072,10 @@ class TestConfig:
         c = LCMConfig()
         assert c.fresh_tail_count == 24
         assert c.fresh_tail_max_tokens == 24_000
-        assert c.leaf_chunk_tokens == 24_000
+        assert c.leaf_chunk_tokens == 40_000
         assert c.context_threshold == 0.75
         assert c.incremental_max_depth == 3
         assert c.condensation_fanin == 4
-        assert c.dynamic_leaf_chunk_enabled is False
         assert c.dynamic_leaf_chunk_max == 40_000
         assert c.cache_friendly_condensation_enabled is False
         assert c.cache_friendly_min_debt_groups == 2
@@ -1092,9 +1091,6 @@ class TestConfig:
         assert c.large_output_active_replay_stub_threshold_tokens == 10_000
         assert c.large_output_active_replay_stub_aged_threshold_tokens == 2_000
         assert c.large_output_transcript_gc_enabled is False
-        assert c.deferred_maintenance_enabled is False
-        assert c.deferred_maintenance_max_passes == 4
-        assert c.critical_budget_pressure_ratio == 0.0
         assert c.threshold_full_sweep_enabled is True
         assert c.summary_prefix_target_tokens == 0
         assert c.ignore_session_patterns == []
@@ -1129,11 +1125,9 @@ class TestConfig:
         monkeypatch.setenv("LCM_EXPANSION_CONTEXT_TOKENS", "64000")
         monkeypatch.setenv("LCM_SUMMARY_TIMEOUT_MS", "45000")
         monkeypatch.setenv("LCM_EXPANSION_TIMEOUT_MS", "90000")
-        monkeypatch.setenv("LCM_DYNAMIC_LEAF_CHUNK_ENABLED", "1")
         monkeypatch.setenv("LCM_DYNAMIC_LEAF_CHUNK_MAX", "64000")
         monkeypatch.setenv("LCM_CACHE_FRIENDLY_CONDENSATION_ENABLED", "1")
         monkeypatch.setenv("LCM_CACHE_FRIENDLY_MIN_DEBT_GROUPS", "3")
-        monkeypatch.setenv("LCM_CRITICAL_BUDGET_PRESSURE_RATIO", "0.92")
         monkeypatch.setenv("LCM_THRESHOLD_FULL_SWEEP_ENABLED", "true")
         monkeypatch.setenv("LCM_SUMMARY_PREFIX_TARGET_TOKENS", "18000")
         monkeypatch.setenv("LCM_CUSTOM_INSTRUCTIONS", "Write as a neutral documenter.")
@@ -1166,11 +1160,9 @@ class TestConfig:
         assert c.expansion_context_tokens == 64_000
         assert c.summary_timeout_ms == 45_000
         assert c.expansion_timeout_ms == 90_000
-        assert c.dynamic_leaf_chunk_enabled is True
         assert c.dynamic_leaf_chunk_max == 64_000
         assert c.cache_friendly_condensation_enabled is True
         assert c.cache_friendly_min_debt_groups == 3
-        assert c.critical_budget_pressure_ratio == 0.92
         assert c.threshold_full_sweep_enabled is True
         assert c.summary_prefix_target_tokens == 18_000
         assert c.custom_instructions == "Write as a neutral documenter."
@@ -1194,18 +1186,16 @@ class TestConfig:
         monkeypatch.setenv("LCM_MAX_ASSEMBLY_TOKENS", "nope")
         monkeypatch.setenv("LCM_RESERVE_TOKENS_FLOOR", "still-nope")
         monkeypatch.setenv("LCM_EXPANSION_CONTEXT_TOKENS", "nah")
-        monkeypatch.setenv("LCM_CRITICAL_BUDGET_PRESSURE_RATIO", "invalid")
 
         c = LCMConfig.from_env()
 
         assert c.fresh_tail_count == 24
         assert c.fresh_tail_max_tokens == 24_000
-        assert c.leaf_chunk_tokens == 24_000
+        assert c.leaf_chunk_tokens == 24_000  # No model address in the empty home.
         assert c.context_threshold == 0.75
         assert c.max_assembly_tokens == 0
         assert c.reserve_tokens_floor == 0
         assert c.expansion_context_tokens == 32_000
-        assert c.critical_budget_pressure_ratio == 0.0
 
     def test_from_env_reads_hermes_compression_threshold_when_lcm_env_missing(self, monkeypatch, tmp_path):
         hermes_home = tmp_path / "hermes"
@@ -3848,32 +3838,15 @@ class TestLifecycleStateStore:
 
         state.close()
 
-    def test_record_debt_and_clear_debt(self, tmp_path):
-        state = LifecycleStateStore(tmp_path / "lifecycle-debt.db")
-        bound = state.bind_session("sess-1")
-
-        updated = state.record_debt(bound.conversation_id, kind="raw_backlog", size_estimate=321)
-        assert updated is not None
-        assert updated.debt_kind == "raw_backlog"
-        assert updated.debt_size_estimate == 321
-        assert updated.debt_updated_at is not None
-
-        attempted = state.record_maintenance_attempt(bound.conversation_id)
-        assert attempted is not None
-        assert attempted.last_maintenance_attempt_at is not None
-
-        cleared = state.clear_debt(bound.conversation_id)
-        assert cleared is not None
-        assert cleared.debt_kind is None
-        assert cleared.debt_size_estimate == 0
-
-        state.close()
-
     def test_record_reset_clears_pending_debt(self, tmp_path):
         state = LifecycleStateStore(tmp_path / "lifecycle-reset-debt.db")
         bound = state.bind_session("sess-1")
 
-        state.record_debt(bound.conversation_id, kind="raw_backlog", size_estimate=500)
+        state.connection.execute(
+            "UPDATE lcm_lifecycle_state SET debt_kind='raw_backlog', debt_size_estimate=500 WHERE conversation_id=?",
+            (bound.conversation_id,),
+        )
+        state.connection.commit()
         with_debt = state.get_by_conversation(bound.conversation_id)
         assert with_debt is not None
         assert with_debt.debt_kind == "raw_backlog"

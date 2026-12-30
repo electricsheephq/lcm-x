@@ -115,7 +115,7 @@ def _eva_store(tmp_path):
 def test_a_eva_shape_publishes_and_the_frontier_advances_over_passes(tmp_path, summaries):
     view = _eva_store(tmp_path)
     # restart: a fresh bind on the stored session, as the gateway does; bounded leaves of ~3 rows
-    engine = _engine(tmp_path, dynamic_leaf_chunk_enabled=True, dynamic_leaf_chunk_max=400)
+    engine = _engine(tmp_path, dynamic_leaf_chunk_max=400)
     try:
         before = [(int(r["store_id"]), r["role"], r["content"]) for r in _rows(engine)]
         frontiers, statuses, live = [_frontier(engine)], [], view

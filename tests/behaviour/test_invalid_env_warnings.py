@@ -108,6 +108,7 @@ def test_uniform_warning_table(monkeypatch, key, field, raw, value):
     if not spec.removed and spec.name not in config._SOURCE_TRACKED_ENV_FIELDS and spec.py_type in (int, float, bool)
 ], ids=lambda spec: spec.env_key)
 def test_every_uniform_typed_field_warns(monkeypatch, spec):
+    monkeypatch.setattr(config, "_load_hermes_config_yaml", lambda: {"model": {"provider": "openrouter"}})
     monkeypatch.setenv(spec.env_key, "invalid")
     c = config.LCMConfig.from_env()
     default = False if spec.name == "embeddings_enabled" else getattr(config.LCMConfig(), spec.name)
