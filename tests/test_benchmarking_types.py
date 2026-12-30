@@ -2,6 +2,8 @@
 
 import json
 
+import pytest
+
 from benchmarking.policies import builtin_policies, load_policy
 from benchmarking.types import Canary, LCMPolicy, ReplayFixture, ReplayMetrics, SummaryFailureMode
 
@@ -181,3 +183,10 @@ def test_load_policy_resolves_repo_relative_paths_from_external_cwd(tmp_path, mo
     policy = load_policy("benchmarks/policies/baseline.yaml")
 
     assert policy.name == "baseline_272k"
+
+
+def test_a_policy_with_removed_dynamic_sizing_is_refused():
+    data = dict(name="old", context_length=400, context_threshold=0.2, fresh_tail_count=1, leaf_chunk_tokens=20)
+    assert LCMPolicy.from_dict({**data, "dynamic_leaf_chunk_enabled": False}) == LCMPolicy.from_dict(data)
+    with pytest.raises(ValueError, match="removed in v0.36.0"):
+        LCMPolicy.from_dict({**data, "dynamic_leaf_chunk_enabled": "true"})

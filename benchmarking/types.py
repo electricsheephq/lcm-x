@@ -47,6 +47,8 @@ class LCMPolicy:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "LCMPolicy":
+        if _as_bool(data.get("dynamic_leaf_chunk_enabled", False)):
+            raise ValueError("dynamic_leaf_chunk_enabled was removed in v0.36.0; without it this is another policy")
         return cls(
             name=str(data["name"]),
             context_length=int(data["context_length"]),
