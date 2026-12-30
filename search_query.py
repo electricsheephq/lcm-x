@@ -65,7 +65,8 @@ _PAIR_RE = re.compile("(?![\u3040-\u309f]{2})" f"(?=([{_PAIR_RANGES}]{{2}}))")
 _SPACED_WORD_RE = re.compile(f"[A-Za-z0-9{_ARABIC_RANGES}]+")
 SPACED_WORD_END = rf"(?![A-Za-z0-9]|(?=\w)[{_ARABIC_RANGES}])"  # no such letter or digit follows
 _QUOTED_PHRASE_RE = re.compile(r'"([^"]+)"')
-_POSSESSIVE_RE = re.compile(r"(?<![\w\u0300-\u036f])([\w\u0300-\u036f]+)['\u2019]([sS])(?!\w)")  # with stress marks
+_ACCENTS = "\u0300-\u036f"  # that stand after their letter, such as the stress in a Russian name
+_POSSESSIVE_RE = re.compile(rf"(?<![\w{_ACCENTS}])([\w{_ACCENTS}]+)['\u2019]([sS])(?!\w)")
 # In "it's" the s stands for a word, so it stays one. "IT's" is a department.
 _CONTRACTED = frozenset((
     "it that what who where when why how there here he she let something nothing anything everything "
