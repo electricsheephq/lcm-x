@@ -6058,12 +6058,6 @@ class CompactionMixin:
             state.max_leaf_passes = max(state.max_leaf_passes, state.leaf_passes + 1)
             return "continue", None
 
-        # A typed /compress that went on behind ready leaves: something is left of what its calls would take. Never more calls
-        # than those, also when the model refuses a long text and a call takes less.
-        if (state.promoted_leaves and state.leaf_passes - state.promoted_leaves < len(state.typed_calls or ())
-                and self._left_of_the_typed_call(state, state.working_messages)):
-            return "continue", None
-
         return "break", None
 
 
@@ -6254,13 +6248,9 @@ class CompactionMixin:
         cost = self._stamped_selection_cost(candidate_raw) if stamped and not leaf.hidden_backlog else None
         stamped = stamped and (leaf.hidden_backlog or cost is not None)
 
-        def waiting_tokens(start):
-            tokens = count_messages_tokens(pressure_candidate_raw[start:]) if start else raw_tokens_outside_tail
-            if cost is not None and tokens < self._working_leaf_chunk_tokens():
-                tokens = sum(cost(row) for row in candidate_raw[start:])
-            return tokens
-
-        leaf_tokens = waiting_tokens(0)
+        leaf_tokens = raw_tokens_outside_tail
+        if cost is not None and leaf_tokens < self._working_leaf_chunk_tokens():
+            leaf_tokens = sum(cost(row) for row in candidate_raw)
         if cost is not None:
             def select(rows, budget):
                 leaf.stamped_budget = budget
@@ -6304,11 +6294,8 @@ class CompactionMixin:
             return max(1, min(ceiling, window_cap) if window_cap else ceiling)
 
         if state.typed_opened_sweep and state.typed_calls is None and candidate_raw and not leaf.hidden_backlog:
-            state.typed_calls, rest, waiting = [], candidate_raw, leaf_tokens
-            while rest and not state.typed_calls and enough_for_a_leaf(waiting):
-                state.typed_calls.append(self._identity_anchor_extend_chunk(select(rest, call_budget()), rest))
-                rest = rest[len(state.typed_calls[-1]):]
-                waiting = waiting_tokens(len(candidate_raw) - len(rest))
+            state.typed_calls = ([self._identity_anchor_extend_chunk(select(candidate_raw, call_budget()), candidate_raw)]
+                                 if enough_for_a_leaf(leaf_tokens) else [])
 
         # Ready pieces keep their own boundaries. Cap the call, including stored rows and saved previews.
         # A typed /compress keeps explicit sizes, even on a full sweep.

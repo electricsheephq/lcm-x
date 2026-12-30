@@ -689,7 +689,7 @@ def config_part_of_the_fingerprint(tmp_path, monkeypatch):
         engine.should_compress(10_000)
         monkeypatch.setattr(json, "dumps", lambda value, **options: seen.append(value) or dumps(value, **options))
         assert engine._no_progress_fingerprint(managed_scope=True)
-        return json.loads(dumps(seen[-1][-1]))
+        return dumps(seen[-1][-1])
     finally:
         monkeypatch.undo()
         engine.shutdown()
@@ -697,9 +697,9 @@ def config_part_of_the_fingerprint(tmp_path, monkeypatch):
 
 def test_a_hold_of_the_version_before_the_removed_settings_is_still_known(tmp_path, monkeypatch):
     """The settings' part of the fingerprint as the last version before v0.36.0's removals wrote it."""
-    assert config_part_of_the_fingerprint(tmp_path, monkeypatch) == [
+    assert config_part_of_the_fingerprint(tmp_path, monkeypatch) == json.dumps([
         1, 24000, False, 3, 1, 0.2, 2000, 2000, 0.5, 1, 0.0, False, 500, True, False, 400, 3, 4, False, 2,
         False, 0, 512, True, 0.15, 0, 0, False, 4, 0.0, 60.0, 0.0, '', [], '', 120000, [], False, ['api_key',
         'bearer_token', 'password_assignment', 'private_key'], True, 12000, True, 10000, 2000,
         ['depth_target_ratio', 0.6],
-    ]
+    ])
