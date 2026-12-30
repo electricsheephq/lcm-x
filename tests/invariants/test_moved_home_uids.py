@@ -397,3 +397,52 @@ def test_restore_needs_the_filed_words_to_skip_a_tool_result(tmp_path, monkeypat
             assert len(rows) == 6
         assert any(reader._host_uid_pointed_text(row["content"], "c") == view[2]["content"]
                    for row in rows if row["role"] == "tool")
+
+
+def test_a_save_that_failed_once_still_leaves_the_note(tmp_path, monkeypatch):
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "on")
+    monkeypatch.setenv("LCM_INGEST_LEDGER", "off")
+    home, view = tmp_path / "home", _turn(1, with_meta=True) + _turn(2, with_meta=True)
+    _home(home, view)
+    with _opened(home) as engine:
+        write, failed = engine._store.write_metadata_json, []
+
+        def once(keys, value):
+            if keys == ["host_uid:origin:S"] and not failed:
+                failed.append(1)
+                raise sqlite3.OperationalError("disk I/O error")
+            return write(keys, value)
+
+        monkeypatch.setattr(engine._store, "write_metadata_json", once)
+        engine.ingest(deepcopy(view[:2]))
+        assert failed
+        engine.ingest(deepcopy(view))
+        assert {row[1] for row in _bindings(engine)} >= {m["message_uid"] for m in view[2:]}
+        assert engine._store.read_metadata_json("host_uid:origin:S")["at"] == _path_tag(home)
+
+
+def test_a_busy_host_database_does_not_change_whose_it_is(tmp_path, monkeypatch):
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "on")
+    home, view = tmp_path / "home", _turn(1, with_meta=True)
+    _home(home, view)
+    with closing(sqlite3.connect(home / "state.db")) as db:
+        db.execute("DELETE FROM state_meta")  # an older host: the first question stands in for its id
+        db.commit()
+    with _opened(home) as engine:
+        engine.ingest(deepcopy(view))
+        key, note = engine._host_uid_lineage_key(), engine._store.read_metadata_json("host_uid:origin:S")
+        assert note["instance"]
+        connect = sqlite3.connect
+
+        class Busy(sqlite3.Connection):
+            def execute(self, sql, *args):
+                if "SELECT message_uid, content" in sql:
+                    raise sqlite3.OperationalError("database is locked")
+                return super().execute(sql, *args)
+
+        engine.__dict__.pop("_host_uid_lineage_cache", None)
+        with monkeypatch.context() as busy:
+            busy.setattr(sqlite3, "connect", lambda *args, **kwargs: connect(*args, **{**kwargs, "factory": Busy}))
+            assert engine._host_uid_lineage_key() == (None, "read_error")
+        assert engine._host_uid_lineage_key() == key
+        assert engine._store.read_metadata_json("host_uid:origin:S") == note

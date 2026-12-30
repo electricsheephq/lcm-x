@@ -180,8 +180,9 @@ class HostUidShadowMixin:
                     home = self._hermes_home if hermes_home is None else hermes_home
                     if home and store.db_identity == str(Path(home).resolve() / "lcm.db"):
                         tag, record = self._host_uid_home_tag(store, found[0], tag, *found[2:])
-                        if record:  # by lineage: another root can be read before this one binds
-                            store.__dict__.setdefault("_host_uid_origins", {})[f"{tag}:{found[0]}"] = record
+                        # By lineage: another root can be read before this one binds. Kept after the write, because
+                        # its transaction can still be rolled back.
+                        store.__dict__.setdefault("_host_uid_origins", {})[f"{tag}:{found[0]}"] = record
                 found = (f"{tag}:{found[0]}", None)
         except Exception as exc:  # host DB drift: no root, no binding; counted as an error
             if require_complete:
@@ -234,7 +235,9 @@ class HostUidShadowMixin:
                 try:
                     first = conn.execute("SELECT message_uid, content FROM messages WHERE session_id=? "
                                          "AND role='user' ORDER BY id LIMIT 1", (root,)).fetchone()
-                except sqlite3.OperationalError:
+                except sqlite3.OperationalError as exc:
+                    if not str(exc).startswith("no such "):
+                        raise  # A busy database says nothing about whose it is.
                     first = None
                 if first and _valid_uid(first[0]) and first[1]:
                     return root, None, hashlib.sha256(json.dumps(list(first)).encode()).hexdigest()
@@ -277,7 +280,7 @@ class HostUidShadowMixin:
                             tag = previous
         # Save only alongside a real binding, never from a read or a failed ingest.
         record = dict(instance=instance, tag=tag, at=at)
-        return tag, None if record == saved else (key, json.dumps(record))
+        return tag, None if record == saved else (key, record)
 
     def _mint_engine_uids(self, generated, taken=()) -> None:
         """R4-1 (B1's gate, a resolved lineage): ``[(row, kind, basis | None, proof_kind)]`` in emitted order gets
@@ -927,9 +930,9 @@ class HostUidShadowMixin:
             else:
                 delta["replay.skipped.unmapped_replay" if unmapped else "skipped.not_stored"] += 1
         store.add_host_uid_bindings(lineage, writes)
-        origin = store.__dict__.get("_host_uid_origins", {}).pop(lineage, None) if writes else None
-        if origin:
-            store.write_metadata_json([origin[0]], origin[1])
+        origin = store.__dict__.get("_host_uid_origins", {}).get(lineage) if writes else None
+        if origin and store.read_metadata_json(origin[0]) != origin[1]:
+            store.write_metadata_json([origin[0]], json.dumps(origin[1]))
         store.record_host_uid_checks(lineage, checks)
         if aliases:
             self._host_uid_alias_candidates(lineage, capture, stored_at, matched, bindings, fetched, aliases, delta)
