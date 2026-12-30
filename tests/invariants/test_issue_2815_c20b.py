@@ -265,7 +265,7 @@ def _walk_engine(home, arm, *, default_max=False):
     path.mkdir()
     config = LCMConfig(
         database_path=str(path / "lcm.db"), fresh_tail_count=2, leaf_chunk_tokens=LEAF,
-        dynamic_leaf_chunk_enabled=False, threshold_full_sweep_enabled=False,
+        threshold_full_sweep_enabled=False,
         temporal_rollups_enabled=False, survival_fit=False, embeddings_enabled=False,
         large_output_active_replay_stubbing_enabled=False,
         large_output_externalization_threshold_chars=200_000,

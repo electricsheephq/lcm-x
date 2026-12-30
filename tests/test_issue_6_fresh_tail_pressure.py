@@ -178,7 +178,6 @@ def test_yielded_default_leaf_input_is_bounded(tmp_path, monkeypatch):
         tmp_path,
         monkeypatch,
         fresh_tail_pressure_yield_min_observations=1,
-        dynamic_leaf_chunk_enabled=False,
     )
     monkeypatch.setattr(
         engine,

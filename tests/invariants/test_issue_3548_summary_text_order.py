@@ -46,7 +46,7 @@ def _chat(tmp_path, *, turns=20, words=60, chunk=600, between=(), late=True):
     """Two covered turns, then our summary with TEXT behind it in one message, then the turns that still wait."""
     _state_db(tmp_path, [("S", None, None)])
     engine = _open(tmp_path, fresh_tail_count=4, leaf_chunk_tokens=chunk, survival_fit=False,
-                   dynamic_leaf_chunk_enabled=False, dynamic_leaf_chunk_max=chunk, temporal_rollups_enabled=False)
+                   dynamic_leaf_chunk_max=chunk, temporal_rollups_enabled=False)
     waiting = _turns(2, turns, words)
     engine.ingest(deepcopy([*_turns(0, 2), *between, *waiting]))
     covered = [row["store_id"] for row in _rows(engine)][:4]
@@ -295,7 +295,7 @@ def test_text_that_a_restart_stored_again_under_its_id(tmp_path, monkeypatch, su
     engine, head, waiting, _late = _chat(tmp_path, words=400)
     engine.shutdown()
     engine = _open(tmp_path, fresh_tail_count=4, leaf_chunk_tokens=600, survival_fit=False,
-                   dynamic_leaf_chunk_enabled=False, dynamic_leaf_chunk_max=600, temporal_rollups_enabled=False)
+                   dynamic_leaf_chunk_max=600, temporal_rollups_enabled=False)
     try:
         _goes_on(engine, [head, *deepcopy(waiting)], lines, summaries)
     finally:
@@ -369,7 +369,7 @@ def test_second_choice_ends_with_its_own_summary(tmp_path, monkeypatch, summarie
     monkeypatch.setattr(store_complete, "_SCAN_LIMIT", 7)
     _state_db(tmp_path, [("S", None, None)])
     engine = _open(tmp_path, fresh_tail_count=4, leaf_chunk_tokens=600, survival_fit=False,
-                   dynamic_leaf_chunk_enabled=False, dynamic_leaf_chunk_max=600, temporal_rollups_enabled=False,
+                   dynamic_leaf_chunk_max=600, temporal_rollups_enabled=False,
                    threshold_full_sweep_enabled=True)
 
     class Ignored:

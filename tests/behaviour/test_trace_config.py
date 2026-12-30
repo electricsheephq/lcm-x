@@ -65,6 +65,7 @@ def test_baseline_lists_every_config_field():
     """
     from tests.behaviour.trace_config import BASELINE, REMOVED_FIELDS
     fields = {field.name for field in dataclasses.fields(LCMConfig)} - REMOVED_FIELDS
-    missing, stale = sorted(fields - set(BASELINE["defaults"])), sorted(set(BASELINE["defaults"]) - fields)
+    pinned = set(BASELINE["defaults"]) - REMOVED_FIELDS
+    missing, stale = sorted(fields - pinned), sorted(pinned - fields)
     assert not missing and not stale, (
         f"update tests/fixtures/trace_config_baseline.json: add {missing} at their defaults, remove {stale}")

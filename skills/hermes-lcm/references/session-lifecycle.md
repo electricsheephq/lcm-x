@@ -136,7 +136,7 @@ if another corpus wrote rows.
 Status and doctor label unsent claimed rows and dispatches owned by a live lease as `in flight`.
 A dispatch with an expired or missing owner is `uncertain`, as is a recovered uncertain marker.
 
-`LCM_NATIVE_RECOVERY`: removed in v0.25.0; ignored if set. Native adoption proofs and replay-snapshot digests that older versions wrote are still read, so a host replay of an adopted native summary reconciles after a restart or rotation.
+The native recovery writer was retired in v0.25.0. Native adoption proofs and replay-snapshot digests that older versions wrote are still read, so a host replay of an adopted native summary reconciles after a restart or rotation.
 
 ## `/lcm rotate`
 

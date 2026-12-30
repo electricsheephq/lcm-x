@@ -55,7 +55,6 @@ def _make_engine(
         database_path=str(tmp_path / "lcm.db"),
         large_output_externalization_path=str(tmp_path / "externalized"),
         leaf_chunk_tokens=leaf_chunk,
-        dynamic_leaf_chunk_enabled=True,
         dynamic_leaf_chunk_max=dynamic_max,
         fresh_tail_count=fresh_tail_count,
         fresh_tail_max_tokens=fresh_tail_max_tokens,
@@ -108,7 +107,7 @@ class TestWorkingLeafChunkClamping:
         """250K leaf chunk on 272K model -> clamped to 108.8K."""
         engine = _make_engine(tmp_path, context_length=272000, leaf_chunk=250000)
         try:
-            working = engine._working_leaf_chunk_tokens(50000)
+            working = engine._working_leaf_chunk_tokens()
             assert working == int(272000 * 0.4)  # 108800, not 250000
         finally:
             engine.shutdown()
@@ -117,19 +116,8 @@ class TestWorkingLeafChunkClamping:
         """250K leaf chunk on 1M model -> no clamping needed."""
         engine = _make_engine(tmp_path, context_length=1048576, leaf_chunk=250000)
         try:
-            working = engine._working_leaf_chunk_tokens(50000)
+            working = engine._working_leaf_chunk_tokens()
             assert working == 250000  # below 419K cap, no change
-        finally:
-            engine.shutdown()
-
-    def test_dynamic_ceiling_clamped_on_small_model(self, tmp_path):
-        """Dynamic ceiling (500K) on 272K model -> clamped to 108.8K."""
-        engine = _make_engine(
-            tmp_path, context_length=272000, leaf_chunk=250000, dynamic_max=500000
-        )
-        try:
-            working = engine._working_leaf_chunk_tokens(500000)
-            assert working == int(272000 * 0.4)  # ceiling clamped
         finally:
             engine.shutdown()
 
@@ -137,7 +125,7 @@ class TestWorkingLeafChunkClamping:
         """Without context_length, original values preserved."""
         engine = _make_engine(tmp_path, context_length=0, leaf_chunk=250000)
         try:
-            working = engine._working_leaf_chunk_tokens(50000)
+            working = engine._working_leaf_chunk_tokens()
             assert working == 250000
         finally:
             engine.shutdown()

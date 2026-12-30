@@ -95,7 +95,7 @@ def _untaken_summary(tmp_path, monkeypatch, *, uid=True, end="restart", changed=
 
     def opened():
         engine = _open(tmp_path, fresh_tail_count=8, leaf_chunk_tokens=700, survival_fit=False, embeddings_enabled=False,
-                       temporal_rollups_enabled=False, dynamic_leaf_chunk_enabled=False)
+                       temporal_rollups_enabled=False)
         engine.threshold_tokens = 3000
         engines.append(engine)
         return engine

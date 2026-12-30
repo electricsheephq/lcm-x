@@ -132,9 +132,8 @@ def _nodes(engine) -> list:
 
 # -- T1: the red test of the gauntlet (rc1: 0 nodes, 40 turns stranded by 20 exit fits) ---------------------------
 
-@pytest.mark.parametrize("dynamic", [False, True], ids=["static_minimum", "dynamic_minimum"])
-def test_t1_sweep_off_threshold_passes_strand_no_turn(tmp_path, monkeypatch, summaries, dynamic):
-    engine = _engine(tmp_path, monkeypatch, dynamic_leaf_chunk_enabled=dynamic)
+def test_t1_sweep_off_threshold_passes_strand_no_turn(tmp_path, monkeypatch, summaries):
+    engine = _engine(tmp_path, monkeypatch)
     try:
         fits: list = []
         live, last_compress_turn = _drive(engine, fits=fits)

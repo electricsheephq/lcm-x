@@ -274,7 +274,6 @@ Hash a normalized JSON object of compaction policy inputs that affect chunking o
 - `fresh_tail_count`
 - `leaf_chunk_tokens`
 - `context_threshold` / effective preflight threshold policy
-- `dynamic_leaf_chunk_enabled`
 - `dynamic_leaf_chunk_max`
 - `ignore_message_patterns` plus their source
 - sensitive-pattern config that changes stored/summarized text

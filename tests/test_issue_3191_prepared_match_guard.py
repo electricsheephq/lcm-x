@@ -52,7 +52,7 @@ def _home(path):
 def _session(path, *, budget=300, sweep=False, **overrides):
     settings = dict(
         window=40_000, conversation_id="conv", platform="telegram",
-        fresh_tail_count=2, leaf_chunk_tokens=budget, dynamic_leaf_chunk_enabled=True,
+        fresh_tail_count=2, leaf_chunk_tokens=budget,
         dynamic_leaf_chunk_max=budget, temporal_rollups_enabled=False,
         embeddings_enabled=False, background_leaf_prep_enabled=True, context_threshold=0.5,
         threshold_full_sweep_enabled=sweep, depth_target_ratio=0.0,
@@ -357,7 +357,7 @@ def test_partial_prompt_witness_rejects_prepared_leaf(tmp_path, monkeypatch, uid
     _home(tmp_path)
     summary_inputs = _observe_summary_inputs(monkeypatch)
     stored = [_message(i, 2_600 if i == 4 else 100) for i in range(9)]
-    with _session(tmp_path) as engine:
+    with _session(tmp_path, sweep=True) as engine:
         rows = _reconciled(engine, monkeypatch, stored)
         composite, parts = _composite(engine, rows, 2, 5)
         if mapped:
@@ -775,7 +775,7 @@ def test_prepared_structured_payload_marker_replay_shapes(tmp_path, monkeypatch,
     if uid_mode is None:
         for row in stored:
             row.pop("message_uid")
-    with _session(tmp_path, large_output_externalization_enabled=True,
+    with _session(tmp_path, sweep=shape == "split-before-ref", large_output_externalization_enabled=True,
                   large_output_externalization_threshold_chars=50_000) as engine:
         rows = _reconciled(engine, monkeypatch, stored)
         marker = _payload_marker(engine, stored[1])
@@ -878,7 +878,7 @@ def test_prepared_leaf_over_retained_escape_rows(tmp_path, monkeypatch, caplog, 
     with _session(tmp_path, budget=720) as warm:
         warm.ingest(deepcopy(seed))
 
-    with _session(tmp_path, budget=720) as engine, caplog.at_level(logging.INFO):
+    with _session(tmp_path, budget=720, sweep=True, depth_target_ratio=0.499975) as engine, caplog.at_level(logging.INFO):
         engine.ingest(deepcopy(replay))
         engine.ingest(deepcopy(view))
         prep = leaf_prep._LeafPrep()
