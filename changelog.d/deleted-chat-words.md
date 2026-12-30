@@ -1,0 +1,1 @@
+- Changed: `/lcm doctor clean apply` clears deleted rows and their search entries, removes the session’s day, week and month texts and names the backup that still holds the chat. A busy journal can delay cleanup until a later open. Saved outputs, shared summaries, other notes and traces of earlier deletions can remain.

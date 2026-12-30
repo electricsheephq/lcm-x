@@ -2336,7 +2336,14 @@ All commands, once unlocked:
 - `/lcm` or `/lcm status` - current runtime/session status
 - `/lcm doctor` - read-only health checks
 - `/lcm doctor clean` - read-only scan for obvious junk/noise session candidates
-- `/lcm doctor clean apply` - backup-first cleanup for safe pattern-matched candidates; requires `LCM_DOCTOR_CLEAN_APPLY_ENABLED=true`
+- `/lcm doctor clean apply` backs up the database, then removes eligible sessions matched by the configured patterns.
+  It requires `LCM_DOCTOR_CLEAN_APPLY_ENABLED=true`. The backup at the printed `backup_path` **still holds the chats**.
+  The command clears deleted rows and their search entries and removes the session's day, week and month texts.
+  Merging the indexes can take time. If a reader holds the journal open or cleanup is interrupted after commit,
+  LCM-X tries again when the store next opens. Until then, words can remain in the database or its write-ahead log.
+  This command cannot promise complete erasure. Saved output files, summaries owned by another session, metadata
+  without an owner, exported notes and older free space can still hold text. Vector entries can remain in the database.
+  Hermes keeps its own history. Earlier deletions do not get a full cleanup on upgrade.
 - `/lcm doctor clean lifecycle` - read-only scan for lifecycle rows with zero messages/nodes
 - `/lcm doctor clean lifecycle apply` - backup-first cleanup of empty lifecycle rows; requires `LCM_DOCTOR_CLEAN_APPLY_ENABLED=true`
 - `/lcm doctor dedupe` - read-only report of exact-copy markers: rows, rows hashed and not yet hashed, marked copies by role, and markers no longer in effect.
