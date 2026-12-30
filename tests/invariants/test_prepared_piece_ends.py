@@ -389,3 +389,19 @@ def test_preparation_learns_the_route_pace_before_any_foreground_call(tmp_path, 
         assert not estimates.calls and not estimates.finalize
     finally:
         engine.shutdown()
+
+
+@pytest.mark.parametrize("system", [False, True])
+def test_two_delayed_results_do_not_split_the_joined_answer(prepare, provider, system):
+    engine = prepare("two results")
+    head = [{"role": "system", "content": "system prompt"}] if system else []
+    call, first, late, last = _group(3)
+    rows = [_long("user", 5500, "read"), call, first, _long("user", 1200, "next"),
+            _long("assistant", 15000, "reply"), late, last, _long("assistant", 150, "also")]
+    view = _number([*head, *rows, *_turns(80)])
+    _turn_end(engine, view, tokens_now=NOW)
+    piece = _ready(engine)[0]
+    missing = []
+    _check_pass(engine, _ordered(view), missing, current_tokens=engine.threshold_tokens + 10_000)
+    assert piece.covered_end == len(head) + len(rows)
+    assert not missing and not _refused()

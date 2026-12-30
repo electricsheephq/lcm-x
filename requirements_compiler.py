@@ -1738,25 +1738,16 @@ def _material_clauses(content: str, unit: str | None) -> list[tuple[int, int, st
         re.IGNORECASE,
     )
     clauses: list[tuple[int, int, str]] = []
-    for match in matcher.finditer(content):
-        start = max(
-            content.rfind(".", 0, match.start()),
-            content.rfind("!", 0, match.start()),
-            content.rfind("?", 0, match.start()),
-            content.rfind("\n", 0, match.start()),
-        ) + 1
-        endings = [
-            value
-            for marker in (".", "!", "?", "\n")
-            if (value := content.find(marker, match.end())) >= 0
-        ]
-        end = min(endings) + 1 if endings else len(content)
+    for sentence in re.finditer(r"[^.!?\n]+[.!?\n]?", content):
+        start, end = sentence.span()
+        if not matcher.search(content, start, end):
+            continue
         while start < end and content[start].isspace():
             start += 1
         while end > start and content[end - 1].isspace():
             end -= 1
         clause = content[start:end]
-        if clause and not any(existing[0] == start and existing[1] == end for existing in clauses):
+        if clause:
             clauses.append((start, end, clause))
     return clauses
 
@@ -1936,9 +1927,13 @@ def _finite_enumeration(
                 saved = _picture_caption(engine, row, content)
             if not saved or is_externalized_placeholder(saved):
                 saved = ""  # No evidence against the preview. Still count its visible events below.
+            visible = [part for _, _, part in _material_clauses(content, contract.requested_unit)
+                       if _source_event_clause(part, role="user", unit=contract.requested_unit, question=question)]
             for _, _, clause in _material_clauses(saved, contract.requested_unit):
-                if _raw_payload_preview_text(clause) in content or not _source_event_clause(
-                        clause, role="user", unit=contract.requested_unit, question=question):
+                if not _source_event_clause(clause, role="user", unit=contract.requested_unit, question=question):
+                    continue
+                preview = _raw_payload_preview_text(clause)
+                if any(preview in part for part in visible):
                     continue
                 session_date, source = _source_session_date(engine, row)
                 occurrence = resolve_occurrence_time(clause, observed_at=row.get("observed_at"),
@@ -2173,9 +2168,7 @@ def _deliver(
 def _record_baseline_fact(
     result: dict[str, Any],
     candidate: Mapping[str, Any],
-    contract: AnswerContract,
     *,
-    render_context: bool,
     time_basis_field: str | None = None,
 ) -> None:
     direct_fact = {
@@ -2186,17 +2179,6 @@ def _record_baseline_fact(
     }
     if time_basis_field is not None:
         direct_fact["time_basis"] = candidate.get(time_basis_field)
-    if render_context:
-        _deliver(
-            result,
-            state="answer_sufficient",
-            reason_code="baseline_already_answer_sufficient",
-            context=_render_fact(candidate, contract),
-            evidence=[candidate],
-            novel_refs=(),
-        )
-        result["direct_fact"] = direct_fact
-        return
     result.update(
         {
             "state": "answer_sufficient",
@@ -2217,7 +2199,6 @@ def compile_preanswer_evidence(
     question_date: Any = None,
     retrieve: Callable[[dict[str, Any]], Any] | None = None,
     enabled: bool = False,
-    render_baseline_context: bool = False,
     budgets: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compile one bounded exact evidence brief or return an unchanged baseline."""
@@ -2264,22 +2245,12 @@ def compile_preanswer_evidence(
     if contract.operation == "scalar":
         direct, reason = _select_scalar(baseline_candidates, contract)
         if direct is not None:
-            _record_baseline_fact(
-                result,
-                direct,
-                contract,
-                render_context=render_baseline_context,
-            )
+            _record_baseline_fact(result, direct)
             return _finish(result, started=started)
     elif contract.operation in {"sum", "difference", "date_interval", "order"}:
         direct, _ = _select_scalar(baseline_candidates, contract)
         if direct is not None:
-            _record_baseline_fact(
-                result,
-                direct,
-                contract,
-                render_context=render_baseline_context,
-            )
+            _record_baseline_fact(result, direct)
             return _finish(result, started=started)
         computation, operands, reason = _compute(
             str(question), contract, baseline_candidates, engine=engine
@@ -2301,8 +2272,6 @@ def compile_preanswer_evidence(
             _record_baseline_fact(
                 result,
                 chosen,
-                contract,
-                render_context=render_baseline_context,
                 time_basis_field="selection_time_basis",
             )
             return _finish(result, started=started)
@@ -2312,20 +2281,13 @@ def compile_preanswer_evidence(
             _record_baseline_fact(
                 result,
                 chosen,
-                contract,
-                render_context=render_baseline_context,
                 time_basis_field="temporal_match_basis",
             )
             return _finish(result, started=started)
     else:
         direct, reason = _select_text(baseline_candidates, contract)
         if direct is not None:
-            _record_baseline_fact(
-                result,
-                direct,
-                contract,
-                render_context=render_baseline_context,
-            )
+            _record_baseline_fact(result, direct)
             return _finish(result, started=started)
 
     active_baseline = _active_baseline_frontier(

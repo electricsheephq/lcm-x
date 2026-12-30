@@ -58,10 +58,6 @@ ROWS = [
             ("fast-embed", False), ("openai-compatible", False),
             ("openai", False), ("siliconflow", False), ("voyge", True),
         ]),
-        ("PREANSWER_EVIDENCE_MODE", "preanswer_evidence_mode", "", [
-            (None, False), ("", False), (" \t", False), ("off", False),
-            (" LEGACY_SELECTIVE ", False), ("requirements_v1", False), ("bogus", True),
-        ]),
         ("EMBEDDING_STORAGE_DTYPE", "embedding_storage_dtype", "float32", [
             (None, False), ("", False), (" \t", False), ("float32", False),
             (" INT8 ", False), ("float8", True),
@@ -151,7 +147,6 @@ def test_parsers_keep_dictionary_contract(caplog):
     ("SUMMARY_TIMEOUT_MS", "0", "summary calls receive a timeout of <=0 s"),
     ("SUMMARY_TIMEOUT_MS", "-5000", "summary calls receive a timeout of <=0 s"),
     ("EMBEDDING_PROVIDER", "voyge", "ProviderUnavailable"),
-    ("PREANSWER_EVIDENCE_MODE", "bogus", "ignored; using 'off'"),
     ("EMBEDDING_STORAGE_DTYPE", "float8", "ignored; using 'float32'"),
 ])
 def test_warning_names_raw_and_consumer_effect(monkeypatch, key, raw, effect):
@@ -164,7 +159,6 @@ def test_warning_names_raw_and_consumer_effect(monkeypatch, key, raw, effect):
 @pytest.mark.parametrize("key,accepted", [
     ("EMBEDDING_PROVIDER", ["voyage", "voyageai", "ollama", "fastembed", "fast-embed",
                             "openai-compatible", "openai", "siliconflow"]),
-    ("PREANSWER_EVIDENCE_MODE", ["off", "legacy_selective", "requirements_v1"]),
     ("EMBEDDING_STORAGE_DTYPE", ["float32", "int8"]),
 ])
 def test_choice_warning_lists_accepted_set_and_bounds_raw(monkeypatch, key, accepted):

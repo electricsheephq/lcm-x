@@ -1403,6 +1403,7 @@ class LCMEngine(
         self._foreground_budget: Optional[ForegroundBudget] = None
         self._last_overflow_recovery_failed = False
         self._recovery_floor_shortfall = False
+        self._last_overflow_recovery_failed_at: Optional[float] = None
         self._last_condensation_suppressed_reason = ""
         self._last_threshold_full_sweep: dict[str, Any] = {
             "status": "never_run",
@@ -2779,6 +2780,7 @@ class LCMEngine(
         self.last_prompt_tokens = prompt_tokens
         if 0 < prompt_tokens < (self.threshold_tokens or 0):
             self._passes_over_threshold = 0  # #3448: below it no pass is needed
+            self._set_overflow_recovery_failed(False)
         # With a shared engine, a side channel's main-path response can fill this, as with the flags below.
         pending = self._pending_after_pass_prompt
         if pending is not None and prompt_tokens > 0:
@@ -3394,6 +3396,7 @@ class LCMEngine(
         return {"hidden_only_streak": detail.pop("passes"), "hidden_only_last_pass": detail}
 
     def _clear_compaction_streaks_below_threshold(self) -> None:
+        self._set_overflow_recovery_failed(False)
         key = self._hold_conversation_key()
         self.__dict__.get("_zero_leaf_streaks", {}).pop(key, None)  # #1162
         try:
@@ -3576,7 +3579,9 @@ class LCMEngine(
         if not self._bypasses_lcm_context_management():
             self._passes_over_threshold = 0
             if self._config.background_leaf_prep_enabled and self._conversation_id:
-                leaf_prep._LEAF_PREP.turn_started((str(self._store.db_path), self._conversation_id))
+                leaf_prep._LEAF_PREP.turn_started(
+                    (str(self._store.db_path), self._conversation_id),
+                    hosted=getattr(self._config, "_preparation_hosted", False))
 
     def note_turn_complete(self) -> None:
         """#597/#922/#904: end turn-paced holds at the end of a foreground turn of this engine (never a
@@ -6478,7 +6483,7 @@ class LCMEngine(
                 else:
                     self._clear_pending_reset_boundary()
                     self._frontier_holder().restart_cursor()
-                    self._last_overflow_recovery_failed = False
+                    self._set_overflow_recovery_failed(False)
                     self._last_condensation_suppressed_reason = ""
                 self._lcm_current_start_allows_bypass_lineage = True
                 self._apply_session_start_metadata(session_id, kwargs)
@@ -6560,9 +6565,11 @@ class LCMEngine(
                 self._reset_session_counters()
             self._clear_pending_reset_boundary()
             self._frontier_holder().restart_cursor()
-            self._last_overflow_recovery_failed = False
+            self._set_overflow_recovery_failed(False)
             self._last_condensation_suppressed_reason = ""
         self._apply_session_start_metadata(session_id, kwargs)
+        if not boundary_reason and not self._cold_compress_binding:
+            self._recover_cut_turn(kwargs.get("conversation_id"))
         self._bind_lifecycle_state(
             session_id,
             conversation_id=kwargs.get("conversation_id"),
@@ -8205,6 +8212,7 @@ class LCMEngine(
             status["ignore_pattern_dropped_count"] = self._ignore_pattern_dropped_count
             status["ingest_reconciliation"] = dict(self._last_ingest_reconciliation)
             status["overflow_recovery_failed"] = self._last_overflow_recovery_failed
+            status["overflow_recovery_failed_at"] = self._last_overflow_recovery_failed_at
             status["condensation_suppressed_reason"] = self._last_condensation_suppressed_reason
             status["conversation_id"] = conversation_id
             if lifecycle_state is not None:
@@ -8267,9 +8275,11 @@ class LCMEngine(
         self.api_key = str(api_key or "")
         self.provider = str(provider or "")
         self.api_mode = str(api_mode or "")
+        was_hosted = getattr(self._config, "_preparation_hosted", False)
         self._config.update_preparation_route(self.provider, self.base_url)
         store = self.__dict__.get("_store")  # reading self._store would open the database here
-        if store is not None and not self._config.background_leaf_prep_enabled:
+        if store is not None and (not self._config.background_leaf_prep_enabled
+                                  or was_hosted and not self._config._preparation_hosted):
             leaf_prep._LEAF_PREP.drop_job((str(store.db_path), self._conversation_id))
         self._set_context_length(context_length, source="update_model")
         self._update_model_pending_session_start = True
@@ -14816,6 +14826,11 @@ class LCMEngine(
             return False
         return True
 
+    def _set_overflow_recovery_failed(self, failed: bool) -> None:
+        self._last_overflow_recovery_failed = bool(failed)
+        if failed:
+            self._last_overflow_recovery_failed_at = time.time()
+
     def _finalize_forced_overflow_result(
         self,
         original_messages: List[Dict[str, Any]],
@@ -14844,9 +14859,9 @@ class LCMEngine(
             else self._effective_assembly_token_cap()
         )
         if effective_cap is None:
-            self._last_overflow_recovery_failed = False
+            self._set_overflow_recovery_failed(False)
         else:
-            self._last_overflow_recovery_failed = (
+            self._set_overflow_recovery_failed(
                 getattr(self, "_recovery_floor_shortfall", False)
                 or count_messages_tokens(compressed) > effective_cap + self._kept_reply_tokens(compressed)
             )

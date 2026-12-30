@@ -454,3 +454,62 @@ def test_projected_cut_does_not_authorize_publication(tmp_path, provider):
         assert [r["content"] for r in _rows(engine)] == [m["content"] for m in history]
     finally:
         engine.shutdown()
+
+
+def test_a_backlog_the_worker_cannot_read_is_not_hydrated_on_the_turn(tmp_path, provider, monkeypatch):
+    engine = _engine(tmp_path)
+    try:
+        _, view = _hidden(engine, _view(12)[1:], 2)
+        with engine._store.connection as conn:
+            conn.executemany("INSERT INTO messages(session_id,conversation_id,role,content,timestamp) "
+                             "VALUES ('S','conv','user','extra',?)", ((n,) for n in range(2000)))
+        fetched, read = [], engine._store.get_session_messages_after
+
+        def watch(*args, **kwargs):
+            rows = read(*args, **kwargs)
+            if threading.current_thread() is threading.main_thread():
+                fetched.extend(rows)
+            return rows
+
+        monkeypatch.setattr(engine._store, "get_session_messages_after", watch)
+        _prepare(engine, view)
+        assert len(fetched) == 0 and not provider.calls
+    finally:
+        engine.shutdown()
+
+
+def test_a_late_result_allows_the_next_cut_to_publish_the_complete_group(tmp_path, provider):
+    engine = _engine(tmp_path, leaf_chunk_tokens=16000)
+    try:
+        history = _view(12)[1:]
+        history[1]["tool_calls"] = [dict(id="late", type="function", function=dict(name="f", arguments="{}"))]
+        hidden, view = _hidden(engine, history, 2)
+        _prepare(engine, view)
+        assert not _leaf_sources(engine)
+        assert leaf_prep.ready_chain(engine._store.db_path, 'conv', 0)[0].covered_end == hidden[-1]
+        more = [{"role": "tool", "content": "found", "tool_call_id": "late"}, *_view(18)[25:]]
+        engine.ingest(history + more)
+        rows = _rows(engine)
+        result = next(row["store_id"] for row in rows if row["role"] == "tool")
+        engine._prep_cut = engine._emission_binding(), result
+        _prepare(engine, more[1:])
+        assert _frontier(engine) == result and hidden[1] in _leaf_sources(engine)[0]
+        assert _rows(engine) == rows
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_published_rows_do_not_pay_for_preparing_the_visible_prefix(tmp_path, provider, cached):
+    engine = _engine(tmp_path)
+    try:
+        history = _view(45)[1:]
+        if cached:
+            _turn_end(engine, history, tokens_now=49000)
+        hidden, view = _hidden(engine, history, 42)
+        before = _rows(engine)
+        _prepare(engine, view)
+        assert _frontier(engine) == hidden[-1] and _rows(engine) == before
+        assert leaf_prep.ready_chain(engine._store.db_path, "conv", hidden[-1])
+    finally:
+        engine.shutdown()

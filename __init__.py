@@ -8,13 +8,11 @@ Based on the LCM paper by Ehrlich & Blackman (Voltropy PBC, Feb 2026).
 
 from contextlib import nullcontext, suppress
 import importlib.util
-import json
 import logging
 import os
 import sqlite3
 import sys
 import time
-from datetime import datetime, timezone
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -417,267 +415,6 @@ def _make_command_handler(
         return answer(raw_args, platform, lambda: _full(raw_args))
 
     return _handler
-
-
-def _hook_question_date(payload: dict) -> object:
-    """Return an explicit turn anchor without inventing event time."""
-    explicit = payload.get("question_date") or payload.get("question_as_of")
-    if explicit:
-        return explicit
-    history = payload.get("conversation_history")
-    if not isinstance(history, list):
-        return None
-    user_message = str(payload.get("user_message") or "")
-    for message in reversed(history):
-        if not isinstance(message, dict) or message.get("role") != "user":
-            continue
-        content = message.get("content")
-        if user_message and isinstance(content, str) and content != user_message:
-            continue
-        timestamp = message.get("timestamp")
-        if isinstance(timestamp, (int, float)) and not isinstance(timestamp, bool):
-            try:
-                return datetime.fromtimestamp(
-                    float(timestamp), tz=timezone.utc
-                ).date().isoformat()
-            except (OverflowError, OSError, ValueError):
-                return None
-        if isinstance(timestamp, str) and timestamp.strip():
-            return timestamp.strip()
-    return None
-
-
-_SIDECAR_SESSION_PREFIX = "lcm-sidecar:"  # sidecar_ingest.SIDECAR_SESSION_PREFIX, pinned by test_records_sidecar
-
-
-def _preanswer_recall(active_engine, recall_args):
-    if __package__ in sys.modules:
-        from .sidecar_ingest import SIDECAR_SESSION_PREFIX
-    else:  # Standalone plugin inspection has no package context.
-        SIDECAR_SESSION_PREFIX = _SIDECAR_SESSION_PREFIX
-
-    raw = active_engine.handle_tool_call(
-        "lcm_recall", recall_args, recency_floor=0.5, summary_event_time=False,
-    )
-    payload = json.loads(raw) if isinstance(raw, str) else raw
-    hits = payload.get("hits") if isinstance(payload, dict) else None
-    if isinstance(hits, list):
-        surviving = [hit for hit in hits if not (
-            isinstance(hit, dict) and str(hit.get("session_id") or "").startswith(SIDECAR_SESSION_PREFIX)
-        )]
-        if len(surviving) != len(hits):
-            return {**payload, "hits": surviving}
-    return raw
-
-
-def _answer_ready_baseline(active_engine, question: str, payload: dict):
-    """Return caller-supplied exact refs or create one bounded product baseline."""
-    baseline_refs = payload.get("baseline_refs")
-    if isinstance(baseline_refs, (list, tuple)):
-        return tuple(baseline_refs)
-    raw = _preanswer_recall(
-        active_engine,
-        {
-            "query": question,
-            "include": "verbatim",
-            "detail": "answer_ready",
-            "limit": 25,
-            "scope_bias": 0.0,
-            "include_occurrence_time": True,
-        },
-    )
-    recalled = json.loads(raw) if isinstance(raw, str) else raw
-    hits = recalled.get("hits") if isinstance(recalled, dict) else None
-    candidates = []
-    for hit in hits if isinstance(hits, list) else []:
-        if not isinstance(hit, dict):
-            continue
-        exact_ref = str(hit.get("exact_ref") or "").strip()
-        quote = str(hit.get("content") or hit.get("snippet") or "")
-        if exact_ref and quote:
-            candidates.append({"exact_ref": exact_ref, "quote": quote})
-        elif hit.get("store_id") is not None and quote:
-            candidates.append(
-                {
-                    "store_id": hit.get("store_id"),
-                    "content_offset": hit.get("content_offset", 0),
-                    "content": quote,
-                }
-            )
-        else:
-            continue
-        if hit.get("duplicate_store_ids"):
-            candidates[-1]["duplicate_store_ids"] = hit["duplicate_store_ids"]
-    return tuple(candidates)
-
-
-def _effective_preanswer_mode(config) -> str:
-    if __package__ in sys.modules:
-        from .config import PREANSWER_EVIDENCE_MODES
-    else:
-        PREANSWER_EVIDENCE_MODES = _load_standalone_config().PREANSWER_EVIDENCE_MODES
-
-    if not bool(getattr(config, "preanswer_evidence_enabled", False)):
-        return "off"
-    raw = str(getattr(config, "preanswer_evidence_mode", "") or "").strip().casefold()
-    if not raw:
-        return "legacy_selective"
-    return raw if raw in PREANSWER_EVIDENCE_MODES else "off"
-
-
-def _pre_llm_context(active_engine, payload: dict) -> dict | None:
-    """Return bounded evidence only when it is materially available.
-
-    Hermes persists ``pre_llm_call`` context in the current user's
-    ``api_content`` and replays that sidecar on later provider requests.
-    Product policy must therefore stay in the bundled skill instead of this
-    user-attributed hook seam.
-    """
-    enabled_toolsets = payload.get("enabled_toolsets")
-    context_engine_enabled = not (
-        isinstance(enabled_toolsets, (list, tuple, set, frozenset))
-        and "context_engine" not in enabled_toolsets
-    )
-    config = getattr(active_engine, "_config", None)
-    mode = _effective_preanswer_mode(config)
-    if mode == "off" or not context_engine_enabled:
-        return None
-    try:
-        from .message_content import canonical_value
-        payload = canonical_value(payload)
-        question = str(payload.get("user_message") or "").strip()
-        if not question:
-            return None
-        question_date = _hook_question_date(payload)
-
-        if mode == "requirements_v1":
-            from .answer_contract import compile_answer_contract
-            from .evidence_compiler import compile_preanswer_evidence
-
-            contract = compile_answer_contract(question, question_date)
-            if contract.status != "planned":
-                return None
-            baseline_was_internal = not isinstance(
-                payload.get("baseline_refs"), (list, tuple)
-            )
-            baseline_refs = _answer_ready_baseline(active_engine, question, payload)
-            result = compile_preanswer_evidence(
-                question,
-                engine=active_engine,
-                baseline_refs=baseline_refs,
-                question_as_of=question_date,
-                retrieve=lambda recall_args: _preanswer_recall(active_engine, recall_args),
-                enabled=True,
-                render_baseline_context=baseline_was_internal,
-            )
-            try:
-                active_engine._last_preanswer_evidence_trace = result
-            except Exception:
-                pass
-            context = result.get("context") if isinstance(result, dict) else None
-            if not isinstance(context, str) or not context:
-                return None
-            return {"context": context}
-
-        from .selective_recall import (
-            build_selective_session_bundle,
-            route_selective_recall,
-        )
-
-        route = route_selective_recall(question, question_date)
-        if route["route"] == "ordinary":
-            # This branch deliberately performs no recall, session load,
-            # auxiliary-model call, or user-attributed product-policy
-            # injection.
-            return None
-
-        # Official Hermes hook payloads do not currently include answer-ready
-        # refs.  Create that bounded baseline in product code when absent; the
-        # benchmark bridge supplies its frozen cached baseline and skips this
-        # retrieval, preserving those search bytes exactly.
-        baseline_refs = _answer_ready_baseline(active_engine, question, payload)
-
-        result = build_selective_session_bundle(
-            question,
-            engine=active_engine,
-            baseline_refs=baseline_refs,
-            question_date=question_date,
-            enabled=True,
-        )
-        compiler_result = None
-        selector_usage = None
-        if bool(getattr(config, "selective_compiler_enabled", False)):
-            try:
-                from .selective_compiler import (
-                    call_selective_auxiliary_selector,
-                    compile_selective_evidence,
-                    prepare_selective_compiler,
-                )
-
-                compiler_refs = []
-                for raw in [*baseline_refs, *(result.get("evidence") or [])]:
-                    if not isinstance(raw, dict):
-                        continue
-                    exact_ref = str(raw.get("exact_ref") or "").strip()
-                    quote = str(raw.get("quote") or raw.get("content") or "")
-                    if exact_ref and quote:
-                        compiler_refs.append(
-                            {
-                                "exact_ref": exact_ref,
-                                "quote": quote,
-                                "date": raw.get("date"),
-                            }
-                        )
-                prepared = prepare_selective_compiler(
-                    question,
-                    baseline_refs=compiler_refs,
-                    question_date=question_date,
-                    engine=active_engine,
-                )
-                if prepared["status"] == "selector_required":
-                    proposal, selector_usage = call_selective_auxiliary_selector(
-                        prepared,
-                        model=str(
-                            getattr(config, "selective_compiler_model", "") or ""
-                        ),
-                        timeout_seconds=8.0,
-                    )
-                    compiler_result = compile_selective_evidence(
-                        question,
-                        engine=active_engine,
-                        compiler_refs=prepared["compiler_refs"],
-                        selector_proposal=proposal,
-                        question_date=question_date,
-                        enabled=True,
-                    )
-            except Exception as exc:
-                logger.warning("LCM selective compiler failed open: %s", exc)
-    except Exception as exc:  # pragma: no cover - outer host safety net
-        logger.warning("LCM pre-answer evidence failed open: %s", exc)
-        return None
-    try:
-        active_engine._last_preanswer_evidence_trace = (
-            {
-                **compiler_result,
-                "session_bundle": result,
-                "selector_usage": selector_usage,
-            }
-            if isinstance(compiler_result, dict)
-            else result
-        )
-    except Exception:
-        pass
-    augmentations = []
-    session_context = result.get("context") if isinstance(result, dict) else None
-    compiler_context = (
-        compiler_result.get("context") if isinstance(compiler_result, dict) else None
-    )
-    for value in (session_context, compiler_context):
-        if isinstance(value, str) and value:
-            augmentations.append(value)
-    if not augmentations:
-        return None
-    return {"context": "\n\n".join(augmentations)}
 
 
 def _warn_if_embedding_provider_unavailable(config) -> None:
@@ -1094,12 +831,7 @@ def _finish_register_plugin(
                 logger.debug("LCM live delegated-child store error: %s", exc)
             return None
 
-        # Hermes invokes this hook after the context engine has received
-        # on_session_start(). Resolve through LCM's own registry so merely
-        # loading the plugin cannot inject guidance when another context
-        # engine is serving the turn. The hook may add bounded evidence, but
-        # product policy remains in the bundled skill because current Hermes
-        # persists hook context as user-attributed ``api_content``.
+        # Resolve the active engine to mark the turn and capture its sender.
         try:
             def _on_pre_llm_call(**payload):
                 from .sender_capture import create_pending
@@ -1121,13 +853,12 @@ def _finish_register_plugin(
                         capture_fn(payload)
                     else:
                         create_pending(active_engine, payload)
-                    return _pre_llm_context(active_engine, payload)
 
                 ok, scope_home = _hook_profile_scope()
                 if not ok:
                     return None
                 try:
-                    result = use_active_lcm_engine(
+                    use_active_lcm_engine(
                         prepare,
                         session_id=session_id,
                         conversation_id=conversation_id,
@@ -1140,9 +871,6 @@ def _finish_register_plugin(
                     if getattr(exc, "_lcm_unloaded_db_missing", False):
                         return None
                     raise
-                if not result.used:
-                    return None
-                return result.value
 
             register_hook("pre_llm_call", _on_pre_llm_call)
         except Exception as exc:

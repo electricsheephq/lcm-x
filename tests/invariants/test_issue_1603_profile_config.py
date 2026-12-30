@@ -115,7 +115,7 @@ def test_two_homes_keep_registration_values(host, load_profile, tmp_path, monkey
     monkeypatch.setenv("LCM_CONTEXT_THRESHOLD", "0.35")
     monkeypatch.setenv("LCM_EMBEDDINGS_ENABLED", "false")
     monkeypatch.setenv("VOYAGE_API_KEY", "fixture-launch")
-    monkeypatch.setenv("LCM_PREANSWER_EVIDENCE_ENABLED", "true")
+    monkeypatch.setenv("LCM_RECALL_SUMMARY_EVENT_TIME", "true")
     profiles = []
     for index, absolute, ratio, embeddings in [(0, 250000, 0.61, True), (1, 160000, 0.82, False)]:
         home = tmp_path / f"profile-{index}"
@@ -136,7 +136,7 @@ def test_two_homes_keep_registration_values(host, load_profile, tmp_path, monkey
         assert engine._config.context_threshold == ratio
         assert engine._config.embeddings_enabled is embeddings
         # A routed miss must retain the default, not the launch profile's true.
-        assert engine._config.preanswer_evidence_enabled is False
+        assert engine._config.recall_summary_event_time is False
         mapping["LCM_ABSOLUTE_THRESHOLD_TOKENS"] = "1"  # registration copied it
         config = sys.modules[module.__name__ + ".config"]
         provider_module = sys.modules[module.__name__ + ".embedding_provider"]
@@ -144,7 +144,7 @@ def test_two_homes_keep_registration_values(host, load_profile, tmp_path, monkey
         def later():
             assert config._hermes_config_path() == home / "config.yaml"
             assert config.lcm_env_get("VOYAGE_API_KEY") == f"fixture-routed-{home.name[-1]}"
-            assert config.lcm_env_get("LCM_PREANSWER_EVIDENCE_ENABLED", "missing") == "missing"
+            assert config.lcm_env_get("LCM_RECALL_SUMMARY_EVENT_TIME", "missing") == "missing"
             for window in (262144, 500000, 1000000):
                 engine._set_context_length(window, source="issue1603", model="fixture", provider="custom")
                 assert engine.threshold_tokens == absolute

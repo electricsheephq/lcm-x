@@ -155,7 +155,8 @@ class HostUidShadowMixin:
             return current[1]
         return host_uid_recognition_enabled() and self._uid_recognition_allowed()
 
-    def _host_uid_lineage_key(self, session_id=None, *, require_complete=False, hermes_home=None, store=None) -> tuple:
+    def _host_uid_lineage_key(self, session_id=None, *, require_complete=False, hermes_home=None, store=None,
+                              host=None) -> tuple:
         """R3-4: ``("<home_tag>:<root>", None)``, the root by Hermes' own walk (``_session_turn_lease_key_on_conn``:
         up while the parent ended by compression and the row is no fork child), else ``(None, "read_error" |
         "unresolved")`` (no state.db, missing row, cycle, over 256 hops). ``home_tag`` (#836) = 16 hex of the
@@ -173,6 +174,7 @@ class HostUidShadowMixin:
             if key in cache:
                 return cache[key]
             found = (self._host_uid_read_lineage(path, session_id, require_complete=True) if require_complete
+                     else self._host_uid_read_lineage(path, session_id, host=host) if host is not None
                      else self._host_uid_read_lineage(path, session_id))
             if found[0] is not None:  # a resolve error is a read error below, never an exception into ingest
                 tag = hashlib.sha256(str(path.resolve()).encode()).hexdigest()[:16]
@@ -201,7 +203,7 @@ class HostUidShadowMixin:
                 cache.pop(next(iter(cache)))
         return found
 
-    def _host_uid_read_lineage(self, path: Path, session_id: str, *, require_complete=False) -> tuple:
+    def _host_uid_read_lineage(self, path: Path, session_id: str, *, require_complete=False, host=None) -> tuple:
         """One uncached read of the lineage root. Only FileNotFoundError means a missing state.db (unresolved,
         never an error); PermissionError and every other OSError propagate as a read error, never cached."""
         try:
@@ -209,7 +211,7 @@ class HostUidShadowMixin:
         except FileNotFoundError:
             return _NO_STATE_DB
         root = None
-        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1.0)
+        conn = host or sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1.0)
         conn.row_factory = sqlite3.Row
         try:
             def read(sid: str) -> Optional[dict]:
@@ -248,7 +250,8 @@ class HostUidShadowMixin:
                 if first and _valid_uid(first[0]) and first[1]:
                     return root, None, hashlib.sha256(json.dumps(list(first)).encode()).hexdigest()
         finally:
-            conn.close()
+            if host is None:
+                conn.close()
         return (root, None) if root is not None else (None, "unresolved")
 
     def _host_uid_home_tag(self, store, root, at, instance=None):
@@ -765,7 +768,7 @@ class HostUidShadowMixin:
                 out[id(messages[idx])] = set(rows)
         return out
 
-    def _host_uid_joined_parts(self, messages) -> dict:
+    def _host_uid_joined_parts(self, messages, *, through=None) -> dict:
         """#2116: ``{id(row): the ids of its stored rows}`` for each row Hermes joined that is stored in parts only."""
         joined = {idx: [m.get("message_uid"), *absorbed] for idx, m in enumerate(messages) if m.get("role") in ("assistant", "user")
                   and isinstance(absorbed := m.get("_absorbed_message_uids"), (list, tuple)) and absorbed
@@ -776,6 +779,12 @@ class HostUidShadowMixin:
             bound = self._store.host_uid_bindings_for(lineage, {uid for uids in joined.values() for uid in uids})
             if not bound or not self._uid_recognition_allowed():
                 return {}
+            if through is not None and host_message_uid_mode() == "on":
+                # Prove the words again without later child copies. A child edit cannot stand for a parent part.
+                later = {sid for links in bound.values() for sid, _ in links if sid > through}
+                rows = self._store.get_batch_chunked(sorted(later)) if later else {}
+                foreign = {sid for sid, row in rows.items() if row["session_id"] != self._session_id}
+                bound = {uid: [link for link in links if link[0] not in foreign] for uid, links in bound.items()}
             asks = {idx: joined.pop(idx) for idx in list(joined) if messages[idx]["role"] == "user"}
             known = self._host_uid_joined_known(messages, joined, bound, set())
             return self._host_uid_joined_asks(messages, asks, bound) | {

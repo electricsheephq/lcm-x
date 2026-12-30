@@ -316,13 +316,26 @@ class RollupStore:
         conn, keep, queued = self._conn, set(), set()
         # A day that so far stands only in the queue of changes has no row yet. In a chat with day texts it counts, too;
         # a finished chat that never had any gets none here, so it must not take the place of others.
+        # Leave a 1-day margin inside UTC datetime bounds so far-offset local zones cannot overflow.
+        min_ts, max_ts = -62_135_596_800.0 + 86_400.0, 253_402_300_800.0 - 86_400.0
+        # Filter out-of-range and non-numeric endpoints in SQL so bad rows cannot fill LIMIT 256.
         for scope, first, last in conn.execute(
             "SELECT scope, MIN(covered_start, covered_end), MAX(covered_start, covered_end) FROM lcm_rollup_invalidations "
-            "WHERE scope IN (SELECT scope FROM lcm_rollups WHERE summary <> '') ORDER BY 3 DESC LIMIT 256",
+            "WHERE scope IN (SELECT scope FROM lcm_rollups WHERE summary <> '') "
+            "AND typeof(covered_start) IN ('integer', 'real') AND typeof(covered_end) IN ('integer', 'real') "
+            "AND covered_start >= ? AND covered_start < ? AND covered_end >= ? AND covered_end < ? "
+            "ORDER BY 3 DESC LIMIT 256",
+            (min_ts, max_ts, min_ts, max_ts),
         ).fetchall():
-            day, first = self.calendar.day(float(last)), self.calendar.day(float(first))
+            try:
+                day, first = self.calendar.day(float(last)), self.calendar.day(float(first))
+            except (ValueError, OverflowError, OSError):
+                logger.warning("Skipping rollup invalidation outside the supported date range for scope %s", scope)
+                continue
             while day >= first and len(queued) < _DAY_MOVE_PERIODS:
                 queued.add((day, scope))
+                if day == date.min:
+                    break
                 day -= timedelta(days=1)
         conn.executemany(
             "INSERT OR IGNORE INTO lcm_rollups(period_kind, period_start, scope, status, source_fingerprint) "
@@ -1063,7 +1076,7 @@ class RollupStore:
                 return 0
             rows = self._conn.execute(
                 """
-                SELECT event_id, scope, covered_start, covered_end, next_day
+                SELECT event_id, node_id, scope, covered_start, covered_end, next_day
                 FROM lcm_rollup_invalidations
                 ORDER BY event_id
                 LIMIT ?
@@ -1081,8 +1094,28 @@ class RollupStore:
                 # Pending history must share the migration's budget. Coverage published
                 # after it can create new periods through the normal invalidation path.
                 parked = WAITS_FINGERPRINT if row["event_id"] <= before_move else None
-                start = self.calendar.day(float(row["covered_start"]))
-                end = self.calendar.day(float(row["covered_end"]))
+                valid_days = []
+                for raw in (row["covered_start"], row["covered_end"]):
+                    try:
+                        valid_days.append(self.calendar.day(float(raw)))
+                    except (TypeError, ValueError, OverflowError, OSError):
+                        pass
+                if len(valid_days) < 2:
+                    logger.warning(
+                        "Setting aside rollup invalidation event_id=%s outside the supported date range "
+                        "(scope=%s node_id=%s covered_start=%r covered_end=%r)",
+                        row["event_id"], row["scope"], row["node_id"], row["covered_start"], row["covered_end"],
+                    )
+                    if not valid_days:
+                        self._conn.execute(
+                            "DELETE FROM lcm_rollup_invalidations WHERE event_id=?",
+                            (int(row["event_id"]),),
+                        )
+                        continue
+                    # Preserve the valid endpoint so a mixed-unit row still invalidates its real day.
+                    start = end = valid_days[0]
+                else:
+                    start, end = valid_days
                 if end < start:
                     start, end = end, start
                 current = (
@@ -1115,10 +1148,15 @@ class RollupStore:
                             month_start, str(row["scope"]), parked,
                         ),
                     )
-                    current += timedelta(days=1)
+                    current_done = current == end or current == date.max
+                    if not current_done:
+                        current += timedelta(days=1)
                     processed_days += 1
                     remaining_days -= 1
-                if current > end:
+                    if current_done:
+                        current = None
+                        break
+                if current is None or current > end:
                     self._conn.execute(
                         "DELETE FROM lcm_rollup_invalidations WHERE event_id=?",
                         (int(row["event_id"]),),

@@ -52,6 +52,7 @@ from .diagnostics import (
     _has_lifecycle_fragmentation,
     _state_db_path_for_engine,
     doctor_guidance_for_checks,
+    format_utc_iso_timestamp,
     sqlite_wal_reset_check,
     survival_fit_count,
 )
@@ -3472,9 +3473,8 @@ def _lcm_recall_verified_span(
 
     Returning the span rather than a bool is deliberate: the caller PUBLISHES it
     (``content_offset``/``content_returned_chars``) so consumers do not have to
-    re-derive it. ``__init__.py``'s ``_answer_ready_baseline`` substitutes offset
-    0 when the field is absent, which silently fabricates a reference for every
-    hit whose excerpt does not start at the beginning of its row.
+    re-derive it. An excerpt without an offset cannot be assumed to start
+    at the beginning of its row.
     """
     if item.get("kind") == "summary" or item.get("store_id") is None:
         return None
@@ -6910,6 +6910,10 @@ def lcm_status(args: Dict[str, Any], **kwargs) -> str:
         ),
         "last_compression_status": full_status.get("last_compression_status", "idle"),
         "last_compression_noop_reason": full_status.get("last_compression_noop_reason", ""),
+        "overflow_recovery_failed": bool(full_status.get("overflow_recovery_failed", False)),
+        "overflow_recovery_failed_at": format_utc_iso_timestamp(
+            full_status.get("overflow_recovery_failed_at")
+        ),
         "last_survival_fit": full_status.get("last_survival_fit"),
         "threshold_full_sweep": full_status.get("threshold_full_sweep"),
         "last_stub_first_exit": full_status.get("last_stub_first_exit"),
@@ -7433,6 +7437,18 @@ def lcm_doctor(args: Dict[str, Any], **kwargs) -> str:
         "status": "warn" if hidden_warning or zero_leaf_warning else "pass",
         "detail": detail,
     })
+
+    if bool(getattr(engine, "_last_overflow_recovery_failed", False)):
+        checks.append({
+            "check": "overflow_recovery",
+            "status": "warn",
+            "detail": {
+                "overflow_recovery_failed": True,
+                "overflow_recovery_failed_at": format_utc_iso_timestamp(
+                    getattr(engine, "_last_overflow_recovery_failed_at", None)
+                ),
+            },
+        })
 
     if sqlite_wal_reset_affected():
         checks.append(sqlite_wal_reset_check(sqlite3.sqlite_version))

@@ -2,9 +2,7 @@
 from __future__ import annotations
 
 import copy
-import importlib.util
 import json
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -322,24 +320,18 @@ def test_duplicate_free_bytes_match_main(engine, monkeypatch):
     assert duplicate_free_responses(engine, monkeypatch) == golden
 
 
-@pytest.mark.parametrize("consumer", ["pack", "compiler", "baseline"])
-def test_structured_consumers_preserve_duplicate_ids(engine, consumer, monkeypatch):
+@pytest.mark.parametrize("consumer", ["pack", "compiler"])
+def test_structured_consumers_preserve_duplicate_ids(engine, consumer):
     first, second = append(engine, "I read 5 pages."), append(engine, "I read 5 pages.")
     hit = {"store_id": first, "content": "I read 5 pages.", "content_offset": 0,
            "exact_ref": f"lcm:{first}:0-15", "quote": "I read 5 pages.", "duplicate_store_ids": [second]}
     if consumer == "pack":
         packed = json.loads(evidence_pack.build_evidence_pack({"question": "What did I read?", "baseline_refs": [hit]}, engine=engine))
         result = packed["evidence"][0]
-    elif consumer == "compiler":
+    else:
         prepared = evidence_compiler.prepare_evidence_selector("What did I read?", baseline_refs=[hit])
         assert prepared["selector_request"]["baseline_evidence"][0]["duplicate_store_ids"] == [second]
         proposal = {"version": "evidence-selector-v1", "selections": [{"claim_id": "a", "facet": "answer", "exact_ref": hit["exact_ref"], "quote": hit["quote"]}], "missing_facets": []}
         compiled = evidence_compiler.compile_evidence("What did I read?", engine=engine, baseline_refs=[hit], enabled=True, selector=lambda _: proposal)
         result = compiled["evidence"][0]
-    else:
-        spec = importlib.util.spec_from_file_location("hermes_lcm.issue1681_plugin", Path(__file__).parents[1] / "__init__.py")
-        plugin = importlib.util.module_from_spec(spec)
-        monkeypatch.setitem(sys.modules, spec.name, plugin)
-        spec.loader.exec_module(plugin)
-        result = plugin._answer_ready_baseline(SimpleNamespace(handle_tool_call=lambda *_, **kw: {"hits": [hit]}), "q", {})[0]
     assert result["duplicate_store_ids"] == [second]

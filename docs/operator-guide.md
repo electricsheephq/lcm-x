@@ -25,6 +25,10 @@ Removed in v0.36.0 (#1246) and ignored. Each non-default or invalid value logs o
   `lcm_compile_evidence` read the messages each time. The five `lcm_query_*` tables stay in the database, with the
   exact quotes in them after those seven days and even if a message is deleted. Three triggers add a small row for each message (ids,
   role, source and times, no text), so that an older version finds its tables complete.
+- `LCM_PREANSWER_EVIDENCE_ENABLED`, `LCM_PREANSWER_EVIDENCE_MODE`, `LCM_SELECTIVE_COMPILER_ENABLED` and
+  `LCM_SELECTIVE_COMPILER_MODEL`: stored messages put in front of the agent before it answered. The agent uses its
+  [evidence tools](#evidence-tools) itself. In older chats a person's message can still carry such a text for the model
+  (`api_content` in Hermes); it stays as it is.
 
 ## Requirements
 
@@ -507,9 +511,8 @@ best-effort git identity:
 The product-owned recall policy is distributed through the bundled
 `hermes-lcm` skill. It is deliberately not injected through the host's
 `pre_llm_call` user-context seam because current Hermes persists that context
-as user `api_content` and replays it on later turns. Bounded pre-answer
-evidence may still use the hook when explicitly enabled, but the hook never
-prepends the policy. The canonical file and digest source is
+as user `api_content` and replays it on later turns. The hook handles turn
+bookkeeping and returns no prompt context. The canonical file and digest source is
 `skills/hermes-lcm/references/recall-policy.md`.
 
 ## Troubleshooting
@@ -689,7 +692,7 @@ keep the default and appear in `config_source_warnings` in `lcm_status` JSON, in
 `LCM_SURVIVAL_FIT=flase` keeps `true` and reports the key, a representation of the
 raw value limited to 40 characters, and the value used. Empty or whitespace-only
 values in that loader keep the default without a warning.
-Range warnings (`LCM_CONTEXT_THRESHOLD`, `LCM_SURVIVAL_RESERVE`, `LCM_LEAF_CHUNK_TOKENS`, `LCM_SUMMARY_TIMEOUT_MS`), choice warnings (`LCM_EMBEDDING_PROVIDER`, `LCM_PREANSWER_EVIDENCE_MODE`, `LCM_EMBEDDING_STORAGE_DTYPE`, `LCM_SURVIVAL_FIT_NOTICE`), and dropped-input warnings (`LCM_EMPTY_LIFECYCLE_GC_MAX_AGE_HOURS`, `LCM_RECALL_ARM_WEIGHTS`, `LCM_MODEL_THRESHOLDS`) use the same channel without changing values or consumer fallbacks.
+Range warnings (`LCM_CONTEXT_THRESHOLD`, `LCM_SURVIVAL_RESERVE`, `LCM_LEAF_CHUNK_TOKENS`, `LCM_SUMMARY_TIMEOUT_MS`), choice warnings (`LCM_EMBEDDING_PROVIDER`, `LCM_EMBEDDING_STORAGE_DTYPE`, `LCM_SURVIVAL_FIT_NOTICE`), and dropped-input warnings (`LCM_EMPTY_LIFECYCLE_GC_MAX_AGE_HOURS`, `LCM_RECALL_ARM_WEIGHTS`, `LCM_MODEL_THRESHOLDS`) use the same channel without changing values or consumer fallbacks.
 LCM-X still reads the settings that were removed and ignores their values; the configuration reference names each with
 the release in which it went.
 It logs each removed setting once per process if its value differs from the shipped default or is invalid.
@@ -720,11 +723,11 @@ Useful environment variables:
 | `LCM_THRESHOLD_FULL_SWEEP_ENABLED` | `true` | At threshold, run one synchronous bounded sweep that drains chunked raw history before publishing one new active context; `false` compacts only until pressure falls below the trigger |
 | `LCM_SUMMARY_PREFIX_TARGET_TOKENS` | `0` | Positive values override the ratio. When the tokens setting is not positive and the ratio is `0`, the sweep uses one leaf budget capped at a quarter of the compaction threshold. With the defaults, the between-turn rule can tighten this limit when the exchange fits the fresh tail, the trigger is above 24,000 tokens and instructions and tools leave less than 64,000 tokens below it. Automatic compaction then aims to use at most a quarter of the remaining space for summaries. When the fixed part of the prompt (system prompt and tools, observed as the host's count minus the messages LCM-X counts) takes more than half of the threshold, and this budget and the fresh tail do not both fit into the rest, the cap is a quarter of the rest, and at least a twelfth of the threshold. If the fresh tail and two more turns do not fit beside that, the budget stays as it was. The largest fresh tail that a compaction met in the chat counts, and the largest size of a turn (fresh tail divided by the user messages in it) (#2854). |
 | `LCM_SUMMARY_PREFIX_TARGET_RATIO` | `0` | Summary-frontier budget as a share of the model window, used when the tokens setting is not positive. Env only, valid from `0` up to but excluding `1` |
-| `LCM_BACKGROUND_LEAF_PREP_ENABLED` | `true` | #787 slice 1: after each turn, summarise the oldest raw backlog above the frontier off-turn (never the fresh tail) once the host count passes P = threshold − 0.15 × window. With merge preparation and a depth target it starts as soon as one whole leaf lies above the target, if that is earlier; a chat that ends before its next compaction then has made up to 32 summaries that nobody used. While a chat is more than 15 % of the window below the threshold, it leaves half of the calls to the other chats of the same database, as long as one of them ended a turn in the last ten minutes. A stored preserved objective or task list can be included inside a leaf. If it would start the next leaf, preparation stops there. At the threshold crossing, publish matching prepared leaves with no model call. `/compress` without a topic uses the prepared summaries too, also below the threshold: with a depth target and merge preparation it goes down to that target without a call. Above L it is content once the chat is down to L. Below L it asks the model only if the ready summaries cover less than its one call would. With both preparations and a depth target such a `/compress` stores the merges that are ready. Below the threshold it asks for one, at most, and only if no ready leaf fitted and the summaries take more than twice their target, so more small summaries can stay in the prompt than before. An immediate answer comes first: over L, such a `/compress` is content once the ready summaries bring the chat down to L, and over the threshold once it is down to the target, although its calls would have gone lower (at 60 % of 200,000 tokens with one ready summary 98,524 tokens instead of 82,121 afterwards; at 90 % 63,505 instead of 23,746). LCM-X uses no topic for automatic summaries or merges, but Hermes' own compressor derives one for ignored and stateless chats. Only `/compress <topic>` asks LCM-X to summarise and merge afresh with a topic. Prepared summaries that still fit afterwards wait for the next compaction without a topic. For either command, the default input budget for a new leaf summary is 24,000 tokens. Ready pieces keep their size. An explicit `LCM_LEAF_CHUNK_TOKENS` still applies. If the host view implies different coverage, the mismatch ends promotion and foreground compaction resumes. The default low water is L = threshold − max(2 × chunk, 0.1 × window). During automatic threshold sweeps, preparation aims at a positive depth target below L. Promotion uses the active depth target when set and L otherwise. What is prepared also lies in a small file per chat in `<database>.prepared` (readable by its owner only), so a restart doesn't lose it. At the next start each part is checked against its messages and the settings, and what no longer fits is dropped and prepared again. After a change of the model in Hermes (not in `LCM_SUMMARY_MODEL`), summaries that were prepared before are still used. The folder can be deleted at any time; deleting a session empties it. A version from before this folder doesn't know it, so after going back to one delete it by hand. Off on windows where P ≤ 0.30 × window or L ≤ 0, and while ignore-message patterns are set. Local, unknown and one-slot routes default to off. `/lcm status` reports `background_leaf_prep` counters while on |
-| `LCM_BACKGROUND_LEAF_PREP_MAX_CALLS` | `12` | The background preparation's own spend guard: summariser calls per window (it also waits while the foreground guard has fewer than 2 calls left, and uses its own `prep:` circuit keys). At the limit preparation holds back and starts no backoff (#3443): the held job waits and goes on once enough calls have left the window (the other admission checks still apply), also in a session that stays idle, until all is ready or its session goes on. A summary that failed, or found no call left for its next try, is begun once more. The `lcm_status` tool counts each job it holds back as `held_by_spend_guard` (under `background_leaf_prep`), and one INFO line per window says it is holding back. When a chat's prepared leaves are refused or passed over twice in a row, at most one leaf waits until one is used (`brake_trips`). If the chat gets ahead of the worker twice, preparation pauses until the idle gap grows by half (at least one second) or reaches ten minutes |
+| `LCM_BACKGROUND_LEAF_PREP_ENABLED` | `true` | #787 slice 1: after each turn, summarise the oldest raw backlog above the frontier (never the fresh tail) once the host count passes P = threshold − 0.15 × window. With merge preparation and a depth target it starts as soon as one whole leaf lies above the target, if that is earlier; a chat that ends before its next compaction then has made up to 32 summaries that nobody used. While a chat is more than 15 % of the window below the threshold, it leaves half of the calls to the other chats of the same database, as long as one of them ended a turn in the last ten minutes. A stored preserved objective or task list can be included inside a leaf. If it would start the next leaf, preparation stops there. At the threshold crossing, publish matching prepared leaves with no model call. `/compress` without a topic uses the prepared summaries too, also below the threshold: with a depth target and merge preparation it goes down to that target without a call. Above L it is content once the chat is down to L. Below L it asks the model only if the ready summaries cover less than its one call would. With both preparations and a depth target such a `/compress` stores the merges that are ready. Below the threshold it asks for one, at most, and only if no ready leaf fitted and the summaries take more than twice their target, so more small summaries can stay in the prompt than before. An immediate answer comes first: over L, such a `/compress` is content once the ready summaries bring the chat down to L, and over the threshold once it is down to the target, although its calls would have gone lower (at 60 % of 200,000 tokens with one ready summary 98,524 tokens instead of 82,121 afterwards; at 90 % 63,505 instead of 23,746). LCM-X uses no topic for automatic summaries or merges, but Hermes' own compressor derives one for ignored and stateless chats. Only `/compress <topic>` asks LCM-X to summarise and merge afresh with a topic. Prepared summaries that still fit afterwards wait for the next compaction without a topic. For either command, the default input budget for a new leaf summary is 24,000 tokens. Ready pieces keep their size. An explicit `LCM_LEAF_CHUNK_TOKENS` still applies. If the host view implies different coverage, the mismatch ends promotion and foreground compaction resumes. The default low water is L = threshold − max(2 × chunk, 0.1 × window). During automatic threshold sweeps, preparation aims at a positive depth target below L. Promotion uses the active depth target when set and L otherwise. What is prepared also lies in a small file per chat in `<database>.prepared` (readable by its owner only), so a restart doesn't lose it. At the next start each part is checked against its messages and the settings, and what no longer fits is dropped and prepared again. After a change of the model in Hermes (not in `LCM_SUMMARY_MODEL`), summaries that were prepared before are still used. The folder can be deleted at any time; deleting a session empties it. A version from before this folder doesn't know it, so after going back to one delete it by hand. Off on windows where P ≤ 0.30 × window or L ≤ 0, and while ignore-message patterns are set. Local, unknown and one-slot routes default to off. `/lcm status` reports `background_leaf_prep` counters while on |
+| `LCM_BACKGROUND_LEAF_PREP_MAX_CALLS` | `12` | The background preparation's own spend guard: summariser calls per window (it also waits while the foreground guard has fewer than 2 calls left, and uses its own `prep:` circuit keys). At the limit preparation holds back and starts no backoff (#3443): the held job waits and goes on once enough calls have left the window (the other admission checks still apply), also in a session that stays idle, until all is ready or its session goes on. A summary that failed, or found no call left for its next try, is begun once more. The `lcm_status` tool counts each job it holds back as `held_by_spend_guard` (under `background_leaf_prep`), and one INFO line per window says it is holding back. When a chat's prepared leaves are refused or passed over twice in a row, at most one leaf waits until one is used (`brake_trips`). If the chat gets ahead of the worker twice, preparation pauses until the time available for preparation grows by half (at least one second) or reaches ten minutes. On hosted routes, time during a turn can count |
 | `LCM_BACKGROUND_LEAF_PREP_WINDOW_S` | `600` | The window of that guard, in seconds |
 | `LCM_BACKGROUND_MERGE_PREP_ENABLED` | `true` | With leaf preparation enabled, the worker prepares merges after the leaf step, even when the leaf level rule prepares no leaves. Merges use at most half the shared call window, a merge call needs more than half of the limit left and at least two calls, so a limit of 1 allows none. That changes with a depth target once the prepared leaves are enough for the next compaction: due merges then go before further leaves and may use every call left in the window. A last-resort merge result is retried only after the sources or summary route change. Turn ends plan merges only when they already enqueue a preparation job. With both switches on, a threshold sweep promotes prepared leaves and publishes matching prepared merges without a call. If the prefix started over the cap and remains over it, the sweep runs foreground merges first and reserves time for one leaf. Otherwise it writes foreground leaves first and merges with the remaining budget. With `LCM_DEPTH_TARGET_RATIO` set as well, an automatic compaction that used prepared leaves makes no model call once the prompt is at or below the low water L (or the depth target, if that is higher); a merge that is due then waits for the background until the summaries reach twice their budget; above that, a due merge is made in front (#3439). The merge counters appear in `/lcm status` when background leaf preparation is enabled |
-| Background preparation diagnostics | | No new preparation call is admitted during a marked turn or while `compress()` is running. An admitted call keeps its normal timeout. Post-call, engine turn completion or session end clears the turn mark, with a one-hour fallback when the host omits completion. Each model attempt logs an INFO line with the conversation, leaf or group number, elapsed seconds and estimated token counts. `/lcm status` reports `prepared_merges` (results cached), `cached_merges` (available now), `published_merges` and `dropped_merges` under `background_leaf_prep`. A leaf or merge that is finished after a compaction has moved the chat on is kept if it still fits: a leaf that starts where the ready leaves end, a merge whose sources all still stand and went into no other merge. `late_leaf_kept`, `late_leaf_dropped`, `late_merge_kept` and `late_merge_dropped` count them, and an INFO line names the reason. At most 64 chats wait for preparation in one process; past that the one waiting longest is dropped (`jobs_dropped`), and its next turn queues it again |
+| Background preparation diagnostics | | During a marked turn, only hosted routes can start a background request. A manual opt-in on a local, unknown or single-slot route still waits for all turns to end. No new call starts during `compress()`. An admitted call keeps its normal timeout. Post-call, engine turn completion or session end clears the turn mark, with a one-hour fallback when the host omits completion. Each model attempt logs an INFO line with the conversation, leaf or group number, elapsed seconds and estimated token counts. `/lcm status` reports `prepared_merges` (results cached), `cached_merges` (available now), `published_merges` and `dropped_merges` under `background_leaf_prep`. A leaf or merge that is finished after a compaction has moved the chat on is kept if it still fits: a leaf that starts where the ready leaves end, a merge whose sources all still stand and went into no other merge. `late_leaf_kept`, `late_leaf_dropped`, `late_merge_kept` and `late_merge_dropped` count them, and an INFO line names the reason. At most 64 chats wait for preparation in one process; past that the one waiting longest is dropped (`jobs_dropped`), and its next turn queues it again |
 | Background preparation quota stop | | A provider quota or billing refusal pauses prep across the profile for `LCM_SUMMARY_SPEND_BACKOFF_SECONDS` (default `1800`). The call logs `outcome=quota_stop` and one WARNING with the conversation ID, leaf or group number and backoff duration. |
 | `LCM_FOREGROUND_SOFT_SECONDS` | `60` | Sweep soft target, counted from `compress()` entry: after the first stored leaf or condensed node, no summariser call starts unless its recent duration says it ends by then. A pass's first leaf is exempt, unless extraction is on (`0` = none; at most the hard bound) |
 | `LCM_FOREGROUND_HARD_SECONDS` | `120` | Sweep hard bound, counted from `compress()` entry: no summariser call starts unless it is expected to end, with a finalize reserve, by then, and none gets a timeout past it (`0` or invalid = `120`) |
@@ -1094,30 +1097,28 @@ under `dag.nodes_by_escalation_level`. Nodes written before this change, and imp
 as `unrecorded`; they are not backfilled. The table sits beside `summary_nodes`, so the schema version does not
 change and a rollback to an older plugin still opens the store (the older build ignores the table).
 
-### Evidence tools and pre-answer evidence
+### Evidence tools
 
-`lcm_compute`, `lcm_compile_evidence`, and `lcm_evidence_pack` are bounded,
-provider-neutral operations over caller-supplied exact refs. `LCM_DISABLED_TOOLS`
-can hide them and refuses direct calls to disabled tools.
+`lcm_compute`, `lcm_compile_evidence`, and `lcm_evidence_pack` are bounded
+operations over exact references. `LCM_DISABLED_TOOLS` can hide them and
+refuses direct calls to disabled tools.
 
-| Variable | Default | Use |
-|----------|---------|-----|
-| `LCM_PREANSWER_EVIDENCE_ENABLED` | `false` | Enable the automatic pre-answer evidence hook. Disabled preserves the ordinary hook context and performs no retrieval or computation. |
-| `LCM_PREANSWER_EVIDENCE_MODE` | empty | When the master flag is enabled, empty selects legacy selective behavior; explicit values are `off`, `legacy_selective`, or `requirements_v1`. |
-| `LCM_SELECTIVE_COMPILER_ENABLED` | `false` | Separately opt into the semantic selector for code-derived closed operations. Disabling the selective compiler does not prevent the pre-answer hook from retrieving a baseline. |
-| `LCM_SELECTIVE_COMPILER_MODEL` | empty | Optional model override for the selective compiler. |
+They need exact references. `lcm_recall` gives them when it is called with `detail="answer_ready"` and `seen_refs=[]`:
 
-When no caller-supplied baseline is available, routed pre-answer turns may call
-`lcm_recall` to build one. If embeddings are enabled, this retrieval inherits
-the configured embedding provider and may send the current question to that
-provider. Disabling the selective compiler prevents its selector and answering
-model calls; it does not disable this retrieval path.
+```json
+{"query": "commute", "detail": "answer_ready", "seen_refs": []}
+```
 
-Embedding-backed retrieval, including automatic pre-answer baseline retrieval,
-and the optional selective compiler can send configured
-content to their selected providers. Review those provider and redaction settings before opting in. Durable sensitive-pattern
-redaction is default-off and forward-only. The separate experimental cloud embedding
-filter is opt-in and applies only to provider input.
+Each hit then has an `exact_ref` such as `lcm:412:0-25`. Pass them on as objects; `lcm_compile_evidence` in `auto` mode
+also takes the bare strings:
+
+```json
+{"question": "How long is my commute?", "baseline_refs": [{"exact_ref": "lcm:412:0-25"}]}
+```
+
+`lcm_compute` takes numbers and dates together with the exact places they stand in. When one of these tools searches by
+meaning, it uses the configured embedding provider, which then receives the question. With a cloud provider, read
+[what is sent there](../README.md#cloud-embedding-privacy) first.
 
 Advanced compaction, assembly, and extraction knobs are defined in `config.py`.
 
@@ -1795,7 +1796,17 @@ starts compaction at `750000` prompt tokens, so pick a row above, or set
 `LCM_MODEL_THRESHOLDS` / `LCM_ABSOLUTE_THRESHOLD_TOKENS`, if that is later than
 you want.
 
-On known hosted models, LCM-X now prepares summaries and merges between turns.
+LCM-X can prepare summaries and merges while you or a helper are working
+if both the chat model and the summary route are hosted. Hermes can fall
+back to the chat model if a summary request fails.
+One background request at a time can run in each
+process. It uses older messages stored before the turn and leaves the recent
+end of the chat alone. Compaction still takes priority.
+A provider with a shared limit can delay your request. If a background call
+hits a rate or quota limit during a turn, preparation pauses for the profile
+and that route goes back to working only between turns.
+If your provider allows very few requests at a time and your answers wait,
+`LCM_BACKGROUND_LEAF_PREP_ENABLED=false` switches preparation off.
 When a long chat fills up, it can reuse that work and answer sooner. This can
 send more text to the summary model, including work the chat never uses.
 To turn both steps off, set `LCM_BACKGROUND_LEAF_PREP_ENABLED=false` and restart Hermes.
@@ -2218,6 +2229,8 @@ The `embedding_provider_health` check warns when the configured provider cannot 
 
 The `lcm_doctor` check `compaction_progress` warns at three hidden-only passes and shows the streak and latest pass, including `hidden_rows_left`. `/lcm doctor` shows the streak and estimate as an observation at the same point. Compaction works through these stored messages first, so the chat gets shorter only once the walk reaches messages the host still shows. Use `/new` to start a fresh chat while keeping this one searchable with `lcm_recall` or `lcm_grep` with `session_scope=all`.
 
+When the prompt is too large and the emergency shortening is not enough (only possible with `LCM_MAX_ASSEMBLY_TOKENS` or `LCM_RESERVE_TOKENS_FLOOR` set), `lcm_status` reports `overflow_recovery_failed: true` and `overflow_recovery_failed_at` (UTC ISO-8601). `/lcm status` shows both fields while a warning or a timestamp is present. `lcm_doctor` and `/lcm doctor` warn only while the flag is set. Stored messages are safe. The warning clears when the chat falls below the compaction threshold, an ordinary compaction pass or `/compress` finishes without failure, a later emergency pass succeeds, or a session starts. No new summary is required. The timestamp stays until session reset or a restart, which clear both fields.
+
 When a session has cover notes, `lcm_status` reports their node and message counts in `dag.cover_notes`. `/lcm status` and `/lcm doctor` show the same counts as `cover_notes`. The message count covers stored source rows without a summary. Cover notes are excluded from the compression ratio and summary-quality diagnostics. If the note figures cannot be read, `lcm_status` reports both `dag.compression_ratio` and `dag.cover_notes` as `"unknown"`. With cover notes off, both commands name `LCM_COVER_NOTES_ENABLED` when their hidden-backlog estimate exceeds the note threshold. The estimate uses the active session’s rows. See the setting table before opting in.
 
 Cover notes contain counts and dates. Use `lcm_expand` on a note or `lcm_grep` to read the stored messages. A message covered by a note leaves the prompt if the host sends it again. It stays stored and reachable through both tools. Daily rollups omit stretches covered by notes. Retention preview counts those stretches as covered and can list a session consisting entirely of notes as an archive candidate. Review that behavior before enabling archive apply or making notes the default.
@@ -2279,14 +2292,13 @@ All commands, once unlocked:
 
 - `/lcm` or `/lcm status` - current runtime/session status
 - `/lcm doctor` - read-only health checks
-- `/lcm doctor clean` - read-only scan for obvious junk/noise session candidates
-- `/lcm doctor clean apply` - backup-first cleanup for safe pattern-matched candidates; requires `LCM_DOCTOR_CLEAN_APPLY_ENABLED=true`. **It doesn't remove every trace.** The messages of these chats and their own summaries are deleted from the database. This can stay:
-  - Summaries of days, weeks and months in which these chats took part. They keep their text until LCM-X builds them anew.
-  - Words in the raw database file: in the word index and, depending on SQLite's version and settings, in freed pages of `lcm.db` and its `-wal` file, until something else is written there.
-  - Large results and texts that LCM-X keeps as files of their own (`lcm-large-outputs`, or your `LCM_LARGE_OUTPUT_EXTERNALIZATION_PATH`). They hold the full text. In some cases an agent that still knows the reference and the session of such a file can open it with `lcm_expand`.
-  - Vectors, if you use the search by meaning: numbers without text, with the number of the message or summary. LCM-X tries to delete those of the summaries and to mark those of the messages as archived, but only while embeddings are on, and it only logs it if that fails.
-  - The backup made before the cleanup, with its `.records` file if there is one. They keep these chats on purpose until you delete them.
-  - Whatever Hermes keeps in its own history. LCM-X never deletes anything there, and doesn't check whether Hermes still has the chat.
+- `/lcm doctor clean` previews chats that match your ignore or stateless patterns. Both preview and apply report the count, total size and folder of saved files whose chat is absent from this database. They stay in place, including files from earlier deletions. Another database may use them.
+- `/lcm doctor clean apply` requires `LCM_DOCTOR_CLEAN_APPLY_ENABLED=true`. Run it while the agent is quiet, with three times the database size free. In a test with 600,000 messages and 100 files, cleanup paused saving new messages for up to 10 seconds while it rebuilt search.
+  - After a backup, it deletes eligible chats’ messages, their own summaries and search vectors, dated summaries for those sessions, and private session and conversation records. It rebuilds search even if no chat matches. A busy reader can leave text in the journal until the database reopens.
+  - A saved result moves from `lcm-large-outputs` (or `LCM_LARGE_OUTPUT_EXTERNALIZATION_PATH`) to `<backup_path>.files/` only if its header names a session being deleted, no chat continues from that session and no remaining message, tool call, summary, expansion hint or prepared summary names the file. Shared summaries can still quote the chat. A surviving chat can also keep its parent links, conversation records and replay history, including session names.
+  - If two databases share a folder and the same session ID, as after a copy, cleaning one can move a file the other still needs.
+  - If a move fails, the file stays in place. Run apply again to retry. If you have removed the backup folder, apply reports the missing folder, drops the pending moves and continues.
+  - **The backup still holds chat data.** To restore it, restore the database and its `.records` copy if present, then copy the files from `.files/` back into the output folder. To discard this backup, remove all three together. Older backups and Hermes’ own history are separate copies.
 - `/lcm doctor clean lifecycle` - read-only scan for lifecycle rows with zero messages/nodes
 - `/lcm doctor clean lifecycle apply` - backup-first cleanup of empty lifecycle rows; requires `LCM_DOCTOR_CLEAN_APPLY_ENABLED=true`
 - `/lcm doctor dedupe` - read-only report of exact-copy markers: rows, rows hashed and not yet hashed, marked copies by role, and markers no longer in effect.

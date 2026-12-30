@@ -974,9 +974,12 @@ def build_day(
             alone, held_alone, _ = own_input(whole) if config.event_time_dates else (text, source_ids, None)
             try:
                 wide = config.leaf_chunk_tokens * (2 if config.event_time_dates else 1)
-                text, held, own_text = own_input(first_sources, wide)
+                room = wide - count_tokens(heading)
+                text, held, own_text = own_input(first_sources, room)
                 if config.event_time_dates and len(held) < len(first_sources):
-                    text, held, own_text = own_input(first_sources, wide, True)
+                    text, held, own_text = own_input(first_sources, room, True)
+                if heading and count_tokens(heading + text) > wide:
+                    text, held, own_text = alone, held_alone, None
             except Exception:
                 logger.warning("LCM rollup day %s: own messages not readable, using its summaries", day, exc_info=True)
                 text, held, own_text = alone, held_alone, None

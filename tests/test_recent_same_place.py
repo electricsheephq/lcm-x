@@ -1632,6 +1632,58 @@ def test_a_second_summary_behind_the_first_in_one_message_is_not_shown(tmp_path,
     assert "unknown summary words" not in answer and LEFT_OUT in answer
 
 
+def test_a_missing_rotation_hides_the_group_summary_but_keeps_its_messages(tmp_path):
+    chats = Chats(tmp_path, temporal_rollups_enabled=False)
+    _begin(chats, HERE, "first", "second")
+    chats.start("first", **HERE)
+    chats.summary("first", "unproven text", chats.say("first", "one", "two", **HERE))
+    chats.engine.on_session_end("first", [])
+    chats.start("second", **HERE)
+    chats.engine._rotation_lineage_unrecorded = {"first"}
+    answer = chats.ask("yesterday")
+    assert "unproven text" not in json.dumps(answer)
+    content = answer["other_chats"][0]["content"]
+    assert "user: one" in content and "assistant: two" in content
+    assert LEFT_OUT in answer["other_chats_note"]
+
+
+@pytest.mark.parametrize("place", [DIRECT, HERE], ids=["direct", "group"])
+def test_yesterday_keeps_own_messages_after_270_compactions(tmp_path, place):
+    chats = Chats(tmp_path, temporal_rollups_enabled=False)
+    _begin(chats, place, "part0")
+    chats.say("part0", "first question", "first answer", at=NOON - timedelta(hours=1), **place)
+    for n in range(1, 271):
+        before, after = f"part{n - 1}", f"part{n}"
+        _hermes(chats, after, parent=before, model_config=None)
+        _bind(chats, after, **place, boundary_reason="compression", old_session_id=before)
+    chats.summary("part270", "last summary", chats.say("part270", "one", "two", **place))
+    chats.say("part270", "last question", "last answer", at=NOON + timedelta(hours=1), **place)
+    chats.engine.on_session_end("part270", [])
+    _begin(chats, place, "new", parent="part270", model_config='{"_reset_from":"part270"}')
+    answer = json.dumps(chats.ask("yesterday"))
+    assert all(word in answer for word in ("first question", "first answer", "last question", "last answer"))
+    assert ("last summary" in answer) is (place is DIRECT)
+    assert (LEFT_OUT in answer) is (place is HERE)
+
+
+@pytest.mark.parametrize("place", [DIRECT, HERE], ids=["direct", "group"])
+def test_only_a_one_person_chat_counts_blank_summary_sources_for_the_day(tmp_path, place):
+    chats = Chats(tmp_path, temporal_rollups_enabled=False)
+    _begin(chats, place, "last")
+    chats.summary("last", "old summary", chats.say("last", "old question", "old answer", **place))
+    chats.engine.on_session_end("last", [])
+    _begin(chats, place, "current", parent="last", model_config='{"_reset_from":"last"}')
+    chats.say("current", "this week", at=datetime.now(timezone.utc), **place)
+    with chats.engine._store.connection as conn:
+        conn.execute("UPDATE messages SET conversation_id = '' WHERE session_id = 'last'")
+    answer = chats.ask("7d")
+    assert "old summary" not in json.dumps(answer)
+    assert (LEFT_OUT in answer["other_chats_note"]) is (place is DIRECT)
+    assert (answer["coverage"] == "incomplete") is (place is DIRECT)
+    day = NOON.date().isoformat()
+    assert any(gap["start"] <= day <= gap["end"] for gap in answer["empty_ranges"]) is (place is HERE)
+
+
 def test_a_task_before_a_summary_does_not_prove_where_the_copy_came_from(tmp_path):
     from tests.test_issue_1286_joined_summary import TASK
 
@@ -1650,3 +1702,20 @@ def test_a_task_before_a_summary_does_not_prove_where_the_copy_came_from(tmp_pat
     answer = chats.ask("yesterday")
     assert "The heron pump was repaired." not in json.dumps(answer["sections"])
     assert "The heron pump was repaired." in answer["other_chats"][0]["content"]
+
+
+@pytest.mark.parametrize("switch", [True, False])
+def test_a_group_has_no_gap_for_a_day_spent_entirely_elsewhere(tmp_path, switch):
+    chats = Chats(tmp_path, temporal_rollups_enabled=False, recent_other_chats=switch)
+    computer = dict(key="agent:main:local:dm:moved", platform="cli")
+    _begin(chats, computer, "moved")
+    chats.summary("moved", "elsewhere", chats.say("moved", "one", "two", **computer))
+    _bind(chats, "moved", **HERE)
+    chats.say("moved", "group", at=datetime.now(timezone.utc), **HERE)
+    chats.engine.on_session_end("moved", [])
+    _begin(chats, HERE, "current", parent="moved", model_config='{"_reset_from":"moved"}')
+    answer = chats.ask()
+    assert LEFT_OUT not in json.dumps(answer) and "other_chats" not in answer.get("incomplete_reasons", [])
+    chats.say("current", "this week", at=datetime.now(timezone.utc), **HERE)
+    day = NOON.date().isoformat()
+    assert any(gap["start"] <= day <= gap["end"] for gap in chats.ask("7d")["empty_ranges"])

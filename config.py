@@ -904,7 +904,8 @@ def _address_hold(address: str) -> str:
     return "" if ip.is_global and not ip.is_multicast else _LOCAL_ROUTE
 
 
-def _preparation_hold(cfg: dict, model: str, fallbacks: list[str], env: Mapping[str, str], *, live=None) -> str:
+def _preparation_hold(cfg: dict, model: str, fallbacks: list[str], env: Mapping[str, str], *,
+                      live=None, during_turn=False) -> str:
     """Mirror Hermes 1.0.8/1.1.0's compression routes without opening clients or resolving credentials."""
     if _compression_slots(cfg) == 1:
         return "Hermes allows only one compression request at a time"
@@ -982,6 +983,9 @@ def _preparation_hold(cfg: dict, model: str, fallbacks: list[str], env: Mapping[
     def resolves(provider):
         return provider in _PROVIDER_PREFIXES or provider in named and provider not in (registry or ())
 
+    # Hermes can try the main agent after even an explicitly hosted compression chain refuses.
+    if during_turn and (reason := check(main)):
+        return reason
     inherits_main = False
     for value in (model, *fallbacks):
         route = parse_lcm_model_override(value, provider_resolver=resolves)
@@ -1122,7 +1126,6 @@ EMBEDDING_PROVIDER_SPELLINGS: dict[str, tuple[str, ...]] = {
     "fastembed": ("fastembed", "fast-embed"),
     "openai-compatible": ("openai-compatible", "openai", "siliconflow"),
 }
-PREANSWER_EVIDENCE_MODES = ("off", "legacy_selective", "requirements_v1")
 EMBEDDING_STORAGE_DTYPES = ("float32", "int8")
 
 
@@ -1203,9 +1206,6 @@ _ENV_CHOICES = {
     "embedding_provider": (
         tuple(spelling for spellings in EMBEDDING_PROVIDER_SPELLINGS.values() for spelling in spellings),
         str.lower, "provider resolution raises ProviderUnavailable when requested",
-    ),
-    "preanswer_evidence_mode": (
-        PREANSWER_EVIDENCE_MODES, str.casefold, "ignored; using 'off'",
     ),
     "embedding_storage_dtype": (EMBEDDING_STORAGE_DTYPES, str.lower, "ignored; using 'float32'"),
     "survival_fit_notice": (("chat", "log"), str.lower, "ignored; using 'chat'"),
@@ -1367,10 +1367,10 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("proactive_recall_min_score", "LCM_PROACTIVE_RECALL_MIN_SCORE", float, removed="v0.36.0"),
     _EnvFieldSpec("proactive_recall_budget_tokens", "LCM_PROACTIVE_RECALL_BUDGET_TOKENS", int, removed="v0.36.0"),
     _EnvFieldSpec("proactive_recall_provider", "LCM_PROACTIVE_RECALL_PROVIDER", str, removed="v0.36.0"),
-    _EnvFieldSpec("preanswer_evidence_enabled", "LCM_PREANSWER_EVIDENCE_ENABLED", bool),
-    _EnvFieldSpec("preanswer_evidence_mode", "LCM_PREANSWER_EVIDENCE_MODE", str),
-    _EnvFieldSpec("selective_compiler_enabled", "LCM_SELECTIVE_COMPILER_ENABLED", bool),
-    _EnvFieldSpec("selective_compiler_model", "LCM_SELECTIVE_COMPILER_MODEL", str),
+    _EnvFieldSpec("preanswer_evidence_enabled", "LCM_PREANSWER_EVIDENCE_ENABLED", bool, removed="v0.36.0"),
+    _EnvFieldSpec("preanswer_evidence_mode", "LCM_PREANSWER_EVIDENCE_MODE", str, removed="v0.36.0"),
+    _EnvFieldSpec("selective_compiler_enabled", "LCM_SELECTIVE_COMPILER_ENABLED", bool, removed="v0.36.0"),
+    _EnvFieldSpec("selective_compiler_model", "LCM_SELECTIVE_COMPILER_MODEL", str, removed="v0.36.0"),
     _EnvFieldSpec("embedding_bounded_scan_rows", "LCM_EMBEDDING_BOUNDED_SCAN_ROWS", int),
     _EnvFieldSpec("embedding_storage_dtype", "LCM_EMBEDDING_STORAGE_DTYPE", str),
     _EnvFieldSpec("embedding_store_dim", "LCM_EMBEDDING_STORE_DIM", int),
@@ -1753,20 +1753,10 @@ class LCMConfig:
     proactive_recall_min_score: float = 0.01  # Removed in v0.36.0; read and ignored.
     proactive_recall_budget_tokens: int = 500  # Removed in v0.36.0; read and ignored.
     proactive_recall_provider: str = ""  # Removed in v0.36.0; read and ignored.
-    # Product-owned automatic evidence validation at the official
-    # ``pre_llm_call`` seam. Default-off preserves the exact ordinary hook
-    # context and performs no retrieval or computation work.
-    preanswer_evidence_enabled: bool = False
-    # Empty preserves the historical boolean-only behavior: when the master
-    # flag is true it resolves to ``legacy_selective``. Explicit values are
-    # off | legacy_selective | requirements_v1. The master flag remains the
-    # default-off activation boundary.
-    preanswer_evidence_mode: str = ""
-    # Optional minimal semantic selector for code-derived closed operations.
-    # It is independent and default-off; enabling pre-answer evidence alone
-    # still performs only the provider-free session-bundle path.
-    selective_compiler_enabled: bool = False
-    selective_compiler_model: str = ""
+    preanswer_evidence_enabled: bool = False  # Removed in v0.36.0; read and ignored.
+    preanswer_evidence_mode: str = ""  # Removed in v0.36.0; read and ignored.
+    selective_compiler_enabled: bool = False  # Removed in v0.36.0; read and ignored.
+    selective_compiler_model: str = ""  # Removed in v0.36.0; read and ignored.
     embedding_provider: str | None = None  # Resolved immediately in __post_init__.
     embedding_model: str = ""
     embedding_query_prefix: str = ""
@@ -1961,15 +1951,30 @@ class LCMConfig:
         if self.embeddings_enabled is None:
             self.embeddings_enabled = not model_only and embedding_provider_id(normalize_embedding_provider(self.embedding_provider)) in {"", "fastembed"}
 
+    def preparation_during_turn(self, home: str) -> bool:
+        """Hermes reads compression settings per call. The YAML loader stats before reusing a parsed file."""
+        try:
+            cfg = _load_hermes_config_yaml(Path(home) / "config.yaml" if home else None)
+            aux = (cfg.get("auxiliary") or {}).get("compression") or {}
+            self._preparation_route = (self.summary_model, tuple(self.summary_fallback_models or ()),
+                                       *(str(aux.get(k) or "") for k in ("provider", "model", "base_url")))
+            return bool(cfg) and not _preparation_hold(
+                cfg, self.summary_model, self.summary_fallback_models, lcm_env(),
+                live=getattr(self, "_preparation_main", None), during_turn=True)
+        except Exception:
+            return False
+
     def update_preparation_route(self, provider: str, address: str) -> None:
         """A /model change can change the inherited summary route in either direction."""
-        if not getattr(self, "_preparation_follows_route", False):
-            return  # switched by hand, or built by a program and not read from the environment
+        if not hasattr(self, "_preparation_hosted"):
+            return  # disabled or built without route information
         env = lcm_env()
-        reason = _preparation_hold(
-            _load_hermes_config_yaml_for_env(env), self.summary_model, self.summary_fallback_models, env,
-            live={"provider": provider, "base_url": address},
-        )
+        self._preparation_main = {"provider": provider, "base_url": address}
+        args = _load_hermes_config_yaml_for_env(env), self.summary_model, self.summary_fallback_models, env
+        reason = _preparation_hold(*args, live=self._preparation_main)
+        self._preparation_hosted = not _preparation_hold(*args, live=self._preparation_main, during_turn=True)
+        if not getattr(self, "_preparation_follows_route", False):
+            return  # an opt-in stays on, even if the worker must now wait for quiet
         self._preparation_off_reason = reason
         if self.background_leaf_prep_enabled == (not reason):
             return
@@ -2028,6 +2033,11 @@ class LCMConfig:
         # describe the settings actually used. Merge preparation needs the leaf worker.
         leaf = _PARSER_BY_TYPE[bool]("LCM_BACKGROUND_LEAF_PREP_ENABLED", None)
         merge = _PARSER_BY_TYPE[bool]("LCM_BACKGROUND_MERGE_PREP_ENABLED", None)
+        if leaf is not False:
+            model = env.get("LCM_SUMMARY_MODEL", c.summary_model)
+            reason = _preparation_hold(cfg_yaml, model, c.summary_fallback_models, env)
+            c._preparation_hosted = not reason and not _preparation_hold(
+                cfg_yaml, model, c.summary_fallback_models, env, during_turn=True)
         if leaf is True or (leaf is None and merge is True):
             c.background_leaf_prep_enabled = True
             config_sources["background_leaf_prep_enabled"] = "env:LCM_" + (
@@ -2036,9 +2046,8 @@ class LCMConfig:
             c.background_leaf_prep_enabled = False
         elif c.background_leaf_prep_enabled:
             c._preparation_follows_route = True
-            model = env.get("LCM_SUMMARY_MODEL", c.summary_model)
-            c._preparation_off_reason = _preparation_hold(cfg_yaml, model, c.summary_fallback_models, env)
-            c.background_leaf_prep_enabled = not c._preparation_off_reason
+            c._preparation_off_reason = reason
+            c.background_leaf_prep_enabled = not reason
         if not c.background_leaf_prep_enabled:
             c.background_merge_prep_enabled = False
             c.background_leaf_prep_max_calls = 8
