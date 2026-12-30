@@ -77,6 +77,30 @@ def test_what_was_prepared_is_used_after_a_restart(prepared, monkeypatch, provid
     assert (len(saved["leaves"]), len(saved["merges"])) == (len(leaves), len(merges))  # used ones are gone from it
 
 
+def test_old_focused_leaves_and_merges_still_publish_after_a_restart(prepared, monkeypatch, provider):
+    ready, restart = prepared
+    enqueue = leaf_prep._LEAF_PREP.enqueue
+    prompts = []
+
+    def old_enqueue(job):
+        job.focus_topic = "orchard budget"
+        return enqueue(job)
+
+    # Reproduce the old worker's input, then let the new process read its format-1 file.
+    monkeypatch.setattr(leaf_prep._LEAF_PREP, "enqueue", old_enqueue)
+    provider.result = lambda prompt: prompts.append(prompt) or SUMMARY
+    engine, view = ready()
+    assert prompts and all("Primary focus: orchard budget" in prompt for prompt in prompts)
+    assert json.loads(_file(engine).read_text())["format"] == 1
+    before = _state(engine)
+    engine = restart(engine, monkeypatch)
+    assert _state(engine) == before
+    prompts.clear()
+    engine.compress(view, current_tokens=tokens.count_messages_tokens(view))
+    assert not prompts
+    assert leaf_prep.status()["promoted"] and leaf_prep.status()["published_merges"]
+
+
 @pytest.mark.parametrize(("change", "kept"), [
     ("text", 2), ("tool call", 2), ("row gone", 2), ("frontier", 0), ("foreign fields", 0), ("model", 0), ("other session", 0), ("later format", 0), ("half a file", 0),
     ("not a file of ours", 0), ("no file", 0), ("nothing", 8),

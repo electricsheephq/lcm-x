@@ -6277,9 +6277,6 @@ class CompactionMixin:
         dependent_reply_message_ids: set[int],
     ) -> tuple[Literal["next", "break", "continue", "return"], Optional[List[Dict[str, Any]]]]:
         """Select the next raw chunk and match an eligible prepared leaf."""
-        if not state.explicit_focus_topic:
-            state.focus_topic = self._derive_auto_focus_topic(state.working_messages)
-
         candidate_raw = state.working_messages[leaf.leading_anchor_count:leaf.fresh_tail_start]
         # #922: when assembly can repeat the current objective verbatim, a leaf
         # containing only that prompt cannot reduce the active context.
@@ -7074,10 +7071,7 @@ class CompactionMixin:
                 if action == "return":
                     return result
 
-                # Auto-derive focus topic from the post-filter compaction view when
-                # not explicitly provided.  The derived focus is summarizer-visible,
-                # so it must follow the same ignored-message filtering as the leaf
-                # chunk itself.
+                # Only a topic supplied with /compress may steer older work.
                 state.focus_topic = focus_topic
                 state.prep_low_water = prep_low_water
                 state.sweep_raw_drained = sweep_raw_drained

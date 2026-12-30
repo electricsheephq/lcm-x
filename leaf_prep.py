@@ -184,7 +184,7 @@ class _Job:
         return (self.db_path, self.conversation_id)
 
 def route_fingerprint(config) -> str:
-    """Everything that shapes a leaf's summary except the focus topic, which every pass re-derives (D-4)."""
+    """Settings that shape a prepared leaf. A typed topic bypasses preparation."""
     values = [
         getattr(config, name, None)
         for name in (
@@ -1917,7 +1917,6 @@ def _enqueue(engine, history, tokens: int, threshold: int, window: int) -> bool:
         return False
     db_path = str(engine._store.db_path)
     config = copy.copy(engine._config)
-    recent = engine._redact_active_replay_messages(canonical_value(list(history or [])[-64:]))
     job = _Job(
         db_path=db_path,
         hermes_home=str(engine._hermes_home or ""),
@@ -1931,8 +1930,7 @@ def _enqueue(engine, history, tokens: int, threshold: int, window: int) -> bool:
         threshold_tokens=threshold,
         context_length=window,
         fresh_tail_max_tokens=int(engine._effective_fresh_tail_max_tokens()),
-        # the foreground's own steering hint from recent turns (it steers; it is not summarised content)
-        focus_topic=engine._derive_auto_focus_topic(recent),
+        focus_topic=None,  # Prepared leaves and merges must be usable after a change of subject.
         breaker=engine._summary_circuit_breaker,
         foreground_guard=engine._summary_spend_guard,
         context=contextvars.copy_context(),

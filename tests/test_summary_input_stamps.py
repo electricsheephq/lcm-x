@@ -1328,11 +1328,11 @@ def test_stamped_foreground_rescues_merge_append_as_one_unit(tmp_path, monkeypat
 
 @pytest.mark.parametrize("stamps", [False, True])
 def test_foreground_small_leaf_retry_publishes_both_merge_rows(tmp_path, monkeypatch, capsys, stamps):
-    requests = _capture_leaf_requests(monkeypatch, limit=2_500)
+    requests = _capture_leaf_requests(monkeypatch, limit=2_400)
     instance = _engine(tmp_path, summary_input_stamps=stamps, background_leaf_prep_enabled=False,
                        leaf_chunk_tokens=2_000, dynamic_leaf_chunk_max=2_000)
-    # The two rows and the stamped prompt exceed the 2,500-token provider limit
-    # under either counter. Four characters per repeat also match the estimator.
+    # Keep the stamped request over the provider limit without an automatic focus brief.
+    # Four characters per repeat also match the estimator.
     original = " box" * 1_125
     view = [
         {"role": "user", "content": original},
@@ -1345,11 +1345,11 @@ def test_foreground_small_leaf_retry_publishes_both_merge_rows(tmp_path, monkeyp
         instance.compress(view, current_tokens=instance.threshold_tokens + 1)
         leaves = [node.source_ids for node in instance._dag.get_session_nodes("S") if node.depth == 0]
         with capsys.disabled():
-            print(f"foreground 2500-token refusal stamps={stamps}: "
+            print(f"foreground 2400-token refusal stamps={stamps}: "
                   f"requests={list(map(count_messages_tokens, requests))}, leaves={leaves}")
         assert [row_id for leaf in leaves for row_id in leaf] == [1, 2]
         if stamps:
-            assert count_messages_tokens(requests[0]) > 2_500
+            assert count_messages_tokens(requests[0]) > 2_400
     finally:
         instance.shutdown()
 
