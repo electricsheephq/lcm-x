@@ -2780,6 +2780,7 @@ class LCMEngine(
         self.last_prompt_tokens = prompt_tokens
         if 0 < prompt_tokens < (self.threshold_tokens or 0):
             self._passes_over_threshold = 0  # #3448: below it no pass is needed
+            self._set_overflow_recovery_failed(False)
         # With a shared engine, a side channel's main-path response can fill this, as with the flags below.
         pending = self._pending_after_pass_prompt
         if pending is not None and prompt_tokens > 0:

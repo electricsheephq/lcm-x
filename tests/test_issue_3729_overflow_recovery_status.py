@@ -351,3 +351,14 @@ def test_a_retry_after_a_refused_prompt_clears_the_warning_only_when_it_wrote_a_
     instance.compress([{"role": "user", "content": "hi"}], current_tokens=2, bypass_cooldown=True)
     assert instance._last_overflow_recovery_failed is not clears
     assert instance._last_overflow_recovery_failed_at == when
+
+
+@pytest.mark.parametrize("prompt_tokens, warns", [(1, False), (0, True), (10**9, True)])
+def test_the_providers_count_below_the_threshold_clears_the_warning(tmp_path, monkeypatch, prompt_tokens, warns):
+    instance = _build_guardrail_engine(tmp_path, monkeypatch)
+    instance._set_overflow_recovery_failed(True)
+    when = instance._last_overflow_recovery_failed_at
+    instance.threshold_tokens = 100
+    instance.update_from_response({"prompt_tokens": prompt_tokens})
+    assert instance._last_overflow_recovery_failed is warns
+    assert instance._last_overflow_recovery_failed_at == when
