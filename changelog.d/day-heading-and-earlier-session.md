@@ -1,2 +1,1 @@
-- Fix: a large message leaves room for the local date heading in a daily summary request.
-  A shared chat leaves out an earlier session whose history cannot be traced through compaction.
+- Fix: the heading with the date counts towards the size of a request for a day's summary, so a very long message no longer pushes the request over its limit (Refs #4067).

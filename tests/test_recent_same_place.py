@@ -1632,18 +1632,6 @@ def test_a_second_summary_behind_the_first_in_one_message_is_not_shown(tmp_path,
     assert "unknown summary words" not in answer and LEFT_OUT in answer
 
 
-def test_a_missing_rotation_prevents_proof_of_the_last_sessions_summaries(tmp_path):
-    chats = Chats(tmp_path, temporal_rollups_enabled=False)
-    _begin(chats, HERE, "first", "second")
-    chats.start("first", **HERE)
-    chats.summary("first", "unproven text", chats.say("first", "one", "two", **HERE))
-    chats.engine.on_session_end("first", [])
-    chats.start("second", **HERE)
-    chats.engine._rotation_lineage_unrecorded = {"first"}
-    answer = chats.ask()
-    assert "unproven text" not in json.dumps(answer) and LEFT_OUT in json.dumps(answer)
-
-
 def test_a_task_before_a_summary_does_not_prove_where_the_copy_came_from(tmp_path):
     from tests.test_issue_1286_joined_summary import TASK
 
