@@ -266,7 +266,10 @@ def render_status(facts: StatusFacts) -> str:
 def _status_text(engine: Any) -> str:
     from .ingest_policy import embedding_prefix_status
     prefix = embedding_prefix_status(engine._config)
-    return render_status(collect_status(engine)) + "".join(
+    reason = getattr(engine._config, "_preparation_off_reason", "")
+    note = (f"\nBackground preparation is off because {reason}. "
+            "To enable it anyway, set LCM_BACKGROUND_LEAF_PREP_ENABLED=true and restart Hermes." if reason else "")
+    return render_status(collect_status(engine)) + note + "".join(
         f"\nembedding_prefix_{key}: {value}" for key, value in prefix.get("embedding_prefix", {}).items())
 
 

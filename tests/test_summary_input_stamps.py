@@ -5,6 +5,7 @@ import pickle
 import json
 import random
 import re
+import sqlite3
 import sys
 from collections import Counter
 from datetime import datetime, timezone
@@ -178,14 +179,15 @@ def test_stamps_preserve_roles_tool_ids_and_alignment(tmp_path, zone, local):
 
 # 50K is the first window with a context-proportional leaf cap.
 @pytest.mark.parametrize("window", [50_000, 272_000])
-def test_summary_request_fits_with_maximum_stamp_overhead(tmp_path, monkeypatch, capsys, window):
+@pytest.mark.parametrize("piece", [24_000, 40_000])
+def test_summary_request_fits_with_maximum_stamp_overhead(tmp_path, monkeypatch, capsys, window, piece):
     now = datetime.fromtimestamp(EPOCH, timezone.utc)
     zone = max(
         (name for name in available_timezones() if now.astimezone(ZoneInfo(name)).utcoffset().seconds % 3600),
         key=lambda name: (len(name), name),
     )
     instance = _engine(
-        tmp_path, window=window, leaf_chunk_tokens=LCMConfig.leaf_chunk_tokens,
+        tmp_path, window=window, leaf_chunk_tokens=piece, summary_input_stamps=False,
         summary_prompt_version=5, summary_coverage_line=True, summary_time_zone=zone,
     )
     monkeypatch.setattr(summary_stamps, "_summary_now", lambda: now)
@@ -194,7 +196,7 @@ def test_summary_request_fits_with_maximum_stamp_overhead(tmp_path, monkeypatch,
     monkeypatch.setattr(escalation.secrets, "token_hex", lambda size: nonce)
 
     messages, stamps = [], {}
-    for index in range(LCMConfig.leaf_chunk_tokens):
+    for index in range(piece):
         row_id = 10**12 + 3 * index
         if index % 20 == 0:
             call_id = f"call_{index}_" + "q7v8z9" * 10
@@ -213,9 +215,9 @@ def test_summary_request_fits_with_maximum_stamp_overhead(tmp_path, monkeypatch,
                 summary_stamps.StampTimeRange(EPOCH - 3600, EPOCH, False),
                 False, index % 2 == 0,
             )
-    instance._compress_run.store_ids_by_message_id = {
-        id(message): index + 1 for index, message in enumerate(messages)
-    }
+    # These rows have no store ancestry. Inventing 42,000 store IDs can exhaust SQLite's bind
+    # limit before the stub runs, selecting without labels that the test then adds by hand.
+    instance._store.connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 32_766)
     monkeypatch.setattr(compaction, "message_stamps", lambda conn, groups: {
         identity: stamps[identity] for identity in groups
     })
@@ -268,7 +270,7 @@ def test_summary_request_fits_with_maximum_stamp_overhead(tmp_path, monkeypatch,
     try:
         cap = instance._context_aware_leaf_cap()
         raw = count_messages_tokens(messages)
-        legacy_budget = min(LCMConfig.leaf_chunk_tokens, cap)
+        legacy_budget = min(piece, cap)
         unstamped, off_level = unstamped_control("off stress", messages)
         assert off_level == 1
         off, off_output = requests[-1]
@@ -858,7 +860,7 @@ def _capture_leaf_requests(monkeypatch, *, limit=None):
 
 def _budget_compaction(tmp_path, monkeypatch, view, *, window, current_tokens=None, focus=None, **config):
     requests = _capture_leaf_requests(monkeypatch)
-    config.setdefault("leaf_chunk_tokens", LCMConfig.leaf_chunk_tokens)
+    config.setdefault("leaf_chunk_tokens", 24_000)  # Foreground-only budget, preparation explicitly off below.
     instance = _engine(tmp_path, window=window, fresh_tail_count=24, background_leaf_prep_enabled=False,
                        **config)
     try:
@@ -1108,7 +1110,7 @@ def test_stamped_foreground_does_not_extend_over_budget(tmp_path, monkeypatch, c
     with capsys.disabled():
         print(f"foreground first leaf (rows, request, fixed): off={proofs[0]} on={proofs[1]}")
     on_rows, on_request, fixed = proofs[1]
-    assert on_request <= LCMConfig.leaf_chunk_tokens + fixed + count_message_tokens(rows[0])
+    assert on_request <= 24_000 + fixed + count_message_tokens(rows[0])
     assert on_rows <= proofs[0][0]
 
 

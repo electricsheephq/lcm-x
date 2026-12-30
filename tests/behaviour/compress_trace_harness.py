@@ -38,7 +38,8 @@ import tests.conftest  # noqa: F401
 from tests.behaviour.frontier_observer import REFUSED_INPUT, observed_attribute
 from tests.behaviour.trace_config import LCMConfig, trace_config
 from tests.phase0_hygiene import product_env_keys
-from tests.harness import engine_context, pin_char_counter
+from tests.harness.engine import trace_engine_context as engine_context  # noqa: E402
+from tests.harness import pin_char_counter
 
 compaction: Any = importlib.import_module("hermes_lcm.compaction")
 escalation: Any = importlib.import_module("hermes_lcm.escalation")
@@ -550,9 +551,11 @@ OBSERVED_ATTRIBUTES = (
     "_summary_route_available",
     "_summary_route_seconds_left",
     "_summary_route_stop_applies",
+    "_survival_cut_carrier",
     "_survival_fit_reason",
     "_survival_host_overhead",
     "_survival_pass_observed",
+    "_survival_view_read",
     "_sweep_budget_hold_applies",
     "_sweep_budget_hold_turn_paced",
     "_sweep_budget_hold_until",
@@ -902,6 +905,9 @@ def state(engine: Any, canonical: Canonical) -> dict[str, Any]:
         if name in {"_pending_host_session_id", "_session_owner_backoff", "_session_owner_warning_keys"} and not value:
             continue
         if name == REFUSED_INPUT and value is None:
+            continue
+        # A trial fit restores both scratch values. Record any surviving state, even an empty view.
+        if name in {"_survival_cut_carrier", "_survival_view_read"} and getattr(engine, name, None) is None:
             continue
         if name == "_store":
             value = engine._store.get_session_messages(engine._session_id, limit=10000)

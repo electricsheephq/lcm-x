@@ -444,7 +444,7 @@ def test_leaves_first_and_shared_limit(make_engine, worker, prep, model, caplog,
 
 @pytest.mark.parametrize(("turns", "leaves", "merges"), [(0, 0, 4), (40, 3, 1)])
 def test_merge_keeps_half_of_eight_call_window(make_engine, worker, prep, model, turns, leaves, merges):
-    engine = make_engine(summary_prefix_target_tokens=1)
+    engine = make_engine(summary_prefix_target_tokens=1, background_leaf_prep_max_calls=8)
     _add_nodes(engine, 10)
     history = _view(turns) if turns else []
     if history:

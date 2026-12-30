@@ -523,8 +523,8 @@ def _next_leaf_rescue_chunk_for(
         current_source_tokens = sum(cost(row) for row in current_chunk)
 
     # #1123: the rescue may shrink to the pre-v0.27.0 8,000-token chunk, and the last attempt goes straight to it,
-    # so a 24,000-token default leaf reaches a small-context summariser within its three attempts
-    # (24k -> 18k -> 8k); at or below 8,000 nothing changes.
+    # so a 40,000-token default leaf reaches a small-context summariser within its three attempts
+    # (40k -> 30k -> 8k); at or below 8,000 nothing changes.
     floor_tokens = max(1, min(config.leaf_chunk_tokens, _LEAF_RESCUE_FLOOR_TOKENS))
     if final and floor_tokens < config.leaf_chunk_tokens:
         shrink_targets = [floor_tokens]
@@ -910,6 +910,10 @@ def summarize_leaf_chunk_with_rescue(
             serialize(attempt_chunk, budget_tokens=clip_budget, **options)
         )
         source_text = str(serialized) if isinstance(serialized, StampedLeafText) else serialized
+        # A late result can leave just its call in this piece. The serializer omits unmatched calls.
+        # Keep a nonempty expansion pointer without inventing a result or asking the model about blank input.
+        if not source_text.strip() and any(row.get("tool_calls") for row in attempt_chunk):
+            serialized = source_text = "[Tool call. Expand for details.]"
         token_budget = leaf_target_tokens(source_tokens)
         logger.info(  # #611 recorder: the serialized summariser input of this leaf call
             "LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d",
@@ -3657,7 +3661,7 @@ class LCMEngine(
             leaf_prep.engine_left(self, store.db_path)
 
     def _prepare_leaves_after_turn(self, history) -> None:
-        """Enqueue background preparation after ingest (#787, default off).
+        """Enqueue background preparation after ingest (#787).
 
         With merge planning enabled, read the frontier once per enqueue and select only
         when the frontier, cached leaves or sweep target changed.
@@ -3677,6 +3681,8 @@ class LCMEngine(
         """#3448: the host counts its compactions per turn. A turn that ended in an error reached no turn-end call."""
         if not self._bypasses_lcm_context_management():
             self._passes_over_threshold = 0
+            if self._config.background_leaf_prep_enabled and self._conversation_id:
+                leaf_prep._LEAF_PREP.turn_started((str(self._store.db_path), self._conversation_id))
 
     def note_turn_complete(self) -> None:
         """#597/#922/#904: end turn-paced holds at the end of a foreground turn of this engine (never a
@@ -4039,8 +4045,7 @@ class LCMEngine(
 
     def _on_turn_complete_impl(self, messages: List[Dict[str, Any]], usage=None, **meta) -> None:
         try:
-            if self._config.background_leaf_prep_enabled:
-                leaf_prep._LEAF_PREP.mark_turn(self._session_id, str(meta.get("turn_id") or ""))
+            leaf_prep._LEAF_PREP.mark_turn(self._session_id, str(meta.get("turn_id") or ""))
             # Stopped turns can skip post_llm_call and stopped-tail ingest.
             if not self._bypasses_lcm_context_management():
                 self._passes_over_threshold = 0
@@ -6694,6 +6699,7 @@ class LCMEngine(
                 return
             self._clear_thread_context_stateless()
             self._continue_compression_boundary(session_id, old_session_id, kwargs)
+            leaf_prep._LEAF_PREP.rotate_turn(old_session_id, session_id)
             return
         if boundary_reason == "compression" and not (
                 old_session_id and old_session_id == session_id == previous_session_id):
@@ -6828,8 +6834,13 @@ class LCMEngine(
                 pass
 
     def on_session_end(self, session_id: str, messages: List[Dict[str, Any]]) -> None:
+        proof = None
         try:
-            if self._config.background_leaf_prep_enabled:
+            # A host may end the old list to commit a compaction mid-turn. Don't wake the worker
+            # before the session-end classifier has matched that list (#3185).
+            proof = self._compress_commit_proof or getattr(self, "_replaced_list_proof", None)
+            if not proof or proof.get("session_id") != session_id or proof.get("end_consumed"):
+                proof = None
                 leaf_prep._LEAF_PREP.mark_turn(session_id)
             started = time.perf_counter()
             sender_capture.retire(self)
@@ -6852,6 +6863,10 @@ class LCMEngine(
                             self._session_end_flush_active = False
         except _UnloadedDatabaseMissingError:
             logger.debug("LCM on_session_end skipped: database removed after unload")
+        finally:
+            # Only a newly consumed proof leaves the mark for the turn's own completion hook.
+            if proof and not proof.get("end_consumed"):
+                leaf_prep._LEAF_PREP.mark_turn(session_id)
 
     def _on_session_end_unlocked(
         self,
@@ -8467,6 +8482,10 @@ class LCMEngine(
         self.api_key = str(api_key or "")
         self.provider = str(provider or "")
         self.api_mode = str(api_mode or "")
+        self._config.update_preparation_route(self.provider, self.base_url)
+        store = self.__dict__.get("_store")  # reading self._store would open the database here
+        if store is not None and not self._config.background_leaf_prep_enabled:
+            leaf_prep._LEAF_PREP.drop_job((str(store.db_path), self._conversation_id))
         self._set_context_length(context_length, source="update_model")
         self._warn_turn_start_defer_ceiling()
         self._update_model_pending_session_start = True
@@ -13336,13 +13355,13 @@ class LCMEngine(
             self._largest_fresh_tail = (self._conversation_id, tail, turn)
         return tail, turn
 
-    def _summary_sweep_target_tokens(self, messages=None) -> int:
+    def _summary_sweep_target_tokens(self, messages=None, *, leaf_chunk_tokens=None) -> int:
         target = int(self._config.summary_prefix_target_tokens)
         if target <= 0:
             if self._config.summary_prefix_target_ratio > 0 and self.context_length > 0:
                 target = int(self._config.summary_prefix_target_ratio * self.context_length)
             else:
-                target = int(self._config.leaf_chunk_tokens)
+                target = int(leaf_chunk_tokens or self._config.leaf_chunk_tokens)
                 if self.threshold_tokens > 0:
                     # Keep a small window's summary prefix from filling the threshold (rc3).
                     target = min(target, int(self.threshold_tokens * compaction._DEFAULT_SWEEP_TARGET_THRESHOLD_SHARE))

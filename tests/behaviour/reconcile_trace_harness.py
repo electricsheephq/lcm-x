@@ -45,7 +45,8 @@ import tests.conftest  # noqa: E402, F401
 from tests.behaviour.frontier_observer import observed_attribute  # noqa: E402
 from tests.behaviour.trace_config import LCMConfig, trace_config  # noqa: E402
 from tests.phase0_hygiene import product_env_keys
-from tests.harness import engine_context, pin_char_counter  # noqa: E402
+from tests.harness.engine import trace_engine_context as engine_context  # noqa: E402
+from tests.harness import pin_char_counter  # noqa: E402
 
 reconcile: Any = importlib.import_module("hermes_lcm.reconcile")
 ROOT = Path(__file__).resolve().parents[2]

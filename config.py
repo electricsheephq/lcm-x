@@ -1,10 +1,12 @@
 """LCM configuration with defaults and env var overrides."""
 import contextvars
+import ipaddress
 import json
 import logging
 import math
 import os
 import re
+import sys
 import shlex
 from collections import ChainMap
 from collections.abc import Mapping
@@ -14,6 +16,7 @@ from functools import lru_cache
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 try:
@@ -852,15 +855,151 @@ def _hermes_context_timeout_seconds_with_source(*, env: Mapping[str, str] | None
     return (0.0 if math.isinf(seconds) else seconds), source
 
 
+def _compression_slots(cfg: dict) -> int | None:
+    try:
+        value = cfg["auxiliary"]["compression"]["max_concurrency"]
+        return None if isinstance(value, bool) else int(value)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+
+
 def hermes_auxiliary_compression_max_concurrency(hermes_home: str = "") -> int | None:
     """#787: the profile's auxiliary.compression.max_concurrency; None when unset or not a number."""
     path = Path(hermes_home) / "config.yaml" if hermes_home else None
     try:
-        compression = (_load_hermes_config_yaml(path).get("auxiliary") or {}).get("compression") or {}
-        value = compression.get("max_concurrency") if isinstance(compression, dict) else None
-        return None if value is None or isinstance(value, bool) else int(value)
+        return _compression_slots(_load_hermes_config_yaml(path))
     except Exception:
         return None
+
+
+_UNKNOWN_ROUTE = "a summary or fallback address is unknown"
+_LOCAL_ROUTE = "a summary or fallback model runs on this computer or its network"
+
+
+def _address_hold(address: str) -> str:
+    """Classify the spelling alone. Even a DNS lookup could make profile loading wait."""
+    address = address.strip().lower()
+    if address.startswith(("/", "unix:", "http+unix:", "https+unix:")):
+        return _LOCAL_ROUTE
+    try:
+        url = urlsplit(address if "://" in address else "//" + address)
+        host = (url.hostname or "").rstrip(".")
+        if not host or url.scheme not in ("", "http", "https") or "$" in host or any(c.isspace() for c in host):
+            return _UNKNOWN_ROUTE
+        _ = url.port
+    except ValueError:
+        return _UNKNOWN_ROUTE
+    # Hermes may already know this endpoint. Standalone config readers must not start the host.
+    metadata = sys.modules.get("agent.model_metadata")
+    local = vars(metadata).get("is_local_endpoint") if metadata is not None else None
+    if callable(local) and local(address):
+        return _LOCAL_ROUTE
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        if all(re.fullmatch(r"0x[0-9a-f]+|[0-9]+", part) for part in host.split(".")):
+            return _LOCAL_ROUTE  # Numeric aliases such as 127.1 can reach loopback without DNS.
+        private = (".local", ".localhost", ".internal", ".lan", ".home.arpa", ".ts.net")
+        return _LOCAL_ROUTE if "." not in host or host.endswith(private) else ""
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    return "" if ip.is_global and not ip.is_multicast else _LOCAL_ROUTE
+
+
+def _preparation_hold(cfg: dict, model: str, fallbacks: list[str], env: Mapping[str, str], *, live=None) -> str:
+    """Mirror Hermes 1.0.8/1.1.0's compression routes without opening clients or resolving credentials."""
+    if _compression_slots(cfg) == 1:
+        return "Hermes allows only one compression request at a time"
+    try:
+        from .model_routing import _PROVIDER_PREFIXES, parse_lcm_model_override
+    except ImportError:  # standalone config readers have no host
+        return _UNKNOWN_ROUTE
+
+    def block(value):
+        return value if isinstance(value, dict) else {}
+
+    aux = block(block(cfg.get("auxiliary")).get("compression"))
+    main = block(cfg.get("model"))
+    # Hermes binds overrides to this context. Never start the host or construct a client to read them.
+    auxiliary = sys.modules.get("agent.auxiliary_client")
+    runtime = vars(auxiliary).get("_runtime_main_value") if auxiliary is not None else None
+    if live is not None:
+        main = live
+    elif callable(runtime):
+        provider, address = runtime("provider"), runtime("base_url")
+        if any(value is not None and not isinstance(value, str) for value in (provider, address)):
+            main = {}
+        elif provider or address:
+            main = {"provider": provider or main.get("provider"), "base_url": address}
+    hosted = {"openai", "openai-api", "openrouter", "anthropic", "nous", "gemini", "google", "deepseek", "cerebras",
+              "xai", "groq", "mistral", "zai", "minimax", "kimi-coding"}
+    named = {}
+    providers = block(cfg.get("providers"))
+    legacy = cfg.get("custom_providers")
+    entries = list(providers.items())
+    if isinstance(legacy, list):
+        entries.extend(("", row) for row in legacy if isinstance(row, dict))
+    for key, row in entries:
+        row = block(row)
+        address = row.get("api") or row.get("url") or row.get("base_url")
+        if address and row.get("enabled") is not False:
+            for name in (key, row.get("name")):
+                if name:
+                    alias = str(name).strip().lower().removeprefix("custom:")
+                    named.setdefault(alias, address)
+                    named.setdefault(alias.replace(" ", "-"), address)
+
+    def check(route, override=None):
+        provider = str(route.get("provider") or "").strip().lower().removeprefix("custom:")
+        address = route.get("base_url") if not override or provider in ("", override) else None
+        provider = override or provider
+        if provider in ("", "auto") and route is aux:
+            # With no provider Hermes can inherit main even with a task URL (it depends on credentials).
+            return (_address_hold(str(address)) if address else "") or check(main)
+        if provider == "openai-codex":
+            address = address or env.get("HERMES_CODEX_BASE_URL")
+        address = address or named.get(provider)
+        if not address and provider == "custom":
+            address = main.get("base_url") or env.get("OPENAI_BASE_URL")
+        if address:
+            return _address_hold(str(address))
+        if provider in ("ollama", "vllm", "llamacpp", "llama.cpp", "llama-cpp"):
+            return _LOCAL_ROUTE
+        # Hermes can redirect a hosted provider to a local server without changing the profile.
+        if provider == "openai-codex":  # Its override was checked before named routes.
+            return ""
+        if provider in hosted:
+            prefix = {"openai-api": "OPENAI", "kimi-coding": "KIMI",
+                      "zai": "GLM", "nous": "NOUS_INFERENCE"}.get(provider, provider.upper())
+            redirect = env.get(prefix + "_BASE_URL")
+            if redirect is not None and not isinstance(redirect, str):
+                return _UNKNOWN_ROUTE
+            return _address_hold(redirect) if redirect and redirect.strip() else ""
+        return _UNKNOWN_ROUTE
+
+    # As the summary call does it: a name that Hermes' registry knows stays part of the model's name
+    # ("anthropic/model"), any other goes to the entry of that name. Never start the host to ask it.
+    registry = vars(sys.modules.get("hermes_cli.auth") or object).get("PROVIDER_REGISTRY")
+
+    def resolves(provider):
+        return provider in _PROVIDER_PREFIXES or provider in named and provider not in (registry or ())
+
+    inherits_main = False
+    for value in (model, *fallbacks):
+        route = parse_lcm_model_override(value, provider_resolver=resolves)
+        if reason := check(aux, route.provider):
+            return reason
+        if registry is None and route.provider in hosted - _PROVIDER_PREFIXES and (reason := check(aux)):
+            return reason  # without the registry this name can mean either: both must be hosted
+        if not route.provider and str(aux.get("provider") or "").strip().lower() in ("", "auto"):
+            inherits_main = True
+    chains = [aux.get("fallback_chain")]
+    if inherits_main:
+        chains.append(cfg.get("fallback_providers") or [cfg.get("fallback_model")])
+    for chain in chains:
+        for entry in chain if isinstance(chain, list) else ():
+            if entry and (reason := check(block(entry))):
+                return reason
+    return ""
 
 
 def hermes_auxiliary_compression_route(hermes_home: str = "") -> tuple[str, ...]:
@@ -1368,7 +1507,7 @@ class LCMConfig:
 
     # -- Compaction thresholds ---
     # Max source tokens in a leaf chunk before summarization triggers
-    leaf_chunk_tokens: int = 24_000
+    leaf_chunk_tokens: int = 40_000
     # Fraction of context window that triggers compaction (0.0–1.0)
     context_threshold: float = 0.75
     # Per-model threshold overrides. Keys are matched as substrings against
@@ -1755,16 +1894,16 @@ class LCMConfig:
     # 3 = version 1 with name/value pairing rules at merge depths.
     # 4 and 5 record dated events and keep the original 2x ceiling.
     summary_prompt_version: int = 1
-    # #787 slice 1: prepare leaf summaries off-turn and publish them at the threshold crossing (default off).
-    background_leaf_prep_enabled: bool = False
+    # #787 slice 1: prepare leaf summaries off-turn and publish them at the threshold crossing.
+    background_leaf_prep_enabled: bool = True
     # #787: the background preparation's own spend guard: at most this many summariser calls per window.
-    background_leaf_prep_max_calls: int = 8
+    background_leaf_prep_max_calls: int = 12
     background_leaf_prep_window_s: float = 600.0
     # #671 stub-first exit: a share of the threshold that lowers the exit's target to
     # min(threshold - leaf chunk, 0.95 x threshold, int(ratio x threshold)); 0 = the built-in target.
     stub_first_exit_target_ratio: float = 0.0
     # Shares of the model window. Zero disables the depth target or leaves the prefix ratio unset.
-    depth_target_ratio: float = 0.0
+    depth_target_ratio: float = 0.60
     summary_prefix_target_ratio: float = 0.0
     # #48: absolute compaction trigger in tokens (0 = ratio-based). from_env() reads
     # LCM_ABSOLUTE_THRESHOLD_TOKENS, then config.yaml lcm.context_threshold_tokens.
@@ -1781,7 +1920,7 @@ class LCMConfig:
     event_time_dates: bool = True
     # #2924: the effective host idle limit, if enabled; appended last for the same reason.
     hermes_context_timeout_seconds: float = 0.0
-    background_merge_prep_enabled: bool = False
+    background_merge_prep_enabled: bool = True
 
     summary_input_stamps: bool = False
     summary_coverage_line: bool = False
@@ -1850,6 +1989,32 @@ class LCMConfig:
         if self.embeddings_enabled is None:
             self.embeddings_enabled = not model_only and embedding_provider_id(normalize_embedding_provider(self.embedding_provider)) in {"", "fastembed"}
 
+    def update_preparation_route(self, provider: str, address: str) -> None:
+        """A /model change can change the inherited summary route in either direction."""
+        if not getattr(self, "_preparation_follows_route", False):
+            return  # switched by hand, or built by a program and not read from the environment
+        env = lcm_env()
+        reason = _preparation_hold(
+            _load_hermes_config_yaml_for_env(env), self.summary_model, self.summary_fallback_models, env,
+            live={"provider": provider, "base_url": address},
+        )
+        self._preparation_off_reason = reason
+        if self.background_leaf_prep_enabled == (not reason):
+            return
+        self.background_leaf_prep_enabled = not reason
+        self.background_merge_prep_enabled = not reason and _PARSER_BY_TYPE[bool](
+            "LCM_BACKGROUND_MERGE_PREP_ENABLED", True)
+        # Only our own defaults follow the route. A value that somebody set stays.
+        if (self.config_sources.get("leaf_chunk_tokens", "default") == "default"
+                and self.leaf_chunk_tokens in (24_000, 40_000)):
+            self.leaf_chunk_tokens = 40_000 if self.background_merge_prep_enabled else 24_000
+        if (self.config_sources.get("depth_target_ratio", "default") == "default"
+                and self.depth_target_ratio in (0.0, .60)):
+            self.depth_target_ratio = .60 if self.background_merge_prep_enabled else 0.0
+        if (not env.get("LCM_BACKGROUND_LEAF_PREP_MAX_CALLS", "").strip()
+                and self.background_leaf_prep_max_calls in (8, 12)):
+            self.background_leaf_prep_max_calls = 8 if reason else 12
+
     @classmethod
     def from_env(cls) -> "LCMConfig":
         """Build config from environment variables (LCM_ prefix)."""
@@ -1883,6 +2048,32 @@ class LCMConfig:
                 _warn_env_range(field, getattr(c, field), config_source_warnings)
 
         cfg_yaml = _load_hermes_config_yaml_for_env(env)
+        raw_summary_fallback_models = lcm_env_get("LCM_SUMMARY_FALLBACK_MODELS")
+        if raw_summary_fallback_models is not None:
+            c.summary_fallback_models = _parse_pattern_list(raw_summary_fallback_models)
+
+        # Select the defaults before parsing overrides, so explicit values win and invalid-value warnings
+        # describe the settings actually used. Merge preparation needs the leaf worker.
+        leaf = _PARSER_BY_TYPE[bool]("LCM_BACKGROUND_LEAF_PREP_ENABLED", None)
+        merge = _PARSER_BY_TYPE[bool]("LCM_BACKGROUND_MERGE_PREP_ENABLED", None)
+        if leaf is True or (leaf is None and merge is True):
+            c.background_leaf_prep_enabled = True
+            config_sources["background_leaf_prep_enabled"] = "env:LCM_" + (
+                "BACKGROUND_LEAF_PREP_ENABLED" if leaf else "BACKGROUND_MERGE_PREP_ENABLED")
+        elif leaf is False:
+            c.background_leaf_prep_enabled = False
+        elif c.background_leaf_prep_enabled:
+            c._preparation_follows_route = True
+            model = env.get("LCM_SUMMARY_MODEL", c.summary_model)
+            c._preparation_off_reason = _preparation_hold(cfg_yaml, model, c.summary_fallback_models, env)
+            c.background_leaf_prep_enabled = not c._preparation_off_reason
+        if not c.background_leaf_prep_enabled:
+            c.background_merge_prep_enabled = False
+            c.background_leaf_prep_max_calls = 8
+        if not c.background_leaf_prep_enabled or merge is False:
+            c.leaf_chunk_tokens = 24_000
+            c.depth_target_ratio = 0.0
+
         prefix_yaml = cfg_yaml.get("lcm", {}) if isinstance(cfg_yaml, dict) else {}
         raw_floor = env.get("LCM_RECALL_RECENCY_FLOOR", "").strip()
         floor_value = raw_floor or (prefix_yaml.get("recall_recency_floor", c.recall_recency_floor)
@@ -2191,10 +2382,6 @@ class LCMConfig:
         if raw_sensitive_patterns is not None:
             c.sensitive_patterns = _parse_pattern_list(raw_sensitive_patterns)
             c.sensitive_patterns_source = "env"
-        raw_summary_fallback_models = lcm_env_get("LCM_SUMMARY_FALLBACK_MODELS")
-        if raw_summary_fallback_models is not None:
-            c.summary_fallback_models = _parse_pattern_list(raw_summary_fallback_models)
-
         raw_max_age = lcm_env_get("LCM_EMPTY_LIFECYCLE_GC_MAX_AGE_HOURS")
         if raw_max_age is not None:
             try:

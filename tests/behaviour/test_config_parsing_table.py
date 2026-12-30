@@ -50,7 +50,7 @@ CONFIG_ROWS = (
     ('stub_first_exit_target_ratio', 'LCM_STUB_FIRST_EXIT_TARGET_RATIO', 'float', 0.0),
     ('embedding_request_fill', 'LCM_EMBEDDING_REQUEST_FILL', 'float', 0.0),
     ('embedding_auto_catchup_enabled', 'LCM_EMBEDDING_AUTO_CATCHUP_ENABLED', 'bool', True),
-    ('depth_target_ratio', 'LCM_DEPTH_TARGET_RATIO', 'float', 0.0),
+    ('depth_target_ratio', 'LCM_DEPTH_TARGET_RATIO', 'float', 0.6),
     ('summary_prefix_target_ratio', 'LCM_SUMMARY_PREFIX_TARGET_RATIO', 'float', 0.0),
     ('native_recovery', 'LCM_NATIVE_RECOVERY', 'bool', False),
     ('survival_fit', 'LCM_SURVIVAL_FIT', 'bool', True),
@@ -69,9 +69,9 @@ CONFIG_ROWS = (
     ('doctor_clean_apply_enabled', 'LCM_DOCTOR_CLEAN_APPLY_ENABLED', 'bool', False),
     ('empty_lifecycle_gc_enabled', 'LCM_EMPTY_LIFECYCLE_GC_ENABLED', 'bool', True),
     ('temporal_rollups_enabled', 'LCM_TEMPORAL_ROLLUPS_ENABLED', 'bool', True),
-    ('background_leaf_prep_enabled', 'LCM_BACKGROUND_LEAF_PREP_ENABLED', 'bool', False),
+    ('background_leaf_prep_enabled', 'LCM_BACKGROUND_LEAF_PREP_ENABLED', 'bool', True),
     ('event_time_dates', 'LCM_EVENT_TIME_DATES', 'bool', True),
-    ('background_merge_prep_enabled', 'LCM_BACKGROUND_MERGE_PREP_ENABLED', 'bool', False),
+    ('background_merge_prep_enabled', 'LCM_BACKGROUND_MERGE_PREP_ENABLED', 'bool', True),
     ('summary_input_stamps', 'LCM_SUMMARY_INPUT_STAMPS', 'bool', False),
     ('summary_coverage_line', 'LCM_SUMMARY_COVERAGE_LINE', 'bool', False),
     ('summary_coverage_line_legacy', 'LCM_SUMMARY_COVERAGE_LINE_LEGACY', 'bool', False),
@@ -133,11 +133,11 @@ CONFIG_ROWS = (
     ('rollup_aggregate_max_tokens', 'LCM_ROLLUP_AGGREGATE_MAX_TOKENS', 'int', 20000),
     ('rollup_builds_per_pass', 'LCM_ROLLUP_BUILDS_PER_PASS', 'int', 2),
     ('rollup_maintenance_budget_ms', 'LCM_ROLLUP_MAINTENANCE_BUDGET_MS', 'int', 5000),
-    ('background_leaf_prep_max_calls', 'LCM_BACKGROUND_LEAF_PREP_MAX_CALLS', 'int', 8),
+    ('background_leaf_prep_max_calls', 'LCM_BACKGROUND_LEAF_PREP_MAX_CALLS', 'int', 12),
     # config._parse_int_env_with_source -> LCMConfig.from_env (construction time).
     ('fresh_tail_count', 'LCM_FRESH_TAIL_COUNT', 'int', 24),
     ('fresh_tail_max_tokens', 'LCM_FRESH_TAIL_MAX_TOKENS', 'int', 24000),
-    ('leaf_chunk_tokens', 'LCM_LEAF_CHUNK_TOKENS', 'int', 24000),
+    ('leaf_chunk_tokens', 'LCM_LEAF_CHUNK_TOKENS', 'int', 40000),
     ('leaf_target_min_tokens', 'LCM_LEAF_TARGET_MIN_TOKENS', 'int', 2000),
     ('leaf_target_max_tokens', 'LCM_LEAF_TARGET_MAX_TOKENS', 'int', 2000),
     ('summary_prompt_version', 'LCM_SUMMARY_PROMPT_VERSION', 'int', 1),
@@ -313,6 +313,7 @@ def plugin():
 @pytest.mark.parametrize("field,key,kind,default", CONFIG_ROWS + EXTRA_CONFIG_ROWS,
                          ids=[row[1] for row in CONFIG_ROWS + EXTRA_CONFIG_ROWS])
 def test_from_env_construction_table(monkeypatch, field, key, kind, default):
+    monkeypatch.setattr(config, "_load_hermes_config_yaml", lambda: {"model": {"provider": "openrouter"}})
     before = config.LCMConfig.from_env()
     assert getattr(before, field) == default
     for index, raw in enumerate(VALUES):

@@ -71,11 +71,11 @@ def test_carrier_first_depth_estimate_with_preparation_off(make_engine, monkeypa
 
 @pytest.mark.usefixtures("old_joined_rows")
 def test_carrier_first_sweep_decisions_at_defaults(make_engine, advances):
-    engine = make_engine(background_leaf_prep_enabled=False)
-    config = engine._config
     defaults = LCMConfig()
-    assert config.background_leaf_prep_enabled == defaults.background_leaf_prep_enabled is False
-    assert config.depth_target_ratio == defaults.depth_target_ratio == 0.0
+    engine = make_engine(depth=int(60_000 * defaults.depth_target_ratio))
+    config = engine._config
+    assert config.background_leaf_prep_enabled == defaults.background_leaf_prep_enabled is True
+    assert config.depth_target_ratio == defaults.depth_target_ratio == 0.60
     assert config.dynamic_leaf_chunk_enabled == defaults.dynamic_leaf_chunk_enabled is False
     assert config.threshold_full_sweep_enabled == defaults.threshold_full_sweep_enabled is True
 
@@ -97,7 +97,7 @@ def test_carrier_first_sweep_decisions_at_defaults(make_engine, advances):
         "summary_nodes": engine._dag.get_session_node_count("S"),
         "stored_rows_unchanged": engine._store.get_session_messages("S", limit=1_000) == stored,
     }
-    # measured on main at 347b7f5fe
+    # No prepared work was used. Keep the unassisted sweep measured on main at 347b7f5fe.
     assert decisions == {
         "leaf_passes": 12,
         "promoted_leaves": 0,

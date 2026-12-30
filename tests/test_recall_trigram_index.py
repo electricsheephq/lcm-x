@@ -1182,3 +1182,12 @@ def test_long_question_keeps_a_quoted_phrase(engine):
     pasted = "".join(chr(0x5000 + i) for i in range(80))
     phrase, other = fill(engine._store, "昨日天気予報", pasted[:3])
     assert set(ids(engine._store, f'{pasted} OR "昨日天気予報"')) == {phrase, other}
+
+
+def test_a_damaged_mark_of_the_index_does_not_stop_a_search(engine):
+    store = engine._store
+    fill(store, FACTS["zh"])
+    store.connection.execute("INSERT OR REPLACE INTO metadata(key, value) VALUES ('fts_tri_through', 'damaged')")
+    store.connection.commit()
+    snippets, _index = recall(engine, "重启 服务器")
+    assert any("服务器" in snippet for snippet in snippets)

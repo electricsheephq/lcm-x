@@ -43,6 +43,8 @@ def test_changed_existing_default_moves_fingerprint(canonical, monkeypatch):
 def test_scenario_override_is_visible(canonical):
     assert canonical.value(LCMConfig(fresh_tail_count=2)) == {
         "__trace_config__": 1, "fresh_tail_count": 2,
+        "background_leaf_prep_enabled": True, "background_merge_prep_enabled": True,
+        "background_leaf_prep_max_calls": 12, "depth_target_ratio": 0.6, "leaf_chunk_tokens": 40_000,
         "local_days": None,
         "ollama_base_url": "http://127.0.0.1:11434",
         "rollup_from_first_level": None,

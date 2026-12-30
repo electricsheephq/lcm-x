@@ -216,13 +216,14 @@ def test_too_many_calls_in_one_message_for_a_small_chunk(chat):
 
 
 def test_a_route_that_refuses_large_inputs_gets_smaller_ones_until_one_fits(chat):
-    """A try after a refusal keeps to an eighth for them, as before. The next piece starts with its usual size again."""
+    """The retry keeps an eighth for previews. Later pieces remember the refusal on this route."""
     route = 17_000
     seen = chat(_row(40), route=route)
     assert seen.used and not seen.refused
     sizes = [REAL(prompt) for prompt in seen.prompts]
     after_a_refusal = [(size, later) for size, later in zip(sizes, sizes[1:]) if size > route]
-    assert sizes[0] > route and len(after_a_refusal) > 2 and sizes[-1] <= route
+    assert sizes[0] > route and seen.background > 3  # also tried a piece after the rescue
+    assert max(sizes[2:]) <= route  # after the first piece's detailed and short prompts
     assert all(later < size for size, later in after_a_refusal)
 
 
