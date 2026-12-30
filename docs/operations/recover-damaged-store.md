@@ -18,8 +18,8 @@ Hermes keeps its own history in `state.db`. That is another file, and a damaged 
 
 ## Moving or restoring a whole Hermes profile
 
-If you still have the original profile, upgrade there first. Resume the chat and let it save a new turn with
-message ids before moving it. Older backups can lack the evidence that identifies the original folder. Shared
+If you still have the original profile, upgrade there first. In each chat you want to go on
+with, let it save a new turn with message ids before moving the profile. Older backups can lack the evidence that identifies the original folder. Shared
 databases still keep each profile's ids separate. Missing result files can cause a call and its result to be
 stored again when Hermes supplies the text.
 

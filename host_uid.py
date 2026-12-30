@@ -167,7 +167,7 @@ class HostUidShadowMixin:
                 db_path=store.db_path if store is not None else None) if hermes_home is not None else {})))
             store = self.__dict__.get("_store") if store is None else store
             shared = getattr(getattr(self, "_config", None), "allow_shared_database", False)
-            if shared or store is not self.__dict__.get("_store"):
+            if store is not self.__dict__.get("_store"):
                 cache = {}  # Detached recovery must never reuse the foreground store's tag.
             key = (str(path), session_id)  # keyed by the home too: a profile switch changes the state.db
             if key in cache:
@@ -179,9 +179,9 @@ class HostUidShadowMixin:
                 if store is not None and not shared:
                     home = self._hermes_home if hermes_home is None else hermes_home
                     if home and store.db_identity == str(Path(home).resolve() / "lcm.db"):
-                        tag, store._host_uid_origin = self._host_uid_home_tag(store, found[0], tag, *found[2:])
-                        if store._host_uid_origin:  # Another root can be read before this one binds.
-                            cache = {}
+                        tag, record = self._host_uid_home_tag(store, found[0], tag, *found[2:])
+                        if record:  # by lineage: another root can be read before this one binds
+                            store.__dict__.setdefault("_host_uid_origins", {})[f"{tag}:{found[0]}"] = record
                 found = (f"{tag}:{found[0]}", None)
         except Exception as exc:  # host DB drift: no root, no binding; counted as an error
             if require_complete:
@@ -261,7 +261,10 @@ class HostUidShadowMixin:
         if (isinstance(proof, dict) and proof.get("own_store") is True and proof.get("session_id") == root
                 and isinstance(proof.get("hermes_home"), str) and proof["hermes_home"]):
             previous = hashlib.sha256(str(Path(proof["hermes_home"]) / "state.db").encode()).hexdigest()[:16]
-            if previous != tag and store._host_uid_table_exists():
+            # Ids that were stored here since the move stay the ones to use.
+            if previous != tag and store._host_uid_table_exists() and not store.connection.execute(
+                    "SELECT 1 FROM host_uid_bindings WHERE lineage_key=? AND kind='canonical' LIMIT 1",
+                    (f"{tag}:{root}",)).fetchone():
                 match = store.connection.execute(
                     "SELECT b.uid, m.content FROM messages m JOIN host_uid_bindings b USING(store_id) "
                     "WHERE m.session_id=? AND m.role='user' AND b.lineage_key=? AND b.kind='canonical' "
@@ -274,7 +277,7 @@ class HostUidShadowMixin:
                             tag = previous
         # Save only alongside a real binding, never from a read or a failed ingest.
         record = dict(instance=instance, tag=tag, at=at)
-        return tag, None if record == saved else (f"{tag}:{root}", key, json.dumps(record))
+        return tag, None if record == saved else (key, json.dumps(record))
 
     def _mint_engine_uids(self, generated, taken=()) -> None:
         """R4-1 (B1's gate, a resolved lineage): ``[(row, kind, basis | None, proof_kind)]`` in emitted order gets
@@ -924,10 +927,9 @@ class HostUidShadowMixin:
             else:
                 delta["replay.skipped.unmapped_replay" if unmapped else "skipped.not_stored"] += 1
         store.add_host_uid_bindings(lineage, writes)
-        origin = getattr(store, "_host_uid_origin", None)
-        if writes and origin and origin[0] == lineage:
-            store.write_metadata_json([origin[1]], origin[2])
-            store._host_uid_origin = None
+        origin = store.__dict__.get("_host_uid_origins", {}).pop(lineage, None) if writes else None
+        if origin:
+            store.write_metadata_json([origin[0]], origin[1])
         store.record_host_uid_checks(lineage, checks)
         if aliases:
             self._host_uid_alias_candidates(lineage, capture, stored_at, matched, bindings, fetched, aliases, delta)

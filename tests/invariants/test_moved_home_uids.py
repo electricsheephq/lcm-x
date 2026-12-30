@@ -317,8 +317,8 @@ def test_restore_across_compaction_keeps_each_occurrence_once(tmp_path, monkeypa
         assert sum(row["content"] in previous for row in after[len(prior):]) == 0
 
 
-@pytest.mark.parametrize("foreign", [False, True])
-def test_pre_marker_compaction_needs_an_own_store_and_matching_host_row(tmp_path, monkeypatch, summaries, foreign):
+@pytest.mark.parametrize("case", ["own", "foreign", "went-on"])
+def test_pre_marker_compaction_needs_an_own_store_and_matching_host_row(tmp_path, monkeypatch, summaries, case):
     monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "on")
     source, target = tmp_path / "source", tmp_path / "restore"
     view = [m for i in range(10) for m in _turn(i, with_meta=True)]
@@ -336,13 +336,31 @@ def test_pre_marker_compaction_needs_an_own_store_and_matching_host_row(tmp_path
     _backup_sqlite(source / "state.db", target / "state.db")
     with closing(sqlite3.connect(target / "lcm.db")) as db:
         db.execute("DELETE FROM metadata WHERE key='host_uid:origin:S'")
+        if case == "went-on":  # the version before stored new ids at the new place
+            db.execute("UPDATE host_uid_bindings SET lineage_key=? WHERE rowid=(SELECT max(rowid) FROM host_uid_bindings "
+                       "WHERE kind='canonical')", (_path_tag(target) + ":S",))
         db.commit()
-    if foreign:
+    if case == "foreign":
         with closing(sqlite3.connect(target / "state.db")) as db:
             db.execute("UPDATE messages SET content='other words'")
             db.commit()
     with _opened(target) as reader:
-        assert (reader._host_uid_lineage_key()[0] == key) is (not foreign)
+        assert reader._host_uid_lineage_key()[0] == (key if case == "own" else _path_tag(target) + ":S")
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_the_host_database_is_read_once_while_no_id_is_stored(tmp_path, monkeypatch, shared):
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "on")
+    home = tmp_path / "home"
+    _home(home, _turn(1, with_meta=True))
+    with _opened(home) as engine:
+        engine._config.allow_shared_database = shared
+        reads, read = [], engine._host_uid_read_lineage
+        monkeypatch.setattr(engine, "_host_uid_read_lineage", lambda *a, **k: reads.append(a) or read(*a, **k))
+        engine.__dict__.pop("_host_uid_lineage_cache", None)
+        assert len({engine._host_uid_lineage_key()[0] for _ in range(5)}) == 1
+        assert engine._host_uid_lineage_key("branch")[0].endswith(":branch")
+        assert len(reads) == 2
 
 
 @pytest.mark.parametrize("mode", ["shadow", "on"])

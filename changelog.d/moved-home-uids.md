@@ -1,4 +1,3 @@
-- Fix: a moved or restored Hermes profile can find its stored message ids again in both shadow and on mode
-  when the database pair identifies the original profile. Once the profile saves a new turn there, editing or
-  deleting the first message or repairing `state.db` in place no longer changes which ids it uses.
+- Fix: a Hermes profile that was restored from a backup, moved or renamed finds its stored message ids again,
+  so it no longer stores part of a chat a second time. In a folder that nobody moved, nothing changes.
   Keep the profile's own `lcm.db`, `state.db` and `lcm-large-outputs/` together.
