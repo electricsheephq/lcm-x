@@ -17,11 +17,12 @@ from hermes_lcm.search_query import (
     _ASCII_CASE_FOLD, build_recall_or_query, contains_emoji, extract_quoted_phrases, extract_search_terms,
     is_identifier_shaped_query, limit_like_terms, requires_like_fallback, sanitize_fts5_query, sanitize_like_query,
 )
-from hermes_lcm.store import is_own_answer
+from hermes_lcm.store import _OWN_TOOL_NAMES
 
 from .read import QUOTAS, SEED
 IDENTIFIERS = re.compile(r"\w+(?:[.-]\w+)*")
 PHRASE_WORDS = re.compile(r"[^\W\d_]+(?:['’][^\W\d_]+)*")
+LCM_TOOLS = tuple(sorted(_OWN_TOOL_NAMES))  # with the removed ones: old chats hold their answers
 
 
 def kind_of(query):
@@ -90,18 +91,19 @@ def unnamed_tool_exclusions(conn):
                         latest[key] = function.get("name") if isinstance(function, dict) else None
                 continue
             name = latest.get((call_id or "").strip())
-            if not name or is_own_answer({"tool_name": name}):
+            if not name or name in LCM_TOOLS:
                 excluded.add(store_id)
                 unresolved += not name
     return excluded, unresolved
 
 
 def messages(conn, excluded):
+    marks = ",".join("?" for _ in LCM_TOOLS)
     rows = conn.execute(
-        "SELECT store_id, content, role, tool_name FROM messages WHERE content IS NOT NULL ORDER BY store_id",
+        f"SELECT store_id, content FROM messages WHERE content IS NOT NULL "
+        f"AND NOT (role='tool' AND COALESCE(tool_name, '') IN ({marks})) ORDER BY store_id", LCM_TOOLS,
     )
-    return ((store_id, text) for store_id, text, role, name in rows
-            if store_id not in excluded and not is_own_answer({"role": role, "tool_name": name}))
+    return ((store_id, text) for store_id, text in rows if store_id not in excluded)
 
 
 @lru_cache(maxsize=256)

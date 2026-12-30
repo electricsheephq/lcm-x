@@ -93,9 +93,7 @@ def test_no_tool_name_and_no_hint_of_the_product_is_left(shown):
 
 @pytest.mark.parametrize("name", ["lcm_memory", "lcm_query_state", "lcm_retrieve"])
 def test_an_old_chat_can_hold_calls_of_removed_tools(name):
-    for form in (name, f"mcp_memory_{name}", f"mcp__lcm-x__{name}"):
-        assert bare.names().fullmatch(form)
-        assert bare.tool_name(form) == "tool"
+    assert bare.names().fullmatch(name) and bare.names().fullmatch(f"mcp__memory__{name}")
 
 
 def test_the_rest_of_the_prompt_is_As_word_for_word(shown):

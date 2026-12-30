@@ -4,11 +4,10 @@
   `LCM_PROACTIVE_RECALL_PROVIDER`. `lcm_status` no longer has the entry `proactive_recall`.
 - Removed: the tool `lcm_retrieve`, which chose between the other searches (#1246). It was off by default. The agent calls
   `lcm_recall`, `lcm_expand` and `lcm_compile_evidence` itself. Stored answers of the tool still count as the agent's own
-  in a search. Hermes 1.1.0 refuses a call to `lcm_retrieve` as an unknown tool before LCM-X receives it.
-  The setting was `LCM_ADAPTIVE_RETRIEVAL_ENABLED`.
-- Removed: saved evidence views (#1246). A saved view could be reused for seven days. They were off by default.
-  `lcm_evidence_pack` and `lcm_compile_evidence` read the messages each time. The five `lcm_query_*` tables of
-  a store that had them on keep their quotes after the seven days, and their triggers go on adding a small row
+  in a search. A chat that still calls it gets "Unknown LCM tool". The setting was `LCM_ADAPTIVE_RETRIEVAL_ENABLED`.
+- Removed: saved evidence views, which kept the evidence for a question in the store for seven days (#1246). They were off
+  by default. `lcm_evidence_pack` and `lcm_compile_evidence` read the messages each time. The five `lcm_query_*` tables of
+  a store that had them on stay, also for a way back to an older release, and their triggers go on adding a small row
   without text for each message. The setting was `LCM_QUERY_VIEWS_ENABLED`.
 - Each of these six settings logs once at start that it was removed in v0.36.0 and has no effect, if its value isn't the
   default or is invalid.

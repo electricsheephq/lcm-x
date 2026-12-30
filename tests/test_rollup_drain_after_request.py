@@ -1,4 +1,5 @@
 import json
+import sqlite3
 from datetime import timedelta
 from time import perf_counter
 from types import SimpleNamespace
@@ -278,6 +279,39 @@ def test_requested_dates_survive_the_pass_deadline(tmp_path, monkeypatch, drain_
         assert engine.drain_rollup_maintenance(10)
 
     assert passes == [requested, requested if expire_before_seeding else requested[1:]]
+
+
+@pytest.mark.parametrize("why", ["time over before the days", "store cannot be written"])
+def test_requested_dates_are_given_up_when_no_pass_gets_to_them(tmp_path, monkeypatch, drain_clock, why):
+    """Without an end the same pass would run again every second for as long as the process lives."""
+    requested = (("day", (drain_clock - timedelta(days=3)).date().isoformat()),)
+    elapsed, passes = 0.0, []
+    run_maintenance = engine_module.run_rollup_maintenance
+
+    def observe_pass(*args, seed, **kwargs):
+        nonlocal elapsed
+        elapsed = 0.0
+        passes.append(seed)
+        return run_maintenance(*args, seed=seed, **kwargs)
+
+    def fail(*args, **kwargs):
+        nonlocal elapsed
+        elapsed = 5.0
+        if why == "store cannot be written":
+            raise sqlite3.OperationalError("database or disk is full")
+
+    monkeypatch.setattr(engine_module, "run_rollup_maintenance", observe_pass)
+    monkeypatch.setattr(engine_module, "_SEED_RETRY_SECONDS", 0.01)
+    monkeypatch.setattr(rollup_builder.RollupStore, "drain_invalidations", fail)
+    monkeypatch.setattr(rollup_builder, "monotonic", lambda: elapsed)
+
+    with engine_context(tmp_path, embeddings_enabled=False, rollup_maintenance_budget_ms=5_000) as engine:
+        engine._schedule_rollup_maintenance("rollup-request-hopeless", seed=requested)
+        assert engine.drain_rollup_maintenance(8), len(passes)
+        assert passes == [requested] * 4
+        engine._schedule_rollup_maintenance("rollup-request-hopeless", seed=requested)  # a new question tries anew
+        assert engine.drain_rollup_maintenance(8)
+    assert passes == [requested] * 8
 
 
 def test_post_compaction_timeout_goes_on_with_the_pending_week(tmp_path, monkeypatch, drain_clock):

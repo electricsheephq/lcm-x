@@ -367,6 +367,9 @@ _EMBEDDING_SCHEMA_READY: set[tuple[Path, bool]] = set()
 # Where sessions began, by store and metadata key, until it can be written: the next agent of this process does it.
 _UNWRITTEN_BEGINNINGS: dict[str, dict[str, Any]] = {}
 _BEGINNING_LOCKS: dict[str, threading.Lock] = {}
+# Days that a question asked for and no maintenance pass got to: how often, and after how long, they are tried again.
+_SEED_RETRIES = 3
+_SEED_RETRY_SECONDS = 1.0
 _EMBEDDING_SCHEMA_LOCK = threading.Lock()
 
 _EMBEDDING_RETIRE_TIMEOUT_S = 2.0
@@ -4429,7 +4432,7 @@ class LCMEngine(
 
     def _schedule_rollup_maintenance(
         self, scope: str, seed: tuple[tuple[str, str], ...] = (), *,
-        after_compaction: bool = False, continuation: bool = False, delay: float = 0.0,
+        after_compaction: bool = False, continuation: bool = False, seed_retries: int = 0,
     ) -> None:
         """Enqueue one best-effort rollup pass using private SQLite helpers."""
         if (
@@ -4455,7 +4458,7 @@ class LCMEngine(
             scheduler = maintenance_scheduler._ROLLUP_MAINTENANCE_SCHEDULER
             post_unload_schedule = bool(self._unloaded_from_plugin or getattr(self, "_built_during_unload", False))
 
-            def request_catchup(seed=(), *, delay=0.0) -> None:
+            def request_catchup(seed=(), *, after_compaction=True, seed_retries=0) -> None:
                 # Keep the binding stable across the identity check and enqueue.
                 with self._storage_lock, scheduler._condition:
                     if (
@@ -4464,7 +4467,7 @@ class LCMEngine(
                         and self._rollup_maintenance_key(scope) == key
                     ):
                         self._schedule_rollup_maintenance(
-                            scope, seed, after_compaction=True, continuation=True, delay=delay,
+                            scope, seed, after_compaction=after_compaction, continuation=True, seed_retries=seed_retries,
                         )
 
             def maintain() -> None:
@@ -4473,6 +4476,7 @@ class LCMEngine(
                         seeds = sorted(pending.seeds, key=lambda target: (target[1], target[0]), reverse=True)
                         catchup = pending.after_compaction
                         is_continuation = catchup and not pending.initial_catchup
+                        retries = pending.seed_retries
                         pending.seeds.clear()
                         pending.after_compaction = False
                         pending.initial_catchup = False
@@ -4497,9 +4501,11 @@ class LCMEngine(
                             on_catchup_remaining=request_catchup,
                             hermes_home=hermes_home,
                         )
-                        if remaining or seeds[64:]:
-                            request_catchup((*remaining, *seeds[64:]),
-                                            delay=1.0 if len(remaining) == min(len(seeds), 64) else 0.0)
+                        if rest := (*remaining, *seeds[64:]):
+                            # A pass that got to none of the days waits a little; after the last retry the next question asks.
+                            retries = retries + 1 if len(rest) == len(seeds) else 0
+                            if retries <= _SEED_RETRIES:
+                                request_catchup(rest, after_compaction=catchup, seed_retries=retries)
                     finally:
                         private_dag.close()
                 finally:
@@ -4517,17 +4523,18 @@ class LCMEngine(
                     queued = scheduler._follow_up_job
                 pending = getattr(queued, "rollup_pending", None)
                 if pending is None:
-                    pending = SimpleNamespace(seeds=set(), after_compaction=False, initial_catchup=False)
+                    pending = SimpleNamespace(seeds=set(), after_compaction=False, initial_catchup=False, seed_retries=0)
                 job = profile_bound(maintain)
                 job.rollup_pending = pending
                 group = EngineUnloadGroup.for_engine(self)
                 unload_gate = None if post_unload_schedule else (group.closing if group is not None else None)
                 if scheduler.schedule(key, job, owner=self._rollup_maintenance_owner, gate=unload_gate,
-                                      delay=delay, defer=bool(seed)):
+                                      delay=_SEED_RETRY_SECONDS if seed_retries else 0.0, defer=bool(seed)):
                     pending.after_compaction |= after_compaction
                     # A fresh compaction coalesced with a continuation still gets its initial retry.
                     pending.initial_catchup |= after_compaction and not continuation
                     pending.seeds.update(seed)
+                    pending.seed_retries = seed_retries
                     if len(pending.seeds) > 512:
                         pending.seeds = set(sorted(pending.seeds, key=lambda target: (target[1], target[0]),
                                                    reverse=True)[:512])
