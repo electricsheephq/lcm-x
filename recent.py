@@ -49,6 +49,7 @@ from .rollup_periods import (
     load_source_lineage,
     parse_recent_period,
     resolve_first_level,
+    stored_day_move,
     stored_rollup_zone,
 )
 from .retrieval_core import incomplete_sentence, lead_with_incomplete
@@ -557,6 +558,7 @@ MAX_DAY_PROBES = 400
 _DAY_SAMPLE = 16
 _RAW_HANDLES = 3
 _MAX_SEEDS = 16
+_MAX_MONTH_SEEDS = 31
 _READ_SECONDS = 0.5
 _MAX_PREDECESSOR_HOPS = 256
 _UTC = timezone.utc
@@ -983,13 +985,27 @@ def _accepts_seed(function):
     ) for parameter in parameters.values())
 
 
-def _request_recent_seeds(engine, scope, days, calendar=UTC_CALENDAR):
+def _moved_day_seeds(conn, scope, window, limit, *, include_queued=False):
+    # Finished chats can have automatic work queued without a running turn to pick it up.
+    # Parked days can be requested even if the answer could only sample their evidence.
+    rows = _optional_select(conn, """
+        SELECT period_kind, period_start FROM lcm_rollups
+        WHERE scope=? AND period_kind='day' AND period_start BETWEEN ? AND ?
+        AND (source_fingerprint='waits:' OR (? AND status IN ('stale', 'failed')))
+        ORDER BY period_start DESC LIMIT ?
+    """, (scope, window.calendar.day(window.start).isoformat(),
+          window.calendar.day(window.end - timedelta(microseconds=1)).isoformat(), include_queued, limit))
+    return tuple((kind, start) for kind, start in rows or ())
+
+
+def _request_recent_seeds(engine, scope, days, calendar=UTC_CALENDAR, waiting=(), *, limit=_MAX_SEEDS, mismatch=False):
     seed = tuple(
         ("day", calendar.day(day.start).isoformat()) for day in days
-        if day.miss in {"absent", "stale", "failed", "time_zone", "other_day"}
+        if (mismatch or day.miss in {"absent", "stale", "failed", "time_zone", "other_day"})
         and not day.sources.uncertain
         and (day.miss == "other_day" or any(node.session_id == scope for node in day.sources.nodes) or day.sources.mixed)
-    )[:_MAX_SEEDS]
+    )
+    seed = tuple(dict.fromkeys((*waiting, *seed)))[:limit]
     if not seed:
         return
     try:
@@ -1087,14 +1103,21 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline)
                     return here
                 from_here = said_here and proven
                 family, rollup_family_error = _snapshot_family(store, engine, scope, from_here) if enabled else ([scope], None)
+                move = stored_day_move(conn) if enabled and not calendar.unknown else None
+                moved = move is not None
                 # Read the zone note in the rollups' snapshot. Rollups of another
                 # zone are missing for every path below, the legacy one included.
-                mismatch = enabled and (calendar.unknown or (stored_rollup_zone(conn) or "UTC") != calendar.name)
+                mismatch = enabled and (calendar.unknown or (stored_rollup_zone(conn) or "UTC") != calendar.name
+                                        or calendar.noted and move == "")  # The texts of the older form go with the first pass.
                 if mismatch:
                     rollups, reason = [], "time_zone"
                     enabled = False
                 else:
                     rollups, reason = _snapshot_legacy_rollups(store, window, scope, family, enabled)
+                seed_limit = _MAX_MONTH_SEEDS if moved and window.rollup_kind == "month" else _MAX_SEEDS
+                waiting = _moved_day_seeds(conn, scope, window, seed_limit) if moved and not mismatch else ()
+                finished = {} if moved else None
+                finished_seeds = {}
                 leaf_family_error = None
                 if not rollups:
                     # Main resolves the family again on the leaf path, including
@@ -1194,8 +1217,25 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline)
                     rollups, legacy, legacy_bytes, _ = without_wrong_texts(rollups, legacy_bytes, frontier_count)
                     legacy_sections = legacy["sections"]
                     failure = "deadline"
+                if moved and mismatch:
+                    waiting = tuple(("day", (newest - n * _DAY).isoformat()) for n in range(min(count, seed_limit)))
                 others = _read_other_chats(queries, engine, said_here, window, now, family, enabled, timed,
-                                           source_times, sections and sections[:limit], refused, adds)
+                                           source_times, sections and sections[:limit], refused, adds, finished)
+                if finished is not None:
+                    for session in family:
+                        if session != scope:
+                            finished.setdefault(session, days)
+                    for session, reads in finished.items():
+                        if not _optional_select(conn, "SELECT 1 FROM lcm_rollups WHERE scope=? AND period_kind='day' "
+                                                "AND summary <> '' LIMIT 1", (session,)):
+                            continue
+                        queued = waiting if mismatch else ()
+                        if not mismatch:
+                            try:
+                                queued = _moved_day_seeds(conn, session, window, seed_limit, include_queued=True)
+                            except sqlite3.Error:
+                                logger.debug("LCM recent could not read queued days", exc_info=True)
+                        finished_seeds[session] = reads if mismatch else (), queued
             finally:
                 if owns_transaction and conn.in_transaction:
                     conn.rollback()
@@ -1243,7 +1283,9 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline)
                 lines[index] += more
                 room -= cost
         payload = _encode_recent(result)
-    _request_recent_seeds(engine, scope, days, calendar)
+    _request_recent_seeds(engine, scope, days, calendar, waiting, limit=seed_limit)
+    for session, (reads, seeds) in finished_seeds.items():
+        _request_recent_seeds(engine, session, reads, calendar, seeds, limit=seed_limit, mismatch=mismatch)
     return payload
 
 
@@ -2377,7 +2419,8 @@ def _first_own_message(conn, session, origins):
     return float("inf") if copied else 0
 
 
-def _read_other_chats(conn, engine, said_here, window, now, family, enabled, timed, source_times, sections, refused=(), adds=True):
+def _read_other_chats(conn, engine, said_here, window, now, family, enabled, timed, source_times, sections, refused=(),
+                      adds=True, rollup_days=None):
     """The other chats at this computer with messages in the window, for a chat at the computer. For any other chat (`said_here`)
     the earlier sessions of its own conversation. None for a helper run, a turn at the computer that isn't the person's own, a
     chat without a key of Hermes elsewhere. It uses what the running chat's part (`sections`) left of the half second. That part had
@@ -2477,7 +2520,7 @@ def _read_other_chats(conn, engine, said_here, window, now, family, enabled, tim
                 others.chats.append(_OtherChat(_chat_entry(rows)))
                 if len(others.chats) <= _TEXT_CHATS:
                     _read_chat_text(conn, others, said_here, parts.values(), window, now, family, enabled, engine._config,
-                                    timed, source_times, sections)
+                                    timed, source_times, sections, rollup_days=rollup_days)
         others.hidden |= spans - others.days  # A day that only such a summary knows is not empty.
     except Exception:  # Whatever goes wrong here, the running chat keeps its answer.
         logger.debug("LCM recent read of the other chats was cut off", exc_info=True)
@@ -2504,7 +2547,8 @@ def _chat_entry(rows):
     return {**entry, "load_rest_more_sessions": len(sessions) - 4} if len(sessions) > 4 else entry
 
 
-def _read_chat_text(conn, others, said_here, parts, window, now, family, enabled, config, timed, source_times, sections):
+def _read_chat_text(conn, others, said_here, parts, window, now, family, enabled, config, timed, source_times, sections,
+                    *, rollup_days=None):
     """Day by day: day texts or summaries, then the messages they do not cover. Outside the computer a text stands here only if
     all that is behind it is proven to be said in this chat; day texts are left to the summaries they are made of."""
     chat, calendar, summaries, known, shown, partly = others.chats[-1], window.calendar, {}, set(), set(), False
@@ -2538,6 +2582,9 @@ def _read_chat_text(conn, others, said_here, parts, window, now, family, enabled
             known |= {(day, store_id) for store_id in read.held}
             if not given:
                 reads.append(read)
+                if rollup_days is not None and not said_here:
+                    for session in covering:
+                        rollup_days.setdefault(session, []).append(read)
                 continue
             words = {item.first for section in sections or () for item in section.said or () if item.role != "tool"}
             known |= {(day, store_id) for store_id in words}

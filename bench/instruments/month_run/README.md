@@ -23,7 +23,10 @@ a word stands in `NUMBERS` in `run.py`: as far as a harmless change moves it, an
 not move at all.
 
 `--work` must lie outside the repository. The cell with an older store needs the tag `v0.34.2` in the clone. Until the first
-restart that release answers, also the first questions.
+restart that release answers, also the first questions. The older-store cell updates at 06:45 in Bangkok.
+Its upgrade checks ask for today, yesterday and last week. They check each window, require every planted fact for
+today and yesterday, and check that no answer tells a fact outside the window. The week answer has a response
+budget, so the check also records how many of the 35 facts it gives at each moment.
 
 ## Who is played, and for which fault
 
@@ -31,7 +34,7 @@ restart that release answers, also the first questions.
 | --- | --- | --- |
 | `bangkok-slow` | about 40,000 tokens a day, a model that reads 1,000 tokens a second and writes 25, a new store | days that come late or not at all with a slow model; compactions that never get done, because each new engine has to learn again how slow the model is (#3953); the day that ends at 07:00 (#3280) |
 | `new-york-quiet` | one short message a day, a model that answers in 20 seconds | a chat that never needs a compaction gets no texts (a known gap); the evening that counts as the next day (#3280) |
-| `utc-slow-older` | as the first, but the store was made by v0.34.2, whose own code plays the first ten days | facts of a month that `lcm_recent` doesn't give in an older store (#3863); an update in the middle of a chat |
+| `utc-slow-older` | in Bangkok, with a store made by v0.34.2, which counts in UTC days for the first ten days | local days from the first minute after update, after one compaction, and one week later (#3280) |
 | `bangkok-several` | as the first with a quick model, but three new chats a day, each too short for a compaction | facts of earlier chats that `lcm_recall` doesn't find (#3864); chats too short for a compaction, which get no texts |
 | `new-york-busy` | eight tool steps in each turn, the slow model, and one night without any | a compaction in the middle of a turn, long tool results, and texts that don't come back after the night. It shows compactions that never get done best: without the repair of #3953 only 6 of its 20 days have a text |
 
