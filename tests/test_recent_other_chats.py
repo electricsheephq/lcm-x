@@ -600,6 +600,7 @@ def test_a_ready_day_text_is_used(chats, monkeypatch):
     chats.start()
     content = chats.ask()["other_chats"][0]["content"]
     assert "The day text about herons." in content and "a plain summary" not in content
+    assert "rawone" not in content and "rawtwo" not in content
 
 
 def test_two_sessions_of_one_chat_each_with_a_day_text_both_stand(chats, monkeypatch):
@@ -1256,6 +1257,31 @@ def test_a_closed_day_with_a_chat_that_was_not_read_is_not_called_whole(chats, s
         chats.say(f"old{n}", f"heron{n}", *["filler"] * 90, at=NOON - timedelta(minutes=50 * n))
     chats.start()
     assert chats.ask()["coverage"] == "incomplete"
+
+
+def test_a_short_share_preserves_the_handle_and_as_many_quotes_as_fit():
+    text, shortened, missing = recent._fit_other_text([(NOON.date(), 1, '#7 user: ' + '"' * 500)], 101)
+    assert shortened and not missing and text == '#7 user: ' + '"' * 45
+
+
+def test_a_branch_summary_cannot_put_the_copied_prefix_back(chats):
+    chats.hermes(("first", None, "cli", None), ("fork", "first", "cli", '{"_branched_from":"first"}'))
+    chats.say("first", "old question", "old answer")
+    ids = chats.say("fork", "old question", "old answer", "new question", "new answer")
+    chats.summary("fork", "old question and new question", ids)
+    chats.start()
+    answer = json.dumps(chats.ask())
+    assert answer.count("old question") == 1 and "new question" in answer
+
+
+def test_a_predecessor_read_stops_after_the_overflow_row(chats, monkeypatch):
+    from hermes_lcm import day_sources
+    monkeypatch.setattr(day_sources, "_EXACT_MESSAGES_PER_SESSION", 3)
+    _fill(chats, "old", 50, NOON)
+    conn = recent._RecentDayQueries(chats.engine._dag.connection, 1)
+    own = day_sources.own_times(conn, recent.UTC_CALENDAR, "old", ["old"])
+    rows = day_sources.stored_rows(conn, ["old"], NOON.timestamp(), NOON.timestamp() + 60, own)
+    assert len(rows["old"]) == 4 and max(rows["old"])[1] == NOON.timestamp() + 49
 
 
 def test_a_command_line_chat_sees_every_profile_of_the_store(chats):

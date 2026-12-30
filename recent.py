@@ -2473,7 +2473,7 @@ def _read_other_chats(conn, engine, said_here, window, now, family, enabled, tim
             if away or not others.elsewhere.isdisjoint(origin):
                 elsewhere.add(heads[session])
         for sessions in chats.values():
-            parts, unclear, unchecked = {}, False, False
+            parts, cutoffs, unclear, unchecked = {}, {}, False, False
             for session in sessions:
                 if session in running or session.startswith(_HELPER_IDS) or _optional_select(
                     conn, "SELECT 1 FROM session_lineage WHERE child_session_id = ? AND child_role IS NOT 'fork'", (session,)):
@@ -2492,6 +2492,7 @@ def _read_other_chats(conn, engine, said_here, window, now, family, enabled, tim
                     continue
                 if session in branches:
                     own = _first_own_message(conn, session, branches[session][1])
+                    cutoffs[session] = own
                     rows = [row for row in rows if row[1] >= own]
                 if rows and not said_here:
                     unclear |= heads[session] in elsewhere or not all(_is_local(*name) for name in names)
@@ -2530,7 +2531,7 @@ def _read_other_chats(conn, engine, said_here, window, now, family, enabled, tim
                 others.chats.append(_OtherChat(_chat_entry(rows)))
                 if len(others.chats) <= _TEXT_CHATS:
                     _read_chat_text(conn, others, said_here, parts.values(), window, now, family, enabled, engine._config,
-                                    timed, source_times, sections, rollup_days=rollup_days)
+                                    timed, source_times, sections, cutoffs, rollup_days=rollup_days)
         others.hidden |= spans - others.days  # A day that only such a summary knows is not empty.
     except Exception:  # Whatever goes wrong here, the running chat keeps its answer.
         logger.debug("LCM recent read of the other chats was cut off", exc_info=True)
@@ -2558,7 +2559,7 @@ def _chat_entry(rows):
 
 
 def _read_chat_text(conn, others, said_here, parts, window, now, family, enabled, config, timed, source_times, sections,
-                    *, rollup_days=None):
+                    cutoffs, *, rollup_days=None):
     """Day by day: day texts or summaries, then the messages they do not cover. Outside the computer a text stands here only if
     all that is behind it is proven to be said in this chat; day texts are left to the summaries they are made of."""
     chat, calendar, summaries, known, shown, partly = others.chats[-1], window.calendar, {}, set(), set(), False
@@ -2579,6 +2580,10 @@ def _read_chat_text(conn, others, said_here, parts, window, now, family, enabled
             read = _probe_recent_day(conn, sessions, max(window.start, start), min(now, end),
                                      end <= now, enabled and not said_here, True, own, calendar, config, span, window.subday)
             proof = read.sources
+            if not given and (cut := max((cutoffs.get(name, 0) for name in covering), default=0)):
+                # A summary can put the copied prefix back. Fall back to the filtered branch rows.
+                if proof.uncertain or any(sid < cut for sid in proof.covered_ids | proof.other_source_ids | read.held):
+                    continue
             if said_here and not given and own is None and proof.nodes:
                 # Even in stored-time mode, a summary may also hold rows outside this day.
                 proof = day_sources(conn, sessions, read.start.timestamp(), read.end.timestamp(),
@@ -2589,6 +2594,8 @@ def _read_chat_text(conn, others, said_here, parts, window, now, family, enabled
                 partly = True
                 read.sources = DaySources((), frozenset())  # The day's messages stand here instead.
                 read.held = frozenset()
+            if read.rollup:  # First-level texts list only the shared messages they took, besides whole leaves.
+                read.held |= read.sources.covered_ids.difference(sid for sid, _ in read.sources.mixed)
             known |= {(day, store_id) for store_id in read.held}
             if not given:
                 reads.append(read)
@@ -2660,8 +2667,10 @@ def _fit_other_text(items, budget):
         if day != last:
             lines.append(f"[{day.isoformat()}]")
             last = day
-        while (excess := _json_text_cost(text) + 2 - least[index] - grant) > 0:
-            text, shortened = text[:-excess], True
+        if costs[index] > least[index] + grant:
+            field = {"content_truncated": False, "omitted": 0}
+            _fit_content(field, [text], least[index] + grant - 2)
+            text, shortened = field["content"], True
         lines.append(text)
     return "\n".join(lines), shortened, len(items) - len(grants)
 
