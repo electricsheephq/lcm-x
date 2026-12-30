@@ -178,6 +178,22 @@ def test_only_the_saved_message_behind_the_summary_is_known(tmp_path, form, syst
         assert engine._get_store_id_map_for_messages(cut)[id(cut[int(system)])] == 3
 
 
+@pytest.mark.parametrize("mode", ["shadow", "on", "off"])
+@pytest.mark.parametrize("system", [False, True])
+def test_new_words_behind_a_later_message_are_stored_alone(tmp_path, monkeypatch, mode, system):
+    """Recognising the picture must not end the comparison of the messages behind it."""
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+    cut, before = cut_media(tmp_path, asked("look", 1), saved("look", 1), system=system, tools=False)
+    later = cut[int(system) + 2]
+    assert later["content"] == "what else?"
+    later["content"] += "\n\nCancel the booking"
+    with opened(tmp_path) as engine:
+        engine.ingest(deepcopy(cut))
+        after = _rows(engine)
+        assert after[:len(before)] == before
+        assert [(r["role"], r["content"]) for r in after[len(before):]] == [("user", "Cancel the booking")]
+
+
 @pytest.mark.parametrize("change", ["heading", "picture", "words", "another picture", "other id"])
 def test_a_persons_addition_to_a_join_is_stored(tmp_path, change):
     cut, before = cut_media(tmp_path, asked("look", 1), saved("look", 1))

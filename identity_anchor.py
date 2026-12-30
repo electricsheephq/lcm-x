@@ -567,8 +567,8 @@ class IdentityAnchorMixin:
                 logger.warning("LCM joined media: read failed (%s); storing it as before", type(exc).__name__)
                 media = None
             if media is not None:
-                row, shown = media
-                plan.setdefault("ws", []).append((row, shown))
+                row, saved_form = media
+                plan.setdefault("ws", []).append((row, saved_form))
                 self._identity_anchor_take(head, [row], consumed, matched, plan)
         for idx in range(start, n if wanted else start):  # nothing stamped: only the #633 audit below
             if idx in ledger_pairs:
