@@ -329,6 +329,7 @@ class _CompressionState:
     sweep_status_before: Any = None
     prep_stop_line: float = 0.0  # #3439: set once the pass ends on prepared work alone
     prepared_exit_fits: bool = False
+    prepared_trial_pass: int = -1
 
     sweep_step_seconds: Dict[str, float] = field(default_factory=dict)
     preexisting_dependent_reply_records: list[dict[str, str]] = field(default_factory=list)
@@ -3337,7 +3338,7 @@ class CompactionMixin:
 
     @payload_lookup_scope()
     def _finalize_stub_first_exit(self, rows, anchor_source_messages, observed_tokens, cap, overhead, target, *,
-                                  messages):
+                                  messages, leaf=False):
         if self._compress_binding_changed():
             return None
         override = None if cap is None else sys.maxsize
@@ -3347,16 +3348,18 @@ class CompactionMixin:
         pending = list(getattr(self, "_pending_emission_candidates", None) or [])
         candidate = self._assemble_committed_compaction_context(
             rows, anchor_source_messages, override,
-            choose_stub_replay=partial(self._choose_stub_replay, messages, cap, overhead, target, 0),
+            choose_stub_replay=None if leaf else partial(self._choose_stub_replay, messages, cap, overhead, target, 0),
         )
         after = self._survival_measure(candidate) + overhead
-        if after > target or (cap is not None and count_messages_tokens(candidate) > cap):
+        if (leaf and not candidate) or after > target or (cap is not None and count_messages_tokens(candidate) > cap):
             for key, value in zip(keys, saved):
                 self._write_compaction_metadata(key, json.dumps(value, sort_keys=True), skip_unchanged=True)
             self._pending_emission_candidates = pending
             logger.warning("LCM stub-first exit: the final assembly missed the target (tokens=%d, target=%d); "
                            "taking the normal path", after, target)
             return None
+        if leaf:  # Committed leaves still take the ordinary condensation and completion path.
+            return candidate
         backlog_rows = len(self._raw_backlog_messages(rows))
         self._refresh_raw_backlog_debt(rows, observed_tokens=observed_tokens)
         self._ingest_cursor = len(candidate)
@@ -4253,20 +4256,29 @@ class CompactionMixin:
         if prompt - int(round(max(0, saved) * state.depth_token_scale)) > line:
             # Aged tool results can shrink again at assembly. Try the whole remaining list after
             # promotion, before paying for a leaf or merge. Never count an eviction as a saving.
-            if state.leaf_passes != state.promoted_leaves:
+            if state.leaf_passes == state.prepared_trial_pass and not state.prepared_exit_fits:
                 return False
             if not state.prepared_exit_fits:
+                state.prepared_trial_pass = state.leaf_passes
                 cap = self._effective_assembly_token_cap()
                 trial = self._assemble_committed_compaction_context(
                     state.working_messages, state.anchor_source_messages, None if cap is None else sys.maxsize,
                     persist=False,
                 )
-                overhead = self._survival_host_overhead(state.host_messages, state.observed_prompt_tokens)
+                overhead = self._survival_host_overhead(state.host_messages, state.observed_prompt_tokens, full=True)
                 ceiling = self._survival_fit_budget(state.host_messages, state.observed_prompt_tokens)
                 size = self._survival_measure(trial) + recall
                 if (not trial or size + overhead > line or (ceiling is not None and size > ceiling)
                         or (cap is not None and count_messages_tokens(trial) + recall > cap)):
                     return False
+                if self._refused_piece_ahead(state) is None and not state.pre_condensation_context:
+                    target = min(line, ceiling + overhead) if ceiling is not None else line
+                    assembled = self._finalize_stub_first_exit(
+                        state.working_messages, state.anchor_source_messages, state.observed_prompt_tokens,
+                        cap, overhead, target, messages=state.host_messages, leaf=True)
+                    if not assembled:
+                        return False
+                    state.pre_condensation_context = assembled
                 state.prepared_exit_fits = True
         state.prep_stop_line = line
         return True
@@ -4275,7 +4287,7 @@ class CompactionMixin:
         """#3439: the pass used ready leaves, and the one behind them was refused. It makes one leaf there itself, up to this
         row: the background would prepare the same leaf again, and the next pass, starting with it, would lose everything
         behind it."""
-        if state.forced or state.prepared_exit_fits:
+        if state.forced:
             return None  # a typed /compress answers at once
         try:
             binding = self._lifecycle.get_by_conversation(self._conversation_id)
@@ -4966,7 +4978,8 @@ class CompactionMixin:
                 estimated_prompt += int(self._config.proactive_recall_budget_tokens)
             low_water = state.prep_stop_line or state.prep_low_water
             logger.info("LCM promoted %d prepared leaves: tokens_freed=%d low_water=%d at_low_water=%s",
-                        state.promoted_leaves, state.prep_freed, int(low_water), estimated_prompt <= low_water)
+                        state.promoted_leaves, state.prep_freed, int(low_water),
+                        state.prepared_exit_fits or estimated_prompt <= low_water)
         self._end_pre_leaf_phase(state.budget, "leaf" if state.leaf_compacted_this_turn else "stopped")
         if state.no_call_only:  # #628: this pass stored no leaf while every route is refused
             state.sweep_stop_reason, state.sweep_raw_drained = "summary_route_unavailable", False
@@ -5344,7 +5357,7 @@ class CompactionMixin:
         # the same total pass/deadline budget as its leaf work.
         if self._compaction_is_closing():
             return "return", state.host_messages
-        state.pre_condensation_context = self._assemble_committed_compaction_context(
+        state.pre_condensation_context = state.pre_condensation_context or self._assemble_committed_compaction_context(
             state.working_messages,
             state.anchor_source_messages,
             state.recovery_assembly_cap,
@@ -6028,6 +6041,7 @@ class CompactionMixin:
             state.cover_notes_written += 1
             state.max_leaf_passes += 1
         state.leaf_passes += 1
+        state.prepared_exit_fits = False
         # A carrier's summary prefix is rendered again after the leaf.
         credited_rows = []
         for row in leaf.source_lookup_chunk:
