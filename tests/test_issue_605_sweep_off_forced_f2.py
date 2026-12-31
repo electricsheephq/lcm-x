@@ -18,6 +18,7 @@ import hermes_lcm.tokens as tokens
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.engine import LCMEngine
+from hermes_lcm.summary_stamps import without_span
 
 PAD = " alpha beta gamma delta" * 30
 SUMMARY = "Earlier turns.\nExpand for details about: turns"
@@ -293,7 +294,7 @@ def test_u8_with_the_fit_off_a_refused_route_still_writes_the_level_3_leaf_as_to
     try:
         engine.compress(view, current_tokens=engine._survival_measure(view))
         leaf, = _nodes(engine, 0)  # #652: no fit can run, so the level 3 truncation converges as before
-        assert provider.calls and tokens.count_tokens(leaf.summary) <= 2
+        assert provider.calls and tokens.count_tokens(without_span(leaf.summary)) <= 2
     finally:
         engine.shutdown()
 

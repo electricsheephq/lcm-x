@@ -1,7 +1,7 @@
 """#904: publish hidden leaves without growing the host view or spending its turn budget."""
 
 from copy import deepcopy
-from tests.old_form import old_form
+from tests.old_form import old_form, without_spans
 import hashlib
 import json
 import logging
@@ -211,7 +211,7 @@ def test_host_consuming_pass_is_byte_identical_to_922_base(engine):
     assert count_messages_tokens(result) < count_messages_tokens(host)
     assert instance._store_complete_frontier() > 0
     assert instance._no_progress_hold is None
-    encoded = json.dumps(old_form(result), sort_keys=True, separators=(",", ":")).encode()
+    encoded = json.dumps(old_form(without_spans(result)), sort_keys=True, separators=(",", ":")).encode()
     # Captured on #922's exact base, 72044e2c, before implementing D2.
     assert hashlib.sha256(encoded).hexdigest() == "340d690302034752325b5f9f4579d96ffc8d39e31853c28e213ce29fb32bf489"
 

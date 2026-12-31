@@ -1337,7 +1337,7 @@ class _LeafPrep:
                 return
             finally:
                 self._call_slot.release()
-            summary = with_span(conn, ids, "nodes", summary, config)
+            summary = with_span(conn, ids, "nodes", summary, config, sum(n.token_count for n in group))
             merge = PreparedMerge(ids, group[0].depth, digest, job.fingerprint, summary, level, provenance.get("model", ""))
             if not self._current(job, conn) and not self._still_fits(job, merge, conn):
                 return
@@ -1892,7 +1892,7 @@ class _LeafPrep:
                 }
             leaf_type = _AnnotatedPreparedLeaf if annotations else PreparedLeaf
             ids = tuple(int(row["store_id"]) for row in covered_rows)
-            summary = with_span(conn, ids, "messages", result.summary, config)
+            summary = with_span(conn, ids, "messages", result.summary, config, result.source_tokens)
             leaf = leaf_type(
                 session_id=job.session_id,
                 conversation_id=job.conversation_id,

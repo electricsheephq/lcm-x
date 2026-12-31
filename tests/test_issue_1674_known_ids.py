@@ -19,6 +19,7 @@ from hermes_lcm.reconcile import (
     _PRESERVED_OBJECTIVE_CONTEXT_PREFIX,
     _PRESERVED_TODO_CONTEXT_PREFIX,
 )
+from hermes_lcm.summary_prefix import _summary_part_text
 from tests.test_host_uid_shadow import _state_db
 from tests.test_issue_581_582_store_complete_survival import _covered, summaries as summaries
 
@@ -454,8 +455,10 @@ def test_a_quote_of_the_summary_that_the_host_joined_to_it_is_stored(tmp_path, s
 def test_what_the_own_block_is(tmp_path, summaries):
     """The rule by itself, for a block of two summaries: a host row joined to it, a word more and another role end it."""
     first, _, _ = _start_after_a_lost_compaction(tmp_path / "home")
-    two = {**first, "content": first["content"] + "\n\n---\n\n" + first["content"].replace("node 1)", "node 2)")}
     with opened(tmp_path / "home") as engine:
+        # Node 2 has its own source range even when the writer repeats the same words.
+        second = _summary_part_text(engine._dag.get_node(2))
+        two = {**first, "content": first["content"] + "\n\n---\n\n" + second}
         assert engine._host_uid_own_block(first) and engine._host_uid_own_block(two)
         for other in ({"_absorbed_message_uids": ["a-quote"]}, {"content": two["content"] + " more"}, {"role": "assistant"}):
             assert not engine._host_uid_own_block({**two, **other})

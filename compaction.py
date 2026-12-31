@@ -5911,7 +5911,10 @@ class CompactionMixin:
         earliest_at, latest_at = note.time_bounds if note is not None else self._store.get_time_bounds(leaf.source_store_ids)
         if leaf.prepared is None and note is None and leaf.summary_input_chunk:
             leaf.summary_text = with_span(self._store.connection, leaf.source_store_ids, "messages",
-                                          leaf.summary_text, self._config, self._active_leaf_budget_cache())
+                                          leaf.summary_text, self._config,
+                                          # A hidden block has no view rows to count.
+                                          leaf.source_tokens or count_messages_tokens(leaf.summary_input_chunk),
+                                          self._active_leaf_budget_cache())
         leaf.summary_tokens = count_tokens(leaf.summary_text)
 
         leaf.node = SummaryNode(

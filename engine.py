@@ -13018,7 +13018,8 @@ class LCMEngine(
             summary_text = without_coverage_lines(summary_text)
         if prepared is None:
             with self._dag._db_lock:
-                summary_text = with_span(self._dag.connection, source_ids, "nodes", summary_text, self._config)
+                summary_text = with_span(self._dag.connection, source_ids, "nodes", summary_text,
+                                         self._config, source_tokens)
         summary_tokens = count_tokens(summary_text)
         condensed_node = SummaryNode(
             session_id=self._session_id,

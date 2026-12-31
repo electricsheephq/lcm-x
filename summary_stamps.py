@@ -607,7 +607,7 @@ def without_span(text: str) -> str:
     return _SPAN.sub("", text)
 
 
-def with_span(conn, ids, kind, text, config, cache=None):
+def with_span(conn, ids, kind, text, config, source_tokens, cache=None):
     """Use the first and last message in store order, even when their clocks disagree."""
     try:
         if kind == "nodes":
@@ -630,9 +630,11 @@ def with_span(conn, ids, kind, text, config, cache=None):
             line += f", {b}{end}" if start == end else f", {a}{start}/{b}{tail}"
         # Older readers can shorten a summary only when the hint stays last.
         body, sep, hint = text.rpartition("\n")
-        if hint.lstrip().startswith("Expand for details about:"):
-            return body + sep + line + "\n" + hint
-        return text + "\n" + line
+        stamped = (body + sep + line + "\n" + hint if hint.lstrip().startswith("Expand for details about:")
+                   else text + "\n" + line)
+        if tokens.count_tokens("\n" + line) * 10 > source_tokens or tokens.count_tokens(stamped) >= source_tokens:
+            return text
+        return stamped
     except Exception as exc:
         warn_summary_annotation("message span", exc)
         return text

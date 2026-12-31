@@ -166,7 +166,7 @@ def _summarise_group(engine, rows, group, result, spend_guard) -> tuple[dict[int
             return {}, f"summariser error at node {node_id}: {exc}"
         if level == 3:  # a truncation or a verbatim copy: never written by a repair
             return {}, f"summary route refused at node {node_id} (level 3)"
-        summary = with_span(engine._dag.connection, source_ids, source_type, summary, cfg)
+        summary = with_span(engine._dag.connection, source_ids, source_type, summary, cfg, source_tokens)
         new[node_id] = (summary, count_tokens(summary), level, new_source_tokens, str(provenance.get("model") or ""))
     return new, ""
 

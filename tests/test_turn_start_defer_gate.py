@@ -10,6 +10,7 @@ from hermes_lcm.config import ENV_FIELD_SPECS, LCMConfig
 from hermes_lcm.engine import LCMEngine
 
 from tests import test_issue_2863_host_contract as model
+from tests.old_form import without_spans
 
 issue_2863_engine = model.engine
 
@@ -19,6 +20,10 @@ WINDOW = 1_000_000
 def test_off_matches_base_host_gate_and_request_trace(issue_2863_engine, monkeypatch):
     engine = issue_2863_engine
     assert engine.should_compress(engine.threshold_tokens)
+    # The trace includes every provider count and rough preflight estimate. Keep the old prices for both.
+    provider, rough = model.real_msg_tokens, model.host_rough
+    monkeypatch.setattr(model, "real_msg_tokens", lambda row: provider(without_spans([row])[0]))
+    monkeypatch.setattr(model, "host_rough", lambda rows: rough(without_spans(rows)))
     host = model.Host(engine, model.R2_STEPS, model.ModelClock(monkeypatch))
     host.run(start_pressure=1)
     requests = [(r["req"], r["provider"], r["newest_stub"] is not None) for r in host.requests]

@@ -30,7 +30,7 @@ def test_ready_pieces_do_not_cost_a_foreground_call(tmp_path, monkeypatch, provi
     try:
         with monkeypatch.context() as writer:
             if old:
-                writer.setattr(leaf_prep, "with_span", lambda conn, ids, kind, text, config: text)
+                writer.setattr(leaf_prep, "with_span", lambda conn, ids, kind, text, config, source_tokens: text)
             _turn_end(engine, view)
         piece = leaf_prep.ready_chain(engine._store.db_path, "conv", 0)[0]
         assert (piece.summary == SUMMARY) == old

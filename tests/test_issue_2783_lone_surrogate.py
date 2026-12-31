@@ -13,6 +13,7 @@ import hermes_lcm.engine as lcm_engine
 from hermes_lcm.claude_code_capture import project_entry
 from hermes_lcm import claude_code_store, ingest_ledger, sender_capture
 from hermes_lcm.ingest_classifier import SqliteLedgerSnapshot
+from hermes_lcm.summary_stamps import without_span
 from tests.harness import engine_context, pin_char_counter, stored_rows
 from tests.test_anchor_unstored_before_cursor import _presence
 from tests.test_claude_code_store import _entry, _open, _rows, _transcript
@@ -208,7 +209,7 @@ def test_compaction_then_raw_replay(tmp_path, monkeypatch, caplog, cell):
 def test_summary_and_expand_hint_committed_in_host_form(tmp_path, monkeypatch):
     raw = f"Earlier fixture {SURROGATE}.\nExpand for details about: fixture {SURROGATE}"
     nodes = compact_view(tmp_path, monkeypatch, host_rewrite(messages("user_text")), raw)
-    assert nodes[0].summary == host_rewrite(raw)
+    assert without_span(nodes[0].summary) == host_rewrite(raw)
     assert nodes[0].expand_hint == f"fixture {REPLACEMENT}"
 
 

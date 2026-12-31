@@ -50,6 +50,21 @@ def test_local_days_follow_message_numbers(monkeypatch, first, last, suffix):
     conn = SimpleNamespace(execute=lambda *args: rows)
     config = SimpleNamespace(_summary_day_zone="Asia/Tokyo")
     text = "Covers: time unknown (#9 to #10).\nEarlier turns."
-    result = summary_stamps.with_span(conn, [r[0] for r in rows], "messages", text, config)
+    result = summary_stamps.with_span(conn, [r[0] for r in rows], "messages", text, config, 1000)
     assert result == text + "\n#1000000000-1000000001" + suffix
     assert summary_stamps.without_span(result) == text
+
+
+def test_range_must_fit_a_tenth_and_leave_the_summary_shorter(monkeypatch):
+    monkeypatch.setattr(summary_stamps, "message_stamps", lambda *a, **k: {})
+    monkeypatch.setattr(summary_stamps.tokens, "count_tokens", len)
+    config = SimpleNamespace(_summary_day_zone="UTC")
+
+    def stamp(text, source):
+        return summary_stamps.with_span(None, [1, 2], "messages", text, config, source)
+
+    # The newline and #1-2 cost five. Equality is allowed only at the overhead limit.
+    assert stamp("short", 49) == "short"
+    assert stamp("short", 50) == "short\n#1-2"
+    assert stamp("x" * 45, 50) == "x" * 45
+    assert stamp("x" * 44, 50) == "x" * 44 + "\n#1-2"
