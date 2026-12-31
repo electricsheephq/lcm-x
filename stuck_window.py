@@ -241,10 +241,16 @@ def _scan(engine, view, host, full_map, frontier, leading, tail, *, retry_bounda
                 loaded_nodes = {}
                 _, carrier_nodes = engine._verified_lcm_summary_prefix(head["content"], loaded_nodes=loaded_nodes)
                 carrier_has_note = any(is_cover_note(loaded_nodes[node_id].summary) for node_id in carrier_nodes)
-            elif head["content"].startswith(
-                ("[Recent Summary", "[Session Arc Summary", "[Durable Summary", "[Depth-")
-            ):
-                return {}, leading, "no_stored_original"
+            else:
+                # A pure DAG-verified summary head (no text behind it) is scaffold too; skip it so the
+                # refusal proof can start at the first real row. Unverified summary-shaped text stays content.
+                end, verified = engine._verified_lcm_summary_prefix(head["content"])
+                if end == len(head["content"]) and verified:
+                    carrier_nodes = verified
+                elif head["content"].startswith(
+                    ("[Recent Summary", "[Session Arc Summary", "[Durable Summary", "[Depth-")
+                ):
+                    return {}, leading, "no_stored_original"
     start = leading + bool(carrier_nodes)
     boundary = next((i for i in range(start, tail)
                      if (sid := full_map.get(id(view[i]))) and (
@@ -328,7 +334,7 @@ def _prove(engine, view, host, frontier, leading, start, boundary, boundary_id, 
     candidate_ids = sorted({sid for matches in by_stamp.values() for sid in matches} | carrier_source_ids)
     sources = {store_id for sid in sessions for store_id in engine._dag.covered_leaf_source_ids(sid, candidate_ids)}
     used = set()
-    if carrier_nodes:
+    if carrier_nodes and carrier is not None:
         remainder = _payload({**view[leading], "content": carrier})
         read_carrier = engine._store.get_batch_chunked if carrier_has_note else engine._store.get_batch
         carrier_matches = [sid for sid, row in read_carrier(sorted(carrier_source_ids)).items()

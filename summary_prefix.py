@@ -60,6 +60,21 @@ def _without_host_triggers(text: str) -> str:
     return _HOST_TRIGGER_RE.sub(broken, text)
 
 
+def _host_memory_cut(text: str) -> str:
+    """``text`` as Hermes hands a stored message back after a load: what its own ``sanitize_context`` leaves of the
+    memory tags and of all the words between a pair of them (``session_rules/turns.py``). A text without the tag is
+    returned unchanged, so no other summary gains a form."""
+    if not isinstance(text, str) or _HOST_MEMORY_TAG not in text.lower():
+        return text
+    try:
+        from session_rules.turns import sanitize_context
+
+        cut = sanitize_context(text)
+    except Exception:  # no Hermes, or one that cuts another way: nothing is known about the cut
+        return text
+    return cut if isinstance(cut, str) and cut != text else text
+
+
 def is_cover_note(summary) -> bool:
     return isinstance(summary, str) and summary.startswith(COVER_NOTE_PREFIX)
 
@@ -133,13 +148,17 @@ def _short_summary_part_text(node, *, include_legacy=True) -> str | None:
 
 
 def summary_part_renderings(node):
-    """The full and short forms, with and without a materialized coverage line, each as stored and as shown."""
+    """The full and short forms, with and without a materialized coverage line, each as stored, as shown, and as
+    Hermes leaves a stored part that holds its memory tag."""
     for include_legacy in (True, False) if getattr(node, "legacy_coverage_line", None) else (True,):
         for render in (_stored_summary_part_text, _short_summary_part_text):
             if stored := render(node, include_legacy=include_legacy):
                 yield stored  # first: without a trigger it is also the part that is shown, and the text is not searched
-                if (part := _without_host_triggers(stored)) != stored:
-                    yield part
+                shown = _without_host_triggers(stored)
+                if shown != stored:
+                    yield shown
+                if (cut := _host_memory_cut(stored)) not in (stored, shown):
+                    yield cut
 
 
 def verify_summary_prefix(content, get_node, owns_session, header_re=_LCM_SUMMARY_PART_HEADER_RE):
