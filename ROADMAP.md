@@ -6,7 +6,7 @@ This page says what comes next and when. The [vision](VISION.md) says what we ar
 - **No date beats a lost message.** A release that newly loses a stored message does not ship.
 - **When a date moves,** we say so on the issues it concerns.
 
-This version was written on 31 December 2026. It replaces the one of 19 December. All figures come from made-up chats.
+This version was written on 31 December 2026. It replaces the one of 19 December. All figures come from made-up chats, the replayed ones included.
 
 <a id="the-order-roadmap-v6"></a>
 
@@ -16,7 +16,7 @@ This version was written on 31 December 2026. It replaces the one of 19 December
 |---|---|---|
 | **v0.34.3** | LCM-X writes its summaries also with a Codex sign-in. A message sent with `hermes send` while the agent works is stored in most cases. Summaries with certain words are no longer emptied by Hermes. | [shipped 30 December](https://github.com/electricsheephq/lcm-x/releases/tag/v0.34.3), the current release |
 | **v0.35.0** | Long chats go on compacting in many more cases. Search finds more, and faster. Far fewer pictures are stored twice. In new stores a day is your own day. | **14 January 2027**; its third test version is [out](https://github.com/electricsheephq/lcm-x/releases/tag/v0.35.0-rc3) |
-| **v0.36.0** | Much less waiting. In chat apps, a question cut off by `/new`, Stop or a crash is found again. Summaries say from when things are. Yesterday across your chats. | **31 January 2027** |
+| **v0.36.0** | Much less waiting. In chat apps, a question cut off by `/new`, Stop or a crash is found again in nearly all cases. Summaries say from when things are. Yesterday across your chats. | **31 January 2027** |
 | **After v0.36.0** | The list further down. | no dates |
 
 A ready fix for a lost message or a stuck chat waits for none of these; it ships as a fix release.
@@ -46,7 +46,7 @@ Nearly all of it is on `main`.
 
 **Fewer messages missing**
 
-- A question whose turn was cut by `/new`, Stop or a crash is found again when the next chat begins ([#4082](https://github.com/electricsheephq/lcm-x/pull/4082)). This works in chat apps. In the terminal and in Hermes Desktop we can't do it with Hermes 1.0.8, because it doesn't tell us which conversation a session belongs to.
+- A question whose turn was cut by `/new`, Stop or a crash is found again when the next chat begins ([#4082](https://github.com/electricsheephq/lcm-x/pull/4082)). This works in chat apps. Four rare cases stay open ([#4092](https://github.com/electricsheephq/lcm-x/issues/4092)). In the terminal and in Hermes Desktop we can't do it, because Hermes doesn't tell us there which conversation a session belongs to (checked in the code of 1.0.8, 1.1.0 and 1.1.2).
 - After a compaction that ran out of time, messages without a summary stay in view while they fit ([#4096](https://github.com/electricsheephq/lcm-x/pull/4096)).
 
 **Days and dates**
