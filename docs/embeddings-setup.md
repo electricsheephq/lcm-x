@@ -447,8 +447,9 @@ for 3,600 seconds in the same process. A row definitively rejected with HTTP 400
 or the provider is remote Ollama, uncertain rows are resent only by `--retry-uncertain`,
 and only a manual chunk backfill clears the append marker.
 
-A failed batch of the local model is sent again text by text. If a text fails alone and the model still
-encodes a test word, `/lcm status` counts the text as `not indexable`, and automatic passes leave it out.
+A failed batch of the local model is sent again text by text. If a text fails alone in two passes in a row
+and the model still encodes a test word each time, `/lcm status` counts the text as `not indexable`, and
+automatic passes leave it out.
 It gets no vector, so only its words find it. A timeout never sets a text aside. Run
 `/lcm embed backfill --corpus chunks --apply --retry-uncertain` to send such texts again.
 

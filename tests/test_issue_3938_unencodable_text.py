@@ -113,11 +113,16 @@ def test_the_other_chunks_of_a_message_are_not_lost_with_the_bad_one(engine, mod
     [older, long, newer] = say(engine, "chat", "older plain remark", text, "plain remark")
     chunks = {c.chunk_id for c in command.chunk_message(long, "user", text, policy="conversational")}
     assert not isinstance(command._embedding_register_profiles(engine._config, engine._store.db_path, allow_download=False), str)
-    for retry in (False, False, False, True):  # newest first: the three messages, then the first long chunk alone
+
+    def one(retry):
         command._chunk_backfill_run(engine._config, engine._store.db_path, apply=True, limit=1,
                                     retry_uncertain=retry, policy="", incremental=True)
+
+    for retry in (False, False, False, True):  # newest first: the three messages, then the first long chunk alone
+        one(retry)
     with sqlite3.connect(engine._store.db_path) as conn:  # the others as a stop before their request leaves them
         conn.execute("DELETE FROM lcm_embedding_backfill_inflight WHERE embedded_id != ?", (f"{long}:0",))
+    one(True)
     assert kept_back(engine)[0][2].startswith("not_indexable") and indexed(engine) == {older, newer}
     index(engine)
     assert {row[0] for row in rows(engine, "SELECT chunk_id FROM lcm_chunk_meta WHERE store_id = ?", long)} == chunks - {f"{long}:0"}
@@ -131,6 +136,33 @@ def test_an_operator_retry_still_sends_a_text_that_was_not_indexable(engine, mod
     model.fails = staticmethod(lambda texts: False)
     handle_lcm_command("embed backfill --corpus chunks --apply --retry-uncertain", engine)
 
+    assert indexed(engine) == set(ids) and kept_back(engine) == []
+
+
+def test_a_limited_operator_retry_leaves_the_other_texts_marked(engine, model):
+    say(engine, "chat", f"{BAD} remark", f"{BAD} remark too", "plain remark")
+    index(engine)
+    marked = {row[0] for row in kept_back(engine) if row[2].startswith("not_indexable: ")}
+    assert len(marked) == 2
+
+    model.fails = staticmethod(lambda texts: False)
+    handle_lcm_command("embed backfill --corpus chunks --apply --retry-uncertain --limit 1", engine)
+
+    [(left, _state, error)] = kept_back(engine)
+    assert left in marked and error.startswith("not_indexable: ")
+
+
+def test_a_text_that_fails_once_alone_is_sent_again(engine, model):
+    """A lack of memory can end one call while the model works for the next one."""
+    ids = say(engine, "chat", f"{BAD} remark", "plain remark")
+    model.error = MemoryError("temporary allocation failure")
+    for _ in range(2):  # with its batch, then alone
+        maintenance.run_incremental_embedding_pass(engine._store.db_path, engine._config)
+    [(_chunk, state, error)] = kept_back(engine)
+    assert state == "uncertain" and error.startswith("failed_alone: ")
+
+    model.fails = staticmethod(lambda texts: False)
+    index(engine)
     assert indexed(engine) == set(ids) and kept_back(engine) == []
 
 

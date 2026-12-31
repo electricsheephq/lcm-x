@@ -2876,6 +2876,7 @@ def _embedding_authorized_uncertain_rows(
     identity_hash: str,
     limit: int,
     retry_before: float | None = None,
+    set_aside: bool = False,
 ) -> tuple[int, list[sqlite3.Row]]:
     """Select exact uncertain rows without consuming their durable markers."""
     _register_summary_has_text(conn)
@@ -2894,7 +2895,8 @@ def _embedding_authorized_uncertain_rows(
     """
     if retry_before is not None:
         where += f" AND COALESCE(f.updated_at, 0) <= {float(retry_before)}"
-    where += f" AND {_open_inflight(conn)}"
+    if not set_aside:
+        where += f" AND {_open_inflight(conn)}"
     total = int(
         conn.execute(
             "SELECT COUNT(*) "
@@ -3157,6 +3159,8 @@ def _acquire_embedding_backfill_lease(
 
 # A text the local model cannot encode keeps its in-flight row, with this mark in front of ``last_error``
 # (#3938). Discovery then never picks it again, it is no open work, and only an operator retry sends it.
+# One failure can be a passing one (e.g. no memory), so the text must fail alone in two passes in a row.
+_FAILED_ALONE_MARK = "failed_alone: "
 _NOT_INDEXABLE_MARK = "not_indexable: "
 _OPEN_INFLIGHT = f"substr(COALESCE(last_error, ''), 1, {len(_NOT_INDEXABLE_MARK)}) != '{_NOT_INDEXABLE_MARK}'"
 
@@ -3174,17 +3178,6 @@ def _not_indexable_count(conn, identity_hash) -> int:
     ).fetchone()[0])
 
 
-def _reopen_not_indexable(conn, identity_hash, lease) -> None:
-    conn.execute(
-        "UPDATE lcm_embedding_backfill_inflight SET last_error=substr(last_error, ?) "
-        f"WHERE identity_hash=? AND NOT ({_open_inflight(conn)}) AND EXISTS "
-        "(SELECT 1 FROM metadata WHERE key=? AND json_extract(value, '$.owner')=? "
-        "AND CAST(json_extract(value, '$.generation') AS INTEGER)=?)",
-        (len(_NOT_INDEXABLE_MARK) + 1, identity_hash, _EMBEDDING_BACKFILL_CLAIM_KEY, lease.lease_id, lease.generation),
-    )
-    conn.commit()
-
-
 def _local_model_encodes(provider) -> bool:
     """Whether the model works at all, so that a text which failed alone is itself at fault."""
     try:
@@ -3193,11 +3186,16 @@ def _local_model_encodes(provider) -> bool:
         return False
 
 
-def _failed_alone_reason(provider, exc: Exception, reason: str) -> str:
-    """Mark the reason of a text that was sent alone unless the failure may pass with time."""
+def _failed_alone_reason(conn, identity_hash, embedded_id, provider, exc: Exception, reason: str) -> str:
+    """Mark the reason of a text that was sent alone: first as failed alone, the next time as not indexable."""
     if isinstance(exc, (ProviderPreDispatchError, LocalEmbeddingTimeout)) or not _local_model_encodes(provider):
         return reason
-    return _NOT_INDEXABLE_MARK + reason
+    before = conn.execute(
+        "SELECT last_error FROM lcm_embedding_backfill_inflight WHERE identity_hash=? AND embedded_id=?",
+        (identity_hash, embedded_id),
+    ).fetchone()
+    again = before is not None and str(before[0] or "").startswith(_FAILED_ALONE_MARK)
+    return (_NOT_INDEXABLE_MARK if again else _FAILED_ALONE_MARK) + reason
 
 
 def _embedding_inflight_count_rows(conn, identity_hash, eligible=""):
@@ -3455,12 +3453,15 @@ def _mark_dispatched(
             prior_state = "uncertain" if embedded_id in authorized else "claimed"
             cur = conn.execute(
                 "UPDATE lcm_embedding_backfill_inflight "
-                "SET state='dispatched', request_id=?, updated_at=? "
+                "SET state='dispatched', request_id=?, updated_at=?, "
+                f"last_error=CASE WHEN {_OPEN_INFLIGHT} THEN last_error ELSE ? || substr(last_error, ?) END "
                 "WHERE embedded_id=? AND identity_hash=? AND lease_id=? "
                 "AND generation=? AND state=? AND request_id IS NULL",
                 (
                     request_id,
                     now,
+                    _FAILED_ALONE_MARK,  # an operator retry: no longer set aside once it is really sent
+                    len(_NOT_INDEXABLE_MARK) + 1,
                     embedded_id,
                     identity_hash,
                     lease.lease_id,
@@ -4248,11 +4249,12 @@ def _embedding_backfill_summary_run(
         # can never displace an older authorized row under --limit.
         deferred = cloud_bad_requests(db_path, identity) if cloud_catchup else frozenset()
         if retry_uncertain:
-            if stop_event is None:  # An operator retry also sends what automatic passes have set aside.
-                _reopen_not_indexable(conn, identity, lease)
+            # An operator retry also sends what automatic passes have set aside.
+            set_aside = stop_event is None and _not_indexable_count(conn, identity) > 0
             cutoff = time.time() - 600.0 if maintenance_slice else retry_before
             pending, rows = _embedding_authorized_uncertain_rows(
                 conn, identity, limit, **({"retry_before": cutoff} if cutoff is not None else {}),
+                **({"set_aside": True} if set_aside else {}),
             )
             rows = [row for row in rows if str(row["node_id"]) not in deferred]
             authorized_uncertain_ids = {
@@ -4553,7 +4555,8 @@ def _embedding_backfill_summary_run(
                         failed_indexes = indexes_by_request[latest_request_id] - accepted_indexes
                         failed.extend((batch[index][0], reason) for index in failed_indexes)
                         inflight_error = (
-                            _failed_alone_reason(provider, exc, reason) if one_by_one and failed_indexes else reason
+                            _failed_alone_reason(conn, identity, batch[0][0], provider, exc, reason)
+                            if one_by_one and failed_indexes else reason
                         )
                         if cloud_rejection and status_code == 400:
                             cloud_bad_requests(db_path, identity, (batch[index][0] for index in failed_indexes))
@@ -5639,7 +5642,7 @@ def _chunk_authorized_uncertain_rows(
     identity_hash: str,
     policy: str,
     limit: int,
-    retry_before: float | None = None, chunk_cache=None,
+    retry_before: float | None = None, chunk_cache=None, set_aside: bool = False,
 ) -> tuple[int, list[tuple[str, str, int]], dict[str, tuple[int, int, int, int]]]:
     """Keep retry markers unless their source message is gone or empty."""
     rows = conn.execute(
@@ -5648,7 +5651,7 @@ def _chunk_authorized_uncertain_rows(
         FROM lcm_embedding_backfill_inflight AS f
         WHERE f.identity_hash = ?
           AND f.state = 'uncertain'{" AND COALESCE(f.updated_at, 0) <= ?" if retry_before is not None else ""}
-          AND {_open_inflight(conn)}
+          AND {"1" if set_aside else _open_inflight(conn)}
           AND NOT EXISTS (
               SELECT 1 FROM lcm_chunk_meta AS m
               WHERE m.chunk_id = f.embedded_id
@@ -6158,12 +6161,13 @@ def _chunk_backfill_run(
             )
         deferred = cloud_bad_requests(db_path, identity) if hold_rejections else frozenset()
         if retry_uncertain:
-            if stop_event is None:  # An operator retry also sends what automatic passes have set aside.
-                _reopen_not_indexable(conn, identity, lease)
+            # An operator retry also sends what automatic passes have set aside.
+            set_aside = stop_event is None and _not_indexable_count(conn, identity) > 0
             cutoff = time.time() - 600.0 if maintenance_slice else retry_before
             pending, rows, chunk_meta = _chunk_authorized_uncertain_rows(
                 conn, identity, policy, limit, chunk_cache=chunk_cache,
                 **({"retry_before": cutoff} if cutoff is not None else {}),
+                **({"set_aside": True} if set_aside else {}),
             )
             rows = [row for row in rows if row[0] not in deferred]
             authorized_uncertain_ids = {row[0] for row in rows}
@@ -6585,7 +6589,8 @@ def _chunk_backfill_run(
                         failed_indexes = indexes_by_request[latest_request_id] - accepted_indexes
                         failed.extend((batch[index][0], reason) for index in failed_indexes)
                         inflight_error = (
-                            _failed_alone_reason(provider, exc, reason) if one_by_one and failed_indexes else reason
+                            _failed_alone_reason(conn, identity, batch[0][0], provider, exc, reason)
+                            if one_by_one and failed_indexes else reason
                         )
                         if (cloud_rejection and status_code == 400) or (spent_split and hold_rejections):
                             cloud_bad_requests(db_path, identity, (batch[index][0] for index in failed_indexes))
