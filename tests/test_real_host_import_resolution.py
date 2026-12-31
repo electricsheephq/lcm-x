@@ -11,6 +11,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.real_host import retired_rotation
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 # Not the plugin's importable code: test, bench and tooling trees, and the evidence scripts under docs.
 NON_PRODUCTION = frozenset({"tests", "bench", "benchmarking", "benchmarks", "adapters", "scripts", "fixtures",
@@ -177,6 +179,24 @@ def test_unresolved_applies_groups_and_optional_entries(fake_host):
     missing = [("tokens.py:9", "agent.old", "gone")]
     assert unresolved(fake_host, missing, (), {}) == ["tokens.py:9: host module agent.old does not define gone"]
     assert unresolved(fake_host, missing, (), {("agent.old", "gone"): "older hosts"}) == []
+
+
+def test_only_a_host_without_the_setting_has_retired_rotation(tmp_path):
+    """The rotation cases run unless the host's own default settings say that the mode is gone."""
+    settings = tmp_path / "hermes_cli/config_defaults.py"
+    settings.parent.mkdir()
+    for text, retired in (
+        (None, False),  # no such file: an unknown layout
+        ("DEFAULT_CONFIG: dict = {'compression': {'enabled': True, 'in_place': True}}\n", False),
+        ("DEFAULT_CONFIG: dict = {'compression': {'enabled': True}}\n", True),
+        ("DEFAULT_CONFIG: dict = {'agent': {}}\n", False),
+        ("DEFAULT_CONFIG = load()\n", False),
+    ):
+        if text is not None:
+            settings.write_text(text)
+        retired_rotation.cache_clear()
+        assert retired_rotation(str(tmp_path)) is retired, text
+    retired_rotation.cache_clear()
 
 
 def test_collect_reads_production_code_only(tmp_path):
