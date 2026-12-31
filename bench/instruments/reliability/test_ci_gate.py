@@ -65,7 +65,7 @@ def test_only_the_known_second_copy_after_a_crash_is_accepted(cell, accepted, op
     wrong = [{key: None} for key in known] + [{key: known[key] + 1} for key in known if key != "externalized"] + [
         {"externalized": {"deficit_rows": 1}},                                       # a payload is gone
         {"surplus_rows": 60, "visible_surplus_rows": 60}, {"silent_surplus_rows": 1, "visible_surplus_rows": 0},
-        {"twice": {}},                                                               # the copy is no question
+        {"twice": {}}, {"twice": {"reply T05": {"expected": 1, "stored": 2}}},       # the copy is no question
         {"twice": {"T05": {"expected": 1, "stored": 3}}}, {"twice": {"T05": {"expected": 1, "stored": 0}}},
         {"twice": {tag: {"expected": 1, "stored": 2} for tag in ("T05", "T06")}}]
     for case in wrong:

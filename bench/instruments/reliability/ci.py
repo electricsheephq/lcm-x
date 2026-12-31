@@ -49,8 +49,8 @@ CELL_GATE = {
     **{c: ("in-process", ("B1", "B2")) for c in ("overflow-recovery-restart/in-place",
        "overflow-recovery-restart/rotation", "upgrade-crash-after-rotation/rotation")},
     # Known, whatever issue is open (#871 has both causes): after a crash around a rotation one question is stored a second
-    # time. B2ONE accepts exactly that copy. In the first cell the summaries stayed with the ended session. In the second
-    # Hermes joins the unanswered question to the summary when it loads the chat, and an emergency fit (B8) takes stored
+    # time. B2ONE accepts one such copy and nothing else. In the first cell the summaries stayed with the ended session. In
+    # the second an answered question is stored again after the second restart, and an emergency fit (B8) takes stored
     # messages out of view that no summary covers.
     "crash-between-end-and-start/rotation": ("in-process", ("B2ONE", "B3", "B4", "B5", "B6", "B7", "B8", "B9")),
     "gateway-second-restart/rotation": ("in-process", ("B2ONE", "B3", "B4", "B5", "B6", "B7", "B9")),
@@ -155,9 +155,10 @@ def gate(results: list[dict], open_issues: set[int], per_file: dict[str, list[di
                     n = {k: b2.get(k) for k in ONE_VISIBLE_COPY}
                     ext = b2.get("externalized")
                     n["externalized"] = ext.get("deficit_rows") if isinstance(ext, dict) else None
-                    # B1 counts the person's questions: one of them is there twice, so the one surplus row is that question.
-                    twice = [(q.get("expected"), q.get("stored")) for q in ((r.get("failed_bars") or {}).get("B1") or {}).values()]
-                    if n != ONE_VISIBLE_COPY or twice != [(1, 2)]:
+                    # B1 names what is stored too often: one question ("T05"), not a reply ("reply T05").
+                    twice = [(tag.startswith("reply "), q.get("expected"), q.get("stored"))
+                             for tag, q in ((r.get("failed_bars") or {}).get("B1") or {}).items()]
+                    if n != ONE_VISIBLE_COPY or twice != [(False, 1, 2)]:
                         failed.add("B2ONE")
                 if "B2S" in bars:
                     b2 = (r.get("numbers") or {}).get("B2") or {}
