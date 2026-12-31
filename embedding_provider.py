@@ -275,6 +275,10 @@ class ProviderRateLimited(EmbeddingProviderError):
     """The local embedding call-rate guard is temporarily open."""
 
 
+class LocalEmbeddingTimeout(EmbeddingProviderError):
+    """A local encoder ran out of time or found no free worker; the same text can pass later."""
+
+
 class ProviderPreDispatchError(EmbeddingProviderError):
     """Definitive outcome: durable marking ran, but provider I/O never started."""
 
@@ -366,11 +370,11 @@ def _run_blocking_with_deadline(
     """Bound a local blocking encoder without waiting for an overrun worker."""
     budget = max(0.0, float(timeout))
     if budget <= 0:
-        raise EmbeddingProviderError(f"{provider} operation deadline exceeded")
+        raise LocalEmbeddingTimeout(f"{provider} operation deadline exceeded")
     deadline = time.monotonic() + budget
     worker_slots = _LOCAL_EMBED_WORKER_SLOTS
     if not worker_slots.acquire(timeout=budget):
-        raise EmbeddingProviderError(f"{provider} worker capacity exhausted")
+        raise LocalEmbeddingTimeout(f"{provider} worker capacity exhausted")
     result: queue.Queue[tuple[bool, Any]] = queue.Queue(maxsize=1)
 
     def run() -> None:
@@ -394,7 +398,7 @@ def _run_blocking_with_deadline(
         raise
     worker.join(max(0.0, deadline - time.monotonic()))
     if worker.is_alive():
-        raise EmbeddingProviderError(f"{provider} operation deadline exceeded")
+        raise LocalEmbeddingTimeout(f"{provider} operation deadline exceeded")
     ok, value = result.get_nowait()
     if not ok:
         raise value
