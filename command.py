@@ -6720,22 +6720,19 @@ def _embedding_backfill_status(
 
 
 def _cold_database_path(home: Path) -> Path:
-    # LCMConfig reads this field only from the profile environment. Never
-    # substitute process env or rebase a path from the launching engine.
+    from types import MappingProxyType
+
+    env = config_choices.lcm_env()
     key = "LCM_DATABASE_PATH"
-    try:
-        from agent import secret_scope
-    except ImportError:
-        from .mcp_reader import read_profile_env
+    if isinstance(env, MappingProxyType):
+        if env.get("HERMES_HOME") != str(home):
+            from agent import secret_scope
 
-        env = read_profile_env(home, only_keys=frozenset({key}), strict=True)
-    else:
-        from types import MappingProxyType
-
-        env = config_choices.lcm_env()
-        if not isinstance(env, MappingProxyType) or env.get("HERMES_HOME") != str(home):
             env = secret_scope.build_profile_secret_scope(home)
-    raw = env.get(key) or ""
+    elif env.get(key):
+        # Without routing, even the second engine inherits the launcher's override.
+        raise ValueError("unscoped database override")
+    raw = env.get(key)
     if not raw:
         return home / "lcm.db"
     if not Path(raw).is_absolute() or "${" in raw:
@@ -6745,9 +6742,9 @@ def _cold_database_path(home: Path) -> Path:
 
 def _cold_profile_read(invocation, engine, cold_scope):
     """Read only the facts available before the session's engine exists (#2125)."""
-    import subprocess
-    from .command_cold import read_counts
-    from .readonly_store import SchemaRefusedError, StoreOfflineError
+    from types import SimpleNamespace
+    from .diagnostics import damaged_store_answer
+    from .readonly_store import SchemaRefusedError, StoreOfflineError, read_profile_counts
     from .store_owner import opener_profile
 
     refused = Decision.PROFILE_MISMATCH.value
@@ -6776,8 +6773,10 @@ def _cold_profile_read(invocation, engine, cold_scope):
 
     doctor = bool(invocation.command and invocation.command[0].lower() == "doctor")
     try:
-        counts = read_counts(path, home, profile, None if doctor else invocation.context_session_id)
-    except (OSError, sqlite3.Error, StoreOfflineError, SchemaRefusedError, subprocess.SubprocessError, ValueError):
+        counts = read_profile_counts(path, home, profile, None if doctor else invocation.context_session_id)
+    except sqlite3.DatabaseError as exc:
+        return damaged_store_answer(SimpleNamespace(_db_path=path), exc) or OPEN_PROFILE
+    except (OSError, StoreOfflineError, SchemaRefusedError, ValueError):
         return OPEN_PROFILE
     if counts is None:
         return refused

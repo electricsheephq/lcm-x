@@ -88,7 +88,7 @@ def answer(raw_args: str | None, platform: str, run: Callable[[], str]) -> str:
     if text == Decision.OWNERSHIP_UNPROVEN.value or (text == Decision.PROFILE_MISMATCH.value and not local):
         return _NOT_LOADED
     if text in (NO_PROFILE_DATABASE, OPEN_PROFILE):
-        return text
+        return text if local else _NOT_LOADED
     if not local:
         return _shared(path, text)
     return f"{text}\n\n{_LOCKED_ADVICE}" if _NAMES_A_LOCKED_ONE.search(text) else text
@@ -119,7 +119,8 @@ def _shared(path: str, text: str) -> str:
     if "status: action-recommended" in kept:
         kept.append(_WHAT_TO_DO)
     if path == "doctor" and any(line.startswith("status: partial (schema checked,") for line in kept):
-        return "\n".join([lines[0], *kept, "Start this chat in Hermes for the remaining checks."])
+        totals = [line for line in kept if line.startswith("messages_total: ")]
+        return "\n".join([lines[0], *totals, "Send the agent one message, then try again for the remaining checks."])
     return "\n".join([lines[0], *kept, *([_LEFT_OUT] if path == "doctor" else []), _SHORT])
 
 

@@ -116,8 +116,7 @@ class ForeignStoreError(ValueError):
 
 # -- Profile configuration ------------------------------------------------------
 
-def read_profile_env(hermes_home: str | Path, *, only_keys: frozenset[str] | None = None,
-                     strict: bool = False) -> dict[str, str]:
+def read_profile_env(hermes_home: str | Path, *, only_keys: frozenset[str] | None = None) -> dict[str, str]:
     """Parse ONLY ``LCM_*`` (plus FASTEMBED_CACHE_PATH) assignments from ``<home>/.env``.
 
     The file also holds provider keys; every other line is skipped unparsed, so no other
@@ -130,11 +129,7 @@ def read_profile_env(hermes_home: str | Path, *, only_keys: frozenset[str] | Non
     """
     try:
         raw = (Path(hermes_home) / ".env").read_bytes()
-    except FileNotFoundError:
-        return {}
     except OSError:
-        if strict:
-            raise
         return {}
     try:
         text = raw.decode("utf-8-sig")
@@ -162,8 +157,6 @@ def read_profile_env(hermes_home: str | Path, *, only_keys: frozenset[str] | Non
         pattern, escapes = quoting
         quoted = pattern.match(rest)
         if quoted is None or not _DOTENV_LINE_END.fullmatch(rest, quoted.end()):
-            if strict:
-                raise ValueError("ambiguous profile setting")
             continue  # the loader rejects the line and sets nothing
         found[key] = escapes.sub(lambda escape: codecs.decode(escape.group(0), "unicode-escape"), quoted.group(1))
     return found

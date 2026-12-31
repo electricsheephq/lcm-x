@@ -283,12 +283,8 @@ def _make_command_handler(
         def _dispatch(target_engine, is_resolved: bool):
             engine_profile = _command_engine_profile(target_engine)
             extra = {}
-            if callable(scope_home) and not is_resolved and session_profile and session_profile != engine_profile:
-                from .command_auth import Decision
-
-                if not engine_profile:
-                    return Decision.PROFILE_MISMATCH.value
-
+            if (callable(scope_home) and not is_resolved and session_profile and engine_profile
+                    and session_profile != engine_profile):
                 def cold_scope():
                     # A retained handler stays tied to its unloaded home. Only a
                     # live multiplex registration can look up a different profile.
