@@ -48,11 +48,12 @@ Nearly all of it is on `main`.
 
 - A question whose turn was cut by `/new`, Stop or a crash is found again when the next chat begins ([#4082](https://github.com/electricsheephq/lcm-x/pull/4082)). This works in chat apps. Four rare cases stay open ([#4092](https://github.com/electricsheephq/lcm-x/issues/4092)). In the terminal and in Hermes Desktop we can't do it, because Hermes doesn't tell us there which conversation a session belongs to (checked in the code of 1.0.8, 1.1.0 and 1.1.2).
 - After a compaction that ran out of time, messages without a summary stay in view while they fit ([#4096](https://github.com/electricsheephq/lcm-x/pull/4096)).
+- If it is ready in time: a tool call after `/undo` is stored even if its number was used before ([#3965](https://github.com/electricsheephq/lcm-x/issues/3965), in review as [#4090](https://github.com/electricsheephq/lcm-x/pull/4090)).
 
 **Days and dates**
 
 - "What did we do yesterday?" also brings your other chats at the same computer, and in a messenger the earlier sessions of the same chat ([#3983](https://github.com/electricsheephq/lcm-x/pull/3983), [#3990](https://github.com/electricsheephq/lcm-x/pull/3990)).
-- New summaries say the day of what they tell, unless they are only a copy of the words because no model could be reached ([#4094](https://github.com/electricsheephq/lcm-x/pull/4094)). A short line with the message numbers it covers is being reviewed ([#4105](https://github.com/electricsheephq/lcm-x/pull/4105)).
+- New summaries say the day of what they tell, unless they are only a copy of the words, for example of a very short piece ([#4094](https://github.com/electricsheephq/lcm-x/pull/4094)). A short line with the message numbers it covers is being reviewed ([#4105](https://github.com/electricsheephq/lcm-x/pull/4105)).
 
 **What goes out.** What we release is on for everybody, or it isn't in the product ([vision](VISION.md#principles)). So 26 features that were switched off leave with v0.36.0; the [memory page](docs/memory-roadmap.md) names them. A few switches stay, because they are your choice: a paid search service and filters for private text. A removed setting in your configuration is ignored, and no stored data is deleted for it.
 
@@ -79,7 +80,7 @@ Older reports whose update we promised: [#1674](https://github.com/electricsheep
 In this order, without dates. Each gets its date when the release before it ships. How the memory features are made to work together, and the number that decides each, is on the [memory page](docs/memory-roadmap.md).
 
 1. **The search brings the right message.** The goal is that the agent has what it needs, without you telling it to look. The first way we tried, evidence put in front of the agent before it answers, didn't work: for 80 messages that needed an older fact, the right one stood in the usual evidence 0 times. It is out ([#4089](https://github.com/electricsheephq/lcm-x/pull/4089)). Today's agent mostly looks by itself; where the answer was still wrong, the search hadn't brought the message. So the search comes first ([#1188](https://github.com/electricsheephq/lcm-x/issues/1188), [#950](https://github.com/electricsheephq/lcm-x/issues/950), [#1607](https://github.com/electricsheephq/lcm-x/issues/1607)).
-2. **Fewer copies, fewer gaps.** A tool call after `/undo` ([#3965](https://github.com/electricsheephq/lcm-x/issues/3965)), a tool result without a name ([#2886](https://github.com/electricsheephq/lcm-x/issues/2886)), a question that the provider refuses ([#3823](https://github.com/electricsheephq/lcm-x/issues/3823)).
+2. **Fewer copies, fewer gaps.** A tool result without a name ([#2886](https://github.com/electricsheephq/lcm-x/issues/2886)), a question that the provider refuses ([#3823](https://github.com/electricsheephq/lcm-x/issues/3823)).
 3. **Plans.** "What do I have on Thursday?" asks for what was agreed, not for what was said that day. Once the plan is out of view, the agent finds it too rarely.
 4. **History by day, week, month and year, finished.** You choose the model that writes these texts and the size of each level, a very long day is written in parts, and a year level follows.
 5. **Install and forget.** Every feature reports its state and repairs itself. A page shows you what your agent remembers ([#3662](https://github.com/electricsheephq/lcm-x/issues/3662)). Stored tool outputs are searchable like any other text ([#3271](https://github.com/electricsheephq/lcm-x/issues/3271)).
@@ -110,7 +111,7 @@ In this order, without dates. Each gets its date when the release before it ship
 |---|---|
 | Nothing is lost | 0 messages missing in every test and on the live agent; copies are counted too |
 | A long chat goes on | a chat of 30 and more compactions always gets back under its window |
-| The features work together | one test of all of them on a default install, on a real Hermes: does the agent find and use what it stored? |
+| The features work together | one test of all of them on a default install, on a real Hermes: do the agent's tools bring what was stored, with the right day? |
 | A new default is better | a paired test before it turns on: the same questions with the setting on and off |
 | No waiting | the time a turn waits for a compaction; the goal is 5 seconds or less for nine out of ten |
 | The right evidence | the public memory benchmarks in the [README](README.md), read by current models; a release that changes what they measure may not score significantly worse than the one before (a paired test against the previous release, row D4 of the [release spec](bench/specs/RELEASE-READINESS-V1.md)) |
