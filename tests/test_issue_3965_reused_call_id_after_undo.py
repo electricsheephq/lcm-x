@@ -298,8 +298,10 @@ def test_reused_call_id_after_undone_call_without_result_is_stored(tmp_path, mon
         engine.shutdown()
 
 
-def test_reused_call_id_late_result_for_stored_newer_call_is_stored(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mode", ["shadow", "on"])
+def test_reused_call_id_late_result_for_stored_newer_call_is_stored(tmp_path, monkeypatch, mode):
     engine = _make_engine(tmp_path, monkeypatch)
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
     turn = _turn_factory()
     try:
         kept = [*turn("one", "call_0", "Oslo", "rain"), *turn("two", "call_0_d2", "Rome", "sun")]
@@ -317,6 +319,35 @@ def test_reused_call_id_late_result_for_stored_newer_call_is_stored(tmp_path, mo
         after = len(_stored(engine))
         engine.ingest([*kept, fourth[0], fourth[1], fourth[2], go_on])
         assert _stored(engine)[after:] == []
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("mode", ["shadow", "on"])
+def test_reused_call_id_late_result_rejects_same_uid_changed_call_args(tmp_path, monkeypatch, mode):
+    engine = _make_engine(tmp_path, monkeypatch)
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+    turn = _turn_factory()
+    try:
+        kept = [*turn("one", "call_0", "Oslo", "rain"), *turn("two", "call_0_d2", "Rome", "sun")]
+        engine.ingest(kept)
+        engine.ingest([*kept, *turn("three", "call_0_d3", "Lima", "fog")])
+        fourth = turn("four", "call_0_d3", "Cairo", "wind")
+        tokyo_call = {
+            **fourth[1],
+            "tool_calls": [{
+                **fourth[1]["tool_calls"][0],
+                "function": {
+                    **fourth[1]["tool_calls"][0]["function"],
+                    "arguments": json.dumps({"city": "Tokyo"}),
+                },
+            }],
+        }
+        go_on = {"role": "user", "content": "go on", "message_uid": "m_go_on", "timestamp": 1_790_000_090.0}
+        engine.ingest([*kept, fourth[0], fourth[1], go_on])
+        before = len(_stored(engine))
+        engine.ingest([*kept, fourth[0], tokyo_call, fourth[2], go_on])
+        assert not any(x.startswith("tool ") for x in _stored(engine)[before:])
     finally:
         engine.shutdown()
 

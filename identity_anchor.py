@@ -1220,20 +1220,24 @@ class IdentityAnchorMixin:
             # Raw forms first; arguments are parsed only for an id whose raw forms differ, within a byte budget (the
             # wait bar). Past it the id stays reused, which is main's result.
             reused, parse_budget, parsed, parsed_token = set(), _PRESENCE_PARSE_BYTES, {}, {}
+
+            def parsed_shapes(group):
+                nonlocal parse_budget
+                pending = [m for m in group if id(m) not in parsed]
+                if pending:
+                    need = sum(len(repr(m.get("tool_calls"))) for m in pending) if parse_budget > 0 else 1
+                    if need > parse_budget:
+                        parse_budget = 0  # spent: every later differing id stays reused
+                        return False
+                    parse_budget -= need
+                    for m in pending:
+                        parsed[id(m)] = parsed_token.setdefault(shape(m, parse=True), len(parsed_token))
+                return True
+
             for call_id, forms in call_sig.items():
                 if len(forms) > 1:
                     group = rows_by_id[call_id]
-                    pending = [m for m in group if id(m) not in parsed]
-                    if pending:
-                        need = sum(len(repr(m.get("tool_calls"))) for m in pending) if parse_budget > 0 else 1
-                        if need > parse_budget:
-                            parse_budget = 0  # spent: every later differing id stays reused
-                            reused.add(call_id)
-                            continue
-                        parse_budget -= need
-                        for m in pending:
-                            parsed[id(m)] = parsed_token.setdefault(shape(m, parse=True), len(parsed_token))
-                    if len({parsed[id(m)] for m in group}) > 1:
+                    if not parsed_shapes(group) or len({parsed[id(m)] for m in group}) > 1:
                         reused.add(call_id)
         except Exception as exc:
             logger.warning("LCM identity-anchor presence unavailable (%s); keeping positional replays", type(exc).__name__)
@@ -1373,14 +1377,16 @@ class IdentityAnchorMixin:
                                 if wanted[0] == "tool":
                                     call_id = wanted[1]
                                     latest_result_sid = max(stored_by_role["tool"].get(call_id, ()), default=-1)
-                                    caller_uids_here = {
-                                        u for k in callers.get(call_id, ())
-                                        if (u := plain_uid(messages[k])) is not None
-                                    }
                                     if any(
                                         sid > latest_result_sid
                                         and sid not in tainted_sids
-                                        and bool(caller_uids_here & canonical_uids.get(sid, set()))
+                                        and any(
+                                            (u := plain_uid(messages[k])) is not None
+                                            and u in canonical_uids.get(sid, set())
+                                            and parsed_shapes((identity_messages[k], rows[sid]))
+                                            and parsed[id(identity_messages[k])] == parsed[id(rows[sid])]
+                                            for k in callers.get(call_id, ())
+                                        )
                                         for sid in stored_by_role["call"].get(call_id, ())
                                     ):
                                         bound_newer_calls.add(call_id)
