@@ -64,7 +64,7 @@ PAD = " alpha beta gamma delta epsilon" * 40
 OBSERVED_ATTRIBUTES = frozenset({
     '_LCM_SUMMARY_PART_HEADER_RE', '_compiled_ignore_message_patterns', '_compress_run',
     '_config', '_conversation_id', '_current_compress_placeholder_identity_counts',
-    '_dag', '_hermes_home', '_kept_reply_mark', '_last_compacted_store_id', '_last_gate_tokens',
+    '_dag', '_foreground_budget', '_hermes_home', '_kept_reply_mark', '_last_compacted_store_id', '_last_gate_tokens',
     '_pending_context_anchor_messages', '_pending_emission_candidates', '_prepared_retained_user_anchor',
     '_pressure_yield_tail_token_limit',
     '_retained_escape_enabled', '_retained_escape_memos',
@@ -404,6 +404,11 @@ def snapshot(engine: Any, canonical: Canonical, result: Any = None) -> dict[str,
         if name == '_thread_context':
             continue  # As in the compaction trace, inventory the thread-local container only.
         value = observed_attribute(engine, name)
+        if name == '_foreground_budget':
+            # Tail selection reads only the extra row count for a finished exchange.
+            value = getattr(engine._foreground_budget, 'exchange_rows', 0)
+            if not value:
+                continue
         # Record escape state when it can affect selection. SQL tracing still
         # observes an attempt to load an empty memo.
         if name == '_retained_escape_enabled' and value is True:

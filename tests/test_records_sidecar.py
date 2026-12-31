@@ -600,6 +600,16 @@ def test_purge_during_large_canonical_backup_releases_records_and_keeps_cut(
                 ('x' * (512 * 1024), float(i + 10)))
     original = sm.records_read_cut
     outcome = {}
+    clean_words, cleaning = sm._finish_deleted_words, []
+
+    def timed_cleaning(path):
+        start = monotonic()
+        try:
+            clean_words(path)
+        finally:
+            cleaning.append(monotonic() - start)
+
+    monkeypatch.setattr(sm, '_finish_deleted_words', timed_cleaning)
 
     def purge():
         start = monotonic()
@@ -641,8 +651,10 @@ def test_purge_during_large_canonical_backup_releases_records_and_keeps_cut(
         assert dest.execute("SELECT count(*) FROM messages WHERE session_id='S'").fetchone()[0] == 1
     assert outcome and store.get_session_messages('S') == []
     assert counts(writer) == (0, 0)
+    assert cleaning, 'the deleted words are cleaned while the backup runs'
     if latency_check:
-        assert outcome['elapsed'] < sm.RECORDS_PURGE_BUSY_MS / 1000
+        # Cleaning the deleted words out of the indexes is work after the commit, not a wait for the backup.
+        assert outcome['elapsed'] - sum(cleaning) < sm.RECORDS_PURGE_BUSY_MS / 1000
     monkeypatch.setattr(sm, 'records_read_cut', original)
     assert read(target)[0][0]['payload'] == 'record', 'the copy retains the records from its cut'
 

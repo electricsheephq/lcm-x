@@ -3741,8 +3741,7 @@ class LCMEngine(
             and self._sweep_budget_hold_active())
 
     def _sweep_budget_hold_applies(self, tokens: Optional[int], *, managed_scope: bool = False) -> bool:
-        """#608: the hold never applies at or over the survival ceiling, whose fit only compress() runs.
-        #651: the no-progress hold applies the same way."""
+        """#608/#651: allow a fit at the ceiling unless this sweep hold already tried it unchanged."""
         # A true flag belongs only to this synchronous invocation's completed bypass check.
         if not managed_scope and self._bypasses_lcm_context_management():
             return False
@@ -3754,6 +3753,9 @@ class LCMEngine(
         if ceiling is None or tokens is None:
             return True
         if tokens >= ceiling:
+            if (tokens < self.context_length and self._sweep_budget_hold_active() and
+                    self.__dict__.get("_held_noop") == (self._sweep_budget_hold_until, self.context_length, tokens)):
+                return True
             logger.debug("LCM sweep budget hold not applied: %d tokens >= survival ceiling %d", tokens, ceiling)
             return False
         return True
@@ -4987,15 +4989,18 @@ class LCMEngine(
         # clamps that further, so the two mechanisms compose rather than one
         # discarding the other.
         max_tokens = self._effective_fresh_tail_max_tokens()
+        count = self._config.fresh_tail_count
         if self._pressure_yield_tail_token_limit > 0:
             max_tokens = (
                 min(max_tokens, self._pressure_yield_tail_token_limit)
                 if max_tokens > 0
                 else self._pressure_yield_tail_token_limit
             )
+            # A finished exchange can fit the token cap but span more than 24 rows.
+            count = max(count, getattr(self._foreground_budget, "exchange_rows", 0))
         return resolve_fresh_tail_boundary(
             messages,
-            fresh_tail_count=self._config.fresh_tail_count,
+            fresh_tail_count=count,
             fresh_tail_max_tokens=max_tokens,
         )
 
@@ -11127,7 +11132,9 @@ class LCMEngine(
                         if idx < accepted_compaction_prefix and digest == _emitted_user_replay_digest(messages[idx])
                     }
                 self._compress_commit_proof = None
-            elif (proof.get("end_consumed") or proof.get("native")) and host_input is not None and n >= len(host_input) and [
+            elif (proof.get("end_consumed") or proof.get("native") or (
+                    proof.get("held_input") == self._last_active_replay_source_identities and host_input
+            )) and host_input is not None and n >= len(host_input) and [
                 self._proof_replay_identity(m, strip_carrier=False, allow_pruned_tool_alias=idx not in recent_tools)
                 for idx, m in enumerate(messages[: len(host_input)])
             ] == host_input:
