@@ -3,10 +3,12 @@
 A session end on the current binding that hits SQLITE_BUSY freezes the rows it selected as new into a warm pending
 tail, after the session's last stored row. When a later ordinary write stores the final reply (FINAL) first, and the
 tail's first row is one that write treated differently (a first user row the host re-presents with a changed
-timestamp, or a tool call whose arguments carry an inline encoded block after a profile rebind), the retry's
-positional proof (`_match_pending_tail`) fails at row 0 and appends the whole tail: FINAL is stored twice, with no
-relation linking the copies. The retry runs at a later session end, at shutdown plus a new engine on the same store,
-or at a sibling engine's start. These strict xfails pin that duplicate; a fix flips them.
+timestamp), the retry's positional proof (`_match_pending_tail`) fails at row 0 and appends the whole tail: FINAL is
+stored twice, with no relation linking the copies. The retry runs at a later session end, at shutdown plus a new
+engine on the same store, or at a sibling engine's start. These strict xfails pin that duplicate; a fix flips them.
+
+A tool call whose arguments carry an inline encoded block, after a profile rebind, took the same path until its stored
+arguments were restored as JSON (#2890). That case passes.
 
 Controls, which pass today: the same events without the re-stamp, with plain tool arguments, and the Hermes /retry
 shape (#1179's host input), which this defect does not reach. Only real entry points are used (ingest,
@@ -167,8 +169,7 @@ def test_stamp_only_final_stored_once(tmp_path, monkeypatch, uid_mode, uids, noo
 
 
 @pytest.mark.parametrize("uid_mode", UID_MODES)
-@pytest.mark.parametrize("tool", [pytest.param("data-uri-key", id="inline", marks=_PIN),
-                                  pytest.param("plain", id="control")])
+@pytest.mark.parametrize("tool", [pytest.param("data-uri-key", id="inline"), pytest.param("plain", id="control")])
 def test_inline_args_final_stored_once(tmp_path, monkeypatch, uid_mode, tool):
     """Ingest with a tool call; profile rebind and back; a busy warm end adds FINAL; next turn; drain through a
     sibling engine's start on the same store and a later end. Correct engine: FINAL is stored once. The control
