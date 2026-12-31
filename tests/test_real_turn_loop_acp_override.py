@@ -25,6 +25,8 @@ import textwrap
 
 import pytest
 
+from tests.real_host import needs_rotation
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 _PROBE = textwrap.dedent(
@@ -288,7 +290,7 @@ def _assert_each_turn_stored_once(result, continue_turns=(), *, unseen_rewrites=
 
 @pytest.mark.parametrize(
     "in_place",
-    [True, False],
+    [True, pytest.param(False, marks=needs_rotation)],
     ids=["in-place", "rotation"],
 )
 def test_acp_persist_override_after_same_turn_compaction_stores_no_duplicates(tmp_path, in_place):
@@ -332,6 +334,7 @@ def test_acp_persist_override_long_session_default_tuning_keeps_every_turn(
         assert result["session_count"] <= result["commit_logged"] + 1, result
 
 
+@needs_rotation
 def test_rotation_child_publication_error_keeps_the_host_rotation_heal(tmp_path):
     result = _run_turn_loop(
         tmp_path,

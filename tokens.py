@@ -5,6 +5,7 @@ Uses tiktoken when available, falls back to char-based estimate.
 
 import logging
 import re
+import sys
 import threading
 from functools import lru_cache
 from typing import Any, Dict, List
@@ -202,12 +203,38 @@ def count_tokens(text) -> int:
     return _count_tokens_core(text)
 
 
+_missing_price_homes: set[str] = set()
+
+
+def _host_image_price():
+    """The host's price function: its home from Hermes 1.1.2 on, else the older one. An import that finds no module
+    searches the whole path, and this runs for every message with a picture, so a missing home is looked for once."""
+    home = "agent.compaction.context_accounting"
+    if home not in _missing_price_homes or sys.modules.get(home):
+        try:
+            from agent.compaction.context_accounting import current_image_token_cost
+
+            return current_image_token_cost
+        except ModuleNotFoundError:
+            _missing_price_homes.add(home)
+        except ImportError:  # the module is there without the function
+            pass
+    home = "agent.image_token_cost"
+    if home not in _missing_price_homes or sys.modules.get(home):
+        try:
+            from agent.image_token_cost import current_image_token_cost
+
+            return current_image_token_cost
+        except ModuleNotFoundError:
+            _missing_price_homes.add(home)
+    return None
+
+
 def image_token_cost() -> int:
     """Per-image token price: the host's current value, else its default."""
     try:
-        from agent.image_token_cost import current_image_token_cost
-
-        cost = current_image_token_cost()
+        price = _host_image_price()
+        cost = price() if price else None
     except Exception:
         return _DEFAULT_IMAGE_TOKEN_COST
     if isinstance(cost, int) and not isinstance(cost, bool) and cost > 0:
