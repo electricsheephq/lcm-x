@@ -281,13 +281,25 @@ def _make_command_handler(
         )
 
         def _dispatch(target_engine, is_resolved: bool):
+            engine_profile = _command_engine_profile(target_engine)
+            extra = {}
+            if (callable(scope_home) and not is_resolved and session_profile and engine_profile
+                    and session_profile != engine_profile):
+                def cold_scope():
+                    # A retained handler stays tied to its unloaded home. Only a
+                    # live multiplex registration can look up a different profile.
+                    ok, scoped = scope_home()
+                    return ok and not scoped and not engine._is_unloaded_or_closing()
+
+                extra["cold_scope"] = cold_scope
             return handle_lcm_command(
                 raw_args, target_engine,
                 session_engine_resolved=is_resolved, session_context_present=context_present,
                 session_profile=session_profile,
-                engine_profile=_command_engine_profile(target_engine),
+                engine_profile=engine_profile,
                 context_session_id=session_id,
                 context_conversation_id=conversation_id,
+                **extra,
             )
 
         try:

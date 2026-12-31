@@ -23,6 +23,7 @@ import sqlite3
 import threading
 import time
 from collections import Counter, OrderedDict
+from contextlib import closing
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -168,6 +169,56 @@ def open_readonly_connection(
         raise
     conn.row_factory = row_factory
     return conn
+
+
+def _stopped_file(path: Path):
+    info = path.stat()
+    if any(Path(f"{path}{suffix}").exists() for suffix in ("-wal", "-shm", "-journal")):
+        return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def read_profile_counts(path: Path, home: Path, profile: str, session_id: str | None):
+    """Only the before-first-turn commands can also answer from a cleanly stopped WAL store (#2125)."""
+    from .store_owner import read_stamp
+
+    def snapshot(conn):
+        # Ownership and counts must describe the same transaction. Never bind or shut down a sibling engine.
+        with closing(conn):
+            conn.execute("BEGIN")
+            stamp = read_stamp(conn)
+            if stamp is None:
+                profiles = home / "profiles"
+                if not path.is_relative_to(home) or (profiles.exists() and any(
+                        parent.samefile(profiles) for parent in path.parents)):
+                    return None
+            elif stamp != profile:
+                return None
+            version = check_schema(conn)
+            if session_id == "":
+                return version, "unavailable without a session ID", "unavailable without a session ID"
+            # Doctor counts the whole store. Status counts only this chat.
+            where, args = ("", ()) if session_id is None else (" WHERE session_id = ?", (session_id,))
+            messages = conn.execute("SELECT COUNT(*) FROM messages" + where, args).fetchone()[0]
+            nodes = conn.execute("SELECT COUNT(*) FROM summary_nodes" + where, args).fetchone()[0]
+            return version, messages, nodes
+
+    try:
+        return snapshot(open_readonly_connection(path, timeout=1))
+    except StoreOfflineError:
+        pass
+    # Immutable ignores journals and takes no locks. Discard even an apparent error if a writer intervened.
+    before = _stopped_file(path)
+    if before is not None:
+        try:
+            counts = snapshot(sqlite3.connect(f"{path.as_uri()}?mode=ro&immutable=1", uri=True))
+        except (sqlite3.Error, SchemaRefusedError):
+            if _stopped_file(path) == before:
+                raise
+        else:
+            if _stopped_file(path) == before:
+                return counts
+    return snapshot(open_readonly_connection(path, timeout=1))
 
 
 def store_uuid_for(conn: sqlite3.Connection, db_path: str | Path) -> tuple[str, str]:
