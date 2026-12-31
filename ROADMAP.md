@@ -53,7 +53,7 @@ Nearly all of it is on `main`.
 **Days and dates**
 
 - "What did we do yesterday?" also brings your other chats at the same computer, and in a messenger the earlier sessions of the same chat ([#3983](https://github.com/electricsheephq/lcm-x/pull/3983), [#3990](https://github.com/electricsheephq/lcm-x/pull/3990)).
-- New summaries say the day of what they tell, unless they are only a copy of the words, for example of a very short piece ([#4094](https://github.com/electricsheephq/lcm-x/pull/4094)). A short line with the message numbers it covers is being reviewed ([#4105](https://github.com/electricsheephq/lcm-x/pull/4105)).
+- New summaries say the day of what they tell, unless they are only a copy of the words, for example of a very short piece ([#4094](https://github.com/electricsheephq/lcm-x/pull/4094)). A short line at its end says which messages it covers ([#4105](https://github.com/electricsheephq/lcm-x/pull/4105)).
 
 **What goes out.** What we release is on for everybody, or it isn't in the product ([vision](VISION.md#principles)). So 26 features that were switched off leave with v0.36.0; the [memory page](docs/memory-roadmap.md) names them. A few switches stay, because they are your choice: a paid search service and filters for private text. A removed setting in your configuration is ignored, and no stored data is deleted for it.
 

@@ -738,7 +738,7 @@ Useful environment variables:
 | `LCM_SENSITIVE_PATTERNS_ENABLED` | `false` | **Unsupported/experimental: not maintained; do not enable.** Opt in to durable deterministic redaction before LCM storage, FTS indexing, summarization, active replay, and externalized ingest payloads; it does not control cloud embedding privacy |
 | `LCM_EMBEDDING_PRIVACY_ENABLED` | off (unset or `false`) | Experimental filter for provider-bound copies on known cloud embedding providers. Opt in with `true`. The default sends unfiltered input under the `privacy:off` vector revision. `LCM_EMBEDDING_PRIVACY_ENABLED` also governs the query and the candidate snippets that optional cloud rerank (`LCM_RERANK_ENABLED=true`, Voyage only, off by default) sends to Voyage. The privacy transform is off by default, so they are sent unfiltered unless it is `true`. |
 | `LCM_SENSITIVE_PATTERNS` | `api_key,bearer_token,password_assignment,private_key` | Comma-separated named sensitive pattern catalog entries to apply when redaction is enabled |
-| `LCM_HOST_ROW_RECOVERY_ENABLED` | `false` | This setting is about the older catch-up only. Whatever it says, LCM-X looks back once when a new chat begins in a chat app, and stores questions and finished tool rounds that a cut turn left only in Hermes' database (#3805). It reads at most 400 rows of that turn, tries once more at the next new chat if its own database was busy, and doesn't look back in a shared database (`LCM_ALLOW_SHARED_DATABASE`). Off by default because of two known issues: live-child recovery duplicates (#2624) and task-list user-row loss during catch-up reconciliation (#2042). `true` enables host-row recovery, recent unended failed-turn catch-up, and the ingest guard together; recovery uses background host reads and a strict durable proof. |
+| `LCM_HOST_ROW_RECOVERY_ENABLED` | `false` | This setting is about the older catch-up only. Whatever it says, LCM-X looks back once when a new chat begins in a chat app, and stores questions and finished tool rounds that a cut turn left only in Hermes' database (#3805). It reads at most 400 rows of that turn, tries once more at the next session of the same chat if its own database was busy (not after a restart), and doesn't look back in a shared database (`LCM_ALLOW_SHARED_DATABASE`). Off by default because of two known issues: live-child recovery duplicates (#2624) and task-list user-row loss during catch-up reconciliation (#2042). `true` enables host-row recovery, recent unended failed-turn catch-up, and the ingest guard together; recovery uses background host reads and a strict durable proof. |
 | `LCM_LARGE_OUTPUT_EXTERNALIZATION_ENABLED` | `true` | Store oversized ingest payloads, including tool results, media blocks, and generic raw content, in plugin-managed JSON files |
 | `LCM_LARGE_OUTPUT_EXTERNALIZATION_THRESHOLD_CHARS` | `12000` | Externalization threshold for normalized payload text |
 | `LCM_LARGE_OUTPUT_ACTIVE_REPLAY_STUBBING_ENABLED` | `true` | Replace token-heavy textual tool results with recoverable externalized refs in active replay; current-turn ingest is immediate and historical assembly respects the protected fresh tail; requires large-output externalization |
@@ -993,7 +993,13 @@ A level-3 copy always omits the labels, even when cut short. If no route is avai
 LCM-X stores a small piece whole when it fits without labels.
 When merging summaries, the writer gets no current clock and is asked to write “date unknown”
 where a source has no date. LCM-X removes copied coverage lines from model-written merges.
-Verbatim merges keep every line.
+Verbatim merges keep those lines.
+
+A new summary ends with a line like `#670855-670901, 2026-12-26`, directly above its
+"Expand for details about:" line: the first and last message it covers, and their local day.
+A tilde marks an estimated day. There is no line where no day is known, or where it would
+cost more than a tenth of the source. A merge, verbatim or not, leaves out the lines of its
+sources and gets one of its own. Summaries that existed before the update get none.
 
 Versions `4` and `5` use their own merge contracts in the first temporal rollup prompt and their level-2
 contracts on retry. Level-3 repair uses version `1` prompts at the node's depth. Both paths use plain input
