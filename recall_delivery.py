@@ -16,6 +16,7 @@ from typing import Any
 from .reasoning import resolve_occurrence_time
 from .retrieval_core import _hit_identity, lead_with_incomplete
 from .search_query import recall_content_terms
+from .summary_stamps import without_span
 
 # Optional time fields the response cap strips before it drops a hit. The
 # summary span keys appear only with ``read_summary_event_time`` (opt-in).
@@ -41,6 +42,7 @@ def summary_part(text: str, words: frozenset[str], chars: int) -> str:
     often stands at the end of that line; a line that never fits cannot ask that.
     The closing line with the topics does not count: it names them, no answers.
     """
+    text = without_span(text)
     if len(text) <= chars or not words:
         return text[:chars]
     found = []

@@ -20,6 +20,7 @@ from hermes_lcm.dag import SummaryNode, build_nodes_fts_spec
 from hermes_lcm.db_bootstrap import check_external_content_fts_integrity
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.escalation import _L3_TRUNCATION_MARKER, _deterministic_truncate
+from hermes_lcm.summary_stamps import without_span
 from hermes_lcm.tokens import count_tokens
 
 LONG_SOURCE = "\n".join(f"[user]: step {i} of the deploy: checked host {i} and restarted worker {i}." for i in range(400))
@@ -72,6 +73,28 @@ def _file_state(db_path: Path) -> dict:
         if path.exists():
             state[path.name] = (hashlib.sha256(path.read_bytes()).hexdigest(), path.stat().st_mtime_ns)
     return state
+
+
+def test_repair_gives_each_copy_only_its_own_message_numbers(engine, monkeypatch):
+    first, second, third = _rows(engine, "s1", 3)
+    leaf = _node(engine, "s1", 0, "Fragment." + _L3_TRUNCATION_MARKER, [first])
+    hint = "\nExpand for details about: paint"
+    sibling = _node(engine, "s1", 0, f"Green.\n#{second}-{third}" + hint, [second, third])
+    parent = _node(engine, "s1", 1, "Old.", [leaf, sibling], "nodes")
+    inputs = []
+
+    def copy(text, **kwargs):
+        inputs.append(text)
+        return text, 1
+
+    monkeypatch.setattr(level3_repair, "summarize_with_escalation", copy)
+    assert level3_repair.repair_level3_fragments(engine)["status"] == "ok"
+    assert inputs[1] == inputs[0] + "\n\n---\n\nGreen." + hint
+    for node_id, last, source in [(leaf, first, inputs[0]), (parent, third, inputs[1])]:
+        node = engine._dag.get_node(node_id)
+        assert f"\n#{first}-{last}" in node.summary
+        assert without_span(node.summary) == source
+        assert node.token_count == count_tokens(node.summary)
 
 
 def test_dry_run_counts_fragments_and_ancestors(engine):
@@ -243,11 +266,12 @@ def test_repair_does_not_add_coverage_to_the_writer_reply(engine, monkeypatch, c
             "WITH RECURSIVE sources(kind, id)",
         ))
     ]
-    assert not coverage_queries
+    assert len(coverage_queries) == 2  # One endpoint lookup per new range, no legacy coverage pass.
     leaf = engine._dag.get_node(fragment)
     merged = engine._dag.get_node(parent)
-    assert leaf.summary == leaf_text
-    assert merged.summary == child_line + "\n" + parent_text
+    assert leaf.summary == leaf_text.replace("\nExpand", f"\n#{first}-{first}, ~2026-11-24\nExpand")
+    expected = parent_text.replace("\nExpand", f"\n#{first}-{second}, ~2026-11-24\nExpand")
+    assert merged.summary == child_line + "\n" + expected
     assert leaf.token_count == count_tokens(leaf.summary) and merged.token_count == count_tokens(merged.summary)
     assert (leaf.expand_hint, merged.expand_hint) == ("leaf", "parent")
 
@@ -265,7 +289,7 @@ def test_repair_preserves_writer_text_through_the_entire_group(engine, monkeypat
                 for depth in range(len(group))]
     for node_id, text in zip(group, expected):
         node = engine._dag.get_node(node_id)
-        assert node.summary == text
+        assert without_span(node.summary) == text
         assert node.token_count == count_tokens(node.summary)
 
 
@@ -322,7 +346,7 @@ def test_backup_copies_old_texts_before_the_first_save(engine, monkeypatch, firs
     assert list(engine.backup_dir().glob("*.sqlite3")) == [path]
     with sqlite3.connect(path) as copy:
         assert dict(copy.execute("SELECT node_id, summary FROM summary_nodes")) == old_texts
-    assert engine._dag.get_node(nodes[1]).summary == "Repaired text 2."
+    assert without_span(engine._dag.get_node(nodes[1]).summary) == "Repaired text 2."
 
 
 def test_backup_failure_keeps_outcomes_and_stops_later_calls(engine, monkeypatch):
@@ -386,8 +410,8 @@ def test_apply_repairs_leaf_and_ancestors_in_place(engine, monkeypatch):
         assert row[1:] == before[node_id][1:]  # links, depth and created_at kept
         assert (row[0] != before[node_id][0]) == (node_id in group)
     assert "row 0 s1" in calls[0][1]  # the leaf is re-summarised from its stored rows
-    assert after[ids["truncated"]][0] in calls[1][1] and "[user]: row 2 s1" in calls[1][1]  # repaired child + sibling
-    assert after[ids["parent"]][0] in calls[2][1]
+    assert without_span(after[ids["truncated"]][0]) in calls[1][1] and "[user]: row 2 s1" in calls[1][1]
+    assert without_span(after[ids["parent"]][0]) in calls[2][1]
     assert engine._dag.get_node(ids["truncated"]).expand_hint == "repaired 1"
     conn = engine._dag.connection
     assert {node.node_id for node in engine._dag.search("Model summary", session_id="s1")} == set(group)
@@ -720,7 +744,7 @@ def test_r4a_the_sweep_condenses_the_text_a_repair_committed_after_selection(eng
 
     assert passes == 1 and "groups_repaired: 1" in repairs[0]
     repaired = engine._dag.get_node(fragment).summary
-    assert _L3_TRUNCATION_MARKER not in repaired and repaired in inputs[0]
+    assert _L3_TRUNCATION_MARKER not in repaired and without_span(repaired) in inputs[0]
     assert _L3_TRUNCATION_MARKER not in inputs[0]
 
 
@@ -736,7 +760,7 @@ def test_r4b_maybe_condense_condenses_the_text_a_repair_committed_after_selectio
 
     assert "groups_repaired: 1" in repairs[0]
     repaired = engine._dag.get_node(fragment).summary
-    assert repaired in inputs[0] and _L3_TRUNCATION_MARKER not in inputs[0]
+    assert without_span(repaired) in inputs[0] and _L3_TRUNCATION_MARKER not in inputs[0]
 
 
 def test_r4c_a_node_deleted_before_registration_skips_the_pass(engine, monkeypatch):
