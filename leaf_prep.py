@@ -52,7 +52,7 @@ from .summary_attempt import is_summary_context_length_error, is_summary_quota_e
 from .summary_input_clip import share_previews
 from .summary_prefix import is_cover_note
 from .summary_stamps import (
-    StampedLeafText, dates_by_default, leaf_label_cap, summary_zone_name,
+    StampedLeafText, dates_by_default, leaf_label_cap, summary_zone_name, with_span,
     DateAudit, SenderOrigins, TimeStamp, UserOriginTags, merge_append_source_ids, origin_tags_enabled,
     stamped_leaf_cost, stamped_leaf_transcript_cap, user_origin_flags, user_origin_snapshot, warn_summary_annotation,
 )
@@ -1337,6 +1337,7 @@ class _LeafPrep:
                 return
             finally:
                 self._call_slot.release()
+            summary = with_span(conn, ids, "nodes", summary, config, sum(n.token_count for n in group))
             merge = PreparedMerge(ids, group[0].depth, digest, job.fingerprint, summary, level, provenance.get("model", ""))
             if not self._current(job, conn) and not self._still_fits(job, merge, conn):
                 return
@@ -1890,21 +1891,23 @@ class _LeafPrep:
                     "stamp_times": stamp_times,
                 }
             leaf_type = _AnnotatedPreparedLeaf if annotations else PreparedLeaf
+            ids = tuple(int(row["store_id"]) for row in covered_rows)
+            summary = with_span(conn, ids, "messages", result.summary, config, result.source_tokens)
             leaf = leaf_type(
                 session_id=job.session_id,
                 conversation_id=job.conversation_id,
                 start_frontier=start,
-                covered_store_ids=tuple(int(row["store_id"]) for row in covered_rows),
+                covered_store_ids=ids,
                 excluded_store_ids=() if chain else anchors,
                 coverage_digest=coverage_digest(
                     (row["store_id"], row.get("content"), row.get("tool_calls")) for row in covered_rows
                 ),
                 route_fingerprint=job.fingerprint,
-                summary=result.summary,
+                summary=summary,
                 level=result.level,
                 model=result.model,
                 source_tokens=result.source_tokens,
-                summary_tokens=count_tokens(result.summary),
+                summary_tokens=count_tokens(summary),
                 **annotations,
             )
             late = not self._current(job, conn)  # D-9: the binding or frontier moved while the call ran

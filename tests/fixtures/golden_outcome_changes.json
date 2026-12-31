@@ -617,20 +617,20 @@
       "reason": "#1894: trace config fingerprints keep only values that differ from the pinned defaults; no other outcome changed. #2126 / PR #2162: add the IPv4 Ollama default observation to the pinned trace config. PR 3631: rollup_paged_read_enabled defaults to true; the pinned trace baseline keeps false, so config observations record the change. #3666: rollup_from_first_level defaults to null (the store decides); the pinned trace baseline keeps false, so config observations record the change. #3280: local_days defaults to null (a new store counts in its own time zone); the pinned trace baseline keeps false, so config observations record the change #3892: the index for five more languages adds its table, its view, its state and one migration step to every new store; no message, summary, return value or model call changed. The default date settings change configuration fingerprints and the summary writer receives message dates when they fit. PR #4094: the settings of the date features differ from the pinned defaults, and the retired citation setting is gone from the snapshot; no message, return value or model call changed."
     },
     "sequence-compaction": {
-      "outcome_sha": "6babbdf0235991a03ee438af83f9505e99cfbee489dd8f0d5a49290a2c65d4a3",
-      "reason": "PR 3631: rollup_paged_read_enabled defaults to true; the pinned trace baseline keeps false, so config observations record the change. #3666: rollup_from_first_level defaults to null (the store decides); the pinned trace baseline keeps false, so config observations record the change. #3280: local_days defaults to null (a new store counts in its own time zone); the pinned trace baseline keeps false, so config observations record the change; #2989: the only cause is the new key `quoted_marks` in the compaction's record; without it the old recording matches #3892: the index for five more languages adds its table, its view, its state and one migration step to every new store; no message, summary, return value or model call changed. The default date settings change configuration fingerprints and the summary writer receives message dates when they fit. PR #4094: the settings of the date features differ from the pinned defaults, and the retired citation setting is gone from the snapshot; no message, return value or model call changed."
+      "outcome_sha": "89bbd0f2de97c636e95f5b9fc4787784e7747f3188720040fd81d26ad442159d",
+      "reason": "PR 3631: rollup_paged_read_enabled defaults to true; the pinned trace baseline keeps false, so config observations record the change. #3666: rollup_from_first_level defaults to null (the store decides); the pinned trace baseline keeps false, so config observations record the change. #3280: local_days defaults to null (a new store counts in its own time zone); the pinned trace baseline keeps false, so config observations record the change; #2989: the only cause is the new key `quoted_marks` in the compaction's record; without it the old recording matches #3892: the index for five more languages adds its table, its view, its state and one migration step to every new store; no message, summary, return value or model call changed. The default date settings change configuration fingerprints and the summary writer receives message dates when they fit. PR #4094: the settings of the date features differ from the pinned defaults, and the retired citation setting is gone from the snapshot; no message, return value or model call changed. #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "sequence-host-merge": {
-      "outcome_sha": "931822990ee5a4ddfaf82b0d25c00904c09c40582d79ee516001222703616962",
-      "reason": "PR 3631: rollup_paged_read_enabled defaults to true; the pinned trace baseline keeps false, so config observations record the change. #3666: rollup_from_first_level defaults to null (the store decides); the pinned trace baseline keeps false, so config observations record the change. #3280: local_days defaults to null (a new store counts in its own time zone); the pinned trace baseline keeps false, so config observations record the change; #2989: the only cause is the new key `quoted_marks` in the compaction's record; without it the old recording matches #3892: the index for five more languages adds its table, its view, its state and one migration step to every new store; no message, summary, return value or model call changed. The default date settings change configuration fingerprints and the summary writer receives message dates when they fit. PR #4094: the settings of the date features differ from the pinned defaults, and the retired citation setting is gone from the snapshot; no message, return value or model call changed."
+      "outcome_sha": "80dcfd4ab640dd3cb3a8e869ce7406991fc4465c2aed27ebc3b8bc1ea4bc7e13",
+      "reason": "PR 3631: rollup_paged_read_enabled defaults to true; the pinned trace baseline keeps false, so config observations record the change. #3666: rollup_from_first_level defaults to null (the store decides); the pinned trace baseline keeps false, so config observations record the change. #3280: local_days defaults to null (a new store counts in its own time zone); the pinned trace baseline keeps false, so config observations record the change; #2989: the only cause is the new key `quoted_marks` in the compaction's record; without it the old recording matches #3892: the index for five more languages adds its table, its view, its state and one migration step to every new store; no message, summary, return value or model call changed. The default date settings change configuration fingerprints and the summary writer receives message dates when they fit. PR #4094: the settings of the date features differ from the pinned defaults, and the retired citation setting is gone from the snapshot; no message, return value or model call changed. #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "sequence-rewrite": {
-      "outcome_sha": "e433349b6cc772df6ce87612a099f5f7e77c9916c181245dbcd999effbd1a7cf",
-      "reason": "PR 3631: rollup_paged_read_enabled defaults to true; the pinned trace baseline keeps false, so config observations record the change. #3666: rollup_from_first_level defaults to null (the store decides); the pinned trace baseline keeps false, so config observations record the change. #3280: local_days defaults to null (a new store counts in its own time zone); the pinned trace baseline keeps false, so config observations record the change; #2989: the only cause is the new key `quoted_marks` in the compaction's record; without it the old recording matches #3892: the index for five more languages adds its table, its view, its state and one migration step to every new store; no message, summary, return value or model call changed. The default date settings change configuration fingerprints and the summary writer receives message dates when they fit. PR #4094: the settings of the date features differ from the pinned defaults, and the retired citation setting is gone from the snapshot; no message, return value or model call changed."
+      "outcome_sha": "29d7da7df2997a224fa712d3e085279f493f8a7072f3d73836b1e3a30e69a68a",
+      "reason": "PR 3631: rollup_paged_read_enabled defaults to true; the pinned trace baseline keeps false, so config observations record the change. #3666: rollup_from_first_level defaults to null (the store decides); the pinned trace baseline keeps false, so config observations record the change. #3280: local_days defaults to null (a new store counts in its own time zone); the pinned trace baseline keeps false, so config observations record the change; #2989: the only cause is the new key `quoted_marks` in the compaction's record; without it the old recording matches #3892: the index for five more languages adds its table, its view, its state and one migration step to every new store; no message, summary, return value or model call changed. The default date settings change configuration fingerprints and the summary writer receives message dates when they fit. PR #4094: the settings of the date features differ from the pinned defaults, and the retired citation setting is gone from the snapshot; no message, return value or model call changed. #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "sequence-rotation": {
-      "outcome_sha": "0a1c850f9f17e10474541bc9a2170f4071ed88c33c8c69b413d73650da282e2d",
-      "reason": "PR 3631: rollup_paged_read_enabled defaults to true; the pinned trace baseline keeps false, so config observations record the change. #3666: rollup_from_first_level defaults to null (the store decides); the pinned trace baseline keeps false, so config observations record the change. #3280: local_days defaults to null (a new store counts in its own time zone); the pinned trace baseline keeps false, so config observations record the change; #2989: the only cause is the new key `quoted_marks` in the compaction's record (two records here); without it the old recording matches #3892: the index for five more languages adds its table, its view, its state and one migration step to every new store; no message, summary, return value or model call changed. The default date settings change configuration fingerprints and the summary writer receives message dates when they fit. PR #4094: the settings of the date features differ from the pinned defaults, and the retired citation setting is gone from the snapshot; no message, return value or model call changed."
+      "outcome_sha": "a63821414f9f047eabfab89d2cf9adab90e111ae18e822e8f3707b27e76ad034",
+      "reason": "PR 3631: rollup_paged_read_enabled defaults to true; the pinned trace baseline keeps false, so config observations record the change. #3666: rollup_from_first_level defaults to null (the store decides); the pinned trace baseline keeps false, so config observations record the change. #3280: local_days defaults to null (a new store counts in its own time zone); the pinned trace baseline keeps false, so config observations record the change; #2989: the only cause is the new key `quoted_marks` in the compaction's record (two records here); without it the old recording matches #3892: the index for five more languages adds its table, its view, its state and one migration step to every new store; no message, summary, return value or model call changed. The default date settings change configuration fingerprints and the summary writer receives message dates when they fit. PR #4094: the settings of the date features differ from the pinned defaults, and the retired citation setting is gone from the snapshot; no message, return value or model call changed. #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "sqlite-append": {
       "outcome_sha": "11d3e825482ee04ab2950387197443db24912c8b620e72380b06475c3023b6e7",
@@ -819,24 +819,24 @@
       "reason": "#4009: Dropping the reply and continuation to the ignored question would empty the chat. They stay as one assistant row, so the ingest cursor follows the returned length from 0 to 1."
     },
     "leaf-phase-rescue-keeps": {
-      "outcome_sha": "d7f10b5f2700d47697d5076b68477e8c1e736a67b35594f9bf49a196981929e2",
-      "reason": "#2895: head no longer nests the summary prefix: the re-assembled head carries the summary prefix once, not twice; no other outcome changed. R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "9fbd015c92686c7e46c68a504b1e2544269b699150a6d2ddfb4559a9966cba0d",
+      "reason": "#2895: head no longer nests the summary prefix: the re-assembled head carries the summary prefix once, not twice; no other outcome changed. R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "no-system-prompt": {
-      "outcome_sha": "0c04f94f5af44939dade808d7f533d1adcd421c421f71b0762f40e98e36a6477",
-      "reason": "#2895: head no longer nests the summary prefix: the re-assembled head carries the summary prefix once, not twice; no other outcome changed. R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "7f0618904944717b5fc0f44f50c5701f9b9e1f1a3651dcc4bb487d8b74c6f6bb",
+      "reason": "#2895: head no longer nests the summary prefix: the re-assembled head carries the summary prefix once, not twice; no other outcome changed. R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "resume-commit-wide-tail": {
       "outcome_sha": "952c03e3aa69e7712b205b8cfd179a3aeb132773e56d37b7adab2f145c5b6744",
       "reason": "#2895: head no longer nests the summary prefix: the re-assembled head carries the summary prefix once, not twice; no other outcome changed"
     },
     "retained-tail-occurrence-escape": {
-      "outcome_sha": "ac5249e2a79396f83338a2e1aefee0308ddc3cd0eedb22ea5b402022ab8d016b",
-      "reason": "#2895: head no longer nests the summary prefix: the re-assembled head carries the summary prefix once, not twice; no other outcome changed. R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "2c0c982c29e6c51ac140d4b0613a4d436e4a3dee70d94d9d8b469a940af54314",
+      "reason": "#2895: head no longer nests the summary prefix: the re-assembled head carries the summary prefix once, not twice; no other outcome changed. R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "stop-reason-retained-escape": {
-      "outcome_sha": "80bed61a9824183074ce6fb9546e4d975e513614c5369b5fbe0b5c35b984a357",
-      "reason": "#2895: head no longer nests the summary prefix: the re-assembled head carries the summary prefix once, not twice; no other outcome changed. R3a: event-span columns written at publication (#3333); #3006: the second pass read 2,727 characters of messages without a stored row, could not save the summary and only cleaned the list (17 rows to 16). Such a leaf now counts as empty, so the pass takes the shown messages in (#1162) and compacts.; #3586: generated rows carry display_metadata.model_only, as on Hermes >=1.0.3; #1162/#3802: the second pass recognizes one more stored message as covered by the first summary, although list and store order differ, so it no longer summarizes that message a second time (model input 20,637 to 19,360 characters)."
+      "outcome_sha": "0d5cfe49065356d70d7155ca1ac699cb5bff1dca90b359968a0fcde60e5623c3",
+      "reason": "#2895: head no longer nests the summary prefix: the re-assembled head carries the summary prefix once, not twice; no other outcome changed. R3a: event-span columns written at publication (#3333); #3006: the second pass read 2,727 characters of messages without a stored row, could not save the summary and only cleaned the list (17 rows to 16). Such a leaf now counts as empty, so the pass takes the shown messages in (#1162) and compacts.; #3586: generated rows carry display_metadata.model_only, as on Hermes >=1.0.3; #1162/#3802: the second pass recognizes one more stored message as covered by the first summary, although list and store order differ, so it no longer summarizes that message a second time (model input 20,637 to 19,360 characters). #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "stub-first-exit": {
       "outcome_sha": "53a294c5cd980bb9f375840fbd0f627ca0ebc1608c347334088bbb5a864e6bec",
@@ -847,168 +847,168 @@
       "reason": "Fix (a) preserves the host head and stubs eligible tool results. The ingest cursor follows the returned rows."
     },
     "budget-partial-pass": {
-      "outcome_sha": "2fe95f2489c82591d991b077baef769160f5eb85d12f351a6f3d7180e4cfe0a7",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "30626d05c9979ed6983d60995382d060234baba9c3e3622be854c9246a4eadaa",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "condensation-levels": {
-      "outcome_sha": "3f5a0469420ee7a4610e8ac5b75517c1ce2d1d1619b28038b67785e229fcb74f",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "3b811c92fc8fcafa665906518dc983edad49fd972f279829cfaec19b2029aab1",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "condensation-publication-locked": {
-      "outcome_sha": "a93a33a9644b739148c6c61db3e7f3196d9e5f1e2689dea8d701eeff8ecd37af",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "29b7ca38a73d1e6f609b8315fc3de37558690f0b74b1497ede650bebc0c9ad06",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "condensation-spends-soft-budget": {
       "outcome_sha": "9ee2e6cab5c52edc789d660d141936c0309391d8875e260631f9e9e1350231d3",
       "reason": "R3a: event-span columns written at publication (#3333)"
     },
     "context-length-rescue": {
-      "outcome_sha": "8e77c43b4434af94a8206d7aa407cd83164c81d7b75589eac6a3db0a38a0a21c",
-      "reason": "R3a: event-span columns written at publication (#3333); #3586: generated rows carry display_metadata.model_only, as on Hermes >=1.0.3"
+      "outcome_sha": "953f8550b0a4a88f41000fad16fb8afebb5edc32d4b8d31b0591ae38fcc44b19",
+      "reason": "R3a: event-span columns written at publication (#3333); #3586: generated rows carry display_metadata.model_only, as on Hermes >=1.0.3 #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "default-sweep-target": {
-      "outcome_sha": "8fbd0f97c1b609cbf9179c73a39d8fb619b415173a3f6f5f2b1bc862960a0ab9",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "9faf23c67215995f7baa8f7efed35496f60320b88d805af4df01003a02744b1f",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "dependent-nonreply-barrier": {
-      "outcome_sha": "a8a3290d35b009d5cb4f109c49bff03f7f4739840b32dcfd160de6a3799d4682",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "0698aae445a808c43899d14f00c567e8a19735503a99baea9454987968f92ceb",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "dependent-only-leaf": {
-      "outcome_sha": "5ff208e29125b7465c931f470d245c6fcb2df4fac215746052891e8395013933",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "09ff8c18bec39217cadaa4b82c0cddaac7a71647bcac72ae70eae9dcd8216847",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "escalation-level-three": {
-      "outcome_sha": "5c6e9da2dd111db400276822a07c789c6a3b30cc2348578210cf646d18c6e5a3",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "04b6ec84add9c80fefa437baefa8d4e6599730aa81bc44ee41077c1f64b3806a",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "escalation-level-two": {
-      "outcome_sha": "e85f37d5cfef584006219ceb21df78700e8f2d47a6f4770019c17f4f8c17c3bc",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "1279ae48abd160d66af45aab93456ec966446ca5588fc26ec5fe59aaef923b46",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "explicit-focus": {
-      "outcome_sha": "4a8d35bd9eef593387eba2471aac071344409f7ea1cfdef77ae671f7160592ab",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "7a5022d608f8a05f72f39a6c5f6a3ce9d842c87d3ccc7f58299f75c18108f2f1",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "externalized-payloads": {
-      "outcome_sha": "24f32a37d05e79177a8814d26a1cd1ff81c015477285baf3da23d394922c951d",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "3b19904ec2435a8e529704f9dcad93ab6b29bd562aa1e4265c47ffbefffbfb88",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "finish-callable-telemetry": {
-      "outcome_sha": "155d7fedff145a38d644b0cac8e106908aaa4ae45a4ae57c1b01c75553d58042",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "a6cac1b6772139e3a271ce7fcd2ef358209a79cbc025847e5e381c87dcca1d84",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "finish-condensation-lock": {
-      "outcome_sha": "a93a33a9644b739148c6c61db3e7f3196d9e5f1e2689dea8d701eeff8ecd37af",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "29b7ca38a73d1e6f609b8315fc3de37558690f0b74b1497ede650bebc0c9ad06",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "finish-condensation-nonlock-error": {
-      "outcome_sha": "90bbe3f7a45b234c47034b0d2184278ad7a75c7be5f5b5a57246635f91d19c00",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "905bd2d9d29dc161fd74dac7296d8aafc24d8f6c85fdf49778632d4ef39078bd",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "finish-post-drain-read-error": {
-      "outcome_sha": "db90477b7ef8a8b4b00c63423746b1c100df4b3cb7915573a9b9ecabef818bfe",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "4f5332625e0ac22924cf6d0f8419ea09b15f9944c3c353c559b9385b945f4fe4",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "finish-promoted-keys": {
-      "outcome_sha": "99d959bdbbecc133a8ddfb5e0b7d2db215993f0758adb200968cbe106bc2ecbc",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "43e0d63bb404698c0b130d46622bb7f08b1554fda84c26b1877f610f1a337bbf",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "finish-repeat-condensation-skipped": {
-      "outcome_sha": "a9c0e030a6af7776a686df3e6acaa85d61ebb39f331a83a7b9a72582567d3451",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "778e5f693ccd8dc1b9c788bf2f1e1afd3383e42bd234897d31829288f2f64f33",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "forced-overflow": {
-      "outcome_sha": "88574cb23b5c93ca7c4d7db85f996e26cb858362264238bbd452f7af58991e69",
-      "reason": "#3072. B2 raises recovery cap 1 → 1,000, allowing the committed view and its replay metadata to precede the leaf-finish log."
+      "outcome_sha": "217b5ac62a89ece2bed914a09a5ae0534457c9b90efd3abc083efd5b4061efbc",
+      "reason": "#3072. B2 raises recovery cap 1 → 1,000, allowing the committed view and its replay metadata to precede the leaf-finish log. #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "fresh-tail-yield": {
-      "outcome_sha": "3690526492c86674f5ce798d0c26aeb40af21eaf98e5e108f56de4aa93a984fa",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "76a368986e4633d7a2fee4d87ead6829044a61eb25643589dd84de6b1afeeb69",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "generated-dependent-replies": {
-      "outcome_sha": "4c34b39282cf7b0bb328e8cb33a81a0b0ef9dbfec1adea3b35c854be17f3edec",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "d021e6ff56fac5450e1ecf4f2cbfab06fe220ccd74de465765a4dde6a832d7bb",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "hidden-owned-backlog": {
-      "outcome_sha": "4c0d2ee364931b396b596c95eb0bd1104cc2bf8f8561b3da17c4e9a40a83d9cc",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "df8d238e1880f410016e4e811b1e8b5969fe31cc2b55738643f4bf8fba8b72a6",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "identity-anchor": {
-      "outcome_sha": "269a9d333f3b898da8bd8a9aea75e1fd4b3ecd1333e858d88f1faa76ea04da14",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "e38ae0274f7f2c1a5d6d433a83c9e9d6cad74657b733089e72a576cb5eb01104",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "identity-anchor-disabled": {
-      "outcome_sha": "4a8d35bd9eef593387eba2471aac071344409f7ea1cfdef77ae671f7160592ab",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "7a5022d608f8a05f72f39a6c5f6a3ce9d842c87d3ccc7f58299f75c18108f2f1",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "ignored-message-dependents": {
-      "outcome_sha": "63eb95beb0be21a73b9b7aaa7284aebdb20de7c4701ae98eaf2cde3c7fafe07a",
-      "reason": "R3a: event-span columns written at publication (#3333); #3586: generated rows carry display_metadata.model_only, as on Hermes >=1.0.3"
+      "outcome_sha": "3d48129a13719f1c0692ae6a544f242ce03d26b231ab9292ef320232b580087b",
+      "reason": "R3a: event-span columns written at publication (#3333); #3586: generated rows carry display_metadata.model_only, as on Hermes >=1.0.3 #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "ignored-tail-unknown-role": {
-      "outcome_sha": "5f67affa4ba02fe1b17d021905206e3dec2ff4412666a3083e3694baec6d5ebf",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "a62b0304d480eb9249036ebda4bd3474d1ba0680dc693553105ee2cc9ae6c17d",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "ignored-unknown-role": {
-      "outcome_sha": "edb795c0c3ca715936fedae32ef43a14d86eee8e149ebc852add40664bca56b7",
-      "reason": "R3a: event-span columns written at publication (#3333); #3586: generated rows carry display_metadata.model_only, as on Hermes >=1.0.3"
+      "outcome_sha": "bd76c6dcb5a9776f23a126fab2a613679ff68ead9b0cd86eaba1c4bc1fecf379",
+      "reason": "R3a: event-span columns written at publication (#3333); #3586: generated rows carry display_metadata.model_only, as on Hermes >=1.0.3 #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "leaf-automatic-no-sweep": {
-      "outcome_sha": "4a8d35bd9eef593387eba2471aac071344409f7ea1cfdef77ae671f7160592ab",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "7a5022d608f8a05f72f39a6c5f6a3ce9d842c87d3ccc7f58299f75c18108f2f1",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "leaf-no-host-token-count": {
-      "outcome_sha": "4a8d35bd9eef593387eba2471aac071344409f7ea1cfdef77ae671f7160592ab",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "7a5022d608f8a05f72f39a6c5f6a3ce9d842c87d3ccc7f58299f75c18108f2f1",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "leaf-pass": {
-      "outcome_sha": "4a8d35bd9eef593387eba2471aac071344409f7ea1cfdef77ae671f7160592ab",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "7a5022d608f8a05f72f39a6c5f6a3ce9d842c87d3ccc7f58299f75c18108f2f1",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "leaf-phase-budget-after-leaf": {
-      "outcome_sha": "3690526492c86674f5ce798d0c26aeb40af21eaf98e5e108f56de4aa93a984fa",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "76a368986e4633d7a2fee4d87ead6829044a61eb25643589dd84de6b1afeeb69",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "leaf-phase-data-error-after": {
-      "outcome_sha": "3690526492c86674f5ce798d0c26aeb40af21eaf98e5e108f56de4aa93a984fa",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "76a368986e4633d7a2fee4d87ead6829044a61eb25643589dd84de6b1afeeb69",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "leaf-phase-dependent": {
       "outcome_sha": "b92e261d88c50de68326220ec0899717b2530687beebd387a999bed7dbc6c1cc",
       "reason": "R3a: event-span columns written at publication (#3333)"
     },
     "legacy-filtered-backlog": {
-      "outcome_sha": "037a8b55e717036ee6ad4cd7eba41c546df02468f2601be929ef8c08212f6e4a",
-      "reason": "R3a: event-span columns written at publication (#3333); #3586: generated rows carry display_metadata.model_only, as on Hermes >=1.0.3"
+      "outcome_sha": "21c8e32c06cec74a71a336d37a1e322679d87ca4f51ec5e1a903bb6e74b5465f",
+      "reason": "R3a: event-span columns written at publication (#3333); #3586: generated rows carry display_metadata.model_only, as on Hermes >=1.0.3 #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "legacy-filtered-eof-dependents": {
-      "outcome_sha": "7026a0df3cfffa9628a2b8cf9e5934c75a0efd8c69d09a5bce50151e1dccc63a",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "a5bb09d27439bcf8dc53984f2678b602d65faa8813e0efce33b731d118343e38",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "legacy-filtered-tail-dependents": {
-      "outcome_sha": "21cf4bd2a611cf5c4ff9f0830ff6398eac49ccceba2a07435e840a6778c3129f",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "d42ac52dc575eb913625f43406e26824587f8b4845601546b16c83afadb34d50",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "lifecycle-publication-conflict": {
       "outcome_sha": "d91fdb93d224671bd25254902587d9f49592ce1898b58d9e3353e5f8c39fa449",
       "reason": "R3a: event-span columns written at publication (#3333)"
     },
     "objective-cap-too-small": {
-      "outcome_sha": "50d190112bd69930ae7f32acabda669c1180205093437f0b78c159a67637df45",
-      "reason": "#3072. The cap still cannot fit the newest user in the committed view. The floor logs a shortfall and returns recovery context."
+      "outcome_sha": "7f5e772153272226027144de1d498ac2073ae73a74bf1ef89952acd7088ed11b",
+      "reason": "#3072. The cap still cannot fit the newest user in the committed view. The floor logs a shortfall and returns recovery context. #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "persisted-volatile-no-pattern": {
-      "outcome_sha": "5a85d6b0b0dd1b15a5d3ec1f27faab7faa13f5c0191e3bed486182571e7a99d8",
-      "reason": "R3a: event-span columns written at publication (#3333); #3586: generated rows carry display_metadata.model_only, as on Hermes >=1.0.3"
+      "outcome_sha": "f529c732fbb4fb86b94106aa8f2df57432dcd25c2a710c8ce758a61b3ee19e22",
+      "reason": "R3a: event-span columns written at publication (#3333); #3586: generated rows carry display_metadata.model_only, as on Hermes >=1.0.3 #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "post-leaf-condensation-rejected": {
-      "outcome_sha": "155d7fedff145a38d644b0cac8e106908aaa4ae45a4ae57c1b01c75553d58042",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "a6cac1b6772139e3a271ce7fcd2ef358209a79cbc025847e5e381c87dcca1d84",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "post-leaf-publication-conflict": {
-      "outcome_sha": "16ab431065495037e3acfa895d68bae86ae6c96f296a157c9cf1aee06c4e78fb",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "29c42d9eee4e64887225eb3a9c8ef3b1f2e48707cce39384862052f363c2a347",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "pre-leaf-frontier-read-error": {
       "outcome_sha": "c67eb158e038fc5bcfd9326739dede0b3621862ea1eadbfc1457ed7dced22864",
@@ -1019,36 +1019,36 @@
       "reason": "R3a: event-span columns written at publication (#3333)"
     },
     "prepared-leaf-promotion": {
-      "outcome_sha": "99d959bdbbecc133a8ddfb5e0b7d2db215993f0758adb200968cbe106bc2ecbc",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "43e0d63bb404698c0b130d46622bb7f08b1554fda84c26b1877f610f1a337bbf",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "prepared-leaf-route-rejected": {
-      "outcome_sha": "a8a3290d35b009d5cb4f109c49bff03f7f4739840b32dcfd160de6a3799d4682",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "0698aae445a808c43899d14f00c567e8a19735503a99baea9454987968f92ceb",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "publish-advance-hidden-drain": {
-      "outcome_sha": "4e1354aa0ba5e5508fa97d01c550ec11d35729f5da5f8c8cb18e9069e190b156",
-      "reason": "#3081: after the first normal call, messages that the chat no longer shows go in larger blocks: three calls and summaries instead of seven. Stored messages, lifecycle and cursor are unchanged."
+      "outcome_sha": "265608140dd4a59f7a408b42dc0d6b516813e30ac8cf4a3b3e4316ef948f5a7c",
+      "reason": "#3081: after the first normal call, messages that the chat no longer shows go in larger blocks: three calls and summaries instead of seven. Stored messages, lifecycle and cursor are unchanged. #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "publish-advance-nonlock": {
       "outcome_sha": "4877947742649799b4353e218ad3674f710080c82fd3cdcdade7cf4a3a6582ca",
       "reason": "R3a: event-span columns written at publication (#3333)"
     },
     "publish-advance-promote-continue": {
-      "outcome_sha": "c9d21c53382b450e6f74cf7fed8e6af5fc937e9b2fcc6edef4429bdbe0cf7585",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "0d9303917265c431882ab271240f01a7220efecfe62573bb9a42ef2803195547",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "publish-advance-promote-low": {
-      "outcome_sha": "6912d7d1077b4cd5c7060ff26edb9ed670e6101233718aaff494a942f8f9330f",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "7716909c79cb639ff6540a741fef0dc6cb774001282d47472ae72ad8435f2d34",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "publish-advance-publish-binding": {
       "outcome_sha": "eddb36fac9662fc3844d083ffd22775e6dccaed077be953471f17a8ba0337338",
       "reason": "R3a: event-span columns written at publication (#3333)"
     },
     "publish-advance-publish-coverage": {
-      "outcome_sha": "a8a3290d35b009d5cb4f109c49bff03f7f4739840b32dcfd160de6a3799d4682",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "0698aae445a808c43899d14f00c567e8a19735503a99baea9454987968f92ceb",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "publish-advance-publish-fence": {
       "outcome_sha": "eddb36fac9662fc3844d083ffd22775e6dccaed077be953471f17a8ba0337338",
@@ -1059,104 +1059,104 @@
       "reason": "R3a: event-span columns written at publication (#3333)"
     },
     "publish-advance-publish-retry": {
-      "outcome_sha": "c9d21c53382b450e6f74cf7fed8e6af5fc937e9b2fcc6edef4429bdbe0cf7585",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "0d9303917265c431882ab271240f01a7220efecfe62573bb9a42ef2803195547",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "publish-advance-publish-route": {
-      "outcome_sha": "a8a3290d35b009d5cb4f109c49bff03f7f4739840b32dcfd160de6a3799d4682",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "0698aae445a808c43899d14f00c567e8a19735503a99baea9454987968f92ceb",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "replayed-summary-scaffold": {
-      "outcome_sha": "6cff244a4f96e798b07f124dfbef0d7368d8088c3408b39620ae9c59dccb3f54",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "f7fb15222a6607dbd791fa731e4f5935ee33a8723f53eafca2e48b59b15f6534",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "resume-after-interruption": {
-      "outcome_sha": "e6cff1d5950657b5b85d1cfcf9fff440fe392b30723c8e4abc0e10ca9808f0d9",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "c1b24ef94e4a2f2093732817768c9c00feb6833b61212662ca1ec23bef1c43ab",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "resume-unadopted-commit": {
-      "outcome_sha": "6d309d6924c40b29645cd3f1d0879d195e35d44d3c7c66c22a21501b2a626ef3",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "02c38c1864d587ebe0019b407907f5fb282f99bf014ecffef963594f69b8fc20",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "route-unavailable-adopt-commit": {
-      "outcome_sha": "2fd2c49ab5aa308c194b74341807d2f094558e986fd54e839fc536be1755922c",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "7bc26b2ac7aea0b0fde3fd5a66456dcf8d9cf369dd4af129da1fc4fe7d97a9e8",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "selection-prepared-hidden": {
-      "outcome_sha": "906608cd66e52bcfa940b772dd48a4793e59dce4d243dfcdbc703837466b0fe2",
-      "reason": "R3a: event-span columns written at publication (#3333); then #3405: background preparation teaches the compaction the model's pace, so its one call takes eight hidden messages instead of two."
+      "outcome_sha": "daba7c7cfcdc01b18a07ed37c8b4e71f1bac577093b7da544c3070e9b930fd91",
+      "reason": "R3a: event-span columns written at publication (#3333); then #3405: background preparation teaches the compaction the model's pace, so its one call takes eight hidden messages instead of two. #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "selection-prepared-input-price-change": {
-      "outcome_sha": "14f8b367d9f7a50f4a8cd54f4aa7b91b131571b7b8f85d3ca0e00e8f41c9ab13",
-      "reason": "R3a: event-span columns written at publication (#3333); then #3191: Image repricing between matching and recheck no longer cuts a prepared slice, so the existing summary publishes without a rerun.; #3586: generated rows carry display_metadata.model_only, as on Hermes >=1.0.3"
+      "outcome_sha": "989f9ed8d4bb920ece9ba14d82ddd8dd1ccb8d3c7160fffae2874feb98c0ff15",
+      "reason": "R3a: event-span columns written at publication (#3333); then #3191: Image repricing between matching and recheck no longer cuts a prepared slice, so the existing summary publishes without a rerun.; #3586: generated rows carry display_metadata.model_only, as on Hermes >=1.0.3 #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "selection-prepared-match": {
-      "outcome_sha": "c9d21c53382b450e6f74cf7fed8e6af5fc937e9b2fcc6edef4429bdbe0cf7585",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "0d9303917265c431882ab271240f01a7220efecfe62573bb9a42ef2803195547",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "selection-prepared-overflow": {
-      "outcome_sha": "236121d3124dcdd00e31f53212bf44f953458ad6e523a4e817f5db2b4f1b010f",
-      "reason": "#3072. B2 leaves room for the prepared leaf's assembled view, which writes replay metadata before the leaf-finish log."
+      "outcome_sha": "43db55b2670ca4a746bafa26f22cf7cb81c00f1cf663479059ba90e76c5326ec",
+      "reason": "#3072. B2 leaves room for the prepared leaf's assembled view, which writes replay metadata before the leaf-finish log. #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "selection-prepared-split": {
-      "outcome_sha": "6e8ab0d3dd719fd1f11b8352742f734c645cb55a0951b04189f80fa97b89f6cb",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "dd9ec93654c097336cde48e7afb077e0920d7f1c968960aa5b66a2c2cf830eb2",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "selection-pressure-sweep": {
-      "outcome_sha": "91c4b92bf3ce98f3e2dbefb54d60753982f0c3ba816e1b2d4a0fa71a63bba8ba",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "7a894a0fb174b395e1142a3099d15f87ac08643998642d20e78c5bb8f82a0ded",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "selection-unattributed": {
-      "outcome_sha": "e8ae0ec491113ba88a9e3a8d5be31daf9bb297232b6255ef6539fc4e84d807e5",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "9fd3ef158fcbc25a19338c01a1242605febcfa89c86462f1d0299cad669ddc02",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "single-small-backlog-yields": {
-      "outcome_sha": "96d6fca59733a1fdc1e07d084f1c24b360b4d3da13f5da605c05dc84804bed36",
-      "reason": "R3a: event-span columns written at publication (#3333); #3586: generated rows carry display_metadata.model_only, as on Hermes >=1.0.3"
+      "outcome_sha": "3324122c1e268dcd6b3c1019698e55419a6839fb5645678be8aab997f8ef6e01",
+      "reason": "R3a: event-span columns written at publication (#3333); #3586: generated rows carry display_metadata.model_only, as on Hermes >=1.0.3 #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "stop-reason-unattributed": {
-      "outcome_sha": "0d927b63953b37681e99b15ab9b61c80b23f6de6b3f165047fcdfd9a38e66750",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "14dfce0c1342ade5ee613bd483b4ad458b803c525e46c4b2f2ed6dd8a0fdea74",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "stop-rejection-after-leaf": {
-      "outcome_sha": "3690526492c86674f5ce798d0c26aeb40af21eaf98e5e108f56de4aa93a984fa",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "76a368986e4633d7a2fee4d87ead6829044a61eb25643589dd84de6b1afeeb69",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "stop-route-after-leaf": {
-      "outcome_sha": "3690526492c86674f5ce798d0c26aeb40af21eaf98e5e108f56de4aa93a984fa",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "76a368986e4633d7a2fee4d87ead6829044a61eb25643589dd84de6b1afeeb69",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "sweep-drain-condense": {
-      "outcome_sha": "155d7fedff145a38d644b0cac8e106908aaa4ae45a4ae57c1b01c75553d58042",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "a6cac1b6772139e3a271ce7fcd2ef358209a79cbc025847e5e381c87dcca1d84",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "sweep-fresh-tail-yield": {
-      "outcome_sha": "91c4b92bf3ce98f3e2dbefb54d60753982f0c3ba816e1b2d4a0fa71a63bba8ba",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "7a894a0fb174b395e1142a3099d15f87ac08643998642d20e78c5bb8f82a0ded",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "sweep-pass-budget": {
-      "outcome_sha": "d79f1a6f77aac32d0384e169497c2d104d8d6b07acebcf0f4cadcfdb5573d521",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "125768ebff16ffb74c74ab0740c60928138b1d6a3154e471f4968cfeb54df18d",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "sweep-pre-leaf-condensation": {
-      "outcome_sha": "d1f78a239dd545370a0a7df3d0e35aa5e331b039e9281e879c4f7a75c88b3e0a",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "804bf3f4a6d58293c2657a08cf6772b1d3e42451a3dcb4840b9e00cb0870d7f8",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "tool-pair-groups": {
-      "outcome_sha": "8224a31d0b44805394ad8cc69c6cbe790480db0afdf4df8e9f019f5cfec44f9b",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "0b9dbd46fb4bd4e880fad78481c13746d88ff8dada64e55a9973f2ea8dfb8b69",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "unattributed-rotated-history": {
-      "outcome_sha": "e8ae0ec491113ba88a9e3a8d5be31daf9bb297232b6255ef6539fc4e84d807e5",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "9fd3ef158fcbc25a19338c01a1242605febcfa89c86462f1d0299cad669ddc02",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "unknown-window-default-target": {
-      "outcome_sha": "4a8d35bd9eef593387eba2471aac071344409f7ea1cfdef77ae671f7160592ab",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "7a5022d608f8a05f72f39a6c5f6a3ce9d842c87d3ccc7f58299f75c18108f2f1",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "unthresholded-default-target": {
-      "outcome_sha": "4a8d35bd9eef593387eba2471aac071344409f7ea1cfdef77ae671f7160592ab",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "7a5022d608f8a05f72f39a6c5f6a3ce9d842c87d3ccc7f58299f75c18108f2f1",
+      "reason": "R3a: event-span columns written at publication (#3333) #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "stop-resumed-anchor": {
       "outcome_sha": "142e3a8e0968bfef2d3498414025a94c2a068aa23b6ddbb36d1f27e94c93dcb4",
@@ -1799,8 +1799,8 @@
   },
   "assembly": {
     "compress-scaffold": {
-      "outcome_sha": "16cf7a82af6cc02cb1df223c43f5b8012d703c507373cb1b97174df68099385a",
-      "reason": "R3a: event-span columns written at publication (#3333) #3892: the index for five more languages adds its table, its view, its state and one migration step to every new store; no message, summary, return value or model call changed."
+      "outcome_sha": "02d29f22f2838958c0bea46abdd9b19eeb70895bb77a1399ab413a46636706ae",
+      "reason": "R3a: event-span columns written at publication (#3333) #3892: the index for five more languages adds its table, its view, its state and one migration step to every new store; no message, summary, return value or model call changed. #3663: each new summary ends with a line of its message numbers and day above the expansion hint; the calls and the stored messages are the same."
     },
     "leading-reply-kept": {
       "outcome_sha": "7ba0351daf12560da70ebc450c2b30beb3d5d1c186f82ab88ee8a442e0860c9e",

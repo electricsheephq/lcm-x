@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import pytest
 
 from hermes_lcm import escalation, leaf_prep
+from hermes_lcm.summary_stamps import without_span
 from hermes_lcm.tokens import count_tokens
 from tests.test_787_slice1_background_leaf_prep import _crossing_view, _engine, _turn_end
 from tests.test_summary_coverage_line import (
@@ -24,7 +25,9 @@ def _dated_view(instance):
     return view
 
 
-def _assert_stored(node, expected):
+def _assert_stored(node, expected, messages=None):
+    messages = messages or node.source_ids
+    expected = expected.removesuffix(HINT) + f"\n#{min(messages)}-{max(messages)}, 2026-11-24/25" + HINT
     assert node.summary == expected
     assert node.token_count == count_tokens(expected)
 
@@ -73,7 +76,7 @@ def test_missing_input_labels_do_not_turn_a_number_into_a_message_date(tmp_path,
         _compress(instance, view)
         leaf = _nodes(instance)[0]
         assert first in leaf.source_ids
-        assert leaf.summary == reply
+        _assert_stored(leaf, reply)
     finally:
         instance.shutdown()
 
@@ -114,7 +117,8 @@ def test_merge_keeps_old_citations_and_omits_copied_coverage(tmp_path, monkeypat
         monkeypatch.setattr(escalation, "_invoke_summary_llm", lambda *a, **k: reply)
         instance._config.summary_citation_dates = True
         instance._condense_summary_nodes(leaves[:2])
-        assert all(instance._dag.get_node(n.node_id).summary == old for n in leaves)
-        _assert_stored(_nodes(instance)[-1], expected)
+        assert all(without_span(instance._dag.get_node(n.node_id).summary) == old for n in leaves)
+        # A merged summary names the messages below its sources, once.
+        _assert_stored(_nodes(instance)[-1], expected, [sid for n in leaves[:2] for sid in n.source_ids])
     finally:
         instance.shutdown()

@@ -17,6 +17,21 @@ def part(text, query=QUESTION):
     return summary_part(text, question_words(query), 300)
 
 
+@pytest.mark.parametrize("when", ["", " on 26 December 2026"])
+def test_source_numbers_do_not_move_the_answer(when):
+    question = f"What paint did we choose{when}?"
+    changed = []
+    for i in range(30):
+        body = FILL * (5 + i) + "- Paint: decided on green." + ("\n" + FILL * 6 if i % 2 else "")
+        hint = "\nExpand for details about: paint" if i % 3 else ""
+        expected = part(body + hint, question)
+        assert "decided on green" in expected
+        shown = part(body + f"\n#{100 + i}-{200 + i}, 2026-12-26" + hint, question)
+        if shown != expected:
+            changed.append((i, "decided on green" in shown))
+    assert not changed, (len(changed), "answers missing", sum(not found for _, found in changed))
+
+
 def test_the_line_that_answers_is_shown_from_its_start():
     text = FILL * 6 + ANSWER + FILL * 6
     assert part(text) == text[420:720] and part(text).startswith(ANSWER)

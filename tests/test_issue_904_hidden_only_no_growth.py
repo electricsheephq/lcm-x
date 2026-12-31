@@ -1,7 +1,7 @@
 """#904: publish hidden leaves without growing the host view or spending its turn budget."""
 
 from copy import deepcopy
-from tests.old_form import old_form
+from tests.old_form import old_form, without_spans
 import hashlib
 import json
 import logging
@@ -61,6 +61,37 @@ def _hidden_view(instance):
 
 def _compress(instance, host):
     return instance.compress(host, current_tokens=count_messages_tokens(host))
+
+
+def test_short_visible_reply_gets_a_span_for_the_large_hidden_question(engine):
+    instance, _ = engine
+    history = _history(5)
+    history[1]["content"] = "Yes."
+    instance._ingest_messages(history)
+    out = _compress(instance, history[1:])
+    node, = instance._dag.get_session_nodes(instance._session_id)
+    assert node.source_ids == [1, 2]
+    assert "\n#1-2, " in node.summary
+    assert out and out[-2:] == history[-2:]
+
+
+def test_a_retry_with_fewer_messages_gets_no_span_for_the_ones_it_left(engine, monkeypatch):
+    instance, _ = engine
+    history = _history(6)
+    history[0]["content"], history[1]["content"] = "Yes.", "Ok."
+    instance._ingest_messages(history)
+    chosen = []
+
+    def retried(chunk, **kwargs):  # The model refused the long piece, then took its first two messages.
+        chosen.append(count_messages_tokens(chunk))
+        part = chunk[:2]
+        return part, count_messages_tokens(part), "Yes. Ok.", 1, 1
+
+    monkeypatch.setattr(instance, "_summarize_leaf_chunk_with_rescue", retried)
+    _compress(instance, history)
+    node = instance._dag.get_session_nodes(instance._session_id)[0]
+    assert chosen[0] > 300 and node.source_ids == [1, 2]
+    assert node.summary == "Yes. Ok."
 
 
 def test_hidden_only_returns_identical_list_and_holds_attempts(engine, caplog):
@@ -211,7 +242,7 @@ def test_host_consuming_pass_is_byte_identical_to_922_base(engine):
     assert count_messages_tokens(result) < count_messages_tokens(host)
     assert instance._store_complete_frontier() > 0
     assert instance._no_progress_hold is None
-    encoded = json.dumps(old_form(result), sort_keys=True, separators=(",", ":")).encode()
+    encoded = json.dumps(old_form(without_spans(result)), sort_keys=True, separators=(",", ":")).encode()
     # Captured on #922's exact base, 72044e2c, before implementing D2.
     assert hashlib.sha256(encoded).hexdigest() == "340d690302034752325b5f9f4579d96ffc8d39e31853c28e213ce29fb32bf489"
 

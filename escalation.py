@@ -29,7 +29,7 @@ from .summary_attempt import SummaryAttempt, SummaryContentFilterError, SummaryT
 # Re-exported for existing callers.
 from .summary_attempt import is_summary_content_filter_error, is_summary_context_length_error, is_summary_route_config_error  # noqa: F401
 from .summary_outcome import SummaryOutcomeFacts, SummaryOutcomeKind, classify_summary_outcome, is_budget_cut
-from .summary_stamps import StampedLeafText
+from .summary_stamps import StampedLeafText, _SUMMARY_EXPAND_HINT_RE
 from .tokens import count_tokens
 
 logger = logging.getLogger(__name__)
@@ -622,7 +622,6 @@ def _sanitize_reasoning_summary(text: str) -> str:
 
 _SUMMARY_CONTENT_SEPARATOR = "\n\nCONTENT:\n"
 _SUMMARY_NONCE_BYTES = 16
-_SUMMARY_EXPAND_HINT_RE = re.compile(r"(?i)^Expand for details about:\s+\S.*$")
 
 
 # Alternating letters and digits put each hex character in its own token

@@ -23,3 +23,17 @@ def old_form(rows):
             rows[:2] = [joined]
         break
     return rows
+
+
+def without_rendered_spans(text):
+    """Remove only a range immediately before a rendered summary's closing hint."""
+    import re
+    from hermes_lcm.summary_stamps import without_span
+
+    return re.sub(r"\n#\d+-\d+[^\n]*(?:\nExpand for details about:[^\n]*)?(?=\n\[Expand for details: )",
+                  lambda match: without_span(match[0]), text)
+
+
+def without_spans(rows):
+    return [dict(row, content=without_rendered_spans(row["content"]))
+            if row.get("role") == "user" and isinstance(row.get("content"), str) else row for row in rows]

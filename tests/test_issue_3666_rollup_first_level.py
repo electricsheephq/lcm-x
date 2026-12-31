@@ -90,6 +90,13 @@ def _build(parts, fn, day, model, **kwargs):
     return fn(store, dag, config, SCOPE, day, summarizer=model, **kwargs)
 
 
+def test_first_level_day_copy_omits_source_numbers(parts):
+    _node(parts[1], "Green.\n#12-15, 2026-11-02", [_ts(MONDAY)])
+    # Copy the body only. A copy including the request headers is refused.
+    row = _build(parts, build_day, MONDAY, lambda text, **kw: (text[text.index("Green."):], 1))
+    assert row["summary"] == "Green."
+
+
 class Model:
     def __init__(self, answer="Dated account."):
         self.answer = answer
@@ -100,6 +107,14 @@ class Model:
         if callable(self.answer):
             return self.answer(text, kwargs)
         return self.answer, 1
+
+
+def test_week_omits_source_numbers_copied_into_an_older_day(parts):
+    _node(parts[1], "Green.", [_ts(MONDAY)])
+    _build(parts, build_day, MONDAY, Model("Green.\n#12-15, 2026-11-02"))
+    model = Model()
+    _build(parts, build_week, MONDAY, model)
+    assert "Green." in model.requests[0] and "#12-15" not in model.requests[0]
 
 
 @pytest.fixture

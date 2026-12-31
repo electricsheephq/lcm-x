@@ -18,7 +18,8 @@ def test_running_tools_keep_the_ordinary_compaction_policy(tmp_path, monkeypatch
         question = "Question 1: please check every file. " + turns.prose(300, seed=1)
         host.add(turns.user(question))
         # On main these no-system turns can fill the window before step 90.
-        stops = {(24_000, False): 50, (24_000, True): 76, (23_000, False): 75}
+        # 23,000: 75 before the summaries got a line with their message numbers (#3663). The line takes room.
+        stops = {(24_000, False): 50, (24_000, True): 76, (23_000, False): 72}
         minimum = 90 if system else stops.get((fixed, burst), 90)
         for i in range(90):
             if not host.request():

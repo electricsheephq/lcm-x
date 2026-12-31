@@ -22,6 +22,7 @@ from hermes_lcm.engine_registry import (
     ActiveEngineUseStatus, use_active_lcm_engine, use_cold_lcm_engine, use_lcm_engine,
 )
 from hermes_lcm.lifecycle_state import LifecyclePublicationConflictError, reowned_session_rows_key
+from hermes_lcm.summary_stamps import without_span
 from hermes_lcm.tokens import count_messages_tokens
 from hermes_lcm.tools import lcm_grep
 from tests.engine_helpers import _FakeTimeoutRegexEngine
@@ -235,7 +236,7 @@ def test_gateway_leaf_preserves_base_coverage_with_identity_anchor_disabled(open
                   sha256(row["content"].encode()).hexdigest()) for row in _rows(engine)],
     }))
     assert engine.last_compression_status == "compacted"
-    assert [(node.source_type, node.source_ids, node.summary) for node in leaves] == [
+    assert [(node.source_type, node.source_ids, without_span(node.summary)) for node in leaves] == [
         ("messages", [18, 19, 20, 21, 22], "Cobalt summary."),
     ]
     assert _frontier(engine) == 22

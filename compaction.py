@@ -106,6 +106,7 @@ from .summary_stamps import (
     stamped_leaf_transcript_cap,
     summary_policy_context,
     warn_summary_annotation,
+    with_span,
 )
 from .survival_fit import _RECOVERY_THRESHOLD_SHARE
 from .tokens import count_message_tokens, count_messages_tokens, count_tokens
@@ -5885,6 +5886,7 @@ class CompactionMixin:
         leaf.compacted_chunk, leaf.compacted_positions, leaf.source_lookup_chunk, leaf.source_store_ids, leaf.consumed_store_ids = consumption
         leaf.selected_raw_len = len(leaf.source_lookup_chunk)
         note = leaf.cover_note
+        summarized_tokens = leaf.source_tokens  # what the model read, hidden rows too; a retry can have taken fewer rows
         leaf.source_tokens = note.source_tokens if note is not None else count_messages_tokens(leaf.source_lookup_chunk)
         if not leaf.consumed_store_ids or (rematched and not leaf.source_store_ids):
             # #1141: oldest-prefix rescue can discard the last durable source.
@@ -5908,6 +5910,10 @@ class CompactionMixin:
                 leaf.selected_raw_len = end if end <= first_unproved else 0
         leaf.remaining_messages = state.working_messages[leaf.leading_anchor_count + leaf.selected_raw_len:]
         earliest_at, latest_at = note.time_bounds if note is not None else self._store.get_time_bounds(leaf.source_store_ids)
+        if leaf.prepared is None and note is None and leaf.summary_input_chunk:
+            leaf.summary_text = with_span(self._store.connection, leaf.source_store_ids, "messages",
+                                          leaf.summary_text, self._config, summarized_tokens,
+                                          self._active_leaf_budget_cache())
         leaf.summary_tokens = count_tokens(leaf.summary_text)
 
         leaf.node = SummaryNode(
