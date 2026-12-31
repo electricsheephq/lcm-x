@@ -65,7 +65,7 @@ def test_threshold_full_sweep_is_active_by_default(tmp_path, monkeypatch):
         })
     calls = []
 
-    def fake_leaf(chunk, focus_topic=None, deadline=None, *, ordinary_budget=None):
+    def fake_leaf(chunk, focus_topic=None, deadline=None, *, stamps=None, policy_context="", ordinary_budget=None):
         assert ordinary_budget == 24_000
         del focus_topic, deadline
         source_tokens = count_messages_tokens(chunk)

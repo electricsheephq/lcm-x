@@ -1,4 +1,4 @@
-"""#646: summariser prompt v2 behind ``summary_prompt_version`` (default 1).
+"""#646: summariser prompt v2 behind ``summary_prompt_version`` (default 4).
 
 Version 1 must stay byte-identical to the v0.24.6 prompts and 2x ceiling; the
 golden fixture was captured from the untouched base tree, not from this code.
@@ -179,12 +179,12 @@ def test_v2_depth_guidance():
 
 # -- T6: config ------------------------------------------------------------------------------------------
 
-def test_config_default_is_version_1(tmp_path, monkeypatch):
+def test_config_default_is_version_4(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.delenv("LCM_SUMMARY_PROMPT_VERSION", raising=False)
-    assert LCMConfig().summary_prompt_version == 1
+    assert LCMConfig().summary_prompt_version == 4
     config = LCMConfig.from_env()
-    assert config.summary_prompt_version == 1
+    assert config.summary_prompt_version == 4
     assert config.config_sources["summary_prompt_version"] == "default"
     assert not any("LCM_SUMMARY_PROMPT_VERSION" in w for w in config.config_source_warnings)
 
@@ -198,11 +198,11 @@ def test_config_env_2_selects_version_2(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("raw", ["6", "abc"])
-def test_config_unsupported_value_falls_back_to_1_with_a_warning(tmp_path, monkeypatch, raw):
+def test_config_unsupported_value_falls_back_to_4_with_a_warning(tmp_path, monkeypatch, raw):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("LCM_SUMMARY_PROMPT_VERSION", raw)
     config = LCMConfig.from_env()
-    assert config.summary_prompt_version == 1
+    assert config.summary_prompt_version == 4
     assert config.config_sources["summary_prompt_version"] == "default"
     assert any("LCM_SUMMARY_PROMPT_VERSION" in w for w in config.config_source_warnings)
 
@@ -256,7 +256,7 @@ def test_engine_passes_the_version_at_the_condensation_site(v2_engine, monkeypat
 
 
 def test_rollups_follow_the_configured_version():
-    assert _summary_controls(LCMConfig())["prompt_version"] == 1
+    assert _summary_controls(LCMConfig())["prompt_version"] == 4
     assert _summary_controls(LCMConfig(summary_prompt_version=2))["prompt_version"] == 2
 
 

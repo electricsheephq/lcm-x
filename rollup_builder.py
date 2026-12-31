@@ -29,7 +29,6 @@ from .rollup_store import (
 )
 from .sqlite_util import _sqlite_savepoint
 from .summary_prefix import is_cover_note, load_legacy_coverage_line, verify_summary_prefix
-from .summary_stamps import strip_leading_coverage_lines
 from .tokens import count_tokens
 
 logger = logging.getLogger(__name__)
@@ -568,10 +567,6 @@ def _summarize_capped(
                     raise RollupContextLengthRefused(max(1, previous_tokens))
             reason = "copied rollup input" if summary == text else "summary at level 3"
             raise RollupLevel3NotStored(max(1, previous_tokens), reason=reason)
-        if getattr(config, "summary_coverage_line", False):
-            summary = strip_leading_coverage_lines(summary)
-            if not summary.strip():
-                raise (escalation.LargeSummaryInputRejected if one_try else ValueError)("empty rollup summary")
         summary_tokens = count_tokens(summary)
         if summary_tokens <= hard_max:
             break

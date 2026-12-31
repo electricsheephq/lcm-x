@@ -52,6 +52,7 @@ from .summary_attempt import is_summary_context_length_error, is_summary_quota_e
 from .summary_input_clip import share_previews
 from .summary_prefix import is_cover_note
 from .summary_stamps import (
+    StampedLeafText, dates_by_default, leaf_label_cap, summary_zone_name,
     DateAudit, SenderOrigins, TimeStamp, UserOriginTags, merge_append_source_ids, origin_tags_enabled,
     stamped_leaf_cost, stamped_leaf_transcript_cap, user_origin_flags, user_origin_snapshot, warn_summary_annotation,
 )
@@ -213,13 +214,24 @@ def route_fingerprint(config) -> str:
         )
     ]
     if getattr(config, "summary_input_stamps", False):
-        values.extend((True, getattr(config, "summary_time_zone", "UTC")))
-    if getattr(config, "summary_coverage_line", False):
-        values.append("summary_coverage_line")
+        values.extend((True, summary_zone_name(config)))
     if origin_tags_enabled(config):
         values.append(config.summary_sender_platforms)
     payload = json.dumps(values, ensure_ascii=False, separators=(",", ":"), default=str)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def route_matches(piece, config, fingerprint: str) -> bool:
+    """Keep the original fingerprint, including for a v1 piece carried across the date switch."""
+    if piece.route_fingerprint == fingerprint:
+        return True
+    if not (config.summary_prompt_version == 4 and config.summary_input_stamps):
+        return False
+    # Change only the old date defaults. The model, sizing, policy, privacy settings and all source checks still apply.
+    previous = copy.copy(config)
+    previous.summary_prompt_version = 1
+    previous.summary_input_stamps = False
+    return piece.route_fingerprint == route_fingerprint(previous)
 
 
 def _decoded(calls):
@@ -281,7 +293,7 @@ def working_leaf_chunk_tokens(config, context_length: int) -> int:
     """The foreground's sweep chunk (compaction.py ``_working_leaf_chunk_tokens``) from a snapshot."""
     base = max(1, config.leaf_chunk_tokens)
     ctx_cap = max(1, int(context_length * 0.4)) if context_length >= 50_000 else None
-    if ctx_cap is not None and getattr(config, "summary_input_stamps", False):
+    if ctx_cap is not None and getattr(config, "summary_input_stamps", False) and not dates_by_default(config):
         ctx_cap = stamped_leaf_transcript_cap(config, ctx_cap)
     if ctx_cap is not None and base > ctx_cap:
         base = ctx_cap
@@ -751,7 +763,7 @@ class _LeafPrep:
             for ids, merge in list(merges.items()):
                 sources = [current.get(node_id) for node_id in ids]
                 if (
-                    merge.route_fingerprint != fingerprint
+                    not route_matches(merge, config, fingerprint)
                     or any(node is None or node.depth != merge.source_depth for node in sources)
                     or merge.source_digest != merge_source_digest(sources)
                     or (selected != ids and set(selected) == set(ids))
@@ -1261,7 +1273,7 @@ class _LeafPrep:
             return False
         bounds = levels(job.threshold_tokens, job.context_length, job.config.leaf_chunk_tokens)
         freed = sum(leaf.source_tokens - leaf.summary_tokens for leaf in self.peek_leaf_chain(job)
-                    if leaf.route_fingerprint == job.fingerprint)
+                    if route_matches(leaf, job.config, job.fingerprint))
         return bounds is not None and freed >= job.threshold_tokens - bounds[1]
 
     def _prepare_merges(self, job: _Job, conn: sqlite3.Connection) -> None:
@@ -1276,7 +1288,7 @@ class _LeafPrep:
             with self._condition:
                 merges = self._merges.get(job.key, {})
                 cached = merges.get(ids)
-                if cached and (cached.source_digest, cached.route_fingerprint) == signature:
+                if cached and cached.source_digest == digest and route_matches(cached, config, job.fingerprint):
                     if self._generations.get(job.db_path, 0) != job.generation:
                         return
                     merges[ids] = merges.pop(ids)
@@ -1361,6 +1373,7 @@ class _LeafPrep:
         from .head_copy import is_known_head_copy
         from .summary_stamps import (
             best_row_time,
+            carried_stamp_ids,
             leaf_policy_context,
             stamps_from_row_times,
             summary_policy_context,
@@ -1452,9 +1465,10 @@ class _LeafPrep:
                     index: merge_append_source_ids(row["store_id"], merge_append_bases)
                     for index, row in enumerate(rows)
                 }
+                carried = carried_stamp_ids(conn, list(stamp_rows))
                 times = {
                     source_id: best_row_time(stamp_rows[source_id].get("timestamp"),
-                                             stamp_rows[source_id].get("observed_at"))
+                                             stamp_rows[source_id].get("observed_at"), carried=source_id in carried)
                     for source_id in {sid for ids in stamp_groups.values() for sid in ids}
                 }
                 budget_stamps = stamps_from_row_times(stamp_groups, times)
@@ -1462,7 +1476,8 @@ class _LeafPrep:
                 warn_summary_annotation("prepared leaf stamps", exc)
             else:
                 cost = stamped_leaf_cost(config, budget_stamps, reserve_user_tag=True)
-                stored_charges = [cost(message, stamp_key=index) for index, message in enumerate(messages)]
+                if not dates_by_default(config):
+                    stored_charges = [cost(message, stamp_key=index) for index, message in enumerate(messages)]
         sizing_config = (
             replace(config, summary_input_stamps=False)
             if config.summary_input_stamps and stored_charges is None else config
@@ -1499,7 +1514,7 @@ class _LeafPrep:
             if (
                 tuple(covered) != leaf.covered_store_ids
                 or current != leaf.coverage_digest
-                or leaf.route_fingerprint != job.fingerprint
+                or not route_matches(leaf, job.config, job.fingerprint)
             ):
                 with self._condition:
                     self.counters["wasted"] += len(chain) - index
@@ -1768,6 +1783,7 @@ class _LeafPrep:
                     if stored_charges is not None else None
                 )
                 rescue_cost = (lambda row: charges[id(row)]) if charges is not None else None
+                stamped_rescue = rescue_cost is not None or (dates_by_default(config) and bool(stamps))
 
                 def next_rescue_chunk(batch, tokens, final=False):
                     smaller = _next_leaf_rescue_chunk_for(
@@ -1781,7 +1797,7 @@ class _LeafPrep:
                     prefix = smaller[:stop]
                     return prefix if sum(map(rescue_cost or count_message_tokens, prefix)) >= least else smaller
 
-                def serialize(batch, budget_tokens=None, previews=True):
+                def serialize(batch, budget_tokens=None, previews=True, plain=False):
                     if piece_limit < (budget_tokens or config.leaf_chunk_tokens):
                         budget_tokens = piece_limit
                     saved, budget = {}, budget_tokens or config.leaf_chunk_tokens
@@ -1799,8 +1815,13 @@ class _LeafPrep:
                         budget_tokens=budget_tokens,
                         **({"previews": False} if not previews else {}),
                         **saved,
-                        **({"stamps": [stamps.get(id(message)) for message in batch]} if stamps else {}),
+                        **({"stamps": [stamps.get(id(message)) for message in batch]} if stamps and not plain else {}),
                     )
+
+                def label_cap():
+                    # A size refusal can lower the model's limit before the very next attempt.
+                    limit = min(piece_limit, self._piece_limits.get((job.route_identity, model), math.inf))
+                    return leaf_label_cap(job.context_length, limit if math.isfinite(limit) else None)
 
                 with stamped_rescue_budget(config, stamps, cost=rescue_cost):
                     result = summarize_leaf_chunk_with_rescue(
@@ -1812,6 +1833,8 @@ class _LeafPrep:
                                               job, kept=kept, first_id=first_id),
                         serialize=serialize,
                         leaf_paces=job.leaf_paces,
+                        **({"label_cap": label_cap}
+                           if dates_by_default(config) and stamps else {}),
                         **({"hidden_summary_budget": max(config.leaf_chunk_tokens, extended_budget),
                             "hidden_summary_route": route, "prepared_fallback": fallback - position}
                            if extended_budget is not None else {}),
@@ -1827,7 +1850,7 @@ class _LeafPrep:
                         **({"policy_context": policy_context} if policy_context else {}),
                         **({"date_audit_out": date_audits} if getattr(config, "summary_prompt_version", 1) == 5 else {}),
                         **({"starts_with_merge_pair": lambda _batch: starts_next_merge(rows[position], rows[position + 1])}
-                           if rescue_cost is not None and position + 1 < end else {}),
+                           if stamped_rescue and position + 1 < end else {}),
                     )
             except LeafPrepUnavailable:
                 if extended_budget is not None and not job.again_at:  # set by a quota stop: ask nothing more now
@@ -1847,7 +1870,7 @@ class _LeafPrep:
             # The stamped rescue can split a leading merge-append pair after a size refusal.
             # Its prefix must still end at a host boundary before it can be promoted.
             if not unit_end(
-                position + len(covered_rows), keep_merge_pair=stored_charges is None,
+                position + len(covered_rows), keep_merge_pair=not stamped_rescue,
             ):
                 return  # a rescue prefix that ends inside a host unit could never be promoted
             start = chain[-1].covered_end if chain else job.frontier
@@ -2041,6 +2064,9 @@ class _PrepCall:
                 key = self.job.route_identity, model
                 limits = self.state._piece_limits
                 refused = is_summary_context_length_error(result.error)
+                # A refusal of optional labels says nothing about the limit for plain pieces.
+                if refused and dates_by_default(self.job.config) and isinstance(prompt, StampedLeafText):
+                    return result
                 error = str(result.error).lower()
                 timeout = isinstance(result.error, TimeoutError) or "timed out" in error or "timeout" in error
                 if refused or (timeout and not self.job.leaf_paces.get(model)
@@ -2289,7 +2315,6 @@ def _enqueue(engine, history, tokens: int, threshold: int, window: int) -> bool:
 
 def _cut_publisher(engine, job, cut):
     from .sqlite_util import _is_ingest_busy_error, _temporary_sqlite_busy_timeout
-    from .summary_stamps import citation_dates_enabled, with_coverage_line
 
     owner, call, turn = weakref.ref(engine), engine._compress_calls, _LEAF_PREP._turn_ends.get(job.key)
     def publish(leaf, rows):
@@ -2319,9 +2344,6 @@ def _cut_publisher(engine, job, cut):
                     or _LEAF_PREP._turn_ends.get(job.key) != turn or not e._config.background_leaf_prep_enabled):
                 return False
             text = leaf.summary
-            if job.config.summary_coverage_line:
-                text = with_coverage_line(e._store.connection, ids, "messages", text, job.config.summary_time_zone,
-                                       deterministic=leaf.level == 3, citation_dates=citation_dates_enabled(job.config))
             first, last = e._store.get_time_bounds(ids)
             node = SummaryNode(session_id=job.session_id, summary=text, source_ids=ids, token_count=count_tokens(text),
                                source_token_count=leaf.source_tokens, earliest_at=first, latest_at=last,
@@ -2403,7 +2425,7 @@ def restore(engine) -> bool:
             if leaf.covered_end <= cursor and not leaves:
                 continue  # used just before the process ended
             if (leaf.session_id != engine._session_id or leaf.start_frontier != cursor
-                    or leaf.route_fingerprint != fingerprint
+                    or not route_matches(leaf, engine._config, fingerprint)
                     or committed_coverage_digest(engine._store.connection, leaf.covered_store_ids) != leaf.coverage_digest):
                 break
             leaves.append(leaf)
@@ -2411,7 +2433,7 @@ def restore(engine) -> bool:
         frontier = {node.node_id: node for node in engine._summary_frontier_nodes()}
         for merge in (PreparedMerge(**fields) for fields in saved_merges):
             sources = [frontier.get(node_id) for node_id in merge.source_ids]
-            if merge.route_fingerprint == fingerprint and None not in sources and (
+            if route_matches(merge, engine._config, fingerprint) and None not in sources and (
                     merge.source_digest == merge_source_digest(sources)):
                 merges.append(merge)
     except sqlite3.Error as exc:

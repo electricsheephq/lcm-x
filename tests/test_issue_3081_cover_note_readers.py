@@ -168,7 +168,7 @@ def test_note_has_no_legacy_coverage_line(engine, insert_node):
     instance._config.summary_coverage_line_legacy = True
     leaf = insert_node(instance)
     note = insert_node(instance, note=True)
-    assert "Covers: " in instance._render_summary_part(leaf, persist=True)
+    assert "Covers: " not in instance._render_summary_part(leaf, persist=True)
     assert "Covers: " not in instance._render_summary_part(note, persist=True)
     assert instance._store.read_metadata_json(legacy_coverage_key(note.node_id)) is None
 

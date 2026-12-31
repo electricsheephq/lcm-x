@@ -255,6 +255,7 @@ def _all_its_calls(sweep, provider, told=35_000, **settings):
 
 @pytest.mark.parametrize(("others", "limit"), [(False, 4), (True, 4), (False, None)],
                          ids=["alone", "another chat with turns", "only the merges find none left"])
+@pytest.mark.usefixtures("fixed_summary_time")
 def test_a_quiet_chat_goes_on_when_there_are_calls_again(sweep, provider, later, others, limit):
     """Without a turn of its own, until all is ready. Nothing is asked twice, and no more than the limit in a window."""
     all_asked, all_ready = _all_its_calls(sweep, provider)
@@ -303,6 +304,7 @@ def test_a_model_that_never_answers_is_not_asked_for_ever(sweep, provider, later
 
 
 @pytest.mark.parametrize("kind", ["leaf", "merge"])
+@pytest.mark.usefixtures("fixed_summary_time")
 def test_a_turn_that_stops_the_same_summary_ten_times_only_delays_it(sweep, provider, monkeypatch, kind):
     """The turn begins when the summary is already begun, just before its call. That isn't the summary's own failure."""
     all_asked, all_ready = _all_its_calls(sweep, provider)
@@ -384,6 +386,7 @@ def test_every_waiting_chat_gets_calls(sweep, provider, later, chats):
 
 @pytest.mark.parametrize("merges", [False, True], ids=["leaves only", "with merges"])
 @pytest.mark.parametrize("backoff", [False, True], ids=["one call left", "in its backoff"])
+@pytest.mark.usefixtures("fixed_summary_time")
 def test_calls_that_the_foreground_may_need_only_delay_a_job(sweep, provider, later, backoff, merges):
     all_asked, all_ready = _all_its_calls(sweep, provider, told=36_001, background_merge_prep_enabled=merges)
     engine, asked = sweep(leaves=64, **{**ON, "background_merge_prep_enabled": merges}), []
@@ -435,6 +438,7 @@ def test_a_waiting_job_ends_when_its_chat_goes_on(sweep, provider, later):
     assert len(asked) == 2 and not leaf_prep._LEAF_PREP._jobs
 
 
+@pytest.mark.usefixtures("fixed_summary_time")
 def test_a_quota_stop_in_another_chat_only_delays(sweep, provider, later):
     all_asked, _ = _all_its_calls(sweep, provider)
     engine, asked = sweep(leaves=64, **ON), []

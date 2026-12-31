@@ -80,3 +80,22 @@ def test_picture_prefix_is_prepared_before_the_next_turn_crosses_the_threshold(c
     prepared, = leaf_prep.ready_chain(chat._store.db_path, "conv", 0)
     assert prepared.summary == SUMMARY
     assert len(prepared.covered_store_ids) % 4 in (0, 3)  # after an answer or a complete call and result
+
+
+def test_first_retry_obeys_the_limit_just_learned_from_a_refusal(chat, provider):
+    prompts = []
+
+    def refuse_large_piece(prompt):
+        prompts.append(prompt)
+        if tokens.count_tokens(prompt) > 35_000:
+            raise ValueError("context_length_exceeded")
+        return SUMMARY
+
+    provider.result = refuse_large_piece
+    sizes = _prepare(chat, _view(130))
+    assert 28_000 < sizes[0] <= 30_000
+    assert "Now:" in prompts[0]
+    # The worker learned a ceiling of three quarters of the first piece. The plain prefix fills it.
+    retry = next(p for p in prompts if tokens.count_tokens(p) <= 35_000)
+    assert "Now:" not in retry
+    assert tokens.count_tokens(retry) <= 30_000

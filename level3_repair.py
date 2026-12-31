@@ -18,7 +18,6 @@ from .escalation import (
 )
 from .maintenance import backup_database
 from .message_content import canonical_text
-from .summary_stamps import warn_summary_annotation, with_coverage_line
 from .tokens import count_messages_tokens, count_tokens
 from .vector_store import VectorStore
 
@@ -172,27 +171,14 @@ def _summarise_group(engine, rows, group, result, spend_guard) -> tuple[dict[int
 def _commit_group(engine, rows, group, new) -> str:
     """Replace the group's texts in place in one transaction; return why it was rolled back, or "" once committed."""
     conn, group_json = engine._dag.connection, json.dumps(group)
-    cfg = engine._config
     tables = {row[0] for row in conn.execute(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('nodes_fts', ?)", (_PROVENANCE_TABLE,))}
     with engine._dag._db_lock:
-        # A failed optional coverage query can make SQLite roll back the transaction.
-        # Finish annotations before opening the transaction for the group.
         updates = []
         for node_id in group:
             text, tokens, level, source_tokens, model = new[node_id]
             text = canonical_text(text)
             expand_hint = engine._extract_expand_hint(text)
-            if getattr(cfg, "summary_coverage_line", False):
-                try:
-                    source_ids, source_type = rows[node_id][5:7]
-                    annotated = with_coverage_line(
-                        conn, json.loads(source_ids), source_type, text, getattr(cfg, "summary_time_zone", "UTC"),
-                    )
-                    tokens = count_tokens(annotated)
-                    text = annotated
-                except Exception as exc:
-                    warn_summary_annotation("repair coverage line", exc)
             updates.append((node_id, text, tokens, expand_hint, level, source_tokens, model))
 
         conn.execute("BEGIN IMMEDIATE")

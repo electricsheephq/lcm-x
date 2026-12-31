@@ -10,6 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.date_settings import PLAIN_SUMMARIES
+
 from hermes_lcm import host_uid_emit, leaf_prep, tokens
 from hermes_lcm.summary_input_clip import externalized_preview, share_previews
 from tests.test_787_slice1_background_leaf_prep import _engine, _frontier, _turn_end
@@ -70,7 +72,8 @@ def chat(tmp_path, provider, monkeypatch):
     monkeypatch.setattr(tokens, "count_tokens", REAL)  # as the size of the previews is counted
 
     def play(rows, *, ids="none", before=None, between=None, turns=80, route=None, window=1_000_000, **settings):
-        settings = {"leaf_chunk_tokens": 24_000, "context_threshold": 0.8, "l3_truncate_tokens": 512, "fresh_tail_count": 4,
+        settings = {**PLAIN_SUMMARIES, "leaf_chunk_tokens": 24_000, "context_threshold": 0.8,
+                    "l3_truncate_tokens": 512, "fresh_tail_count": 4,
                     "embeddings_enabled": False, "large_output_externalization_enabled": True,
                     "large_output_externalization_path": str(tmp_path / "payloads"), **settings}
         _ids(tmp_path, monkeypatch, ids)

@@ -254,7 +254,7 @@
     "recall_scan_budget_s": 0.0,
     "recall_scan_max_rows": 0,
     "recall_scan_rows": 25000,
-    "recall_summary_event_time": false,
+    "recall_summary_event_time": true,
     "rerank_enabled": false,
     "rerank_model": "rerank-2.5-lite",
     "reserve_tokens_floor": 0,
@@ -279,9 +279,6 @@
     "summary_circuit_breaker_cooldown_seconds": 300,
     "summary_circuit_breaker_failure_threshold": 2,
     "summary_circuit_breaker_rejection_threshold": 6,
-    "summary_citation_dates": false,
-    "summary_coverage_line": false,
-    "summary_coverage_line_legacy": false,
     "summary_fallback_models": [
       "fixture-a",
       "fixture-b"

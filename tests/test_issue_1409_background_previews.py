@@ -755,6 +755,7 @@ def test_worker_stops_at_missing_file_and_turn_finishes(worker_engine, monkeypat
 
 @pytest.mark.parametrize("role", ["user", "assistant"])
 @pytest.mark.parametrize("form", ["legacy", "noted", "pasted", "list_then_pasted", "pasted_then_list"])
+@pytest.mark.usefixtures("fixed_summary_time")
 def test_worker_defers_unknown_media_to_turn(worker_engine, tmp_path, monkeypatch, role, form):
     engine = worker_engine
     view, prompts = _worker_case(monkeypatch, {})

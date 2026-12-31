@@ -5,6 +5,8 @@ from copy import deepcopy
 
 import pytest
 
+from tests.date_settings import PLAIN_SUMMARIES
+
 import hermes_lcm.engine as engine_module
 import hermes_lcm.store_complete as store_complete
 from hermes_lcm.command import handle_lcm_command
@@ -42,11 +44,11 @@ def _late_row(engine, text):
     return store_id
 
 
-def _chat(tmp_path, *, turns=20, words=60, chunk=600, between=(), late=True):
+def _chat(tmp_path, *, turns=20, words=60, chunk=600, between=(), late=True, **settings):
     """Two covered turns, then our summary with TEXT behind it in one message, then the turns that still wait."""
     _state_db(tmp_path, [("S", None, None)])
     engine = _open(tmp_path, fresh_tail_count=4, leaf_chunk_tokens=chunk, survival_fit=False,
-                   dynamic_leaf_chunk_max=chunk, temporal_rollups_enabled=False)
+                   dynamic_leaf_chunk_max=chunk, temporal_rollups_enabled=False, **settings)
     waiting = _turns(2, turns, words)
     engine.ingest(deepcopy([*_turns(0, 2), *between, *waiting]))
     covered = [row["store_id"] for row in _rows(engine)][:4]
@@ -322,7 +324,7 @@ def test_shorter_second_try_is_asked_first_too(tmp_path, monkeypatch, lines):  #
     own before the others, so its summary could not be stored."""
     monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "shadow")
     monkeypatch.setattr(store_complete, "_SCAN_LIMIT", 2)
-    engine, head, waiting, _late = _chat(tmp_path, words=160)
+    engine, head, waiting, _late = _chat(tmp_path, words=160, **PLAIN_SUMMARIES)
     asked = []
 
     def respond(**kwargs):
@@ -343,7 +345,7 @@ def test_shorter_second_try_is_asked_first_too(tmp_path, monkeypatch, lines):  #
 def test_no_shorter_try_after_the_chat_has_changed(tmp_path, monkeypatch, mode):
     """A shorter try builds its text anew and writes large results to files under the chat of the moment (#3081)."""
     monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
-    engine, head, waiting, _late = _chat(tmp_path, words=160)
+    engine, head, waiting, _late = _chat(tmp_path, words=160, **PLAIN_SUMMARIES)
     asked = []
 
     def respond(**kwargs):

@@ -11,6 +11,7 @@ import pytest
 import hermes_lcm.engine as engine_module
 from hermes_lcm import message_patterns
 from hermes_lcm.tokens import count_messages_tokens
+from tests.date_settings import PLAIN_SUMMARIES
 from tests.harness import ScriptedSummarizer, make_engine
 from tests.test_issue_1742_fix_r1 import PatternEngine, _operator_copy
 from tests.test_issue_1742_fix_r2 import _reordered_store
@@ -65,7 +66,7 @@ def test_contradictory_pressure_yield_capture_is_config_incomplete(tmp_path, ena
 def test_public_compress_arms_yield_after_hold_and_min_observations(tmp_path, monkeypatch):
     calls = ScriptedSummarizer().install(monkeypatch)
     config = dict(leaf_chunk_tokens=60, fresh_tail_count=6, fresh_tail_max_tokens=0,
-                  fresh_tail_pressure_yield_min_observations=3, survival_fit=False)
+                  fresh_tail_pressure_yield_min_observations=3, survival_fit=False, **PLAIN_SUMMARIES)
     # Keep no-progress results unchanged so they arm the real hold; a survival
     # fit would shorten the view and avoid that hold before the next compress.
     window = 8500

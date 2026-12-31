@@ -2,6 +2,8 @@
 
 import pytest
 
+from tests.date_settings import PLAIN_SUMMARIES
+
 import hermes_lcm.engine as lcm_engine
 import hermes_lcm.tokens as tokens
 from hermes_lcm.config import LCMConfig
@@ -30,7 +32,7 @@ def case(request, tmp_path, monkeypatch):
     instance = LCMEngine(config=LCMConfig(
         database_path=str(tmp_path / "lcm.db"), leaf_chunk_tokens=leaf_chunk_tokens,
         l3_truncate_tokens=l3_truncate_tokens, fresh_tail_count=2, context_threshold=0.001,
-        threshold_full_sweep_enabled=False, max_assembly_tokens=100_000,
+        threshold_full_sweep_enabled=False, max_assembly_tokens=100_000, **PLAIN_SUMMARIES,
     ), hermes_home=str(tmp_path / "hermes-home"))
     try:
         yield instance, source

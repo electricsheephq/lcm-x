@@ -9,6 +9,8 @@ from threading import Event
 
 import pytest
 
+from tests.date_settings import PLAIN_SUMMARIES
+
 from hermes_lcm import engine as engine_module
 from hermes_lcm.dag import SummaryDAG, SummaryNode
 from tests.test_issue_2851_rebind_cursor import _view
@@ -28,7 +30,7 @@ def _summarize(*, text, depth, **kwargs):
 
 def _new_engine(tmp_path, *, sweep, **config):
     return _engine(tmp_path, embeddings_enabled=False, temporal_rollups_enabled=False,
-                   threshold_full_sweep_enabled=sweep, **config)
+                   threshold_full_sweep_enabled=sweep, **{**PLAIN_SUMMARIES, **config})
 
 
 def _nodes(engine):

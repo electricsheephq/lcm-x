@@ -115,7 +115,7 @@ def test_two_homes_keep_registration_values(host, load_profile, tmp_path, monkey
     monkeypatch.setenv("LCM_CONTEXT_THRESHOLD", "0.35")
     monkeypatch.setenv("LCM_EMBEDDINGS_ENABLED", "false")
     monkeypatch.setenv("VOYAGE_API_KEY", "fixture-launch")
-    monkeypatch.setenv("LCM_RECALL_SUMMARY_EVENT_TIME", "true")
+    monkeypatch.setenv("LCM_RECALL_SUMMARY_EVENT_TIME", "false")
     profiles = []
     for index, absolute, ratio, embeddings in [(0, 250000, 0.61, True), (1, 160000, 0.82, False)]:
         home = tmp_path / f"profile-{index}"
@@ -135,8 +135,8 @@ def test_two_homes_keep_registration_values(host, load_profile, tmp_path, monkey
         assert engine._hermes_home == str(home)
         assert engine._config.context_threshold == ratio
         assert engine._config.embeddings_enabled is embeddings
-        # A routed miss must retain the default, not the launch profile's true.
-        assert engine._config.recall_summary_event_time is False
+        # A routed miss must retain the default even when the launch profile opts out.
+        assert engine._config.recall_summary_event_time is True
         mapping["LCM_ABSOLUTE_THRESHOLD_TOKENS"] = "1"  # registration copied it
         config = sys.modules[module.__name__ + ".config"]
         provider_module = sys.modules[module.__name__ + ".embedding_provider"]

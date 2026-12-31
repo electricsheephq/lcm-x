@@ -30,6 +30,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.date_settings import PLAIN_SUMMARIES
 from tests.differential.paired import _load
 
 BASE = os.environ.get("LCMX_FIXEDWORK_BASE_TREE")
@@ -291,7 +292,9 @@ def _run(package, run, seed, clock):
         bootstrap.join_background_integrity_scans()
         bootstrap.join_background_stem_backfills()
     home = run / "home"
-    config = dict(database_path=str(run / "lcm.db"), fresh_tail_count=6, large_output_externalization_enabled=True,
+    # Compare memoization with the same prompt and stamp counters on both sides of the date switch.
+    config = dict(**PLAIN_SUMMARIES, database_path=str(run / "lcm.db"), fresh_tail_count=6,
+                  large_output_externalization_enabled=True,
                   large_output_externalization_threshold_chars=3000, large_output_externalization_path=str(run / "ext"),
                   # Off: the rollup maintenance and embedding threads write the store on their own schedule (a
                   # race, base-vs-base too); neither reads a replay identity.

@@ -9,6 +9,8 @@ from dataclasses import FrozenInstanceError, replace
 
 import pytest
 
+from tests.date_settings import PLAIN_SUMMARIES
+
 from hermes_lcm import compaction, escalation, leaf_prep, tokens
 from hermes_lcm import engine as lcm_engine
 from hermes_lcm.config import LCMConfig
@@ -38,6 +40,7 @@ def make_engine(tmp_path, prep):
 
     def make(**settings):
         config = LCMConfig(**{
+            **PLAIN_SUMMARIES,
             "database_path": str(tmp_path / f"store-{len(engines)}.db"),
             "background_leaf_prep_enabled": True,
             "background_merge_prep_enabled": True,

@@ -5,6 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.date_settings import PLAIN_SUMMARIES
+
 from hermes_lcm import escalation, leaf_prep, tokens
 from hermes_lcm.config import LCMConfig
 from tests.test_787_slice1_background_leaf_prep import (
@@ -47,8 +49,8 @@ def _chain(engine):
 
 @pytest.mark.parametrize("ratio", [0.0, 0.65, 0.70, 0.75])
 def test_legacy_levels_and_job_parity(run, ratio):
-    legacy = run()
-    configured = run(depth_target_ratio=ratio)
+    legacy = run(**PLAIN_SUMMARIES)
+    configured = run(depth_target_ratio=ratio, **PLAIN_SUMMARIES)
     for engine, view in (legacy, configured):
         _turn_end(engine, view)
     assert _chain(legacy[0]) == _chain(configured[0]) and _chain(legacy[0])

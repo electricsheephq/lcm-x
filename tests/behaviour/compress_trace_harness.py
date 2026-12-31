@@ -25,6 +25,7 @@ import tempfile
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -804,6 +805,9 @@ def install_clock(patch: pytest.MonkeyPatch, clock: Clock) -> None:
     for namespace in namespaces.values():
         if "time" in namespace:
             patch.setitem(namespace, "time", replacement)
+        if "_summary_now" in namespace:
+            # The writer reads datetime directly. Its prompt must use the same clock as the stored messages.
+            patch.setitem(namespace, "_summary_now", lambda: datetime.fromtimestamp(clock.wall(), timezone.utc))
 
 
 def connections(engine: Any) -> list[tuple[str, sqlite3.Connection]]:

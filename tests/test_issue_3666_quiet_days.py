@@ -688,20 +688,10 @@ def test_the_profile_goes_to_one_call_at_a_time_during_the_extra_try(world, monk
     assert row["status"] == "stale" and row["error"] is None and row["built_at"] is None
 
 
-@pytest.mark.parametrize("answer", ["over the maximum", "only a coverage line", "copy under a coverage line"])
-def test_a_reply_that_cannot_be_stored_leads_to_the_summaries(world, answer):
+def test_a_reply_over_the_maximum_leads_to_the_summaries(world):
     busy(world)
-    line = "Coverage: 2026-11-03\n"
-    world.config.summary_coverage_line = answer != "over the maximum"
-    strip = rollup_builder.strip_leading_coverage_lines
-    rollup_builder.strip_leading_coverage_lines = lambda text: text.removeprefix(line)
-    texts = {"over the maximum": lambda text: valves(8000), "only a coverage line": lambda text: line,
-             "copy under a coverage line": lambda text: line + text}
-    world.answer = lambda text, kwargs: (texts[answer](text) if kwargs.get("one_try") else "Dated account.", 1)
-    try:
-        assert world.build(TUESDAY)["summary"] == "Dated account."
-    finally:
-        rollup_builder.strip_leading_coverage_lines = strip
+    world.answer = lambda text, kwargs: (valves(8000) if kwargs.get("one_try") else "Dated account.", 1)
+    assert world.build(TUESDAY)["summary"] == "Dated account."
     assert ["valve" in request for request in world.requests] == [True, False]
 
 

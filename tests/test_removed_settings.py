@@ -15,6 +15,9 @@ from tests.test_issue_622_slow_load import _Ctx, _Manager, _install_host, _load_
 
 # One value for each removed setting that did something while the setting was alive.
 ONCE = {
+    "summary_citation_dates": "true",
+    "summary_coverage_line": "true",
+    "summary_coverage_line_legacy": "true",
     "preanswer_evidence_enabled": "true",
     "preanswer_evidence_mode": "requirements_v1",
     "selective_compiler_enabled": "true",

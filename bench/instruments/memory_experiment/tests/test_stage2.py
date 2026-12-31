@@ -160,14 +160,16 @@ def test_arm_A_is_the_assemblers_own_text(main, monkeypatch):
 
 @pytest.mark.parametrize("taken_out", [False, True])
 def test_dates_of_A_survive_a_slow_lookup(main, monkeypatch, taken_out):
-    """The product allows a date lookup 100 ms; here every reading of its clock moves it by a second."""
+    """The historical control must stay dated even when each clock read advances a second."""
     from hermes_lcm import engine as engine_module
 
     ticks = iter(range(10 ** 6))
     monkeypatch.setattr(engine_module, "time", SimpleNamespace(**{**vars(engine_module.time),
                                                                   "monotonic": lambda: float(next(ticks))}))
     if taken_out:
-        monkeypatch.setattr(prompt, "undeadlined", lambda derive: derive)
+        from hermes_lcm.summary_prefix import _summary_part_text
+
+        monkeypatch.setattr(prompt, "_dated_part", lambda engine, node, **kw: _summary_part_text(node))
     moment = prompt.Moment(main.moment.db, main.moment.home, main.moment.session, main.moment.t_time)
     if taken_out:
         with pytest.raises(prompt.Refused, match=prompt.UNDATED):

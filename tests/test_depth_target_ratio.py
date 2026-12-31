@@ -70,7 +70,8 @@ def _sweep_engine(make_engine, view, **overrides):
     depth_ratio = overrides.pop("depth_target_ratio", 0.0)
     prefix_ratio = overrides.pop("summary_prefix_target_ratio", 0.0)
     settings = {
-        "leaf_chunk_tokens": _leaf_tokens(view),
+        # One whole turn per leaf, including its time and message labels.
+        "leaf_chunk_tokens": _leaf_tokens(view) + 128,
         "fresh_tail_pressure_yield_enabled": False,
         "large_output_externalization_enabled": False,
         "large_output_active_replay_stubbing_enabled": False,

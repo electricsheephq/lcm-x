@@ -14,6 +14,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.date_settings import PLAIN_SUMMARIES
+
 from hermes_lcm.config import LCMConfig
 from tests.harness import make_engine, pin_char_counter
 
@@ -55,7 +57,7 @@ def _inputs(path, messages, **overrides):
     config = dict(leaf_chunk_tokens=1000, selection_budget=1000, effective_trigger=2000,
                   fresh_tail_count=1, fresh_tail_max_tokens=0, pressure_yield_limit=0,
                   context_window=10000, token_counter="fallback-v1",
-                  lcm_config=asdict(LCMConfig(leaf_chunk_tokens=1000)))
+                  lcm_config=asdict(LCMConfig(leaf_chunk_tokens=1000, **PLAIN_SUMMARIES)))
     config.update(overrides)
     config["lcm_config"]["leaf_chunk_tokens"] = config["leaf_chunk_tokens"]
     snapshot = dict(source_sha256=hashlib.sha256(path.read_bytes()).hexdigest(), session_id="S",

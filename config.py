@@ -1275,9 +1275,9 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("custom_instructions", "LCM_CUSTOM_INSTRUCTIONS", str),
     _EnvFieldSpec("summary_prompt_version", "LCM_SUMMARY_PROMPT_VERSION", int),
     _EnvFieldSpec("summary_input_stamps", "LCM_SUMMARY_INPUT_STAMPS", bool),
-    _EnvFieldSpec("summary_coverage_line", "LCM_SUMMARY_COVERAGE_LINE", bool),
-    _EnvFieldSpec("summary_coverage_line_legacy", "LCM_SUMMARY_COVERAGE_LINE_LEGACY", bool),
-    _EnvFieldSpec("summary_citation_dates", "LCM_SUMMARY_CITATION_DATES", bool),
+    _EnvFieldSpec("summary_coverage_line", "LCM_SUMMARY_COVERAGE_LINE", bool, removed="v0.36.0"),
+    _EnvFieldSpec("summary_coverage_line_legacy", "LCM_SUMMARY_COVERAGE_LINE_LEGACY", bool, removed="v0.36.0"),
+    _EnvFieldSpec("summary_citation_dates", "LCM_SUMMARY_CITATION_DATES", bool, removed="v0.36.0"),
     _EnvFieldSpec("summary_time_zone", "LCM_SUMMARY_TIME_ZONE", str),
     _EnvFieldSpec("summary_sender_platforms", "LCM_SUMMARY_SENDER_PLATFORMS", str),
     _EnvFieldSpec("extraction_enabled", "LCM_EXTRACTION_ENABLED", bool, removed="v0.36.0"),
@@ -1729,10 +1729,10 @@ class LCMConfig:
     recall_delivery_unit: str = "hits"  # Removed in v0.36.0; read and ignored.
     recall_delivery_order: str = "score"  # Removed in v0.36.0; read and ignored.
     recall_hide_copies: str = "off"  # Removed in v0.36.0; read and ignored.
-    # Opt-in: model-called lcm_recall summary hits carry event_time_start/end,
+    # Model-called lcm_recall summary hits carry event_time_start/end,
     # the MIN/MAX host observed_at over all their source messages (never write
-    # time). Default-off keeps every response byte-identical.
-    recall_summary_event_time: bool = False
+    # time). False retains the old response.
+    recall_summary_event_time: bool = True
     recall_adjacent_reply: bool = False  # Removed in v0.36.0; read and ignored.
     recall_snippet_window_hits: int = 0  # Removed in v0.36.0; read and ignored.
     recall_extra_entries: int = 0  # Removed in v0.36.0; read and ignored.
@@ -1860,7 +1860,7 @@ class LCMConfig:
     # ceiling; 2 = v2 prompts, focus directives in the policy, 3x ceiling;
     # 3 = version 1 with name/value pairing rules at merge depths.
     # 4 and 5 record dated events and keep the original 2x ceiling.
-    summary_prompt_version: int = 1
+    summary_prompt_version: int = 4
     # #787 slice 1: prepare leaf summaries off-turn and publish them at the threshold crossing.
     background_leaf_prep_enabled: bool = True
     # #787: the background preparation's own spend guard: at most this many summariser calls per window.
@@ -1887,18 +1887,18 @@ class LCMConfig:
     hermes_context_timeout_seconds: float = 0.0
     background_merge_prep_enabled: bool = True
 
-    summary_input_stamps: bool = False
-    summary_coverage_line: bool = False
+    summary_input_stamps: bool | None = None  # Only prompt 4 opts in by default.
+    summary_coverage_line: bool = False  # Removed in v0.36.0; read and ignored.
     summary_time_zone: str = "UTC"
     summary_sender_platforms: str = DEFAULT_SUMMARY_SENDER_PLATFORMS
     # The history switches came after the summary fields; appended last for the same reason.
     recall_exact_rerun_enabled: bool = False  # Removed in v0.36.0; read and ignored.
     rollup_paged_read_enabled: bool = True
     # The citation-date switch came after the history switches; appended last for the same reason.
-    summary_citation_dates: bool = False
+    summary_citation_dates: bool = False  # Removed in v0.36.0; read and ignored.
     rollup_builds_per_turn: int = 0  # Removed in v0.36.0; read and ignored.
     rollup_lookback_days: int = 90  # Removed in v0.36.0; read and ignored.
-    summary_coverage_line_legacy: bool = False  # Appended for positional compatibility.
+    summary_coverage_line_legacy: bool = False  # Removed in v0.36.0; read and ignored.
     rollup_from_first_level: bool | None = None  # None: on only for a store whose rollup tables this release made
     local_days: bool | None = None  # None: the days of the store's own zone, where it keeps one
     cover_notes_enabled: bool = False
@@ -1938,6 +1938,8 @@ class LCMConfig:
         return name
 
     def __post_init__(self):
+        if self.summary_input_stamps is None:
+            self.summary_input_stamps = self.summary_prompt_version == 4
         self.summary_time_zone = self._checked_summary_zone(self.summary_time_zone, self.config_source_warnings)
         self.summary_sender_platforms = self._checked_summary_sender_platforms(
             self.summary_sender_platforms, self.config_source_warnings,
@@ -2234,9 +2236,10 @@ class LCMConfig:
             "LCM_SUMMARY_PROMPT_VERSION", c.summary_prompt_version
         )
         if c.summary_prompt_version not in (1, 2, 3, 4, 5):
-            warning = f"unsupported env LCM_SUMMARY_PROMPT_VERSION={c.summary_prompt_version!r} ignored; using 1"
-            c.summary_prompt_version, source = 1, "default"
+            warning = f"unsupported env LCM_SUMMARY_PROMPT_VERSION={c.summary_prompt_version!r} ignored; using 4"
+            c.summary_prompt_version, source = 4, "default"
         _record("summary_prompt_version", source, warning)
+        c.summary_input_stamps = c.summary_prompt_version == 4  # An explicit override is parsed below.
         fill_key = "LCM_EMBEDDING_REQUEST_FILL"
         c.embedding_request_fill, source, warning = _parse_float_env_with_source(
             fill_key, c.embedding_request_fill
@@ -2304,13 +2307,6 @@ class LCMConfig:
                 "LCM_SUMMARY_PROMPT_VERSION 4 and 5 expect LCM_SUMMARY_INPUT_STAMPS=true; "
                 "without it the summariser is not told the current date"
             )
-        if c.summary_citation_dates and (
-            not c.summary_coverage_line or not c.summary_input_stamps or c.summary_prompt_version not in (4, 5)
-        ):
-            config_source_warnings.append(
-                "LCM_SUMMARY_CITATION_DATES has no effect unless LCM_SUMMARY_COVERAGE_LINE=true, "
-                "LCM_SUMMARY_INPUT_STAMPS=true and LCM_SUMMARY_PROMPT_VERSION is 4 or 5"
-            )
 
         c.survival_fit_notice = c.survival_fit_notice.strip().lower()
         if c.survival_fit_notice not in ("chat", "log"):
@@ -2325,7 +2321,7 @@ class LCMConfig:
                 _record("recall_summary_event_time", source)
             else:
                 _record("recall_summary_event_time", "default",
-                        f"invalid {source[len('config_yaml:'):]}={raw!r} ignored; using false")
+                        f"invalid {source[len('config_yaml:'):]}={raw!r} ignored; using true")
 
         # Pattern-list overrides carry a source sidecar and stay explicit.
         raw_sensitive_patterns = lcm_env_get("LCM_SENSITIVE_PATTERNS")

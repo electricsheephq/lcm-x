@@ -294,11 +294,15 @@ def test_a_good_end_under_half_a_chunk_beats_a_later_split(prepare):
     assert first.covered_store_ids == (1, 2) and following.covered_store_ids == (3, 4, 5)
 
 
-@pytest.mark.parametrize("failure", ["size", "timeout", "empty", "slow", "unknown", "file", "unusable", "quota"])
+@pytest.mark.parametrize("failure", [
+    "size", "plain size", "timeout", "empty", "slow", "unknown", "file", "unusable", "quota",
+])
 def test_a_failed_or_too_slow_extension_goes_back_to_the_original_end(prepare, provider, monkeypatch, failure):
     from hermes_lcm import engine as summary
 
-    engine = prepare(failure, 24_000, summary_timeout_ms=120_000)
+    size_refusal = failure in ("size", "plain size")
+    settings = {"summary_prompt_version": 1} if failure == "plain size" else {}
+    engine = prepare(failure, 24_000, summary_timeout_ms=120_000, **settings)
     samples = engine._estimates_of_this_route().leaf_seconds_per_token[engine._primary_summary_route()]
     if failure == "unknown":
         samples.clear()
@@ -334,7 +338,7 @@ def test_a_failed_or_too_slow_extension_goes_back_to_the_original_end(prepare, p
         prompts.append(prompt)
         if failure == "quota":
             raise RuntimeError("Error code: 429 - insufficient_quota: You exceeded your current quota")
-        if failure == "size" and len(prompts) <= 2:
+        if size_refusal and len(prompts) <= 2:
             raise RuntimeError("maximum context length exceeded")
         if "start alpha" in prompt and "pair-7" in prompt:
             if failure == "timeout" or failure == "slow" and tokens.count_tokens(prompt) * 50 / 24_000 > 120:
@@ -348,18 +352,22 @@ def test_a_failed_or_too_slow_extension_goes_back_to_the_original_end(prepare, p
     if failure == "quota":
         assert len(prompts) == 1 and "pair-7" in prompts[0] and not _ready(engine)  # it waits, as main does
         return
-    if failure == "size":
+    if size_refusal:
+        # A refused dated piece goes again without labels, all of it, before it gets shorter.
+        assert ("Now:" in prompts[0]) == (failure == "size")
+        assert ("pair-7" in prompts[1]) == (failure == "size")
+        assert "Now:" not in prompts[1] and "Now:" not in prompts[2]
         assert "...[truncated]..." not in prompts[2]
     assert _ready(engine) and not engine._summary_circuit_breaker._open_until
     first = _ready(engine)[0]
-    # After one refusal on the ordinary piece, main tries level two on the same nine rows.
     assert first.covered_store_ids == tuple(range(1, 10))
-    extended = failure in ("size", "timeout", "empty")
+    extended = size_refusal or failure in ("timeout", "empty")
     assert ("pair-7" in prompts[0]) == extended
-    assert "pair-2" in prompts[int(extended)] and "pair-3" not in prompts[int(extended)]
-    assert "RESULT001BEGINS" in prompts[int(extended)]
-    accepted = prompts[int(extended) + (failure == "size")]
-    assert "start alpha" in accepted and first.level == (2 if failure == "size" else 1)
+    original = prompts[int(extended) + (failure == "size")]
+    assert "pair-2" in original and "pair-3" not in original
+    assert "RESULT001BEGINS" in original
+    accepted = prompts[int(extended) + size_refusal]
+    assert "start alpha" in accepted and first.level == (2 if failure == "plain size" else 1)
     for i in range(8):
         for role in ("question", "answer"):
             assert (f"{role} pair-{i}" in accepted) == (i < 3)

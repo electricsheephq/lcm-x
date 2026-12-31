@@ -4562,7 +4562,7 @@ def test_ignored_row_cleanup_proof_is_not_kept_after_a_publication_rollback(tmp_
         })
     messages.append({"role": "user", "content": "fresh request"})
 
-    def fake_leaf(chunk, focus_topic=None, deadline=None):
+    def fake_leaf(chunk, focus_topic=None, deadline=None, *, stamps=None, policy_context=""):
         del focus_topic, deadline
         return chunk, count_messages_tokens(chunk), "backlog summary", 1, 0
 

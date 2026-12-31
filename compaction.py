@@ -93,10 +93,11 @@ from .store_complete import (_COVERED_ROWS, _MESSAGE_WEIGHT, _UID_COPY_SOURCES, 
                              _cover_note_prefix)
 from .summary_prefix import COVER_NOTE_MODEL, COVER_NOTE_PREFIX, _LCM_SUMMARY_PART_HEADER_RE, summary_part_renderings
 from .summary_stamps import (
+    summary_zone_name,
     DateAudit,
     SenderOrigins,
-    citation_dates_enabled,
     committed_stamp_times,
+    dates_by_default,
     merge_append_source_ids,
     message_stamps,
     origin_tags_enabled,
@@ -105,7 +106,6 @@ from .summary_stamps import (
     stamped_leaf_transcript_cap,
     summary_policy_context,
     warn_summary_annotation,
-    with_coverage_line,
 )
 from .survival_fit import _RECOVERY_THRESHOLD_SHARE
 from .tokens import count_message_tokens, count_messages_tokens, count_tokens
@@ -1031,7 +1031,9 @@ class CompactionMixin:
         if not getattr(self._config, "summary_input_stamps", False):
             return False
         cache = self._active_leaf_budget_cache()
-        return cache is None or not cache.failed
+        # Choose and attribute the same rows as the plain writer, including hidden and retained rows.
+        # Only the finished input can tell us whether the labels fit too.
+        return not dates_by_default(self._config) and (cache is None or not cache.failed)
 
     def _stamped_selection_cost(self, messages):
         full_map = self._compress_run.store_ids_by_message_id or {}
@@ -2480,7 +2482,7 @@ class CompactionMixin:
         leaf = chain[0]
         if leaf.session_id != self._session_id:
             reason = "binding_changed"
-        elif leaf.route_fingerprint != leaf_prep.route_fingerprint(self._config):
+        elif not leaf_prep.route_matches(leaf, self._config, leaf_prep.route_fingerprint(self._config)):
             reason = "route_fingerprint_mismatch"
         else:
             full_map, last = self._compress_run.store_ids_by_message_id or {}, leaf.covered_store_ids[-1]
@@ -2877,7 +2879,7 @@ class CompactionMixin:
     def _prepared_leaf_revalidation(self, leaf):
         """#787 (D-4): check covered rows, route, sender tags and times in the publication transaction."""
         def revalidate(conn) -> None:
-            if leaf_prep.route_fingerprint(self._config) != leaf.route_fingerprint:
+            if not leaf_prep.route_matches(leaf, self._config, leaf_prep.route_fingerprint(self._config)):
                 raise leaf_prep.PromotionRejected("route_fingerprint_mismatch")
             if leaf_prep.committed_coverage_digest(conn, leaf.covered_store_ids) != leaf.coverage_digest:
                 raise leaf_prep.PromotionRejected("coverage_digest_mismatch")
@@ -5733,7 +5735,7 @@ class CompactionMixin:
         else:
             stamps = None
             policy_context = ""
-            if getattr(self._config, "summary_input_stamps", False):
+            if not state.no_call_only and getattr(self._config, "summary_input_stamps", False):
                 try:
                     if origin_tags_enabled(self._config):
                         if state.sender_origins is None:
@@ -5755,11 +5757,9 @@ class CompactionMixin:
             if state.no_call_only:
                 batch = leaf.summary_input_chunk
                 order = leaf.summary_order
-                if stamps and order and all(id(message) in order for message in batch):
+                if order and all(id(message) in order for message in batch):
                     batch = sorted(batch, key=lambda message: order[id(message)])
-                serialized, clipped = self._serialize_messages_with_clip(
-                    batch, **({"stamps": [stamps.get(id(message)) for message in batch]} if stamps else {}),
-                )
+                serialized, clipped = self._serialize_messages_with_clip(batch)
                 if self._summary_route_stop_applies(state.force_overflow, None if clipped else serialized):
                     state.sweep_stop_reason = "summary_route_unavailable"
                     return "break", None
@@ -5908,17 +5908,6 @@ class CompactionMixin:
                 leaf.selected_raw_len = end if end <= first_unproved else 0
         leaf.remaining_messages = state.working_messages[leaf.leading_anchor_count + leaf.selected_raw_len:]
         earliest_at, latest_at = note.time_bounds if note is not None else self._store.get_time_bounds(leaf.source_store_ids)
-        unannotated_summary = leaf.summary_text
-        if note is None and getattr(self._config, "summary_coverage_line", False) and leaf.summary_input_chunk:
-            try:
-                leaf.summary_text = with_coverage_line(
-                    self._store.connection, leaf.source_store_ids, "messages", leaf.summary_text,
-                    getattr(self._config, "summary_time_zone", "UTC"),
-                    **({"deterministic": True} if leaf.level == 3 else {}),
-                    **({"citation_dates": True} if citation_dates_enabled(self._config) else {}),
-                )
-            except Exception as exc:
-                warn_summary_annotation("leaf coverage line", exc)
         leaf.summary_tokens = count_tokens(leaf.summary_text)
 
         leaf.node = SummaryNode(
@@ -5932,7 +5921,7 @@ class CompactionMixin:
             created_at=time.time(),
             earliest_at=earliest_at,
             latest_at=latest_at,
-            expand_hint=self._extract_expand_hint(unannotated_summary),
+            expand_hint=self._extract_expand_hint(leaf.summary_text),
         )
         leaf.published_frontier = (
             max(leaf.consumed_store_ids) if leaf.consumed_store_ids else 0
@@ -6026,7 +6015,7 @@ class CompactionMixin:
             )
         if leaf.date_audit is not None:
             record_summary_dates(
-                leaf.date_audit, depth=leaf.node.depth, time_zone=getattr(self._config, "summary_time_zone", "UTC"),
+                leaf.date_audit, depth=leaf.node.depth, time_zone=summary_zone_name(self._config),
                 earliest_at=leaf.node.earliest_at, latest_at=leaf.node.latest_at,
             )
         return "next", None

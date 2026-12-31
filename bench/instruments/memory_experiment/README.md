@@ -447,7 +447,7 @@ out under stage 1's reason and is counted; the others run), and for each case th
    counted, and nothing else changes. Summaries and tail messages that do not fit are counted.
 2. **The arms (D5)**, each a named change of A (`prompt.ARMS`): `0` the coverage lines the product wrote (by its
    own pattern, right after the part's header, stored lines included) lose their dates and keep their source id
-   range, and a line of a summary's body that starts with "Covers:" stays; `A` dated (the product's render-time coverage line); `N` each
+   range, and a line of a summary's body that starts with "Covers:" stays; `A` dated (the historical UTC coverage line, now rendered only here); `N` each
    upper summary opened into its first-level ones (a case with no upper summary is left out of N and counted);
    `G` the LCM-X tools replaced by a plain search (every word of the query, any order, newest first; at most 200
    hits a call, default 10, as `lcm_grep`; like it no offset, it pages by a time window: a message by the

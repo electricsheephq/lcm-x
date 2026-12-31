@@ -396,7 +396,7 @@ def test_all_tools_after_compaction(tmp_path, monkeypatch):
 
     def summarize(prompt, _max_tokens, **_kwargs):
         source = prompt.split("\nCONTENT:\n", 1)[1]
-        if source.startswith(("[USER]:", "[ASSISTANT]:", "[TOOL RESULT ")):
+        if source.startswith(("[USER]:", "[ASSISTANT]:", "[TOOL RESULT ")) or " · #" in source.splitlines()[0]:
             kind = "leaf"
         elif source.startswith("[Summary node "):
             kind = "daily rollup"

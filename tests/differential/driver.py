@@ -239,7 +239,7 @@ def _run_case(case, modules, directory, initial_missing, baseline_config, side, 
         def fake_summary(**kwargs):
             return provider(), 1
 
-        def fake_leaf(chunk, focus_topic=None, deadline=None, ordinary_budget=None):
+        def fake_leaf(chunk, focus_topic=None, deadline=None, ordinary_budget=None, *, stamps=None, policy_context=""):
             return chunk, tokens.count_messages_tokens(chunk), provider(), 1, 0
 
         patch(engine, "_summarize_leaf_chunk_with_rescue", fake_leaf)

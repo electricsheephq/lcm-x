@@ -1,6 +1,8 @@
 """#3516 with #3081: previews in the turn stay under the budget of a larger first try, which is sized to time and window."""
 import pytest
 
+from tests.date_settings import PLAIN_SUMMARIES
+
 from hermes_lcm import engine as engine_module, escalation, summary_input_clip, survival_fit, tokens
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
@@ -54,7 +56,7 @@ def _run(path, monkeypatch, *, hidden=84, refuse_text_above=None, slow=None, pac
         leaf_chunk_tokens=N, dynamic_leaf_chunk_max=N,
         threshold_full_sweep_enabled=False, incremental_max_depth=0, l3_truncate_tokens=50, survival_fit=False,
         fresh_tail_pressure_yield_enabled=False, embeddings_enabled=False, temporal_rollups_enabled=False,
-        empty_lifecycle_gc_enabled=False,
+        empty_lifecycle_gc_enabled=False, **PLAIN_SUMMARIES,
     ), hermes_home=str(path))
     try:
         engine.on_session_start("session", conversation_id="chat", context_length=200_000)

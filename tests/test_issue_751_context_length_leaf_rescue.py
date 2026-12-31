@@ -146,7 +146,8 @@ def test_t2b_an_indivisible_chunk_counts_its_refusals(tmp_path, monkeypatch, cap
             {"role": "user", "content": f"[T1] user turn{PAD}", "timestamp": 20.0}]
     try:
         _compress(engine, view, caplog)
-        assert len(calls) == 2, calls  # one attempt: no smaller chunk exists, so no rescue
+        # The optional labels get one try. Both refusals of the plain input still count.
+        assert len(calls) == 3 and calls[0] > calls[1] == calls[2], calls
         assert RETRY_LINE not in caplog.text
         # nothing smaller can be tried, so the refusals count and the circuit opens as before #751
         assert CIRCUIT_LINE in caplog.text and not engine._summary_route_available()

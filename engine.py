@@ -107,25 +107,26 @@ from .extraction import (
     strip_injected_context_blocks,
 )
 from .summary_stamps import (
+    summary_zone_name,
     DateAudit,
     LeafPolicyContext,
     Stamp,
     StampedLeafText,
-    citation_dates_enabled,
     leaf_input_label,
     leaf_policy_context,
-    legacy_coverage_line,
     origin_tags_enabled,
     quote_summary_label_lines as _quote_summary_label_lines,
     record_summary_dates,
-    strip_leading_coverage_lines,
+    dates_by_default,
+    leaf_label_cap,
+    labelled_leaf_limit,
+    leaf_labels_fit,
     stamp_label,
     stamped_leaf_cost,
     summary_date_audit,
     summary_policy_context,
     summary_zone,
-    warn_summary_annotation,
-    with_coverage_line,
+    without_coverage_lines,
 )
 from .summary_input_clip import (
     clip_to_budget,
@@ -252,7 +253,7 @@ from .head_copy import has_head_copy_shape, known_head_copy_parts
 from .store import MessageStore, _normalize_conversation_id_value, _normalize_observed_at
 from .store_owner import StoreGuard, StoreOwnerRefused, opener_profile
 from .summary_prefix import (
-    _LCM_SUMMARY_PART_HEADER_RE, _summary_part_text, complete_summary_coverage, legacy_coverage_key, legacy_summary_digest,
+    _LCM_SUMMARY_PART_HEADER_RE, _summary_part_text, complete_summary_coverage,
     is_cover_note, read_legacy_coverage_entry, verify_summary_prefix,
 )
 from .tokens import _get_encoder, count_message_tokens, count_messages_tokens, count_tokens
@@ -515,7 +516,7 @@ def _next_leaf_rescue_chunk_for(
     if len(current_chunk) <= 1:
         return []
 
-    cost = _stamped_rescue_cost.get() if boundary is not None else None
+    cost = _stamped_rescue_cost.get() if boundary is not None and not dates_by_default(config) else None
     if cost is not None:
         current_source_tokens = sum(cost(row) for row in current_chunk)
 
@@ -668,10 +669,13 @@ def _serialize_leaf_input(
 
     matched_tool_ids = _matched_tool_call_ids(messages)
     tool_result_names = _tool_result_names(messages)
-    zone = summary_zone(getattr(config, "summary_time_zone", "UTC")) if stamps is not None else None
+    zone = summary_zone(summary_zone_name(config)) if stamps is not None else None
     tag_origins = stamps is not None and origin_tags_enabled(config)
-    stamps_enabled = getattr(config, "summary_input_stamps", False)
-    track_labels = stamps_enabled and stamps is not None
+    # Quote lookalike lines only for a labelled prompt. A plain copy keeps the user's text.
+    track_labels = getattr(config, "summary_input_stamps", False) and stamps is not None
+    # For default dates, clip and share previews using exactly the headers the plain writer sees.
+    # A saved result can have its placeholder attached to the header, outside the body budget.
+    plain_headers = {} if track_labels else None
     externalized_label_ends = {}
     for index, msg in enumerate(messages):
         stamp = stamps[index] if stamps is not None else None
@@ -679,7 +683,9 @@ def _serialize_leaf_input(
         raw_tool_id = str(msg.get("tool_call_id") or "") if role == "tool" else ""
         prefix = stamp_label(stamp, zone) if zone is not None else ""
         sender = stamp[3] if tag_origins and stamp is not None and len(stamp) == 4 else None
-        label = leaf_input_label(role, raw_tool_id, prefix, sender, stamped=stamps_enabled)
+        label = leaf_input_label(role, raw_tool_id, prefix, sender, stamped=track_labels)
+        if plain_headers is not None:
+            plain_headers[len(parts)] = (len(label), leaf_input_label(role, raw_tool_id, "", None))
         content = msg.get("content") or ""
         content = redact_sensitive_value(
             content,
@@ -794,7 +800,7 @@ def _serialize_leaf_input(
         return preview if isinstance(preview, str) else ""
 
     def render(values, label_ends=None):
-        if not stamps_enabled:
+        if not track_labels:
             return "\n\n".join("".join(values[x] if isinstance(x, int) else x for x in part) for part in parts)
 
         # Quote after clipping, keeping the code-written headers outside the body scan.
@@ -820,7 +826,15 @@ def _serialize_leaf_input(
     budget = config.leaf_chunk_tokens if budget_tokens is None else budget_tokens
     larger_try = budget > config.leaf_chunk_tokens
 
+    def render_plain(values):
+        def plain_part(index, part):
+            length, label = plain_headers[index]
+            return label + part[0][length:] + "".join(values[x] if isinstance(x, int) else x for x in part[1:])
+        return "\n\n".join(plain_part(i, part) for i, part in enumerate(parts))
+
     def count_rendered(values):
+        if plain_headers is not None and dates_by_default(config):
+            return count_tokens(render_plain(values))
         if not (larger_try and track_labels):
             return count_tokens(render(values))
         label_ends = []
@@ -855,7 +869,9 @@ def _serialize_leaf_input(
     clipped = any(before != after and kind != "saved_preview" for before, after, kind in zip(texts, clipped_texts, kinds))
     label_ends = [] if track_labels else None
     transcript = render(clipped_texts, label_ends)
-    return (StampedLeafText(transcript, tuple(label_ends)) if label_ends else transcript), clipped
+    if label_ends:
+        transcript = StampedLeafText(transcript, tuple(label_ends), render_plain(clipped_texts))
+    return transcript, clipped
 
 
 def summarize_leaf_chunk_with_rescue(
@@ -882,6 +898,7 @@ def summarize_leaf_chunk_with_rescue(
     policy_context: LeafPolicyContext = "",
     date_audit_out: list[DateAudit] | None = None,
     starts_with_merge_pair: Callable[[list], bool] | None = None,
+    label_cap: Callable[[], int | None] | None = None,
 ) -> LeafSummaryResult:
     """#787 D-2: the leaf summariser with its adaptive rescue (#751), every input explicit, the provenance and the
     level 3 flags returned. The foreground passes its live values; a background preparation passes a snapshot,
@@ -892,21 +909,39 @@ def summarize_leaf_chunk_with_rescue(
     normal_budget = ordinary_budget or config.leaf_chunk_tokens
     clip_budget = hidden_summary_budget if hidden_summary_budget is not None else normal_budget
     floor = min(normal_budget, _LEAF_RESCUE_FLOOR_TOKENS)
-    prompt_version = getattr(config, "summary_prompt_version", 1)
-    cost = _stamped_rescue_cost.get()
+    # Select every retry at plain prices too. Only then decide whether that exact prefix can carry dates.
+    dated = dates_by_default(config)
+    label_cost = _stamped_rescue_cost.get()
+    cost = None if dated else label_cost
     previews = True  # #3516: a try after a failed one carries no saved previews, so it sends what main sends
 
+    refused_labels_at = None
+    plain = False
+    reserved_until = None
     while attempt_chunk and attempt_number < max_attempts:
         attempt_number += 1
+        plain_retry = attempt_number == refused_labels_at
         large_attempt = attempt_number == 1 and hidden_summary_budget is not None
         source_tokens = count_messages_tokens(attempt_chunk)
         options = {} if previews else {"previews": False}
-        serialized, clipped = (
-            serialize(attempt_chunk, **options)
-            if clip_budget == config.leaf_chunk_tokens else
-            serialize(attempt_chunk, budget_tokens=clip_budget, **options)
-        )
-        source_text = str(serialized) if isinstance(serialized, StampedLeafText) else serialized
+        if clip_budget != config.leaf_chunk_tokens:
+            options["budget_tokens"] = clip_budget
+        cap = label_cap() if label_cap else None
+        # Once the plain input is too large, adding labels back would defeat the next cut.
+        plain = plain or plain_retry or (dated and not leaf_labels_fit(
+            config, attempt_chunk, label_cost, clip_budget, cap, focus_topic,
+        ))
+        if plain and label_cost is not None:
+            options["plain"] = True
+        serialized, clipped = serialize(attempt_chunk, **options)
+        if dated and not plain and isinstance(serialized, StampedLeafText):
+            # Stored row prices omit restored previews. Drop the labels, never part of a preview.
+            coded = _add_stamp_codes(serialized, serialized.label_ends, 0, _STAMP_CODE_BUDGET_TAG)
+            if count_tokens(coded) > labelled_leaf_limit(config, clip_budget, cap, focus_topic):
+                plain = True
+                serialized, clipped = serialize(attempt_chunk, plain=True, **options)
+        prompt_version = 1 if plain else getattr(config, "summary_prompt_version", 1)
+        source_text = serialized.plain if isinstance(serialized, StampedLeafText) else serialized
         # A late result can leave just its call in this piece. The serializer omits unmatched calls.
         # Keep a nonempty expansion pointer without inventing a result or asking the model about blank input.
         if not source_text.strip() and any(row.get("tool_calls") for row in attempt_chunk):
@@ -914,7 +949,7 @@ def summarize_leaf_chunk_with_rescue(
         token_budget = leaf_target_tokens(source_tokens)
         logger.info(  # #611 recorder: the serialized summariser input of this leaf call
             "LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d",
-            count_tokens(source_text), source_tokens, len(attempt_chunk),
+            count_tokens(serialized), source_tokens, len(attempt_chunk),
         )
 
         # #751: a size refusal is excused only when a smaller chunk can still be tried
@@ -922,6 +957,10 @@ def summarize_leaf_chunk_with_rescue(
             next_rescue_chunk(attempt_chunk, source_tokens, final=attempt_number + 1 >= max_attempts)
             if not large_attempt and attempt_number < max_attempts else []
         )
+        if (dated and not plain and len(rescue_chunk) == 1 and len(attempt_chunk) > 1
+                and starts_with_merge_pair is not None and starts_with_merge_pair(attempt_chunk)):
+            # An appended correction belongs to the first row. Try the intact pair at the clip floor first.
+            rescue_chunk = []
         can_rescue = bool(rescue_chunk) and len(rescue_chunk) < len(attempt_chunk)
         rescue_budget = clip_budget
         # #1132: an indivisible chunk, or an oversized final shrink, can still use #611's floor clip.
@@ -955,8 +994,9 @@ def summarize_leaf_chunk_with_rescue(
                 config, select_oldest_leaf_chunk, attempt_chunk, source_tokens, final=attempt_number + 1 >= max_attempts,
             )
             can_rescue = bool(rescue_chunk) and len(rescue_chunk) < len(attempt_chunk)
-        reserved_until = None
-        if large_attempt and prepared_fallback is None:
+        if not large_attempt:
+            reserved_until = None
+        elif prepared_fallback is None and not plain_retry:
             with _LARGER_INPUT_PAUSE_LOCK:
                 if (
                     hidden_summary_route is not None
@@ -972,6 +1012,8 @@ def summarize_leaf_chunk_with_rescue(
                 hidden_summary_budget = None
                 attempt_number, max_attempts = 0, 3
                 continue
+        labelled = dated and not plain and isinstance(serialized, StampedLeafText)
+        provenance: dict[str, str] = {}
         try:
             timeout_seconds = config.summary_timeout_ms / 1000
             if budget is not None:  # #605: the chain caps each attempt; refuse here before any work
@@ -981,12 +1023,13 @@ def summarize_leaf_chunk_with_rescue(
                 if remaining_seconds < _THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS:
                     raise SweepBudgetExhausted("threshold full sweep time budget exhausted")
                 timeout_seconds = min(timeout_seconds, remaining_seconds)
-            provenance: dict[str, str] = {}
             if budget is not None:
                 leaf_paces = budget.estimates.leaf_seconds_per_token
             sample_pace = leaf_paces is not None and source_tokens * 2 >= normal_budget and source_tokens > 0
             started = time.monotonic() if sample_pace else 0.0
-            attempt_context = policy_context(attempt_chunk) if callable(policy_context) else policy_context
+            attempt_context = "" if plain else policy_context
+            if callable(attempt_context):
+                attempt_context = attempt_context(attempt_chunk)
             summary_text, level = summarize_with_escalation(
                 text=serialized,
                 source_tokens=source_tokens,
@@ -1009,7 +1052,8 @@ def summarize_leaf_chunk_with_rescue(
                 **({"route_key_prefix": route_key_prefix} if route_key_prefix else {}),  # #787: prep keys
                 verbatim_small_source=not clipped,  # #605 F2; #947: clipped input is not whole
                 # #751: a refusal for size reaches the rescue below; without a smaller chunk it counts as before
-                context_length_rescue=can_rescue,
+                context_length_rescue=can_rescue or labelled,
+                **({"skip_l2_on_size": True} if labelled or (plain_retry and can_rescue) else {}),
                 **({"one_try": True} if large_attempt else {}),
                 **({"policy_context": attempt_context} if attempt_context else {}),
             )
@@ -1029,6 +1073,8 @@ def summarize_leaf_chunk_with_rescue(
                 with _LARGER_INPUT_PAUSE_LOCK:  # a prepared leaf can finish during a foreground call
                     rates = leaf_paces.setdefault(provenance.get("model", ""), [])
                     rates[:] = [*rates, rate][-8:]
+            if level == 3 and labelled and provenance.get("context_length_error"):
+                raise LargeSummaryInputRejected("labelled input too large")
             if level == 3 and provenance.get("context_length_error") and summary_text != source_text and can_rescue:
                 if admit_rescue is not None and not admit_rescue(rescue_chunk):  # #1147 r1: refuse before retry.
                     raise UnattributedRescueRefused()
@@ -1042,11 +1088,11 @@ def summarize_leaf_chunk_with_rescue(
                 previews = False
                 continue
             if date_audit_out is not None:
-                audit = summary_date_audit(summary_text, source_text)
+                audit = summary_date_audit(summary_text, serialized)
                 if audit is not None:
                     date_audit_out.append(audit)
             return LeafSummaryResult(
-                attempt_chunk, source_tokens, summary_text, level, attempt_number,
+                attempt_chunk, source_tokens, summary_text, level, attempt_number + int(refused_labels_at is not None),
                 model=provenance.get("model", ""),
                 content_filter_error=bool(provenance.get("content_filter_error")),
                 # #652: no fragment; #947: a clipped source returned unchanged by the level-3 fallback is a fragment
@@ -1055,14 +1101,21 @@ def summarize_leaf_chunk_with_rescue(
         except Exception as exc:
             if isinstance(exc, (SweepBudgetExhausted, UnattributedRescueRefused)):
                 raise  # #1147 r1: budget and lineage refusals cannot be retried.
-            if (not can_rescue
-                    or not (isinstance(exc, LargeSummaryInputRejected) if large_attempt else retry_worthy(exc))):
+            if labelled and provenance.get("context_length_error") and isinstance(exc, LargeSummaryInputRejected):
+                # Same rows, previews and clip budget. Only a plain refusal can justify shortening.
+                if admit_rescue is not None and not admit_rescue(attempt_chunk):
+                    raise UnattributedRescueRefused()
+                refused_labels_at = attempt_number
+                attempt_number -= 1
+                continue
+            if (not can_rescue or not (isinstance(exc, LargeSummaryInputRejected)
+                                       or (not large_attempt and retry_worthy(exc)))):
                 raise
             if admit_rescue is not None and not admit_rescue(rescue_chunk):  # #1147 r1: refuse before retry.
                 raise UnattributedRescueRefused()
             logger.warning(
-                "LCM leaf summarization retrying with smaller oldest chunk after retry-worthy failure: %s (attempt %d/%d, %d→%d messages)",
-                exc,
+                "LCM leaf summarization retrying with smaller oldest chunk after %s (attempt %d/%d, %d→%d messages)",
+                "a context-length refusal" if provenance.get("context_length_error") else f"retry-worthy failure: {exc}",
                 attempt_number,
                 max_attempts,
                 len(attempt_chunk),
@@ -2216,6 +2269,13 @@ class LCMEngine(
                     # Install the transaction-coupled summary mutation triggers before
                     # this engine can publish or delete a DAG node.
                     initialize_rollup_invalidation_outbox(self._dag, self._config)
+                # Jobs copy the config. Bind their clock without changing the configured zone
+                # that determines whether a future store should move on open.
+                calendar = engine_calendar(self)
+                if (calendar.noted and calendar.name != self._config.summary_time_zone
+                        or hasattr(self._config, "_summary_day_zone")):
+                    self._config = copy.copy(self._config)
+                    self._config._summary_day_zone = calendar.name if calendar.noted else None
                 self._lifecycle = LifecycleStateStore(bound_path, stuck_window_keys=self._store._stuck_window_keys)
             except BaseException:
                 self._close_storage()
@@ -2294,6 +2354,8 @@ class LCMEngine(
         # R6-4: survival-fit warnings belong to the store they were raised on.
         self._survival_fit_pending_warning, self._survival_fit_warned = None, {}
         self._survival_overhead_observation = None  # #1012 F4: an overhead peak never crosses profile homes
+        if hasattr(self._config, "_summary_day_zone"):
+            self._config._summary_day_zone = None
         self._day_zone = None  # #3280: the last reading of another profile's store
         self._largest_fresh_tail = ("", 0, 0)
         self._pending_after_pass_prompt = None
@@ -2405,7 +2467,10 @@ class LCMEngine(
             store = getattr(self, "_store", None)
             if store is not None:
                 store._hermes_home = hermes_home
+            zone = getattr(self._config, "_summary_day_zone", None)
             self._reset_profile_runtime_state()
+            if zone is not None:  # The same store stays open, so its zone won't be read again.
+                self._config._summary_day_zone = zone
             logger.info("LCM rebound Hermes home for configured database path %s", hermes_home)
             return True
 
@@ -4232,7 +4297,7 @@ class LCMEngine(
     ) -> List[Dict[str, Any]]:
         # #2901: the plain charge; the rescue's rows are the summariser input, carriers already read as their remainder.
         boundary = {}
-        if _stamped_rescue_cost.get() is not None:
+        if _stamped_rescue_cost.get() is not None and not dates_by_default(self._config):
             boundary["boundary"] = lambda rows, end: not self._merged_pair_row(rows[end - 1], rows[end])
         return _next_leaf_rescue_chunk_for(
             self._config, select_oldest_leaf_chunk, current_chunk, current_source_tokens, final=final, **boundary)
@@ -4263,10 +4328,10 @@ class LCMEngine(
         order = getattr(self, "_leaf_summary_order", None)
         attempt_policy = leaf_policy_context(policy_context, stamps) if origin_tags_enabled(self._config) else policy_context
 
-        def serialize(batch, **budget):  # #2007: a host-reordered leaf, or its rescue prefix, is read in store order
+        def serialize(batch, plain=False, **budget):  # #2007: read reordered prefixes in store order
             if order and all(id(m) in order for m in batch):
                 batch = sorted(batch, key=lambda m: order[id(m)])
-            if stamps:
+            if stamps and not plain:
                 budget["stamps"] = [stamps.get(id(message)) for message in batch]
             return self._serialize_messages_with_clip(batch, **budget)
 
@@ -4293,6 +4358,8 @@ class LCMEngine(
                 hidden_summary_budget=hidden_summary_budget,
                 hidden_summary_route=hidden_summary_route,
                 **({"policy_context": attempt_policy} if attempt_policy else {}),
+                **({"label_cap": lambda: leaf_label_cap(self.context_length)}
+                   if dates_by_default(self._config) and stamps else {}),
                 **({"date_audit_out": date_audit_out} if date_audit_out is not None else {}),
                 **({"starts_with_merge_pair": lambda rows: bool(self._merged_pair_row(rows[0], rows[1]))}
                    if stamps else {}),
@@ -12945,18 +13012,8 @@ class LCMEngine(
             summary_date_audit(summary_text, combined_text)
             if getattr(self._config, "summary_prompt_version", 1) == 5 else None
         )
-        unannotated_summary = summary_text
-        if getattr(self._config, "summary_coverage_line", False):
-            try:
-                with self._dag._db_lock:
-                    summary_text = with_coverage_line(
-                        self._dag.connection, source_ids, "nodes", summary_text,
-                        getattr(self._config, "summary_time_zone", "UTC"),
-                        **({"deterministic": True} if level == 3 else {}),
-                        **({"citation_dates": True} if citation_dates_enabled(self._config) else {}),
-                    )
-            except Exception as exc:
-                warn_summary_annotation("merged coverage line", exc)
+        if level in (1, 2):
+            summary_text = without_coverage_lines(summary_text)
         summary_tokens = count_tokens(summary_text)
         condensed_node = SummaryNode(
             session_id=self._session_id,
@@ -12969,7 +13026,7 @@ class LCMEngine(
             created_at=time.time(),
             earliest_at=earliest_at,
             latest_at=latest_at,
-            expand_hint=self._extract_expand_hint(unannotated_summary),
+            expand_hint=self._extract_expand_hint(summary_text),
         )
         if self._compaction_is_closing():
             return None
@@ -12990,7 +13047,7 @@ class LCMEngine(
             work_of(budget)["merges_made" if prepared is None else "merges_ready"] += 1
         if date_audit is not None:
             record_summary_dates(
-                date_audit, depth=condensed_node.depth, time_zone=getattr(self._config, "summary_time_zone", "UTC"),
+                date_audit, depth=condensed_node.depth, time_zone=summary_zone_name(self._config),
                 earliest_at=condensed_node.earliest_at, latest_at=condensed_node.latest_at,
             )
         self._invalidate_rollups_for_published_node(condensed_node)
@@ -13023,76 +13080,9 @@ class LCMEngine(
         return count_message_tokens({"role": "user", "content": "\n\n---\n\n".join(parts)}) if parts else 0
 
     def _render_summary_part(self, node, *, persist=False, trial_lines=None):
-        if getattr(self._config, "summary_coverage_line_legacy", False):
-            if line := self._legacy_summary_coverage(node, persist=persist, trial_lines=trial_lines):
-                rendered = copy.copy(node)
-                rendered.legacy_coverage_line = line
-                return _summary_part_text(rendered)
         if getattr(node, "legacy_coverage_line", None):
             return _summary_part_text(node, include_legacy=False)
         return _summary_part_text(node)
-
-    def _legacy_summary_coverage(self, node, *, persist, trial_lines):
-        if is_cover_note(node.summary):
-            return None
-        if (not node.source_ids or (node.summary.startswith("Covers: ")
-                                   and strip_leading_coverage_lines(node.summary) != node.summary)):
-            return None
-        store = self._store
-        zone = self._config.summary_time_zone
-        budget = getattr(self._thread_context, "foreground_budget", None)
-        try:
-            conn = store.connection
-            if entry := read_legacy_coverage_entry(conn, node):
-                return entry["line"]
-            line = self._derive_legacy_coverage_line(node, zone, budget)
-            if line and persist:
-                if not store._write_lock.acquire(blocking=False):
-                    return None
-                try:
-                    with _temporary_sqlite_busy_timeout([conn], 0), store.atomic(immediate=True):
-                        # A concurrent deletion or summary rewrite must not leave an orphan entry.
-                        if conn.execute(
-                            "SELECT 1 FROM summary_nodes AS n WHERE n.node_id = ? AND n.summary = ? "
-                            "AND NOT EXISTS (SELECT 1 FROM metadata WHERE key = 'capture:forgotten:' || n.session_id)",
-                            (node.node_id, node.summary),
-                        ).fetchone() is None:
-                            return None
-                        saved = read_legacy_coverage_entry(conn, node)
-                        if saved is not None:
-                            return saved["line"]
-                        entry = {"line": line, "zone": zone, "summary_sha256": legacy_summary_digest(node)}
-                        store.write_metadata_json([legacy_coverage_key(node.node_id)], json.dumps(entry))
-                finally:
-                    store._write_lock.release()
-            elif trial_lines is not None:
-                # A second writer may have stored its line during the source lookup.
-                if entry := read_legacy_coverage_entry(conn, node):
-                    return entry["line"]
-                if line:
-                    trial_lines[node.node_id, node.summary] = line
-            return line or None
-        except (sqlite3.Error, TimeoutError, ValueError, TypeError) as exc:
-            warn_summary_annotation("legacy coverage line", exc)
-            return None
-
-    def _derive_legacy_coverage_line(self, node, zone, budget):
-        db_path = self._store.db_path
-        deadline = time.monotonic() + 0.1  # Optional annotation gets a short budget even outside compress.
-        if budget is not None:
-            deadline = min(deadline, budget.step_deadline)
-        if time.monotonic() >= deadline:
-            raise TimeoutError("summary coverage lookup expired")
-        if str(db_path) == ":memory:":
-            line = legacy_coverage_line(self._store.connection, node, zone, deadline=deadline)
-        else:
-            uri = Path(db_path).resolve().as_uri() + "?mode=ro"
-            with closing(sqlite3.connect(uri, uri=True, timeout=max(0, deadline - time.monotonic()))) as conn:
-                conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
-                line = legacy_coverage_line(conn, node, zone, deadline=deadline)
-        if time.monotonic() >= deadline:
-            raise TimeoutError("summary coverage lookup expired")
-        return line
 
     def _select_threshold_sweep_condensation_group(self) -> List[SummaryNode]:
         return self._select_sweep_condensation_group(self._summary_frontier_nodes())
@@ -13801,9 +13791,7 @@ class LCMEngine(
 
     def _render_existing_summary_part(self, node_id):
         node = self._dag.get_node(node_id)
-        if getattr(self._config, "summary_coverage_line_legacy", False):
-            self._load_legacy_coverage_line(node)
-        return _summary_part_text(node)
+        return self._render_summary_part(node)
 
     @staticmethod
     def _has_independent_api_content(row):

@@ -62,6 +62,7 @@ def inject(e, monkeypatch):
 @pytest.fixture
 def engine(recall_engine, monkeypatch):
     recall_engine._config.embeddings_enabled = False
+    recall_engine._config.recall_summary_event_time = False  # These comparisons start with the old response.
     inject(recall_engine, monkeypatch)
     return recall_engine
 
@@ -434,14 +435,14 @@ def clean_env(monkeypatch):
 
 
 @pytest.mark.parametrize("env,yaml_value,expected,warns", [
-    (None, None, False, False),
+    (None, None, True, False),
     ("true", None, True, False),
     (" ON ", None, True, False),
-    ("garbage", None, False, True),
+    ("garbage", None, True, True),
     (None, True, True, False),
     (None, "yes", True, False),
     (None, False, False, False),
-    (None, "maybe", False, True),
+    (None, "maybe", True, True),
     ("false", True, False, False),   # the environment wins
     ("1", False, True, False),
 ])
@@ -460,7 +461,7 @@ def test_config_env_yaml_precedence(clean_env, monkeypatch, env, yaml_value, exp
 
 
 def test_config_default_and_constructor():
-    assert getattr(LCMConfig(), FLAG) is False
+    assert getattr(LCMConfig(), FLAG) is True
     assert getattr(LCMConfig(**{FLAG: True}), FLAG) is True
 
 
@@ -535,7 +536,7 @@ def identity_payloads(e, monkeypatch, **overrides):
 def test_flag_off_matches_main_golden(recall_engine, monkeypatch):
     golden = json.loads(GOLDEN.read_text())
     assert set(golden) == set(IDENTITY_CASES)
-    payloads = identity_payloads(recall_engine, monkeypatch)
+    payloads = identity_payloads(recall_engine, monkeypatch, **{FLAG: False})
     assert getattr(recall_engine._config, FLAG) is False
     for name in IDENTITY_CASES:
         assert payloads[name] == golden[name], name

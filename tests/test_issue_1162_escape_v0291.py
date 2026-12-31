@@ -8,6 +8,8 @@ import math
 
 import pytest
 
+from tests.date_settings import PLAIN_SUMMARIES
+
 import hermes_lcm.engine as lcm_engine
 from hermes_lcm import leaf_prep
 from hermes_lcm.compaction import _CompressionState, _LeafState, _THRESHOLD_FULL_SWEEP_MAX_PASSES
@@ -472,7 +474,7 @@ def test_t7_cross_host_tool_group(tmp_path, summaries, lines, reverse):
 def test_b7_padded_ids_keep_escape_group_whole(tmp_path, summaries, lines, reverse):
     from tests.test_host_uid_shadow import _state_db
     _state_db(tmp_path, [("S", None, None)])
-    engine = _engine(tmp_path, False, fresh_tail_count=1, leaf_chunk_tokens=1)
+    engine = _engine(tmp_path, False, fresh_tail_count=1, leaf_chunk_tokens=1, **PLAIN_SUMMARIES)
     user, call, result, reply = _turn("X", 100.0, tool=True)
     call["tool_calls"][0]["id"] = result["tool_call_id"] = " a "
     stored = [*_turn("T0", 50.0), user, call, result, reply,
@@ -877,7 +879,9 @@ def test_2007_summariser_reads_a_reordered_leaf_in_store_order(tmp_path, lines, 
 
 
 def test_2007_in_order_leaf_serialized_as_given(tmp_path, lines, monkeypatch):
-    engine = _engine(tmp_path, False, leaf_chunk_tokens=4000, dynamic_leaf_chunk_max=4000)
+    # Compare against the plain serializer byte for byte.
+    engine = _engine(tmp_path, False, leaf_chunk_tokens=4000, dynamic_leaf_chunk_max=4000,
+                     summary_input_stamps=False, summary_prompt_version=1)
     stored = _hidden_row_and_tool_group()
     view = [row for i, row in enumerate(stored) if i != 1]  # row 2 hidden, the rest in store order
     texts, _consumed = _leaf_calls(monkeypatch, engine, fail_first=False)

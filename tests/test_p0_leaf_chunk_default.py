@@ -30,7 +30,7 @@ def threshold_sweep(tmp_path, monkeypatch, request):
         for i in range(48)
     ] + [{"role": "user" if i % 2 == 0 else "assistant", "content": f"tail {i}"} for i in range(24)]
 
-    def fake_leaf(chunk, focus_topic=None, deadline=None, *, ordinary_budget=None):
+    def fake_leaf(chunk, focus_topic=None, deadline=None, *, stamps=None, policy_context="", ordinary_budget=None):
         assert ordinary_budget == 24_000
         return chunk, count_messages_tokens(chunk), "Earlier facts.\nExpand for details about: facts", 1, 0
 

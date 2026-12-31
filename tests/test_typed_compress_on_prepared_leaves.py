@@ -10,6 +10,7 @@ from hermes_lcm import leaf_prep, tokens
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.engine import LCMEngine
+from tests.date_settings import PLAIN_SUMMARIES
 from tests.test_787_slice1_background_leaf_prep import CHUNK, SUMMARY, WINDOW, _turn_end, _view
 from tests.test_787_slice1_background_leaf_prep import _isolated as _isolated
 from tests.test_787_slice1_background_leaf_prep import provider as provider
@@ -303,10 +304,20 @@ def test_when_no_ready_leaf_fits_it_makes_as_many_calls_as_before(sweep, provide
 
 
 def test_dates_count_when_little_is_waiting(sweep, provider):
-    """A chunk that is only large enough with its dates gets its call, with and without preparation."""
-    calls = {stamps: [_with_and_without_preparation(sweep, provider, [260] * turns, 0, summary_input_stamps=stamps)[0][0]
-                      for turns in range(6, 11)] for stamps in (False, True)}
+    """With the original prompt, a chunk large enough only with its dates gets its call."""
+    calls = {}
+    for stamps in (False, True):
+        settings = {**PLAIN_SUMMARIES, "summary_input_stamps": stamps}
+        calls[stamps] = [_with_and_without_preparation(sweep, provider, [260] * turns, 0, **settings)[0][0]
+                         for turns in range(6, 11)]
     assert calls[False] != calls[True] and all(now >= plain for plain, now in zip(calls[False], calls[True]))
+
+
+def test_default_dates_do_not_trigger_an_extra_call_when_little_is_waiting(sweep, provider):
+    for turns in range(6, 11):
+        plain = _with_and_without_preparation(sweep, provider, [260] * turns, 0, summary_input_stamps=False)
+        dated = _with_and_without_preparation(sweep, provider, [260] * turns, 0)
+        assert [row[0] for row in dated[:2]] == [row[0] for row in plain[:2]]
 
 
 def test_a_call_that_has_to_take_a_row_more_does_so_here_too(sweep, provider):
