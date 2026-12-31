@@ -4,7 +4,6 @@ import pytest
 
 from tests import test_issue_3448_long_turn as turns
 from tests.harness import ScriptedSummarizer, engine_context, pin_char_counter
-from tests.old_form import without_spans
 
 
 @pytest.mark.parametrize("fixed,burst", [(24_000, False), (24_000, True), (23_000, False), (40_000, False)])
@@ -15,14 +14,12 @@ def test_running_tools_keep_the_ordinary_compaction_policy(tmp_path, monkeypatch
     ScriptedSummarizer().install(monkeypatch)
     with engine_context(tmp_path, window=64_000) as engine:
         host = turns.Host(engine, system=system, fixed=fixed)
-        # Both builds exhaust this turn. Compare its stop at the old price, keeping real rows for replay.
-        if not system and fixed == 23_000:
-            host.size = lambda: turns.count_messages_tokens(without_spans(host.view)) + fixed
         host.attempts, host.changed = 0, False
         question = "Question 1: please check every file. " + turns.prose(300, seed=1)
         host.add(turns.user(question))
         # On main these no-system turns can fill the window before step 90.
-        stops = {(24_000, False): 50, (24_000, True): 76, (23_000, False): 75}
+        # 23,000: 75 before the summaries got a line with their message numbers (#3663). The line takes room.
+        stops = {(24_000, False): 50, (24_000, True): 76, (23_000, False): 72}
         minimum = 90 if system else stops.get((fixed, burst), 90)
         for i in range(90):
             if not host.request():
