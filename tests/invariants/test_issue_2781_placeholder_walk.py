@@ -302,6 +302,7 @@ def _placement_digest(shape, snapshots):
         assert digest == (Path(directory) / f"{shape}.txt").read_text().strip()
 
 
+@pytest.mark.usefixtures("fixed_summary_time")
 def test_unset_shadow_digests(tmp_path, monkeypatch, summaries):
     digests = {}
     for mode in ("unset", "shadow", "on"):
