@@ -48,6 +48,10 @@ CELL_GATE = {
     **{f"native-on-off/{v}/in-place": ("in-process", ("B3", "B4", "B8")) for v in ("v0.23.3", "v0.24.3")},
     **{c: ("in-process", ("B1", "B2")) for c in ("overflow-recovery-restart/in-place",
        "overflow-recovery-restart/rotation", "upgrade-crash-after-rotation/rotation")},
+    # #871, open: after a crash around a rotation one question is stored a second time. Copies are accepted here (B1, B2,
+    # and B8 of the refused fits behind it), as in the first entry; a missing message and every other bar gate.
+    **{c: ("in-process", ("B2D", "B3", "B4", "B5", "B6", "B7", "B9"))
+       for c in ("crash-between-end-and-start/rotation", "gateway-second-restart/rotation")},
 }
 
 

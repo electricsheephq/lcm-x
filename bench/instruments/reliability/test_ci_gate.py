@@ -46,6 +46,23 @@ def test_each_promoted_bar_gates(cell, host):
         assert len(problems) == 1 and f"uncovered bars ['{bar}']" in problems[0]
 
 
+@pytest.mark.parametrize("cell", ["crash-between-end-and-start/rotation", "gateway-second-restart/rotation"])
+def test_a_second_copy_after_a_crash_is_accepted_and_a_lost_message_is_not(cell):
+    """#871: one question is stored twice there. Every other bar still gates."""
+    def problems(failed=("B1", "B2", "B8"), **b2):
+        rows = rows_for(cell, FIXTURE_HOST, "in-process", failed)
+        for row in rows:
+            if row["cell"] == cell:
+                row["numbers"] = {"B2": {"deficit_rows": 0, "visible_surplus_rows": 1, "surplus_rows": 1, **b2}}
+        return ci.gate(rows, {871})
+
+    assert problems() == []
+    assert "uncovered bars ['B2D']" in problems(deficit_rows=1)[0]
+    assert "uncovered bars ['B2D']" in problems(deficit_rows=None)[0]
+    for bar in ("B3", "B4", "B5", "B6", "B7", "B9"):
+        assert f"uncovered bars ['{bar}']" in problems(failed=("B1", "B2", bar))[0]
+
+
 def test_retired_host_excuses_are_gone():
     assert cells.ISSUE_HOSTS == {}
     assert not RETIRED & set(cells.ISSUE_TRANSPORTS)
