@@ -26,17 +26,18 @@ class StampTimeRange:
 
 
 class StampedLeafText(str):
-    """Plain transcript text with trusted offsets of closing label brackets."""
+    """Labelled model input with trusted offsets and the original text for a level-3 copy."""
 
-    __slots__ = ("label_ends",)
+    __slots__ = ("label_ends", "plain")
 
-    def __new__(cls, text: str, label_ends: tuple[int, ...]):
+    def __new__(cls, text: str, label_ends: tuple[int, ...], plain: str | None = None):
         instance = super().__new__(cls, text)
         instance.label_ends = label_ends
+        instance.plain = text if plain is None else plain
         return instance
 
     def __reduce__(self):
-        return type(self), (str(self), self.label_ends)
+        return type(self), (str(self), self.label_ends, self.plain)
 
 
 StampIds = int | tuple[int, ...] | None

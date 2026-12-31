@@ -438,6 +438,7 @@ def test_d6_carrier_led_passes_advance(lineage, monkeypatch):
     assert all(mark in texts[1] for mark in ("UMARK", "CMARK", "RMARK"))
 
 
+@pytest.mark.usefixtures("fixed_summary_time")
 def test_d6_system_row_records_unchanged(lineage, monkeypatch):
     remainder = _d6_passes(lineage, monkeypatch, "new", system=True, plain=False)
     full = _d6_passes(lineage, monkeypatch, "old", system=True, plain=True)

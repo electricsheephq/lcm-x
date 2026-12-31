@@ -250,3 +250,30 @@ def test_refusal_follows_summary_route_across_model_switch(chat, provider, _isol
     assert len(provider.calls) == 1
     _isolated.mark_turn("other")
     assert _isolated.wait_idle(10) and len(provider.calls) > 1
+
+
+def test_refusal_of_inherited_model_does_not_follow_a_different_model(chat, provider, _isolated, monkeypatch):
+    now = SimpleNamespace(value=100.)
+    for module in (leaf_prep, escalation):
+        monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: now.value))
+    engine = chat(dict(CLOUD, default="first"))
+    engine.update_model("first", WINDOW, **CLOUD)
+    view = _crossing_view(engine)
+    provider.result = RuntimeError("429 too many requests")
+    _isolated.mark_turn("other", "busy", active=True)
+    _turn_end(engine, view)
+    assert len(provider.calls) == 1
+    provider.result = SUMMARY
+    now.value += 1801
+    engine.update_model("second", WINDOW, **CLOUD)
+    _turn_end(engine, view)
+    assert len(provider.calls) > 1
+
+
+def test_a_profile_with_preparation_off_still_has_foreground_priority(chat, provider, _isolated):
+    hosted, other = chat(), chat(LOCAL)
+    assert not other._config.background_leaf_prep_enabled
+    with leaf_prep.compress_in_flight(other._config):
+        _turn_end(hosted, _crossing_view(hosted))
+        assert not provider.calls
+    assert _isolated.wait_idle(10) and provider.calls

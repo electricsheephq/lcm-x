@@ -83,6 +83,7 @@ def _compaction(monkeypatch, tmp_path, name, **settings):
         return [(row["role"], row["content"]) for row in output], nodes, rows, calls, tables, tools
 
 
+@pytest.mark.usefixtures("fixed_summary_time")
 def test_all_removed_settings_on_compact_like_the_defaults(monkeypatch, tmp_path):
     pin_char_counter(monkeypatch)
     switched = {field: SAMPLES[SPECS[field].py_type][1] for field in FIELDS}

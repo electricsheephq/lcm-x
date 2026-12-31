@@ -124,14 +124,15 @@ def test_a_due_merge_waits_only_while_the_block_is_small(ready, times, merged):
         assert engine._last_threshold_full_sweep["stop_reason"] == "prepared_leaves_promoted"
 
 
-def test_one_prepared_leaf_and_one_fitting_call_stop_even_above_the_low_water(ready):
+def test_one_prepared_leaf_and_a_paid_call_continue_to_low_water(ready):
     engine, view, chain, events = ready(leaves=1, times=0.9)
     before = _rows(engine)
     result = _compress(engine, view)
-    # Reaching low water would cost another call. No survival cut is needed to return this list.
-    assert events == ["promote", "leaf"]
+    # Once the user waits, stopping after the first call would make the next turn wait again.
+    assert events[:3] == ["promote", "leaf", "leaf"]
     status = engine._last_threshold_full_sweep
-    assert status["stop_reason"] == "soft_target_reached" and status["leaf_passes"] == 2
+    assert status["stop_reason"] == "prepared_leaves_promoted"
+    assert tokens.count_messages_tokens(result) <= status["prepared_stop_line_tokens"]
     assert _rows(engine) == before and result[-2:] == view[-2:]
     assert all(f"node {node.node_id})]" in str(result) for node in engine._summary_frontier_nodes())
 

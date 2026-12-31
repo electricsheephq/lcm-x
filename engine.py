@@ -673,13 +673,11 @@ def _serialize_leaf_input(
     tool_result_names = _tool_result_names(messages)
     zone = summary_zone(summary_zone_name(config)) if stamps is not None else None
     tag_origins = stamps is not None and origin_tags_enabled(config)
-    stamps_enabled = getattr(config, "summary_input_stamps", False) and (
-        stamps is not None or not dates_by_default(config)
-    )
-    track_labels = stamps_enabled and stamps is not None
+    # Quote lookalike lines only for a labelled prompt. A plain copy keeps the user's text.
+    track_labels = getattr(config, "summary_input_stamps", False) and stamps is not None
     # For default dates, clip and share previews using exactly the headers the plain writer sees.
     # A saved result can have its placeholder attached to the header, outside the body budget.
-    plain_headers = {} if track_labels and dates_by_default(config) else None
+    plain_headers = {} if track_labels else None
     externalized_label_ends = {}
     for index, msg in enumerate(messages):
         stamp = stamps[index] if stamps is not None else None
@@ -687,7 +685,7 @@ def _serialize_leaf_input(
         raw_tool_id = str(msg.get("tool_call_id") or "") if role == "tool" else ""
         prefix = stamp_label(stamp, zone) if zone is not None else ""
         sender = stamp[3] if tag_origins and stamp is not None and len(stamp) == 4 else None
-        label = leaf_input_label(role, raw_tool_id, prefix, sender, stamped=stamps_enabled)
+        label = leaf_input_label(role, raw_tool_id, prefix, sender, stamped=track_labels)
         if plain_headers is not None:
             plain_headers[len(parts)] = (len(label), leaf_input_label(role, raw_tool_id, "", None))
         content = msg.get("content") or ""
@@ -804,7 +802,7 @@ def _serialize_leaf_input(
         return preview if isinstance(preview, str) else ""
 
     def render(values, label_ends=None):
-        if not stamps_enabled:
+        if not track_labels:
             return "\n\n".join("".join(values[x] if isinstance(x, int) else x for x in part) for part in parts)
 
         # Quote after clipping, keeping the code-written headers outside the body scan.
@@ -830,12 +828,15 @@ def _serialize_leaf_input(
     budget = config.leaf_chunk_tokens if budget_tokens is None else budget_tokens
     larger_try = budget > config.leaf_chunk_tokens
 
+    def render_plain(values):
+        def plain_part(index, part):
+            length, label = plain_headers[index]
+            return label + part[0][length:] + "".join(values[x] if isinstance(x, int) else x for x in part[1:])
+        return "\n\n".join(plain_part(i, part) for i, part in enumerate(parts))
+
     def count_rendered(values):
-        if plain_headers is not None:
-            def plain_part(index, part):
-                length, label = plain_headers[index]
-                return label + part[0][length:] + "".join(values[x] if isinstance(x, int) else x for x in part[1:])
-            return count_tokens("\n\n".join(plain_part(i, part) for i, part in enumerate(parts)))
+        if plain_headers is not None and dates_by_default(config):
+            return count_tokens(render_plain(values))
         if not (larger_try and track_labels):
             return count_tokens(render(values))
         label_ends = []
@@ -870,7 +871,9 @@ def _serialize_leaf_input(
     clipped = any(before != after and kind != "saved_preview" for before, after, kind in zip(texts, clipped_texts, kinds))
     label_ends = [] if track_labels else None
     transcript = render(clipped_texts, label_ends)
-    return (StampedLeafText(transcript, tuple(label_ends)) if label_ends else transcript), clipped
+    if label_ends:
+        transcript = StampedLeafText(transcript, tuple(label_ends), render_plain(clipped_texts))
+    return transcript, clipped
 
 
 def summarize_leaf_chunk_with_rescue(
@@ -940,7 +943,7 @@ def summarize_leaf_chunk_with_rescue(
                 plain = True
                 serialized, clipped = serialize(attempt_chunk, plain=True, **options)
         prompt_version = 1 if plain else getattr(config, "summary_prompt_version", 1)
-        source_text = str(serialized) if isinstance(serialized, StampedLeafText) else serialized
+        source_text = serialized.plain if isinstance(serialized, StampedLeafText) else serialized
         # A late result can leave just its call in this piece. The serializer omits unmatched calls.
         # Keep a nonempty expansion pointer without inventing a result or asking the model about blank input.
         if not source_text.strip() and any(row.get("tool_calls") for row in attempt_chunk):
@@ -948,7 +951,7 @@ def summarize_leaf_chunk_with_rescue(
         token_budget = leaf_target_tokens(source_tokens)
         logger.info(  # #611 recorder: the serialized summariser input of this leaf call
             "LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d",
-            count_tokens(source_text), source_tokens, len(attempt_chunk),
+            count_tokens(serialized), source_tokens, len(attempt_chunk),
         )
 
         # #751: a size refusal is excused only when a smaller chunk can still be tried
@@ -1087,7 +1090,7 @@ def summarize_leaf_chunk_with_rescue(
                 previews = False
                 continue
             if date_audit_out is not None:
-                audit = summary_date_audit(summary_text, source_text)
+                audit = summary_date_audit(summary_text, serialized)
                 if audit is not None:
                     date_audit_out.append(audit)
             return LeafSummaryResult(
@@ -3743,8 +3746,7 @@ class LCMEngine(
             and self._sweep_budget_hold_active())
 
     def _sweep_budget_hold_applies(self, tokens: Optional[int], *, managed_scope: bool = False) -> bool:
-        """#608: the hold never applies at or over the survival ceiling, whose fit only compress() runs.
-        #651: the no-progress hold applies the same way."""
+        """#608/#651: allow a fit at the ceiling unless this sweep hold already tried it unchanged."""
         # A true flag belongs only to this synchronous invocation's completed bypass check.
         if not managed_scope and self._bypasses_lcm_context_management():
             return False
@@ -3756,6 +3758,9 @@ class LCMEngine(
         if ceiling is None or tokens is None:
             return True
         if tokens >= ceiling:
+            if (tokens < self.context_length and self._sweep_budget_hold_active() and
+                    self.__dict__.get("_held_noop") == (self._sweep_budget_hold_until, self.context_length, tokens)):
+                return True
             logger.debug("LCM sweep budget hold not applied: %d tokens >= survival ceiling %d", tokens, ceiling)
             return False
         return True
@@ -4989,15 +4994,18 @@ class LCMEngine(
         # clamps that further, so the two mechanisms compose rather than one
         # discarding the other.
         max_tokens = self._effective_fresh_tail_max_tokens()
+        count = self._config.fresh_tail_count
         if self._pressure_yield_tail_token_limit > 0:
             max_tokens = (
                 min(max_tokens, self._pressure_yield_tail_token_limit)
                 if max_tokens > 0
                 else self._pressure_yield_tail_token_limit
             )
+            # A finished exchange can fit the token cap but span more than 24 rows.
+            count = max(count, getattr(self._foreground_budget, "exchange_rows", 0))
         return resolve_fresh_tail_boundary(
             messages,
-            fresh_tail_count=self._config.fresh_tail_count,
+            fresh_tail_count=count,
             fresh_tail_max_tokens=max_tokens,
         )
 
@@ -11129,7 +11137,9 @@ class LCMEngine(
                         if idx < accepted_compaction_prefix and digest == _emitted_user_replay_digest(messages[idx])
                     }
                 self._compress_commit_proof = None
-            elif (proof.get("end_consumed") or proof.get("native")) and host_input is not None and n >= len(host_input) and [
+            elif (proof.get("end_consumed") or proof.get("native") or (
+                    proof.get("held_input") == self._last_active_replay_source_identities and host_input
+            )) and host_input is not None and n >= len(host_input) and [
                 self._proof_replay_identity(m, strip_carrier=False, allow_pruned_tool_alias=idx not in recent_tools)
                 for idx, m in enumerate(messages[: len(host_input)])
             ] == host_input:

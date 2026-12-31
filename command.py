@@ -26,7 +26,7 @@ from .ingest_policy import embedding_prefix_suffix, split_prefix_revision
 from .config import (
     effective_embedding_model, embedding_provider_id, hermes_auxiliary_compression_max_concurrency, lcm_env_get,
 )
-from .command_auth import CommandInvocation, Decision, authorize
+from .command_auth import CommandInvocation, Decision, NO_PROFILE_DATABASE, OPEN_PROFILE, authorize
 from .store_owner import StoreOwnerRefused
 from . import externalize, prep_file
 from .doctor_dedupe import _doctor_dedupe_mark_text as _doctor_dedupe_mark_text
@@ -6719,11 +6719,83 @@ def _embedding_backfill_status(
     return "partial"
 
 
+def _cold_database_path(home: Path) -> Path:
+    from types import MappingProxyType
+
+    env = config_choices.lcm_env()
+    key = "LCM_DATABASE_PATH"
+    if isinstance(env, MappingProxyType):
+        if env.get("HERMES_HOME") != str(home):
+            from agent import secret_scope
+
+            env = secret_scope.build_profile_secret_scope(home)
+    elif env.get(key):
+        # Without routing, even the second engine inherits the launcher's override.
+        raise ValueError("unscoped database override")
+    raw = env.get(key)
+    if not raw:
+        return home / "lcm.db"
+    if not Path(raw).is_absolute() or "${" in raw:
+        raise ValueError("ambiguous profile path")
+    return Path(raw)
+
+
+def _cold_profile_read(invocation, engine, cold_scope):
+    """Read only the facts available before the session's engine exists (#2125)."""
+    from types import SimpleNamespace
+    from .diagnostics import damaged_store_answer
+    from .readonly_store import SchemaRefusedError, StoreOfflineError, read_profile_counts
+    from .store_owner import opener_profile
+
+    refused = Decision.PROFILE_MISMATCH.value
+    try:
+        from hermes_cli.profiles import get_profile_dir
+
+        profile = invocation.session_profile
+        if not cold_scope() or Path(profile).name != profile or profile in (".", ".."):
+            return refused
+        home = Path(get_profile_dir(profile)).resolve(strict=True)
+        if not home.is_dir() or opener_profile(str(home)) != profile:
+            return refused
+        candidate = _cold_database_path(home)
+        path = candidate.resolve()
+        if path != candidate or len(str(path).splitlines()) != 1:
+            return refused
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            return NO_PROFILE_DATABASE
+        if not path.is_file() or info.st_nlink != 1 or path == Path(engine._db_path).resolve():
+            return refused
+    except Exception:
+        # Host profile lookup can fail. Do not expose paths or .env diagnostics in a chat.
+        return refused
+
+    doctor = bool(invocation.command and invocation.command[0].lower() == "doctor")
+    try:
+        counts = read_profile_counts(path, home, profile, None if doctor else invocation.context_session_id)
+    except sqlite3.DatabaseError as exc:
+        return damaged_store_answer(SimpleNamespace(_db_path=path), exc) or OPEN_PROFILE
+    except (OSError, StoreOfflineError, SchemaRefusedError, ValueError):
+        return OPEN_PROFILE
+    if counts is None:
+        return refused
+    version, messages, nodes = counts
+    if doctor:
+        # Full doctor probes FTS with INSERT, even on a successful check.
+        answer = ("LCM doctor\nstatus: partial (schema checked, live settings and integrity checks unavailable)"
+                  f"\nschema_version: {version}\nmessages_total: {messages}\nsummary_nodes_total: {nodes}")
+    else:
+        answer = (f"LCM status\nstore_messages: {messages}\ndag_nodes: {nodes}"
+                  "\nnote: Live settings, context size and compaction counts are unavailable until this chat starts.")
+    return f"{answer}\nstore: {path}" if cold_scope() else refused
+
+
 def handle_lcm_command(
     raw_args: str | None, engine, *,
     session_engine_resolved: bool = True, session_context_present: bool = False,
     session_profile: str = "", engine_profile: str = "", context_session_id: str = "",
-    context_conversation_id: str = "",
+    context_conversation_id: str = "", cold_scope=None,
 ) -> str:
     tokens = [part.strip() for part in (raw_args or "").strip().split() if part.strip()]
     invocation = CommandInvocation(
@@ -6733,6 +6805,7 @@ def handle_lcm_command(
         session_profile=session_profile, engine_profile=engine_profile,
         context_session_id=context_session_id,
         context_conversation_id=context_conversation_id,
+        cold_profile_available=callable(cold_scope),
     )
     decision = authorize(invocation)
     if decision is Decision.READ_BINDINGS:
@@ -6750,6 +6823,8 @@ def handle_lcm_command(
         decision = authorize(invocation)
     if decision in (Decision.PROFILE_MISMATCH, Decision.OWNERSHIP_UNPROVEN):
         return decision.value
+    if decision is Decision.ALLOW_COLD_PROFILE_READ:
+        return _cold_profile_read(invocation, engine, cold_scope)
     if tokens and tuple(part.lower() for part in tokens[:3]) == ("doctor", "repair", "stuck-window"):
         if ((session_context_present and not session_engine_resolved)
                 or (context_session_id and context_session_id != engine._session_id)

@@ -457,7 +457,7 @@ def test_stamped_rescue_shrinks_by_rendered_label_size(tmp_path, monkeypatch):
         instance.shutdown()
 
 
-def test_store_whole_counts_stamped_labels(tmp_path, monkeypatch):
+def test_store_whole_ignores_stamped_labels(tmp_path, monkeypatch):
     instance = _engine(tmp_path, l3_truncate_tokens=32)
     row = {"role": "user", "content": "x"}
     stamps = {id(row): (tuple(range(10**12, 10**12 + 16)), EPOCH, False)}
@@ -467,8 +467,10 @@ def test_store_whole_counts_stamped_labels(tmp_path, monkeypatch):
         assert instance._summarize_leaf_chunk_with_rescue([row])[3] == 3
         provider.assert_not_called()
         instance._config.summary_input_stamps = True
-        assert instance._summarize_leaf_chunk_with_rescue([row], stamps=stamps)[3] == 1
-        provider.assert_called_once()
+        result = instance._summarize_leaf_chunk_with_rescue([row], stamps=stamps)
+        assert result[2:4] == ("[USER]: x", 3)
+        assert instance._last_leaf_level_3_verbatim
+        provider.assert_not_called()
     finally:
         instance.shutdown()
 
