@@ -7,7 +7,10 @@
       "hermes_version": "0.0.0",
       "python_version": "3.14",
       "extras": "acp,edge-tts,bedrock,vertex,anthropic",
-      "pins": ["agent-client-protocol==0.9.0", "pip==24.0"]
+      "pins": [
+        "agent-client-protocol==0.9.0",
+        "pip==24.0"
+      ]
     },
     "upstream-v1.0.3": {
       "repo": "NousResearch/hermes-agent",
@@ -15,7 +18,10 @@
       "hermes_version": "0.0.0",
       "python_version": "3.14",
       "extras": "acp,edge-tts,bedrock,vertex,anthropic",
-      "pins": ["agent-client-protocol==0.9.0", "pip==24.0"]
+      "pins": [
+        "agent-client-protocol==0.9.0",
+        "pip==24.0"
+      ]
     },
     "upstream-v1.0.5": {
       "repo": "NousResearch/hermes-agent",
@@ -23,7 +29,10 @@
       "hermes_version": "0.0.0",
       "python_version": "3.14",
       "extras": "acp,edge-tts,bedrock,vertex,anthropic",
-      "pins": ["agent-client-protocol==0.9.0", "pip==24.0"]
+      "pins": [
+        "agent-client-protocol==0.9.0",
+        "pip==24.0"
+      ]
     },
     "upstream-v1.0.7": {
       "repo": "NousResearch/hermes-agent",
@@ -31,7 +40,10 @@
       "hermes_version": "1.0.6",
       "python_version": "3.14",
       "extras": "acp,edge-tts,bedrock,vertex,anthropic",
-      "pins": ["agent-client-protocol==0.9.0", "pip==24.0"]
+      "pins": [
+        "agent-client-protocol==0.9.0",
+        "pip==24.0"
+      ]
     },
     "upstream-v1.0.8": {
       "repo": "NousResearch/hermes-agent",
@@ -39,7 +51,10 @@
       "hermes_version": "1.0.6",
       "python_version": "3.14",
       "extras": "acp,edge-tts,bedrock,vertex,anthropic",
-      "pins": ["agent-client-protocol==0.9.0", "pip==24.0"]
+      "pins": [
+        "agent-client-protocol==0.9.0",
+        "pip==24.0"
+      ]
     },
     "upstream-v1.1.0": {
       "repo": "NousResearch/hermes-agent",
@@ -47,7 +62,32 @@
       "hermes_version": "1.0.6",
       "python_version": "3.14",
       "extras": "acp,edge-tts,bedrock,vertex,anthropic",
-      "pins": ["agent-client-protocol==0.9.0", "pip==24.0"]
+      "pins": [
+        "agent-client-protocol==0.9.0",
+        "pip==24.0"
+      ]
+    },
+    "upstream-v1.1.2": {
+      "repo": "NousResearch/hermes-agent",
+      "sha": "d8778557d325ba4ad5c7da02ec9717c7e7b72e66",
+      "hermes_version": "1.0.6",
+      "python_version": "3.14",
+      "extras": "acp,edge-tts,bedrock,vertex,anthropic",
+      "pins": [
+        "agent-client-protocol==0.9.0",
+        "pip==24.0"
+      ]
+    },
+    "upstream-today": {
+      "repo": "NousResearch/hermes-agent",
+      "sha": "f1efaf662a04057be289a4b758fdc1725620669a",
+      "hermes_version": "1.0.6",
+      "python_version": "3.14",
+      "extras": "acp,edge-tts,bedrock,vertex,anthropic",
+      "pins": [
+        "agent-client-protocol==0.9.0",
+        "pip==24.0"
+      ]
     }
   }
 }
