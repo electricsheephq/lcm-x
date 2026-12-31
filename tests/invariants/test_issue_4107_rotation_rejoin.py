@@ -1,6 +1,6 @@
 """I1, I2: a crash after the end hook leaves the summary nodes in the compression parent.
 
-Only with ``compression.in_place: false``. The cases marked KNOWN are issue #871: LCM-X stores its own summary, alone or
+Only with ``compression.in_place: false``. The known cases are issue #871: LCM-X stores its own summary, alone or
 joined with the person's question, as the person's message. The others hold today and have to go on holding with a repair:
 a quotation, a branch, a helper or another chat is never taken for LCM-X's own.
 """
@@ -20,7 +20,12 @@ from tests.test_host_uid_shadow import _state_db
 from tests.test_issue_2989_picture_message_once import asked, saved
 from tests.test_issue_3663_legacy_coverage_line import _node, _old_entry
 
-KNOWN = pytest.mark.xfail(strict=True, reason="#871: after a crash between two sessions the summary is not known as LCM-X's own")
+def _stored(got, expected, known):
+    """The known fault is only what got stored. Every other check of these tests holds, and a repair has to change this."""
+    if known and got != expected:
+        pytest.xfail("#871: after a crash between two sessions the summary is not known as LCM-X's own")
+    assert got == expected
+    assert not known, "#871 is repaired here: take this case out of the known ones"
 
 
 def _open(tmp_path, session):
@@ -76,7 +81,7 @@ def _rotation(tmp_path, monkeypatch, mode, shape, *, finish=False):
     return host, original
 
 
-@pytest.mark.parametrize("finish", [True, pytest.param(False, marks=KNOWN)], ids=["before-crash", "on-restart"])
+@pytest.mark.parametrize("finish", [True, False], ids=["before-crash", "on-restart"])
 def test_stored_question_is_not_copied_when_the_child_owns_the_summary(tmp_path, monkeypatch, finish):
     """Keep the handover separate from discovering the parent. Both starts know the right parent."""
     host, original = _rotation(tmp_path, monkeypatch, "shadow", "compacted", finish=finish)
@@ -96,13 +101,12 @@ def test_stored_question_is_not_copied_when_the_child_owns_the_summary(tmp_path,
             copies.append(child._store.get_session_count("S1"))
         finally:
             child.shutdown()
-    assert copies == [0, 0]
+    _stored(copies, [0, 0], known=not finish)
 
 
 @pytest.mark.parametrize("mode", ["off", "shadow", "on"])
 @pytest.mark.parametrize("shape", [
-    *(pytest.param(shape, marks=KNOWN) for shape in (
-        "stored", "alone", "compacted", "two", "picture", "new", "repeat", "old", "numbers")),
+    "stored", "alone", "compacted", "two", "picture", "new", "repeat", "old", "numbers",
     "words-first", "foreign", "edited", "branch",
 ])
 def test_restart_after_end_keeps_only_the_persons_words(tmp_path, monkeypatch, mode, shape):
@@ -133,14 +137,14 @@ def test_restart_after_end_keeps_only_the_persons_words(tmp_path, monkeypatch, m
             child.ingest(deepcopy(host))
             assert child._store.get_session_messages("S0") == original
             added = child._store.get_session_messages("S1")
-            assert [row["content"] for row in added] == expected, restart
+            _stored([row["content"] for row in added], expected, known=shape not in ("words-first", "foreign", "edited", "branch"))
         finally:
             child.shutdown()
 
 
-@pytest.mark.parametrize("shape", [*(pytest.param(s, marks=KNOWN) for s in ("same-words", "mixed", "gateway")), "person"])
+@pytest.mark.parametrize("shape", ["same-words", "mixed", "gateway", "person"])
 def test_restart_respects_the_absorbed_question_id(tmp_path, monkeypatch, shape):
-    host, _ = _rotation(tmp_path, monkeypatch, "shadow", "stored")
+    host, original = _rotation(tmp_path, monkeypatch, "shadow", "stored")
     head, question = host[0], host.pop(1)
     head["content"] += "\n\n" + question["content"]
     head["_absorbed_message_uids"] = [question["message_uid"]]
@@ -164,7 +168,8 @@ def test_restart_respects_the_absorbed_question_id(tmp_path, monkeypatch, shape)
     try:
         child.ingest(host)
         added = child._store.get_session_messages("S1")
-        assert [row["content"] for row in added if row["role"] == "user"] == expected
+        assert child._store.get_session_messages("S0") == original
+        _stored([row["content"] for row in added if row["role"] == "user"], expected, known=shape != "person")
     finally:
         child.shutdown()
 
@@ -203,3 +208,6 @@ def test_cold_bind_preserves_unrelated_summaries(tmp_path, monkeypatch, case):
         sid = "S0" if case in ("resumed", "in-place") else "S1"
         engine.on_session_start(sid, platform="acp", conversation_id="elsewhere" if case == "other-chat" else "chat")
         assert [engine._dag.get_session_node_count(s) for s in ("S0", "S1")] == owners
+        with closing(sqlite3.connect(tmp_path / "lcm.db")) as first:  # in "other-profile" the engine has a store of its own
+            kept = dict(first.execute("SELECT session_id, COUNT(*) FROM summary_nodes GROUP BY session_id"))
+        assert kept == {"S1" if case == "resumed" else "S0": 4}
