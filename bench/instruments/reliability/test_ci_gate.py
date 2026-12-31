@@ -46,21 +46,23 @@ def test_each_promoted_bar_gates(cell, host):
         assert len(problems) == 1 and f"uncovered bars ['{bar}']" in problems[0]
 
 
-@pytest.mark.parametrize("cell", ["crash-between-end-and-start/rotation", "gateway-second-restart/rotation"])
-def test_a_second_copy_after_a_crash_is_accepted_and_a_lost_message_is_not(cell):
-    """#871: one question is stored twice there. Every other bar still gates."""
-    def problems(failed=("B1", "B2", "B8"), **b2):
+@pytest.mark.parametrize("open_issues", [set(), {871}])
+@pytest.mark.parametrize("cell,accepted", [("crash-between-end-and-start/rotation", ("B1", "B2")),
+                                           ("gateway-second-restart/rotation", ("B1", "B2", "B8"))])
+def test_a_second_copy_after_a_crash_is_accepted_and_a_lost_message_is_not(cell, accepted, open_issues):
+    """One question is stored twice there (#871). Every bar that is not accepted still gates."""
+    def problems(failed=accepted, **b2):
         rows = rows_for(cell, FIXTURE_HOST, "in-process", failed)
         for row in rows:
             if row["cell"] == cell:
                 row["numbers"] = {"B2": {"deficit_rows": 0, "visible_surplus_rows": 1, "surplus_rows": 1, **b2}}
-        return ci.gate(rows, {871})
+        return ci.gate(rows, open_issues)
 
     assert problems() == []
     assert "uncovered bars ['B2D']" in problems(deficit_rows=1)[0]
     assert "uncovered bars ['B2D']" in problems(deficit_rows=None)[0]
-    for bar in ("B3", "B4", "B5", "B6", "B7", "B9"):
-        assert f"uncovered bars ['{bar}']" in problems(failed=("B1", "B2", bar))[0]
+    for bar in set(cells.BARS) - set(accepted):
+        assert f"uncovered bars ['{bar}']" in problems(failed=(*accepted, bar))[0]
 
 
 def test_retired_host_excuses_are_gone():

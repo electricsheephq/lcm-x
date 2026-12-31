@@ -48,10 +48,12 @@ CELL_GATE = {
     **{f"native-on-off/{v}/in-place": ("in-process", ("B3", "B4", "B8")) for v in ("v0.23.3", "v0.24.3")},
     **{c: ("in-process", ("B1", "B2")) for c in ("overflow-recovery-restart/in-place",
        "overflow-recovery-restart/rotation", "upgrade-crash-after-rotation/rotation")},
-    # #871, open: after a crash around a rotation one question is stored a second time. Copies are accepted here (B1, B2,
-    # and B8 of the refused fits behind it), as in the first entry; a missing message and every other bar gate.
-    **{c: ("in-process", ("B2D", "B3", "B4", "B5", "B6", "B7", "B9"))
-       for c in ("crash-between-end-and-start/rotation", "gateway-second-restart/rotation")},
+    # Known, whatever issue is open (#871 has both causes): after a crash around a rotation one question is stored a second
+    # time. Copies are accepted here, as in the first entry; a missing message gates. In the first cell the summaries stayed
+    # with the ended session. In the second Hermes joins the unanswered question to the summary when it loads the chat, and
+    # an emergency fit (B8) takes stored messages out of view that no summary covers.
+    "crash-between-end-and-start/rotation": ("in-process", ("B2D", "B3", "B4", "B5", "B6", "B7", "B8", "B9")),
+    "gateway-second-restart/rotation": ("in-process", ("B2D", "B3", "B4", "B5", "B6", "B7", "B9")),
 }
 
 

@@ -536,8 +536,9 @@ at B1/B2, on every pinned host (the stamp-only excuses of #534/#1508 and #1501/#
 Hermes 1.0.3 floor retired). Other continuity cells remain outside the gate.
 On runtime hosts, R1 `publication-failure/rotation-child-persistent` gates only on derived `B2D`: a B2 FAIL
 with a positive or missing deficit count; B1 mismatches and B2 surplus remain accepted under #1588, independently of #1797's open state.
-R1 `crash-between-end-and-start/rotation` and `gateway-second-restart/rotation` gate at B2D/B3/B4/B5/B6/B7/B9: the second copy of a
-question that #871 leaves there is accepted, a lost message is not.
+R1 `crash-between-end-and-start/rotation` gates at B2D and B3 to B9, `gateway-second-restart/rotation` at the same without B8: the
+second copy of a question after the crash is accepted there (its two causes are on #871), whether or not that issue is open. A lost
+message is not. B8 of the second cell is an emergency fit that takes stored messages out of view that no summary covers.
 
 `B2S` is an available exact-cell CI predicate beside `B2D`: any deficit (including tool/externalized
 loss), positive silent surplus, or missing/invalid visibility split fails closed. Invalid means any of the
