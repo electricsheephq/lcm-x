@@ -99,10 +99,10 @@ def test_stored_question_is_not_copied_when_the_child_owns_the_summary(tmp_path,
             child.ingest(deepcopy(host))
             assert not child._ingest_failure_count
             assert child._store.get_session_messages("S0") == original
-            copies.append(child._store.get_session_count("S1"))
+            copies.append([(row["role"], row["content"]) for row in child._store.get_session_messages("S1")])
         finally:
             child.shutdown()
-    _stored(copies, [0, 0], None if finish else [1, 1])
+    _stored(copies, [[], []], None if finish else [[("user", host[0]["content"])]] * 2)
 
 
 @pytest.mark.parametrize("mode", ["off", "shadow", "on"])
