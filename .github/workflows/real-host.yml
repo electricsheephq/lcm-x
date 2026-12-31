@@ -37,7 +37,7 @@ jobs:
           python-version: "3.13"
 
       - name: Install harness dependencies
-        run: pip install uv==0.11.26 pytest numpy
+        run: pip install uv==0.11.26 pytest numpy ruamel.yaml
 
       # ci.py prep recreates its venv; it does not support prepared-host cache reuse.
       - name: Prepare the pinned Hermes tree
@@ -163,7 +163,7 @@ jobs:
           python-version: "3.13"
 
       - name: Install qualification harness
-        run: pip install uv==0.11.26 pytest numpy
+        run: pip install uv==0.11.26 pytest numpy ruamel.yaml
 
       - name: Prepare exact pinned host
         run: |
