@@ -5886,6 +5886,7 @@ class CompactionMixin:
         leaf.compacted_chunk, leaf.compacted_positions, leaf.source_lookup_chunk, leaf.source_store_ids, leaf.consumed_store_ids = consumption
         leaf.selected_raw_len = len(leaf.source_lookup_chunk)
         note = leaf.cover_note
+        summarized_tokens = leaf.source_tokens  # what the model read, hidden rows too; a retry can have taken fewer rows
         leaf.source_tokens = note.source_tokens if note is not None else count_messages_tokens(leaf.source_lookup_chunk)
         if not leaf.consumed_store_ids or (rematched and not leaf.source_store_ids):
             # #1141: oldest-prefix rescue can discard the last durable source.
@@ -5911,8 +5912,7 @@ class CompactionMixin:
         earliest_at, latest_at = note.time_bounds if note is not None else self._store.get_time_bounds(leaf.source_store_ids)
         if leaf.prepared is None and note is None and leaf.summary_input_chunk:
             leaf.summary_text = with_span(self._store.connection, leaf.source_store_ids, "messages",
-                                          leaf.summary_text, self._config,
-                                          count_messages_tokens(leaf.summary_input_chunk),
+                                          leaf.summary_text, self._config, summarized_tokens,
                                           self._active_leaf_budget_cache())
         leaf.summary_tokens = count_tokens(leaf.summary_text)
 

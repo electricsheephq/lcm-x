@@ -75,6 +75,25 @@ def test_short_visible_reply_gets_a_span_for_the_large_hidden_question(engine):
     assert out and out[-2:] == history[-2:]
 
 
+def test_a_retry_with_fewer_messages_gets_no_span_for_the_ones_it_left(engine, monkeypatch):
+    instance, _ = engine
+    history = _history(6)
+    history[0]["content"], history[1]["content"] = "Yes.", "Ok."
+    instance._ingest_messages(history)
+    chosen = []
+
+    def retried(chunk, **kwargs):  # The model refused the long piece, then took its first two messages.
+        chosen.append(count_messages_tokens(chunk))
+        part = chunk[:2]
+        return part, count_messages_tokens(part), "Yes. Ok.", 1, 1
+
+    monkeypatch.setattr(instance, "_summarize_leaf_chunk_with_rescue", retried)
+    _compress(instance, history)
+    node = instance._dag.get_session_nodes(instance._session_id)[0]
+    assert chosen[0] > 300 and node.source_ids == [1, 2]
+    assert node.summary == "Yes. Ok."
+
+
 def test_hidden_only_returns_identical_list_and_holds_attempts(engine, caplog):
     instance, summarize = engine
     host = _hidden_view(instance)
