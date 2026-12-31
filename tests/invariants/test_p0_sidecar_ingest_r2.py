@@ -10,6 +10,7 @@ import pytest
 
 from hermes_lcm.command import handle_lcm_command
 from hermes_lcm.session_patterns import compile_session_patterns
+from hermes_lcm.summary_stamps import without_span
 from hermes_lcm.tokens import count_messages_tokens
 from hermes_lcm.tools import lcm_doctor, lcm_grep
 from tests.invariants.test_p0_sidecar_ingest import (
@@ -298,7 +299,7 @@ def test_companion_does_not_stall_background_leaf_publication(tmp_path, provider
             assert provider.on("MainThread") == before
             leaves = [node for node in engine._dag.get_session_nodes("S") if node.depth == 0]
             assert len(leaves) >= 4
-            outcomes.append([(node.summary, [engine._store.get(i)["content"] for i in node.source_ids])
+            outcomes.append([(without_span(node.summary), [engine._store.get(i)["content"] for i in node.source_ids])
                              for node in leaves])
         finally:
             engine.shutdown()

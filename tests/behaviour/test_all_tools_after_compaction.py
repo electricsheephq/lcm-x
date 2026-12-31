@@ -17,6 +17,7 @@ from hermes_lcm import recent, rollup_builder, store
 from hermes_lcm.command import _embedding_warmup_text, chunk_message
 from hermes_lcm.db_bootstrap import join_background_stem_backfills
 from hermes_lcm.embedding_maintenance import incremental_embedding_state
+from hermes_lcm.summary_stamps import without_span
 from tests.behaviour.voyage_stub import FakeClock, VoyageStub
 from tests.harness import (
     ScriptedSummarizer, assistant, call, engine_context, host_call, pin_char_counter, prose, stored_rows, tool, user,
@@ -130,7 +131,7 @@ def _compact(engine, clock, summary_replies):
     assert all(node.source_type == "nodes" for node in merged)
     leaf_levels = [engine._dag.get_node_provenance(node.node_id)["escalation_level"] for node in leaves]
     assert set(leaf_levels) == {1}, leaf_levels
-    assert Counter(node.summary for node in leaves) == Counter(summary_replies["leaf"])
+    assert Counter(without_span(node.summary) for node in leaves) == Counter(summary_replies["leaf"])
     for fact in FACTS:
         assert any(fact in node.summary for node in leaves), (fact, nodes)
     assert any(DAY_ONE_FACTS[0] in node.summary for node in merged)

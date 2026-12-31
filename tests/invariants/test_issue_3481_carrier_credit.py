@@ -4,6 +4,7 @@ import pytest
 
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.tokens import count_messages_tokens
+from tests.old_form import without_spans
 from tests.test_issue_3481_carrier_credit import RENDERING_TOLERANCE, _summary_crossing
 from tests.test_issue_3481_carrier_credit import _isolated as _isolated
 from tests.test_issue_3481_carrier_credit import advances as advances
@@ -92,7 +93,7 @@ def test_carrier_first_sweep_decisions_at_defaults(make_engine, advances):
         "promoted_leaves": sweep.get("promoted_leaves", 0),
         "stop_reason": sweep["stop_reason"],
         "returned_rows": len(output),
-        "returned_tokens": count_messages_tokens(output),
+        "returned_tokens": count_messages_tokens(without_spans(output)),
         "summary_nodes": engine._dag.get_session_node_count("S"),
         "stored_rows_unchanged": engine._store.get_session_messages("S", limit=1_000) == stored,
     }

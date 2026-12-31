@@ -18,6 +18,7 @@ import hermes_lcm.survival_fit as survival_fit
 import hermes_lcm.tokens as tokens
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
+from hermes_lcm.summary_stamps import without_span
 
 PAD = " alpha beta gamma delta"
 ACCEPTED = "Earlier turns.\nExpand for details about: turns"
@@ -201,7 +202,8 @@ def _compaction_fixture(tmp_path: Path, monkeypatch, dated) -> dict:
         engine.ingest(view)
         engine.compress(view, current_tokens=engine.threshold_tokens + 1)
         leaves = sorted(
-            (int(n.source_token_count), int(n.token_count))
+            # The line with the message numbers stands on top of the target and has its own tests.
+            (int(n.source_token_count), int(tokens.count_tokens(without_span(n.summary))))
             for n in engine._dag.get_session_nodes("S") if int(n.depth) == 0)
     finally:
         engine.shutdown()

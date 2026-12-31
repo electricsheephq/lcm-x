@@ -406,7 +406,8 @@ def test_sweep_reads_each_stamp_once(tmp_path, monkeypatch):
     assert label_prices and max(label_prices.values()) == 1
     label_prices.clear()
     off_reads, off = run("off", stamps_on=False)
-    assert not off_reads
+    # With prompt labels off, the stored line alone needs the two endpoints of each leaf.
+    assert off_reads == Counter(sid for ids, _ in off[1] for sid in {min(ids), max(ids)})
     assert not label_prices
 
     class Discard(dict):
@@ -426,7 +427,7 @@ def test_sweep_reads_each_stamp_once(tmp_path, monkeypatch):
     assert cached == uncached
 
     monkeypatch.setattr(compaction, "message_stamps", Mock(side_effect=RuntimeError))
-    assert run("fallback", stamps_on=True) == (Counter(), off)
+    assert run("fallback", stamps_on=True) == (off_reads, off)
 
 
 def test_stamped_rescue_shrinks_by_rendered_label_size(tmp_path, monkeypatch):
@@ -683,15 +684,16 @@ def test_foreground_leaf_annotation_failure_falls_back(tmp_path, monkeypatch, ca
         instance.ingest(view)
         instance.compress(view, current_tokens=instance.threshold_tokens + 1)
         nodes = instance._dag.get_session_nodes("S")
-        assert nodes and all(node.summary == "Earlier turns." for node in nodes)
+        assert nodes and all(summary_stamps.without_span(node.summary) == "Earlier turns." for node in nodes)
         assert prompts
         if failure == "time zone":
             assert all("(UTC, UTC+00:00)" in p and " · #" in p for p in prompts)
         else:
             assert all("Now:" not in p and " · #" not in p and "[USER]:" in p for p in prompts)
-        assert [r.message for r in caplog.records if "summary annotation fallback" in r.message] == [
-            f"LCM summary annotation fallback ({operation}): {exception}",
-        ]
+        warnings = [f"LCM summary annotation fallback ({operation}): {exception}"]
+        if failure == "stamp query":
+            warnings.append("LCM summary annotation fallback (message span): OperationalError")
+        assert [r.message for r in caplog.records if "summary annotation fallback" in r.message] == warnings
     finally:
         instance.shutdown()
 
@@ -750,9 +752,11 @@ def test_prepared_leaf_uses_base_calls_when_stamps_off_or_unavailable(tmp_path, 
             assert summary_call.kwargs["text"].startswith("[USER]:")
         instance.compress(view, current_tokens=instance.threshold_tokens + 1)
         assert prep.counters["promoted"] > 0
-        assert all(node.summary == "Earlier turns." for node in instance._dag.get_session_nodes("S"))
+        nodes = instance._dag.get_session_nodes("S")
+        assert all(summary_stamps.without_span(node.summary) == "Earlier turns." for node in nodes)
         assert [r.message for r in caplog.records if "summary annotation fallback" in r.message] == (
-            ["LCM summary annotation fallback (prepared leaf stamps): RuntimeError"] if bad_stamp else []
+            ["LCM summary annotation fallback (prepared leaf stamps): RuntimeError",
+             "LCM summary annotation fallback (message span): RuntimeError"] if bad_stamp else []
         )
     finally:
         assert prep.wait_idle(10)
@@ -795,7 +799,8 @@ def test_provider_stamp_echo_preserves_labels_and_bare_code(tmp_path, monkeypatc
         instance.ingest(view)
         instance.compress(view, current_tokens=instance.threshold_tokens + 1)
         stored = [node.summary for node in instance._dag.get_session_nodes("S")]
-        assert stored and all(summary == body.replace(label, expected) for summary in stored)
+        expected_body = body.replace(label, expected)
+        assert stored and all(summary_stamps.without_span(summary) == expected_body for summary in stored)
     finally:
         instance.shutdown()
 

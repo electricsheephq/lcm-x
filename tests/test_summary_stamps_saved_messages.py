@@ -13,7 +13,7 @@ from hermes_lcm import engine as engine_module
 from hermes_lcm import escalation, externalize, leaf_prep, store_complete, summary_input_clip, tokens
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.summary_input_clip import externalized_preview
-from hermes_lcm.summary_stamps import quote_summary_label_lines, stamped_leaf_cost
+from hermes_lcm.summary_stamps import quote_summary_label_lines, stamped_leaf_cost, without_span
 from tests.invariants import test_issue_1555_repeated_text as repeated_text
 from tests.invariants import test_issue_3548_summary_text_order as summary_text_order
 from tests.test_issue_1162_retained_escape import lines  # noqa: F401 (pytest fixture)
@@ -260,7 +260,7 @@ def test_g_published_stamps_use_rematched_sources(tmp_path, monkeypatch, lines, 
         assert rematches
         checked = 0
         for node in engine._dag.get_session_nodes("S"):
-            marker = node.summary
+            marker = without_span(node.summary)
             if node.depth != 0 or node.summary not in rematched_summaries or marker not in prompts:
                 continue
             labels = re.findall(r"^\[([^\]\n]+)\]:", prompts[marker], re.MULTILINE)

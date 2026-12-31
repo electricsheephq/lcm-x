@@ -20,6 +20,15 @@ from hermes_lcm.externalize import _build_externalized_placeholder
 from hermes_lcm.reconcile import _PRESERVED_OBJECTIVE_CONTEXT_PREFIX
 
 NOON = datetime.now(timezone.utc).replace(hour=12, minute=0, second=0, microsecond=0) - timedelta(days=1)
+
+
+@pytest.fixture(autouse=True)
+def same_day():
+    """NOON is yesterday's noon at the import. A run that passes midnight UTC has another yesterday from there on."""
+    if (datetime.now(timezone.utc) + timedelta(seconds=20)).date() != (NOON + timedelta(days=1)).date():
+        pytest.skip("midnight UTC is too close or has passed since the import")
+
+
 DM, DM_TWO = "agent:main:telegram:dm:1001", "agent:main:telegram:dm:2002"
 GROUP = "agent:main:telegram:group:-100777"
 ONE, TWO = "telegram:1001", "telegram:2002"

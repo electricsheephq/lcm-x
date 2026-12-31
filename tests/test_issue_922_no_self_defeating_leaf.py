@@ -14,6 +14,7 @@ from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.externalize import extract_externalized_ref, load_externalized_payload
 from hermes_lcm.tokens import count_message_tokens, count_messages_tokens
+from tests.old_form import without_spans
 
 
 @pytest.fixture
@@ -133,7 +134,7 @@ def test_objective_only_writes_leaf_when_anchor_exceeds_assembly_cap(engine):
     nodes = instance._dag.get_session_nodes(instance._session_id)
     assert nodes and summarize.called
     assert 1 in {store_id for node in nodes for store_id in node.source_ids}
-    assert any(summary in (message.get("content") or "") for message in result)
+    assert any(summary in (message.get("content") or "") for message in without_spans(result))
     assert result[-2:] == messages[-2:]
 
 
@@ -159,7 +160,7 @@ def test_objective_only_writes_leaf_when_anchor_exceeds_recovery_cap(engine):
     assert not instance._objective_only_noop
     nodes = instance._dag.get_session_nodes(instance._session_id)
     assert nodes and summarize.called
-    assert any(summary in (message.get("content") or "") for message in result)
+    assert any(summary in (message.get("content") or "") for message in without_spans(result))
     assert result[-2:] == messages[-2:]
 
 

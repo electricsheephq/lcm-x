@@ -1,6 +1,6 @@
 """Prepared-leaf refusals explain the host boundary without changing promotion."""
 
-from tests.old_form import old_form
+from tests.old_form import old_form, without_spans
 import hashlib
 import json
 import logging
@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from hermes_lcm import compaction, leaf_prep, tokens
+from hermes_lcm.summary_stamps import without_span
 from tests.test_787_slice1_background_leaf_prep import (
     _crossing_view,
     _emission_crossing,
@@ -163,8 +164,8 @@ def _digest(value):
 
 
 def _assert_base_output(leaves, result):
-    assert _digest(leaves) == _BASE_LEAVES
-    assert _digest(old_form(result)) == _BASE_RETURN
+    assert _digest([(ids, without_span(text)) for ids, text in leaves]) == _BASE_LEAVES
+    assert _digest(old_form(without_spans(result))) == _BASE_RETURN
 
 
 def test_d5_refused_pass_matches_base(engine, _isolated, provider, monkeypatch, caplog):

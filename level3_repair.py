@@ -18,6 +18,7 @@ from .escalation import (
 )
 from .maintenance import backup_database
 from .message_content import canonical_text
+from .summary_stamps import with_span, without_span
 from .tokens import count_messages_tokens, count_tokens
 from .vector_store import VectorStore
 
@@ -145,7 +146,8 @@ def _summarise_group(engine, rows, group, result, spend_guard) -> tuple[dict[int
                     children.append((child.summary, child.token_count))
                 else:  # never an ancestor from a subset of its children (#667 review M1)
                     return {}, f"source node {child_id} of node {node_id} is missing"
-            text, source_tokens = "\n\n---\n\n".join(c[0] for c in children), sum(c[1] for c in children)
+            text = "\n\n---\n\n".join(without_span(c[0]) for c in children)
+            source_tokens = sum(c[1] for c in children)
             budget, new_source_tokens = max(1000, int(source_tokens * 0.40)), source_tokens
         result["calls"] += 1
         provenance: dict = {}
@@ -164,6 +166,7 @@ def _summarise_group(engine, rows, group, result, spend_guard) -> tuple[dict[int
             return {}, f"summariser error at node {node_id}: {exc}"
         if level == 3:  # a truncation or a verbatim copy: never written by a repair
             return {}, f"summary route refused at node {node_id} (level 3)"
+        summary = with_span(engine._dag.connection, source_ids, source_type, summary, cfg, source_tokens)
         new[node_id] = (summary, count_tokens(summary), level, new_source_tokens, str(provenance.get("model") or ""))
     return new, ""
 

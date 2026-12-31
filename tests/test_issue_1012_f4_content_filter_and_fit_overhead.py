@@ -14,6 +14,7 @@ import hermes_lcm.tokens as tokens
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.dag import SummaryNode
+from hermes_lcm.summary_stamps import without_span
 
 PAD = " alpha beta gamma delta epsilon" * 40
 SUMMARY = "Earlier ordinary turns.\nExpand for details about: ordinary turns"
@@ -96,11 +97,11 @@ def test_content_filter_stores_l3_then_l1_and_advances_backlog(tmp_path, monkeyp
         first = nodes[0]
         text = summaries[0][0]
         assert " · #" in text and " · #" not in first.summary  # The model saw date labels, the copy has none.
-        assert first.summary == escalation._deterministic_truncate(text.plain, 128)
+        assert without_span(first.summary) == escalation._deterministic_truncate(text.plain, 128)
         assert summaries[0][1]["content_filter_error"] is True
         assert engine._dag.get_node_provenance(first.node_id) == {
             "escalation_level": 3, "model": "deterministic"}
-        assert nodes[1].summary == SUMMARY
+        assert without_span(nodes[1].summary) == SUMMARY
         assert engine._dag.get_node_provenance(nodes[1].node_id)["escalation_level"] == 1
         assert "[Y]" in calls[2] and "[X]" not in calls[2]
         assert min(nodes[1].source_ids) > max(first.source_ids)

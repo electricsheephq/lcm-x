@@ -28,8 +28,12 @@ def test_ready_pieces_do_not_cost_a_foreground_call(tmp_path, monkeypatch, provi
     provider.result = lambda prompt: prompts.append(prompt) or SUMMARY
     engine = _engine(tmp_path, **settings, **(MAIN if old else {}))
     try:
-        _turn_end(engine, view)
+        with monkeypatch.context() as writer:
+            if old:
+                writer.setattr(leaf_prep, "with_span", lambda conn, ids, kind, text, config, source_tokens: text)
+            _turn_end(engine, view)
         piece = leaf_prep.ready_chain(engine._store.db_path, "conv", 0)[0]
+        assert (piece.summary == SUMMARY) == old
         assert prompts and all(("Now:" in p) == (not old) for p in prompts)
         assert all(tokens.count_tokens(p) < 64000 for p in prompts)
         before = [r[0] for r in engine._store.connection.execute("SELECT content FROM messages ORDER BY store_id")]
@@ -48,6 +52,7 @@ def test_ready_pieces_do_not_cost_a_foreground_call(tmp_path, monkeypatch, provi
         calls = provider.on(thread)
         result = engine.compress(view, current_tokens=tokens.count_messages_tokens(view))
         nodes = engine._dag.get_session_nodes("S")
+        assert any(n.summary == piece.summary for n in nodes)
         assert result and nodes and result[-2:] == view[-2:]
         assert all(any(n.summary in r["content"] for r in result) for n in nodes)
         engine.ingest(deepcopy(result))

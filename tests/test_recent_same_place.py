@@ -19,7 +19,7 @@ from hermes_lcm.externalize import _build_externalized_placeholder
 from hermes_lcm.summary_prefix import summary_part_renderings
 from tests.test_recent_other_chats import (  # noqa: F401
     DM, DM_TWO, GROUP, NOON, ONE, TWO, WINDOW, Chats, _never, _place, _sessions, _statements, chats, hermes, slow_clock,
-    KINDS, PLATFORMS,
+    KINDS, PLATFORMS, same_day,
 )
 
 HERE = dict(key=GROUP, platform="telegram", sender=ONE)

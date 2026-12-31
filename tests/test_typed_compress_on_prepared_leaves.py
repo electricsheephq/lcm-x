@@ -10,6 +10,7 @@ from hermes_lcm import leaf_prep, tokens
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.engine import LCMEngine
+from hermes_lcm.summary_stamps import without_span
 from tests.date_settings import PLAIN_SUMMARIES
 from tests.test_787_slice1_background_leaf_prep import CHUNK, SUMMARY, WINDOW, _turn_end, _view
 from tests.test_787_slice1_background_leaf_prep import _isolated as _isolated
@@ -58,6 +59,12 @@ def test_after_a_quiet_pause_it_makes_no_call_and_reaches_the_target(quiet_chat)
     assert engine._last_threshold_full_sweep["stop_reason"] in ("prepared_leaves_promoted", "depth_target_reached")
 
 
+def _span_tokens(engine):
+    # The depth target predates source lines. Allow only the actual extra text on this frontier.
+    return sum(tokens.count_tokens(n.summary) - tokens.count_tokens(without_span(n.summary))
+               for n in engine._summary_frontier_nodes())
+
+
 def _keep_ready(engine, count):
     prep, key = leaf_prep._LEAF_PREP, (str(engine._store.db_path), "conv")
     del prep._cache[key][count:]
@@ -84,7 +91,8 @@ def test_without_due_merges_never_longer_than_without_preparation(quiet_chat, cl
         seen[on] = len(events) - events.count("promote"), tokens.count_messages_tokens(result), list(events), result
     assert seen[True][0] <= seen[False][0]
     more_summaries = 100  # the same messages under more of them
-    assert seen[True][1] <= max(seen[False][1] + more_summaries, 0 if share == 0.6 else 39_000)
+    low_water = 0 if share == 0.6 else 39_000 + _span_tokens(engine)
+    assert seen[True][1] <= max(seen[False][1] + more_summaries, low_water)
     target = settings.get("depth_target_ratio", 0.3) * WINDOW + 2 * CHUNK
     if ready == 0:
         assert seen[True] == seen[False]
@@ -202,7 +210,7 @@ def test_it_stops_at_the_target_although_more_is_ready(quiet_chat, share):
     engine._config.depth_target_ratio = 0.5  # raised since
     result = _compress(engine, view, force=True)
     assert set(events) == {"promote"} and leaf_prep.has_cached_leaf(str(engine._store.db_path), "conv")
-    assert 0.5 * WINDOW - 2 * CHUNK < tokens.count_messages_tokens(result) <= 0.5 * WINDOW
+    assert 0.5 * WINDOW - 2 * CHUNK < tokens.count_messages_tokens(result) <= 0.5 * WINDOW + _span_tokens(engine)
 
 
 def _tool_turns(view, until, first):

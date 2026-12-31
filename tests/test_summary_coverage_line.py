@@ -90,16 +90,16 @@ def _run_replay(tmp_path, monkeypatch, stamps_on, path, *, coverage_on):
     instance = _engine(tmp_path, **settings)
     try:
         view = _crossing_view(instance) if prepared else _crossing_view(instance)[:32]
-        if merge:
-            for index, row in enumerate(view):
-                row["timestamp"] = EPOCH + index * 60
+        for index, row in enumerate(view):
+            row["timestamp"] = EPOCH + index * 60
         _turn_end(instance, view) if prepared else instance.ingest(view)
         out = _compress(instance, view)
         first = _nodes(instance)[0]
         if prepared:
             assert prep.counters["promoted"] > 0
+        span = f"#{min(first.source_ids)}-{max(first.source_ids)}, 2026-11-24"
         if merge:
-            assert first.summary == LEAF + HINT
+            assert first.summary == LEAF + "\n" + span + HINT
             instance._config.summary_coverage_line = coverage_on
             instance._config.incremental_max_depth = int(path == "merge")
             instance._config.condensation_fanin = 2
@@ -120,14 +120,18 @@ def _run_replay(tmp_path, monkeypatch, stamps_on, path, *, coverage_on):
             first_again, second, published = _nodes(instance)
             assert first_again == first
             assert published.depth == 1 and published.source_ids == [first.node_id, second.node_id]
-            assert second.summary == LEAF + HINT
+            following_span = f"#{min(second.source_ids)}-{max(second.source_ids)}, 2026-11-24"
+            assert second.summary == LEAF + "\n" + following_span + HINT
+            assert all(span not in call and following_span not in call for call in calls)
             assert published.summary.splitlines() == [
                 merge_prose, MERGE, "Covers: context quoted in the model's own words.",
+                f"#{min(first.source_ids)}-{max(second.source_ids)}, 2026-11-24",
             ]
             assert all("Do not copy those lines" not in call for call in calls)
         else:
             published = first
-            assert published.summary == "Covers: time unknown (#12 to #15).\n" + leaf_prose + LEAF + HINT
+            body = "Covers: time unknown (#12 to #15).\n" + leaf_prose + LEAF
+            assert published.summary == body + "\n" + span + HINT
             assert published.expand_hint == "synthetic turns"
         assert published.token_count == count_tokens(published.summary)
         before_replay = _stored_row_signature(instance)
@@ -184,7 +188,7 @@ def test_closed_route_store_whole_boundary_and_recovery(tmp_path, monkeypatch):
     try:
         calibration.ingest(SMALL_VIEW)
         _compress(calibration, SMALL_VIEW)
-        plain = _nodes(calibration)[0].summary
+        plain = summary_stamps.without_span(_nodes(calibration)[0].summary)
         bound = count_tokens(plain)
         assert plain.startswith("[USER]: question 0")
     finally:
@@ -208,7 +212,7 @@ def test_closed_route_store_whole_boundary_and_recovery(tmp_path, monkeypatch):
         instance.ingest(SMALL_VIEW)
         _compress(instance, SMALL_VIEW)
         leaf, = _nodes(instance)
-        assert leaf.summary == plain
+        assert summary_stamps.without_span(leaf.summary) == plain
         assert instance._dag.get_node_provenance(leaf.node_id)["escalation_level"] == 3
         assert _row_count(instance) == counts[0][1]
     finally:
@@ -246,7 +250,7 @@ def _run_closed_route_boundary(cell, monkeypatch, settings, plain, bound, stamps
         assert not calls
         assert len(serialized) >= 2 and set(serialized) == {plain}
         leaf, = _nodes(instance)
-        assert leaf.summary == plain
+        assert summary_stamps.without_span(leaf.summary) == plain
         assert instance._dag.get_node_provenance(leaf.node_id)["escalation_level"] == 3
 
         # Advance past route and compaction cooldowns without bypassing admission.
@@ -254,7 +258,7 @@ def _run_closed_route_boundary(cell, monkeypatch, settings, plain, bound, stamps
         monkeypatch.setattr(escalation.time, "monotonic", lambda: future)
         assert instance._summary_route_available()
         _compress(instance, SMALL_VIEW)
-        assert not calls and _nodes(instance)[0].summary == plain
+        assert not calls and summary_stamps.without_span(_nodes(instance)[0].summary) == plain
         return after_ingest, after_closed, _row_count(instance)
     finally:
         instance.shutdown()
@@ -332,9 +336,9 @@ def test_missing_settings_keep_leaf_and_merge_at_base(tmp_path, monkeypatch):
         instance.ingest(view)
         _compress(instance, view)
         children = _nodes(instance)
-        assert children and all(node.summary == MERGE for node in children)
+        assert children and all(summary_stamps.without_span(node.summary) == MERGE for node in children)
         assert instance._condense_summary_nodes(children) is not None
-        assert _nodes(instance)[-1].summary == MERGE
+        assert summary_stamps.without_span(_nodes(instance)[-1].summary) == MERGE
         assert prompts and all("Now:" not in prompt and " · #" not in prompt for prompt in prompts)
         assert "[USER]:" in prompts[0]
     finally:
@@ -366,7 +370,7 @@ def test_rejected_merge_preserves_sources_and_does_not_count_dates(tmp_path, mon
         assert instance._condensation_publication_rejections == {"source_already_claimed": 1}
         assert _nodes(instance) == before and _row_count(instance) == row_count
         attempted = validate.call_args.args[1].summary
-        assert attempted == draft
+        assert attempted == draft + "\n#1-2, ~2026-11-24"
         assert summary_stamps._summary_dates_seen == summary_stamps._summary_dates_without_source == 0
     finally:
         instance.shutdown()
@@ -388,7 +392,7 @@ def test_merge_with_switches_off_calls_summarizer_like_base(tmp_path, monkeypatc
             prompt_version=1, verbatim_small_source=True, parts=2, circuit_breaker=instance._summary_circuit_breaker,
             spend_guard=instance._summary_spend_guard, timeout=config.summary_timeout_ms / 1000, provenance={},
         )
-        assert _nodes(instance)[-1].summary == MERGE
+        assert _nodes(instance)[-1].summary == MERGE + "\n#1-2, ~2026-11-24"
     finally:
         instance.shutdown()
 
@@ -424,7 +428,7 @@ def test_verbatim_merge_preserves_a_users_coverage_line(tmp_path, monkeypatch):
         assert instance._condense_summary_nodes(children) is not None
         merged = _nodes(instance)[-1]
         assert instance._dag.get_node_provenance(merged.node_id)["escalation_level"] == 3
-        assert merged.summary == "\n\n---\n\n".join(child.summary for child in children)
+        assert summary_stamps.without_span(merged.summary) == "\n\n---\n\n".join(child.summary for child in children)
     finally:
         instance.shutdown()
 
@@ -440,6 +444,6 @@ def test_closed_route_stores_a_plain_leaf_at_the_exact_limit(tmp_path, monkeypat
         _open_circuit(instance)
         instance.ingest(view)
         _compress(instance, view)
-        assert [node.summary for node in _nodes(instance)] == [plain]
+        assert [summary_stamps.without_span(node.summary) for node in _nodes(instance)] == [plain]
     finally:
         instance.shutdown()

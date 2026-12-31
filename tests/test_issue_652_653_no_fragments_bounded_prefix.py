@@ -268,7 +268,10 @@ T5_EXPECTED = {
 
 
 def _digest(result) -> str:
-    return hashlib.sha256(json.dumps([[m.get("role"), str(m.get("content"))] for m in result]).encode()).hexdigest()
+    # Each summary's line of message numbers and day (#3663) is the only addition since these were recorded.
+    def text(message):
+        return re.sub(r"\n#\d+-\d+(?:, ~?\d{4}-\d\d-\d\d(?:/~?[\d-]+)?)?(?=\n|\Z)", "", str(message.get("content")))
+    return hashlib.sha256(json.dumps([[m.get("role"), text(m)] for m in result]).encode()).hexdigest()
 
 
 @pytest.mark.parametrize("shape", ["partial", "drained"])

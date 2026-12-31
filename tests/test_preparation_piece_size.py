@@ -2,6 +2,7 @@
 import pytest
 
 from hermes_lcm import leaf_prep, tokens
+from hermes_lcm.summary_stamps import without_span
 from tests.test_787_slice1_background_leaf_prep import (
     PAD, SUMMARY, _engine, _isolated as _isolated, _turn_end, _view, provider as provider,
 )
@@ -78,7 +79,7 @@ def test_picture_prefix_is_prepared_before_the_next_turn_crosses_the_threshold(c
     sizes = _prepare(chat, view)
     assert len(sizes) == 1 and 8_000 < sizes[0] < 40_000
     prepared, = leaf_prep.ready_chain(chat._store.db_path, "conv", 0)
-    assert prepared.summary == SUMMARY
+    assert without_span(prepared.summary) == SUMMARY
     assert len(prepared.covered_store_ids) % 4 in (0, 3)  # after an answer or a complete call and result
 
 

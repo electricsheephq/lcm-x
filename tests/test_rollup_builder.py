@@ -153,6 +153,18 @@ def test_build_day_uses_newest_source_day_and_mocked_summarizer(rollup_parts):
     assert calls[0][1]["l3_truncate_tokens"] == config.rollup_daily_max_tokens
 
 
+@pytest.mark.parametrize("build", [build_day, build_week, build_month])
+def test_rollup_copy_omits_source_numbers(rollup_parts, build):
+    store, dag, config = rollup_parts
+    config.rollup_daily_max_tokens = config.rollup_aggregate_max_tokens = 500
+    day = date(2026, 6, 1)  # Monday
+    node = _add_node(dag, "paint", day, "Green.\n#12-15, 2026-06-01\nExpand for details about: paint")
+    if build != build_day:
+        _ready(store, "day", day.isoformat(), "paint", summary="Green.", source_ids=[node], fingerprint="green")
+    row = build(store, dag, config, "paint", day, summarizer=lambda text, **kw: (text, 1))
+    assert row["summary"] == f"[Summary node {node}]\nGreen.\nExpand for details about: paint"
+
+
 def test_build_day_routes_configured_summary_reasoning_effort(rollup_parts):
     store, dag, config = rollup_parts
     scope = "session-reasoning"

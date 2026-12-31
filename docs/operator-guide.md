@@ -992,7 +992,7 @@ using prompt version 1 before shortening the piece. Only prompt version 4 gets t
 A level-3 copy always omits the labels, even when cut short. If no route is available,
 LCM-X stores a small piece whole when it fits without labels.
 When merging summaries, the writer gets no current clock and is asked to write “date unknown”
-where a source has no date. LCM-X removes copied coverage lines from model-written merges.
+where a source has no date. The first pass of day, week and month summaries isn't asked for that. LCM-X removes copied coverage lines from model-written merges.
 Verbatim merges keep those lines.
 
 A new summary ends with a line like `#670855-670901, 2026-12-26`, directly above its

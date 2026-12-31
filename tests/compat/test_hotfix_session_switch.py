@@ -50,7 +50,11 @@ def summarize(**kwargs):
 
 
 def fingerprint(row):
-    return {"role": row["role"], "sha256": sha256(row["content"].encode("utf-8")).hexdigest()}
+    text = row["content"]
+    if preserve_head and row["role"] == "user":
+        from tests.old_form import without_rendered_spans
+        text = without_rendered_spans(text)
+    return {"role": row["role"], "sha256": sha256(text.encode("utf-8")).hexdigest()}
 
 
 if mode == "on":
