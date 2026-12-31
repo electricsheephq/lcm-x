@@ -466,3 +466,69 @@ def test_reused_call_id_negative_caller_and_legacy_undone_guards(tmp_path, monke
             assert not any(x.startswith("tool ") for x in _stored(engine)[before:]), case
         finally:
             engine.shutdown()
+
+
+@pytest.mark.parametrize("mode", ["shadow", "on"])
+def test_reused_call_id_result_before_cursor_after_undone_call_without_result_is_stored(tmp_path, monkeypatch, mode):
+    engine = _make_engine(tmp_path, monkeypatch)
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+    turn = _turn_factory()
+    try:
+        kept = [*turn("one", "call_0", "Oslo", "rain"), *turn("two", "call_0_d2", "Rome", "sun")]
+        engine.ingest(kept)
+        # Stopped turn: the call never got a result and the user typed on, so the cursor lies past the new result.
+        stopped = turn("three", "call_0_d3", "Lima", "fog")[:2]
+        go_on = {"role": "user", "content": "go on", "message_uid": "m_go_on", "timestamp": 1_790_000_090.0}
+        engine.ingest([*kept, *stopped, go_on])
+        before = len(_stored(engine))
+        fourth = turn("four", "call_0_d3", "Cairo", "wind")
+        # The second pass sends the same list again: nothing may be stored twice.
+        for _ in range(2):
+            engine.ingest([*kept, *fourth])
+            assert _stored(engine)[before:] == [
+                "user four",
+                'call {"city": "Cairo"}',
+                "tool wind",
+                "assistant answer to four",
+            ]
+        rows = engine._store.get_session_messages("S", limit=100)
+        assert [r["tool_calls"][0]["function"]["arguments"] for r in rows
+                if r.get("tool_calls") and r["tool_calls"][0]["id"] == "call_0_d3"] == ['{"city": "Lima"}', '{"city": "Cairo"}']
+        assert [r["content"] for r in rows if r.get("tool_call_id") == "call_0_d3"] == ["wind"]
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("case", ["undone rows", "newer call"])
+def test_reused_call_id_beside_a_row_with_a_second_binding_is_not_stored(tmp_path, monkeypatch, case):
+    """A stored row that is also bound to another uid proves nothing, although it has a clean binding of its own."""
+    engine = _make_engine(tmp_path, monkeypatch)
+    turn = _turn_factory()
+
+    def bind_again(row):
+        lineage, _ = engine._host_uid_lineage_key()
+        with engine._store.atomic():
+            engine._store._conn.execute(
+                "INSERT INTO host_uid_bindings "
+                "(store_id, uid, lineage_key, kind, binding_version, proof_kind, created_at, disagree_seen) "
+                "VALUES (?, ?, ?, 'alias_candidate', 1, 'stored_new', 1.0, 0)",
+                (row["store_id"], f"m_other_{row['store_id']}", lineage))
+
+    try:
+        kept = [*turn("one", "call_0", "Oslo", "rain"), *turn("two", "call_0_d2", "Rome", "sun")]
+        engine.ingest(kept)
+        engine.ingest([*kept, *turn("three", "call_0_d3", "Lima", "fog")])
+        user, call, result, answer = turn("four", "call_0_d3", "Cairo", "wind")
+        go_on = {"role": "user", "content": "go on", "message_uid": "m_go_on", "timestamp": 1_790_000_090.0}
+        if case == "newer call":
+            engine.ingest([*kept, user, call, go_on])
+        rows = [r for r in engine._store.get_session_messages("S", limit=100)
+                if "call_0_d3" in (r.get("tool_call_id"), *(c["id"] for c in r.get("tool_calls") or ()))]
+        assert len(rows) == (3 if case == "newer call" else 2)
+        for row in rows[-1:] if case == "newer call" else rows:
+            bind_again(row)
+        before = len(_stored(engine))
+        engine.ingest([*kept, user, call, result, go_on] if case == "newer call" else [*kept, user, call, result, answer])
+        assert _stored(engine)[before:] == ([] if case == "newer call" else ["user four", "assistant answer to four"])
+    finally:
+        engine.shutdown()
