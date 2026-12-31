@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 _COMMAND = "/lcm doctor repair stuck-window"
 _PENDING = {"armed", "applied_pending_adoption"}
 _ATTEMPTS = 3
+_PROOF_VERSION = 2  # Bump when proof semantics change so cached refusal_digest records re-run _prove.
 _MATCH_FIELDS = ("session", "conversation", "frontier", "digests", "originals", "boundary", "carrier_nodes")
 
 
@@ -255,7 +256,7 @@ def _scan(engine, view, host, full_map, frontier, leading, tail, *, retry_bounda
         # Replay digests omit some exact bytes. Fingerprint those bytes and
         # the occurrence witnesses too, so changed rows get a fresh proof.
         stamp = engine._retained_escape_digest((
-            leading, boundary_id, carrier_nodes,
+            _PROOF_VERSION, leading, boundary_id, carrier_nodes,
             [[(row.get("message_uid"), repr(row.get("timestamp")), _payload(row))
               for row in rows[leading:boundary + (boundary_id is not None)]] for rows in (view, host)],
         ))
@@ -268,10 +269,15 @@ def _scan(engine, view, host, full_map, frontier, leading, tail, *, retry_bounda
     return window, position, reason
 
 
-def _sessions(engine, session, carry=None):
+def _sessions(engine, session, carry=None, *, strict=False):
     if carry is None:
         carry = engine._load_compression_carry_ranges(session)
-    return list(dict.fromkeys([session, *engine._identity_anchor_chain(session), *(s for s, _, _ in carry)]))
+    ancestors = (
+        engine._identity_anchor_chain(session, strict=True)
+        if strict
+        else engine._identity_anchor_chain(session)
+    )
+    return list(dict.fromkeys([session, *ancestors, *(s for s, _, _ in carry)]))
 
 
 def _lineage_covered(lineage, sessions):
@@ -284,7 +290,15 @@ def _prove(engine, view, host, frontier, leading, start, boundary, boundary_id, 
         return {}, leading, "read_failed"
     carry = engine._load_compression_carry_ranges()
     session, conversation = _binding(engine)
-    sessions = _sessions(engine, session, carry)
+    lineage, error = engine._host_uid_lineage_key()
+    if error == "read_error":
+        return {}, leading, "read_failed"
+    try:
+        sessions = _sessions(engine, session, carry, strict=lineage is not None)
+    except Exception:
+        return {}, leading, "read_failed"
+    if not _lineage_covered(lineage, sessions):
+        return {}, leading, "read_failed"
     # Check every position before the boundary even when there is no mapped end.
     rows = view[start:boundary]
     stamps = [_normalize_observed_at(row.get("timestamp")) for row in rows]
@@ -302,9 +316,6 @@ def _prove(engine, view, host, frontier, leading, start, boundary, boundary_id, 
         if sid <= frontier and engine._identity_anchor_owned(row, carry):
             by_stamp[stamp][sid] = row
     uids = {r["message_uid"] for r in rows if isinstance(r.get("message_uid"), str) and r["message_uid"]}
-    lineage, error = engine._host_uid_lineage_key()
-    if error == "read_error" or not _lineage_covered(lineage, sessions):
-        return {}, leading, "read_failed"
     bindings = engine._store.stuck_window_uid_witnesses(lineage, uids, sessions=sessions)
     unstamped = {}
     unstamped_matches = None
@@ -549,8 +560,13 @@ class ResetPass:
         uids = {row["message_uid"] for row in self.host
                 if isinstance(row.get("message_uid"), str) and row["message_uid"]}
         lineage, error = self.engine._host_uid_lineage_key()
-        sessions = _sessions(self.engine, self.session)
-        if error == "read_error" or not _lineage_covered(lineage, sessions):
+        if error == "read_error":
+            raise ValueError("could not read stuck-window UID lineage")
+        try:
+            sessions = _sessions(self.engine, self.session, strict=lineage is not None)
+        except Exception as exc:
+            raise ValueError("could not read stuck-window UID lineage") from exc
+        if not _lineage_covered(lineage, sessions):
             raise ValueError("could not read stuck-window UID lineage")
         witnesses = self.store.stuck_window_uid_witnesses(lineage, uids, sessions=sessions)
         return (originals.isdisjoint(witnesses.values()) and all(

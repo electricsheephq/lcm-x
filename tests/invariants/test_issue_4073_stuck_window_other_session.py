@@ -1,5 +1,7 @@
 """#4073: a version copy in a continuation session must not block the parent's stuck-window witness."""
 
+import sqlite3
+
 import pytest
 
 from hermes_lcm import stuck_window
@@ -152,9 +154,31 @@ def test_real_continuation_session_scopes_witness_and_fails_closed_when_root_mis
         # If ancestor/carry resolution drops PARENT while lineage cache still names PARENT, fail closed
         # (in a 3-session chain S2->S1->S0 where carry holds only S1, _identity_anchor_chain failing alone drops S0).
         with monkeypatch.context() as patch:
-            patch.setattr(engine, "_identity_anchor_chain", lambda _session=None: [])
+            patch.setattr(engine, "_identity_anchor_chain", lambda _session=None, *, strict=False: [])
             patch.setattr(engine, "_load_compression_carry_ranges", lambda _session=None: [])
             assert stuck_window._lineage_covered(lineage, stuck_window._sessions(engine, CHILD)) is False
+            assert stuck_window._prove(
+                engine, child, child, engine._store_complete_frontier(), 0, 0, 1, None, [], "",
+                carrier_has_note=False,
+            ) == ({}, 0, "read_failed")
+            reset = stuck_window.ResetPass(
+                engine=engine, session=CHILD, conversation=engine._conversation_id, store=engine._store,
+                view=child, host=child, record={"digests": [], "originals": []},
+            )
+            with pytest.raises(ValueError, match="lineage"):
+                reset._copies_absent()
+
+        # Even if carry still contains root PARENT, an unreadable ancestry chain must fail closed
+        # (otherwise a missing middle ancestor S1 in S2->S1->S0 would be dropped from scope).
+        with monkeypatch.context() as patch:
+            engine.__dict__.pop("_identity_anchor_chain_cache", None)
+            def unreadable_chain(_session=None, *, strict=False):
+                if strict:
+                    raise sqlite3.OperationalError("database is locked")
+                return []
+
+            patch.setattr(engine, "_identity_anchor_chain", unreadable_chain)
+            assert PARENT in stuck_window._sessions(engine, CHILD)
             assert stuck_window._prove(
                 engine, child, child, engine._store_complete_frontier(), 0, 0, 1, None, [], "",
                 carrier_has_note=False,
@@ -208,3 +232,45 @@ def test_copies_absent_uses_session_scope(stalled, monkeypatch):
     engine._store.connection.execute("DELETE FROM host_uid_bindings WHERE store_id = ?", (child_copy_sid,))
     engine._store.connection.commit()
     assert reset._copies_absent() is False
+
+
+def test_stale_unversioned_refusal_digest_reruns_proof(stalled, monkeypatch):
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "on")
+    engine, view = stalled
+    row = view[2]
+    uid = row["message_uid"]
+    lineage, error = engine._host_uid_lineage_key()
+    assert error is None and lineage is not None
+    _insert_copy_binding(engine, session_id="S2", uid=uid, lineage=lineage)
+
+    reset = stuck_window.ResetPass.for_view(engine, view, view, ())
+    full_map = engine._get_store_id_map_for_messages(view)
+    leading = engine._leading_anchor_count(view)
+    tail = engine._fresh_tail_start(view)
+    frontier = engine._store_complete_frontier()
+    carrier_nodes = []
+    if leading < len(view) and isinstance(view[leading].get("content"), str):
+        if engine._generated_context_carrier_remainder(view[leading]) is not None:
+            _, carrier_nodes = engine._verified_lcm_summary_prefix(view[leading]["content"], loaded_nodes={})
+    start = leading + bool(carrier_nodes)
+    boundary = next((i for i in range(start, tail) if (sid := full_map.get(id(view[i]))) and sid > frontier), tail)
+    boundary_id = full_map[id(view[boundary])] if boundary < tail else None
+    old_stamp = engine._retained_escape_digest((
+        leading, boundary_id, carrier_nodes,
+        [[(r.get("message_uid"), repr(r.get("timestamp")), stuck_window._payload(r))
+          for r in rows[leading:boundary + (boundary_id is not None)]] for rows in (view, view)],
+    ))
+    stale_candidate = {"refusal_digest": old_stamp, "stop_reason": "ambiguous_occurrence", "stop_position": 2}
+    window, _, reason = reset._window(candidate=stale_candidate)
+    assert reason is None and window.get("originals")
+    assert window["refusal_digest"] != old_stamp
+
+
+def test_identity_anchor_chain_strict_raises_when_state_db_unreadable(tmp_path, monkeypatch):
+    with _empty_child(tmp_path, monkeypatch, mode="on", restart=True) as (engine, _child):
+        engine.__dict__.pop("_identity_anchor_chain_cache", None)
+        state_db = tmp_path / "home" / "state.db"
+        state_db.write_bytes(b"not a sqlite database")
+        assert engine._identity_anchor_chain(CHILD) == []
+        with pytest.raises(sqlite3.Error):
+            engine._identity_anchor_chain(CHILD, strict=True)
