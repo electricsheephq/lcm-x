@@ -208,7 +208,6 @@ def test_leaf_phase_image_pricing_preserves_auxiliary_at_host_depth(
     import inspect
     import json
     import sys
-    from types import ModuleType
 
     from tests.behaviour.compress_trace_harness import LiteralPattern, PAD, dag
 
@@ -308,9 +307,7 @@ def test_leaf_phase_image_pricing_preserves_auxiliary_at_host_depth(
             if len(chain) > distances.get(name, 0):
                 distances[name], paths[name] = len(chain), chain
 
-        pricing = ModuleType("agent.image_token_cost")
-        pricing.current_image_token_cost = price
-        monkeypatch.setitem(sys.modules, pricing.__name__, pricing)
+        harness.stand_in_image_price(monkeypatch, price)
         previous = sys.getprofile()
         sys.setprofile(profile)
         try:
@@ -435,11 +432,10 @@ def test_finish_phase_callbacks_preserve_auxiliary_at_host_depth(
 
         metadata = ModuleType("agent.model_metadata")
         metadata.estimate_messages_tokens_rough = estimate
-        pricing = ModuleType("agent.image_token_cost")
-        pricing.current_image_token_cost = price
+        harness.stand_in_image_price(monkeypatch, price)
         auxiliary = ModuleType("agent.auxiliary_client")
         auxiliary.call_llm = call_llm
-        for module in (metadata, pricing, auxiliary):
+        for module in (metadata, auxiliary):
             monkeypatch.setitem(sys.modules, module.__name__, module)
         if path in {"condense", "locked"}:
             for i, depth in enumerate((0, 0, 1)):
@@ -589,9 +585,9 @@ def test_leaf_summary_and_publication_callbacks_at_host_depth(
                 row[name] = len(chain)
                 paths.setdefault(active_root, {})[name] = chain
 
-        pricing, auxiliary = ModuleType("agent.image_token_cost"), ModuleType("agent.auxiliary_client")
-        pricing.current_image_token_cost, auxiliary.call_llm = price, call_llm
-        monkeypatch.setitem(sys.modules, pricing.__name__, pricing)
+        harness.stand_in_image_price(monkeypatch, price)
+        auxiliary = ModuleType("agent.auxiliary_client")
+        auxiliary.call_llm = call_llm
         monkeypatch.setitem(sys.modules, auxiliary.__name__, auxiliary)
         view = transcript(Scenario("leaf-stack", turns=8))
         if path == "dependent":
@@ -736,9 +732,9 @@ def test_leaf_commit_and_advance_callbacks_at_host_depth(
                 row[name] = len(chain)
                 paths.setdefault(active_root, {})[name] = chain
 
-        pricing, auxiliary = ModuleType("agent.image_token_cost"), ModuleType("agent.auxiliary_client")
-        pricing.current_image_token_cost, auxiliary.call_llm = price, call_llm
-        monkeypatch.setitem(sys.modules, pricing.__name__, pricing)
+        harness.stand_in_image_price(monkeypatch, price)
+        auxiliary = ModuleType("agent.auxiliary_client")
+        auxiliary.call_llm = call_llm
         monkeypatch.setitem(sys.modules, auxiliary.__name__, auxiliary)
         metadata = ModuleType("agent.model_metadata")
         def estimate(messages: Any) -> int:
@@ -885,9 +881,9 @@ def test_leaf_selection_and_input_callbacks_at_host_depth(
                 row[name] = len(chain)
                 paths.setdefault(active_root, {})[name] = chain
 
-        pricing, auxiliary = ModuleType("agent.image_token_cost"), ModuleType("agent.auxiliary_client")
-        pricing.current_image_token_cost, auxiliary.call_llm = price, call_llm
-        monkeypatch.setitem(sys.modules, pricing.__name__, pricing)
+        harness.stand_in_image_price(monkeypatch, price)
+        auxiliary = ModuleType("agent.auxiliary_client")
+        auxiliary.call_llm = call_llm
         monkeypatch.setitem(sys.modules, auxiliary.__name__, auxiliary)
         view = transcript(Scenario("leaf-stack", turns=8))
         if path == "dependent":
