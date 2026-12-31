@@ -866,7 +866,7 @@ alone. If the stamped text cannot be coded, the summariser gets the labels witho
 A leaf stored whole has no per-call code.
 
 Versions `4` and `5` warn when `LCM_SUMMARY_INPUT_STAMPS` is off because the summariser is missing the current date.
-A leaf that fits the store-whole token bound only without stamps will need a summary call when stamps are enabled.
+The text without stamps decides whether an unclipped leaf is small enough to be stored whole without a summary call, with or without a reachable model.
 A tilde marks a save time or a time carried over from an earlier message. Each provider call marks real leaf
 labels with a fresh code. LCM-X also quotes body lines that match a label pattern with `> `, including the first line.
 A merged message shows every source ID joined by `+` and the earliest usable time. If the earliest and latest

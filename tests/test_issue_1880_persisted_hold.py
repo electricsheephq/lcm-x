@@ -681,9 +681,9 @@ def test_r1_committed_condensation_clears_scoped_record(tmp_path):
     finally:
         engine.shutdown()
 
-def config_part_of_the_fingerprint(tmp_path, monkeypatch):
+def config_part_of_the_fingerprint(tmp_path, monkeypatch, **config):
     view, _ = arm(tmp_path)
-    engine, seen, dumps = rebuild(tmp_path), [], json.dumps
+    engine, seen, dumps = rebuild(tmp_path, **config), [], json.dumps
     try:
         engine._ingest_messages(view)
         engine.should_compress(10_000)
@@ -696,8 +696,10 @@ def config_part_of_the_fingerprint(tmp_path, monkeypatch):
 
 
 def test_a_hold_of_the_version_before_the_removed_settings_is_still_known(tmp_path, monkeypatch):
-    """The settings' part of the fingerprint as the last version before v0.36.0's removals wrote it."""
-    assert config_part_of_the_fingerprint(tmp_path, monkeypatch) == json.dumps([
+    """The settings' part of the fingerprint as the last version before v0.36.0's removals wrote it.
+
+    v0.36.0 also has a new default prompt. That is another configuration, so such a hold ends with the update."""
+    assert config_part_of_the_fingerprint(tmp_path, monkeypatch, summary_prompt_version=1) == json.dumps([
         1, 24000, False, 3, 1, 0.2, 2000, 2000, 0.5, 1, 0.0, False, 500, True, False, 400, 3, 4, False, 2,
         False, 0, 512, True, 0.15, 0, 0, False, 4, 0.0, 60.0, 0.0, '', [], '', 120000, [], False, ['api_key',
         'bearer_token', 'password_assignment', 'private_key'], True, 12000, True, 10000, 2000,

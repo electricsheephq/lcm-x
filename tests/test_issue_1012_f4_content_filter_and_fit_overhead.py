@@ -94,7 +94,9 @@ def test_content_filter_stores_l3_then_l1_and_advances_backlog(tmp_path, monkeyp
         nodes = sorted(engine._dag.get_session_nodes("S"), key=lambda node: node.node_id)
         assert len(nodes) >= 2
         first = nodes[0]
-        assert first.summary == escalation._deterministic_truncate(summaries[0][0], 128)
+        text = summaries[0][0]
+        assert " · #" in text and " · #" not in first.summary  # The model saw date labels, the copy has none.
+        assert first.summary == escalation._deterministic_truncate(text.plain, 128)
         assert summaries[0][1]["content_filter_error"] is True
         assert engine._dag.get_node_provenance(first.node_id) == {
             "escalation_level": 3, "model": "deterministic"}

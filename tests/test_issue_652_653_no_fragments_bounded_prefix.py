@@ -51,7 +51,9 @@ class _Summaries:
         depth = int(kwargs.get("depth", 0))
         self.calls.append((depth, int(kwargs["source_tokens"])))
         if self.level == 3:
-            return (kwargs["text"] if self.verbatim else LEVEL_3), 3  # verbatim: the source fits the l3 budget
+            # Verbatim: the source fits the l3 budget. A copy never carries the date labels of the model's input.
+            text = kwargs["text"]
+            return (getattr(text, "plain", text) if self.verbatim else LEVEL_3), 3
         return (self.leaf if depth == 0 else self.merged), self.level
 
 
