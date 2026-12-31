@@ -1923,7 +1923,7 @@ def summarize_with_escalation(
     verbatim_small_source = verbatim_small_source and not one_try
     prompt_text = text
     if isinstance(text, StampedLeafText):
-        text = str(text)  # Only the model prompt carries label positions.
+        text = text.plain  # Only the model sees labels. Size and copy the same plain source at level 3.
     if verbatim_small_source and verbatim_source(text, l3_truncate_tokens):
         if provenance is not None:
             provenance["model"] = "deterministic"

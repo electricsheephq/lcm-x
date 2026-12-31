@@ -213,9 +213,7 @@ def test_t5_default_compaction_uses_fixed_targets(tmp_path, monkeypatch, dated):
     got = _compaction_fixture(tmp_path, monkeypatch, dated)
     assert got["budgets"] == DEFAULT_LEAF_BUDGETS
     assert got["l1_max_tokens"] == DEFAULT_MAX_TOKENS
-    # The three short replies are stored whole, including their labels at the new default.
-    expected = [(7, 13)] * 3 + BASE_LEAF_NODES[3:] if dated else BASE_LEAF_NODES
-    assert got["leaf_nodes"] == expected
+    assert got["leaf_nodes"] == BASE_LEAF_NODES
 
 
 def test_t5_default_env_config_equals_the_constructor_defaults():

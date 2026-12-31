@@ -98,8 +98,6 @@ from .summary_stamps import (
     SenderOrigins,
     committed_stamp_times,
     dates_by_default,
-    leaf_label_cap,
-    leaf_labels_fit,
     merge_append_source_ids,
     message_stamps,
     origin_tags_enabled,
@@ -5733,7 +5731,7 @@ class CompactionMixin:
         else:
             stamps = None
             policy_context = ""
-            if getattr(self._config, "summary_input_stamps", False):
+            if not state.no_call_only and getattr(self._config, "summary_input_stamps", False):
                 try:
                     if origin_tags_enabled(self._config):
                         if state.sender_origins is None:
@@ -5752,28 +5750,12 @@ class CompactionMixin:
                     policy_context = summary_policy_context(self._config, merge=False)
                     if not policy_context:
                         stamps = None
-            if state.no_call_only and leaf.prepared is None and dates_by_default(self._config):
-                cache = self._active_leaf_budget_cache()
-                cost = stamped_leaf_cost(
-                    self._config, stamps, reserve_user_tag=True,
-                    label_charges=cache.labels if cache else None, quote_charges=cache.quotes if cache else None,
-                ) if stamps else None
-                budget = leaf.hidden_summary_budget or leaf.ordinary_budget or self._config.leaf_chunk_tokens
-                if not leaf_labels_fit(self._config, leaf.summary_input_chunk, cost, budget,
-                                       leaf_label_cap(self.context_length), state.focus_topic):
-                    stamps, policy_context = None, ""
             if state.no_call_only:
                 batch = leaf.summary_input_chunk
                 order = leaf.summary_order
-                if stamps and order and all(id(message) in order for message in batch):
+                if order and all(id(message) in order for message in batch):
                     batch = sorted(batch, key=lambda message: order[id(message)])
-                serialized, clipped = self._serialize_messages_with_clip(
-                    batch, **({"stamps": [stamps.get(id(message)) for message in batch]} if stamps else {}),
-                )
-                if (stamps and dates_by_default(self._config)
-                        and (clipped or count_tokens(serialized) > self._config.l3_truncate_tokens)):
-                    stamps, policy_context = None, ""
-                    serialized, clipped = self._serialize_messages_with_clip(batch)
+                serialized, clipped = self._serialize_messages_with_clip(batch)
                 if self._summary_route_stop_applies(state.force_overflow, None if clipped else serialized):
                     state.sweep_stop_reason = "summary_route_unavailable"
                     return "break", None

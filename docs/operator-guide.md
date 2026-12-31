@@ -801,7 +801,7 @@ Useful environment variables:
 | `LCM_RECALL_GUIDANCE` | `v1` | Removed in v0.36.0; still read, without effect, with one log line at start if it says anything but `v1`. What `v1` did is what everybody gets. |
 | `LCM_RECALL_MIN_SESSIONS` | `0` | Removed in v0.36.0; still read, without effect, with one log line at start. |
 | `LCM_RECALL_SESSION_HINTS` | `false` | Removed in v0.36.0; still read, without effect, with one log line at start. `expand_hint` opens a hit, and `lcm_load_session` with `after_store_id` reads on from it. |
-| `LCM_RECALL_SUMMARY_EVENT_TIME` | `true` | Config field `recall_summary_event_time` (also `lcm.recall_summary_event_time` in config.yaml; the environment wins). `true` gives model-called `lcm_recall` summary hits `event_time_start`/`event_time_end`: the earliest and latest host `observed_at` over all their source messages, never LCM's write time, omitted when no source has one. A late or failed read omits them for every summary and sets `provenance.summary_event_time_unavailable` (`deadline` or `read_error`). Internal recall keeps its existing output. |
+| `LCM_RECALL_SUMMARY_EVENT_TIME` | `true` | Config field `recall_summary_event_time` (under `lcm:` in config.yaml, with the environment taking precedence). `true` gives model-called `lcm_recall` summary hits `event_time_start`/`event_time_end`: the earliest and latest host `observed_at` over all their source messages, never LCM's write time, omitted when no source has one. A late or failed read omits them for every summary and sets `provenance.summary_event_time_unavailable` (`deadline` or `read_error`). Internal recall keeps its existing output. |
 | `LCM_EVENT_TIME_DATES` | `true` | Config field `event_time_dates`. On: the raw-message date filters of `lcm_grep`, `lcm_recall` and `lcm_load_session`, and `lcm_recent`'s by-day event-time checks (which day a message counts for, and the empty-day check), use a message's host time when it is on or after January 1, 2000 UTC and at most five minutes after storage, else its stored time; for its day, `lcm_recent` also asks that the message was stored at least five minutes after that day had ended ([the rule](retrieval-tools.md)); before verifying an empty day, `lcm_recent` also checks the family's recorded predecessor sessions; in this check a row's host time counts only if its conversation ID is the current one or blank. `false` returns all of these to stored time, and by-day coverage checks only the current conversation family. With the switch off, the summary event-time display (`LCM_RECALL_SUMMARY_EVENT_TIME`) still shows event times read from host observed times, while a time-bounded search uses stored time. So a summary can show a day that a search bounded to that day does not return. |
 | `LCM_RECALL_ADJACENT_REPLY` | `false` | Removed in v0.36.0; still read, without effect, with one log line at start. `lcm_load_session` with `after_store_id` reads what came after a message. |
 | `LCM_RECALL_SNIPPET_WINDOW_HITS` | `0` | Removed in v0.36.0; still read, without effect, with one log line at start. `lcm_expand` with the `store_id` of a hit reads the whole message. |
@@ -987,8 +987,10 @@ and such a chat can still store those messages twice. The same can happen after 
 database backup that is older than the derived line while Hermes still holds the newer prompt.
 
 A number like `(#12)` can identify a ticket or a message. LCM-X leaves it as written.
-If the model refuses a labelled piece for size, LCM-X retries the same messages without labels
-using prompt version 1, even if you explicitly selected version 4. Only then can it shorten the piece.
+If the model rejects a labelled piece for size, LCM-X retries the same messages without labels
+using prompt version 1 before shortening the piece. Only prompt version 4 gets this retry.
+A level-3 copy always omits the labels, even when cut short. If no route is available,
+LCM-X stores a small piece whole when it fits without labels.
 When merging summaries, the writer gets no current clock and is asked to write “date unknown”
 where a source has no date. LCM-X removes copied coverage lines from model-written merges.
 Verbatim merges keep every line.

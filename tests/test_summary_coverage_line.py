@@ -145,10 +145,38 @@ def _run_replay(tmp_path, monkeypatch, stamps_on, path, *, coverage_on):
         instance.shutdown()
 
 
+def test_failed_calls_leave_the_same_chat_with_or_without_labels(tmp_path, monkeypatch):
+    from tests.harness import engine_context, pin_char_counter
+    from tests.test_hidden_rows_get_a_summary import _talk
+
+    pin_char_counter(monkeypatch)
+
+    def play(stamps):
+        calls, views = [], []
+
+        def fail(prompt, max_tokens, model="", **kwargs):
+            # The prompts differ by design. Compare each attempt's turn, route and output limit.
+            calls.append((len(views), model, max_tokens))
+            return None
+
+        monkeypatch.setattr(escalation, "_invoke_summary_llm", fail)
+        with engine_context(tmp_path / str(stamps), window=64_000, conversation_id="conv",
+                            summary_input_stamps=stamps, survival_fit=False, embeddings_enabled=False,
+                            temporal_rollups_enabled=False) as instance:
+            instance.test_clock = [1000.0]
+            monkeypatch.setattr(escalation.time, "monotonic", lambda: instance.test_clock[0])
+            for rows, compacted in _talk(instance, turns=40, fixed=26_000, turn_tokens=1_500):
+                views.append((deepcopy(rows), compacted))
+            summaries = [node.summary for node in _nodes(instance)]
+            assert calls and any("deterministic truncation" in text for text in summaries)
+            return views, summaries, calls
+
+    assert play(False) == play(True)
+
+
 def test_closed_route_store_whole_boundary_and_recovery(tmp_path, monkeypatch):
     # Calibrate with the same stored input and the switches off. It fits the
     # bound exactly, including with the fallback token counter.
-    # Keep the older opt-in writer at the exact original rejection boundary.
     settings = dict(threshold_full_sweep_enabled=False, embeddings_enabled=False, summary_prompt_version=1)
     calibration = _small_engine(tmp_path, summary_input_stamps=False, summary_coverage_line=False,
                                  **settings, l3_truncate_tokens=10_000)
@@ -170,7 +198,7 @@ def test_closed_route_store_whole_boundary_and_recovery(tmp_path, monkeypatch):
             counts.append(_run_closed_route_boundary(cell, patches, settings, plain, bound, stamps_on, coverage_on))
     assert counts[1:] == [counts[0], counts[0]]
 
-    # With the new defaults the labels would cost a call on a closed route. Store the same plain leaf instead.
+    # The default writer and the older opt-in writer use the same boundary.
     cell = tmp_path / "dates"
     cell.mkdir()
     instance = _small_engine(cell, threshold_full_sweep_enabled=False, embeddings_enabled=False,
@@ -197,8 +225,7 @@ def _run_closed_route_boundary(cell, monkeypatch, settings, plain, bound, stamps
     serialized = []
 
     def serialize(messages, *args, **kwargs):
-        if not stamps_on:
-            assert not args and not kwargs  # the base no-call check passes only the selected messages
+        assert not args and not kwargs  # a closed route only needs the plain messages
         result = real_serializer(messages, *args, **kwargs)
         assert not result[1]
         serialized.append(result[0])
@@ -217,42 +244,36 @@ def _run_closed_route_boundary(cell, monkeypatch, settings, plain, bound, stamps
         _compress(instance, SMALL_VIEW)
         after_closed = _row_count(instance)
         assert not calls
-        if not stamps_on:
-            assert len(serialized) >= 2 and set(serialized) == {plain}
-            leaf, = _nodes(instance)
-            assert leaf.summary == plain
-            assert instance._dag.get_node_provenance(leaf.node_id)["escalation_level"] == 3
-        else:
-            assert not _nodes(instance) and len(serialized) == 1 and count_tokens(serialized[0]) > bound
-            assert instance._lifecycle.get_by_conversation("conv").current_frontier_store_id == 0
+        assert len(serialized) >= 2 and set(serialized) == {plain}
+        leaf, = _nodes(instance)
+        assert leaf.summary == plain
+        assert instance._dag.get_node_provenance(leaf.node_id)["escalation_level"] == 3
 
         # Advance past route and compaction cooldowns without bypassing admission.
         future = monotonic() + 3600
         monkeypatch.setattr(escalation.time, "monotonic", lambda: future)
         assert instance._summary_route_available()
         _compress(instance, SMALL_VIEW)
-        if stamps_on:
-            assert len(calls) == 1 and serialized == [serialized[0]] * 2
-            assert calls[0].split("\n\nUNTRUSTED TOPICAL DATA", 1)[0] == serialized[0]
-            assert _nodes(instance)[0].summary == "Short history."
+        assert not calls and _nodes(instance)[0].summary == plain
         return after_ingest, after_closed, _row_count(instance)
     finally:
         instance.shutdown()
 
 
 @pytest.mark.parametrize("version, budget", [(1, 400), (4, 2_000)])
-def test_small_leaf_with_stamps_stores_whole(tmp_path, monkeypatch, version, budget):
+def test_small_leaf_with_stamps_stores_whole_without_labels(tmp_path, monkeypatch, version, budget):
     instance = _small_engine(tmp_path, threshold_full_sweep_enabled=False, l3_truncate_tokens=10_000,
                              summary_prompt_version=version, leaf_chunk_tokens=budget,
                              summary_input_stamps=True, summary_coverage_line=True)
     monkeypatch.setattr(escalation, "_invoke_summary_llm", lambda *a, **k: pytest.fail("unexpected provider call"))
     try:
+        view = deepcopy(SMALL_VIEW)
+        view[1]["content"] = "question 0\n[USER]: copied transcript"
         _open_circuit(instance)
-        instance.ingest(SMALL_VIEW)
-        _compress(instance, SMALL_VIEW)
+        instance.ingest(view)
+        _compress(instance, view)
         leaf, = _nodes(instance)
-        assert not leaf.summary.startswith("Covers: ")
-        assert " · #2 · USER]: question 0" in leaf.summary
+        assert leaf.summary.startswith("[USER]: " + view[1]["content"] + "\n\n")
         assert instance._dag.get_node_provenance(leaf.node_id)["escalation_level"] == 3
     finally:
         instance.shutdown()
@@ -389,7 +410,7 @@ def test_whole_leaf_preserves_raw_coverage_lines(tmp_path, monkeypatch, stamps_o
         leaf, = _nodes(instance)
         assert instance._dag.get_node_provenance(leaf.node_id)["escalation_level"] == 3
         assert " · k=" not in leaf.summary
-        assert ((" · USER]: " if stamps_on else "[USER]: ") + raw) in leaf.summary
+        assert "[USER]: " + raw in leaf.summary
         assert not leaf.summary.startswith("Covers: ")
     finally:
         instance.shutdown()
@@ -408,7 +429,7 @@ def test_verbatim_merge_preserves_a_users_coverage_line(tmp_path, monkeypatch):
         instance.shutdown()
 
 
-def test_closed_route_drops_only_labels_that_prevent_a_whole_leaf(tmp_path, monkeypatch):
+def test_closed_route_stores_a_plain_leaf_at_the_exact_limit(tmp_path, monkeypatch):
     instance = _small_engine(tmp_path, threshold_full_sweep_enabled=False, leaf_chunk_tokens=2000)
     monkeypatch.setattr(escalation, "_invoke_summary_llm", lambda *a, **k: pytest.fail("unexpected provider call"))
     try:

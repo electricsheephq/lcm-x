@@ -67,7 +67,7 @@ Their corresponding `LCM_` environment keys take precedence. Invalid values keep
 the declared default and report a configuration warning. Aged `0` uses the first-sight
 value; an aged value above first-sight is capped at first-sight when used.
 
-`lcm.recall_summary_event_time` (default `true`) gives `lcm_recall` summary hits
+Under `lcm:`, `recall_summary_event_time` (default `true`) gives `lcm_recall` summary hits
 `event_time_start`/`event_time_end` from their sources' host times;
 `LCM_RECALL_SUMMARY_EVENT_TIME` takes precedence, and an invalid YAML value keeps
 `true` with a configuration warning.
