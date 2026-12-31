@@ -20,12 +20,13 @@ from tests.test_host_uid_shadow import _state_db
 from tests.test_issue_2989_picture_message_once import asked, saved
 from tests.test_issue_3663_legacy_coverage_line import _node, _old_entry
 
-def _stored(got, expected, known):
-    """The known fault is only what got stored. Every other check of these tests holds, and a repair has to change this."""
-    if known and got != expected:
+def _stored(got, expected, fault=None):
+    """`fault` is what gets stored instead today, to the letter. Anything else fails: another fault, or #871 repaired
+    (then the case leaves the known ones)."""
+    if fault is not None:
+        assert got == fault != expected
         pytest.xfail("#871: after a crash between two sessions the summary is not known as LCM-X's own")
     assert got == expected
-    assert not known, "#871 is repaired here: take this case out of the known ones"
 
 
 def _open(tmp_path, session):
@@ -101,7 +102,7 @@ def test_stored_question_is_not_copied_when_the_child_owns_the_summary(tmp_path,
             copies.append(child._store.get_session_count("S1"))
         finally:
             child.shutdown()
-    _stored(copies, [0, 0], known=not finish)
+    _stored(copies, [0, 0], None if finish else [1, 1])
 
 
 @pytest.mark.parametrize("mode", ["off", "shadow", "on"])
@@ -131,15 +132,18 @@ def test_restart_after_end_keeps_only_the_persons_words(tmp_path, monkeypatch, m
     if shape in ("words-first", "foreign", "edited", "branch"):
         expected = [head["content"]]
         host = [head] if shape == "branch" else host
-    for restart in range(2):
+    stored = []
+    for _ in range(2):
         child = _open(tmp_path, "S1")
         try:
             child.ingest(deepcopy(host))
             assert child._store.get_session_messages("S0") == original
             added = child._store.get_session_messages("S1")
-            _stored([row["content"] for row in added], expected, known=shape not in ("words-first", "foreign", "edited", "branch"))
+            stored.append([row["content"] for row in added])
         finally:
             child.shutdown()
+    known = shape not in ("words-first", "foreign", "edited", "branch")
+    _stored(stored, [expected] * 2, [[head["content"]]] * 2 if known else None)
 
 
 @pytest.mark.parametrize("shape", ["same-words", "mixed", "gateway", "person"])
@@ -169,7 +173,8 @@ def test_restart_respects_the_absorbed_question_id(tmp_path, monkeypatch, shape)
         child.ingest(host)
         added = child._store.get_session_messages("S1")
         assert child._store.get_session_messages("S0") == original
-        _stored([row["content"] for row in added if row["role"] == "user"], expected, known=shape != "person")
+        _stored([row["content"] for row in added if row["role"] == "user"], expected,
+                None if shape == "person" else [head["content"]])
     finally:
         child.shutdown()
 
