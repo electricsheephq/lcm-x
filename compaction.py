@@ -34,7 +34,7 @@ from threading import Lock, get_ident
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Literal, Optional
 
-from .config import host_message_uid_mode, uid_recognition_enabled
+from .config import LCMConfig, host_message_uid_mode, uid_recognition_enabled
 from .dag import SummaryNode
 from .config import ingest_ledger_mode
 from .db_bootstrap import conversation_owns_stored_id, session_route_names_key
@@ -4126,6 +4126,8 @@ class CompactionMixin:
         if (state.forced or not self._survival_pass_observed or config.depth_target_ratio != .60
                 or config.config_sources.get("depth_target_ratio", "default") != "default"):
             return
+        if config.fresh_tail_pressure_yield_min_observations != LCMConfig.fresh_tail_pressure_yield_min_observations:
+            return
         # A custom cut can be smaller than the work left after a refused summary.
         # Preserve its existing replay and depth policy.
         if (config.fresh_tail_count, config.fresh_tail_max_tokens, config.leaf_chunk_tokens) != (24, 24_000, 40_000):
@@ -4134,7 +4136,7 @@ class CompactionMixin:
         # window's existing summary and user-row assembly (#2895).
         if self.threshold_tokens <= config.fresh_tail_max_tokens:
             return
-        rows = state.host_messages
+        rows = state.working_messages if config.sensitive_patterns_enabled else state.host_messages
         # A tool turn must use the ordinary sweep, even for the observation that
         # would otherwise confirm a high fixed cost on the next request.
         question = next((i for i in reversed(range(len(rows))) if rows[i].get("role") == "user"), None)
@@ -4153,6 +4155,7 @@ class CompactionMixin:
         if tokens > config.fresh_tail_max_tokens:
             return
         # Use this request, not the peak of an earlier request with different tools.
+        rows = state.host_messages  # Only the tail has to fit the longer privacy placeholders.
         overhead = max(0, state.observed_prompt_tokens - self._survival_measure(rows))
         # If the observation leaves no room even for an empty list, keep the existing
         # capped estimate. A stale host count must not turn a free exit into paid work.
@@ -4181,7 +4184,7 @@ class CompactionMixin:
 
     def _sweep_prefix_limit(self, state: _CompressionState, **kwargs) -> int:
         target = self._summary_sweep_target_tokens(state.working_messages, **kwargs)
-        if (state.room_tokens and not self._config.summary_prefix_target_tokens
+        if (state.room_tokens and self._config.summary_prefix_target_tokens <= 0
                 and not self._config.summary_prefix_target_ratio):
             return min(target, max(1, state.room_tokens // 4))
         return target
@@ -4728,7 +4731,8 @@ class CompactionMixin:
                         # assembled list before spending time on a leaf the user may not need.
                         # The depth target can't end it here: no message leaves without a summary while a call fits.
                         owed = above or self._cut_would_hide_raw_rows(state)
-                    if not above and not owed:
+                    # Once a prepared pass needs a paid leaf, let the ordinary budget and low water end it.
+                    if not above and not owed and not state.promoted_leaves:
                         state.sweep_stop_reason = "soft_target_reached"
                         return False
                 if owed and (state.budget.soft, state.budget.hard) == (60.0, 120.0):
