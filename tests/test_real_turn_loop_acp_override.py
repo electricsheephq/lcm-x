@@ -290,7 +290,7 @@ def _assert_each_turn_stored_once(result, continue_turns=(), *, unseen_rewrites=
 
 @pytest.mark.parametrize(
     "in_place",
-    [True, False],
+    [True, pytest.param(False, marks=needs_rotation)],
     ids=["in-place", "rotation"],
 )
 def test_acp_persist_override_after_same_turn_compaction_stores_no_duplicates(tmp_path, in_place):

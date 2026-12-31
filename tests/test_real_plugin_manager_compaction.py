@@ -361,7 +361,7 @@ def _run_native_proof_probe(tmp_path, *, mode, scenario, in_place):
 
 @pytest.mark.parametrize("mode", ["real", "standin"])
 @pytest.mark.parametrize("scenario", ["none", "restart", "reject"])
-@pytest.mark.parametrize("in_place", [True, False], ids=["in-place", "rotation"])
+@pytest.mark.parametrize("in_place", [True, pytest.param(False, marks=needs_rotation)], ids=["in-place", "rotation"])
 def test_native_commit_proof_prevents_duplicate_storage(tmp_path, mode, scenario, in_place):
     result = _run_native_proof_probe(tmp_path, mode=mode, scenario=scenario, in_place=in_place)
     if (
