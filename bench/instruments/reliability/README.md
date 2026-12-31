@@ -318,9 +318,9 @@ uses each ref's shipped defaults. No LCM tuning override is injected.
   (about 2,300 tokens), 300 repeats per fake summary (about 1,750 tokens).
   At rc8 the trigger is 48,000 tokens; traffic totals about 232,300 tokens,
   before summaries and assistant replies. It ends without a forced `/compress`:
-  since a chat in a small window is shortened by its room (#2879), nothing is
-  left to summarize there, so B4 stayed undecided and the cell INCONCLUSIVE
-  unless another bar failed. On Hermes 1.0.3 a commit stood directly before 29 of
+  since a chat in a small window is shortened by its room (#2879), nothing was
+  left to summarize there, B4 stayed undecided, and the cell was INCONCLUSIVE
+  unless another bar failed. Without it B4 only looks at failed turns. On Hermes 1.0.3 a commit stood directly before 29 of
   82 model calls with v0.34.3, and before 10 of 82 with `main` at ea197efc2.
 - `default-window/objective-1221`: a 32,768-token window, one short setup
   request/reply, then one plain user objective of about 12,020 fallback tokens
@@ -536,9 +536,10 @@ at B1/B2, on every pinned host (the stamp-only excuses of #534/#1508 and #1501/#
 Hermes 1.0.3 floor retired). Other continuity cells remain outside the gate.
 On runtime hosts, R1 `publication-failure/rotation-child-persistent` gates only on derived `B2D`: a B2 FAIL
 with a positive or missing deficit count; B1 mismatches and B2 surplus remain accepted under #1588, independently of #1797's open state.
-R1 `crash-between-end-and-start/rotation` gates at B2D and B3 to B9, `gateway-second-restart/rotation` at the same without B8: the
-second copy of a question after the crash is accepted there (its two causes are on #871), whether or not that issue is open. A lost
-message is not. B8 of the second cell is an emergency fit that takes stored messages out of view that no summary covers.
+R1 `crash-between-end-and-start/rotation` gates at `B2ONE` and B3 to B9, `gateway-second-restart/rotation` at the same without B8.
+`B2ONE` accepts one known fault, whether or not #871 (with its two causes) is open: one question is stored twice, in plain sight.
+A lost message or payload, another copy, a silent copy, a split reply or a missing count fails it. B8 of the second cell is an
+emergency fit that takes stored messages out of view that no summary covers.
 
 `B2S` is an available exact-cell CI predicate beside `B2D`: any deficit (including tool/externalized
 loss), positive silent surplus, or missing/invalid visibility split fails closed. Invalid means any of the
