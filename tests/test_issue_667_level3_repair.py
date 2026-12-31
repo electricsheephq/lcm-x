@@ -78,7 +78,7 @@ def test_repair_does_not_grow_verbatim_copies_or_repeat_child_ranges(engine, mon
     first, second, third = _rows(engine, "s1", 3)
     leaf = _node(engine, "s1", 0, "Fragment." + _L3_TRUNCATION_MARKER, [first])
     hint = "\nExpand for details about: paint"
-    sibling = _node(engine, "s1", 0, f"Green.\n#{second}-{third}" + hint, [second, third])
+    sibling = _node(engine, "s1", 0, f"Green.\n#{second}-{third}, 2026-12-31/~2027-01-01" + hint, [second, third])
     parent = _node(engine, "s1", 1, "Old.", [leaf, sibling], "nodes")
     inputs = []
 

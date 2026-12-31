@@ -10,6 +10,7 @@ import pytest
 from hermes_lcm import engine, escalation, leaf_prep, summary_stamps
 from hermes_lcm.config import LCMConfig
 from tests.test_787_slice1_background_leaf_prep import _crossing_view, _engine, _turn_end
+from tests.test_prepared_merges_pass_side import _seed
 from tests.test_summary_coverage_line import _seed_merge
 from tests.test_summary_input_stamps import BASE_TEXT, EPOCH, MESSAGES
 from tests.test_summary_prompt_v4 import CONTEXT, CUSTOM, FOCUS, TEXT
@@ -589,7 +590,7 @@ def test_legacy_leaf_and_merge_leave_date_counter_silent(tmp_path, monkeypatch, 
         instance.shutdown()
 
 
-@pytest.mark.parametrize("kind", ["prepared-leaf", "foreground-merge"])
+@pytest.mark.parametrize("kind", ["prepared-leaf", "foreground-merge", "prepared-merge"])
 def test_date_counter_once_on_publication(tmp_path, monkeypatch, caplog, kind):
     prepared = kind == "prepared-leaf"
     prep = leaf_prep._LeafPrep()
@@ -600,7 +601,7 @@ def test_date_counter_once_on_publication(tmp_path, monkeypatch, caplog, kind):
     reply = "Earlier turns on 2026-03-02."
     monkeypatch.setattr(escalation, "_invoke_summary_llm", lambda *_args, **_kwargs: reply)
     instance = _engine(tmp_path, summary_prompt_version=5, summary_coverage_line=True,
-                       background_leaf_prep_enabled=prepared)
+                       background_leaf_prep_enabled=prepared, background_merge_prep_enabled=kind == "prepared-merge")
     try:
         if prepared:
             view = _crossing_view(instance)
@@ -611,7 +612,11 @@ def test_date_counter_once_on_publication(tmp_path, monkeypatch, caplog, kind):
             assert prep.counters["promoted"] > 0
             nodes = instance._dag.get_session_nodes("S")
         else:
-            assert instance._condense_summary_nodes(_seed_merge(instance)) is not None
+            children = _seed_merge(instance)
+            if kind == "prepared-merge":
+                _seed(instance, children, summary=reply + "\n#1-2, ~2026-11-24")
+            assert instance._condense_summary_nodes(children) is not None
+            assert prep.counters["published_merges"] == int(kind == "prepared-merge")
             nodes = [node for node in instance._dag.get_session_nodes("S") if node.depth == 1]
         assert nodes and all(summary_stamps.without_span(node.summary) == reply for node in nodes)
         assert summary_stamps._summary_dates_seen == summary_stamps._summary_dates_without_source == len(nodes)

@@ -63,6 +63,18 @@ def _compress(instance, host):
     return instance.compress(host, current_tokens=count_messages_tokens(host))
 
 
+def test_short_visible_reply_gets_a_span_for_the_large_hidden_question(engine):
+    instance, _ = engine
+    history = _history(5)
+    history[1]["content"] = "Yes."
+    instance._ingest_messages(history)
+    out = _compress(instance, history[1:])
+    node, = instance._dag.get_session_nodes(instance._session_id)
+    assert node.source_ids == [1, 2]
+    assert "\n#1-2, " in node.summary
+    assert out and out[-2:] == history[-2:]
+
+
 def test_hidden_only_returns_identical_list_and_holds_attempts(engine, caplog):
     instance, summarize = engine
     host = _hidden_view(instance)

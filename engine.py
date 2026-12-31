@@ -13011,7 +13011,7 @@ class LCMEngine(
         )
         source_ids = [node.node_id for node in nodes]
         date_audit = (
-            summary_date_audit(summary_text, combined_text)
+            summary_date_audit(without_span(summary_text) if prepared is not None else summary_text, combined_text)
             if getattr(self._config, "summary_prompt_version", 1) == 5 else None
         )
         if level in (1, 2):

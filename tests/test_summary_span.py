@@ -42,7 +42,7 @@ DAY = datetime(2026, 11, 29, 16, tzinfo=timezone.utc).timestamp()  # Midnight ha
     ((DAY, DAY), (DAY + 1, None), ", ~2026-11-30"),
     ((DAY - 86400, None), (DAY, DAY), ", ~2026-11-29/30"),
     ((DAY, DAY), (DAY + 86400, None), ", 2026-11-30/~2026-12-01"),
-    ((None, None), (None, None), ""),
+    ((None, None), (None, None), None),
 ])
 def test_local_days_follow_message_numbers(monkeypatch, first, last, suffix):
     monkeypatch.setattr(summary_stamps, "carried_stamp_ids", lambda *args: set())
@@ -51,20 +51,43 @@ def test_local_days_follow_message_numbers(monkeypatch, first, last, suffix):
     config = SimpleNamespace(_summary_day_zone="Asia/Tokyo")
     text = "Covers: time unknown (#9 to #10).\nEarlier turns."
     result = summary_stamps.with_span(conn, [r[0] for r in rows], "messages", text, config, 1000)
-    assert result == text + "\n#1000000000-1000000001" + suffix
+    assert result == (text + "\n#1000000000-1000000001" + suffix if suffix else text)
+    assert summary_stamps.without_span(result) == text
+
+
+def test_bare_ticket_range_survives_without_a_span():
+    text = "Affected tickets:\n#123-456"
+    assert summary_stamps.without_span(text) == text
+
+
+def test_either_estimated_end_marks_the_same_day(monkeypatch):
+    config = SimpleNamespace(_summary_day_zone="Asia/Tokyo")
+    for exact in (True, False):
+        stamps = {1: (1, DAY, exact), 2: (2, DAY + 1, not exact)}
+        monkeypatch.setattr(summary_stamps, "message_stamps", lambda *a, **k: stamps)
+        assert summary_stamps.with_span(None, [1, 2], "messages", LEAF, config, 1000) == LEAF + "\n#1-2, ~2026-11-30"
+
+
+def test_lowercase_hint_stays_last_and_round_trips(monkeypatch):
+    monkeypatch.setattr(summary_stamps, "message_stamps", lambda *a, **k: {1: (1, DAY, True)})
+    config = SimpleNamespace(_summary_day_zone="Asia/Tokyo")
+    text = LEAF + HINT.lower()
+    result = summary_stamps.with_span(None, [1], "messages", text, config, 1000)
+    assert result == LEAF + "\n#1-1, 2026-11-30" + HINT.lower()
     assert summary_stamps.without_span(result) == text
 
 
 def test_range_must_fit_a_tenth_and_leave_the_summary_shorter(monkeypatch):
-    monkeypatch.setattr(summary_stamps, "message_stamps", lambda *a, **k: {})
+    monkeypatch.setattr(summary_stamps, "message_stamps", lambda *a, **k: {1: (1, DAY, True)})
     monkeypatch.setattr(summary_stamps.tokens, "count_tokens", len)
     config = SimpleNamespace(_summary_day_zone="UTC")
 
     def stamp(text, source):
         return summary_stamps.with_span(None, [1, 2], "messages", text, config, source)
 
-    # The newline and #1-2 cost five. Equality is allowed only at the overhead limit.
-    assert stamp("short", 49) == "short"
-    assert stamp("short", 50) == "short\n#1-2"
-    assert stamp("x" * 45, 50) == "x" * 45
-    assert stamp("x" * 44, 50) == "x" * 44 + "\n#1-2"
+    # Equality is allowed only at the overhead limit.
+    line = "\n#1-2, 2026-11-29"
+    assert stamp("short", 169) == "short"
+    assert stamp("short", 170) == "short" + line
+    assert stamp("x" * 153, 170) == "x" * 153
+    assert stamp("x" * 152, 170) == "x" * 152 + line

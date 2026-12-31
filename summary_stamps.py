@@ -598,9 +598,10 @@ _COVERAGE_ROWS_BY_NODE = """
     FROM sources s JOIN messages m ON s.kind = 'messages' AND m.store_id = s.id
 """
 
+_SUMMARY_EXPAND_HINT_RE = re.compile(r"(?i:Expand for details about:)[^\S\n]+\S.*")
 _SPAN = re.compile(
-    r"\n#[0-9]+-[0-9]+(?:, ~?[0-9]{4}-[0-9]{2}-[0-9]{2}(?:/~?(?:[0-9]{4}-[0-9]{2}-)?[0-9]{2})?)?"
-    r"(?=\Z|\n[ \t]*Expand for details about:[^\n]*\Z)")
+    r"\n#[0-9]+-[0-9]+, ~?[0-9]{4}-[0-9]{2}-[0-9]{2}(?:/~?(?:[0-9]{4}-[0-9]{2}-)?[0-9]{2})?"
+    rf"(?=\Z|\n[^\S\n]*{_SUMMARY_EXPAND_HINT_RE.pattern}\Z)")
 
 
 def without_span(text: str) -> str:
@@ -624,13 +625,14 @@ def with_span(conn, ids, kind, text, config, source_tokens, cache=None):
         for _, epoch, exact in message_stamps(conn, ends, row_cache=rows).values():
             if epoch is not None and (stamp := _stamp_time(epoch, exact, zone)):
                 days.append((stamp.lstrip("~").split()[0], "" if exact else "~"))
-        if days:
-            (start, a), (end, b) = days[0], days[-1]
-            tail = end[8:] if start[:7] == end[:7] else end
-            line += f", {b}{end}" if start == end else f", {a}{start}/{b}{tail}"
+        if not days:
+            return text
+        (start, a), (end, b) = days[0], days[-1]
+        tail = end[8:] if start[:7] == end[:7] else end
+        line += f", {a or b}{end}" if start == end else f", {a}{start}/{b}{tail}"
         # Older readers can shorten a summary only when the hint stays last.
         body, sep, hint = text.rpartition("\n")
-        stamped = (body + sep + line + "\n" + hint if hint.lstrip().startswith("Expand for details about:")
+        stamped = (body + sep + line + "\n" + hint if _SUMMARY_EXPAND_HINT_RE.fullmatch(hint.strip())
                    else text + "\n" + line)
         if tokens.count_tokens("\n" + line) * 10 > source_tokens or tokens.count_tokens(stamped) >= source_tokens:
             return text
