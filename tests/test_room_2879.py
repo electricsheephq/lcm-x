@@ -230,3 +230,56 @@ def test_tool_chat_preserves_progress_and_stores_each_message_once(
             content = expected["content"]
             text = content[0]["text"] if isinstance(content, list) else content
             assert text in actual["content"]
+
+
+def test_negative_prefix_target_uses_the_same_room_as_zero(make_engine):  # noqa: F811
+    from hermes_lcm.compaction import _CompressionState
+
+    engine = make_engine(64_000)
+    state = _CompressionState(room_tokens=20_000)
+    for target in (0, -1, 7_000):
+        engine._config.summary_prefix_target_tokens = target
+        assert engine._sweep_prefix_limit(state) == (target if target > 0 else 5_000)
+
+
+def test_room_rule_respects_a_custom_pressure_wait(make_engine):  # noqa: F811
+    from hermes_lcm.compaction import _CompressionState
+
+    engine = make_engine(64_000)
+    engine._config.fresh_tail_pressure_yield_min_observations += 1
+    engine._survival_pass_observed = True
+    rows = [user("Question"), assistant("Answer")]
+    state = _CompressionState(host_messages=rows, working_messages=rows, budget=engine._new_foreground_budget(),
+                              observed_prompt_tokens=count_messages_tokens(rows) + 26_000)
+    engine._allow_for_fixed_text(state)
+    assert not state.room_tokens
+
+
+def test_longer_privacy_placeholder_keeps_the_previous_answer_verbatim(make_engine):  # noqa: F811
+    engine = make_engine(64_000)
+    engine._config.sensitive_patterns_enabled = True
+    engine._config.sensitive_patterns = ["password_assignment"]
+    rows = [r for i in range(5) for r in (user(f"Ask {i}"), assistant(prose(14_000, i)))]
+    answer = prose(24_000, 7)
+    rows.extend([user("What changed?"), assistant(answer), user("Check these examples" + " pwd=sample" * 4)])
+    engine.ingest(rows)
+    out = _compress(engine, rows, 26_000)
+    assert _sources(engine)
+    assert any(row["role"] == "assistant" and row["content"] == answer for row in out)
+
+
+def test_room_cap_counts_the_longer_privacy_placeholder(make_engine):  # noqa: F811
+    from hermes_lcm.compaction import _CompressionState
+
+    engine = make_engine(64_000)
+    engine._config.sensitive_patterns_enabled = True
+    engine._config.sensitive_patterns = ["password_assignment"]
+    engine._survival_pass_observed = True
+    rows = [user("Check pwd=sample"), assistant("Answer")]
+    rows[0]["content"] += " pad" * (24_000 - count_messages_tokens(rows))
+    working = engine._ingest_messages(rows)
+    assert count_messages_tokens(rows) == 24_000 < count_messages_tokens(working)
+    state = _CompressionState(host_messages=rows, working_messages=working, budget=engine._new_foreground_budget(),
+                              observed_prompt_tokens=50_000)
+    engine._allow_for_fixed_text(state)
+    assert not state.room_tokens
