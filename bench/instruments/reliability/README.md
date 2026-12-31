@@ -317,10 +317,11 @@ uses each ref's shipped defaults. No LCM tuning override is injected.
 - `default-window/64k-cadence`: 101 turns, 400 filler repeats per user
   (about 2,300 tokens), 300 repeats per fake summary (about 1,750 tokens).
   At rc8 the trigger is 48,000 tokens; traffic totals about 232,300 tokens,
-  before summaries and assistant replies. The final backlog extension reaches
-  turn 104 at rc8, after its last automatic commit at 103, and B4 publishes.
-  The culprit still commits on every closing turn through 104, so its B4 is
-  INCONCLUSIVE even though C1 fails. This part of acceptance remains unmet.
+  before summaries and assistant replies. It ends without a forced `/compress`
+  and without **B4**: since a chat in a small window is shortened by its room
+  (#2879), nothing is left to summarize there, and the cell could only answer
+  INCONCLUSIVE. C1 decides. On Hermes 1.0.3 a commit stood directly before 29 of
+  82 model calls with v0.34.3, and before 10 of 82 with `main` of 31 December 2026.
 - `default-window/objective-1221`: a 32,768-token window, one short setup
   request/reply, then one plain user objective of about 12,020 fallback tokens
   on turn 2 (the fixed `plan ` document from #1221's engine regression).

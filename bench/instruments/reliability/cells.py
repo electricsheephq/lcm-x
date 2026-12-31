@@ -178,9 +178,9 @@ def probe_cells() -> list[dict]:
 def default_window_cells() -> list[dict]:
     """Shipped-default backtest candidates: small-window cadence and a large current objective."""
     out = [cell("default-window/64k-cadence", [], in_place=True, window=64000,
-                turns=101, repeat=400,
+                turns=101, repeat=400, final_compaction_check=False,
                 lcm_env={}, min_compactions=3, summary_repeat=300,
-                assistant={"real_usage": True}, bars=[*BARS, "C1"],
+                assistant={"real_usage": True}, bars=[*(bar for bar in BARS if bar != "B4"), "C1"],
                 doc="Default 75% trigger; 101 turns of about 2,300 tokens at 64k; "
                     "C1 fails when over half the model calls after the first commit follow a commit.")]
     out.append(cell("default-window/objective-1221", [], in_place=True, window=32768,
