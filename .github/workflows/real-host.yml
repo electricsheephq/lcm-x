@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        host: [upstream-v1.1.2]
+        host: [upstream-v1.0.3, upstream-v1.0.5, upstream-v1.0.7, upstream-v1.0.8, upstream-v1.1.0, upstream-v1.1.2, upstream-main]
     env:
       HERMES_DISABLE_LAZY_INSTALLS: "1"
       PYTHONDONTWRITEBYTECODE: "1"
@@ -138,7 +138,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        host: [upstream-v1.1.2]
+        host: [upstream-v1.0.3, upstream-v1.0.5, upstream-v1.0.7, upstream-v1.0.8, upstream-v1.1.0, upstream-v1.1.2, upstream-main]
         route: [native, installer]
     env:
       HERMES_DISABLE_LAZY_INSTALLS: "1"
