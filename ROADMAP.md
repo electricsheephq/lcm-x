@@ -31,7 +31,7 @@ The three time features that the last roadmap planned as defaults for v0.35.0 co
 |---|---|---|
 | A day is your own day ([#3280](https://github.com/electricsheephq/lcm-x/issues/3280)) | in new stores | in every store ([#4050](https://github.com/electricsheephq/lcm-x/pull/4050)) |
 | A day's text is written from that day ([#3666](https://github.com/electricsheephq/lcm-x/issues/3666)) | in new stores | the same, and each message counts for the day on which it was sent ([#3988](https://github.com/electricsheephq/lcm-x/pull/3988)) |
-| Summaries say from when things are | still a setting | for everybody, in new summaries ([#4094](https://github.com/electricsheephq/lcm-x/pull/4094)) |
+| Summaries say from when things are | still a setting | on by default, in new summaries ([#4094](https://github.com/electricsheephq/lcm-x/pull/4094)) |
 
 Old summaries keep their text. An old "today" in one of them can still read like now ([#3663](https://github.com/electricsheephq/lcm-x/issues/3663)); there is no date for that.
 
@@ -53,7 +53,7 @@ Nearly all of it is on `main`.
 **Days and dates**
 
 - "What did we do yesterday?" also brings your other chats at the same computer, and in a messenger the earlier sessions of the same chat ([#3983](https://github.com/electricsheephq/lcm-x/pull/3983), [#3990](https://github.com/electricsheephq/lcm-x/pull/3990)).
-- New summaries say the day of what they tell, unless they are only a copy of the words, for example of a very short piece ([#4094](https://github.com/electricsheephq/lcm-x/pull/4094)). A short line at its end says which messages it covers ([#4105](https://github.com/electricsheephq/lcm-x/pull/4105)).
+- New summaries say the day of what they tell, unless they are only a copy of the words, for example of a very short piece ([#4094](https://github.com/electricsheephq/lcm-x/pull/4094)). Where there is room, a short line at the end says which messages the summary covers ([#4105](https://github.com/electricsheephq/lcm-x/pull/4105)). Both are the default; a prompt version that you have chosen yourself can go without the days.
 
 **What goes out.** What we release is on for everybody, or it isn't in the product ([vision](VISION.md#principles)). So 26 features that were switched off leave with v0.36.0; the [memory page](docs/memory-roadmap.md) names them. A few switches stay, because they are your choice: a paid search service and filters for private text. A removed setting in your configuration is ignored, and no stored data is deleted for it.
 
