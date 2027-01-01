@@ -86,6 +86,7 @@ jobs:
             tests/test_real_host_message_key.py \
             tests/test_real_host_native_compaction.py \
             tests/test_real_host_recovery_attempts.py \
+            tests/test_real_host_review_fork.py \
             tests/test_real_host_saved_output.py \
             tests/test_real_turn_loop_acp_override.py \
             tests/test_session_end_attribution_host.py \

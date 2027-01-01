@@ -308,7 +308,7 @@ def real_reset(engine, target):
         host.reset_session_state()
 
 
-def test_real_background_review_keeps_compression_disabled(engine, caplog):
+def test_real_background_review_gets_its_compression(engine, caplog):
     detach = host_namespace("agent/background_review.py", {"_detach_fork_compression"})[
         "_detach_fork_compression"]
     # v1.1.2 makes every agent in place (agent_init.py) and only the older ones switch the fork here.
@@ -317,10 +317,10 @@ def test_real_background_review_keeps_compression_disabled(engine, caplog):
     before = binding_snapshot(engine)
     with caplog.at_level(logging.WARNING):
         detach(fork)
-    assert fork.compression_enabled is False
+    assert fork.compression_enabled is True
     assert fork.compression_in_place is True
-    assert not getattr(fork, "_review_defer_compaction_before_first_response", False)
-    assert "background-review compressor detachment failed; keeping compression DISABLED" in caplog.text
+    assert fork._review_defer_compaction_before_first_response is True
+    assert not caplog.records
     assert binding_snapshot(engine) == before
 
 

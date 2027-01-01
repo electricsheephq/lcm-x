@@ -83,14 +83,21 @@ cannot use this path to replace the foreground or reset its ingest position.
 Initially ignored or stateless sessions can pass the same empty-reset proof;
 the target session filters are applied at the new bind.
 
-An empty, missing or `None` id is a detach request and raises
-`NotImplementedError` without changing the binding. Hosts with
-`agent/background_review.py::_detach_fork_compression` catch this refusal and
-keep review-fork compression disabled. Their warning
-`background-review compressor detachment failed; keeping compression DISABLED`
-and its traceback are expected fallback output, not an LCM-X crash. Returning
-normally would allow the host to re-enable compression on a fork still bound
-to its parent session.
+An empty, missing or `None` id is a detach request (#1675). Hermes sends it to
+the engine of a fork of its own: a background review, `/btw` or a plugin's side
+question. That engine is never the chat's; every agent has its own. It stays
+detached for good and is treated as a stateless session: it stores nothing more
+(one empty session row from its start stays), and Hermes' own compressor shortens
+the fork's list in memory. Hermes never shortens a plugin's side question, which
+is a single request. The fork goes on
+under the id of the chat it came from, so later session starts, ends, resets and
+binds on this engine are left out. The log has one INFO line,
+`LCM detached the engine of a Hermes fork`. An engine whose chat has
+begun a turn, or that was bound to a chat with stored rows, is no fork's: it
+refuses with `NotImplementedError` and goes on storing. Older versions of LCM-X refused the
+request: Hermes then logged `background-review compressor detachment failed;
+keeping compression DISABLED` with a traceback, and a fork that outgrew the
+model's window ended with an error.
 
 ## Compaction commits
 
