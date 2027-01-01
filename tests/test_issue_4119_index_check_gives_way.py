@@ -287,6 +287,10 @@ def test_reading_ahead_reads_all_three_parts_and_needs_no_lock(tmp_path, monkeyp
             bootstrap._read_ahead(path, spec, lambda: False)
     reads = [sql for sql in statements if sql.startswith("SELECT sum(length(")]
     assert len(reads) == 6  # SQLite traces no broken statement
+    with closing(sqlite3.connect(path)) as conn:  # without a WAL a reader holds up every commit
+        assert conn.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+    bootstrap._read_ahead(path, SPEC, lambda: False)
+    assert len([sql for sql in statements if sql.startswith("SELECT sum(length(")]) == 6
 
 
 @pytest.mark.parametrize("end", ("a stop", "a write of another process"))

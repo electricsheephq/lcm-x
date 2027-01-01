@@ -3185,6 +3185,8 @@ def _read_ahead(db_path: str, spec: ExternalContentFtsSpec, disturbed: Callable[
     Ends when it is ``disturbed``: on a cold disk it can take a minute, and a WAL cannot start over beside a reader."""
     try:
         with closing(writer_connection(db_path, check_same_thread=False)) as conn:
+            if conn.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+                return  # there a reader holds up every commit
             conn.set_progress_handler(disturbed, 1000)
             for table, column in ((spec.content_table, spec.indexed_column), (f"{spec.table_name}_data", "block"),
                                   (f"{spec.table_name}_docsize", "sz")):
