@@ -175,6 +175,13 @@ def first_store_failed(engine):
     return engine
 
 
+def first_turn_stopped(engine):
+    """The user stops the very first answer: Hermes has announced the turn, and nothing was stored yet."""
+    engine.on_session_start("new-chat", platform="telegram")
+    engine.note_turn_started()
+    return engine
+
+
 def restarted(engine):
     engine.on_session_start(CHAT, platform="telegram", conversation_id="conversation")
     return engine
@@ -188,9 +195,10 @@ def not_stored(engine):
 
 
 @pytest.mark.parametrize("living", [
-    lambda chat: chat, after_new, lambda chat: first_store_failed(chat.clone_for_agent()),
+    lambda chat: chat, after_new, lambda chat: first_turn_stopped(chat.clone_for_agent()),
+    lambda chat: first_store_failed(chat.clone_for_agent()),
     lambda chat: restarted(chat.clone_for_agent()), lambda chat: not_stored(chat.clone_for_agent()),
-], ids=["stored", "after-new", "first-store-failed", "restarted-nothing-taken-in-yet", "a-chat-that-is-not-stored"])
+], ids=["stored", "after-new", "first-turn-stopped", "first-store-failed", "restarted-nothing-taken-in-yet", "a-chat-that-is-not-stored"])
 def test_the_engine_of_a_living_chat_refuses_and_goes_on(chat, living):
     """No Hermes sends it there. If one ever does, the chat must not stop being stored without a word."""
     engine = living(chat)

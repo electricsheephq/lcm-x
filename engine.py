@@ -1267,6 +1267,7 @@ class LCMEngine(
         self._pending_host_session_id = ""
         self._cold_compress_binding = False
         self._detached = False  # #1675: set once, by bind_session_state without an id
+        self._had_a_turn = False  # #1675: a chat's engine, not a fork's: Hermes detaches a fork before its first call
         self._session_platform: str = ""
         # Tracks the most recent non-ignored, non-stateless binding so that
         # user-facing tools (lcm_status, lcm_grep default scope, lcm_describe,
@@ -3644,6 +3645,7 @@ class LCMEngine(
 
     def note_turn_started(self) -> None:
         """#3448: the host counts its compactions per turn. A turn that ended in an error reached no turn-end call."""
+        self._had_a_turn = True
         if not self._bypasses_lcm_context_management():
             self._passes_over_threshold = 0
             if self._config.background_leaf_prep_enabled and self._conversation_id:
@@ -6176,7 +6178,8 @@ class LCMEngine(
         if not session_id:
             if self._detached:
                 return
-            if (getattr(self, "_last_ingest_attribution", None) is not None  # it has tried to store a list
+            if (self._had_a_turn  # also one that was stopped before anything was stored
+                    or getattr(self, "_last_ingest_attribution", None) is not None  # it has tried to store a list
                     or self._ingest_cursor_needs_reconcile  # its chat had rows when it was bound, as after a restart
                     or self._lcm_bypass_message_prefix_fingerprints):  # a list of a chat that is not stored
                 raise NotImplementedError(
