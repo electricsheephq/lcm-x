@@ -1167,11 +1167,16 @@ class DelegateChildMixin:
                     tail = self._store.get_session_tail(session_id, limit=1)
                     view = [msg for msg in messages
                             if isinstance(msg, dict) and not self._matches_ignore_message_patterns(msg)]
-                    # The input is covered only when this pass stored it and its last row is the stored tail. After a
-                    # failed store, a matching tail can be a copy of the last stored row behind an unstored one (#2071),
-                    # so the summary is kept: a surplus head, never a lost one.
-                    covered = bool(pre_store is not None and tail and view and self._session_end_rows_equal(
-                        tail[-1], view[-1], session_id=session_id))
+                    # A failed store proves nothing even if the tail matches (#2071). On an immediate retry Hermes
+                    # can end the list with an old steer we skipped. Then the resume boundary, not the stored tail,
+                    # marks the end of the covered input (#4129).
+                    if pre_store is not None and tail and view:
+                        covered = self._session_end_rows_equal(tail[-1], view[-1], session_id=session_id)
+                        boundary = _DELEGATE_RESUME_BOUNDARIES.get(self._delegate_child_key(session_id))
+                        if not covered and boundary:
+                            digests = [self._delegate_child_boundary_digest(self._session_end_prefix_compare_identity(
+                                msg, session_id=session_id, recover_markers=False)) for msg in view]
+                            covered = self._delegate_child_unique_end(digests, boundary) == len(view)
                     if covered:
                         stored_tail = tail
                         # Without an id or a time near its end, a later list of the same words could pass for this one.

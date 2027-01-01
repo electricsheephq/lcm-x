@@ -397,3 +397,54 @@ def test_a_request_that_hermes_puts_again_behind_the_list_is_stored_once(host, m
         chat.say("user", "go on")
         chat.hand_over(chat.view)
         chat.assert_exact()
+
+
+def compact_again_with_the_old_steer(chat, *, shorten=False):
+    chat.steps(1)
+    asked = chat.say("user", "go on")
+    chat.hand_over(chat.view)
+    chat.steps(2)
+    old = copy.deepcopy(chat.view)
+    chat.monkeypatch.setattr(chat.engine, "_compress_bypassed", lambda messages, *args: [
+        chat.row("user", "[CONTEXT COMPACTION] summary"), *messages[-2:]])
+    chat.view = [*chat.child.compress(chat.engine, chat.view), dict(asked)]
+    chat.child.end(chat.engine, old)
+
+    # The provider still says "too long" before the next step. Hermes hands over the old list again.
+    def retry(messages, *args):
+        if shorten:
+            return [messages[0], messages[1], {**messages[2], "content": "[read] shortened"}, messages[3]]
+        return messages
+
+    old = copy.deepcopy(chat.view)
+    chat.monkeypatch.setattr(chat.engine, "_compress_bypassed", retry)
+    chat.view = chat.child.compress(chat.engine, chat.view)
+    chat.child.end(chat.engine, old)
+
+
+def test_an_immediate_retry_does_not_store_the_summary_or_the_old_steer(host, monkeypatch):  # noqa: F811
+    chat = Chat(host, monkeypatch)
+    compact_again_with_the_old_steer(chat)
+    chat.assert_exact()
+
+
+def test_a_new_go_on_after_a_busy_store_follows_its_own_tool_result(host, monkeypatch):  # noqa: F811
+    chat = Chat(host, monkeypatch)
+    compact_again_with_the_old_steer(chat, shorten=True)
+    chat.steps(1, store=False)
+    result = chat.view[-1]["content"]
+    chat.say("user", "go on", fresh=True)
+
+    def busy(*args):
+        raise sqlite3.OperationalError("database is locked")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(chat.engine, "_append_delegate_child_rows", busy)
+        chat.hand_over(chat.view)
+    chat.write_down()
+    chat.steps(2)
+    chat.child.end(chat.engine, chat.view)
+    # Counting "go on" would also pass if the old steer was stored twice and the new one lost.
+    texts = [row["content"] for row in child_rows(chat.engine)]
+    assert texts[texts.index(result) + 1] == "go on"
+    chat.assert_exact()

@@ -4,6 +4,7 @@ The chat's own agent starts the helper with ``delegate_task``; only the models a
 results, and the provider counts a full window after the fourth and the fifth.
 """
 
+import hashlib
 import json
 import subprocess
 import textwrap
@@ -16,7 +17,7 @@ from tests.test_real_host_compress_first import make_home
 pytestmark = pytest.mark.skipif(HERMES is None, reason="no real Hermes runtime available")
 
 PROBE = textwrap.dedent(r'''
-    import json, os, re, socket, sqlite3
+    import hashlib, json, os, re, socket, sqlite3
     from pathlib import Path
     from types import SimpleNamespace as NS
     from unittest.mock import MagicMock
@@ -28,6 +29,7 @@ PROBE = textwrap.dedent(r'''
     home = Path(os.environ["HERMES_HOME"])
     from hermes_cli import plugins
     plugins.discover_plugins(force=True)
+    from hermes_plugins.hermes_lcm_x.externalize import extract_externalized_ref, load_externalized_payload
     from openai.types.chat import ChatCompletion
     from agent import auxiliary_client, context_compressor, process_bootstrap, title_generator
     from agent.subagents.spawn import delegate_task
@@ -88,7 +90,16 @@ PROBE = textwrap.dedent(r'''
         agent.close()
     db = sqlite3.connect(f"file:{home / 'lcm.db'}?mode=ro", uri=True)
     rows = db.execute("SELECT role, content, tool_call_id FROM messages WHERE session_id = ? ORDER BY store_id", (helper[0],)).fetchall()
-    print(json.dumps({"rows": [[role, re.sub(r"\s+", " ", content)[:60], call or ""] for role, content, call in rows],
+    # Large results can live behind a reference. Compare the full payload before shortening the report.
+    stored = []
+    for role, content, call in rows:
+        if role == "tool":
+            ref = extract_externalized_ref(content)
+            if ref:
+                content = load_externalized_payload(ref, config=NS(), hermes_home=str(home))["content"]
+            stored.append([call, hashlib.sha256(content.encode()).hexdigest()])
+    print(json.dumps({"stored": stored,
+                      "rows": [[role, re.sub(r"\s+", " ", content)[:60], call or ""] for role, content, call in rows],
                       "compactions": compactions}))
 ''')
 
@@ -108,3 +119,6 @@ def test_a_helper_compacted_twice_is_stored_message_by_message(tmp_path):
     steps = [row for n in range(1, 7) for row in (("assistant", f"step {n}"), ("tool", f"c{n}"))]
     assert shown[0][0] == "user" and "HELPER GOAL" in shown[0][1], report
     assert shown[1:] == [*steps, ("assistant", "helper answer")], report
+    for n, (call, digest) in zip(range(1, 7), report["stored"], strict=True):
+        expected = (f"part {n} " + "amber birch cedar delta " * 2000)[:30_000]
+        assert call == f"c{n}" and digest == hashlib.sha256(expected.encode()).hexdigest()
