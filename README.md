@@ -726,7 +726,7 @@ terminal or desktop app runs both. LCM-X also runs the full check of the word in
 Hermes opens the store and the last one is at least a day old (`LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS` changes that
 time; a negative value means never), and it starts when nobody has written to the store for a minute. So a Hermes that
 is never open and idle for that long does not run it. As soon as this Hermes writes, the check stops and tries again
-later. Another Hermes process that writes just then waits for it, so the check also stops after four seconds. A large
+after a longer quiet, at most an hour. Another Hermes process that writes just then waits for it, so the check also stops after four seconds. A large
 store gets more time after a longer quiet, up to 25 seconds after about 15 minutes.
 
 The line `index_checks` in `/lcm doctor` says when the last of these checks passed; a full doctor is not counted there.

@@ -2851,8 +2851,8 @@ def _should_run_integrity_check(
 # soon as a connection of this process wants to write. Nothing tells us that another
 # process waits, so it also stops after INTEGRITY_SCAN_MAX_SECONDS. A store that needs
 # longer gets twice the time after twice the quiet, up to INTEGRITY_SCAN_LONGEST_SECONDS.
-# A check that gave way is neither a pass nor a failure: it is tried again in the next
-# quiet time, and ``/lcm doctor`` shows when the last one ran.
+# A check that gave way is neither a pass nor a failure: it is tried again after a longer
+# quiet time, and ``/lcm doctor`` shows when the last one passed.
 # The scan does NOT rebuild: on corruption it records a ``fts_integrity_failed:<table>``
 # marker that ``/lcm doctor`` surfaces, pointing operators at the explicit repair path.
 
@@ -2869,6 +2869,7 @@ INTEGRITY_SCAN_CLAIM_BUSY_TIMEOUT_MS = 50
 
 # How long nobody may have written to the store before a due scan starts.
 INTEGRITY_SCAN_QUIET_SECONDS = 60.0
+INTEGRITY_SCAN_LONGEST_QUIET_SECONDS = 3600.0  # twice as long after each try, up to this: a night always has it
 # The longest that a first scan holds the write lock. Below the five seconds that another
 # process has for its last messages when it ends (_SESSION_END_SHUTDOWN_TIMEOUT_MS).
 INTEGRITY_SCAN_MAX_SECONDS = 4.0
@@ -3209,18 +3210,18 @@ def _scan_in_a_quiet_time(
                 if time.monotonic() - since < quiet:
                     continue
                 _read_ahead(db_path, spec, stop)
-                if stop.is_set() or _last_write(db_path) != seen:
-                    continue  # somebody wrote meanwhile: the next look sees it
-                again = _run_background_integrity_scan(
+                again = "busy" if _last_write(db_path) != seen else _run_background_integrity_scan(
                     db_path, spec, time.time() if now is None else now, stop, due_since, limit)
                 if again is None:
                     return
             finally:
                 _integrity_scan_turn.release()
-            since = time.monotonic()
-            if again == "too long":  # the longer nobody wrote, the less likely is a write of another process now
+            # Each try reads the whole index again. And the longer nobody wrote, the less likely is a write of another
+            # process just now, so a check that was too long gets more time.
+            since, quiet = time.monotonic(), min(quiet * 2, INTEGRITY_SCAN_LONGEST_QUIET_SECONDS)
+            if again == "too long":
                 threading.current_thread().lcm_too_long = limit >= INTEGRITY_SCAN_LONGEST_SECONDS
-                quiet, limit = quiet * 2, max(limit, min(limit * 2, INTEGRITY_SCAN_LONGEST_SECONDS))
+                limit = max(limit, min(limit * 2, INTEGRITY_SCAN_LONGEST_SECONDS))
     finally:
         with _integrity_scan_lock:
             key = (db_path, spec.table_name)

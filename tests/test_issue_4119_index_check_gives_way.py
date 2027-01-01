@@ -1,6 +1,7 @@
 """#4119: the daily deep check of a word index holds SQLite's write lock. It runs in a quiet time and gives way to every write."""
 
 from contextlib import closing
+from contextvars import ContextVar
 import os
 from pathlib import Path
 import sqlite3
@@ -11,7 +12,7 @@ import time
 
 import pytest
 
-from hermes_lcm import command, command_public, db_bootstrap as bootstrap
+from hermes_lcm import command, command_doctor, command_public, db_bootstrap as bootstrap
 from hermes_lcm.dag import build_nodes_fts_spec
 from hermes_lcm.store import MessageStore, build_message_fts_spec
 from tests.harness import make_engine
@@ -116,7 +117,7 @@ def test_the_check_can_be_interrupted_at_any_point_and_leaves_nothing_behind(tmp
     assert answers.count("too long") >= 8
 
 
-@pytest.mark.parametrize("quiet", (None, 0.3), ids=("as shipped", "a check between all turns"))
+@pytest.mark.parametrize("quiet", (None, 0.1), ids=("as shipped", "a check between all turns"))
 def test_the_start_and_six_turns_never_wait_for_a_due_check(tmp_path, long_check, monkeypatch, quiet):
     path = fill(tmp_path / "lcm.db", 1500)
     make_due(path)
@@ -211,6 +212,92 @@ def test_a_check_waits_for_nobody_and_is_not_done_twice(tmp_path, long_check):
     passed = marks(path)
     assert bootstrap._run_background_integrity_scan(path, SPEC, time.time(), None, due) is None
     assert not begun.is_set() and marks(path) == passed
+
+
+def test_a_write_that_does_not_wait_at_all_gets_through_too(tmp_path, long_check):
+    path = fill(tmp_path / "lcm.db", 1500)
+    make_due(path)
+    begun = long_check()
+    with closing(bootstrap.writer_connection(path)) as conn:
+        conn.execute("PRAGMA busy_timeout=0")
+        assert bootstrap._dispatch_background_integrity_scan(conn, SPEC)
+        assert begun.wait(10)
+        time.sleep(0.2)
+        conn.execute("INSERT INTO metadata(key, value) VALUES('probe', 'x')")
+        conn.commit()
+        bootstrap.join_background_integrity_scans(stop=True)
+    assert marks(path, "probe") == {"probe": "x"}
+
+
+def test_a_write_that_came_just_before_the_check_goes_first(tmp_path, long_check, monkeypatch):
+    """It looked for a running check before there was one, so it waits for SQLite's lock while the check claims itself."""
+    path, waited = fill(tmp_path / "lcm.db", 1500), []
+    make_due(path)
+    long_check(seconds=4.0)
+    real = bootstrap._load_scan_started_at
+
+    def write():
+        with closing(sqlite3.connect(path, timeout=30)) as conn:
+            began = time.monotonic()
+            conn.execute("INSERT INTO metadata(key, value) VALUES('probe', 'x')")
+            conn.commit()
+            waited.append(time.monotonic() - began)
+
+    writer = threading.Thread(target=write)
+
+    def claiming(*args):
+        if not writer.ident:
+            writer.start()
+            time.sleep(0.03)
+        return real(*args)
+
+    monkeypatch.setattr(bootstrap, "_load_scan_started_at", claiming)
+    assert bootstrap._run_background_integrity_scan(path, SPEC, time.time(), limit=60) is None
+    writer.join(60)
+    assert waited[0] < 2
+
+
+def test_a_check_that_meets_a_lock_or_a_new_write_is_tried_again(tmp_path, monkeypatch):
+    path, order = fill(tmp_path / "lcm.db", 50), []
+    make_due(path)
+    with monkeypatch.context() as patch:
+        patch.setattr(bootstrap, "check_external_content_fts_integrity",
+                      lambda *args: {"status": "unchecked", "detail": "database is locked"})
+        assert bootstrap._run_background_integrity_scan(path, SPEC, time.time()) == "busy"
+    read, run = bootstrap._read_ahead, bootstrap._run_background_integrity_scan
+
+    def read_ahead(*args):
+        order.append("read")
+        read(*args)
+        if len(order) == 1:
+            with closing(sqlite3.connect(path)) as conn:  # a message of another process
+                conn.execute("INSERT INTO metadata(key, value) VALUES('probe', 'x')")
+                conn.commit()
+
+    monkeypatch.setattr(bootstrap, "_read_ahead", read_ahead)
+    monkeypatch.setattr(bootstrap, "_run_background_integrity_scan", lambda *args: order.append("check") or run(*args))
+    monkeypatch.setattr(bootstrap, "INTEGRITY_SCAN_QUIET_SECONDS", 0.1)
+    with closing(sqlite3.connect(path)) as conn:
+        assert bootstrap._dispatch_background_integrity_scan(conn, SPEC)
+    bootstrap.join_background_integrity_scans(30)
+    assert order == ["read", "read", "check"]
+
+
+def test_reading_ahead_reads_all_three_parts_and_needs_no_lock(tmp_path, monkeypatch):
+    path, statements = fill(tmp_path / "lcm.db", 50), []
+    connect = bootstrap.writer_connection
+
+    def traced(*args, **kwargs):
+        conn = connect(*args, **kwargs)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(bootstrap, "writer_connection", traced)
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        for spec in (SPEC, build_nodes_fts_spec()):
+            bootstrap._read_ahead(path, spec, threading.Event())
+    assert len([sql for sql in statements if sql.startswith("SELECT sum(length(")]) == 6  # SQLite traces no broken statement
 
 
 def test_reading_does_not_stop_a_check(tmp_path, long_check):
@@ -360,11 +447,13 @@ def test_a_chat_that_never_rests_is_not_told_that_all_is_well(tmp_path, long_che
         monkeypatch.setattr(bootstrap, "_last_write", lambda path: object())  # nor while the doctor runs
         in_a_chat = command_public.answer("doctor", "telegram", lambda: command._doctor_text(engine))
         full = command._doctor_text(engine)
+        monkeypatch.setattr(command_doctor, "WHOLE_STORE_CHECKS", ContextVar("without the checks of the whole store", default=False))
+        assert "the full check of the word index is overdue (messages_fts, nodes_fts)" in command._doctor_text(engine)
         for thread in bootstrap._integrity_scan_threads.values():
             thread.lcm_too_long = True
-        too_large = command_public.answer("doctor", "telegram", lambda: command._doctor_text(engine)).splitlines()
-        assert "index_checks: messages_fts 9.0 days ago (too large); nodes_fts 9.0 days ago (too large)" in too_large
-        assert "status: ok" in too_large  # nothing that waiting would help
+        too_large = command._doctor_text(engine)
+        assert "index_checks: messages_fts 9.0 days ago (too large); nodes_fts 9.0 days ago (too large)" in too_large.splitlines()
+        assert "the full check of the word index is overdue" not in too_large  # nothing that waiting would help
         assert "status: action-recommended" in in_a_chat.splitlines()
         assert "index_checks: messages_fts 9.0 days ago (overdue); nodes_fts 9.0 days ago (overdue)" in in_a_chat.splitlines()
         assert "index_checks: messages_fts 9.0 days ago (overdue); nodes_fts 9.0 days ago (overdue)" in full.splitlines()
@@ -440,6 +529,24 @@ def test_a_check_that_is_too_long_gets_more_time_after_a_longer_quiet(tmp_path, 
     assert limits == [4, 8, 16, 25, 25]
     assert all(pause >= 0.2 * 2 ** i for i, pause in enumerate(pauses)) and len(pauses) == 4
     assert ages == ["overdue"] * 4 + ["too large"]
+
+
+def test_a_check_that_was_interrupted_waits_for_a_longer_quiet_each_time(tmp_path, monkeypatch):
+    path, tries = fill(tmp_path / "lcm.db", 1), []
+    monkeypatch.setattr(bootstrap, "INTEGRITY_SCAN_QUIET_SECONDS", 0.1)
+    monkeypatch.setattr(bootstrap, "INTEGRITY_SCAN_LONGEST_QUIET_SECONDS", 0.4)
+
+    def interrupted(*args):
+        tries.append((time.monotonic(), args[-1]))
+        return "busy" if len(tries) < 5 else None
+
+    monkeypatch.setattr(bootstrap, "_run_background_integrity_scan", interrupted)
+    with closing(sqlite3.connect(path)) as conn:
+        bootstrap._dispatch_background_integrity_scan(conn, SPEC)
+    bootstrap.join_background_integrity_scans(30)
+    pauses = [later[0] - earlier[0] for earlier, later in zip(tries, tries[1:])]
+    assert [pause >= least for pause, least in zip(pauses, (0.2, 0.4, 0.4, 0.4))] == [True] * 4 and pauses[3] < 0.8
+    assert {limit for _, limit in tries} == {4.0}  # only a check that was too long gets more time
 
 
 def test_the_checks_of_the_two_indexes_do_not_follow_each_other_directly(tmp_path, monkeypatch):
