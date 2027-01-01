@@ -260,6 +260,7 @@ def test_a_picture_is_stored_once(server):
 
 
 def test_rows_left_out_by_a_pattern(tmp_path):
+    pytest.importorskip("regex")  # without it LCM-X applies no patterns
     server = Server(tmp_path / "home", ignore_message_patterns=["^/status"])
     client = Client(server).ask("q0", "a0").ask("/status", "all is well").ask("q1", "a1").ask("q2", "a2").ask("q3", "a3")
     assert client.chat[2]["content"] == "/status"
