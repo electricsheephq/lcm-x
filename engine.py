@@ -2968,7 +2968,7 @@ class LCMEngine(
         that happen before that write are not mistaken for an old baseline.
         """
         conversation_id = self._conversation_id
-        if not conversation_id:
+        if not conversation_id or self._detached:
             return
         prompt_tokens = self.last_prompt_tokens
         cache_read = self.last_cache_read_tokens
