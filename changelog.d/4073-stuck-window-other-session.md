@@ -1,1 +1,5 @@
-- Fix: With `LCM_HOST_MESSAGE_UID=on`, stuck-window recovery and adoption (`stuck_window_uid_witnesses`) now scope witness checks to the active session and its carried/anchor ancestors instead of the whole lineage, so a version copy stored in a continuation session no longer blocks the parent chat's own canonical `stored_new` witness with `ambiguous_occurrence`. A continuation session holding a copy, unrelated, same-session duplicate, orphan, and multi-binding cases still decline, and recovery fails closed when the lineage root is missing from the resolved session scope. (#4073)
+- Fix: `/lcm doctor repair stuck-window` also frees a stuck chat that was continued in another session, when that session
+  holds an edited copy of one of its messages (#4073). LCM-X needs proof which stored row belongs to each message. Until
+  now the copy in the other session spoiled that proof, and the chat stayed stuck. Now only copies in the chat itself and
+  in the chats it came from count against it. If Hermes' `state.db` can't be read at that moment, nothing is changed and
+  LCM-X tries again at the next compaction, up to three times.

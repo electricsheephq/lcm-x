@@ -44,8 +44,10 @@ def _insert_copy_binding(engine, *, session_id: str, uid: str, lineage: str, kin
     return copy_sid
 
 
-def test_parent_stuck_window_recovers_with_version_copy_in_child_session(stalled, lines, monkeypatch):
-    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "on")
+@pytest.mark.parametrize("mode", ["default", "on"])
+def test_parent_stuck_window_recovers_with_version_copy_in_child_session(stalled, lines, monkeypatch, mode):
+    if mode == "on":
+        monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "on")
     engine, view = stalled
     frontier = engine._store_complete_frontier()
     _arm(engine)
@@ -266,11 +268,15 @@ def test_stale_unversioned_refusal_digest_reruns_proof(stalled, monkeypatch):
     assert window["refusal_digest"] != old_stamp
 
 
-def test_identity_anchor_chain_strict_raises_when_state_db_unreadable(tmp_path, monkeypatch):
+@pytest.mark.parametrize("state", ["damaged", "gone"])
+def test_identity_anchor_chain_strict_raises_when_state_db_unreadable(tmp_path, monkeypatch, state):
     with _empty_child(tmp_path, monkeypatch, mode="on", restart=True) as (engine, _child):
         engine.__dict__.pop("_identity_anchor_chain_cache", None)
         state_db = tmp_path / "home" / "state.db"
-        state_db.write_bytes(b"not a sqlite database")
+        if state == "damaged":
+            state_db.write_bytes(b"not a sqlite database")
+        else:
+            state_db.rename(tmp_path / "moved-state.db")
         assert engine._identity_anchor_chain(CHILD) == []
         with pytest.raises(sqlite3.Error):
             engine._identity_anchor_chain(CHILD, strict=True)
