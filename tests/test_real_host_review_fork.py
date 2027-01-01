@@ -46,8 +46,9 @@ PROBE = textwrap.dedent(r"""
 
     def summary(*args, **kwargs):  # the summary model, for LCM-X and for Hermes' own compressor
         asked = json.dumps(kwargs.get("messages"), default=str)
-        summaries["review" if "review-file" in asked else "chat"] += 1
-        text = "Went through: " + " ".join(sorted(set(re.findall(r"\[([ua]-\w+)\]", asked)))) + "\nExpand for details about: it"
+        whose = "review" if "review-file" in asked else "chat"
+        summaries[whose] += 1
+        text = f"The {whose} went through: " + " ".join(sorted(set(re.findall(r"\[([ua]-\w+)\]", asked)))) + "\nExpand for details about: it"
         if nonce := re.search(r'<lcm-summary nonce=\\"([0-9a-f]+)\\">', asked):
             text = f'<lcm-summary nonce="{nonce[1]}">\n{text}\n</lcm-summary>'
         return NS(choices=[NS(message=NS(content=text, tool_calls=None), finish_reason="stop")], model="aux", usage=None)
@@ -66,7 +67,8 @@ PROBE = textwrap.dedent(r"""
             or "bg-review" in threading.current_thread().name or any("review-file" in json.dumps(row) for row in rows)
         call = None
         if review:
-            sent.append({"tokens": size, "messages": len(rows), "refused": bool(limit and size > limit)})
+            sent.append({"tokens": size, "messages": len(rows), "refused": bool(limit and size > limit),
+                         "summary": "The review went through: " in json.dumps(rows)})
             if sent[-1]["refused"]:
                 message = f"This model's maximum context length is {limit} tokens. However, your messages resulted in {size} tokens."
                 import httpx
@@ -245,6 +247,9 @@ def test_a_review_is_shortened_and_leaves_the_chat_as_it_was(tmp_path):
     assert review["status"] == "host_fallback" and review["compactions"] >= 2, review
     assert sum(now < before for before, now in zip(sizes, sizes[1:])) >= 2 and max(sizes) < review["window"], review
     assert len(sizes) == 10 and "text_response" in review["outcome"][0], review
+    # What it had read before stands in Hermes' summary, which reaches the model; the list is not just cut.
+    first_shorter = next(n for n, (before, now) in enumerate(zip(sizes, sizes[1:]), 1) if now < before)
+    assert [request["summary"] for request in review["requests"]] == [n >= first_shorter for n in range(10)], review
     # The chat goes on with two turns, a compaction, another turn, a restart, more turns and another compaction.
     for with_review, without in ((review["state"], report["none"]["state"]), (after["review"], after["none"])):
         fork = [row for row in with_review["chats"] if row[0] == review["fork_engine"]]
