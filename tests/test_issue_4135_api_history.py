@@ -145,12 +145,12 @@ def turns(*names, tools=True):
     return [x for name in names for x in (f"q{name}", *(["+", "="] if tools else []), f"a{name}")]
 
 
-def test_an_edited_answer_is_stored_once_with_its_question(server):
+def test_an_edited_answer_is_stored_once(server):
     client = Client(server).ask("q0", "a0").ask("q1", "a1").ask("q2", "a2")
     client.chat[1]["content"] = "a0 in other words"
     wanted = turns(0, 1, 2)
     client.ask("q3", "a3")
-    wanted += ["q0", "a0 in other words", *turns(3)]
+    wanted += ["a0 in other words", *turns(3)]
     assert server.stored() == wanted
     for turn in (4, 5):
         client.ask(f"q{turn}", f"a{turn}")
@@ -165,7 +165,7 @@ def test_an_edited_question_is_stored_once(server):
     client = Client(server).ask("q0", "a0").ask("q1", "a1").ask("q2", "a2")
     client.chat[2]["content"] = "q1 in other words"
     client.ask("q3", "a3").ask("q4", "a4").ask("q5", "a5")
-    assert server.stored() == turns(0, 1, 2) + ["q1 in other words", "a1"] + turns(3, 4, 5)
+    assert server.stored() == turns(0, 1, 2) + ["q1 in other words"] + turns(3, 4, 5)
 
 
 def test_a_deleted_turn_adds_nothing(server):
@@ -173,6 +173,15 @@ def test_a_deleted_turn_adds_nothing(server):
     del client.chat[2:4]
     client.ask("q3", "a3").ask("q4", "a4")
     assert server.stored() == turns(0, 1, 2, 3, 4)
+
+
+def test_an_edit_stays_known_after_an_earlier_turn_disappears(server):
+    client = Client(server).ask("q0", "a0").ask("q1", "a1").ask("q2", "a2")
+    client.chat[5]["content"] = "changed"
+    client.ask("q3", "a3")
+    del client.chat[2:4]
+    client.ask("q4", "a4")
+    assert server.stored() == [*turns(0, 1, 2), "changed", *turns(3, 4)]
 
 
 def test_a_question_asked_again_is_a_new_one(server):
@@ -193,6 +202,15 @@ def test_two_branches_of_a_chat(server):
     other.ask("q3b", "a3b")
     client.ask("q5", "a5")
     assert server.stored() == [*turns(0, 1, 2, 3, "1b"), "q2", "+", "=", "a2b", *turns(4, "3b", 5)]
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+@pytest.mark.parametrize("calls", [0, 1, 2])
+def test_new_stamps_keep_identical_opening_turns(server, monkeypatch, mode, calls):
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+    for _ in range(2):
+        Client(server).ask("hi", "done", tools=calls, call_id="call_0" if calls == 2 else None)
+    assert server.stored() == ["hi", *["+", "="] * calls, "done"] * 2
 
 
 def test_two_clients_that_begin_alike(server):
@@ -236,7 +254,7 @@ def test_an_edited_chat_that_is_answered_anew(server):
     client.ask("q2", "a2")
     del client.chat[4:]
     client.ask("q2", "a2b").ask("q3", "a3")
-    assert server.stored() == [*turns(0, 1), "q0", "a0 in other words", *turns(2), "q2", "+", "=", "a2b", *turns(3)]
+    assert server.stored() == [*turns(0, 1), "a0 in other words", *turns(2), "q2", "+", "=", "a2b", *turns(3)]
 
 
 def test_an_empty_answer_and_one_that_looks_like_a_summary(server):
@@ -253,7 +271,7 @@ def test_an_empty_answer_and_one_that_looks_like_a_summary(server):
 
 def test_a_picture_is_stored_once(server):
     picture = [dict(type="text", text="what is this?"), dict(type="image_url", image_url=dict(url="data:image/png;base64," + "QUJD" * 3000))]
-    client = Client(server).ask("q0", "a0").ask(picture, "a cat").ask("q2", "a2").ask("q3", "a3")
+    Client(server).ask("q0", "a0").ask(picture, "a cat").ask("q2", "a2").ask("q3", "a3")
     stored = server.stored()
     assert "what is this?" in stored[4]
     assert stored == [*turns(0), stored[4], "+", "=", "a cat", *turns(2, 3)]
@@ -283,6 +301,16 @@ def test_a_question_joined_to_one_that_failed(server):
         client.chat = [*history, dict(role="assistant", content="done")]
     client.ask("q1", "a1")
     assert server.stored() == [*turns(0), *["go on\n\ngo on", "done"] * 2, *turns(1)]
+
+
+def test_joined_history_is_known_only_when_both_parts_are_known(server):
+    client = Client(server).ask("q0", "a0").ask("q1", "a1").ask("q2", "a2")
+    client.chat[:3] = [dict(role="user", content="q0\n\nq1")]
+    client.ask("q3", "a3")
+    assert server.stored() == turns(0, 1, 2, 3)
+    client.chat[0]["content"] = "edit\n\nq1"
+    client.ask("q4", "a4").ask("q5", "a5")
+    assert server.stored() == [*turns(0, 1, 2, 3), "edit\n\nq1", *turns(4, 5)]
 
 
 def test_a_chat_begun_elsewhere(server):
@@ -317,12 +345,12 @@ def test_two_compactions_and_what_the_client_still_sends(server, summaries, edit
     for turn in range(8, 14):
         if edit and turn == 9:
             client.chat[7]["content"] = "edited" + " birch" * 200
-            wanted += ["q3", client.chat[7]["content"]]
+            wanted += [client.chat[7]["content"]]
         client.ask(f"q{turn}", f"a{turn}" + " amber" * 200, compact=turn not in (8, 11))
         assert server.status in (None, "compacted")
         wanted += [f"q{turn}", "+", "=", f"a{turn}" + " amber" * 200]
         assert server.stored() == wanted
-    assert answers
+    assert answers and server.read(_covered)
 
 
 def test_only_a_clients_list_is_read_as_one():
@@ -334,6 +362,18 @@ def test_only_a_clients_list_is_read_as_one():
                   [dict(role="system", content="x"), plain, host], [dict(role="tool", content="x"), host],
                   [dict(plain, role="assistant", tool_calls=[{"id": "c"}]), host], [plain, answer]):
         assert client_rows(other) == 0
+
+
+def test_a_plain_prefix_on_another_platform_keeps_the_old_matcher(server):
+    Client(server).ask("hi", "hello")
+    messages = [dict(role="user", content="hi"), dict(role="assistant", content="hello"), server.stamped("user", "hi")]
+
+    def check(engine):
+        for platform in ("cli", "telegram", "acp", "subagent", "import"):
+            engine._session_platform = platform
+            assert engine._client_history(messages, messages, [False] * len(messages)) is None
+
+    server.read(check)
 
 
 def test_in_order_finds_as_many_as_any_way_could():

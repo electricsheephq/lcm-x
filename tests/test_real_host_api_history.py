@@ -15,7 +15,7 @@ from tests.test_real_host_bypass_cooldown_wire import HERMES, REPO_ROOT
 pytestmark = pytest.mark.skipif(HERMES is None, reason="no real Hermes runtime available")
 
 PROBE = textwrap.dedent(r"""
-    import asyncio, json, os, re, socket, sqlite3, sys, threading, time, urllib.request
+    import asyncio, json, os, random, re, socket, sqlite3, sys, threading, urllib.request
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from pathlib import Path
     try:
@@ -32,6 +32,11 @@ PROBE = textwrap.dedent(r"""
 
     home, words, now = Path(os.environ["HERMES_HOME"]), int(sys.argv[1]), {"step": 0, "turn": ""}
     (home / "note.txt").write_text("a note\n")
+
+    # A single word repeated thousands of times trips Hermes' repetition guard before post_llm_call.
+    def padding(name):
+        vocabulary = "amber birch cedar delta elm fjord garnet heron inlet juniper".split()
+        return " ".join(random.Random(name).choices(vocabulary, k=words))
 
     class Model(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -52,9 +57,9 @@ PROBE = textwrap.dedent(r"""
                 now["step"] += 1
                 if now["step"] == 1:
                     text = f"I look first, {now['turn']}."
-                    call = [{"id": "call_0", "type": "function", "function": {"name": "read_file", "arguments": json.dumps({"path": str(home / "note.txt")})}}]
+                    call = [{"id": f"call_{now['turn']}", "type": "function", "function": {"name": "read_file", "arguments": json.dumps({"path": str(home / "note.txt")})}}]
                 else:
-                    text = f"answer {now['turn']}" + " amber" * words
+                    text = f"answer {now['turn']} {padding(now['turn'])}".rstrip()
             usage = {"prompt_tokens": len(asked) // 4, "completion_tokens": 9, "total_tokens": len(asked) // 4 + 9}
             base = {"id": "r", "created": 0, "model": "test-model"}
             message, end = {"role": "assistant", "content": text, **({"tool_calls": call} if call else {})}, "tool_calls" if call else "stop"
@@ -74,6 +79,7 @@ PROBE = textwrap.dedent(r"""
     url = f"http://models.example.com:{models.server_address[1]}/v1"
     (home / "config.yaml").write_text(json.dumps({
         "plugins": {"enabled": ["hermes-lcm-x"], "load_timeout_seconds": 120}, "context": {"engine": "lcm-x"},
+        "compression": {"enabled": True},
         "model": {"default": "test-model", "provider": "custom", "base_url": url, "api_key": "k", "api_mode": "chat_completions",
                   "context_length": 64000},
         "auxiliary": {"compression": {"provider": "custom", "base_url": url, "api_key": "k", "model": "test-model", "context_length": 64000},
@@ -105,11 +111,18 @@ PROBE = textwrap.dedent(r"""
                 json.loads(raw)["choices"][0]["message"]["content"])
         chat.append({"role": "assistant", "content": text})
 
+    def short(content):
+        if words and content.startswith("answer "):
+            answer, name, suffix = content.split(" ", 2)
+            assert suffix == padding(name)
+            return f"{answer} {name}"
+        return content
+
     def stored(first):
         db = sqlite3.connect(f"file:{home / 'lcm.db'}?mode=ro", uri=True)
         try:
             session = db.execute("SELECT session_id FROM messages WHERE content = ? LIMIT 1", (first,)).fetchone()[0]
-            return [re.sub(r"( amber)+$", "", content or "") if role != "tool" else "=" for role, content in db.execute(
+            return [short(content or "") if role != "tool" else "=" for role, content in db.execute(
                 "SELECT role, content FROM messages WHERE session_id = ? ORDER BY store_id", (session,))], db.execute(
                 "SELECT COUNT(*) FROM summary_nodes WHERE session_id = ?", (session,)).fetchone()[0]
         finally:
@@ -141,6 +154,9 @@ def run_probe(tmp_path, words, turns):
     python, src = HERMES
     env = {"HOME": str(tmp_path), "HERMES_HOME": str(home), "PATH": "/usr/bin:/bin", "TMPDIR": str(tmp_path),
            "HERMES_DISABLE_LAZY_INSTALLS": "1", "PYTHONDONTWRITEBYTECODE": "1", "LCM_EMBEDDINGS_ENABLED": "false"}
+    if words:
+        # Keep the chat short while exercising the host's own threshold and summary route.
+        env.update(LCM_ABSOLUTE_THRESHOLD_TOKENS="22000", LCM_FRESH_TAIL_COUNT="4", LCM_LEAF_CHUNK_TOKENS="4000")
     run = subprocess.run([python, "-c", PROBE, str(words), str(turns)], cwd=src or None, env=env, capture_output=True, text=True,
                          timeout=280, check=False)
     assert run.returncode == 0, run.stderr[-6000:]
@@ -156,18 +172,17 @@ def turn(name, question=None):
 
 def test_a_chat_over_the_api_is_stored_once(tmp_path):
     report = run_probe(tmp_path, 0, 4)
-    print(json.dumps(report, indent=1))
     plain = [text for n in range(4) for text in turn(f"p{n}")]
     assert report["plain"] == [plain, 0]
     assert report["shown"].split() == "I look first, s0. answer s0".split()  # the client sees the turn's texts as one
     assert report["stream"] == [[text for n in range(4) for text in turn(f"s{n}")], 0]
-    edited = [*plain, "question p0", "my own words", *turn("e0"), *turn("e1")]
+    edited = [*plain, "my own words", *turn("e0"), *turn("e1")]
     assert report["edited"] == [edited, 0]
     assert report["branches"] == [[*edited, *turn("o0", "question p1"), *turn("e2"), *turn("o1")], 0]
 
 
 def test_what_was_compacted_does_not_come_again(tmp_path):
-    report = run_probe(tmp_path, 9000, 9)
+    report = run_probe(tmp_path, 3600, 8)
     rows, summaries = report["plain"]
     assert summaries >= 2
-    assert rows == [text for n in range(9) for text in turn(f"p{n}")]
+    assert rows == [text for n in range(8) for text in turn(f"p{n}")]

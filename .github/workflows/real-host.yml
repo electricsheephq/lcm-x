@@ -70,6 +70,7 @@ jobs:
             tests/test_issue_1306_cli_new.py \
             tests/invariants/test_issue_1438_cli_new.py \
             tests/test_real_plugin_manager_identity.py \
+            tests/test_real_host_api_history.py \
             tests/test_real_host_bypass_cooldown_wire.py \
             tests/test_real_host_cold_compress.py \
             tests/test_real_host_compress_first.py \

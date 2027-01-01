@@ -11265,6 +11265,12 @@ class LCMEngine(
                 self._client_chat = self._session_id
                 # #4135: the client's own copy of the chat; the rows behind it have their ids and times.
                 count = client_rows(messages)
+                # Even the clock can agree across clients. A time match cannot consume a new host ID.
+                if host_message_uid_mode() != "off":
+                    stamped = {i: m["message_uid"] for i, m in enumerate(messages)
+                               if i >= count and _valid_uid(m.get("message_uid"))}
+                    bound = self._host_uid_host_uids(stamped.values())
+                    new_prefix_occurrences.update(i for i, uid in stamped.items() if uid not in bound)
                 today = self._ingest_cursor = next((i for i in range(count) if i not in client_history), count)
                 self._record_ingest_reconciliation(
                     action="advanced cursor", reason="matched the history that a client sent", cursor=today, incoming=n,
@@ -11345,6 +11351,23 @@ class LCMEngine(
                 n,
             )
         replayed_tool_segment_indexes |= {idx for idx in client_history or () if idx >= cursor}
+        # A second compress can consume the output proof and return the same list. Hermes then
+        # joins the leading summary and question. Only the rows shifted by that join can use
+        # the previous ingest's stamps here. Leave the join itself to the normal replay check.
+        if (not reconciled_existing_session and not proof and getattr(self, "_client_chat", None) == self._session_id
+                and self._session_platform == "api_server"
+                and current_prefix_identities is not None and 2 < cursor == len(cached_active_replay_messages)
+                and messages[0].get("role") == "user" and _valid_uid(messages[0].get("message_uid"))
+                and messages[0]["message_uid"] == cached_active_replay_messages[0].get("message_uid")
+                and all(row.get("role") == "user" for row in cached_active_replay_messages[:2])):
+            for idx in range(1, cursor - 1):
+                row, prior = messages[idx], cached_active_replay_messages[idx + 1]
+                if (row.get("role") in ("user", "assistant") and not row.get("tool_calls")
+                        and current_prefix_identities[idx] == cached_source_identities[idx + 1]
+                        and row.get("content") == prior.get("content") and _valid_uid(row.get("message_uid"))
+                        and _normalize_observed_at(row.get("timestamp")) is not None
+                        and self._host_occurrence_metadata(row) == self._host_occurrence_metadata(prior)):
+                    replayed_tool_segment_indexes.add(idx)
         # #436: recognise host replays per occurrence (host stamp + full payload identity) in front of
         # the ordered-prefix result above. Fail-open: an error keeps today's path.
         if reconciled_existing_session:

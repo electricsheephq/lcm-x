@@ -57,6 +57,7 @@
    "assembly_plan.py",
    "aux_session.py",
    "bypass.py",
+   "client_history.py",
    "codex_routing.py",
    "compaction.py",
    "compaction_policy.py",
@@ -148,6 +149,7 @@
   "escalation.py",
   "answer_contract.py",
   "cloud_*.py",
+  "client_history.py",
   "codex_routing.py",
   "command_auth.py",
   "command_router.py",
@@ -199,6 +201,7 @@
    "behaviour": "Recognises host rows by replay identity, host UID or identity anchor on bind, cold start and replay, so each handed row is stored once: no duplicates, no wrong-session rows, cursor in the right place.",
    "paths": [
     "reconcile.py",
+    "client_history.py",
     "host_uid.py",
     "identity_anchor.py",
     "engine.py",
@@ -218,6 +221,7 @@
    ],
    "symbols": [
     "ReconcileMixin",
+    "ClientHistoryMixin",
     "HostUidShadowMixin",
     "IdentityAnchorMixin",
     "bind_session_state",

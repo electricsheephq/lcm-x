@@ -50,6 +50,7 @@ MEMORY_MIGRATION_FILES = {
 TURN_PATH_FILES = {
     "host_row_recovery.py",  # Off by default; when on, recovery stores turn content under its original session/conversation.
     "unended_catchup.py",  # Off by default; when on, the #2042 catch-up stores failed-turn sessions' content under their own ids.
+    "client_history.py",  # The API client sends its own history without tool rows (#4135).
     "ingest_ledger.py",  # Transaction-owned shadow ledger writes on foreground ingest.
     "sidecar_ingest.py",  # v0.30.4: foreground ingest stores complete out-of-band steer blocks in the companion session.
     "__init__.py", "assembly_plan.py", "aux_session.py", "bypass.py", "codex_routing.py", "compaction.py",

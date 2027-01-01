@@ -1,9 +1,7 @@
 """The history that a client of Hermes' OpenAI-compatible API sends along with each request (#4135).
 
-Without ``X-Hermes-Session-Id`` Hermes takes the chat from the request: texts only, without the message id and the time
-that Hermes gives its own rows, and without the tool calls and results, which the client never saw. LCM-X stored all of
-it in earlier requests, from rows that had both. So neither the ids nor the order of the whole store can say what is known,
-and the rows are compared as what they are: the turns of a chat, in order, against the stored turns.
+Without ``X-Hermes-Session-Id`` the client sends earlier texts without IDs, times or the tool rows
+that Hermes kept in between. Match those texts in order, leaving the stamped turn to the host ID checks.
 """
 
 from __future__ import annotations
@@ -68,13 +66,21 @@ def in_order(wanted: list, stored: List[set]) -> Dict[int, int]:
 class ClientHistoryMixin:
     def _client_history(self, messages, identity_messages, ignored) -> Optional[Tuple[Dict[int, int], Dict[int, int]]]:
         """({index: store id} of the client's rows that this session holds, {index: place} of the others). None for any
-        other list and for an empty session.
+        other list. A stamped API opening has no client rows to match.
 
-        A question and its answer are known together, in the order of the chat: a question that never got through is new,
-        although one that did had the same words. An edited text brings its turn along. Such rows are stored behind later
-        ones, so each is remembered with its ``place``, a digest of the chat up to it. It is the same row again after the
-        same beginning, or in front of the question that it was stored with."""
-        count = client_rows(messages) if self._session_id else 0
+        An edit need not bring along the other half of its turn. A row added after its neighbours
+        is remembered by its place in the client's chat or by the question it arrived with."""
+        if not self._session_id or self._session_platform != "api_server":
+            return None
+        count = client_rows(messages)
+        # Two clients can open the same session with the same question. For a single stamped
+        # turn let the occurrence matcher see every row, even when the entire turn reads alike.
+        if (not count and messages and messages[0].get("role") == "user"
+                and all(row.get("role") in ("assistant", "tool") for row in messages[1:])
+                and all(_valid_uid(row.get("message_uid")) and _normalize_observed_at(row.get("timestamp")) is not None
+                        and not row.get("_absorbed_message_uids") for row in messages)
+                and not self._identity_is_lcm_scaffold(messages[0], verified=True)):
+            return {}, {}
         if not count or any(self._identity_is_lcm_scaffold(row, verified=True) for row in messages[:count]):
             return None
         conn, places = self._store._conn, {}
@@ -82,50 +88,44 @@ class ClientHistoryMixin:
             places = dict(conn.execute(
                 "SELECT r.store_id, r.ordinal FROM messages m JOIN message_relations r ON r.store_id = m.store_id "
                 "WHERE m.session_id = ? AND r.kind = ?", (self._session_id, CLIENT_PLACE)))
-        turns, late = [(None, None, [])], defaultdict(list)  # (id, question, [(id, answer)]); {(role, text): [(id, place, turn)]}
+        keys, ids, late, replies = [], [], defaultdict(list), []
         for stored in conn.execute(
                 f"SELECT {_MESSAGE_SELECT_COLUMNS} FROM messages WHERE session_id = ? AND role IN ('user', 'assistant') "
                 "AND (content != '' OR tool_calls IS NULL) ORDER BY store_id", (self._session_id,)):
             row = {**self._store._row_to_dict(stored), "tool_calls": None}
             text = self._message_replay_identity(row, stored_row=True, allow_pruned_tool_alias=False)[1].strip()
-            if row["store_id"] in places:
-                late[row["role"], text].append((row["store_id"], places[row["store_id"]], len(turns)))
-            elif row["role"] == "user":
-                turns.append((row["store_id"], text, []))
+            role, sid = row["role"], row["store_id"]
+            if sid in places:
+                late[role, text].append((sid, places[sid], len(keys)))
+                continue
+            keys.append({(role, text)})
+            ids.append(sid)
+            if role == "user":
+                replies.clear()
             else:
-                turns[-1][2].append((row["store_id"], text))
-        if len(turns) == 1 and not turns[0][2] and not late:
+                replies.append(text)
+                if len(replies) > 1:  # A stream shows the texts of a turn as one answer.
+                    keys[-1].update((role, separator.join(replies)) for separator in (" ", "\n\n"))
+        if not keys and not late:
             return None
-        keys, streams = [], {}
-        for _id, question, answers in turns:
-            keys.append({(question, text) for _id, text in answers} or {(question, None)})
-            if len(answers) > 1:  # a stream shows the texts of a turn as one
-                shown = "".join("".join(text.split()) for _id, text in answers)
-                keys[-1].add((question, streams.setdefault(shown, (shown,))))
-        stored_keys, texts, asked = set().union(*keys), {}, []  # asked: [question's index, answer's index]
+        whole = set().union(*keys)
+        wanted, texts, ends = [], {}, {}
         for i in range(count):
             if ignored[i]:
                 continue
-            texts[i] = self._message_replay_identity(identity_messages[i], strip_carrier=False)[1].strip()
-            if messages[i]["role"] == "user":
-                asked.append([i, None])
-            elif asked and asked[-1][1] is None:
-                asked[-1][1] = i
-            else:
-                asked.append([None, i])
-        wanted = []
-        for question, answer in asked:
-            key = texts.get(question), texts.get(answer)
-            if streams and answer is not None and key not in stored_keys:
-                key = key[0], streams.get("".join(key[1].split()), key[1])
-            wanted.append(key)
+            role = messages[i]["role"]
+            text = texts[i] = self._message_replay_identity(identity_messages[i], strip_carrier=False)[1].strip()
+            # Deleting an answer can join two already stored questions. Require both in order.
+            parts = text.split("\n\n") if "\n\n" in text and (role, text) not in whole else [text]
+            wanted.extend((role, part) for part in parts)
+            ends[i] = range(len(wanted) - len(parts), len(wanted))
+        pairs = in_order(wanted, keys)
         known, seen = {}, {}
-        for at, turn in in_order(wanted, keys).items():
-            (question, answer), (store_id, _text, answers) = asked[at], turns[turn]
-            if question is not None:
-                known[question], seen[turn] = store_id, question
-            if answer is not None:
-                known[answer] = next((store_id for store_id, text in answers if text == texts[answer]), answers[-1][0])
+        for i, span in ends.items():
+            if all(j in pairs for j in span):
+                known[i] = ids[pairs[span[-1]]]
+                if messages[i]["role"] == "user":
+                    seen[pairs[span[0]]] = i
         others, digest = {}, hashlib.blake2b(digest_size=7)
         for i, text in texts.items() if len(known) < len(texts) else ():
             digest.update(json.dumps([messages[i]["role"], text]).encode())
