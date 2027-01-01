@@ -86,8 +86,10 @@ the target session filters are applied at the new bind.
 An empty, missing or `None` id is a detach request (#1675). Hermes sends it to
 the engine of a fork of its own: a background review, `/btw` or a plugin's side
 question. That engine is never the chat's; every agent has its own. It stays
-detached for good and is treated as a stateless session: it stores nothing, and
-Hermes' own compressor shortens the fork's list in memory. The fork goes on
+detached for good and is treated as a stateless session: it stores nothing more
+(one empty session row from its start stays), and Hermes' own compressor shortens
+the fork's list in memory. Hermes never shortens a plugin's side question, which
+is a single request. The fork goes on
 under the id of the chat it came from, so later session starts, ends, resets and
 binds on this engine are left out. The log has one INFO line,
 `LCM detached the engine of a Hermes fork`. An engine whose chat has

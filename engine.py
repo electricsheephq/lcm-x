@@ -6174,10 +6174,10 @@ class LCMEngine(
         follow name that chat and are left out, and Hermes' own compressor shortens the fork's list in memory.
         An engine that has met messages of its chat is no fork's: detached, it would miss every later one, so it refuses.
         """
+        if self._detached:
+            return
         session_id = str(session_id or "")
         if not session_id:
-            if self._detached:
-                return
             if (self._had_a_turn  # also one that was stopped before anything was stored
                     or getattr(self, "_last_ingest_attribution", None) is not None  # it has tried to store a list
                     or self._ingest_cursor_needs_reconcile  # its chat had rows when it was bound, as after a restart

@@ -144,13 +144,14 @@ def test_no_call_binds_it_again_or_touches_the_chat(chat, fork, monkeypatch, cap
     def work():
         return dict(worker._turns), {key: list(value) for key, value in worker._cache.items()}, dict(worker._generations)
 
-    before = store(path), position(chat), work()
+    before, handle = (store(path), position(chat), work()), getattr(fork, "_host_session_db", None)
     with caplog.at_level(logging.DEBUG):
         CALLS[call](fork)
     for _ in range(2):  # right after the call, and after the review went on
         assert (store(path), position(chat), work()) == before
         assert started == []
         assert fork._detached and fork._session_stateless and fork.bound_session_id == FORK
+        assert getattr(fork, "_host_session_db", None) is handle and fork._pending_host_session_id != CHAT
         assert resolve_active_lcm_engine(session_id=CHAT) is chat
         if call == "shutdown":
             break
