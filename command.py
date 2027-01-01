@@ -119,6 +119,8 @@ from .embedding_provider import (
     EmbeddingProviderError,
     FastembedProvider,
     LocalEmbeddingTimeout,
+    ProviderCircuitOpen,
+    ProviderRateLimited,
     ProviderPreDispatchError,
     VoyageChunkRejectionBudgetExhausted,
     VoyageError,
@@ -3202,7 +3204,8 @@ def _local_model_encodes(provider, document) -> bool:
 
 def _failed_alone_reason(conn, identity_hash, document, provider, exc: Exception, reason: str) -> str:
     """Mark the reason of a text that was sent alone: first as failed alone, the next time as not indexable."""
-    if isinstance(exc, (ProviderPreDispatchError, LocalEmbeddingTimeout)) or not _local_model_encodes(provider, document):
+    never_judged = (ProviderPreDispatchError, LocalEmbeddingTimeout, ProviderRateLimited, ProviderCircuitOpen)
+    if isinstance(exc, never_judged) or not _local_model_encodes(provider, document):
         return reason
     before = conn.execute(
         "SELECT last_error FROM lcm_embedding_backfill_inflight WHERE identity_hash=? AND embedded_id=?",

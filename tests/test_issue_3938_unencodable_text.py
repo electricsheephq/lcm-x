@@ -190,7 +190,7 @@ def test_a_bad_summary_stays_out_alone(engine, model):
     assert [row[0] for row in kept_back(engine)] == [nodes[3]]
 
 
-@pytest.mark.parametrize("failure", ["model", "timeout"])
+@pytest.mark.parametrize("failure", ["model", "timeout", "rate limit", "open circuit"])
 def test_a_failure_that_may_pass_marks_nothing(engine, model, failure):
     ids = say(engine, "chat", *(f"{BAD if n == 2 else 'plain'} remark {n}" for n in range(5)))
 
@@ -204,7 +204,11 @@ def test_a_failure_that_may_pass_marks_nothing(engine, model, failure):
             conn.execute("UPDATE lcm_embedding_backfill_inflight SET last_error = 'earlier failure'")
         model.works = False
     else:
-        model.error = providers.LocalEmbeddingTimeout("FastEmbed operation deadline exceeded")
+        model.error = {
+            "timeout": providers.LocalEmbeddingTimeout,
+            "rate limit": providers.ProviderRateLimited,
+            "open circuit": providers.ProviderCircuitOpen,
+        }[failure]("FastEmbed did not encode it")
     for _ in range(3):
         index_once()
     assert kept_back(engine)
