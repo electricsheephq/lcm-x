@@ -191,7 +191,7 @@ LCM_RECALL = {
         + RECALL_SAVED_OUTPUTS_DESCRIPTION +
         "Not for full transcripts — after locating the right "
         "conversation, use lcm_load_session(session_id). Asked what was typed or how something was done, open the hit, "
-        "give the exact command from its tool call, and say you ran it. "
+        "give the exact command from its tool call, leave out keys, and say it was the agent's call, not their typing. "
         "Optional time_from/time_to are inclusive bounds in Unix seconds (number or numeric string) or "
         "timezone-aware ISO 8601 (Z or offset). Summaries match when their covered span overlaps the window. "
         "Set detail='answer_ready' to apply bounded per-session diversity and hydrate exact "
