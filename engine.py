@@ -210,6 +210,7 @@ from .identity_anchor import (
 )
 from .host_uid import HostUidShadowMixin, _uid_recognition_pass, _valid_uid
 from .host_row_recovery import HostPersistenceReader, HostRowRecoveryMixin
+from .client_history import CLIENT_PLACE, ClientHistoryMixin, client_rows
 from .unended_catchup import UnendedCatchupMixin
 from .host_uid_emit import (
     ADDRESS_KEYS, IDENTITY_KEYS, carry_identity, identity_emit_enabled, record_absorbed_message,
@@ -1177,6 +1178,7 @@ class LCMEngine(
     IdentityAnchorMixin,
     HostUidShadowMixin,
     HostRowRecoveryMixin,
+    ClientHistoryMixin,
     UnendedCatchupMixin,
     StoreCompleteMixin,
     SurvivalFitMixin,
@@ -11242,6 +11244,7 @@ class LCMEngine(
         self._reowned_receipt_ids = None
         self._reowned_receipt_pairs = {}
         provisional_tool_rewind: set[int] = set()
+        client_history, client_places = None, {}
         if self._ingest_cursor_needs_reconcile:
             reconcile_messages = self._cold_reader_replay_messages(messages, replay_messages, ignored_original_messages)
             self._identity_anchor_note_media(messages)
@@ -11257,23 +11260,33 @@ class LCMEngine(
                     ignored_original_messages=ignored_original_messages, skipped_indexes=set(), probe=True,
                 )]
 
-            self._ingest_cursor = self._reconcile_ingest_cursor_from_store(
-                reconcile_messages,
-                allow_session_end_replay_proof=allow_session_end_replay_proof,
-                session_counts=bind_session_counts,
-                **({"uid_fetched": uid_fetched} if uid_recognition else {}),
-                ingest_drop_decisions=ingest_drop_decisions, original_messages=messages,
-                provisional_tool_rewind=provisional_tool_rewind,
-            )
-            today = self._ingest_cursor
-            ledger_run = self._ledger_cold_cursor(
-                reconcile_messages, ignored_original_messages, today,
-                bind_session_counts[0] if bind_session_counts else 0, after_commit)
-            self._ingest_cursor = max(today, ledger_run["k"])
+            if (from_client := self._client_history(messages, reconcile_messages, ignored_original_messages)) is not None:
+                client_history, client_places = from_client
+                self._client_chat = self._session_id
+                # #4135: the client's own copy of the chat; the rows behind it have their ids and times.
+                count = client_rows(messages)
+                today = self._ingest_cursor = next((i for i in range(count) if i not in client_history), count)
+                self._record_ingest_reconciliation(
+                    action="advanced cursor", reason="matched the history that a client sent", cursor=today, incoming=n,
+                    session_count=self._store.get_session_count(self._session_id), stored_tail_count=len(client_history))
+            else:
+                self._ingest_cursor = self._reconcile_ingest_cursor_from_store(
+                    reconcile_messages,
+                    allow_session_end_replay_proof=allow_session_end_replay_proof,
+                    session_counts=bind_session_counts,
+                    **({"uid_fetched": uid_fetched} if uid_recognition else {}),
+                    ingest_drop_decisions=ingest_drop_decisions, original_messages=messages,
+                    provisional_tool_rewind=provisional_tool_rewind,
+                )
+                today = self._ingest_cursor
+                ledger_run = self._ledger_cold_cursor(
+                    reconcile_messages, ignored_original_messages, today,
+                    bind_session_counts[0] if bind_session_counts else 0, after_commit)
+                self._ingest_cursor = max(today, ledger_run["k"])
             self._ingest_cursor_needs_reconcile = False
         cursor = min(max(self._ingest_cursor, 0), n)
         durable = None
-        if reconciled_existing_session:
+        if reconciled_existing_session and client_history is None:
             try:
                 durable = self._durable_commit_proof_payload()
             except Exception:
@@ -11315,7 +11328,7 @@ class LCMEngine(
         replayed_tool_segment_indexes = (
             self._replayed_tool_segment_indexes_after_cursor(
                 reconcile_messages, cursor, **({"consumed_pairs": consumed_pairs} if consumed_pairs else {}))
-            if reconciled_existing_session and today > 0 and cursor > 0
+            if reconciled_existing_session and client_history is None and today > 0 and cursor > 0
             else set()
         )
         replayed_tool_segment_indexes -= new_prefix_occurrences
@@ -11331,6 +11344,7 @@ class LCMEngine(
                 cursor,
                 n,
             )
+        replayed_tool_segment_indexes |= {idx for idx in client_history or () if idx >= cursor}
         # #436: recognise host replays per occurrence (host stamp + full payload identity) in front of
         # the ordered-prefix result above. Fail-open: an error keeps today's path.
         if reconciled_existing_session:
@@ -11713,6 +11727,14 @@ class LCMEngine(
                     messages_to_store_with_index, protected_messages, store_ids)
                 if (kind := self._ingest_precomputed_marker(idx, protected, (prepared or {}).get("view_only"))
                     or self._ingest_precomputed_marker(idx, msg, (prepared or {}).get("view_only"))) is not None}
+        if client_places:
+            try:
+                with self._ingest_evidence():
+                    self._store.add_message_relations([[(stored_at[idx], CLIENT_PLACE, stored_at[idx], place, None)]
+                                                       for idx, place in client_places.items() if stored_at.get(idx)])
+            except Exception as exc:
+                self._raise_ingest_busy(exc)
+                logger.warning("LCM client-place relation write failed (%s)", type(exc).__name__)
         self._link_restamped_occurrences(messages, stored_at, restamp_metadata, recovery_fallback)
         self._link_borrowed_stamp_occurrences(messages, stored_at)
         if anchor_plan is not None:
