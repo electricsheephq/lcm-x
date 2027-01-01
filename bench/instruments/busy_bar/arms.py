@@ -340,6 +340,8 @@ class StorageArms:
                 if name.startswith("hermes_lcm") and getattr(module, "configure_connection", None) is original:
                     self.stack.enter_context(patch.object(module, "configure_connection", configure))
         if self.writers:
+            # #4119: a due check waits for a quiet time, and this instrument measures it beside the turns.
+            self.stack.enter_context(patch.object(bootstrap, "INTEGRITY_SCAN_QUIET_SECONDS", 0, create=True))
             for name, dispatch, body in (
                 ("stem", "dispatch_background_stem_backfill", "_run_stem_backfill"),
                 ("integrity", "_dispatch_background_integrity_scan", "_run_background_integrity_scan"),
