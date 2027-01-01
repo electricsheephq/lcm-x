@@ -48,7 +48,7 @@ PROBE = textwrap.dedent(r"""
         asked = json.dumps(kwargs.get("messages"), default=str)
         whose = "review" if under_review else "chat"
         summaries[whose] += 1
-        text = f"The {whose} went through: " + " ".join(sorted(set(re.findall(r"\[([ua]-\w+)\]", asked)))) + "\nExpand for details about: it"
+        text = f"The {whose} went through: " + " ".join(sorted({a or b for a, b in re.findall(r"\[([ua]-\w+)\]|(review-file \d+)", asked)})) + "\nExpand for details about: it"
         if nonce := re.search(r'<lcm-summary nonce=\\"([0-9a-f]+)\\">', asked):
             text = f'<lcm-summary nonce="{nonce[1]}">\n{text}\n</lcm-summary>'
         return NS(choices=[NS(message=NS(content=text, tool_calls=None), finish_reason="stop")], model="aux", usage=None)
@@ -68,7 +68,7 @@ PROBE = textwrap.dedent(r"""
         call = None
         if review:
             sent.append({"tokens": size, "messages": len(rows), "refused": bool(limit and size > limit),
-                         "summary": "The review went through: " in json.dumps(rows)})
+                         "summary": bool(re.search(r"The review went through: (?:[ua]-|review-file )", json.dumps(rows)))})
             if sent[-1]["refused"]:
                 message = f"This model's maximum context length is {limit} tokens. However, your messages resulted in {size} tokens."
                 import httpx

@@ -3656,6 +3656,8 @@ class LCMEngine(
     def note_turn_complete(self) -> None:
         """#597/#922/#904: end turn-paced holds at the end of a foreground turn of this engine (never a
         bypassed auxiliary/stateless call); cheap, fail-soft host notification."""
+        if self._detached:
+            return
         try:
             if not self._bypasses_lcm_context_management():
                 self._passes_over_threshold = 0

@@ -113,6 +113,7 @@ CALLS = {
     "carry-over": lambda e: e.carry_over_new_session_context(CHAT, "next"),
     "update_model": lambda e: e.update_model("other/model", 30_000),
     "turn-complete": lambda e: e.on_turn_complete(rows("review", 3), usage={}, turn_id="turn"),
+    "turn-noted": lambda e: e.note_turn_complete(),
     "turn-interrupted": lambda e: e.on_turn_complete(rows("review", 3), usage={}, turn_id="turn", interrupted=True),
     "usage": lambda e: e.update_from_response({"prompt_tokens": 900, "completion_tokens": 9, "cache_read_tokens": 5}),
     "ingest": lambda e: e.ingest(rows("review", 3)),
