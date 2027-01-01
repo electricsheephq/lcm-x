@@ -730,8 +730,8 @@ after a longer quiet, which grows to about an hour. Another Hermes process that 
 
 The line `index_checks` in `/lcm doctor` says when the last of these checks passed; a full doctor is not counted there.
 `overdue` means that it is more than eight days ago (a week longer than the time between two checks) and the next one still
-waits for a quiet time. `too large` means that four seconds are not enough for this index. LCM-X then tries again only
-after the next start. The full doctor always checks it to the end, and nobody can write while it does.
+waits for a quiet time. `too large` stands there instead when four seconds were not enough for this index. LCM-X then tries
+again only after the next start. The full doctor checks it to the end, and nobody can write while it does.
 
 All other `/lcm` commands list, copy, change or delete stored data and are locked. Hermes lets everybody who may
 talk to the agent type them, also in a group, unless you list admins there (`group_allow_admin_from`). This
