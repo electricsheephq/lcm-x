@@ -2576,23 +2576,42 @@ class MessageStore:
                 out.setdefault(str(uid), []).append((int(store_id), str(kind)))
         return out
 
-    def stuck_window_uid_witnesses(self, lineage_key: str | None, uids) -> dict[str, int]:
-        """Only a single canonical stored_new binding for both the uid and its row qualifies."""
+    def stuck_window_uid_witnesses(self, lineage_key: str | None, uids, sessions=None) -> dict[str, int]:
+        """Only a single canonical stored_new binding for both the uid and its row qualifies.
+
+        When ``sessions`` is provided, both the candidate row and any competing binding for the same
+        lineage/uid must live in those sessions (missing message rows still fail closed).
+        """
         if not lineage_key or not uids or not self._host_uid_table_exists():
             return {}
-        uids, out = sorted(uids), {}
+        scope_json = None
+        if sessions is not None:
+            scope = sorted({str(s) for s in sessions if s})
+            if not scope:
+                return {}
+            scope_json = json.dumps(scope)
+        scoped = scope_json is not None
+        cte = "WITH scope(session_id) AS (SELECT value FROM json_each(?)) " if scoped else ""
+        row_join = "JOIN messages bm ON bm.store_id = b.store_id " if scoped else ""
+        row_scope = "AND bm.session_id IN (SELECT session_id FROM scope) " if scoped else ""
+        other_join = "LEFT JOIN messages om ON om.store_id = other.store_id " if scoped else ""
+        other_scope = "AND (om.store_id IS NULL OR om.session_id IN (SELECT session_id FROM scope))" if scoped else ""
+        scope_args = (scope_json,) if scoped else ()
+        uids, out = sorted(set(uids)), {}
         for start in range(0, len(uids), 500):
             chunk = uids[start:start + 500]
-            for uid, store_id in self._conn.execute(
-                f"SELECT b.uid, b.store_id FROM host_uid_bindings b "
+            sql = (
+                f"{cte}SELECT b.uid, b.store_id FROM host_uid_bindings b {row_join}"
                 f"WHERE b.lineage_key = ? AND b.uid IN ({','.join('?' * len(chunk))}) "
                 "AND b.kind = 'canonical' AND b.proof_kind = 'stored_new' "
+                f"{row_scope}"
                 "AND NOT EXISTS (SELECT 1 FROM host_uid_bindings other "
                 "WHERE other.store_id = b.store_id AND other.rowid != b.rowid) "
-                "AND NOT EXISTS (SELECT 1 FROM host_uid_bindings other "
-                "WHERE other.lineage_key = b.lineage_key AND other.uid = b.uid AND other.rowid != b.rowid)",
-                [lineage_key, *chunk],
-            ):
+                f"AND NOT EXISTS (SELECT 1 FROM host_uid_bindings other {other_join}"
+                "WHERE other.lineage_key = b.lineage_key AND other.uid = b.uid AND other.rowid != b.rowid "
+                f"{other_scope})"
+            )
+            for uid, store_id in self._conn.execute(sql, [*scope_args, lineage_key, *chunk]):
                 out[uid] = int(store_id)
         return out
 
