@@ -156,6 +156,9 @@ class HoldRecorder:
                         elif self.hold is None:
                             self.begin_hold(before)
                             self.end_hold("busy")
+                    elif integrity and getattr(exc, "sqlite_errorcode", 0) == sqlite3.SQLITE_INTERRUPT:  # #4119: gave way to a write
+                        self.scan_hold = (before, "integrity-scan", "call_entry")
+                        self.end_hold("interrupted", scan=True)
                     elif write and self.in_transaction:
                         self.begin_hold(before)
                     raise
@@ -340,6 +343,8 @@ class StorageArms:
                 if name.startswith("hermes_lcm") and getattr(module, "configure_connection", None) is original:
                     self.stack.enter_context(patch.object(module, "configure_connection", configure))
         if self.writers:
+            # #4119: a due check waits for a quiet time, and this instrument measures it beside the turns.
+            self.stack.enter_context(patch.object(bootstrap, "INTEGRITY_SCAN_QUIET_SECONDS", 0, create=True))
             for name, dispatch, body in (
                 ("stem", "dispatch_background_stem_backfill", "_run_stem_backfill"),
                 ("integrity", "_dispatch_background_integrity_scan", "_run_background_integrity_scan"),
@@ -546,6 +551,12 @@ class StorageArms:
             self.thread = threading.Thread(target=checkpoint, name="busy-bar-checkpointer", daemon=True)
             self.thread.start()
 
+    def end_integrity_scans(self):
+        for thread in list(self.bootstrap._integrity_scan_threads.values()):
+            if hasattr(thread, "lcm_stop"):  # #4119: a check that was too long waits for this
+                thread.lcm_stop.set()
+        self.bootstrap.join_background_integrity_scans(timeout=35)
+
     def finish(self, output):
         self.stop.set()
         self.gate.set()
@@ -559,7 +570,7 @@ class StorageArms:
             self.thread.join(35)
             if self.thread.is_alive():
                 raise RuntimeError("checkpointer failed to stop")
-        self.bootstrap.join_background_integrity_scans(timeout=35)
+        self.end_integrity_scans()
         self.bootstrap.join_background_stem_backfills(timeout=35)
         if self.background_errors:
             raise RuntimeError("; ".join(self.background_errors))
@@ -589,6 +600,6 @@ class StorageArms:
         if self.thread is not None:
             self.thread.join(35)
         if self.enabled:
-            self.bootstrap.join_background_integrity_scans(timeout=35)
+            self.end_integrity_scans()
             self.bootstrap.join_background_stem_backfills(timeout=35)
         return self.stack.__exit__(*exc)

@@ -875,7 +875,7 @@ def observe(case: Scenario, root: Path, *, payloads: list[str] | None = None) ->
         original_connect = sqlite3.connect
 
         def connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
-            kwargs.setdefault("factory", TraceConnection)
+            kwargs["factory"] = TraceConnection  # in place of the product's own class
             conn = cast(sqlite3.Connection, original_connect(*args, **kwargs))
             # Pin SQLite's generated migration/default clocks too. No host
             # occurrence stamp or stored message timestamp is rewritten.

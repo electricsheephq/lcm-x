@@ -3481,13 +3481,14 @@ def test_round12_open_policy_fts_fence_relative_tail_owner_unverified_failed_reg
     db_bootstrap.join_background_integrity_scans(5.0)
     # Mark integrity scan due and invoke _dispatch_background_integrity_scan paused after initial check.
     entered_claim, resume_claim = threading.Event(), threading.Event()
-    orig_writer = db_bootstrap.writer_connection
+    orig_path = db_bootstrap._database_path_for_connection
 
-    def _pausing_writer(database, *args, **kwargs):
-        if str(db2.resolve()) == str(database) and not entered_claim.is_set():
+    def _pausing_path(conn, *args):  # the dispatch asks for it between its two looks at the suppression
+        path = orig_path(conn, *args)
+        if str(db2.resolve()) == path and not entered_claim.is_set():
             entered_claim.set()
             assert resume_claim.wait(5.0)
-        return orig_writer(database, *args, **kwargs)
+        return path
 
     started_threads: list = []
     orig_thread_start = threading.Thread.start
@@ -3503,7 +3504,7 @@ def test_round12_open_policy_fts_fence_relative_tail_owner_unverified_failed_reg
         conn2.execute("DELETE FROM metadata WHERE key LIKE ?", (f"fts_integrity_%{spec.table_name}%",))
         conn2.commit()
     with pytest.MonkeyPatch.context() as local_mp:
-        local_mp.setattr(db_bootstrap, "writer_connection", _pausing_writer)
+        local_mp.setattr(db_bootstrap, "_database_path_for_connection", _pausing_path)
         local_mp.setattr(threading.Thread, "start", _spy_start)
 
         def _run_dispatch():

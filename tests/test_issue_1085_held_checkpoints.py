@@ -69,7 +69,7 @@ def checkpoints(tmp_path, monkeypatch):
 def test_fixed_sqlite_keeps_its_own_checkpoints(tmp_path, monkeypatch):
     monkeypatch.setattr(bootstrap, "sqlite_wal_reset_affected", lambda: False)
     with closing(writer(tmp_path / "lcm.db")) as conn:
-        assert type(conn) is sqlite3.Connection
+        assert type(conn) is bootstrap.StoreConnection
         assert conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0] == 500
         events = []
         conn.set_trace_callback(events.append)

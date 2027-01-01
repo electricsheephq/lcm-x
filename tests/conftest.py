@@ -458,6 +458,8 @@ def _drain_fts_workers():
         with lock:
             live = [thread for thread in registry.values() if thread.is_alive()]
         for thread in live:
+            if hasattr(thread, "lcm_stop"):  # a due index check may wait for a quiet time (#4119)
+                thread.lcm_stop.set()
             thread.join(30.0)
     for lock, registry in registries:
         with lock:

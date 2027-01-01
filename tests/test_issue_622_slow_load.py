@@ -55,7 +55,7 @@ def _isolated_env(tmp_path, monkeypatch):
     ):
         monkeypatch.delenv(name, raising=False)
     yield
-    db_bootstrap.join_background_integrity_scans(timeout=10)
+    db_bootstrap.join_background_integrity_scans(timeout=10, stop=True)
 
 
 # --- (b) fake host with Hermes 0.21.5 semantics -------------------------------
@@ -436,7 +436,6 @@ def test_t6_due_deep_check_behind_a_writer_does_not_stall_the_open(tmp_path, mon
     aged = _age_markers(db, hours=25)
 
     release, holder = _hold_write_lock(db)
-    statements = _record_busy_timeouts(monkeypatch)
     deep_checks_while_locked = []
     dispatches = []
     scans_run = []
@@ -490,14 +489,14 @@ def test_t6_due_deep_check_behind_a_writer_does_not_stall_the_open(tmp_path, mon
             if not result:
                 dispatch["outcome"] = "synchronous fallback"
             elif dispatch["started_threads"]:
-                dispatch["outcome"] = "claimed and thread started"
+                dispatch["outcome"] = "waits for a quiet time"
             else:
                 dispatch["outcome"] = "skipped"
             return result
         finally:
             dispatch_context.current = previous
 
-    def record_scan(db_path, spec, started_at):
+    def record_scan(db_path, spec, *args):
         thread = threading.current_thread()
         scans_run.append({
             "table": spec.table_name,
@@ -505,7 +504,7 @@ def test_t6_due_deep_check_behind_a_writer_does_not_stall_the_open(tmp_path, mon
             "starter": thread_starts.get(thread),
             "stack": traceback.format_stack(),
         })
-        return real_scan(db_path, spec, started_at)
+        return real_scan(db_path, spec, *args)
 
     def record_deep_check(conn, spec):
         if not release.is_set():
@@ -528,22 +527,22 @@ def test_t6_due_deep_check_behind_a_writer_does_not_stall_the_open(tmp_path, mon
         diagnostics.setattr(db_bootstrap, "check_external_content_fts_integrity", record_deep_check)
         try:
             markers_before_release = returns_while_blocked(open_and_snapshot, release)
-            assert "PRAGMA busy_timeout=50" in statements, "store open did not use its 50 ms claim budget"
         except AssertionError as exc:
             details = json.dumps({"dispatches": dispatches, "scans_run": scans_run, "openers": openers}, indent=2)
             raise AssertionError(f"{exc}\n{details}") from exc
         finally:
             release.set()
             holder.join(timeout=10)
-            db_bootstrap.join_background_integrity_scans(timeout=30)
+            db_bootstrap.join_background_integrity_scans(timeout=30, stop=True)
         details = json.dumps({"dispatches": dispatches, "scans_run": scans_run, "openers": openers}, indent=2)
         assert deep_checks_while_locked == [], details
         assert markers_before_release == {"messages_fts": aged, "nodes_fts": aged}, details
         assert scans_run == [], details
-        assert dispatches and all(call["outcome"] == "skipped" for call in dispatches), details
-        # Failed claims skip this open; only a later open may refresh the markers.
+        assert dispatches and all(call["outcome"] == "waits for a quiet time" for call in dispatches), details
+        # The open only notes that the checks are due (#4119); a check in a quiet time refreshes the markers.
         assert _markers(db) == {"messages_fts": aged, "nodes_fts": aged}, details
 
+    monkeypatch.setattr(db_bootstrap, "INTEGRITY_SCAN_QUIET_SECONDS", 0)
     for _ in range(3):
         _timed_open(db)
         db_bootstrap.join_background_integrity_scans(timeout=30)
@@ -554,7 +553,7 @@ def test_t6_due_deep_check_behind_a_writer_does_not_stall_the_open(tmp_path, mon
 
 
 @pytest.mark.latency
-def test_t6_due_deep_check_behind_a_writer_does_not_stall_the_open_latency(tmp_path):
+def test_t6_due_deep_check_behind_a_writer_does_not_stall_the_open_latency(tmp_path, monkeypatch):
     db = tmp_path / "lcm.db"
     _seed(db)
     aged = _age_markers(db, hours=25)
@@ -564,11 +563,12 @@ def test_t6_due_deep_check_behind_a_writer_does_not_stall_the_open_latency(tmp_p
         elapsed = _timed_open(db)
     finally:
         timer.join()
-    db_bootstrap.join_background_integrity_scans(timeout=30)
+    db_bootstrap.join_background_integrity_scans(timeout=30, stop=True)
     assert elapsed < 1.0, f"store open took {elapsed:.2f} s behind a held write lock"
-    # Skipped, not stamped: the markers stay due for a later open.
+    # Not run, not stamped: the markers stay due for a quiet time.
     assert _markers(db) == {"messages_fts": aged, "nodes_fts": aged}
 
+    monkeypatch.setattr(db_bootstrap, "INTEGRITY_SCAN_QUIET_SECONDS", 0)
     for _ in range(3):
         _timed_open(db)
         db_bootstrap.join_background_integrity_scans(timeout=30)
@@ -788,16 +788,3 @@ def _hold_write_lock_for_latency(db: Path, seconds: float) -> threading.Timer:
     timer = threading.Timer(seconds, _release)
     timer.start()
     return timer
-
-
-def _record_busy_timeouts(monkeypatch):
-    statements = []
-    connect = sqlite3.connect
-
-    def traced_connect(*args, **kwargs):
-        conn = connect(*args, **kwargs)
-        conn.set_trace_callback(statements.append)
-        return conn
-
-    monkeypatch.setattr(sqlite3, "connect", traced_connect)
-    return statements

@@ -144,6 +144,7 @@ def trace_connections(monkeypatch, path, *, fail_statement=None):
 
         database = str(args[0]).replace(quote(str(path), safe="/"), "<database>")
         database = database.replace(str(path), "<database>")
+        kwargs.pop("factory", None)  # StoreConnection (#4119); Connection takes its place
         events.append(["connect", [database, *args[1:]], kwargs])
         conn = original(*args, **kwargs, factory=Connection)
         connections.append(conn)
