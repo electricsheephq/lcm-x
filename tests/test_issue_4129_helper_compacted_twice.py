@@ -28,7 +28,7 @@ class Chat:
         else:
             self.ctx, self.aux, self.engine = shared.ctx, shared.aux, shared.engine
         self.child, self.monkeypatch, self.stamps, self.same_words = Agent(name, **DELEGATE), monkeypatch, stamps, same_words
-        self.numbers, self.real, self.view, self.summaries = itertools.count(1), [], [], 0
+        self.numbers, self.real, self.view, self.summaries, self.later = itertools.count(1), [], [], 0, {}
         self.say("user", "go through the list")
 
     def row(self, role, text, **more):
@@ -38,6 +38,9 @@ class Chat:
 
     def say(self, role, text, **more):
         row = self.row(role, text, **more)
+        for name in self.stamps if more.get("fresh") else ():  # a fresh steer: Hermes gives it both when it writes it down
+            self.later.setdefault(len(self.real), {})[name] = row.pop(name)
+        row.pop("fresh", None)
         self.real.append(row)
         self.view.append(row)
         return row
@@ -51,6 +54,11 @@ class Chat:
             if store:
                 self.hand_over(self.view)
 
+    def write_down(self):
+        for index, stamps in self.later.items():
+            self.real[index].update(stamps)
+        self.later = {}
+
     def hand_over(self, view):
         self.child.turn(self.ctx, view, self.engine)
 
@@ -58,7 +66,7 @@ class Chat:
         """What Hermes' compressor makes of a list: the first rows go into a summary, every tool result but the last one
         is shortened. The third row from the end is a shortened one, so the list's end is not in the old list."""
         self.summaries += 1
-        out = [{"role": "user", "content": f"[CONTEXT COMPACTION] summary {self.summaries}", "_compressed_summary": True}]
+        out = [self.row("user", f"[CONTEXT COMPACTION] summary {self.summaries}", _compressed_summary=True)]
         kept = messages[3 if self.summaries == 1 else 4:]
         kept = kept[next(i for i, row in enumerate(kept) if row["role"] == "assistant"):]
         for i, row in enumerate(kept):
@@ -190,12 +198,13 @@ def test_the_old_list_is_forgotten_once_the_child_goes_on(host, monkeypatch):  #
     old = copy.deepcopy(chat.view)
     monkeypatch.setattr(chat.engine, "_compress_bypassed", chat.shorter)
     chat.view = chat.child.compress(chat.engine, chat.view)
-    size, digest, last_id = chat.entry()
+    size, digest, last_id, missing, requests = before = chat.entry()
     assert size == len(old) and len(digest) == 32 and last_id == child_rows(chat.engine)[-1]["store_id"]
+    assert not missing and len(requests) == 1
     boundary = list(chat.entry("_DELEGATE_RESUME_BOUNDARIES"))
     for _ in range(2):  # Hermes may hand it over more than once: nothing moves
         chat.child.end(chat.engine, old)
-        assert chat.entry() == (size, digest, last_id) and chat.entry("_DELEGATE_RESUME_BOUNDARIES") == boundary
+        assert chat.entry() == before and chat.entry("_DELEGATE_RESUME_BOUNDARIES") == boundary
     chat.hand_over(chat.view)
     assert chat.entry() is None
     chat.assert_exact()
@@ -258,3 +267,133 @@ def test_after_a_restart_no_message_is_missing(host, monkeypatch):  # noqa: F811
     rows = [row["content"] for row in child_rows(resumed.engine)]
     assert all(rows.count(row["content"]) == 1 for row in resumed.real)
     assert rows[before:] == [row["content"] for row in resumed.real[-5:]]
+
+
+def test_a_row_with_new_words_under_the_same_id_is_stored(host, monkeypatch):  # noqa: F811
+    """The old list but for one row: the same id and time, other words. That is not the old list."""
+    chat = Chat(host, monkeypatch)
+    chat.steps(4)
+    chat.compact()
+    chat.steps(3)
+    old = copy.deepcopy(chat.view)
+    monkeypatch.setattr(chat.engine, "_compress_bypassed", chat.shorter)
+    chat.view = chat.child.compress(chat.engine, chat.view)
+    old[-3]["content"] = "the result came in later"
+    chat.child.end(chat.engine, old)
+    chat.hand_over(chat.view)
+    assert [row["content"] for row in child_rows(chat.engine)].count("the result came in later") == 1
+
+
+@pytest.mark.parametrize("commit", [True, False], ids=["taken", "not-taken"])
+@pytest.mark.parametrize("compactions", [1, 2])
+def test_a_fresh_steer_as_the_last_row(host, monkeypatch, compactions, commit):  # noqa: F811
+    """A message that has just reached the helper has neither id nor time when the compaction starts. It gets both right
+    after it, also when Hermes goes on with the old list."""
+    chat = Chat(host, monkeypatch)
+    chat.say("user", "go on")
+    chat.steps(4)
+    for _ in range(compactions - 1):
+        chat.compact()
+        chat.steps(3)
+    chat.say("user", "go on", fresh=True)
+    chat.hand_over(chat.view)
+    old = copy.deepcopy(chat.view)
+    monkeypatch.setattr(chat.engine, "_compress_bypassed", chat.shorter)
+    result = chat.child.compress(chat.engine, chat.view)
+    chat.child.end(chat.engine, old)
+    chat.write_down()
+    chat.view = [dict(row) for row in (result if commit else chat.view)]
+    chat.hand_over(chat.view)
+    chat.assert_exact()
+    chat.steps(3)
+    chat.assert_exact()
+    chat.compact()
+    chat.steps(1)
+    chat.assert_exact()
+
+
+@pytest.mark.parametrize("fresh", [True, False])
+@pytest.mark.parametrize("compactions", [1, 2, 3])
+def test_the_same_words_again_right_behind_the_compacted_list(host, monkeypatch, compactions, fresh):  # noqa: F811
+    """"go on", and again "go on" while Hermes compacts: it stands first behind the compacted list. Main lost it."""
+    chat = Chat(host, monkeypatch)
+    chat.say("user", "go on")
+    chat.steps(4)
+    for _ in range(compactions):
+        old = copy.deepcopy(chat.view)
+        monkeypatch.setattr(chat.engine, "_compress_bypassed", chat.shorter)
+        chat.view = chat.child.compress(chat.engine, chat.view)
+        chat.child.end(chat.engine, old)
+        chat.say("user", "go on", fresh=fresh)
+        chat.hand_over(chat.view)
+        chat.assert_exact()
+        chat.write_down()
+        chat.steps(3)
+        chat.assert_exact()
+
+
+def test_the_old_list_with_shortened_results_is_taken_up_once(host, monkeypatch):  # noqa: F811
+    """Hermes does not take the result and goes on with the old list, but shortens its tool results. Known limit: those are
+    stored as they stand there. The earlier summary is not, and the next lists bring only what is new."""
+    chat = Chat(host, monkeypatch)
+    chat.steps(4)
+    chat.compact()
+    for _ in range(2):
+        chat.say("user", "go on")
+        chat.steps(1)
+    chat.say("user", "go on", fresh=True)
+    chat.hand_over(chat.view)
+    old = copy.deepcopy(chat.view)
+    monkeypatch.setattr(chat.engine, "_compress_bypassed", chat.shorter)
+    chat.child.compress(chat.engine, chat.view)
+    chat.child.end(chat.engine, old)
+    chat.write_down()
+    chat.view = [{**row, "content": "[read] excerpt"} if row["role"] == "tool" else row for row in chat.view]
+    chat.hand_over(chat.view)
+    before = len(child_rows(chat.engine))
+    chat.steps(2)
+    rows = [row["content"] for row in child_rows(chat.engine)]
+    assert rows[before:] == [row["content"] for row in chat.real[-4:]]
+    assert all(rows.count(row["content"]) == (3 if row["content"] == "go on" else 1) for row in chat.real)
+    assert not any("summary" in text for text in rows)
+
+
+def test_two_fresh_steers_of_the_same_words_are_two_messages(host, monkeypatch):  # noqa: F811
+    """One is the last row of the compacted list, the next comes right behind it. Neither has an id or a time yet, so
+    nothing shows that they are one."""
+    chat = Chat(host, monkeypatch)
+    chat.steps(4)
+    chat.say("user", "go on", fresh=True)
+    chat.hand_over(chat.view)
+    old = copy.deepcopy(chat.view)
+    monkeypatch.setattr(chat.engine, "_compress_bypassed", chat.shorter)
+    chat.view = chat.child.compress(chat.engine, chat.view)
+    chat.child.end(chat.engine, old)
+    chat.say("user", "go on", fresh=True)
+    chat.hand_over(chat.view)
+    chat.assert_exact()
+
+
+@pytest.mark.parametrize("more", [0, 2], ids=["alone", "with-new-rows"])
+@pytest.mark.parametrize("compactions", [1, 2])
+def test_a_request_that_hermes_puts_again_behind_the_list_is_stored_once(host, monkeypatch, compactions, more):  # noqa: F811
+    """Hermes keeps the last request in the list: it puts it there again, under the same id. The same words under another
+    id are a new message."""
+    chat = Chat(host, monkeypatch)
+    for _ in range(compactions):
+        chat.steps(2)
+        asked = chat.say("user", "go on")
+        chat.steps(3)
+        old = copy.deepcopy(chat.view)
+        monkeypatch.setattr(chat.engine, "_compress_bypassed", lambda messages, *args: [
+            {"role": "user", "content": "[CONTEXT COMPACTION] summary"}, *(dict(row) for row in messages[-2:])])
+        chat.view = [*chat.child.compress(chat.engine, chat.view), dict(asked)]
+        chat.child.end(chat.engine, old)
+        if more:
+            chat.say("user", "go on")
+            chat.steps(1, store=False)
+        chat.hand_over(chat.view)
+        chat.assert_exact()
+        chat.say("user", "go on")
+        chat.hand_over(chat.view)
+        chat.assert_exact()

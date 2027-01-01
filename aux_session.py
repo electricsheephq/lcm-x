@@ -825,6 +825,7 @@ _DELEGATE_SOURCE = "subagent"  # the host's platform (and state.db ``sessions.so
 _HOST_SURFACES = {"gui": "desktop", "tool": "cli", "oneshot": "cli", "kanban": "cli"}  # stored label -> an agent's platform
 _CLEANUP_HELPER_PLATFORM = "gateway_hygiene"  # what the host's gateway stamps on the helper of /compress and of its clean-up
 _ANCHOR_ROWS = 3
+_HOST_STAMPS = ("message_uid", "timestamp")  # what Hermes gives each message; a fresh steer has neither yet
 _FRAME_DEPTH = 48
 _COUNTS_LOCK = threading.Lock()
 _COUNTS: Counter = Counter()
@@ -859,9 +860,11 @@ _DELEGATE_COMPRESSION_PARENTS: dict[tuple[str, str], str] = {}
 # #2071: digests of the rows the child's last bypassed compaction produced (absent from its input). They are the only
 # rows the stored-tail anchor may pass over without finding them stored.
 _DELEGATE_COMPACTION_OUTPUTS: dict[tuple[str, str], list[bytes]] = {}
-# #4129: the whole list the child's last bypassed compaction took in, all of it stored: (rows, one digest, the last
-# store id then). Hermes hands that list over once more when it commits, and goes on with it when the commit fails.
-_DELEGATE_COMPACTED_INPUTS: dict[tuple[str, str], tuple[int, bytes, int]] = {}
+# #4129: the list the child's last bypassed compaction took in, if the store before it ran without an error and ended on
+# the list's last row (nobody checks it row by row): (rows, one digest, the last store id then, the ids and times still
+# missing, one digest for each user row that has an id). Hermes hands that list over once more when it commits, and goes
+# on with it when the commit fails.
+_DELEGATE_COMPACTED_INPUTS: dict[tuple[str, str], tuple[int, bytes, int, frozenset, frozenset]] = {}
 
 
 def live_delegate_child_root(session_id: str) -> str:
@@ -1111,18 +1114,20 @@ class DelegateChildMixin:
         _DELEGATE_COMPACTION_OUTPUTS[self._delegate_child_key(session_id)] = [
             self._delegate_child_boundary_digest(identity) for identity in produced.elements()]
 
-    def _delegate_child_input_digest(self, session_id: str, view: List[Dict[str, Any]]) -> bytes:
-        """One digest of every row with the id and the time Hermes gave it, so that equal words said again differ."""
+    def _delegate_child_input_digest(self, session_id: str, view: List[Dict[str, Any]], bare=frozenset()) -> bytes:
+        """One digest of every row with the id and the time Hermes gave it, so that equal words said again differ.
+        ``bare`` names the ids and times that were still missing at the compaction: Hermes may add them later."""
         return self._delegate_child_boundary_digest([(
             self._session_end_prefix_compare_identity(msg, session_id=session_id, recover_markers=False),
-            str(msg.get("message_uid") or ""), str(msg.get("timestamp") or "")) for msg in view])
+            *("" if (index, name) in bare else str(msg.get(name) or "") for name in _HOST_STAMPS))
+            for index, msg in enumerate(view)])
 
     def _delegate_child_rows_after_input(self, session_id: str, view: List[Dict[str, Any]]) -> Optional[list]:
         """The rows still to store when ``view`` is the last compaction's input (#4129), with or without rows behind
         it; None for any other list, and then that input is forgotten: the child has gone on without it."""
         key = self._delegate_child_key(session_id)
-        size, digest, last_id = _DELEGATE_COMPACTED_INPUTS.get(key) or (0, b"", 0)
-        if not size or len(view) < size or self._delegate_child_input_digest(session_id, view[:size]) != digest:
+        size, digest, last_id, bare, _asked = _DELEGATE_COMPACTED_INPUTS.get(key) or (0, b"", 0, (), ())
+        if not size or len(view) < size or self._delegate_child_input_digest(session_id, view[:size], bare) != digest:
             _DELEGATE_COMPACTED_INPUTS.pop(key, None)
             return None
         later = view[size:]
@@ -1170,8 +1175,11 @@ class DelegateChildMixin:
                     if covered:
                         stored_tail = tail
                         # Without an id or a time near its end, a later list of the same words could pass for this one.
-                        if any(msg.get("message_uid") or msg.get("timestamp") for msg in view[-_ANCHOR_ROWS:]):
-                            taken = (len(view), self._delegate_child_input_digest(session_id, view), tail[-1]["store_id"])
+                        if any(msg.get(name) for msg in view[-_ANCHOR_ROWS:] for name in _HOST_STAMPS):
+                            taken = (len(view), self._delegate_child_input_digest(session_id, view), tail[-1]["store_id"],
+                                     frozenset((i, name) for i, msg in enumerate(view) for name in _HOST_STAMPS if not msg.get(name)),
+                                     frozenset(self._delegate_child_input_digest(session_id, [msg]) for msg in view
+                                               if msg.get("role") == "user" and msg.get("message_uid")))
                     else:
                         self._note_delegate_child_fallback(
                             session_id, "compression boundary not recorded: input not stored")
@@ -1453,6 +1461,7 @@ class DelegateChildMixin:
         except Exception as exc:  # the rows still go in; they stay reachable by session id
             self._note_delegate_child_fallback(session_id, f"parent link not recorded: {type(exc).__name__}: {exc}")
         key = self._delegate_child_key(session_id)
+        asked = (_DELEGATE_COMPACTED_INPUTS.get(key) or [()])[-1]
         later = self._delegate_child_rows_after_input(session_id, view)
         if later is not None:
             if not later:
@@ -1528,11 +1537,16 @@ class DelegateChildMixin:
                 suffix = view[start:]
         else:
             suffix = view[start:]
+        # Hermes can put a user row it has just compacted (a steer) once more behind the list: same id, time and words.
+        new = [msg for msg in suffix if not asked or self._delegate_child_input_digest(session_id, [msg]) not in asked]
+        again, suffix = len(new) < len(suffix), new
         if not suffix:
+            if again:
+                self._remember_delegate_child_boundary(session_id, view)
             return 0
         stored = self._append_off_current_session_end_suffix(
             session_id, suffix, source=_DELEGATE_SOURCE, conversation_id=session_id)
-        if (boundary and anchored) or rejected:  # a rejection stores rows out of view order: always mark the end
+        if (boundary and anchored) or rejected or again:  # a rejection stores rows out of view order: always mark the end
             self._remember_delegate_child_boundary(session_id, view)
         _count("rows_stored", len(stored))
         logger.debug("LCM stored %d delegated-child rows: session=%s parent=%s",
