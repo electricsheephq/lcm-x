@@ -83,7 +83,7 @@ def test_a_stored_result_without_a_name_that_proves_nothing(chat, doubt):
 
 
 def test_compactions_after_the_restart(chat, summaries):
-    """The one row stands for the message: the passes go through, and a summary holds the call and its result once."""
+    """The one row stands for the message: the passes go through, and the rows under a summary hold the call and its result once."""
     rows = [*question_taken_back(chat), *unknown_tool(chat, "one")]
     started(chat.path, [*rows, chat.row("taken-again", "user")])
     rows = reloaded(rows)
