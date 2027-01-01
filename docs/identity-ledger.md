@@ -24,6 +24,9 @@ summary block that comes back as a user message under the id LCM-X gave it is no
 if a finished compaction never reaches the host, old messages can stay out of the model's sight for longer than before,
 until the next summary is saved. They stay in the store.)
 
+A tool result for which Hermes gave only `name` is stored without a tool name (#2886). When it comes back under its message id with
+the name, the stored row takes that name for this comparison only, from the stored call with the same call id, if Hermes names the same tool.
+
 With `LCM_HOST_MESSAGE_UID=on` that look before the write is taken only for a row that Hermes joined from several messages, and for its results.
 
 With `LCM_HOST_MESSAGE_UID=on`, a tool result that comes back under the same message id with text equal to
