@@ -6184,7 +6184,6 @@ class LCMEngine(
                     "keep compression off on this fork"
                 )
             self._detached = self._session_stateless = True
-            self._pending_host_session_id = ""
             logger.info("LCM detached the engine of a Hermes fork: it stores nothing, Hermes' own compressor shortens it")
             return
         try:

@@ -38,6 +38,7 @@ def reader(tmp_path, monkeypatch):
     path = tmp_path / "recent.db"
     with ExitStack() as stack:
         engine = SimpleNamespace(
+            _detached=False,
             _store=stack.enter_context(closing(store.MessageStore(path))),
             _dag=stack.enter_context(closing(SummaryDAG(path))),
             _lifecycle=stack.enter_context(closing(LifecycleStateStore(path))),
