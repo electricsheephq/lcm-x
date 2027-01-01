@@ -214,7 +214,7 @@ def make_home(path, window=70_000):
     home = path / "home"
     (home / "plugins" / "hermes-lcm-x").symlink_to(REPO_ROOT)
     (home / "config.yaml").write_text(
-        "plugins:\n  enabled: [hermes-lcm-x]\ncontext:\n  engine: lcm-x\n"
+        "plugins:\n  enabled: [hermes-lcm-x]\n  load_timeout_seconds: 120\ncontext:\n  engine: lcm-x\n"
         f"model:\n  default: test/model\n  context_length: {window}\n"
         "memory:\n  memory_enabled: false\n  user_profile_enabled: false\nmodel_catalog:\n  enabled: false\n"
         # Hermes also ends a review after a number of tokens over all its calls; this one is to compact twice.
