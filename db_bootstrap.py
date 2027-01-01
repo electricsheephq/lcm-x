@@ -2809,8 +2809,8 @@ def _record_integrity_checked(
 def index_check_ages(conn: sqlite3.Connection) -> dict[str, tuple[float | None, str]]:
     """For the doctor: how many days ago the last recorded deep check of each index passed, and what keeps the next one.
 
-    ``"overdue"``: a check is waiting for a quiet time in this process, and the last pass is a week and one interval old
-    or not on record. ``"too large"``: then it has run, and the time that we allow ourselves was too short. Reads only."""
+    ``"too large"``: a check has run in this process, and the time that we allow ourselves was too short. ``"overdue"``: one
+    is waiting for a quiet time, and the last pass is a week and one interval old or not on record. Reads only."""
     hours, ages, path = _integrity_check_interval_hours(), {}, _database_path_for_connection(conn)
     marks = dict(conn.execute("SELECT key, value FROM metadata WHERE key LIKE 'fts_integrity_checked_at:%'").fetchall())
     for table in ("messages_fts", "nodes_fts"):
@@ -2820,8 +2820,13 @@ def index_check_ages(conn: sqlite3.Connection) -> dict[str, tuple[float | None, 
             days = None
         # A check becomes due when the store is opened: no waiting thread, nothing is late, also after weeks.
         waiting = _integrity_scan_threads.get((path, table))
-        late = waiting is not None and waiting.is_alive() and (days is None or days * 24 > 7 * 24 + hours)
-        ages[table] = days, ("too large" if waiting.lcm_too_long else "overdue") if late else ""
+        if waiting is None or not waiting.is_alive():
+            state = ""
+        elif waiting.lcm_too_long:
+            state = "too large"
+        else:
+            state = "overdue" if days is None or days * 24 > 7 * 24 + hours else ""
+        ages[table] = days, state
     return ages
 
 
@@ -3018,11 +3023,11 @@ def _clear_scan_started(
 
 def _run_background_integrity_scan(
     db_path: str, spec: ExternalContentFtsSpec, started_at: float,
-    stop: threading.Event | None = None, due_since: float | None = None,
+    stop: threading.Event | None = None, only_if_due: bool = False,
 ) -> str | None:
     """One deep check of ``spec`` on a private connection.
 
-    Returns None when it is over (also when one passed after ``due_since``), else why it is to
+    Returns None when it is over (``only_if_due``: also when one has passed meanwhile), else why it is to
     be tried again: ``"busy"`` (it gave way to a write, or somebody else had the lock or
     the claim) or ``"too long"``. Then nothing is recorded as passed or failed. The claim
     stays, because taking it back would be one more write beside the one it gave way to.
@@ -3057,7 +3062,7 @@ def _run_background_integrity_scan(
             # would otherwise find the long check in its place.
             _running_integrity_scans[db_path] = scan
             scan_conn.execute("BEGIN IMMEDIATE")
-            if due_since is not None and (_load_integrity_checked_at(scan_conn, spec) or 0.0) > due_since:
+            if only_if_due and not _should_run_integrity_check(scan_conn, spec, now=started_at):
                 return None
             claimed_at = _load_scan_started_at(scan_conn, spec)
             if (claimed_at not in (None, _own_scan_claims.get(key))
@@ -3197,7 +3202,6 @@ def _scan_in_a_quiet_time(
     db_path: str, spec: ExternalContentFtsSpec, stop: threading.Event, now: float | None
 ) -> None:
     """Daemon-thread body: wait until nobody has written for a while, then check; again if the check gave way."""
-    due_since = time.time() if now is None else now
     quiet, last, since = INTEGRITY_SCAN_QUIET_SECONDS, None, time.monotonic()
     try:
         while not stop.wait(quiet / 6):
@@ -3218,7 +3222,7 @@ def _scan_in_a_quiet_time(
 
                 _read_ahead(db_path, spec, disturbed)
                 again = "busy" if disturbed() else _run_background_integrity_scan(
-                    db_path, spec, time.time() if now is None else now, stop, due_since)
+                    db_path, spec, time.time() if now is None else now, stop, True)
                 if again is None:
                     return
             finally:

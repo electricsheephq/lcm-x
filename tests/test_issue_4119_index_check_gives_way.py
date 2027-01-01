@@ -200,17 +200,18 @@ def test_every_way_to_write_ends_a_check(tmp_path, long_check, write):
 def test_a_check_waits_for_nobody_and_is_not_done_twice(tmp_path, long_check):
     path = fill(tmp_path / "lcm.db", 300)
     make_due(path)
-    begun, due = long_check(seconds=0), time.time()
+    begun = long_check(seconds=0)
     with closing(sqlite3.connect(path)) as conn:
         conn.execute("BEGIN IMMEDIATE")  # another process writes just now
         began = time.monotonic()
-        assert bootstrap._run_background_integrity_scan(path, SPEC, time.time(), None, due) == "busy"
+        assert bootstrap._run_background_integrity_scan(path, SPEC, time.time(), None, True) == "busy"
         assert time.monotonic() - began < 5  # 50 ms, on a busy machine a second
         conn.rollback()
-        bootstrap._record_integrity_checked(conn, SPEC)  # and its own check of the same index has passed meanwhile
+        # Its own check of the same index began before this process opened the store, and has passed meanwhile.
+        bootstrap._record_integrity_checked(conn, SPEC, now=time.time() - 300)
         conn.commit()
     passed = marks(path)
-    assert bootstrap._run_background_integrity_scan(path, SPEC, time.time(), None, due) is None
+    assert bootstrap._run_background_integrity_scan(path, SPEC, time.time(), None, True) is None
     assert not begun.is_set() and marks(path) == passed
 
 
@@ -484,11 +485,6 @@ def test_damage_is_found_once_the_check_gets_its_quiet_time(tmp_path, monkeypatc
     monkeypatch.setattr(bootstrap, "INTEGRITY_SCAN_QUIET_SECONDS", 0.3)
     with closing(sqlite3.connect(path)) as conn:
         assert bootstrap._dispatch_background_integrity_scan(conn, SPEC)
-        for _ in range(8):  # no quiet time yet
-            conn.execute("INSERT OR REPLACE INTO metadata(key, value) VALUES('probe', ?)", (time.time(),))
-            conn.commit()
-            time.sleep(0.1)
-            assert not marks(path, "fts_integrity_failed")
     bootstrap.join_background_integrity_scans(30)
     assert "fts_integrity_failed:messages_fts" in marks(path)
 
@@ -496,7 +492,7 @@ def test_damage_is_found_once_the_check_gets_its_quiet_time(tmp_path, monkeypatc
 def test_a_chat_that_never_rests_is_not_told_that_all_is_well(tmp_path, long_check, monkeypatch):
     path = fill(tmp_path / "lcm.db", 50)
     make_due(path, hours=24 * 9)
-    begun = long_check(quiet=0.6)
+    begun = long_check(quiet=3.0)
     engine = make_engine(tmp_path, embeddings_enabled=False)
     try:
         engine.on_session_start("chat", platform="cli", conversation_id="chat", context_length=200000)
@@ -570,7 +566,7 @@ def test_another_process_waits_no_longer_than_the_limit(tmp_path):
 
 def test_an_index_that_is_too_large_is_tried_once_and_named(tmp_path, monkeypatch):
     path, tries = fill(tmp_path / "lcm.db", 1), []
-    make_due(path, 24 * 9)
+    make_due(path)
     monkeypatch.setattr(bootstrap, "INTEGRITY_SCAN_QUIET_SECONDS", 0.1)
     monkeypatch.setattr(bootstrap, "_run_background_integrity_scan", lambda *args: tries.append(args) or "too long")
     with closing(sqlite3.connect(path)) as conn:

@@ -551,6 +551,12 @@ class StorageArms:
             self.thread = threading.Thread(target=checkpoint, name="busy-bar-checkpointer", daemon=True)
             self.thread.start()
 
+    def end_integrity_scans(self):
+        for thread in list(self.bootstrap._integrity_scan_threads.values()):
+            if hasattr(thread, "lcm_stop"):  # #4119: a check that was too long waits for this
+                thread.lcm_stop.set()
+        self.bootstrap.join_background_integrity_scans(timeout=35)
+
     def finish(self, output):
         self.stop.set()
         self.gate.set()
@@ -564,7 +570,7 @@ class StorageArms:
             self.thread.join(35)
             if self.thread.is_alive():
                 raise RuntimeError("checkpointer failed to stop")
-        self.bootstrap.join_background_integrity_scans(timeout=35)
+        self.end_integrity_scans()
         self.bootstrap.join_background_stem_backfills(timeout=35)
         if self.background_errors:
             raise RuntimeError("; ".join(self.background_errors))
@@ -594,6 +600,6 @@ class StorageArms:
         if self.thread is not None:
             self.thread.join(35)
         if self.enabled:
-            self.bootstrap.join_background_integrity_scans(timeout=35)
+            self.end_integrity_scans()
             self.bootstrap.join_background_stem_backfills(timeout=35)
         return self.stack.__exit__(*exc)
