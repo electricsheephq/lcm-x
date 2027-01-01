@@ -49,7 +49,7 @@ Nearly all of it is on `main`.
 
 - A question whose turn was cut by `/new`, Stop or a crash is found again when the next chat begins ([#4082](https://github.com/electricsheephq/lcm-x/pull/4082)). This works in chat apps. Four rare cases stay open ([#4092](https://github.com/electricsheephq/lcm-x/issues/4092)). In the terminal and in Hermes Desktop we can't do it, because Hermes doesn't tell us there which conversation a session belongs to (checked in the code of 1.0.8, 1.1.0 and 1.1.2).
 - After a compaction that ran out of time, messages without a summary stay in view while they fit ([#4096](https://github.com/electricsheephq/lcm-x/pull/4096)).
-- A tool call after `/undo` is stored even if its number was used before ([#4090](https://github.com/electricsheephq/lcm-x/pull/4090)). Not yet in very long chats, above about 10,000 stored messages, and in rare forms, for example after a second `/undo`; the conditions are on [#3965](https://github.com/electricsheephq/lcm-x/issues/3965).
+- A tool call after `/undo` is stored even if its number was used before ([#4090](https://github.com/electricsheephq/lcm-x/pull/4090)). Not yet in very long chats, above about 10,000 stored messages or 15 MB, and in rare forms, for example after a second `/undo`; the conditions are on [#3965](https://github.com/electricsheephq/lcm-x/issues/3965).
 - In a very large store, the first messages after a start no longer wait for a check that LCM-X makes of its own search index ([#4120](https://github.com/electricsheephq/lcm-x/pull/4120)).
 
 **Days and dates**
