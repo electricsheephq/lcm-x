@@ -859,6 +859,9 @@ _DELEGATE_COMPRESSION_PARENTS: dict[tuple[str, str], str] = {}
 # #2071: digests of the rows the child's last bypassed compaction produced (absent from its input). They are the only
 # rows the stored-tail anchor may pass over without finding them stored.
 _DELEGATE_COMPACTION_OUTPUTS: dict[tuple[str, str], list[bytes]] = {}
+# #4129: the whole list the child's last bypassed compaction took in, all of it stored: (rows, one digest, the last
+# store id then). Hermes hands that list over once more when it commits, and goes on with it when the commit fails.
+_DELEGATE_COMPACTED_INPUTS: dict[tuple[str, str], tuple[int, bytes, int]] = {}
 
 
 def live_delegate_child_root(session_id: str) -> str:
@@ -1108,9 +1111,36 @@ class DelegateChildMixin:
         _DELEGATE_COMPACTION_OUTPUTS[self._delegate_child_key(session_id)] = [
             self._delegate_child_boundary_digest(identity) for identity in produced.elements()]
 
+    def _delegate_child_input_digest(self, session_id: str, view: List[Dict[str, Any]]) -> bytes:
+        """One digest of every row with the id and the time Hermes gave it, so that equal words said again differ."""
+        return self._delegate_child_boundary_digest([(
+            self._session_end_prefix_compare_identity(msg, session_id=session_id, recover_markers=False),
+            str(msg.get("message_uid") or ""), str(msg.get("timestamp") or "")) for msg in view])
+
+    def _delegate_child_rows_after_input(self, session_id: str, view: List[Dict[str, Any]]) -> Optional[list]:
+        """The rows still to store when ``view`` is the last compaction's input (#4129), with or without rows behind
+        it; None for any other list, and then that input is forgotten: the child has gone on without it."""
+        key = self._delegate_child_key(session_id)
+        size, digest, last_id = _DELEGATE_COMPACTED_INPUTS.get(key) or (0, b"", 0)
+        if not size or len(view) < size or self._delegate_child_input_digest(session_id, view[:size]) != digest:
+            _DELEGATE_COMPACTED_INPUTS.pop(key, None)
+            return None
+        later = view[size:]
+        # Another hook may have stored some of them while the compaction ran.
+        known = Counter(self._session_end_prefix_compare_identity(row, session_id=session_id, recover_markers=False)
+                        for row in (self._store.get_session_messages_after(session_id, last_id, limit=-1) if later else ()))
+        rest = []
+        for msg in later:
+            identity = self._session_end_counted_identity(msg, known, session_id=session_id)
+            if known[identity] > 0:
+                known[identity] -= 1
+            else:
+                rest.append(msg)
+        return rest
+
     def _compress_delegate_child_bypassed(self, messages, current_tokens, focus_topic, force):
         session_id = self._bypass_lcm_session_id()
-        stored_tail, covered = None, False
+        stored_tail, covered, taken = None, False, None
         with _DELEGATE_STORE_LOCK:
             # Closing may have begun while this pass waited for the child-store lock.
             if self._compaction_is_closing():
@@ -1139,6 +1169,9 @@ class DelegateChildMixin:
                         tail[-1], view[-1], session_id=session_id))
                     if covered:
                         stored_tail = tail
+                        # Without an id or a time near its end, a later list of the same words could pass for this one.
+                        if any(msg.get("message_uid") or msg.get("timestamp") for msg in view[-_ANCHOR_ROWS:]):
+                            taken = (len(view), self._delegate_child_input_digest(session_id, view), tail[-1]["store_id"])
                     else:
                         self._note_delegate_child_fallback(
                             session_id, "compression boundary not recorded: input not stored")
@@ -1151,6 +1184,8 @@ class DelegateChildMixin:
             with _DELEGATE_STORE_LOCK:
                 # An earlier compaction's outputs never exempt a row once this one has replaced the view.
                 _DELEGATE_COMPACTION_OUTPUTS.pop(self._delegate_child_key(session_id), None)
+                if taken:
+                    _DELEGATE_COMPACTED_INPUTS[self._delegate_child_key(session_id)] = taken
                 if self._delegate_child_link(session_id, platform=_DELEGATE_SOURCE, require_agent=True):
                     try:  # recorded apart from the boundary: it must survive a failed or dropped boundary
                         # Only over a covered input: a summary of a row that was never stored is that row's only
@@ -1195,6 +1230,7 @@ class DelegateChildMixin:
                         self._note_delegate_child_fallback(
                             old_session_id, f"parent link not recorded during compression handoff: {exc}")
                 _DELEGATE_COMPRESSION_PARENTS[new_key] = old_session_id
+                _DELEGATE_COMPACTED_INPUTS.pop(old_key, None)  # committed under the old id: it does not come again
                 if old_key in _DELEGATE_RESUME_BOUNDARIES:
                     _DELEGATE_RESUME_BOUNDARIES[new_key] = _DELEGATE_RESUME_BOUNDARIES[old_key]
                 if old_key in _DELEGATE_COMPACTION_OUTPUTS:
@@ -1417,6 +1453,17 @@ class DelegateChildMixin:
         except Exception as exc:  # the rows still go in; they stay reachable by session id
             self._note_delegate_child_fallback(session_id, f"parent link not recorded: {type(exc).__name__}: {exc}")
         key = self._delegate_child_key(session_id)
+        later = self._delegate_child_rows_after_input(session_id, view)
+        if later is not None:
+            if not later:
+                return 0
+            stored = self._append_off_current_session_end_suffix(
+                session_id, later, source=_DELEGATE_SOURCE, conversation_id=session_id)
+            if key in _DELEGATE_RESUME_BOUNDARIES:  # the compacted list goes on with these rows: not once more
+                _DELEGATE_RESUME_BOUNDARIES[key] = [*_DELEGATE_RESUME_BOUNDARIES[key], *(self._delegate_child_boundary_digest(
+                    self._session_end_prefix_compare_identity(msg, session_id=session_id, recover_markers=False)) for msg in later)]
+            _count("rows_stored", len(stored))
+            return len(stored)
         boundary = _DELEGATE_RESUME_BOUNDARIES.get(key)
         identities = [self._session_end_prefix_compare_identity(msg, session_id=session_id, recover_markers=False) for msg in view]
         start = self._delegate_child_unique_end(
