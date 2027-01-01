@@ -1,8 +1,6 @@
-- Fix: after `/undo`, a new tool call and result that reuse an earlier call id are now stored
-  when host message ids are enabled (`shadow` or `on`), the new rows carry unbound message ids,
-  an earlier row in the list already has a canonical binding, and every stored row for that call
-  id and role has only clean canonical `stored_new` bindings for different message ids (including
-  undone calls that had no stored result, and late results whose caller is cleanly bound
-  (`canonical`, `stored_new`, no disagreement or extra bindings) to a newer stored call). A chat
-  above the presence-window limits (10,000 stored rows, 15 MB stored bytes, or 10,000 tool-call
-  entries) keeps the previous behavior. (#3965)
+- Fix: after `/undo`, a new tool call and its result are stored even if the provider gives them a call id that was used
+  before (#3965). Until now they were missing from the store until the next restart. LCM-X tells the old and the new ones
+  apart by Hermes' message ids. Where one of them has no clear id of its own, nothing changes, as with
+  `LCM_HOST_MESSAGE_UID=off`. Some rare cases stay as they were, too: `/undo` back to the very first message, the same
+  call id a third time after a second `/undo`, a stopped turn with two reused ids, and very large chats (more than 10,000
+  stored rows, 10,000 tool calls or 15 MB of stored text).
