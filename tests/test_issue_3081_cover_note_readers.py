@@ -346,6 +346,7 @@ def test_stuck_window_batches_only_a_verified_note(engine, insert_node, monkeypa
     head = {"role": "user", "content": instance._render_summary_part(node) + "\n\n" + original}
     monkeypatch.setattr(instance, "_retained_escape_memo_strict", lambda: (True, {}))
     monkeypatch.setattr(instance, "_host_uid_lineage_key", lambda: ("fixture", None))
+    monkeypatch.setattr(instance, "_identity_anchor_chain", lambda _session=None, *, strict=False: [])
     conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
     trace = []
     conn.set_trace_callback(trace.append)
