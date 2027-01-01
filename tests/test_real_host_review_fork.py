@@ -5,7 +5,6 @@ models are played. LCM-X is loaded by the real plugin manager.
 """
 
 import json
-import os
 import subprocess
 import textwrap
 
