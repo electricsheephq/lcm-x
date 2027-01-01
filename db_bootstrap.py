@@ -2897,9 +2897,11 @@ _running_integrity_scans: dict[str, _RunningScan] = {}  # by database path; ever
 
 
 def _stop_the_check_for(conn: sqlite3.Connection, sql: str) -> None:
-    """Before a statement that may need the write lock: end our own check on this store, and wait until it let go."""
+    """Before a statement that may need the write lock: end our own check on this store, and wait until it let go.
+
+    The end of a transaction needs no new lock: one that has written holds it, and then no check runs."""
     word = sql.lstrip()[:6].upper()
-    if word == "SELECT" or word == "PRAGMA" and "checkpoint" not in sql:
+    if word in ("SELECT", "SAVEPO", "RELEAS", "ROLLBA", "COMMIT") or word == "PRAGMA" and "checkpoint" not in sql:
         return
     scan = _running_integrity_scans.get(_database_path_for_connection(conn))
     if scan is not None and scan.thread != threading.get_ident() and not scan.give_way.is_set():

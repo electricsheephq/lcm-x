@@ -349,13 +349,19 @@ def test_a_repair_stops_the_checks_of_its_own_store(tmp_path, monkeypatch):
 def test_reading_does_not_stop_a_check(tmp_path, long_check):
     path = fill(tmp_path / "lcm.db", 1500)
     make_due(path)
-    long_check(seconds=1.0)
+    begun = long_check()
     with closing(bootstrap.writer_connection(path)) as conn:
         assert bootstrap._dispatch_background_integrity_scan(conn, SPEC)
-        while conn.execute("SELECT count(*) FROM metadata WHERE key = 'fts_integrity_checked_at:messages_fts' "
-                           "AND value + 0 > ?", (time.time() - 3600,)).fetchone()[0] == 0:
-            assert (path, "messages_fts") in bootstrap._integrity_scan_threads
-            time.sleep(0.01)
+        assert begun.wait(10)
+        scan = bootstrap._running_integrity_scans[path]
+        conn.execute("SELECT count(*) FROM messages").fetchone()
+        assert bootstrap.check_external_content_fts_structure(conn, SPEC)["status"] == "pass"  # as /lcm doctor in a chat
+        conn.execute("PRAGMA quick_check(1)").fetchone()
+        assert not scan.give_way.is_set()
+        conn.execute("BEGIN IMMEDIATE")
+        assert scan.give_way.is_set()
+        conn.rollback()
+        bootstrap.join_background_integrity_scans(stop=True)
 
 
 CHILD = r'''
@@ -396,8 +402,12 @@ print("bye", flush=True)
 def child(path, case, seconds=25):
     root = str(Path(__file__).parents[1])
     env = {key: value for key, value in os.environ.items() if not key.startswith("LCM_")}
-    return subprocess.Popen([sys.executable, "-B", "-c", CHILD, root, path, case, str(seconds)], env=env, text=True,
-                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    process = subprocess.Popen([sys.executable, "-B", "-c", CHILD, root, path, case, str(seconds)], env=env, text=True,
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    limit = threading.Timer(120, process.kill)  # also while we wait for its first line
+    limit.daemon = True
+    limit.start()
+    return process
 
 
 @pytest.mark.parametrize("case, stored", (("leave", 4), ("new chat", 6), ("exit now", 0)))
@@ -434,6 +444,10 @@ def test_unload_and_repair_end_a_check_at_once(tmp_path, long_check, state):
         with closing(MessageStore(other if state.startswith("behind") else path)):
             assert state == "waiting" or begun.wait(10)
             store = MessageStore(path)
+            limit = time.monotonic() + 10  # opening it stops a running check, which then begins again
+            while state == "running" and path not in bootstrap._running_integrity_scans:
+                assert time.monotonic() < limit
+                time.sleep(0.01)
             time.sleep(0.2)
             began = time.monotonic()
             assert end() is not False

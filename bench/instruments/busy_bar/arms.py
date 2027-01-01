@@ -156,7 +156,7 @@ class HoldRecorder:
                         elif self.hold is None:
                             self.begin_hold(before)
                             self.end_hold("busy")
-                    elif integrity:  # #4119: it gave way to a write
+                    elif integrity and getattr(exc, "sqlite_errorcode", 0) == sqlite3.SQLITE_INTERRUPT:  # #4119: gave way to a write
                         self.scan_hold = (before, "integrity-scan", "call_entry")
                         self.end_hold("interrupted", scan=True)
                     elif write and self.in_transaction:
