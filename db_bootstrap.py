@@ -2806,18 +2806,22 @@ def _record_integrity_checked(
     )
 
 
-def index_check_ages(conn: sqlite3.Connection) -> dict[str, tuple[float | None, bool]]:
-    """For the doctor: how many days ago the last recorded deep check of each index passed, and whether the next is overdue.
+def index_check_ages(conn: sqlite3.Connection) -> dict[str, tuple[float | None, str]]:
+    """For the doctor: how many days ago the last recorded deep check of each index passed, and what keeps the next one.
 
-    Overdue: a day and one interval late, or no pass on record. Reads only. A negative interval asks for no checks."""
-    hours, ages = _integrity_check_interval_hours(), {}
+    ``"overdue"``: a check has waited for a quiet time in this process, and the last pass is a week and one interval old
+    or not on record. ``"too large"``: then the longest check that we allow ourselves was too short as well. Reads only."""
+    hours, ages, path = _integrity_check_interval_hours(), {}, _database_path_for_connection(conn)
     marks = dict(conn.execute("SELECT key, value FROM metadata WHERE key LIKE 'fts_integrity_checked_at:%'").fetchall())
     for table in ("messages_fts", "nodes_fts"):
         try:
             days = max(0.0, time.time() - float(marks[f"fts_integrity_checked_at:{table}"])) / 86400
         except (KeyError, TypeError, ValueError):
             days = None
-        ages[table] = days, hours >= 0 and (days is None or days * 24 > 24 + hours)
+        # A check becomes due when the store is opened: no waiting thread, nothing is late, also after weeks.
+        waiting = _integrity_scan_threads.get((path, table))
+        late = waiting is not None and waiting.is_alive() and (days is None or days * 24 > 7 * 24 + hours)
+        ages[table] = days, ("too large" if waiting.lcm_too_long else "overdue") if late else ""
     return ages
 
 
@@ -2844,10 +2848,11 @@ def _should_run_integrity_check(
 # whole transaction of its connection). SQLite holds the store's WRITE lock for the
 # whole statement, so the opening of a store only notes that a check is due. The
 # thread starts it once nobody has written to the store for a while. It gives way as
-# soon as a connection of this process wants to write, and it never holds the lock
-# longer than INTEGRITY_SCAN_MAX_SECONDS, because nothing tells us that another
-# process waits. A check that gave way is neither a pass nor a failure: it is tried
-# again in the next quiet time, and ``/lcm doctor`` shows when the last one ran.
+# soon as a connection of this process wants to write. Nothing tells us that another
+# process waits, so it also stops after INTEGRITY_SCAN_MAX_SECONDS. A store that needs
+# longer gets twice the time after twice the quiet, up to INTEGRITY_SCAN_LONGEST_SECONDS.
+# A check that gave way is neither a pass nor a failure: it is tried again in the next
+# quiet time, and ``/lcm doctor`` shows when the last one ran.
 # The scan does NOT rebuild: on corruption it records a ``fts_integrity_failed:<table>``
 # marker that ``/lcm doctor`` surfaces, pointing operators at the explicit repair path.
 
@@ -2864,9 +2869,12 @@ INTEGRITY_SCAN_CLAIM_BUSY_TIMEOUT_MS = 50
 
 # How long nobody may have written to the store before a due scan starts.
 INTEGRITY_SCAN_QUIET_SECONDS = 180.0
-# The longest that one scan holds the write lock. Below the five seconds that another
+# The longest that a first scan holds the write lock. Below the five seconds that another
 # process has for its last messages when it ends (_SESSION_END_SHUTDOWN_TIMEOUT_MS).
 INTEGRITY_SCAN_MAX_SECONDS = 4.0
+# The longest after a long quiet time. Below SQLITE_BUSY_TIMEOUT_MS: another process that
+# writes just then waits, but its write does not fail.
+INTEGRITY_SCAN_LONGEST_SECONDS = 25.0
 
 # Guards the in-process registry and the one-scan-at-a-time decision below.
 _integrity_scan_lock = threading.Lock()
@@ -3010,7 +3018,7 @@ def _clear_scan_started(
 
 def _run_background_integrity_scan(
     db_path: str, spec: ExternalContentFtsSpec, started_at: float,
-    stop: threading.Event | None = None, due_since: float | None = None,
+    stop: threading.Event | None = None, due_since: float | None = None, limit: float | None = None,
 ) -> str | None:
     """One deep check of ``spec`` on a private connection.
 
@@ -3068,7 +3076,7 @@ def _run_background_integrity_scan(
             # A write that looked for us just before we were there has the lock by then.
             if scan.give_way.wait(INTEGRITY_SCAN_CLAIM_BUSY_TIMEOUT_MS / 1000.0):
                 return "busy"
-            deadline = time.monotonic() + INTEGRITY_SCAN_MAX_SECONDS
+            deadline = time.monotonic() + (INTEGRITY_SCAN_MAX_SECONDS if limit is None else limit)
 
             def must_give_way() -> bool:
                 if scan.give_way.is_set() or stop is not None and stop.is_set():
@@ -3173,7 +3181,7 @@ def _scan_in_a_quiet_time(
 ) -> None:
     """Daemon-thread body: wait until nobody has written for a while, then check; again if the check gave way."""
     due_since = time.time() if now is None else now
-    quiet, last, since = INTEGRITY_SCAN_QUIET_SECONDS, None, time.monotonic()
+    quiet, limit, last, since = INTEGRITY_SCAN_QUIET_SECONDS, INTEGRITY_SCAN_MAX_SECONDS, None, time.monotonic()
     try:
         while not stop.wait(quiet / 6):
             with _integrity_scan_turn:
@@ -3186,14 +3194,15 @@ def _scan_in_a_quiet_time(
                 if time.monotonic() - since < quiet:
                     continue
                 again = _run_background_integrity_scan(
-                    db_path, spec, time.time() if now is None else now, stop, due_since)
+                    db_path, spec, time.time() if now is None else now, stop, due_since, limit)
                 last = _last_write(db_path)
                 if again is None:
                     _own_scan_writes[db_path] = last  # our own marks: the next index need not wait again
                     return
             since = time.monotonic()
-            if again == "too long":  # hardly shorter next time, and each try can make another process wait
-                quiet *= 2
+            if again == "too long":  # the longer nobody wrote, the less likely is a write of another process now
+                threading.current_thread().lcm_too_long = limit >= INTEGRITY_SCAN_LONGEST_SECONDS
+                quiet, limit = quiet * 2, max(limit, min(limit * 2, INTEGRITY_SCAN_LONGEST_SECONDS))
     finally:
         with _integrity_scan_lock:
             key = (db_path, spec.table_name)
@@ -3231,7 +3240,7 @@ def _dispatch_background_integrity_scan(
             name=f"lcm-fts-integrity-{spec.table_name}",
             daemon=True,
         )
-        thread.lcm_stop = stop
+        thread.lcm_stop, thread.lcm_too_long = stop, False
         _integrity_scan_threads[key] = thread
         thread.start()
         return True

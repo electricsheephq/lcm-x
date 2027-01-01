@@ -513,8 +513,9 @@ def test_doctor_read_order(
     file = "command_doctor.json" if surface == "text" else "lcm_doctor.json"
     expected = json.loads((FIXTURES / file).read_text())["traces"][case]
     if surface == "text":  # #4057: the active hold may have been saved by an earlier engine.
-        expected.insert(expected.index("sql: PRAGMA mmap_size"),  # #4119
-                        "sql: SELECT key, value FROM metadata WHERE key LIKE 'fts_integrity_checked_at:%'")
+        at = expected.index("sql: PRAGMA mmap_size")  # #4119
+        expected[at:at] = ["sql: PRAGMA database_list",
+                           "sql: SELECT key, value FROM metadata WHERE key LIKE 'fts_integrity_checked_at:%'"]
         expected.extend(["call: read_metadata_json",
                          "sql: SELECT value FROM metadata WHERE key = 'compaction_no_progress:v1:session'"])
     with doctor_engine(tmp_path, case, monkeypatch, trace=True) as engine:

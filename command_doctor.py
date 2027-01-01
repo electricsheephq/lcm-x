@@ -12,8 +12,8 @@ from typing import Any
 from .config import companion_command
 from .command_status import cover_note_observation
 from .db_bootstrap import (
-    INTEGRITY_SCAN_MAX_SECONDS, INTEGRITY_SCAN_QUIET_SECONDS, SQLITE_WAL_RESET_ACTION, check_external_content_fts_structure,
-    index_check_ages, sqlite_wal_reset_warning,
+    INTEGRITY_SCAN_QUIET_SECONDS, SQLITE_WAL_RESET_ACTION, check_external_content_fts_structure, index_check_ages,
+    sqlite_wal_reset_warning,
 )
 from .diagnostics import (
     OVERFLOW_RECOVERY_ACTION,
@@ -273,11 +273,11 @@ def collect_doctor(engine: Any) -> DoctorFacts:
     try:
         ages = index_check_ages(store_conn)
         index_checks = "; ".join(
-            f"{table} {'never' if days is None else f'{days:.1f} days ago'}{' (overdue)' if late else ''}"
+            f"{table} {'never' if days is None else f'{days:.1f} days ago'}{late and f' ({late})'}"
             for table, (days, late) in ages.items())
         # The full doctor has just run the same check itself.
         checked_now = {"messages_fts": whole and store_fts == "ok", "nodes_fts": whole and node_fts == "ok"}
-        index_checks_late = [table for table, (_, late) in ages.items() if late and not checked_now[table]]
+        index_checks_late = [table for table, (_, late) in ages.items() if late == "overdue" and not checked_now[table]]
     except Exception as exc:  # pragma: no cover - defensive
         index_checks, index_checks_late = f"error: {exc}", []
     sqlite_mmap_bytes = _safe_count(store_conn, "PRAGMA mmap_size", "sqlite_mmap_size")
@@ -853,10 +853,9 @@ def render_doctor(facts: DoctorFacts) -> str:
         recommended_actions.append(facts.embedding_action)
     if facts.index_checks_late:
         recommended_actions.append(
-            f"the full check of the word index is overdue ({', '.join(facts.index_checks_late)}): it runs when nobody has "
+            f"the full check of the word index is overdue ({', '.join(facts.index_checks_late)}): it starts when nobody has "
             f"written for {INTEGRITY_SCAN_QUIET_SECONDS / 60:.0f} minutes and gives way to every message, so leave Hermes open "
-            f"and idle for a while. It also stops after {INTEGRITY_SCAN_MAX_SECONDS:.0f} seconds, which is too short for a very "
-            "large store: `/lcm doctor` in Hermes' terminal or desktop app always runs it to the end")
+            "and idle for a while")
     if facts.wal_reset_affected:
         recommended_actions.append(SQLITE_WAL_RESET_ACTION)
     native_state, native_words = facts.native_compaction

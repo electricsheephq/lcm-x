@@ -304,7 +304,7 @@ def test_damage_is_found_once_the_check_gets_its_quiet_time(tmp_path, monkeypatc
 
 def test_a_chat_that_never_rests_is_not_told_that_all_is_well(tmp_path, long_check, monkeypatch):
     path = fill(tmp_path / "lcm.db", 50)
-    make_due(path, hours=24 * 5)
+    make_due(path, hours=24 * 9)
     begun = long_check(quiet=0.6)
     engine = make_engine(tmp_path, embeddings_enabled=False)
     try:
@@ -313,32 +313,43 @@ def test_a_chat_that_never_rests_is_not_told_that_all_is_well(tmp_path, long_che
             engine.ingest([{"role": "user", "content": f"probe {i}", "timestamp": 1.79e9 + i} for i in range(turn + 1)])
             time.sleep(0.1)
         assert not begun.is_set()
-        bootstrap.join_background_integrity_scans(stop=True)  # the doctor itself takes a while
+        monkeypatch.setattr(bootstrap, "_last_write", lambda path: object())  # nor while the doctor runs
         in_a_chat = command_public.answer("doctor", "telegram", lambda: command._doctor_text(engine))
         full = command._doctor_text(engine)
         assert "status: action-recommended" in in_a_chat.splitlines()
-        assert "index_checks: messages_fts 5.0 days ago (overdue); nodes_fts 5.0 days ago (overdue)" in in_a_chat.splitlines()
-        assert "index_checks: messages_fts 5.0 days ago (overdue); nodes_fts 5.0 days ago (overdue)" in full.splitlines()
+        assert "index_checks: messages_fts 9.0 days ago (overdue); nodes_fts 9.0 days ago (overdue)" in in_a_chat.splitlines()
+        assert "index_checks: messages_fts 9.0 days ago (overdue); nodes_fts 9.0 days ago (overdue)" in full.splitlines()
         assert "the full check of the word index is overdue" not in full  # this answer has just run it
+        bootstrap.join_background_integrity_scans(stop=True)
+        monkeypatch.undo()
         long_check(seconds=0, quiet=0)
     finally:
         engine.shutdown()
     with closing(MessageStore(path)) as store:
         bootstrap.join_background_integrity_scans(30)
-        ages = bootstrap.index_check_ages(store.connection)
-    assert ages["messages_fts"][0] < 0.1 and not ages["messages_fts"][1]
+        assert marks(path, "fts_integrity_checked")
+        days, late = bootstrap.index_check_ages(store.connection)["messages_fts"]
+    assert days < 0.1 and not late
 
 
-@pytest.mark.parametrize("hours, interval, late", ((25, None, False), (49, None, True), (49, "48", False), (999, "-1", False), (25, "0", True)))
-def test_when_the_doctor_calls_a_check_overdue(tmp_path, monkeypatch, hours, interval, late):
+@pytest.mark.parametrize("days, interval, late", ((6.9, None, ""), (8.1, None, "overdue"), (8.1, "48", ""), (9.1, "48", "overdue"),
+                                                  (7.1, "0", "overdue"), (None, None, "overdue"), (99, "-1", "")))
+def test_when_the_doctor_calls_a_check_overdue(tmp_path, monkeypatch, days, interval, late):
     path = fill(tmp_path / "lcm.db", 1)
-    make_due(path, hours)
+    make_due(path, 24 * (days or 0))
     if interval is not None:
         monkeypatch.setenv(bootstrap.INTEGRITY_CHECK_INTERVAL_ENV, interval)
     with closing(sqlite3.connect(path)) as conn:
-        assert bootstrap.index_check_ages(conn)["messages_fts"][1] is late
-        conn.execute("DELETE FROM metadata WHERE key LIKE 'fts_integrity_checked_at:%'")
-        assert bootstrap.index_check_ages(conn)["messages_fts"] == (None, interval != "-1")
+        if days is None:
+            conn.execute("DELETE FROM metadata WHERE key LIKE 'fts_integrity_checked_at:%'")
+            conn.commit()
+        # A check becomes due when the store is opened. Hermes that runs for weeks after a pass has nothing to wait for.
+        assert bootstrap.index_check_ages(conn)["messages_fts"][1] == ""
+        bootstrap._fts_needs_rebuild(conn, SPEC, throttle=True)
+        found, state = bootstrap.index_check_ages(conn)["messages_fts"]
+        assert state == late and (found is None if days is None else abs(found - days) < 0.01)
+        bootstrap.join_background_integrity_scans(stop=True)
+        assert bootstrap.index_check_ages(conn)["messages_fts"][1] == ""
 
 
 def test_another_process_waits_no_longer_than_the_limit(tmp_path):
@@ -359,30 +370,37 @@ def test_another_process_waits_no_longer_than_the_limit(tmp_path):
     assert contents(path) == ["probe"] and not marks(path, "fts_integrity_failed")
 
 
-def test_a_check_that_is_too_long_is_tried_less_and_less_often(tmp_path, monkeypatch):
-    path, tries = fill(tmp_path / "lcm.db", 1), []
+def test_a_check_that_is_too_long_gets_more_time_after_a_longer_quiet(tmp_path, monkeypatch):
+    path, tries, limits, ages = fill(tmp_path / "lcm.db", 1), [], [], []
+    make_due(path, 24 * 9)
 
     def too_long(*args):
         tries.append(time.monotonic())
-        return "too long" if len(tries) < 4 else None
+        limits.append(args[-1])
+        with closing(sqlite3.connect(path)) as conn:
+            ages.append(bootstrap.index_check_ages(conn)["messages_fts"][1])
+        return "too long" if len(tries) < 5 else None
 
-    monkeypatch.setattr(bootstrap, "INTEGRITY_SCAN_QUIET_SECONDS", 0.2)
+    assert bootstrap.INTEGRITY_SCAN_LONGEST_SECONDS * 1000 < bootstrap.SQLITE_BUSY_TIMEOUT_MS
+    monkeypatch.setattr(bootstrap, "INTEGRITY_SCAN_QUIET_SECONDS", 0.1)
     monkeypatch.setattr(bootstrap, "_run_background_integrity_scan", too_long)
     with closing(sqlite3.connect(path)) as conn:
         bootstrap._dispatch_background_integrity_scan(conn, SPEC)
     bootstrap.join_background_integrity_scans(30)
     pauses = [later - earlier for earlier, later in zip(tries, tries[1:])]
-    assert len(pauses) == 3 and pauses[0] >= 0.4 and pauses[1] >= 0.8 and pauses[2] >= 1.6
+    assert limits == [4, 8, 16, 25, 25]
+    assert all(pause >= 0.2 * 2 ** i for i, pause in enumerate(pauses)) and len(pauses) == 4
+    assert ages == ["overdue"] * 4 + ["too large"]
 
 
 def test_both_indexes_are_checked_in_one_quiet_time(tmp_path, monkeypatch):
     path = fill(tmp_path / "lcm.db", 200)
     make_due(path)
-    monkeypatch.setattr(bootstrap, "INTEGRITY_SCAN_QUIET_SECONDS", 1.2)
+    monkeypatch.setattr(bootstrap, "INTEGRITY_SCAN_QUIET_SECONDS", 2.4)
     began = time.monotonic()
     with closing(sqlite3.connect(path)) as conn:
         for spec in (SPEC, build_nodes_fts_spec()):
             bootstrap._dispatch_background_integrity_scan(conn, spec)
     bootstrap.join_background_integrity_scans(30)
-    assert 1.2 <= time.monotonic() - began < 2.4
+    assert 2.4 <= time.monotonic() - began < 4.8
     assert all(time.time() - float(value) < 60 for value in marks(path, "fts_integrity_checked").values())

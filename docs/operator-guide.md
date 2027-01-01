@@ -2316,9 +2316,11 @@ chats would wait for them: SQLite's check of the file, and the full check of the
 terminal or desktop app runs both. LCM-X also runs the full check of the word index by itself. It becomes due when
 Hermes opens the store and the last one is at least a day old (`LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS` changes that
 time; a negative value means never), and it starts when nobody has written to the store for three minutes. As soon as
-somebody writes, it stops and tries again later. It also stops after four seconds, so that another Hermes process never
-waits longer. That is too short for a very large store: the line `index_checks` in `/lcm doctor` says when each index
-was last checked and whether the check is overdue.
+somebody writes, it stops and tries again later. Another Hermes process that writes just then waits for it, so the check
+also stops after four seconds. A large store gets more time after a longer quiet, up to 25 seconds after about 45 minutes.
+The line `index_checks` in `/lcm doctor` says when each index was last checked. `overdue` there means that the check found
+no quiet time for a week, and `too large` that 25 seconds are not enough: then only the full doctor checks this index, and
+nobody can write while it does.
 
 All other `/lcm` commands list, copy, change or delete stored data and are locked. Hermes lets everybody who may
 talk to the agent type them, also in a group, unless you list admins there (`group_allow_admin_from`). This
