@@ -6178,8 +6178,6 @@ class LCMEngine(
                 self._pending_host_session_id = ""
                 logger.info("LCM detached the engine of a Hermes fork: it stores nothing, Hermes' own compressor shortens it")
             return
-        if self._detached:
-            return
         try:
             with self._exclusive_lifecycle("rebind"):
                 with _engine_storage_lease(self):
