@@ -26,6 +26,7 @@ def test_stale_fts_scan_cannot_create_metadata_before_fixture_restore(tmp_path, 
             run_scan(*args)
             scan_finished.set()
 
+    monkeypatch.setattr(db_bootstrap, "INTEGRITY_SCAN_QUIET_SECONDS", 0)
     monkeypatch.setattr(db_bootstrap, "_run_background_integrity_scan", held_scan)
     try:
         with closing(sqlite3.connect(path)) as original:

@@ -323,6 +323,12 @@ def _table_names(db_path):
         conn.close()
 
 
+@pytest.fixture(autouse=True)
+def no_wait_for_a_quiet_time(monkeypatch):
+    """These tests are about what the check finds; tests/test_issue_4119_index_check_gives_way.py is about when it runs."""
+    monkeypatch.setattr(db_bootstrap, "INTEGRITY_SCAN_QUIET_SECONDS", 0)
+
+
 @pytest.fixture
 def integrity_calls(monkeypatch):
     """Spy that counts real integrity-check invocations by table name."""
@@ -1254,40 +1260,28 @@ def test_background_scan_flags_corruption_without_rebuilding(tmp_path, monkeypat
     conn.close()
 
 
-def test_dispatch_stamps_scan_started_before_thread_runs(tmp_path, monkeypatch):
-    """The dispatcher durably stamps scan_started_at before the thread runs (F6).
-
-    A second process racing dispatch in the window before the thread commits its
-    own stamp must see the claim and not launch a duplicate deep scan.
-    """
-    monkeypatch.setenv(INTERVAL_ENV, "24")
-    monkeypatch.delenv("LCM_FTS_INTEGRITY_BACKGROUND", raising=False)
+def test_a_scan_claims_itself_in_the_store_before_it_checks(tmp_path, monkeypatch):
+    """Another process sees the claim while the check runs, and its fresh claim keeps us from a second check (F6)."""
     conn = _make_conn(tmp_path)
     spec = _spec()
     ensure_external_content_fts(conn, spec)
     _age_marker(conn)
+    path, seen = _db_file(tmp_path), []
+    real = db_bootstrap.check_external_content_fts_integrity
 
-    # Block the scan thread body so it can NOT be the one that stamps.
-    release = threading.Event()
-    monkeypatch.setattr(
-        db_bootstrap, "_run_background_integrity_scan",
-        lambda *a, **k: release.wait(30),
-    )
+    def watched(conn_, spec_):
+        seen.append(db_bootstrap._load_scan_started_at(conn, spec))
+        return real(conn_, spec_)
 
-    dispatched = db_bootstrap._dispatch_background_integrity_scan(conn, spec)
-    assert dispatched is True
-    try:
-        # A separate connection sees the stamp already committed by the dispatcher.
-        verify = sqlite3.connect(_db_file(tmp_path))
-        try:
-            started = db_bootstrap._load_scan_started_at(verify, spec)
-        finally:
-            verify.close()
-        # The dispatcher wrote it — the thread body is blocked and cannot have.
-        assert started is not None
-    finally:
-        release.set()
-        db_bootstrap.join_background_integrity_scans(timeout=30)
+    monkeypatch.setattr(db_bootstrap, "check_external_content_fts_integrity", watched)
+    now = time.time()
+    db_bootstrap._record_scan_started(conn, spec, now=now - 60)  # by another process, a minute ago
+    conn.commit()
+    assert db_bootstrap._run_background_integrity_scan(path, spec, now) == "busy"
+    assert seen == [] and db_bootstrap._load_scan_started_at(conn, spec) == now - 60
+    later = now + db_bootstrap.INTEGRITY_SCAN_STALE_SECONDS
+    assert db_bootstrap._run_background_integrity_scan(path, spec, later) is None
+    assert seen == [later] and float(_marker(conn)) == later
     conn.close()
 
 
@@ -1339,24 +1333,6 @@ def test_only_one_background_scan_per_table_at_a_time(tmp_path, monkeypatch):
 
     release.set()
     db_bootstrap.join_background_integrity_scans(timeout=5)
-    conn.close()
-
-
-def test_stale_scan_stamp_does_not_wedge_future_dispatch(tmp_path, monkeypatch):
-    """A crashed scan (stale started-stamp, no live thread) must not block re-dispatch."""
-    monkeypatch.setenv(INTERVAL_ENV, "24")
-    monkeypatch.delenv("LCM_FTS_INTEGRITY_BACKGROUND", raising=False)
-    conn = _make_conn(tmp_path)
-    spec = _spec()
-    ensure_external_content_fts(conn, spec)
-    # Simulate a crashed scan: an old started-stamp with no in-process thread.
-    stale = time.time() - db_bootstrap.INTEGRITY_SCAN_STALE_SECONDS - 60
-    db_bootstrap._record_scan_started(conn, spec, now=stale)
-    conn.commit()
-
-    assert db_bootstrap._dispatch_background_integrity_scan(conn, spec) is True
-    assert (_db_file(tmp_path), "messages_fts") in db_bootstrap._integrity_scan_threads
-    db_bootstrap.join_background_integrity_scans(timeout=30)
     conn.close()
 
 

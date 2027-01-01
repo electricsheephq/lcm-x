@@ -29,6 +29,8 @@ ALLOWLIST = (
     ('command.py', '_register_summary_has_text', 'create_function', 'VectorStore.connection or _embedding_read_connection; each opens a connection independently of MessageStore'),
     ('command_status.py', 'local_index_note', 'set_progress_handler', 'read-only conn from command._embedding_read_connection, given by both callers; separate from MessageStore._conn; a deadline for the two counts'),
     ('command_status.py', 'local_index_note', 'set_progress_handler', 'clears that deadline on the same read-only connection'),
+    ('db_bootstrap.py', '_read_ahead', 'set_progress_handler', 'own connection, opened and closed here; separate from MessageStore._conn; ends the reading on unload'),
+    ('db_bootstrap.py', '_run_background_integrity_scan', 'set_progress_handler', 'own connection, opened and closed here; separate from MessageStore._conn; the check gives way to a write (#4119)'),
     ('docs/process/evidence/1880-persisted-hold/cost/cost_probe.py', 'main', 'set_trace_callback', 'instrument, not product: archived cost probe under docs/process/evidence; sets a trace callback on the MessageStore connection by design, to measure its statements'),
     ('docs/process/evidence/1880-persisted-hold/cost/cost_probe.py', 'main', 'set_trace_callback', 'instrument, not product: archived cost probe on held._dag._conn, the separate DAG connection'),
     ('docs/process/evidence/1880-persisted-hold/cost/cost_probe.py', 'main', 'set_trace_callback', 'instrument, not product: archived cost probe on held._lifecycle._conn, the separate lifecycle connection'),

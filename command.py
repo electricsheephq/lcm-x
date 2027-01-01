@@ -993,12 +993,12 @@ def _doctor_repair_apply_text(engine) -> str:
             "note: repair apply aborted before any FTS tables were repaired",
         ])
 
-    # Join any in-flight background integrity scan first: otherwise a scan still
+    # Stop this store's background integrity scans first: otherwise a scan still
     # mid-flight can error out (or re-check) after the repair commits and re-write
     # a fresh fts_integrity_failed marker, reproducing F1's stuck false-positive
     # via a race (F3).
     # A running stem worker has already read its reset flag. Join before taking the lock its next job may need.
-    join_background_integrity_scans()
+    join_background_integrity_scans(stop=True, only=engine._store.connection)
 
     store = engine._store
     conn = store.connection
@@ -1095,7 +1095,7 @@ def _doctor_repair_level3_text(engine) -> str:
 
 def _doctor_repair_level3_apply_text(engine) -> str:
     """Report in-place repair outcomes, totals, and a second scan."""
-    join_background_integrity_scans()
+    join_background_integrity_scans(stop=True, only=engine._store.connection)
     result = repair_level3_fragments(engine)
     lines = ["LCM doctor repair level3 apply", f"status: {result['status']}"]
     if result["reason"]:

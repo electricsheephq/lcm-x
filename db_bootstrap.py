@@ -205,7 +205,26 @@ def _is_sqlite_lock_error(exc: BaseException) -> bool:
     return False
 
 
-class HeldCheckpointConnection(sqlite3.Connection):
+class StoreConnection(sqlite3.Connection):
+    """A connection that can write to the store. Our own check of a word index gives way to what it writes (#4119)."""
+
+    def execute(self, sql, *args):
+        if _running_integrity_scans:
+            _stop_the_check_for(self, sql)
+        return super().execute(sql, *args)
+
+    def executemany(self, sql, *args):
+        if _running_integrity_scans:
+            _stop_the_check_for(self, sql)
+        return super().executemany(sql, *args)
+
+    def executescript(self, sql):
+        if _running_integrity_scans:
+            _stop_the_check_for(self, sql)
+        return super().executescript(sql)
+
+
+class HeldCheckpointConnection(StoreConnection):
     """A writer on an SQLite with the WAL-reset bug (#1085).
 
     There, a checkpoint that starts while another connection commits can skip part of the WAL, and the
@@ -571,20 +590,16 @@ def _watch_for_replaced_stores() -> None:
         _watching_for_replaced_stores = True
 
 
-class _LinkedStoreConnection(sqlite3.Connection):
-    """Retains the opening name when SQLite and the store use the resolved path."""
-
-
 def writer_connection(database: str, **kwargs) -> sqlite3.Connection:
     """``sqlite3.connect`` for a connection that can write to the store."""
     register_store_check_name(database)
     linked = os.path.islink(database)
     affected = sqlite_wal_reset_affected()
-    if not affected and (not linked or "factory" in kwargs):
+    if not affected and "factory" in kwargs:
         return sqlite3.connect(database, **kwargs)
-    factory = HeldCheckpointConnection if affected else _LinkedStoreConnection
+    factory = HeldCheckpointConnection if affected else StoreConnection
     conn = sqlite3.connect(database, factory=factory, **kwargs)
-    if linked:
+    if linked:  # SQLite and the store use the resolved path; keep the name it was opened by
         conn._lcm_opened_name = os.path.basename(os.fsdecode(database))
     if affected:
         conn.execute("PRAGMA wal_autocheckpoint=0")
@@ -2737,10 +2752,10 @@ DEFAULT_INTEGRITY_CHECK_INTERVAL_HOURS = 24.0
 
 
 def _integrity_check_interval_hours() -> float:
-    """Hours between startup FTS deep integrity-checks.
+    """Hours after which an FTS deep integrity-check is due when the store is opened.
 
-    ``0`` checks on every startup (previous behavior); a negative value never
-    checks on startup (relies on structural checks + LIKE fallback + doctor).
+    ``0``: due at every opening; a negative value: never (relies on structural
+    checks + LIKE fallback + doctor). A due check waits for a quiet time (#4119).
     """
     raw = lcm_env_get(INTEGRITY_CHECK_INTERVAL_ENV)
     if raw is None:
@@ -2791,6 +2806,30 @@ def _record_integrity_checked(
     )
 
 
+def index_check_ages(conn: sqlite3.Connection) -> dict[str, tuple[float | None, str]]:
+    """For the doctor: how many days ago the last recorded deep check of each index passed, and what keeps the next one.
+
+    ``"too large"``: a check has run in this process, and the time that we allow ourselves was too short. ``"overdue"``: one
+    is waiting for a quiet time, and the last pass is a week and one interval old or not on record. Reads only."""
+    hours, ages, path = _integrity_check_interval_hours(), {}, _database_path_for_connection(conn)
+    marks = dict(conn.execute("SELECT key, value FROM metadata WHERE key LIKE 'fts_integrity_checked_at:%'").fetchall())
+    for table in ("messages_fts", "nodes_fts"):
+        try:
+            days = max(0.0, time.time() - float(marks[f"fts_integrity_checked_at:{table}"])) / 86400
+        except (KeyError, TypeError, ValueError):
+            days = None
+        # A check becomes due when the store is opened: no waiting thread, nothing is late, also after weeks.
+        waiting = _integrity_scan_threads.get((path, table))
+        if waiting is None or not waiting.is_alive():
+            state = ""
+        elif waiting.lcm_too_long:
+            state = "too large"
+        else:
+            state = "overdue" if days is None or days * 24 > 7 * 24 + hours else ""
+        ages[table] = days, state
+    return ages
+
+
 def _should_run_integrity_check(
     conn: sqlite3.Connection, spec: ExternalContentFtsSpec, *, now: float | None = None
 ) -> bool:
@@ -2806,16 +2845,20 @@ def _should_run_integrity_check(
     return (current - last) >= hours * 3600.0
 
 
-# --- Non-blocking startup integrity scan (issue #6 / #235) -----------------
+# --- Integrity scan in quiet times (issues #6, #235, #4119) -----------------
 #
-# Even throttled, the O(index-size) FTS5 deep integrity-check still blocked the
-# bind on every cache-miss (first bind + each interval expiry): ~2min on a cold
-# production DB. When a deep check is due on the startup path we now run only the
-# cheap structural check synchronously and dispatch the deep scan to a daemon
-# thread that opens its OWN sqlite connection (never the store's — that
-# connection is not safe to drive from another thread). The background scan does
-# NOT rebuild: on corruption it records a ``fts_integrity_failed:<table>`` marker
-# that ``/lcm doctor`` surfaces, pointing operators at the explicit repair path.
+# The deep check is O(index size): minutes on a cold, very large store. It runs on
+# a daemon thread with its OWN sqlite connection (never the store's: that one is not
+# safe to drive from another thread, and an interrupted statement rolls back the
+# whole transaction of its connection). SQLite holds the store's WRITE lock for the
+# whole statement, so the opening of a store only notes that a check is due. The
+# thread starts it once nobody has written to the store for a while. It gives way as
+# soon as a connection of this process wants to write. Nothing tells us that another
+# process waits, so it also stops after INTEGRITY_SCAN_MAX_SECONDS, and an index that
+# needs longer is left to the full ``/lcm doctor``. A check that gave way is neither a pass nor a failure: it is tried again after a longer
+# quiet time, and ``/lcm doctor`` shows when the last one passed.
+# The scan does NOT rebuild: on corruption it records a ``fts_integrity_failed:<table>``
+# marker that ``/lcm doctor`` surfaces, pointing operators at the explicit repair path.
 
 BACKGROUND_INTEGRITY_ENV = "LCM_FTS_INTEGRITY_BACKGROUND"
 
@@ -2824,15 +2867,49 @@ BACKGROUND_INTEGRITY_ENV = "LCM_FTS_INTEGRITY_BACKGROUND"
 # forever behind a stamp no live thread will ever clear.
 INTEGRITY_SCAN_STALE_SECONDS = 15 * 60.0
 
-# The startup claim for a due deep scan waits at most this long for the write
-# lock before skipping the scan for this open (#622).
+# The claim for a due deep scan, and the scan itself, wait at most this long for the
+# write lock (#622). When it is taken, somebody writes: the scan waits for the next quiet time.
 INTEGRITY_SCAN_CLAIM_BUSY_TIMEOUT_MS = 50
+
+# How long nobody may have written to the store before a due scan starts.
+INTEGRITY_SCAN_QUIET_SECONDS = 60.0
+INTEGRITY_SCAN_LONGEST_QUIET_SECONDS = 3600.0  # twice as long after each try, up to this: a night always has it
+# The longest that one scan holds the write lock. Below the five seconds that another
+# process has for its last messages when it ends (_SESSION_END_SHUTDOWN_TIMEOUT_MS).
+INTEGRITY_SCAN_MAX_SECONDS = 4.0
 
 # Guards the in-process registry and the one-scan-at-a-time decision below.
 _integrity_scan_lock = threading.Lock()
 # (db_path, table_name) -> daemon Thread. Exposed so tests can join a dispatched
 # scan deterministically; entries are removed when the scan thread exits.
 _integrity_scan_threads: dict[tuple[str, str], threading.Thread] = {}
+_integrity_scan_turn = threading.Lock()  # one deep check at a time in this process; nobody waits for it
+
+
+class _RunningScan:
+    """A deep check that may hold the store's write lock now."""
+
+    def __init__(self) -> None:
+        self.thread, self.give_way, self.over = threading.get_ident(), threading.Event(), threading.Event()
+
+
+_own_scan_claims: dict[tuple[str, str], float] = {}  # the last claim of this process by (db_path, table_name)
+_running_integrity_scans: dict[str, _RunningScan] = {}  # by database path; every write of a StoreConnection looks here
+
+
+def _stop_the_check_for(conn: sqlite3.Connection, sql: str) -> None:
+    """Before a statement that may need the write lock: end our own check on this store, and wait until it let go.
+
+    The end of a transaction needs no new lock: one that has written holds it, and then no check runs."""
+    word = sql.lstrip()[:6].upper()
+    if word in ("SELECT", "SAVEPO", "RELEAS", "ROLLBA", "COMMIT") or word == "PRAGMA" and "checkpoint" not in sql:
+        return
+    scan = _running_integrity_scans.get(_database_path_for_connection(conn))
+    if scan is not None and scan.thread != threading.get_ident() and not scan.give_way.is_set():
+        scan.give_way.set()
+        # Milliseconds, and SQLite's own wait, which follows, looks again only after up to 0.1 s. Not longer: a count of all
+        # rows, at the start of the check, cannot be stopped, but it holds no lock.
+        scan.over.wait(0.1)
 
 
 def _background_integrity_enabled() -> bool:
@@ -2945,9 +3022,15 @@ def _clear_scan_started(
 
 
 def _run_background_integrity_scan(
-    db_path: str, spec: ExternalContentFtsSpec, started_at: float
-) -> None:
-    """Daemon-thread body: deep-check ``spec`` on a private connection.
+    db_path: str, spec: ExternalContentFtsSpec, started_at: float,
+    stop: threading.Event | None = None, only_if_due: bool = False,
+) -> str | None:
+    """One deep check of ``spec`` on a private connection.
+
+    Returns None when it is over (``only_if_due``: also when one has passed meanwhile), else why it is to
+    be tried again: ``"busy"`` (it gave way to a write, or somebody else had the lock or
+    the claim) or ``"too long"``. Then nothing is recorded as passed or failed. The claim
+    stays, because taking it back would be one more write beside the one it gave way to.
 
     Opens its own read/write connection for the scan (the FTS5 integrity-check is
     issued as an INSERT command that rolls back inside a savepoint, so it never
@@ -2957,25 +3040,34 @@ def _run_background_integrity_scan(
     key = (db_path, spec.table_name)
     timeout = SQLITE_BUSY_TIMEOUT_MS / 1000.0
     claim_args = (_integrity_scan_started_key(spec), str(started_at))
+    scan, gave_way = _RunningScan(), []
     try:
         if not os.path.exists(db_path):
-            return
-        scan_conn = writer_connection(db_path, timeout=timeout, check_same_thread=False)
+            return None
+        scan_conn = writer_connection(
+            db_path, timeout=INTEGRITY_SCAN_CLAIM_BUSY_TIMEOUT_MS / 1000.0, check_same_thread=False
+        )
         try:
-            scan_conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
-            # Dispatch committed the claim in this database before starting the
-            # thread, so a missing metadata table means the path now leads to a
-            # different database (#3330): leave it to its initializer and create
-            # nothing.
+            # The store was open when the check became due, so a missing metadata
+            # table means the path now leads to a different database (#3330):
+            # leave it to its initializer and create nothing.
             if not get_existing_table_names(scan_conn, ("metadata",)):
-                return
-            # Record the claim again before scanning, without creating the
-            # table. A repair that ran after dispatch (the throttled startup
-            # trigger repair) cleared it; claiming again orders this scan after
-            # that repair, so its pass may publish. A repair during the scan
-            # clears the claim again, and the fence below keeps that pass out.
-            # The value is the dispatch's, so the staleness window still counts
-            # from dispatch and a crash mid-scan stays detectable cross-process.
+                return None
+            # Claim the scan in the store, without creating the table. Under the
+            # write lock two processes cannot both find no claim (F6), and the check
+            # is not due any more when another process has finished it meanwhile. A
+            # repair during the scan clears the claim, and the fence below keeps
+            # that pass out. A crash mid-scan stays detectable cross-process.
+            # From here on a write can stop us: one that waits for this short claim
+            # would otherwise find the long check in its place.
+            _running_integrity_scans[db_path] = scan
+            scan_conn.execute("BEGIN IMMEDIATE")
+            if only_if_due and not _should_run_integrity_check(scan_conn, spec, now=started_at):
+                return None
+            claimed_at = _load_scan_started_at(scan_conn, spec)
+            if (claimed_at not in (None, _own_scan_claims.get(key))
+                    and started_at - claimed_at < INTEGRITY_SCAN_STALE_SECONDS):
+                return "busy"
             scan_conn.execute(
                 """
                 INSERT INTO metadata(key, value)
@@ -2985,9 +3077,30 @@ def _run_background_integrity_scan(
                 claim_args,
             )
             scan_conn.commit()
+            _own_scan_claims[key] = started_at
+            # A write that looked for us just before we were there has the lock by then.
+            if scan.give_way.wait(INTEGRITY_SCAN_CLAIM_BUSY_TIMEOUT_MS / 1000.0):
+                return "busy"
+            deadline = time.monotonic() + INTEGRITY_SCAN_MAX_SECONDS
+
+            def must_give_way() -> bool:
+                if scan.give_way.is_set() or stop is not None and stop.is_set():
+                    gave_way.append("busy")
+                elif time.monotonic() > deadline:
+                    gave_way.append("too long")
+                return bool(gave_way)
+
+            # SQLite asks after every 100 steps of its machine, also inside FTS5's own reads.
+            scan_conn.set_progress_handler(must_give_way, 100)
             result = check_external_content_fts_integrity(scan_conn, spec)
+            if gave_way:  # whatever the interrupted check made of it: it proves nothing
+                return gave_way[0]
+            if result.get("status") == "unchecked" and "locked" in str(result.get("detail")):
+                return "busy"
         finally:
-            scan_conn.close()
+            _running_integrity_scans.pop(db_path, None)
+            scan_conn.close()  # rolls back what is open
+            scan.over.set()
 
         meta_conn = writer_connection(db_path, timeout=timeout, check_same_thread=False)
         try:
@@ -3035,7 +3148,9 @@ def _run_background_integrity_scan(
             meta_conn.commit()
         finally:
             meta_conn.close()
-    except Exception:  # pragma: no cover - defensive
+    except Exception as exc:  # pragma: no cover - defensive
+        if gave_way or _is_sqlite_lock_error(exc):
+            return gave_way[0] if gave_way else "busy"
         logger.exception(
             "Background FTS integrity-check for '%s' failed", spec.table_name
         )
@@ -3048,8 +3163,79 @@ def _run_background_integrity_scan(
                 cleanup.close()
         except sqlite3.DatabaseError:
             pass
+    return None
+
+
+def _last_write(db_path: str) -> tuple | None:
+    """Changes with every commit to the store, also one of another process. Opens nothing: closing the files here would
+    drop SQLite's locks on them (#3534)."""
+    seen = []
+    for suffix in ("", "-wal"):
+        try:
+            file = os.stat(db_path + suffix)
+        except OSError:
+            if not suffix:
+                return None  # the store is gone
+        else:
+            if file.st_size or not suffix:  # opening a store that nobody has open makes an empty WAL
+                seen.append((file.st_mtime_ns, file.st_size))
+    return tuple(seen)
+
+
+def _read_ahead(db_path: str, spec: ExternalContentFtsSpec, disturbed: Callable[[], bool]) -> None:
+    """Read what the check will read, without any lock. With the file in memory it holds the write lock for a fifth of the time.
+
+    Ends when it is ``disturbed``: on a cold disk it can take a minute, and a WAL cannot start over beside a reader."""
+    try:
+        with closing(writer_connection(db_path, check_same_thread=False)) as conn:
+            if conn.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+                return  # there a reader holds up every commit
+            conn.set_progress_handler(disturbed, 1000)
+            for table, column in ((spec.content_table, spec.indexed_column), (f"{spec.table_name}_data", "block"),
+                                  (f"{spec.table_name}_docsize", "sz")):
+                conn.execute(f"SELECT sum(length({quote_sql_identifier(column)})) FROM {quote_sql_identifier(table)}").fetchone()
+    except sqlite3.DatabaseError:
+        pass  # disturbed, or the check itself says what is wrong
+
+
+def _scan_in_a_quiet_time(
+    db_path: str, spec: ExternalContentFtsSpec, stop: threading.Event, now: float | None
+) -> None:
+    """Daemon-thread body: wait until nobody has written for a while, then check; again if the check gave way."""
+    quiet, last, since = INTEGRITY_SCAN_QUIET_SECONDS, None, time.monotonic()
+    try:
+        while not stop.wait(quiet / 6):
+            if not _integrity_scan_turn.acquire(blocking=False):
+                continue  # another check runs: a stop must not wait for it
+            try:
+                seen = _last_write(db_path)
+                if seen is None:
+                    return
+                if seen != last:  # also our marks for the other index: never two checks directly after each other
+                    since = time.monotonic()
+                last = seen
+                if time.monotonic() - since < quiet:
+                    continue
+
+                def disturbed(seen: tuple = seen) -> bool:
+                    return stop.is_set() or _last_write(db_path) != seen
+
+                _read_ahead(db_path, spec, disturbed)
+                again = "busy" if disturbed() else _run_background_integrity_scan(
+                    db_path, spec, time.time() if now is None else now, stop, True)
+                if again is None:
+                    return
+            finally:
+                _integrity_scan_turn.release()
+            if again == "too long":  # with the file in memory: the next time would be no shorter
+                threading.current_thread().lcm_too_long = True
+                stop.wait()
+                return
+            # Each try reads the whole index again.
+            since, quiet = time.monotonic(), min(quiet * 2, INTEGRITY_SCAN_LONGEST_QUIET_SECONDS)
     finally:
         with _integrity_scan_lock:
+            key = (db_path, spec.table_name)
             if _integrity_scan_threads.get(key) is threading.current_thread():
                 _integrity_scan_threads.pop(key, None)
 
@@ -3057,12 +3243,11 @@ def _run_background_integrity_scan(
 def _dispatch_background_integrity_scan(
     conn: sqlite3.Connection, spec: ExternalContentFtsSpec, *, now: float | None = None
 ) -> bool:
-    """Try to run the deep FTS integrity-check on a daemon thread.
+    """Note that the deep FTS integrity-check is due: a daemon thread runs it in a quiet time.
 
-    Returns ``True`` when the caller should NOT run the check synchronously —
-    either a scan was dispatched here or one is already in flight (in-process, or
-    in another process per a fresh ``fts_integrity_scan_started_at`` stamp), or
-    the scan was skipped for this open because the claim could not get the lock.
+    Returns ``True`` when the caller should NOT run the check synchronously. Writes
+    nothing, so the opening of a store never waits for it. The thread claims the scan
+    in the store when it starts (``fts_integrity_scan_started_at``).
     Returns ``False`` to fall back to the synchronous check (e.g. an in-memory or
     anonymous DB that cannot be reopened from another thread).
     """
@@ -3071,7 +3256,6 @@ def _dispatch_background_integrity_scan(
     db_path = _database_path_for_connection(conn)
     if not db_path or db_path == ":memory:":
         return False
-    current = time.time() if now is None else now
     key = (db_path, spec.table_name)
     with _integrity_scan_lock:
         if background_db_workers_suppressed():
@@ -3079,60 +3263,33 @@ def _dispatch_background_integrity_scan(
         existing = _integrity_scan_threads.get(key)
         if existing is not None and existing.is_alive():
             return True
-        started = _load_scan_started_at(conn, spec)
-        if started is not None and (current - started) < INTEGRITY_SCAN_STALE_SECONDS:
-            # A recent scan (this or another process) owns this table; let it
-            # stamp the marker. The bind returns fast without a duplicate scan.
-            return True
-        # Durably claim the scan cross-process BEFORE starting the thread. The
-        # spawned thread stamps ``scan_started_at`` on its own connection, but
-        # ``thread.start()`` returns before that stamp is committed — a second
-        # process racing ``ensure_external_content_fts`` in that window would read
-        # no stamp and dispatch a duplicate deep scan (F6). Writing the stamp here
-        # under BEGIN IMMEDIATE closes that window. The claim waits only
-        # briefly: this runs inside plugin register(), which Hermes abandons
-        # after plugins.load_timeout_seconds (#622). When another writer (often
-        # a running deep scan) holds the lock, skip the check for this open; the
-        # marker stays due and a later open runs it.
-        try:
-            claim_conn = writer_connection(
-                db_path,
-                timeout=INTEGRITY_SCAN_CLAIM_BUSY_TIMEOUT_MS / 1000.0,
-                check_same_thread=False,
-            )
-            try:
-                claim_conn.execute(
-                    f"PRAGMA busy_timeout={INTEGRITY_SCAN_CLAIM_BUSY_TIMEOUT_MS}"
-                )
-                claim_conn.execute("BEGIN IMMEDIATE")
-                claim_conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
-                _record_scan_started(claim_conn, spec, now=current)
-                claim_conn.commit()
-            finally:
-                claim_conn.close()
-        except sqlite3.DatabaseError:
-            return True
-
-        if background_db_workers_suppressed():
-            return True
+        stop = threading.Event()
         thread = threading.Thread(
-            target=_run_background_integrity_scan,
-            args=(db_path, spec, current),
+            target=_scan_in_a_quiet_time,
+            args=(db_path, spec, stop, now),
             name=f"lcm-fts-integrity-{spec.table_name}",
             daemon=True,
         )
+        thread.lcm_stop, thread.lcm_too_long = stop, False
         _integrity_scan_threads[key] = thread
         thread.start()
         return True
 
 
-def join_background_integrity_scans(timeout: float | None = None, *, include_backfills: bool = True) -> None:
-    """Block until in-flight background integrity scans finish.
+def join_background_integrity_scans(
+    timeout: float | None = None, *, include_backfills: bool = True, stop: bool = False,
+    only: sqlite3.Connection | None = None,
+) -> None:
+    """Block until the background integrity scans finish, ``only``: those of this connection's store.
 
-    Test/diagnostic helper so callers can deterministically observe the marker or
-    failure flag a dispatched scan writes."""
+    ``stop``: end them now, the next opening notes them again. Without ``stop`` it is a test/diagnostic helper, so callers can deterministically observe the marker or
+    failure flag a scan writes: it waits for the quiet time, too."""
+    path = None if only is None else _database_path_for_connection(only)
     with _integrity_scan_lock:
-        threads = list(_integrity_scan_threads.values())
+        threads = [thread for key, thread in _integrity_scan_threads.items() if path in (None, key[0])]
+    if stop:
+        for thread in threads:
+            thread.lcm_stop.set()
     for thread in threads:
         thread.join(timeout)
     if include_backfills:
@@ -3156,8 +3313,8 @@ def _fts_needs_rebuild(
     # structural checks cannot see.
     if throttle and not _should_run_integrity_check(conn, spec, now=now):
         return False
-    # The deep check is due. On the startup path, dispatch it to a background
-    # thread so the bind returns immediately (issue #6); the scan flags any
+    # The deep check is due. On the startup path, leave it to a background
+    # thread that waits for a quiet time (issues #6, #4119); the scan flags any
     # corruption via metadata rather than rebuilding here. The kill-switch and
     # non-file DBs fall back to the exact old synchronous behavior below.
     if throttle and _background_integrity_enabled():
@@ -3628,7 +3785,7 @@ def join_background_stem_backfills(timeout: float | None = None) -> None:
 
 
 def join_background_db_workers_for_paths(db_paths: Iterable[str | Path], timeout: float) -> bool:
-    """Join active FTS integrity scans and stem backfills for ``db_paths`` within one shared timeout."""
+    """Stop the FTS integrity scans and join the stem backfills for ``db_paths`` within one shared timeout."""
     targets: set[str] = set()
     for raw in db_paths:
         if not raw or str(raw) == ":memory:":
@@ -3647,6 +3804,7 @@ def join_background_db_workers_for_paths(db_paths: Iterable[str | Path], timeout
         try:
             for (scan_path, _table), thread in _integrity_scan_threads.items():
                 if scan_path in targets and thread.is_alive():
+                    thread.lcm_stop.set()  # it may wait for a quiet time
                     threads.append(thread)
         finally:
             _integrity_scan_lock.release()
