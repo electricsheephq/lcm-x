@@ -66,7 +66,7 @@ def message_store(
     original = sqlite3.connect
 
     def connect(*args: Any, **kwargs: Any) -> TraceConnection:
-        return original(*args, **kwargs, factory=TraceConnection)
+        return original(*args, **dict(kwargs, factory=TraceConnection))
 
     monkeypatch.setattr(sqlite3, "connect", connect)
     owner = MessageStore(tmp_path / "transactions.db")

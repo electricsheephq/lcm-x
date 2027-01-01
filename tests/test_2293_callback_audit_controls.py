@@ -33,6 +33,7 @@ def test_symlinked_in_repository_test_is_audited(tmp_path, monkeypatch):
 def test_raw_store_callback_is_detected_without_path_resolution(
     tmp_path, monkeypatch, method, threaded, profiled, trace, fixed_sqlite,  # it swaps the connection's class (#1085)
 ):
+    from hermes_lcm.db_bootstrap import StoreConnection
     from hermes_lcm.store import MessageStore
     from tests.message_store_callback_audit import CALLS, ROOT
     from tests.behaviour.ingest_trace_harness import TraceConnection
@@ -42,7 +43,7 @@ def test_raw_store_callback_is_detected_without_path_resolution(
         monkeypatch.setattr(session.sqlite3, 'connect', lambda *a, **k: connect(*a, **dict(k, factory=TraceConnection)))
     store = MessageStore(tmp_path / 'audit-control.db')
     conn = store._conn
-    assert type(conn) is (TraceConnection if trace else sqlite3.Connection)
+    assert type(conn) is (TraceConnection if trace else StoreConnection)
     args = {'set_authorizer': (lambda *_: 0,), 'set_trace_callback': (lambda *_: None,),
             'set_progress_handler': (lambda: 0, 1), 'create_function': ('probe', 0, lambda: 0)}
     code = compile('conn.' + method + '(*args)', str(ROOT / 'store.py'), 'exec')
