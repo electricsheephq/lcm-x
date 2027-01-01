@@ -6,7 +6,7 @@ This page says what comes next and when. The [vision](VISION.md) says what we ar
 - **No date beats a lost message.** A release that newly loses a stored message does not ship.
 - **When a date moves,** we say so on the issues it concerns.
 
-This version was written on 31 December 2026. It replaces the one of 19 December. All figures come from made-up chats, the replayed ones included.
+This version was written on 31 December 2026 and last changed on 1 January 2027. It replaces the one of 19 December. All figures come from made-up chats, the replayed ones included.
 
 <a id="the-order-roadmap-v6"></a>
 
@@ -17,7 +17,8 @@ This version was written on 31 December 2026. It replaces the one of 19 December
 | **v0.34.3** | LCM-X writes its summaries also with a Codex sign-in. A message sent with `hermes send` while the agent works is stored in most cases. Summaries with certain words are no longer emptied by Hermes. | [shipped 30 December](https://github.com/electricsheephq/lcm-x/releases/tag/v0.34.3), the current release |
 | **v0.35.0** | Long chats go on compacting in many more cases. Search finds more, and faster. Far fewer pictures are stored twice. In new stores a day is your own day. | **14 January 2027**; its third test version is [out](https://github.com/electricsheephq/lcm-x/releases/tag/v0.35.0-rc3) |
 | **v0.36.0** | Much less waiting. In chat apps, a question cut off by `/new`, Stop or a crash is found again in nearly all cases. Summaries say from when things are. Yesterday across your chats. | **31 January 2027** |
-| **After v0.36.0** | The list further down. | no dates |
+| **v0.37.0** | Tags: the agent marks a message worth keeping, and finds it again by its mark ([#4008](https://github.com/electricsheephq/lcm-x/issues/4008)). | expected in the second half of February 2027 |
+| **After that** | The list further down. | no dates |
 
 A ready fix for a lost message or a stuck chat waits for none of these; it ships as a fix release.
 
@@ -48,7 +49,8 @@ Nearly all of it is on `main`.
 
 - A question whose turn was cut by `/new`, Stop or a crash is found again when the next chat begins ([#4082](https://github.com/electricsheephq/lcm-x/pull/4082)). This works in chat apps. Four rare cases stay open ([#4092](https://github.com/electricsheephq/lcm-x/issues/4092)). In the terminal and in Hermes Desktop we can't do it, because Hermes doesn't tell us there which conversation a session belongs to (checked in the code of 1.0.8, 1.1.0 and 1.1.2).
 - After a compaction that ran out of time, messages without a summary stay in view while they fit ([#4096](https://github.com/electricsheephq/lcm-x/pull/4096)).
-- If it is ready in time: a tool call after `/undo` is stored even if its number was used before ([#3965](https://github.com/electricsheephq/lcm-x/issues/3965), in review as [#4090](https://github.com/electricsheephq/lcm-x/pull/4090)).
+- A tool call after `/undo` is stored even if its number was used before ([#4090](https://github.com/electricsheephq/lcm-x/pull/4090)). Not yet in very long chats, above about 10,000 stored messages or 15 MB, where the earlier call was stored without Hermes' message id, and in rare forms, for example after a second `/undo`; the conditions are on [#3965](https://github.com/electricsheephq/lcm-x/issues/3965).
+- In a very large store, the first messages after a start no longer wait for a check that LCM-X makes of its own search index ([#4120](https://github.com/electricsheephq/lcm-x/pull/4120)).
 
 **Days and dates**
 
@@ -57,7 +59,7 @@ Nearly all of it is on `main`.
 
 **What goes out.** What we release is on for everybody, or it isn't in the product ([vision](VISION.md#principles)). So 26 features that were switched off leave with v0.36.0; the [memory page](docs/memory-roadmap.md) names them. A few switches stay, because they are your choice: a paid search service and filters for private text. A removed setting in your configuration is ignored, and no stored data is deleted for it.
 
-**Before it ships:** the full test suite on every supported Hermes version, the test of all memory features together, a test version, and a run on a live agent.
+**Before it ships:** the full test suite on every supported Hermes version (on 1 January `main` passed it on Hermes 1.1.2, too), the test of all memory features together, a test version, and a run on a live agent.
 
 ## Every open P0 issue
 
@@ -77,7 +79,9 @@ Older reports whose update we promised: [#1674](https://github.com/electricsheep
 
 ## After v0.36.0
 
-In this order, without dates. Each gets its date when the release before it ships. How the memory features are made to work together, and the number that decides each, is on the [memory page](docs/memory-roadmap.md).
+Tags come first, with v0.37.0. The agent sets a tag on a message with a tool call, can take it back, and searches by it in all chats. The message itself is not touched. Tags that change what a summary says come later, after a test. Before it is built to the end, a count on made-up months has to show by the middle of February that tags bring back what a search alone doesn't.
+
+Then in this order, without dates. Each gets its date when the release before it ships. How the memory features are made to work together, and the number that decides each, is on the [memory page](docs/memory-roadmap.md).
 
 1. **The search brings the right message.** The goal is that the agent has what it needs, without you telling it to look. The first way we tried, evidence put in front of the agent before it answers, didn't work: for 80 messages that needed an older fact, the right one stood in the usual evidence 0 times. It is out ([#4089](https://github.com/electricsheephq/lcm-x/pull/4089)). Today's agent mostly looks by itself; where the answer was still wrong, the search hadn't brought the message. So the search comes first ([#1188](https://github.com/electricsheephq/lcm-x/issues/1188), [#950](https://github.com/electricsheephq/lcm-x/issues/950), [#1607](https://github.com/electricsheephq/lcm-x/issues/1607)).
 2. **Fewer copies, fewer gaps.** A tool result without a name ([#2886](https://github.com/electricsheephq/lcm-x/issues/2886)), a question that the provider refuses ([#3823](https://github.com/electricsheephq/lcm-x/issues/3823)).

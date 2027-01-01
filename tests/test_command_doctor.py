@@ -462,6 +462,10 @@ def test_doctor_text_bytes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
     expected = json.loads((FIXTURES / "command_doctor.json").read_text())["cases"][case]
+    # #4119: when the full check of each index last passed; the recorded output is older than this line.
+    expected, added = re.subn(r"(?m)^(nodes_fts_rows: .*)$",
+                              r"\1\nindex_checks: messages_fts 0.0 days ago; nodes_fts 0.0 days ago", expected)
+    assert added == 1
     with doctor_engine(tmp_path, case, monkeypatch) as engine:
         identity = observe_identity(engine, monkeypatch)
         assert normalize(command._doctor_text(engine), tmp_path) == normalize(
@@ -509,6 +513,9 @@ def test_doctor_read_order(
     file = "command_doctor.json" if surface == "text" else "lcm_doctor.json"
     expected = json.loads((FIXTURES / file).read_text())["traces"][case]
     if surface == "text":  # #4057: the active hold may have been saved by an earlier engine.
+        at = expected.index("sql: PRAGMA mmap_size")  # #4119
+        expected[at:at] = ["sql: PRAGMA database_list",
+                           "sql: SELECT key, value FROM metadata WHERE key LIKE 'fts_integrity_checked_at:%'"]
         expected.extend(["call: read_metadata_json",
                          "sql: SELECT value FROM metadata WHERE key = 'compaction_no_progress:v1:session'"])
     with doctor_engine(tmp_path, case, monkeypatch, trace=True) as engine:

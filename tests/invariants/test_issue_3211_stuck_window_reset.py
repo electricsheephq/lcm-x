@@ -225,8 +225,9 @@ def test_stuck_window_no_candidate_explains_repair_scope(reason):
 
 
 def _snapshot(engine):
+    """The stored rows and the metadata, without how far the search index has got: it goes on in the background."""
     return _rows(engine), engine._store.connection.execute(
-        "SELECT key,value FROM metadata ORDER BY key"
+        "SELECT key,value FROM metadata WHERE key != 'fts_tri_through' ORDER BY key"
     ).fetchall()
 
 

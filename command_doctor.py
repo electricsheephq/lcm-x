@@ -11,7 +11,10 @@ from typing import Any
 
 from .config import companion_command
 from .command_status import cover_note_observation
-from .db_bootstrap import SQLITE_WAL_RESET_ACTION, check_external_content_fts_structure, sqlite_wal_reset_warning
+from .db_bootstrap import (
+    INTEGRITY_SCAN_QUIET_SECONDS, SQLITE_WAL_RESET_ACTION, check_external_content_fts_structure, index_check_ages,
+    sqlite_wal_reset_warning,
+)
 from .diagnostics import (
     OVERFLOW_RECOVERY_ACTION,
     OVERFLOW_RECOVERY_REASON,
@@ -176,6 +179,8 @@ class DoctorFacts:
     wal_reset_affected: bool
     sqlite_version: str
     stem_index: str
+    index_checks: str
+    index_checks_late: list[str]
     host_uid_lines: tuple[str, ...]
     token_counter: dict[str, str]
     # Exception text remains in the corresponding result; flags preserve branch identity.
@@ -265,6 +270,16 @@ def collect_doctor(engine: Any) -> DoctorFacts:
     except Exception:  # pragma: no cover - defensive
         probe_errors["nodes_fts_flag"] = True
         node_fts_failed_flag = None
+    try:
+        ages = index_check_ages(store_conn)
+        index_checks = "; ".join(
+            f"{table} {'never' if days is None else f'{days:.1f} days ago'}{late and f' ({late})'}"
+            for table, (days, late) in ages.items())
+        # The full doctor has just run the same check itself.
+        checked_now = {"messages_fts": whole and store_fts == "ok", "nodes_fts": whole and node_fts == "ok"}
+        index_checks_late = [table for table, (_, late) in ages.items() if late == "overdue" and not checked_now[table]]
+    except Exception as exc:  # pragma: no cover - defensive
+        index_checks, index_checks_late = f"error: {exc}", []
     sqlite_mmap_bytes = _safe_count(store_conn, "PRAGMA mmap_size", "sqlite_mmap_size")
     total_messages = _safe_count(store_conn, "SELECT COUNT(*) FROM messages", "messages_total")
     total_message_sessions = _safe_count(
@@ -554,6 +569,8 @@ def collect_doctor(engine: Any) -> DoctorFacts:
         wal_reset_affected=wal_reset_affected,
         sqlite_version=sqlite_version,
         stem_index=stem_index,
+        index_checks=index_checks,
+        index_checks_late=index_checks_late,
         host_uid_lines=host_uid_lines,
         token_counter=token_counter,
         probe_errors=probe_errors,
@@ -834,6 +851,12 @@ def render_doctor(facts: DoctorFacts) -> str:
                      and facts.embedding_check["detail"].get("informational"))):
         issues.append("embedding_provider_health")
         recommended_actions.append(facts.embedding_action)
+    if facts.index_checks_late:
+        recommended_actions.append(
+            f"the full check of the word index is overdue ({', '.join(facts.index_checks_late)}): leave Hermes open and idle "
+            "for a few minutes. It starts when nobody has written for "
+            f"{INTEGRITY_SCAN_QUIET_SECONDS:.0f} seconds. Each message that comes meanwhile stops it, and then it waits longer, "
+            "up to about an hour")
     if facts.wal_reset_affected:
         recommended_actions.append(SQLITE_WAL_RESET_ACTION)
     native_state, native_words = facts.native_compaction
@@ -875,6 +898,7 @@ def render_doctor(facts: DoctorFacts) -> str:
         f"messages_fts_rows: {facts.store_fts_count}",
         f"nodes_fts: {facts.node_fts}",
         f"nodes_fts_rows: {facts.node_fts_count}",
+        f"index_checks: {facts.index_checks}",
         f"largest_content_rows: {facts.payload_risks['largest_content_rows']}",
         f"largest_tool_calls_rows: {facts.payload_risks['largest_tool_calls_rows']}",
         f"suspicious_data_uri_content_rows: {facts.payload_risks['suspicious_data_uri_content_rows']}",

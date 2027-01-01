@@ -78,6 +78,12 @@ class ContextEngine(ABC):
     def on_session_end(self, session_id, messages):
         pass
 
+    def reset_compaction_session(self):
+        pass
+
+    def discard_pending_compaction_verdict(self):
+        self.awaiting_real_usage_after_compression = False
+
     def on_session_reset(self):
         self.compression_count = 0
         self.last_prompt_tokens = 0

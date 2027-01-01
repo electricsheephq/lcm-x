@@ -19,6 +19,8 @@ import textwrap
 
 import pytest
 
+from tests.real_host import needs_rotation
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 _PROBE = textwrap.dedent(
@@ -156,7 +158,7 @@ def _run_probe(tmp_path, *, in_place, tail) -> dict:
 
 
 @pytest.mark.parametrize("tail", [6, 7], ids=["assistant-leading-tail", "user-leading-tail"])
-@pytest.mark.parametrize("in_place", [True, False], ids=["in-place", "rotation"])
+@pytest.mark.parametrize("in_place", [True, pytest.param(False, marks=needs_rotation)], ids=["in-place", "rotation"])
 def test_real_host_compaction_commits_publish_without_duplicates(tmp_path, in_place, tail):
     result = _run_probe(tmp_path, in_place=in_place, tail=tail)
     assert result["statuses"] == ["compacted"] * 3, result
@@ -359,7 +361,7 @@ def _run_native_proof_probe(tmp_path, *, mode, scenario, in_place):
 
 @pytest.mark.parametrize("mode", ["real", "standin"])
 @pytest.mark.parametrize("scenario", ["none", "restart", "reject"])
-@pytest.mark.parametrize("in_place", [True, False], ids=["in-place", "rotation"])
+@pytest.mark.parametrize("in_place", [True, pytest.param(False, marks=needs_rotation)], ids=["in-place", "rotation"])
 def test_native_commit_proof_prevents_duplicate_storage(tmp_path, mode, scenario, in_place):
     result = _run_native_proof_probe(tmp_path, mode=mode, scenario=scenario, in_place=in_place)
     if (

@@ -6,6 +6,7 @@ import textwrap
 
 import pytest
 
+from tests.real_host import needs_rotation
 from tests.test_real_host_bypass_cooldown_wire import HERMES, REPO_ROOT
 
 pytestmark = pytest.mark.skipif(HERMES is None, reason="no real Hermes runtime available")
@@ -124,7 +125,7 @@ PROBE = textwrap.dedent(r"""
 """)
 
 
-@pytest.mark.parametrize("in_place", [True, False])
+@pytest.mark.parametrize("in_place", [True, pytest.param(False, marks=needs_rotation)])
 @pytest.mark.parametrize("last_attempt", [2, 3])
 def test_real_hermes_retries_inside_one_tool_turn(tmp_path, in_place, last_attempt):
     home = tmp_path / "home"

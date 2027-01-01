@@ -191,7 +191,10 @@ def _made_progress(before, returned) -> bool:
 def _host_has_post_tool_reanchor() -> bool:
     """Hermes threads a new turn boundary back to request assembly through this parameter."""
     try:
-        from agent.turn_preflight import compress_after_tool_results
+        try:  # its home from Hermes 1.1.2 on
+            from agent.compaction.turn.preflight_flow import compress_after_tool_results
+        except ImportError:
+            from agent.turn_preflight import compress_after_tool_results
 
         return "current_turn_user_idx" in signature(compress_after_tool_results).parameters
     except Exception:

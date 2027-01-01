@@ -1266,6 +1266,8 @@ class LCMEngine(
         self._session_id: str = ""
         self._pending_host_session_id = ""
         self._cold_compress_binding = False
+        self._detached = False  # #1675: set once, by bind_session_state without an id
+        self._had_a_turn = False  # #1675: a chat's engine, not a fork's: Hermes detaches a fork before its first call
         self._session_platform: str = ""
         # Tracks the most recent non-ignored, non-stateless binding so that
         # user-facing tools (lcm_status, lcm_grep default scope, lcm_describe,
@@ -2967,7 +2969,7 @@ class LCMEngine(
         that happen before that write are not mistaken for an old baseline.
         """
         conversation_id = self._conversation_id
-        if not conversation_id:
+        if not conversation_id or self._detached:
             return
         prompt_tokens = self.last_prompt_tokens
         cache_read = self.last_cache_read_tokens
@@ -3643,6 +3645,7 @@ class LCMEngine(
 
     def note_turn_started(self) -> None:
         """#3448: the host counts its compactions per turn. A turn that ended in an error reached no turn-end call."""
+        self._had_a_turn = True
         if not self._bypasses_lcm_context_management():
             self._passes_over_threshold = 0
             if self._config.background_leaf_prep_enabled and self._conversation_id:
@@ -3653,6 +3656,8 @@ class LCMEngine(
     def note_turn_complete(self) -> None:
         """#597/#922/#904: end turn-paced holds at the end of a foreground turn of this engine (never a
         bypassed auxiliary/stateless call); cheap, fail-soft host notification."""
+        if self._detached:
+            return
         try:
             if not self._bypasses_lcm_context_management():
                 self._passes_over_threshold = 0
@@ -4205,7 +4210,8 @@ class LCMEngine(
         try:
             # Share the actual admission decision with the backstop after the pass.
             admission = []
-            with leaf_prep.compress_in_flight(self._config):  # no prep call starts during a foreground pass
+            # No prep call starts during a foreground pass. A detached fork's pass is none: the chat's preparation goes on.
+            with contextlib.nullcontext() if self._detached else leaf_prep.compress_in_flight(self._config):
                 # Keep recovered originals alive through both host restoration calls.
                 previous = getattr(self._thread_context, "recovered_head_copy_rows", None)
                 self._thread_context.recovered_head_copy_rows = {}
@@ -6164,14 +6170,27 @@ class LCMEngine(
 
         CLI /new omits on_session_start, but reset_session_state supplies the
         new id here. The handle is kept only for read-only recovery (#2624).
-        Detachment is unsupported: Hermes must keep review-fork compression off.
+
+        #1675: without an id Hermes detaches the engine of a fork (background review, /btw, a plugin's fork), which goes
+        on under the id of the chat it came from. This engine then stays stateless for good: the lifecycle calls that
+        follow name that chat and are left out, and Hermes' own compressor shortens the fork's list in memory.
+        An engine that has met messages of its chat is no fork's: detached, it would miss every later one, so it refuses.
         """
+        if self._detached:
+            return
         session_id = str(session_id or "")
         if not session_id:
-            raise NotImplementedError(
-                "LCM-X cannot detach a context engine from its session; "
-                "keep compression off on this fork"
-            )
+            if (self._had_a_turn  # also one that was stopped before anything was stored
+                    or getattr(self, "_last_ingest_attribution", None) is not None  # it has tried to store a list
+                    or self._ingest_cursor_needs_reconcile  # its chat had rows when it was bound, as after a restart
+                    or self._lcm_bypass_message_prefix_fingerprints):  # a list of a chat that is not stored
+                raise NotImplementedError(
+                    "LCM-X cannot detach a context engine from its session; "
+                    "keep compression off on this fork"
+                )
+            self._detached = self._session_stateless = True
+            logger.info("LCM detached the engine of a Hermes fork: it stores nothing, Hermes' own compressor shortens it")
+            return
         try:
             with self._exclusive_lifecycle("rebind"):
                 with _engine_storage_lease(self):
@@ -6301,6 +6320,8 @@ class LCMEngine(
         return ""
 
     def on_session_start(self, session_id: str, **kwargs) -> None:
+        if self._detached:
+            return
         try:
             with self._exclusive_lifecycle("rebind"):
                 with _engine_storage_lease(self):
@@ -6324,6 +6345,8 @@ class LCMEngine(
             logger.debug("LCM on_session_start skipped: database removed after unload")
 
     def _on_session_start_unlocked(self, session_id: str, **kwargs) -> None:
+        if self._detached:  # the post-LLM hook comes here directly
+            return
         if not (getattr(self, "_compress_refusal", None) or {}).get("refused"):
             self._compress_refusal = None
         sender_capture.retire(self)
@@ -6706,6 +6729,8 @@ class LCMEngine(
                 pass
 
     def on_session_end(self, session_id: str, messages: List[Dict[str, Any]]) -> None:
+        if self._detached:
+            return
         proof = None
         try:
             # A host may end the old list to commit a compaction mid-turn. Don't wake the worker
@@ -7605,6 +7630,8 @@ class LCMEngine(
             raise
 
     def on_session_reset(self) -> None:
+        if self._detached:
+            return
         try:
             sender_capture.retire(self)
             with self._exclusive_lifecycle("reset"):
@@ -7876,7 +7903,7 @@ class LCMEngine(
         """
         with _engine_storage_lease(self):
             try:
-                if not old_session_id or not new_session_id or old_session_id == new_session_id:
+                if self._detached or not old_session_id or not new_session_id or old_session_id == new_session_id:
                     return 0
                 if self._session_ignored and new_session_id == self._session_id:
                     logger.debug(
@@ -8335,7 +8362,7 @@ class LCMEngine(
                      provider: str = "",
                      api_mode: str = "") -> None:
         parent_session_id = self._in_process_parent_session_id({})
-        if parent_session_id and self._session_id:
+        if parent_session_id and self._session_id and not self._detached:  # a detached engine serves the fork alone
             logger.debug(
                 "LCM model update ignored for auxiliary child of %s",
                 parent_session_id,

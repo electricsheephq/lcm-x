@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 _COMMAND = "/lcm doctor repair stuck-window"
 _PENDING = {"armed", "applied_pending_adoption"}
 _ATTEMPTS = 3
+_PROOF_VERSION = 2  # Bump when proof semantics change so cached refusal_digest records re-run _prove.
 _MATCH_FIELDS = ("session", "conversation", "frontier", "digests", "originals", "boundary", "carrier_nodes")
 
 
@@ -241,10 +242,16 @@ def _scan(engine, view, host, full_map, frontier, leading, tail, *, retry_bounda
                 loaded_nodes = {}
                 _, carrier_nodes = engine._verified_lcm_summary_prefix(head["content"], loaded_nodes=loaded_nodes)
                 carrier_has_note = any(is_cover_note(loaded_nodes[node_id].summary) for node_id in carrier_nodes)
-            elif head["content"].startswith(
-                ("[Recent Summary", "[Session Arc Summary", "[Durable Summary", "[Depth-")
-            ):
-                return {}, leading, "no_stored_original"
+            else:
+                # A pure DAG-verified summary head (no text behind it) is scaffold too; skip it so the
+                # refusal proof can start at the first real row. Unverified summary-shaped text stays content.
+                end, verified = engine._verified_lcm_summary_prefix(head["content"])
+                if end == len(head["content"]) and verified:
+                    carrier_nodes = verified
+                elif head["content"].startswith(
+                    ("[Recent Summary", "[Session Arc Summary", "[Durable Summary", "[Depth-")
+                ):
+                    return {}, leading, "no_stored_original"
     start = leading + bool(carrier_nodes)
     boundary = next((i for i in range(start, tail)
                      if (sid := full_map.get(id(view[i]))) and (
@@ -255,7 +262,7 @@ def _scan(engine, view, host, full_map, frontier, leading, tail, *, retry_bounda
         # Replay digests omit some exact bytes. Fingerprint those bytes and
         # the occurrence witnesses too, so changed rows get a fresh proof.
         stamp = engine._retained_escape_digest((
-            leading, boundary_id, carrier_nodes,
+            _PROOF_VERSION, leading, boundary_id, carrier_nodes,
             [[(row.get("message_uid"), repr(row.get("timestamp")), _payload(row))
               for row in rows[leading:boundary + (boundary_id is not None)]] for rows in (view, host)],
         ))
@@ -268,13 +275,36 @@ def _scan(engine, view, host, full_map, frontier, leading, tail, *, retry_bounda
     return window, position, reason
 
 
+def _sessions(engine, session, carry=None, *, strict=False):
+    if carry is None:
+        carry = engine._load_compression_carry_ranges(session)
+    ancestors = (
+        engine._identity_anchor_chain(session, strict=True)
+        if strict
+        else engine._identity_anchor_chain(session)
+    )
+    return list(dict.fromkeys([session, *ancestors, *(s for s, _, _ in carry)]))
+
+
+def _lineage_covered(lineage, sessions):
+    return not lineage or ":" not in lineage or lineage.split(":", 1)[1] in sessions
+
+
 def _prove(engine, view, host, frontier, leading, start, boundary, boundary_id, carrier_nodes, carrier,
            *, carrier_has_note):
     if not engine._retained_escape_memo_strict()[0]:
         return {}, leading, "read_failed"
     carry = engine._load_compression_carry_ranges()
     session, conversation = _binding(engine)
-    sessions = list(dict.fromkeys([session, *engine._identity_anchor_chain(), *(s for s, _, _ in carry)]))
+    lineage, error = engine._host_uid_lineage_key()
+    if error == "read_error":
+        return {}, leading, "read_failed"
+    try:
+        sessions = _sessions(engine, session, carry, strict=lineage is not None)
+    except Exception:
+        return {}, leading, "read_failed"
+    if not _lineage_covered(lineage, sessions):
+        return {}, leading, "read_failed"
     # Check every position before the boundary even when there is no mapped end.
     rows = view[start:boundary]
     stamps = [_normalize_observed_at(row.get("timestamp")) for row in rows]
@@ -292,10 +322,7 @@ def _prove(engine, view, host, frontier, leading, start, boundary, boundary_id, 
         if sid <= frontier and engine._identity_anchor_owned(row, carry):
             by_stamp[stamp][sid] = row
     uids = {r["message_uid"] for r in rows if isinstance(r.get("message_uid"), str) and r["message_uid"]}
-    lineage, error = engine._host_uid_lineage_key()
-    if error == "read_error":
-        return {}, leading, "read_failed"
-    bindings = engine._store.stuck_window_uid_witnesses(lineage, uids)
+    bindings = engine._store.stuck_window_uid_witnesses(lineage, uids, sessions=sessions)
     unstamped = {}
     unstamped_matches = None
     if None in stamps:
@@ -328,7 +355,7 @@ def _prove(engine, view, host, frontier, leading, start, boundary, boundary_id, 
     candidate_ids = sorted({sid for matches in by_stamp.values() for sid in matches} | carrier_source_ids)
     sources = {store_id for sid in sessions for store_id in engine._dag.covered_leaf_source_ids(sid, candidate_ids)}
     used = set()
-    if carrier_nodes:
+    if carrier_nodes and carrier is not None:
         remainder = _payload({**view[leading], "content": carrier})
         read_carrier = engine._store.get_batch_chunked if carrier_has_note else engine._store.get_batch
         carrier_matches = [sid for sid, row in read_carrier(sorted(carrier_source_ids)).items()
@@ -541,7 +568,13 @@ class ResetPass:
         lineage, error = self.engine._host_uid_lineage_key()
         if error == "read_error":
             raise ValueError("could not read stuck-window UID lineage")
-        witnesses = self.store.stuck_window_uid_witnesses(lineage, uids)
+        try:
+            sessions = _sessions(self.engine, self.session, strict=lineage is not None)
+        except Exception as exc:
+            raise ValueError("could not read stuck-window UID lineage") from exc
+        if not _lineage_covered(lineage, sessions):
+            raise ValueError("could not read stuck-window UID lineage")
+        witnesses = self.store.stuck_window_uid_witnesses(lineage, uids, sessions=sessions)
         return (originals.isdisjoint(witnesses.values()) and all(
             isinstance(uid := row.get("message_uid"), str) and uid in witnesses for row in same_digest
         ))

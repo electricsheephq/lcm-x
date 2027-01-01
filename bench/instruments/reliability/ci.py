@@ -48,7 +48,17 @@ CELL_GATE = {
     **{f"native-on-off/{v}/in-place": ("in-process", ("B3", "B4", "B8")) for v in ("v0.23.3", "v0.24.3")},
     **{c: ("in-process", ("B1", "B2")) for c in ("overflow-recovery-restart/in-place",
        "overflow-recovery-restart/rotation", "upgrade-crash-after-rotation/rotation")},
+    # Known, whatever issue is open (#871 has both causes): after a crash around a rotation one question is stored a second
+    # time. B2ONE accepts one such copy and nothing else. In the first cell the summaries stayed with the ended session. In
+    # the second an answered question is stored again after the second restart, and an emergency fit (B8) takes stored
+    # messages out of view that no summary covers.
+    "crash-between-end-and-start/rotation": ("in-process", ("B2ONE", "B3", "B4", "B5", "B6", "B7", "B8", "B9")),
+    "gateway-second-restart/rotation": ("in-process", ("B2ONE", "B3", "B4", "B5", "B6", "B7", "B9")),
 }
+
+# B2 of a run in which one row is stored a second time, in plain sight, and nothing else is wrong
+ONE_VISIBLE_COPY = {"missing_keys": 0, "deficit_rows": 0, "silent_surplus_rows": 0, "visible_surplus_rows": 1, "surplus_rows": 1,
+                    "tool_surplus_rows": 0, "tool_missing_rows": 0, "split_keys": 0, "externalized": 0}
 
 
 def in_gate_set(cell_id: str) -> bool:
@@ -140,6 +150,16 @@ def gate(results: list[dict], open_issues: set[int], per_file: dict[str, list[di
                     deficit = b2.get("deficit_rows")
                     if deficit is None or deficit > 0:
                         failed.add("B2D")
+                if "B2ONE" in bars and failed & {"B1", "B2"}:
+                    b2 = (r.get("numbers") or {}).get("B2") or {}
+                    n = {k: b2.get(k) for k in ONE_VISIBLE_COPY}
+                    ext = b2.get("externalized")
+                    n["externalized"] = ext.get("deficit_rows") if isinstance(ext, dict) else None
+                    # B1 names what is stored too often: one question ("T05"), not a reply ("reply T05").
+                    twice = [(tag.startswith("reply "), q.get("expected"), q.get("stored"))
+                             for tag, q in ((r.get("failed_bars") or {}).get("B1") or {}).items()]
+                    if n != ONE_VISIBLE_COPY or twice != [(False, 1, 2)]:
+                        failed.add("B2ONE")
                 if "B2S" in bars:
                     b2 = (r.get("numbers") or {}).get("B2") or {}
                     n = {k: b2.get(k) for k in ("deficit_rows", "silent_surplus_rows", "visible_surplus_rows",

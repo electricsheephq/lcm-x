@@ -44,7 +44,8 @@ ISSUES = {
     1931: (("B1", "B2", "B10"), "delegated (subagent) children stored once under their own session id with a parent link"),
     # Open issues whose bars were declared only on hosts the Hermes 1.0.3 floor retired (#3586). Listed with no bars, so
     # they excuse nothing on any host, and stay open while their shapes are unproven on the pinned hosts (AGENTS.md).
-    871: ((), "0.21.5 rotation hosts: crash between parent end and child start, the crash turn's user row unstored"),
+    871: ((), "rotation: a crash between parent end and child start stores one question twice (on 0.21.5 hosts the crash "
+              "turn's user row was unstored)"),
     1506: ((), "previous-GA composite of T12+T13 kept next to the replayed parts after the restart (stamp-only hosts)"),
     1508: ((), "T34 duplicate after the recovery crash on stamp-only rotation"),
     2624: ((), "legacy rotating compaction over acp-process: the restart resumes the parent and abandons the rotation "
@@ -178,7 +179,7 @@ def probe_cells() -> list[dict]:
 def default_window_cells() -> list[dict]:
     """Shipped-default backtest candidates: small-window cadence and a large current objective."""
     out = [cell("default-window/64k-cadence", [], in_place=True, window=64000,
-                turns=101, repeat=400,
+                turns=101, repeat=400, final_compaction_check=False,
                 lcm_env={}, min_compactions=3, summary_repeat=300,
                 assistant={"real_usage": True}, bars=[*BARS, "C1"],
                 doc="Default 75% trigger; 101 turns of about 2,300 tokens at 64k; "

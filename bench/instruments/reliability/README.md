@@ -317,10 +317,11 @@ uses each ref's shipped defaults. No LCM tuning override is injected.
 - `default-window/64k-cadence`: 101 turns, 400 filler repeats per user
   (about 2,300 tokens), 300 repeats per fake summary (about 1,750 tokens).
   At rc8 the trigger is 48,000 tokens; traffic totals about 232,300 tokens,
-  before summaries and assistant replies. The final backlog extension reaches
-  turn 104 at rc8, after its last automatic commit at 103, and B4 publishes.
-  The culprit still commits on every closing turn through 104, so its B4 is
-  INCONCLUSIVE even though C1 fails. This part of acceptance remains unmet.
+  before summaries and assistant replies. It ends without a forced `/compress`:
+  since a chat in a small window is shortened by its room (#2879), nothing was
+  left to summarize there, B4 stayed undecided, and the cell was INCONCLUSIVE
+  unless another bar failed. Without it B4 only looks at failed turns. On Hermes 1.0.3 a commit stood directly before 29 of
+  82 model calls with v0.34.3, and before 10 of 82 with `main` at ea197efc2.
 - `default-window/objective-1221`: a 32,768-token window, one short setup
   request/reply, then one plain user objective of about 12,020 fallback tokens
   on turn 2 (the fixed `plan ` document from #1221's engine regression).
@@ -454,10 +455,10 @@ names its hosts in its own matrix (adding a `hosts.ci.json` entry alone adds no 
 | upstream-v1.0.3, upstream-main | 3.14 |
 
 The release manager updates the pins in `hosts.ci.json` with every minor release and at least monthly.
-On Hermes v0.23.6, v1.0.2, v1.0.3, v1.0.5, v1.0.7, v1.0.8 and v1.1.0, `hermes-acp` is only a viewer: the agent and the plugin run in
+On Hermes v0.23.6, v1.0.2, v1.0.3, v1.0.5, v1.0.7, v1.0.8, v1.1.0 and v1.1.2, `hermes-acp` is only a viewer: the agent and the plugin run in
 a gateway daemon. Every pinned host is viewer-only (`return GatewayACPAgent()` in `acp_adapter/server.py` of
-0d114645, e84079c3, 364f6582, a6a70598 and 1eb1c8f2, `agent = GatewayACPAgent()` in `acp_adapter/entry.py` of 064c0c9d,
-which `process_cell.viewer_only` detects). The `acp-process` cells neither
+0d114645, e84079c3, 364f6582, a6a70598 and 1eb1c8f2, `agent = GatewayACPAgent()` in `acp_adapter/entry.py` of 064c0c9d
+and d8778557, which `process_cell.viewer_only` detects). The `acp-process` cells neither
 kill that daemon at a crash nor end it after a cell, so on every pinned host every `acp-process` cell is UNSUPPORTED
 with that reason. Until the R2 lane drives the
 gateway daemon, R2 gates nothing on the pinned hosts: the B9 rule of the acp-process exact cells, the retirement of
@@ -468,11 +469,12 @@ audit now looks for them (#3586). The audit observes the host's flushes there: i
 and upstream-main (60f02fd5), `p8-control/{archived,other-active,random-snapshot}` scored FAIL with B9 and
 `p8-control/none` PASS; upstream-v1.0.5, upstream-v1.0.7, upstream-v1.0.8 and the 1eb1c8f2 main pin have not run them yet.
 Hermes v1.1.0 removed the in-process ACP agent (`acp_adapter/server.py` and `commands.py`). The in-process cells replay
-its turns or end with its `/compress`, so on upstream-v1.1.0 they are all UNSUPPORTED, the P8 controls included, and the nightly cannot move to v1.1.0
+its turns or end with its `/compress`, so on upstream-v1.1.0 and upstream-v1.1.2 they are all UNSUPPORTED, the P8 controls included, and the nightly cannot move to v1.1.0, v1.1.2
 or to a later main before the cells follow the gateway instead.
 upstream-v1.0.3 is the oldest Hermes the plugin declares (`requires_hermes: ">=1.0.3"`, #3586); on an older Hermes,
-stay on LCM-X v0.32.x. upstream-v1.1.0 is the newest Hermes release (064c0c9d, pinned 2026-12-25), following
-upstream-v1.0.8 (a6a70598, pinned 2026-12-22), upstream-v1.0.7 (364f6582, pinned 2026-12-19) and upstream-v1.0.5 (e84079c3, pinned 2026-12-16). These four pins run in real-host.yml and host-suite.yml. To check a
+stay on LCM-X v0.32.x. upstream-v1.1.2 is the newest Hermes release (d8778557, pinned 2027-01-01), following
+upstream-v1.1.0 (064c0c9d, pinned 2026-12-25),
+upstream-v1.0.8 (a6a70598, pinned 2026-12-22), upstream-v1.0.7 (364f6582, pinned 2026-12-19) and upstream-v1.0.5 (e84079c3, pinned 2026-12-16). These five pins run in real-host.yml and host-suite.yml. To check a
 newer Hermes release without a pull request, change these five places on a branch:
 
 - `hosts.ci.json`: its pin.
@@ -534,6 +536,10 @@ at B1/B2, on every pinned host (the stamp-only excuses of #534/#1508 and #1501/#
 Hermes 1.0.3 floor retired). Other continuity cells remain outside the gate.
 On runtime hosts, R1 `publication-failure/rotation-child-persistent` gates only on derived `B2D`: a B2 FAIL
 with a positive or missing deficit count; B1 mismatches and B2 surplus remain accepted under #1588, independently of #1797's open state.
+R1 `crash-between-end-and-start/rotation` gates at `B2ONE` and B3 to B9, `gateway-second-restart/rotation` at the same without B8.
+`B2ONE` accepts one known fault, whether or not #871 (with its two causes) is open: one question is stored twice, in plain sight.
+A lost message or payload, another copy, a silent copy, a split reply or a missing count fails it. B8 of the second cell is an
+emergency fit that takes stored messages out of view that no summary covers.
 
 `B2S` is an available exact-cell CI predicate beside `B2D`: any deficit (including tool/externalized
 loss), positive silent surplus, or missing/invalid visibility split fails closed. Invalid means any of the
@@ -565,7 +571,7 @@ The nightly gate checks this pattern per host and transport, with B9 required in
 `controls.py` records the measured must-support pairs, where missing or UNSUPPORTED controls gate; other pairs
 may be UNSUPPORTED, but any PASS/FAIL must match. Since #3586 the pinned hosts are required in-process; the pattern
 was measured on upstream-v1.0.3 and the 60f02fd5 main pin. The controls have yet to run on upstream-v1.0.5,
-upstream-v1.0.7, upstream-v1.0.8 and the 1eb1c8f2 main pin, and are UNSUPPORTED on upstream-v1.1.0 (see above).
+upstream-v1.0.7, upstream-v1.0.8 and the 1eb1c8f2 main pin, and are UNSUPPORTED on upstream-v1.1.0 and upstream-v1.1.2 (see above).
 acp-process requires no host, because every pin is viewer-only there.
 Disable wraps with `LCM_RELIABILITY_P8=off` or `--lcm-env LCM_RELIABILITY_P8=off`; faults stay.
 

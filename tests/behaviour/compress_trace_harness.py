@@ -1025,8 +1025,6 @@ def observe(case: Scenario, root: Path) -> Trace:
             engine._retained_escape_enabled = case.escape_retained
             view = transcript(case)
             if case.setup == "prepared-input-price-change":
-                from types import ModuleType
-
                 changed = False
                 def image_price() -> int:
                     nonlocal changed
@@ -1043,9 +1041,7 @@ def observe(case: Scenario, root: Path) -> Trace:
                         return 100000
                     return 1500
 
-                pricing = ModuleType("agent.image_token_cost")
-                pricing.current_image_token_cost = image_price
-                patch.setitem(sys.modules, pricing.__name__, pricing)
+                harness.stand_in_image_price(patch, image_price)
                 for row in view[1:]:
                     row["content"] = [{"type": "text", "text": row["content"]},
                                       {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]

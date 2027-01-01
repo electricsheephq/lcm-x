@@ -30,7 +30,7 @@ SOURCE = "electricsheephq/lcm-x/companions/" + COMPANION
 GIB = 1024**3
 # The pinned CI hosts (hosts.ci.json). All install plugin dependencies through the package manager (PM).
 HOSTS = ("upstream-v1.0.3", "upstream-v1.0.5", "upstream-v1.0.7", "upstream-v1.0.8", "upstream-v1.1.0",
-         "upstream-main")
+         "upstream-v1.1.2", "upstream-main")
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
 

@@ -28,7 +28,7 @@ jobs:
       matrix: ${{ steps.select.outputs.matrix }}
       sha: ${{ steps.pin.outputs.sha }}
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref }}
           persist-credentials: false
@@ -88,7 +88,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/host-suite-out"
           echo "$GITHUB_RUN_ATTEMPT" > "$RUNNER_TEMP/host-suite-out/suite-$HOST-$PART.attempt"
 
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.hosts.outputs.sha }}
           fetch-depth: 0
@@ -96,7 +96,7 @@ jobs:
 
       # The collector comes from the workflow's own commit, so product refs older than it
       # still run; collection and the run use the product checkout above.
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: host-suite-tools
           sparse-checkout: scripts/ci
@@ -222,7 +222,7 @@ jobs:
     steps:
       # The workflow's own commit, which carries the report script; the product
       # ref under test may predate it.
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 

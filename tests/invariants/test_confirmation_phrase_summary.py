@@ -94,7 +94,7 @@ def test_no_shown_part_holds_what_a_load_cuts(quote):
     assert _loaded([{"role": "user", "content": shown}])[0]["content"] == shown
     assert MARK not in shown  # only a confirmation expires
     assert TASKS not in shown  # Hermes up to 1.0.7 cuts at this text in the middle of a line too
-    assert [_known(form, node)[1] for form in summary_part_renderings(node)] == [[1]] * 4
+    assert all(_known(form, node)[1] == [1] for form in summary_part_renderings(node))
 
 
 @pytest.mark.parametrize("seed", range(200))

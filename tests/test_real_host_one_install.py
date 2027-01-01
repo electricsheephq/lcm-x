@@ -40,7 +40,7 @@ DAYS = {"first": 1_794_301_200, "second": 1_794_560_400, "last": 1_794_819_600, 
 
 TIME = 600  # seconds for all days together: the job of real-host.yml has 30 minutes, for everything
 REPEAT = """To repeat this run (another Hermes: see bench/instruments/reliability/hosts.ci.json):
-H=$(mktemp -d); pip install uv==0.11.26 pytest numpy
+H=$(mktemp -d); pip install uv==0.11.26 pytest numpy ruamel.yaml==0.18.16
 python -m bench.instruments.reliability.ci prep --host upstream-v1.0.7 --root "$H" --out "$H/hosts.json"
 export LCM_REAL_HERMES_PYTHON="$H/upstream-v1.0.7/venv/bin/python" LCM_REAL_HERMES_SRC="$H/upstream-v1.0.7/src"
 PYTHONPATH="$PWD:$LCM_REAL_HERMES_SRC" python -m pytest tests/test_real_host_one_install.py -q -s -rA"""
