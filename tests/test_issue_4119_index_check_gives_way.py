@@ -1,0 +1,388 @@
+"""#4119: the daily deep check of a word index holds SQLite's write lock. It runs in a quiet time and gives way to every write."""
+
+from contextlib import closing
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+
+import pytest
+
+from hermes_lcm import command, command_public, db_bootstrap as bootstrap
+from hermes_lcm.dag import build_nodes_fts_spec
+from hermes_lcm.store import MessageStore, build_message_fts_spec
+from tests.harness import make_engine
+from tests.test_connection_recipes import construct
+
+SPEC = build_message_fts_spec()
+DEEP = "INSERT INTO messages_fts(messages_fts, rank) VALUES('integrity-check', 1)"
+KINDS = ("store", "dag", "lifecycle", "rollup", "vector", "trajectory")
+
+
+@pytest.fixture(autouse=True)
+def default_settings(monkeypatch):
+    monkeypatch.delenv(bootstrap.INTEGRITY_CHECK_INTERVAL_ENV, raising=False)
+    monkeypatch.delenv(bootstrap.BACKGROUND_INTEGRITY_ENV, raising=False)
+
+
+def fill(path, rows, words=40):
+    construct("dag", Path(path)).close()
+    with closing(MessageStore(path)) as store:
+        store.connection.executemany(
+            "INSERT INTO messages(session_id, source, role, content, timestamp) VALUES('old', 'cli', 'user', ?, 1700000000)",
+            ((" ".join(f"w{i * j % 9973}" for j in range(1, words)),) for i in range(rows)))
+        store.connection.commit()
+    return str(Path(path).resolve())
+
+
+def marks(path, prefix="fts_integrity"):
+    with closing(sqlite3.connect(path)) as conn:
+        return dict(conn.execute("SELECT key, value FROM metadata WHERE key LIKE ?", (prefix + "%",)))
+
+
+def make_due(path, hours=25):
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("UPDATE metadata SET value = ? WHERE key LIKE 'fts_integrity_checked_at:%'", (time.time() - hours * 3600,))
+        conn.commit()
+
+
+def contents(path, like="probe%"):
+    with closing(sqlite3.connect(path)) as conn:
+        return [row[0] for row in conn.execute("SELECT content FROM messages WHERE content LIKE ? ORDER BY store_id", (like,))]
+
+
+def as_on_a_large_store(seconds, begun):
+    """The deep check of messages_fts, again and again in one transaction: the write lock is held as long as on a large store."""
+    real = bootstrap.check_external_content_fts_integrity
+
+    def check(conn, spec):
+        if spec.table_name != "messages_fts":
+            return real(conn, spec)
+        end = time.monotonic() + seconds
+        conn.execute("BEGIN IMMEDIATE")
+        begun.set()
+        try:
+            while time.monotonic() < end:
+                conn.execute(DEEP)
+        except sqlite3.OperationalError as exc:
+            return {"status": "unchecked", "detail": str(exc)}
+        conn.rollback()
+        return real(conn, spec)
+
+    return check
+
+
+@pytest.fixture
+def long_check(monkeypatch):
+    def install(seconds=4.0, quiet=0.0, cap=60.0):
+        begun = threading.Event()
+        monkeypatch.setattr(bootstrap, "check_external_content_fts_integrity", as_on_a_large_store(seconds, begun))
+        monkeypatch.setattr(bootstrap, "INTEGRITY_SCAN_QUIET_SECONDS", quiet, raising=False)
+        monkeypatch.setattr(bootstrap, "INTEGRITY_SCAN_MAX_SECONDS", cap, raising=False)
+        return begun
+    return install
+
+
+def test_the_check_can_be_interrupted_at_any_point_and_leaves_nothing_behind(tmp_path, monkeypatch):
+    path = fill(tmp_path / "lcm.db", 6000)
+    make_due(path)
+    before = marks(path, "fts_integrity_checked")
+    began = time.monotonic()
+    with closing(sqlite3.connect(path)) as conn:
+        assert bootstrap.check_external_content_fts_integrity(conn, SPEC)["status"] == "pass"
+    whole, answers = time.monotonic() - began, []
+    for damaged in (False, True):
+        if damaged:
+            with closing(sqlite3.connect(path)) as conn:
+                conn.execute("INSERT INTO messages_fts(messages_fts, rowid, content) SELECT 'delete', store_id, content "
+                             "FROM messages WHERE store_id = 5999")
+                conn.execute("INSERT INTO messages_fts(rowid, content) VALUES(5999, 'something else')")
+                conn.commit()
+        for step in range(12):
+            monkeypatch.setattr(bootstrap, "INTEGRITY_SCAN_MAX_SECONDS", whole * step / 16)
+            answers.append(bootstrap._run_background_integrity_scan(path, SPEC, time.time()))
+            if answers[-1] == "too long":  # neither a pass nor a failure; and the lock is free at once
+                assert marks(path, "fts_integrity_checked") == before and marks(path, "fts_integrity_failed") == {}
+                with closing(sqlite3.connect(path, timeout=0)) as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+            else:
+                assert answers[-1] is None
+                before = marks(path, "fts_integrity_checked")
+                assert bool(marks(path, "fts_integrity_failed")) is damaged
+                break
+    assert answers.count("too long") >= 8
+
+
+@pytest.mark.parametrize("quiet", (None, 0.0), ids=("as shipped", "a check between all turns"))
+def test_the_start_and_six_turns_never_wait_for_a_due_check(tmp_path, long_check, monkeypatch, quiet):
+    path = fill(tmp_path / "lcm.db", 1500)
+    make_due(path)
+    begun = long_check(quiet=getattr(bootstrap, "INTEGRITY_SCAN_QUIET_SECONDS", 0) if quiet is None else quiet)
+    waits = []
+
+    def step(run, *args, **kwargs):
+        began = time.monotonic()
+        run(*args, **kwargs)
+        waits.append(round(time.monotonic() - began, 2))
+
+    began = time.monotonic()
+    engine = make_engine(tmp_path, embeddings_enabled=False)
+    waits.append(round(time.monotonic() - began, 2))
+    view, checks = [], 0
+    try:
+        step(engine.on_session_start, "chat", platform="cli", conversation_id="chat", context_length=200000)
+        for turn in range(6):
+            if quiet == 0:
+                checks += begun.wait(2)
+            view += [{"role": role, "content": f"probe {turn} {role}", "timestamp": 1.79e9 + turn} for role in ("user", "assistant")]
+            begun.clear()
+            step(engine.ingest, list(view))
+        step(engine.on_session_end, "chat", list(view))
+    finally:
+        engine.shutdown()
+    print("waits", waits, "checks that a turn met", checks)
+    assert max(waits) < 1.5, waits
+    assert contents(path) == [message["content"] for message in view]
+    assert not marks(path, "fts_integrity_failed")
+    if quiet == 0:
+        assert checks >= 3
+    else:
+        assert not begun.is_set()  # nothing runs at an opening
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_write_of_every_store_gets_the_lock_in_the_middle_of_a_check(tmp_path, long_check, kind):
+    path = fill(tmp_path / "lcm.db", 1500)
+    construct(kind, Path(path)).close()
+    make_due(path)
+    begun, owner = long_check(), construct(kind, Path(path))
+    try:
+        with closing(sqlite3.connect(path)) as conn:
+            assert bootstrap._dispatch_background_integrity_scan(conn, SPEC)
+        assert begun.wait(10)
+        time.sleep(0.2)
+        began = time.monotonic()
+        with owner.connection as conn:
+            conn.execute("INSERT INTO metadata(key, value) VALUES('probe', 'x')")
+        waited = time.monotonic() - began
+    finally:
+        owner.close()
+    print(kind, "waited", round(waited * 1000, 1), "ms")
+    assert waited < 1.0
+    assert not marks(path, "fts_integrity_failed") and marks(path, "probe") == {"probe": "x"}
+
+
+def test_reading_does_not_stop_a_check(tmp_path, long_check):
+    path = fill(tmp_path / "lcm.db", 1500)
+    make_due(path)
+    long_check(seconds=1.0)
+    with closing(bootstrap.writer_connection(path)) as conn:
+        assert bootstrap._dispatch_background_integrity_scan(conn, SPEC)
+        while conn.execute("SELECT count(*) FROM metadata WHERE key = 'fts_integrity_checked_at:messages_fts' "
+                           "AND value + 0 > ?", (time.time() - 3600,)).fetchone()[0] == 0:
+            assert (path, "messages_fts") in bootstrap._integrity_scan_threads
+            time.sleep(0.01)
+
+
+CHILD = r'''
+import importlib, os, sys, threading, time, types
+root, path, case, seconds = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4])
+package = types.ModuleType("hermes_lcm"); package.__path__ = [root]; sys.modules["hermes_lcm"] = package; sys.path.insert(0, root)
+from hermes_lcm import db_bootstrap as bootstrap
+from hermes_lcm.config import LCMConfig
+from hermes_lcm.engine import LCMEngine
+import tests.test_issue_4119_index_check_gives_way as t
+begun = threading.Event(); go = threading.Event(); check = t.as_on_a_large_store(seconds, begun)
+def later(conn, spec):
+    go.wait(); return check(conn, spec)
+bootstrap.check_external_content_fts_integrity = later
+bootstrap.INTEGRITY_SCAN_QUIET_SECONDS, bootstrap.INTEGRITY_SCAN_MAX_SECONDS = (0.6, 1.0) if case == "other" else (0, 60)
+def view(chat, turns):
+    return [{"role": r, "content": f"probe {chat} {i} {r}", "timestamp": 1.79e9 + i} for i in range(turns) for r in ("user", "assistant")]
+engine = LCMEngine(config=LCMConfig(database_path=path, embeddings_enabled=False), hermes_home=os.path.dirname(path))
+engine.on_session_start("chat-1", platform="cli", conversation_id="chat-1", context_length=200000)
+go.set()
+assert begun.wait(20)
+if case != "other":
+    time.sleep(0.5)  # long enough for the check to run again if the start ended it
+print("checking", flush=True)
+if case == "other":
+    sys.stdin.read(1); os._exit(0)
+if case != "exit now":
+    engine.on_session_end("chat-1", view("one", 2))
+if case == "new chat":
+    engine.on_session_start("chat-2", platform="cli", conversation_id="chat-2", context_length=200000)
+    engine.ingest(view("two", 1))
+if case != "exit now":
+    engine.shutdown()
+print("bye", flush=True)
+'''
+
+
+def child(path, case, seconds=25):
+    root = str(Path(__file__).parents[1])
+    env = {key: value for key, value in os.environ.items() if not key.startswith("LCM_")}
+    return subprocess.Popen([sys.executable, "-B", "-c", CHILD, root, path, case, str(seconds)], env=env, text=True,
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+
+@pytest.mark.parametrize("case, stored", (("leave", 4), ("new chat", 6), ("exit now", 0)))
+def test_leaving_the_chat_and_the_process_during_a_check_loses_nothing(tmp_path, case, stored):
+    path = fill(tmp_path / "lcm.db", 1500)
+    make_due(path)
+    process = child(path, case)
+    try:
+        assert process.stdout.readline() == "checking\n", process.stderr.read()
+        began = time.monotonic()
+        _, errors = process.communicate(timeout=60)
+        took = time.monotonic() - began
+    finally:
+        process.kill()
+    print(case, "over after", round(took, 2), "s")
+    assert process.returncode == 0, errors
+    assert len(contents(path)) == len(set(contents(path))) == stored
+    assert took < 8
+    with closing(MessageStore(path)) as store:  # the next start: usable, and the check is still due
+        store.append("after", {"role": "user", "content": "later"})
+        assert store.connection.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+        assert (path, "messages_fts") in bootstrap._integrity_scan_threads
+    assert not marks(path, "fts_integrity_failed")
+
+
+@pytest.mark.parametrize("running", (True, False), ids=("running", "waiting"))
+def test_unload_and_repair_end_a_check_at_once(tmp_path, long_check, running):
+    path = fill(tmp_path / "lcm.db", 1500)
+    for end in (lambda: bootstrap.join_background_db_workers_for_paths([path], 5),
+                lambda: bootstrap.join_background_integrity_scans(stop=True)):
+        make_due(path)
+        begun = long_check(seconds=30, quiet=0 if running else 180)
+        with closing(MessageStore(path)):
+            assert not running or begun.wait(10)
+            began = time.monotonic()
+            assert end() is not False
+            assert time.monotonic() - began < 2
+            assert not [key for key, thread in bootstrap._integrity_scan_threads.items() if key[0] == path and thread.is_alive()]
+        assert not marks(path, "fts_integrity_failed")
+
+
+def _damage(conn, kind):
+    conn.execute("PRAGMA writable_schema=ON")
+    page = conn.execute("SELECT id FROM messages_fts_data WHERE length(block) > 1000 ORDER BY id DESC LIMIT 1").fetchone()[0]
+    for sql in {
+        "a changed row": ("DROP TRIGGER IF EXISTS msg_fts_update", "UPDATE messages SET content = 'something else' WHERE store_id = 5"),
+        "a row never indexed": (
+            "INSERT INTO messages_fts(messages_fts, rowid, content) SELECT 'delete', store_id, content FROM messages WHERE store_id = 9",
+            "INSERT INTO messages_fts(rowid, content) VALUES(9, '')"),
+        "a page gone": (f"DELETE FROM messages_fts_data WHERE id = {page}",),
+        "wrong bytes": (f"UPDATE messages_fts_data SET block = substr(block,1,300) || x'ffffffff' || substr(block,305) WHERE id = {page}",),
+        "a size entry gone": ("DELETE FROM messages_fts_docsize WHERE id = 77",),
+    }[kind]:
+        conn.execute(sql)
+    conn.commit()
+
+
+@pytest.mark.parametrize("kind", ("a changed row", "a row never indexed", "a page gone", "wrong bytes", "a size entry gone"))
+def test_damage_is_found_once_the_check_gets_its_quiet_time(tmp_path, monkeypatch, kind):
+    path = fill(tmp_path / "lcm.db", 1500)
+    with closing(sqlite3.connect(path)) as conn:
+        _damage(conn, kind)
+    make_due(path)
+    monkeypatch.setattr(bootstrap, "INTEGRITY_SCAN_QUIET_SECONDS", 0.3)
+    with closing(sqlite3.connect(path)) as conn:
+        assert bootstrap._dispatch_background_integrity_scan(conn, SPEC)
+        for _ in range(8):  # no quiet time yet
+            conn.execute("INSERT OR REPLACE INTO metadata(key, value) VALUES('probe', ?)", (time.time(),))
+            conn.commit()
+            time.sleep(0.1)
+            assert not marks(path, "fts_integrity_failed")
+    bootstrap.join_background_integrity_scans(30)
+    assert "fts_integrity_failed:messages_fts" in marks(path)
+
+
+def test_a_chat_that_never_rests_is_not_told_that_all_is_well(tmp_path, long_check, monkeypatch):
+    path = fill(tmp_path / "lcm.db", 50)
+    make_due(path, hours=24 * 5)
+    begun = long_check(quiet=0.6)
+    engine = make_engine(tmp_path, embeddings_enabled=False)
+    try:
+        engine.on_session_start("chat", platform="cli", conversation_id="chat", context_length=200000)
+        for turn in range(15):
+            engine.ingest([{"role": "user", "content": f"probe {i}", "timestamp": 1.79e9 + i} for i in range(turn + 1)])
+            time.sleep(0.1)
+        assert not begun.is_set()
+        bootstrap.join_background_integrity_scans(stop=True)  # the doctor itself takes a while
+        in_a_chat = command_public.answer("doctor", "telegram", lambda: command._doctor_text(engine))
+        full = command._doctor_text(engine)
+        assert "status: action-recommended" in in_a_chat.splitlines()
+        assert "index_checks: messages_fts 5.0 days ago (overdue); nodes_fts 5.0 days ago (overdue)" in in_a_chat.splitlines()
+        assert "index_checks: messages_fts 5.0 days ago (overdue); nodes_fts 5.0 days ago (overdue)" in full.splitlines()
+        assert "the full check of the word index is overdue" not in full  # this answer has just run it
+        long_check(seconds=0, quiet=0)
+    finally:
+        engine.shutdown()
+    with closing(MessageStore(path)) as store:
+        bootstrap.join_background_integrity_scans(30)
+        ages = bootstrap.index_check_ages(store.connection)
+    assert ages["messages_fts"][0] < 0.1 and not ages["messages_fts"][1]
+
+
+@pytest.mark.parametrize("hours, interval, late", ((25, None, False), (49, None, True), (49, "48", False), (999, "-1", False), (25, "0", True)))
+def test_when_the_doctor_calls_a_check_overdue(tmp_path, monkeypatch, hours, interval, late):
+    path = fill(tmp_path / "lcm.db", 1)
+    make_due(path, hours)
+    if interval is not None:
+        monkeypatch.setenv(bootstrap.INTEGRITY_CHECK_INTERVAL_ENV, interval)
+    with closing(sqlite3.connect(path)) as conn:
+        assert bootstrap.index_check_ages(conn)["messages_fts"][1] is late
+        conn.execute("DELETE FROM metadata WHERE key LIKE 'fts_integrity_checked_at:%'")
+        assert bootstrap.index_check_ages(conn)["messages_fts"] == (None, interval != "-1")
+
+
+def test_another_process_waits_no_longer_than_the_limit(tmp_path):
+    path = fill(tmp_path / "lcm.db", 1500)
+    make_due(path)
+    process = child(path, "other", seconds=12)
+    try:
+        assert process.stdout.readline() == "checking\n", process.stderr.read()
+        with closing(sqlite3.connect(path, timeout=30)) as conn:
+            began = time.monotonic()
+            conn.execute("INSERT INTO messages(session_id, role, content, timestamp) VALUES('s', 'user', 'probe', 1)")
+            conn.commit()
+            waited = time.monotonic() - began
+    finally:
+        process.communicate("x")
+    print("another process waited", round(waited, 2), "s")
+    assert waited < 4
+    assert contents(path) == ["probe"] and not marks(path, "fts_integrity_failed")
+
+
+def test_a_check_that_is_too_long_is_tried_less_and_less_often(tmp_path, monkeypatch):
+    path, tries = fill(tmp_path / "lcm.db", 1), []
+
+    def too_long(*args):
+        tries.append(time.monotonic())
+        return "too long" if len(tries) < 4 else None
+
+    monkeypatch.setattr(bootstrap, "INTEGRITY_SCAN_QUIET_SECONDS", 0.2)
+    monkeypatch.setattr(bootstrap, "_run_background_integrity_scan", too_long)
+    with closing(sqlite3.connect(path)) as conn:
+        bootstrap._dispatch_background_integrity_scan(conn, SPEC)
+    bootstrap.join_background_integrity_scans(30)
+    pauses = [later - earlier for earlier, later in zip(tries, tries[1:])]
+    assert len(pauses) == 3 and pauses[0] >= 0.4 and pauses[1] >= 0.8 and pauses[2] >= 1.6
+
+
+def test_both_indexes_are_checked_in_one_quiet_time(tmp_path, monkeypatch):
+    path = fill(tmp_path / "lcm.db", 200)
+    make_due(path)
+    monkeypatch.setattr(bootstrap, "INTEGRITY_SCAN_QUIET_SECONDS", 1.2)
+    began = time.monotonic()
+    with closing(sqlite3.connect(path)) as conn:
+        for spec in (SPEC, build_nodes_fts_spec()):
+            bootstrap._dispatch_background_integrity_scan(conn, spec)
+    bootstrap.join_background_integrity_scans(30)
+    assert 1.2 <= time.monotonic() - began < 2.4
+    assert all(time.time() - float(value) < 60 for value in marks(path, "fts_integrity_checked").values())
