@@ -568,27 +568,23 @@ def test_another_process_waits_no_longer_than_the_limit(tmp_path):
     assert contents(path) == ["probe"] and not marks(path, "fts_integrity_failed")
 
 
-def test_a_check_that_is_too_long_gets_more_time_after_a_longer_quiet(tmp_path, monkeypatch):
-    path, tries, limits, ages = fill(tmp_path / "lcm.db", 1), [], [], []
+def test_an_index_that_is_too_large_is_tried_once_and_named(tmp_path, monkeypatch):
+    path, tries = fill(tmp_path / "lcm.db", 1), []
     make_due(path, 24 * 9)
-
-    def too_long(*args):
-        tries.append(time.monotonic())
-        limits.append(args[-1])
-        with closing(sqlite3.connect(path)) as conn:
-            ages.append(bootstrap.index_check_ages(conn)["messages_fts"][1])
-        return "too long" if len(tries) < 5 else None
-
-    assert bootstrap.INTEGRITY_SCAN_LONGEST_SECONDS * 1000 < bootstrap.SQLITE_BUSY_TIMEOUT_MS
     monkeypatch.setattr(bootstrap, "INTEGRITY_SCAN_QUIET_SECONDS", 0.1)
-    monkeypatch.setattr(bootstrap, "_run_background_integrity_scan", too_long)
+    monkeypatch.setattr(bootstrap, "_run_background_integrity_scan", lambda *args: tries.append(args) or "too long")
     with closing(sqlite3.connect(path)) as conn:
         bootstrap._dispatch_background_integrity_scan(conn, SPEC)
-    bootstrap.join_background_integrity_scans(30)
-    pauses = [later - earlier for earlier, later in zip(tries, tries[1:])]
-    assert limits == [4, 8, 16, 25, 25]
-    assert all(pause >= 0.2 * 2 ** i for i, pause in enumerate(pauses)) and len(pauses) == 4
-    assert ages == ["overdue"] * 4 + ["too large"]
+        limit = time.monotonic() + 20
+        while bootstrap.index_check_ages(conn)["messages_fts"][1] != "too large":
+            assert time.monotonic() < limit
+            time.sleep(0.01)
+        time.sleep(0.5)
+        assert bootstrap._dispatch_background_integrity_scan(conn, SPEC)  # the next chat opens the store
+        time.sleep(0.5)
+        assert len(tries) == 1
+        bootstrap.join_background_integrity_scans(5, stop=True)
+        assert (path, "messages_fts") not in bootstrap._integrity_scan_threads
 
 
 def test_a_check_that_was_interrupted_waits_for_a_longer_quiet_each_time(tmp_path, monkeypatch):
@@ -597,16 +593,15 @@ def test_a_check_that_was_interrupted_waits_for_a_longer_quiet_each_time(tmp_pat
     monkeypatch.setattr(bootstrap, "INTEGRITY_SCAN_LONGEST_QUIET_SECONDS", 0.4)
 
     def interrupted(*args):
-        tries.append((time.monotonic(), args[-1]))
+        tries.append(time.monotonic())
         return "busy" if len(tries) < 5 else None
 
     monkeypatch.setattr(bootstrap, "_run_background_integrity_scan", interrupted)
     with closing(sqlite3.connect(path)) as conn:
         bootstrap._dispatch_background_integrity_scan(conn, SPEC)
     bootstrap.join_background_integrity_scans(30)
-    pauses = [later[0] - earlier[0] for earlier, later in zip(tries, tries[1:])]
+    pauses = [later - earlier for earlier, later in zip(tries, tries[1:])]
     assert [pause >= least for pause, least in zip(pauses, (0.2, 0.4, 0.4, 0.4))] == [True] * 4 and pauses[3] < 1.5
-    assert {limit for _, limit in tries} == {4.0}  # only a check that was too long gets more time
 
 
 def test_the_checks_of_the_two_indexes_do_not_follow_each_other_directly(tmp_path, monkeypatch):

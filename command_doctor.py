@@ -854,7 +854,7 @@ def render_doctor(facts: DoctorFacts) -> str:
     if facts.index_checks_late:
         recommended_actions.append(
             f"the full check of the word index is overdue ({', '.join(facts.index_checks_late)}): leave Hermes open and idle "
-            "for a few minutes, with a very large store for half an hour. It starts when nobody has written for "
+            "for a few minutes. It starts when nobody has written for "
             f"{INTEGRITY_SCAN_QUIET_SECONDS:.0f} seconds. Each message that comes meanwhile stops it, and then it waits longer, "
             "up to about an hour")
     if facts.wal_reset_affected:
