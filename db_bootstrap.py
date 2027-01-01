@@ -2809,7 +2809,7 @@ def _record_integrity_checked(
 def index_check_ages(conn: sqlite3.Connection) -> dict[str, tuple[float | None, str]]:
     """For the doctor: how many days ago the last recorded deep check of each index passed, and what keeps the next one.
 
-    ``"overdue"``: a check has waited for a quiet time in this process, and the last pass is a week and one interval old
+    ``"overdue"``: a check is waiting for a quiet time in this process, and the last pass is a week and one interval old
     or not on record. ``"too large"``: then the longest check that we allow ourselves was too short as well. Reads only."""
     hours, ages, path = _integrity_check_interval_hours(), {}, _database_path_for_connection(conn)
     marks = dict(conn.execute("SELECT key, value FROM metadata WHERE key LIKE 'fts_integrity_checked_at:%'").fetchall())
@@ -2868,7 +2868,7 @@ INTEGRITY_SCAN_STALE_SECONDS = 15 * 60.0
 INTEGRITY_SCAN_CLAIM_BUSY_TIMEOUT_MS = 50
 
 # How long nobody may have written to the store before a due scan starts.
-INTEGRITY_SCAN_QUIET_SECONDS = 180.0
+INTEGRITY_SCAN_QUIET_SECONDS = 60.0
 # The longest that a first scan holds the write lock. Below the five seconds that another
 # process has for its last messages when it ends (_SESSION_END_SHUTDOWN_TIMEOUT_MS).
 INTEGRITY_SCAN_MAX_SECONDS = 4.0
@@ -2881,7 +2881,7 @@ _integrity_scan_lock = threading.Lock()
 # (db_path, table_name) -> daemon Thread. Exposed so tests can join a dispatched
 # scan deterministically; entries are removed when the scan thread exits.
 _integrity_scan_threads: dict[tuple[str, str], threading.Thread] = {}
-_integrity_scan_turn = threading.Lock()  # one deep check at a time in this process
+_integrity_scan_turn = threading.Lock()  # one deep check at a time in this process; nobody waits for it
 
 
 class _RunningScan:
@@ -3176,6 +3176,18 @@ def _last_write(db_path: str) -> tuple | None:
     return tuple(seen)
 
 
+def _read_ahead(db_path: str, spec: ExternalContentFtsSpec, stop: threading.Event) -> None:
+    """Read what the check will read, without any lock. With the file in memory it holds the write lock for a fifth of the time."""
+    try:
+        with closing(writer_connection(db_path, check_same_thread=False)) as conn:
+            conn.set_progress_handler(stop.is_set, 100_000)
+            for table, column in ((spec.content_table, spec.indexed_column), (f"{spec.table_name}_data", "block"),
+                                  (f"{spec.table_name}_docsize", "sz")):
+                conn.execute(f"SELECT sum(length({quote_sql_identifier(column)})) FROM {quote_sql_identifier(table)}").fetchone()
+    except sqlite3.DatabaseError:
+        pass  # stopped, or the check itself says what is wrong
+
+
 def _scan_in_a_quiet_time(
     db_path: str, spec: ExternalContentFtsSpec, stop: threading.Event, now: float | None
 ) -> None:
@@ -3184,7 +3196,9 @@ def _scan_in_a_quiet_time(
     quiet, limit, last, since = INTEGRITY_SCAN_QUIET_SECONDS, INTEGRITY_SCAN_MAX_SECONDS, None, time.monotonic()
     try:
         while not stop.wait(quiet / 6):
-            with _integrity_scan_turn:
+            if not _integrity_scan_turn.acquire(blocking=False):
+                continue  # another check runs: a stop must not wait for it
+            try:
                 seen = _last_write(db_path)
                 if seen is None:
                     return
@@ -3193,12 +3207,17 @@ def _scan_in_a_quiet_time(
                 last = seen
                 if time.monotonic() - since < quiet:
                     continue
+                _read_ahead(db_path, spec, stop)
+                if stop.is_set() or _last_write(db_path) != seen:
+                    continue  # somebody wrote meanwhile: the next look sees it
                 again = _run_background_integrity_scan(
                     db_path, spec, time.time() if now is None else now, stop, due_since, limit)
                 last = _last_write(db_path)
                 if again is None:
                     _own_scan_writes[db_path] = last  # our own marks: the next index need not wait again
                     return
+            finally:
+                _integrity_scan_turn.release()
             since = time.monotonic()
             if again == "too long":  # the longer nobody wrote, the less likely is a write of another process now
                 threading.current_thread().lcm_too_long = limit >= INTEGRITY_SCAN_LONGEST_SECONDS
@@ -3247,14 +3266,16 @@ def _dispatch_background_integrity_scan(
 
 
 def join_background_integrity_scans(
-    timeout: float | None = None, *, include_backfills: bool = True, stop: bool = False
+    timeout: float | None = None, *, include_backfills: bool = True, stop: bool = False,
+    only: sqlite3.Connection | None = None,
 ) -> None:
-    """Block until the background integrity scans finish; ``stop``: end them now, the next opening notes them again.
+    """Block until the background integrity scans finish, ``only``: those of this connection's store.
 
-    Without ``stop`` it is a test/diagnostic helper, so callers can deterministically observe the marker or
+    ``stop``: end them now, the next opening notes them again. Without ``stop`` it is a test/diagnostic helper, so callers can deterministically observe the marker or
     failure flag a scan writes: it waits for the quiet time, too."""
+    path = None if only is None else _database_path_for_connection(only)
     with _integrity_scan_lock:
-        threads = list(_integrity_scan_threads.values())
+        threads = [thread for key, thread in _integrity_scan_threads.items() if path in (None, key[0])]
     if stop:
         for thread in threads:
             thread.lcm_stop.set()

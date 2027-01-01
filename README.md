@@ -724,12 +724,14 @@ Hermes' terminal and desktop app show the full one. The short doctor also leaves
 chats would wait for them: SQLite's check of the file, and the full check of the word index. The full doctor in the
 terminal or desktop app runs both. LCM-X also runs the full check of the word index by itself. It becomes due when
 Hermes opens the store and the last one is at least a day old (`LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS` changes that
-time; a negative value means never), and it starts when nobody has written to the store for three minutes. As soon as
-somebody writes, it stops and tries again later. Another Hermes process that writes just then waits for it, so the check
-also stops after four seconds. A large store gets more time after a longer quiet, up to 25 seconds after about 45 minutes.
-The line `index_checks` in `/lcm doctor` says when each index was last checked. `overdue` there means that the check found
-no quiet time for a week, and `too large` that 25 seconds are not enough: then only the full doctor checks this index, and
-nobody can write while it does.
+time; a negative value means never), and it starts when nobody has written to the store for a minute. So a Hermes that
+is never open and idle for that long does not run it. As soon as this Hermes writes, the check stops and tries again
+later. Another Hermes process that writes just then waits for it, so the check also stops after four seconds. A large
+store gets more time after a longer quiet, up to 25 seconds after about 15 minutes.
+
+The line `index_checks` in `/lcm doctor` says when the last of these checks passed; a full doctor is not counted there.
+`overdue` means that it is more than a week ago and the next one waits for its quiet minute. `too large` means that 25
+seconds were not enough either: then only the full doctor checks this index, and nobody can write while it does.
 
 All other `/lcm` commands list, copy, change or delete stored data and are locked. Hermes lets everybody who may
 talk to the agent type them, also in a group, unless you list admins there (`group_allow_admin_from`). This
@@ -832,7 +834,7 @@ use the default with one WARNING per process. `/lcm doctor` shows the effective
 | `LCM_NEW_SESSION_RETAIN_DEPTH` | `2` | DAG depth retained after manual `/new` (`-1` all, `0` none); no Hermes from 1.0.3 on triggers this, so after `/new` all summaries stay |
 | `LCM_DATABASE_PATH` | auto | SQLite database path. Empty config resolves to `HERMES_HOME/lcm.db`; plugin installs or operators may set this env var to another profile-scoped path such as `${HOME}/.hermes/hermes-lcm.db`. |
 | `LCM_ALLOW_SHARED_DATABASE` | false | Allow a profile to deliberately open a database outside its own default path, even if the store has another profile's stamp. |
-| `LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS` | `24` | Hours after which an FTS5 deep integrity-check (O(index size)) is due when the store is opened. `0`: due at every opening; a negative value: never. A due check waits for three minutes without a write and gives way to every write. Structural checks always run at the opening. |
+| `LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS` | `24` | Hours after which an FTS5 deep integrity-check (O(index size)) is due when the store is opened. `0`: due at every opening; a negative value: never. A due check waits for a minute without a write and gives way to every write of its own Hermes process. Structural checks always run at the opening. |
 | `LCM_ENABLE_SLASH_COMMAND` | unset | Unset: `/lcm status`, `map`, `doctor` and `help` answer, in chat apps in a short form. `1` unlocks every `/lcm` command and the full answers for everybody who may type commands; `0` takes `/lcm` away |
 | `LCM_EMBEDDING_AUTO_CATCHUP_ENABLED` | `true` | Register missing or changed cloud profiles and catch up in bounded background passes; with FastEmbed, also embed a turn's new messages right after the turn. When catch-up is inactive, registered summary profiles use single-pass maintenance and cloud chunks require manual backfill |
 

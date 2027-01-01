@@ -175,6 +175,44 @@ def test_a_write_of_every_store_gets_the_lock_in_the_middle_of_a_check(tmp_path,
     assert not marks(path, "fts_integrity_failed") and marks(path, "probe") == {"probe": "x"}
 
 
+@pytest.mark.parametrize("write", (
+    lambda conn: conn.executemany("INSERT INTO metadata(key, value) VALUES(?, 'x')", [("probe",)]),
+    lambda conn: conn.executescript("BEGIN IMMEDIATE; INSERT INTO metadata(key, value) VALUES('probe', 'x'); COMMIT;"),
+    lambda conn: conn.execute("PRAGMA wal_checkpoint(TRUNCATE)"),
+), ids=("executemany", "executescript", "a checkpoint"))
+def test_every_way_to_write_ends_a_check(tmp_path, long_check, write):
+    path = fill(tmp_path / "lcm.db", 1500)
+    make_due(path)
+    begun = long_check(quiet=0.2)
+    with closing(bootstrap.writer_connection(path)) as conn:
+        assert bootstrap._dispatch_background_integrity_scan(conn, SPEC)
+        assert begun.wait(10)
+        began = time.monotonic()
+        write(conn)
+        conn.commit()
+        assert time.monotonic() - began < 0.15  # SQLite's own wait alone looks again only after up to 0.1 s
+        assert not bootstrap._running_integrity_scans
+        bootstrap.join_background_integrity_scans(stop=True)
+    assert not marks(path, "fts_integrity_failed")
+
+
+def test_a_check_waits_for_nobody_and_is_not_done_twice(tmp_path, long_check):
+    path = fill(tmp_path / "lcm.db", 300)
+    make_due(path)
+    begun, due = long_check(seconds=0), time.time()
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("BEGIN IMMEDIATE")  # another process writes just now
+        began = time.monotonic()
+        assert bootstrap._run_background_integrity_scan(path, SPEC, time.time(), None, due) == "busy"
+        assert time.monotonic() - began < 5  # 50 ms; these tests wait at least a second for every lock
+        conn.rollback()
+        bootstrap._record_integrity_checked(conn, SPEC)  # and its own check of the same index has passed meanwhile
+        conn.commit()
+    passed = marks(path)
+    assert bootstrap._run_background_integrity_scan(path, SPEC, time.time(), None, due) is None
+    assert not begun.is_set() and marks(path) == passed
+
+
 def test_reading_does_not_stop_a_check(tmp_path, long_check):
     path = fill(tmp_path / "lcm.db", 1500)
     make_due(path)
@@ -252,19 +290,25 @@ def test_leaving_the_chat_and_the_process_during_a_check_loses_nothing(tmp_path,
     assert not marks(path, "fts_integrity_failed")
 
 
-@pytest.mark.parametrize("running", (True, False), ids=("running", "waiting"))
-def test_unload_and_repair_end_a_check_at_once(tmp_path, long_check, running):
-    path = fill(tmp_path / "lcm.db", 1500)
+@pytest.mark.parametrize("state", ("running", "waiting", "behind the check of another store"))
+def test_unload_and_repair_end_a_check_at_once(tmp_path, long_check, state):
+    path, other = fill(tmp_path / "lcm.db", 1500), fill(tmp_path / "other.db", 1500)
     for end in (lambda: bootstrap.join_background_db_workers_for_paths([path], 5),
-                lambda: bootstrap.join_background_integrity_scans(stop=True)):
+                lambda: bootstrap.join_background_integrity_scans(stop=True, only=store.connection)):
         make_due(path)
-        begun = long_check(seconds=30, quiet=0 if running else 180)
-        with closing(MessageStore(path)):
-            assert not running or begun.wait(10)
+        make_due(other)
+        begun = long_check(seconds=30, quiet=180 if state == "waiting" else 0)
+        with closing(MessageStore(other if state.startswith("behind") else path)):
+            assert state == "waiting" or begun.wait(10)
+            store = MessageStore(path)
+            time.sleep(0.2)
             began = time.monotonic()
             assert end() is not False
             assert time.monotonic() - began < 2
-            assert not [key for key, thread in bootstrap._integrity_scan_threads.items() if key[0] == path and thread.is_alive()]
+            alive = {key[0] for key, thread in bootstrap._integrity_scan_threads.items() if thread.is_alive()}
+            assert alive == ({other} if state.startswith("behind") else set())  # the other store's check goes on
+            store.close()
+        bootstrap.join_background_integrity_scans(stop=True)
         assert not marks(path, "fts_integrity_failed")
 
 
@@ -316,6 +360,11 @@ def test_a_chat_that_never_rests_is_not_told_that_all_is_well(tmp_path, long_che
         monkeypatch.setattr(bootstrap, "_last_write", lambda path: object())  # nor while the doctor runs
         in_a_chat = command_public.answer("doctor", "telegram", lambda: command._doctor_text(engine))
         full = command._doctor_text(engine)
+        for thread in bootstrap._integrity_scan_threads.values():
+            thread.lcm_too_long = True
+        too_large = command_public.answer("doctor", "telegram", lambda: command._doctor_text(engine)).splitlines()
+        assert "index_checks: messages_fts 9.0 days ago (too large); nodes_fts 9.0 days ago (too large)" in too_large
+        assert "status: ok" in too_large  # nothing that waiting would help
         assert "status: action-recommended" in in_a_chat.splitlines()
         assert "index_checks: messages_fts 9.0 days ago (overdue); nodes_fts 9.0 days ago (overdue)" in in_a_chat.splitlines()
         assert "index_checks: messages_fts 9.0 days ago (overdue); nodes_fts 9.0 days ago (overdue)" in full.splitlines()

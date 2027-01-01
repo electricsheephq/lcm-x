@@ -853,9 +853,9 @@ def render_doctor(facts: DoctorFacts) -> str:
         recommended_actions.append(facts.embedding_action)
     if facts.index_checks_late:
         recommended_actions.append(
-            f"the full check of the word index is overdue ({', '.join(facts.index_checks_late)}): it starts when nobody has "
-            f"written for {INTEGRITY_SCAN_QUIET_SECONDS / 60:.0f} minutes and gives way to every message, so leave Hermes open "
-            "and idle for a while")
+            f"the full check of the word index is overdue ({', '.join(facts.index_checks_late)}): leave Hermes open and idle "
+            "for a few minutes, in a very large store for a quarter of an hour. It starts when nobody has written for "
+            f"{INTEGRITY_SCAN_QUIET_SECONDS:.0f} seconds, and a message that comes meanwhile stops it")
     if facts.wal_reset_affected:
         recommended_actions.append(SQLITE_WAL_RESET_ACTION)
     native_state, native_words = facts.native_compaction
