@@ -3,6 +3,7 @@
 import hashlib
 import sqlite3
 
+from hermes_lcm import db_bootstrap
 from tests.compat.helpers import PREVIOUS_GA, READERS, open_engine, run_old
 
 
@@ -55,6 +56,8 @@ def test_previous_ga_store_upgrades_without_row_changes(tmp_path, old_tree, host
         tables = {r[0] for r in conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
         assert not tables & TABLES
+        # The indexes that the old store lacks are built in the background, and their end writes two of these tables.
+        assert db_bootstrap.join_background_db_workers_for_paths([store.db_path], timeout=60)
         before = _snapshot(conn, tables)
         version = conn.execute("SELECT value FROM metadata WHERE key='schema_version'").fetchone()
         store.ensure_ingest_ledger()
