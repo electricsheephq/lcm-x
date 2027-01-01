@@ -2892,7 +2892,6 @@ class _RunningScan:
 
 
 _own_scan_claims: dict[tuple[str, str], float] = {}  # the last claim of this process by (db_path, table_name)
-_own_scan_writes: dict[str, tuple | None] = {}  # what _last_write saw after this process's last scan
 _running_integrity_scans: dict[str, _RunningScan] = {}  # by database path; every write of a StoreConnection looks here
 
 
@@ -2904,7 +2903,9 @@ def _stop_the_check_for(conn: sqlite3.Connection, sql: str) -> None:
     scan = _running_integrity_scans.get(_database_path_for_connection(conn))
     if scan is not None and scan.thread != threading.get_ident() and not scan.give_way.is_set():
         scan.give_way.set()
-        scan.over.wait(1.0)  # milliseconds; SQLite's own wait, which follows, looks again only after up to 0.1 s
+        # Milliseconds, and SQLite's own wait, which follows, looks again only after up to 0.1 s. Not longer: a count of all
+        # rows, at the start of the check, cannot be stopped, but it holds no lock.
+        scan.over.wait(0.1)
 
 
 def _background_integrity_enabled() -> bool:
@@ -3202,7 +3203,7 @@ def _scan_in_a_quiet_time(
                 seen = _last_write(db_path)
                 if seen is None:
                     return
-                if seen != last and seen != _own_scan_writes.get(db_path):
+                if seen != last:  # also our marks for the other index: never two checks directly after each other
                     since = time.monotonic()
                 last = seen
                 if time.monotonic() - since < quiet:
@@ -3212,9 +3213,7 @@ def _scan_in_a_quiet_time(
                     continue  # somebody wrote meanwhile: the next look sees it
                 again = _run_background_integrity_scan(
                     db_path, spec, time.time() if now is None else now, stop, due_since, limit)
-                last = _last_write(db_path)
                 if again is None:
-                    _own_scan_writes[db_path] = last  # our own marks: the next index need not wait again
                     return
             finally:
                 _integrity_scan_turn.release()

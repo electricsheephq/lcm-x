@@ -442,14 +442,24 @@ def test_a_check_that_is_too_long_gets_more_time_after_a_longer_quiet(tmp_path, 
     assert ages == ["overdue"] * 4 + ["too large"]
 
 
-def test_both_indexes_are_checked_in_one_quiet_time(tmp_path, monkeypatch):
-    path = fill(tmp_path / "lcm.db", 200)
+def test_the_checks_of_the_two_indexes_do_not_follow_each_other_directly(tmp_path, monkeypatch):
+    """Another process that waits for the lock would otherwise wait for both."""
+    path, ran = fill(tmp_path / "lcm.db", 200), []
     make_due(path)
-    monkeypatch.setattr(bootstrap, "INTEGRITY_SCAN_QUIET_SECONDS", 2.4)
-    began = time.monotonic()
+    real = bootstrap._run_background_integrity_scan
+
+    def run(*args):
+        began = time.monotonic()
+        answer = real(*args)
+        ran.append((began, time.monotonic(), answer))
+        return answer
+
+    monkeypatch.setattr(bootstrap, "_run_background_integrity_scan", run)
+    monkeypatch.setattr(bootstrap, "INTEGRITY_SCAN_QUIET_SECONDS", 1.2)
     with closing(sqlite3.connect(path)) as conn:
         for spec in (SPEC, build_nodes_fts_spec()):
             bootstrap._dispatch_background_integrity_scan(conn, spec)
-    bootstrap.join_background_integrity_scans(30)
-    assert 2.4 <= time.monotonic() - began < 4.8
+    bootstrap.join_background_integrity_scans(60)
+    (_, first_end, _), (second_begin, _, _) = ran
+    assert second_begin - first_end >= 1.0 and [answer for *_, answer in ran] == [None, None]
     assert all(time.time() - float(value) < 60 for value in marks(path, "fts_integrity_checked").values())

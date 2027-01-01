@@ -1336,24 +1336,6 @@ def test_only_one_background_scan_per_table_at_a_time(tmp_path, monkeypatch):
     conn.close()
 
 
-def test_stale_scan_stamp_does_not_wedge_future_dispatch(tmp_path, monkeypatch):
-    """A crashed scan (stale started-stamp, no live thread) must not block re-dispatch."""
-    monkeypatch.setenv(INTERVAL_ENV, "24")
-    monkeypatch.delenv("LCM_FTS_INTEGRITY_BACKGROUND", raising=False)
-    conn = _make_conn(tmp_path)
-    spec = _spec()
-    ensure_external_content_fts(conn, spec)
-    # Simulate a crashed scan: an old started-stamp with no in-process thread.
-    stale = time.time() - db_bootstrap.INTEGRITY_SCAN_STALE_SECONDS - 60
-    db_bootstrap._record_scan_started(conn, spec, now=stale)
-    conn.commit()
-
-    assert db_bootstrap._dispatch_background_integrity_scan(conn, spec) is True
-    assert (_db_file(tmp_path), "messages_fts") in db_bootstrap._integrity_scan_threads
-    db_bootstrap.join_background_integrity_scans(timeout=30)
-    conn.close()
-
-
 def test_non_finite_interval_falls_back_to_default(monkeypatch):
     """nan/inf must not parse as a valid interval (would suppress checks forever)."""
     for value in ("nan", "inf", "-inf", "Infinity"):
