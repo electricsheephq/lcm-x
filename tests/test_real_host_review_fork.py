@@ -39,14 +39,14 @@ PROBE = textwrap.dedent(r"""
 
     chat, key = "chat", "agent:main:telegram:dm:777"
     runtime = {"api_key": "synthetic-key", "base_url": "https://provider.invalid/v1", "provider": "custom"}
-    summaries, sent, binds = {"review": 0, "chat": 0}, [], []
+    summaries, sent, binds, under_review = {"review": 0, "chat": 0}, [], [], []
 
     def reviewing():
         return threading.current_thread() is not threading.main_thread() and bool(binds)
 
     def summary(*args, **kwargs):  # the summary model, for LCM-X and for Hermes' own compressor
         asked = json.dumps(kwargs.get("messages"), default=str)
-        whose = "review" if "review-file" in asked else "chat"
+        whose = "review" if under_review else "chat"
         summaries[whose] += 1
         text = f"The {whose} went through: " + " ".join(sorted(set(re.findall(r"\[([ua]-\w+)\]", asked)))) + "\nExpand for details about: it"
         if nonce := re.search(r'<lcm-summary nonce=\\"([0-9a-f]+)\\">', asked):
@@ -166,12 +166,14 @@ PROBE = textwrap.dedent(r"""
                     report.update(at_init=changed(before, first), at_detach=changed(first, quiet()), own_engine=fork.context_compressor is not engine,
                                   fork_engine=fork.context_compressor.bound_session_id, enabled=fork.compression_enabled)
                     report["detached"] = quiet()
+                    under_review.append(True)
 
                 background_review._detach_fork_compression = watched
                 start, trace = time.monotonic(), len(log.getvalue())
                 agent._spawn_background_review_now(messages_snapshot=list(view), review_skills=True)
                 while worker := next((t for t in threading.enumerate() if t.name == "bg-review"), None):
                     worker.join(120)
+                under_review.clear()
                 fork = binds[0].context_compressor
                 lines = log.getvalue()[trace:].splitlines()
                 report.update(
