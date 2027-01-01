@@ -5,7 +5,7 @@ import sqlite3
 
 import pytest
 
-from hermes_lcm import command, embedding_maintenance as maintenance, embedding_provider as providers
+from hermes_lcm import command, embedding_maintenance as maintenance, embedding_provider as providers, tools
 from hermes_lcm.command import handle_lcm_command
 from hermes_lcm.dag import SummaryNode
 from tests.test_recall_partial_index import FILLING, ask, engine as engine, index, say
@@ -214,3 +214,40 @@ def test_a_failure_that_may_pass_marks_nothing(engine, model, failure):
     model.works, model.fails = True, staticmethod(lambda texts: False)
     index(engine)
     assert set(ids) <= indexed(engine) and kept_back(engine) == []
+
+
+def test_a_long_text_is_not_set_aside_while_every_long_text_fails(engine, model):
+    """A lack of memory can stop long texts only; the text at fault is the one that fails while others its length pass."""
+    good = " ".join(f"sentence {n} about the garden" for n in range(40))
+    ids = say(engine, "chat", good, f"{BAD} remark", "plain remark")
+    model.error = MemoryError("temporary allocation failure")
+    model.fails = staticmethod(lambda texts: any(BAD in text or len(text) > 500 for text in texts))
+    for _ in range(6):  # with the batch, then each one alone
+        maintenance.run_incremental_embedding_pass(engine._store.db_path, engine._config)
+    marked = {row[0]: row[2].startswith("not_indexable: ") for row in kept_back(engine)}
+    assert marked == {f"{ids[0]}:0": False, f"{ids[1]}:0": True}
+    assert indexed(engine) == {ids[2]}  # the short ones are not kept back by it
+
+    model.fails = staticmethod(lambda texts: any(BAD in text for text in texts))
+    index(engine)
+    assert indexed(engine) == {ids[0], ids[2]}
+    assert [row[0] for row in kept_back(engine)] == [f"{ids[1]}:0"]
+
+
+def test_new_messages_join_the_proven_range_in_one_pass_next_to_a_marked_one(engine, model):
+    ids = say(engine, "chat", *(f"{BAD if n == 5 else 'plain'} remark {n}" for n in range(40)))
+    index(engine)
+    index(engine)
+    [later] = say(engine, "chat", "one more plain remark")
+    maintenance.run_incremental_embedding_pass(engine._store.db_path, engine._config)
+    assert proven_range(engine) == (ids[0], later)
+
+
+def test_doctor_lists_a_bad_summary(engine, model):
+    nodes = [engine._dag.add_node(SummaryNode(
+        session_id="chat", depth=0, summary=f"{BAD if n == 3 else 'plain'} summary {n}", created_at=1.0, latest_at=1.0,
+    )) for n in range(10)]
+    say(engine, "chat", "plain remark")
+    index(engine)
+    readiness = tools._embedding_readiness(engine, {"available": True, "provider": "fastembed"})
+    assert f"coverage: {len(nodes) - 1}/{len(nodes)} summaries; not indexable 1;" in readiness

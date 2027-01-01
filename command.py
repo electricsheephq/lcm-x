@@ -3178,21 +3178,35 @@ def _not_indexable_count(conn, identity_hash) -> int:
     ).fetchone()[0])
 
 
-def _local_model_encodes(provider) -> bool:
-    """Whether the model works at all, so that a text which failed alone is itself at fault."""
-    try:
-        return bool(provider.embed_query("warmup"))
-    except Exception:
+def _local_model_encodes(provider, document) -> bool:
+    """Whether the model encodes a neutral text about as long as ``document``, so that its content is at fault.
+
+    A single test word would pass while every long text fails, e.g. for lack of memory. In that case the shorter
+    texts must still go out in this pass: two failures in a row open the provider's circuit breaker, so the word is
+    encoded before the long text and once more after it has failed.
+    """
+    def encodes(words):
+        try:
+            return bool(provider.embed_documents([" ".join(["word"] * words)]))
+        except Exception:
+            return False
+
+    _embedded_id, text, tokens = document
+    if not encodes(1):
         return False
+    if encodes(max(1, tokens, len(text) // len("word "))):
+        return True
+    encodes(1)
+    return False
 
 
-def _failed_alone_reason(conn, identity_hash, embedded_id, provider, exc: Exception, reason: str) -> str:
+def _failed_alone_reason(conn, identity_hash, document, provider, exc: Exception, reason: str) -> str:
     """Mark the reason of a text that was sent alone: first as failed alone, the next time as not indexable."""
-    if isinstance(exc, (ProviderPreDispatchError, LocalEmbeddingTimeout)) or not _local_model_encodes(provider):
+    if isinstance(exc, (ProviderPreDispatchError, LocalEmbeddingTimeout)) or not _local_model_encodes(provider, document):
         return reason
     before = conn.execute(
         "SELECT last_error FROM lcm_embedding_backfill_inflight WHERE identity_hash=? AND embedded_id=?",
-        (identity_hash, embedded_id),
+        (identity_hash, document[0]),
     ).fetchone()
     again = before is not None and str(before[0] or "").startswith(_FAILED_ALONE_MARK)
     return (_NOT_INDEXABLE_MARK if again else _FAILED_ALONE_MARK) + reason
@@ -4555,7 +4569,7 @@ def _embedding_backfill_summary_run(
                         failed_indexes = indexes_by_request[latest_request_id] - accepted_indexes
                         failed.extend((batch[index][0], reason) for index in failed_indexes)
                         inflight_error = (
-                            _failed_alone_reason(conn, identity, batch[0][0], provider, exc, reason)
+                            _failed_alone_reason(conn, identity, batch[0], provider, exc, reason)
                             if one_by_one and failed_indexes else reason
                         )
                         if cloud_rejection and status_code == 400:
@@ -4788,6 +4802,10 @@ def _not_indexable_chunks(conn: sqlite3.Connection, identity_hash: str | None) -
         )}
     except sqlite3.OperationalError:
         return {}  # table not created yet
+
+
+def _not_indexable_messages(conn: sqlite3.Connection, identity_hash: str | None) -> set[int]:
+    return set(_not_indexable_chunks(conn, identity_hash).values())
 
 
 _CHUNK_PARTIAL_WARNED = set()
@@ -5170,7 +5188,10 @@ def _chunk_gapfill_ranges(conn, identity_hash, bounds, revision, policy, *, cove
 
 def _chunk_gapfill_rows(conn, identity_hash, bounds, policy, limit, *, record_progress=False,
                         gap_page_size=None, gap_scan_state=None):
-    """Scan new territory once; revisit unpublished candidates by id until covered."""
+    """Scan new territory once; revisit unpublished candidates by id until covered.
+
+    ``gap_scan_state["not_indexable"]`` are the messages with a chunk that cannot be encoded: they are no gap, and
+    their other chunks stay in the partial-message record. The caller reads them, so that the walk costs no more."""
     low, high = bounds
     coverage = (gap_scan_state or {}).get("coverage")
     low_band = coverage and coverage[2] == policy and low < coverage[0]
@@ -5240,9 +5261,8 @@ def _chunk_gapfill_rows(conn, identity_hash, bounds, policy, limit, *, record_pr
         ceiling = scan.get("ceiling", ceiling)
     roles = "'assistant', 'user', 'tool'" if policy == "heads" else "'assistant', 'user'"
     page_size = max(1, min(gap_page_size or limit, limit))
-    # A message with a chunk that cannot be encoded is no gap; its other chunks stay in the partial-message record.
-    not_indexable = sorted(set(_not_indexable_chunks(conn, identity_hash).values()))
-    settled = f"AND store_id NOT IN ({','.join(map(str, not_indexable))}) " if not_indexable else ""
+    not_indexable = (gap_scan_state or {}).get("not_indexable")
+    settled = f"AND store_id NOT IN ({','.join(map(str, sorted(not_indexable)))}) " if not_indexable else ""
     if gap_scan_state is not None:
         gap_scan_state["unproven"] = True
     candidates = []
@@ -5464,7 +5484,8 @@ def _validate_cloud_chunk_metadata(config, db_path):
         policy = normalize_content_policy(getattr(config, "embedding_content_policy", ""))
         bounds = _chunk_cursor(conn, identity)
         coverage = _chunk_coverage(conn, identity, bounds[0]) if bounds else None
-        state = {"metadata_only": True, "coverage": coverage}
+        state = {"metadata_only": True, "coverage": coverage,
+                 "not_indexable": _not_indexable_messages(conn, identity)}
         ranges = _chunk_gapfill_ranges(conn, identity, bounds, _chunk_policy_revision(conn, identity),
                                        policy, coverage=coverage)
         for band in _chunk_gapfill_order(conn, identity, ranges, state, True):
@@ -5544,7 +5565,7 @@ def _chunk_frontier_rows(
     unproven = False
     gap_ranges = _chunk_gapfill_order(conn, identity_hash, gap_ranges, gap_scan_state, record_progress)
     for band in gap_ranges:
-        gap_scan_state["coverage"] = coverage
+        gap_scan_state.update(coverage=coverage, not_indexable=_not_indexable_messages(conn, identity_hash))
         for row in _chunk_gapfill_rows(
             conn, identity_hash, band, policy, min(history_limit, _CHUNK_HISTORY_SCAN_MESSAGES),
             record_progress=record_progress, gap_page_size=gap_page_size, gap_scan_state=gap_scan_state,
@@ -6589,7 +6610,7 @@ def _chunk_backfill_run(
                         failed_indexes = indexes_by_request[latest_request_id] - accepted_indexes
                         failed.extend((batch[index][0], reason) for index in failed_indexes)
                         inflight_error = (
-                            _failed_alone_reason(conn, identity, batch[0][0], provider, exc, reason)
+                            _failed_alone_reason(conn, identity, batch[0], provider, exc, reason)
                             if one_by_one and failed_indexes else reason
                         )
                         if (cloud_rejection and status_code == 400) or (spent_split and hold_rejections):
@@ -6679,10 +6700,12 @@ def _chunk_backfill_run(
         if incremental and not retry_uncertain and pending == embedded and not (error or failed or skipped or stop_reason):
             bounds = _chunk_cursor(conn, identity)
             coverage = _chunk_coverage(conn, identity, bounds[0]) if bounds else None
+            not_indexable = _not_indexable_chunks(conn, identity)
             if (coverage and coverage[2] == policy and coverage[0] <= bounds[0] and coverage[1] < bounds[1]
                     and _chunk_policy_revision(conn, identity) >= CHUNK_POLICY_REVISION
-                    and not _chunk_inflight_ids(conn, identity)):
-                state = {"metadata_only": True, "coverage": coverage}
+                    and _chunk_inflight_ids(conn, identity) <= not_indexable.keys()):
+                state = {"metadata_only": True, "coverage": coverage,
+                         "not_indexable": set(not_indexable.values())}
                 list(_chunk_gapfill_rows(conn, identity, (coverage[1] + 1, bounds[1]), policy,
                                         _CHUNK_HISTORY_SCAN_MESSAGES, record_progress=True, gap_scan_state=state))
                 _record_chunk_gapfill_walk(conn, identity, state)
