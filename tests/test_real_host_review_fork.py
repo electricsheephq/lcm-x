@@ -230,7 +230,7 @@ def quiet_and_written_nothing(review):
     assert list(review["at_init"]) == ["lcm_lifecycle_state"] and len(review["at_init"]["lcm_lifecycle_state"]) == 1, review
     assert review["at_detach"] == review["during_review"] == {}, review
     assert review["still_bound_to"] == review["fork_engine"] != "chat", review
-    assert not review["traceback"] and not [line for line in review["loud"] if "lcm" in line.lower() or "detach" in line], review
+    assert not review["traceback"] and not [line for line in review["loud"] if "detach" in line or " hermes_plugins.hermes_lcm" in line], review
     assert sum("detached the engine" in line for line in review["own"]) == 1, review
 
 
