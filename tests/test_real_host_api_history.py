@@ -49,13 +49,17 @@ PROBE = textwrap.dedent(r"""
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             asked, call = json.dumps(body["messages"]), None
+            summary = ("what was said about reading the note and reporting its contents to the user on each request"
+                       if streamed else "what was said")
             if nonce := re.search(r'<lcm-summary nonce=\\"([0-9a-f]+)\\">', asked):
-                text = f'<lcm-summary nonce="{nonce[1]}">\nwhat was said\nExpand for details about: it\n</lcm-summary>'
+                text = f'<lcm-summary nonce="{nonce[1]}">\n{summary}\nExpand for details about: it\n</lcm-summary>'
             elif not body.get("tools"):
-                text = "what was said\nExpand for details about: it"
+                text = f"{summary}\nExpand for details about: it"
             else:
                 now["step"] += 1
                 if now["step"] == 1:
+                    if streamed:
+                        report["visible"].append("what was said" in asked and "answer p0" not in asked)
                     text = f"I look first, {now['turn']}."
                     call = [{"id": f"call_{now['turn']}", "type": "function", "function": {"name": "read_file", "arguments": json.dumps({"path": str(home / "note.txt")})}}]
                 else:
@@ -129,8 +133,15 @@ PROBE = textwrap.dedent(r"""
             db.close()
 
     plain, stream, report = [], [], {}
+    streamed = sys.argv[3] == "stream"
+    if streamed:
+        report.update(coverage=[], visible=[])
     for n in range(int(sys.argv[2])):
-        ask(plain, f"p{n}")
+        ask(plain, f"p{n}", stream=streamed)
+        if streamed:
+            with sqlite3.connect(f"file:{home / 'lcm.db'}?mode=ro", uri=True) as db:
+                sources = db.execute("SELECT source_ids FROM summary_nodes WHERE source_type = 'messages'")
+                report["coverage"].append(sorted(sid for (ids,) in sources for sid in json.loads(ids)))
     report["plain"] = stored("question p0")
     if not words:
         for n in range(4):
@@ -147,7 +158,7 @@ PROBE = textwrap.dedent(r"""
 """)
 
 
-def run_probe(tmp_path, words, turns):
+def run_probe(tmp_path, words, turns, mode="plain"):
     home = tmp_path / "home"
     (home / "plugins").mkdir(parents=True)
     (home / "plugins" / "hermes-lcm-x").symlink_to(REPO_ROOT)
@@ -156,9 +167,10 @@ def run_probe(tmp_path, words, turns):
            "HERMES_DISABLE_LAZY_INSTALLS": "1", "PYTHONDONTWRITEBYTECODE": "1", "LCM_EMBEDDINGS_ENABLED": "false"}
     if words:
         # Keep the chat short while exercising the host's own threshold and summary route.
-        env.update(LCM_ABSOLUTE_THRESHOLD_TOKENS="22000", LCM_FRESH_TAIL_COUNT="4", LCM_LEAF_CHUNK_TOKENS="4000")
-    run = subprocess.run([python, "-c", PROBE, str(words), str(turns)], cwd=src or None, env=env, capture_output=True, text=True,
-                         timeout=280, check=False)
+        env.update(LCM_ABSOLUTE_THRESHOLD_TOKENS="22000", LCM_FRESH_TAIL_COUNT="4",
+                   LCM_LEAF_CHUNK_TOKENS="12000" if mode == "stream" else "4000")
+    run = subprocess.run([python, "-c", PROBE, str(words), str(turns), mode], cwd=src or None, env=env,
+                         capture_output=True, text=True, timeout=280, check=False)
     assert run.returncode == 0, run.stderr[-6000:]
     report = json.loads(run.stdout.strip().splitlines()[-1])
     if report == "no aiohttp":
@@ -186,3 +198,15 @@ def test_what_was_compacted_does_not_come_again(tmp_path):
     rows, summaries = report["plain"]
     assert summaries >= 2
     assert rows == [text for n in range(8) for text in turn(f"p{n}")]
+
+
+def test_a_streamed_chat_keeps_compacting(tmp_path):
+    report = run_probe(tmp_path, 3600, 10, "stream")
+    rows, summaries = report["plain"]
+    # The client resends everything. Reusing an earlier summary counts only if it reaches the model.
+    assert report["visible"][-3:] == [True] * 3
+    assert summaries >= 2
+    for ids in report["coverage"]:
+        assert ids == list(range(1, len(ids) + 1))
+        assert len(ids) % 4 in (0, 1)
+    assert rows == [text for n in range(10) for text in turn(f"p{n}")]

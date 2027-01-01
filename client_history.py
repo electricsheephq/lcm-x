@@ -11,6 +11,7 @@ import json
 from collections import defaultdict
 from typing import Any, Dict, List, Optional, Tuple
 
+from .compress_run import client_spans
 from .host_uid import _valid_uid
 from .store import _MESSAGE_SELECT_COLUMNS, _normalize_observed_at
 
@@ -88,6 +89,7 @@ class ClientHistoryMixin:
             places = dict(conn.execute(
                 "SELECT r.store_id, r.ordinal FROM messages m JOIN message_relations r ON r.store_id = m.store_id "
                 "WHERE m.session_id = ? AND r.kind = ?", (self._session_id, CLIENT_PLACE)))
+        streams = {}
         keys, ids, late, replies = [], [], defaultdict(list), []
         for stored in conn.execute(
                 f"SELECT {_MESSAGE_SELECT_COLUMNS} FROM messages WHERE session_id = ? AND role IN ('user', 'assistant') "
@@ -105,7 +107,10 @@ class ClientHistoryMixin:
             else:
                 replies.append(text)
                 if len(replies) > 1:  # A stream shows the texts of a turn as one answer.
-                    keys[-1].update((role, separator.join(replies)) for separator in (" ", "\n\n"))
+                    for separator in (" ", "\n\n"):
+                        joined = separator.join(replies)
+                        keys[-1].add((role, joined))
+                        streams[sid, joined] = ids[-len(replies)]
         if not keys and not late:
             return None
         whole = set().union(*keys)
@@ -120,10 +125,12 @@ class ClientHistoryMixin:
             wanted.extend((role, part) for part in parts)
             ends[i] = range(len(wanted) - len(parts), len(wanted))
         pairs = in_order(wanted, keys)
-        known, seen = {}, {}
+        known, seen, starts = {}, {}, {}
         for i, span in ends.items():
             if all(j in pairs for j in span):
                 known[i] = ids[pairs[span[-1]]]
+                first = ids[pairs[span[0]]]
+                starts[i] = streams.get((first, wanted[span[0]][1]), first)
                 if messages[i]["role"] == "user":
                     seen[pairs[span[0]]] = i
         others, digest = {}, hashlib.blake2b(digest_size=7)
@@ -138,4 +145,9 @@ class ClientHistoryMixin:
                 known[i] = row[0]
             else:
                 others[i] = place
+        # A map to the last row lets the leaf read the intervening calls and results from the store.
+        # Keep the first as well: no leaf may end inside the client's row.
+        spans = client_spans(self)
+        if spans is not None:
+            spans.update((i, (starts.get(i, last), last)) for i, last in known.items())
         return known, others

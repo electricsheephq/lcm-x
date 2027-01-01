@@ -33,6 +33,7 @@ from dataclasses import dataclass, field
 from typing import NamedTuple, Optional
 
 from .aux_session import _DELEGATE_SOURCE
+from .compress_run import client_spans
 from .config import host_message_uid_mode, identity_anchor_enabled, uid_recognition_enabled
 from .escalation import _THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS
 from .fresh_tail import tool_group_safe_end
@@ -1008,6 +1009,15 @@ class StoreCompleteMixin:
         while out:
             accounted = {s for m, ids in out for s in ids_of(m, ids)} | set(excluded) | ignored | passive
             last = max((s for m, ids in out for s in ids_of(m, ids)), default=0)
+            # A hidden call and its result belong to the same displayed answer as the final words.
+            # If the budget or a prepared boundary split a join, stop before its first stored row.
+            if spans := client_spans(self):
+                start = min((a for a, b in spans.values() if frontier < a <= last < b), default=None)
+                if start is not None:
+                    cut = next(i for i, (m, ids) in enumerate(out) if position(m, ids) >= start)
+                    del out[cut:]
+                    complete = False
+                    continue
             hole = next((int(row["store_id"]) for row in rows
                          if int(row["store_id"]) < last and int(row["store_id"]) not in accounted), None)
             cut = (next(i for i, (m, ids) in enumerate(out) if any(s > hole for s in ids_of(m, ids)))

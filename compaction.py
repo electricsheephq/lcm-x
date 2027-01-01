@@ -34,6 +34,7 @@ from threading import Lock, get_ident
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Literal, Optional
 
+from .compress_run import _CLIENT_SPANS, client_spans
 from .config import LCMConfig, host_message_uid_mode, uid_recognition_enabled
 from .dag import SummaryNode
 from .config import ingest_ledger_mode
@@ -1247,6 +1248,7 @@ class CompactionMixin:
         )
         copy_sources_scope = _UID_COPY_SOURCES.set({} if uid_binding is not None else None)
         covered_rows_scope = _COVERED_ROWS.set({})
+        client_scope = _CLIENT_SPANS.set((self, {}))
         leaf_budget_scope = None
         if getattr(self._config, "summary_input_stamps", False):
             leaf_budget_cache = _LeafBudgetCache()
@@ -1603,6 +1605,7 @@ class CompactionMixin:
             finally:
                 if thread_context is not None:
                     thread_context.compress_refusal = outer_refusal
+                _CLIENT_SPANS.reset(client_scope)
                 _COVERED_ROWS.reset(covered_rows_scope)
                 _UID_COPY_SOURCES.reset(copy_sources_scope)
                 _UID_DROP_INPUT.reset(uid_drop_scope)
@@ -3713,6 +3716,10 @@ class CompactionMixin:
             keep = next((i for i in range(end - 1, start - 1, -1) if working[i].get("role") != "tool"), start)
         # #2116: a row Hermes joined can be stored in parts; the first part stands in its place, the others anywhere up to F.
         parts = self._host_uid_joined_parts(working[start:end], through=frontier)
+        # A client resends even the prefix already under summaries, without Hermes' absorbed IDs.
+        if spans := client_spans(self):
+            parts.update((id(m), set(span)) for m in working[start:end]
+                         if (span := spans.get(id(m))) and span[1] <= frontier)
         others = {store_id for held in parts.values() for store_id in held - {min(held)}}
         merged_ids: set[int] = set()
         refused_replay, replay = False, None
@@ -3969,6 +3976,8 @@ class CompactionMixin:
         prior_carry = self._load_compression_carry_ranges() if self._compression_boundary_ingest_pending else ()
         try:
             state.working_messages = self._ingest_messages(messages, **({"host_pairs": host_pairs} if host_pairs else {}))
+            if spans := client_spans(self):
+                _CLIENT_SPANS.set((self, {id(state.working_messages[i]): span for i, span in spans.items()}))
             state.replay_messages = state.working_messages
             self._record_ingest_success()
         finally:  # #1127: ingest and reconcile, untimed by the sweep steps; a raised lock wait is theirs too
@@ -4584,7 +4593,10 @@ class CompactionMixin:
                         state.sweep_target_tokens = self._sweep_prefix_limit(state, leaf_chunk_tokens=24_000)
                         state.started_oversized = state.sweep_summary_prefix_before > state.sweep_target_tokens
                         self._last_threshold_full_sweep["summary_prefix_target_tokens"] = state.sweep_target_tokens
-                    if (not state.room_tokens and self._config.depth_target_ratio == .60
+                    # A client sends the whole chat again. Even with no piece ready, republishing the
+                    # summaries it already has can reach the target without a call (#4135).
+                    if (not client_spans(self)
+                            and not state.room_tokens and self._config.depth_target_ratio == .60
                             and self._config.config_sources.get("depth_target_ratio", "default") == "default"):
                         state.depth_target_tokens = 0
                         state.depth_token_scale = 1.0

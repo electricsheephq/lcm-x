@@ -11,7 +11,7 @@ import time
 
 import pytest
 
-from hermes_lcm import host_uid_emit
+from hermes_lcm import compress_run, host_uid_emit
 from hermes_lcm.client_history import client_rows, in_order
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
@@ -389,3 +389,48 @@ def test_in_order_finds_as_many_as_any_way_could():
         assert len(pairs) == best[-1][-1]
         assert all(wanted[i] in stored[j] for i, j in pairs.items())
         assert [pairs[i] for i in sorted(pairs)] == sorted(set(pairs.values()))
+
+
+@pytest.mark.parametrize("join_questions", [False, True])
+def test_a_stream_is_compacted_with_every_row_of_its_turn(server, summaries, join_questions):
+    server.config.update(leaf_chunk_tokens=1200, fresh_tail_count=4)
+    client = Client(server)
+    for n in range(12):
+        if join_questions and n == 7:
+            client.chat[:3] = [dict(role="user", content="q0\n\nq1")]
+        client.ask(f"q{n}", f"a{n}" + " amber" * 300, said=f"looking {n}", compact=n >= 7)
+        if n < 7:
+            continue
+        covered = server.read(_covered)
+        assert server.status == "compacted"
+        assert covered and sorted(covered) == list(range(1, max(covered) + 1))
+        assert max(covered) <= (n - 2) * 4 + 1
+        assert max(covered) % 4 in (0, 1)  # no cut between the first words, call result and final words
+        assert len(server.rows()) == 4 * (n + 1)
+
+
+def test_a_client_row_keeps_its_place_even_in_a_slice(server, summaries, monkeypatch):
+    server.config.update(leaf_chunk_tokens=1200, fresh_tail_count=4)
+    client = Client(server)
+    for n in range(8):
+        client.ask(f"q{n}", "same" + " amber" * 200, said=f"looking {n}")
+    client.chat[:3] = [dict(role="user", content="q0\n\nq1")]
+    observed = []
+    original = LCMEngine._get_store_id_map_for_messages
+
+    def observe(engine, messages, *args, **kwargs):
+        mapped = original(engine, messages, *args, **kwargs)
+        if len(messages) in (15, 17) and messages[0].get("content") == "q0\n\nq1":
+            observed.append([mapped.get(id(row)) for row in messages[:2]])
+            expected = 8 if len(messages) == 15 else None
+            assert original(engine, messages[1:2]).get(id(messages[1])) == expected
+            spans = compress_run.client_spans(engine)
+            assert [spans[id(row)] for row in messages[:2]] == [(1, 5), (6, 8)]
+        return mapped
+
+    monkeypatch.setattr(LCMEngine, "_get_store_id_map_for_messages", observe)
+    client.ask("q8", "a8", compact=True)
+    assert [5, 8] in observed
+    assert 8 in server.read(_covered)
+    client.ask("q9", "a9", compact=True)
+    assert [None, None] in observed  # the same rows now stand under a summary
