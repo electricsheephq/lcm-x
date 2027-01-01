@@ -778,7 +778,7 @@ Useful environment variables:
 | `LCM_DATABASE_PATH` | auto | SQLite database path. Empty config resolves to `HERMES_HOME/lcm.db`; plugin installs or operators may set this env var to another profile-scoped path such as `${HOME}/.hermes/hermes-lcm.db`. |
 | `LCM_ALLOW_SHARED_DATABASE` | false | Allow a profile to deliberately open a database outside its own default path, even if the store has another profile's stamp. |
 | `LCM_SQLITE_MMAP_SIZE` | `268435456` | SQLite mapped-read size in bytes; `0` disables mapping. Invalid or negative values fall back with one WARNING per process. |
-| `LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS` | `24` | Minimum hours between startup FTS5 deep integrity-checks (O(index size)). `0` checks every startup (previous behavior); a negative value never checks on startup. Structural checks always run regardless. |
+| `LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS` | `24` | Hours after which an FTS5 deep integrity-check (O(index size)) is due when the store is opened. `0`: due at every opening; a negative value: never. A due check waits for three minutes without a write and gives way to every write. Structural checks always run at the opening. |
 | `LCM_ENABLE_SLASH_COMMAND` | unset | Unset: `/lcm status`, `map`, `doctor` and `help` answer, in chat apps in a short form. `1` unlocks every `/lcm` command and the full answers for everybody who may type commands; `0` takes `/lcm` away |
 | `LCM_SENDER_CAPTURE` | `true` | Profile-aware, non-field toggle; `0` disables pending sender associations. Nullable columns remain; no historical backfill. Stores an unverified gateway session principal without changing stored or delivered text |
 | `LCM_EMBEDDINGS_ENABLED` | unset (local on) | Unset turns on local `fastembed` semantic recall; model warmup and index catch-up run in the background. `false` opts out without loading or downloading a model. Non-local providers need an explicit `true` |
@@ -2313,9 +2313,12 @@ You can type `/lcm status`, `/lcm map`, `/lcm doctor` and `/lcm help` right afte
 nothing themselves. Typed in a chat app, status and doctor give a short form without folders, chat keys or other chats;
 Hermes' terminal and desktop app show the full one. The short doctor also leaves out two checks, because
 chats would wait for them: SQLite's check of the file, and the full check of the word index. The full doctor in the
-terminal or desktop app runs both. LCM-X also runs the full check of the word index by itself, when it opens
-the store at a start and the last one is at least a day old. `LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS` changes that
-time; a negative value means never.
+terminal or desktop app runs both. LCM-X also runs the full check of the word index by itself. It becomes due when
+Hermes opens the store and the last one is at least a day old (`LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS` changes that
+time; a negative value means never), and it starts when nobody has written to the store for three minutes. As soon as
+somebody writes, it stops and tries again later. It also stops after four seconds, so that another Hermes process never
+waits longer. That is too short for a very large store: the line `index_checks` in `/lcm doctor` says when each index
+was last checked and whether the check is overdue.
 
 All other `/lcm` commands list, copy, change or delete stored data and are locked. Hermes lets everybody who may
 talk to the agent type them, also in a group, unless you list admins there (`group_allow_admin_from`). This
