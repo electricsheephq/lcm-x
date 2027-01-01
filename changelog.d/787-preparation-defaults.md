@@ -1,6 +1,6 @@
-- Changed: LCM-X now prepares summaries between turns so you can spend less time waiting when a long chat fills up.
-  In 146 replayed chats, simulated waiting fell from 19.97 to 6.52 hours in total. The summary model received 20% more
-  text (52.4 million input tokens, up from 43.6 million), including work some chats never used. This can cost more.
+- Changed: LCM-X now prepares summaries between turns, so you wait less when a long chat fills up. This can cost more:
+  in our test with 146 replayed chats the summary model received 20% more text (52.4 million input tokens, up from 43.6
+  million), including work some chats never used. Simulated waiting fell from 19.97 to 6.52 hours in total.
   Preparation stays off by default if Hermes allows only one compression request at a time or if the summary model
   or a fallback has a local, private or unknown address. This includes hosted providers redirected to a local server.
   Switching models rechecks the route, including container and home network names. Turning either step off restores

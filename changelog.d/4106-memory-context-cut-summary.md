@@ -1,9 +1,8 @@
-- Fix: a summary that holds the literal `<memory-context>` tag and was written before v0.34.3 is recognised again after
-  Hermes cuts the tag out of its list. Hermes removes the tag, and the words between a pair of them, through its own
-  `sanitize_context`; LCM-X now accepts that cut form of a stored part as one more rendering of it, for texts that hold
-  the tag only. Before, the head was no longer taken for a summary and became the whole leaf chunk
-  (`selected leaf chunk lacks raw store lineage`), so every compaction pass stopped. Any other change to a summary is
-  still refused.
-- Fix: the stuck-window refusal scan skips a pure, DAG-verified summary head (one with no text behind it) instead of
-  refusing it with `no_stored_original`, so the refusal proof starts at the first real row and the recorded window can
-  be reset. Unverified summary-shaped text stays content (#4106).
+- Fix: a chat that got stuck because Hermes had cut words out of LCM-X's summary compacts again after the update, with
+  nothing to do by hand (#4106). Before v0.34.3 a summary could hold the literal tag `<memory-context>`. Hermes takes that
+  tag out of its list, and the words between a pair of them, so LCM-X no longer knew its own summary and every compaction
+  stopped (`selected leaf chunk lacks raw store lineage`). Now LCM-X also knows the summary in the form that Hermes
+  leaves, with the default `LCM_HOST_MESSAGE_UID=shadow`. Any other change to a summary is still refused. One rare form
+  stays stuck: a pair of tags that opens in one part of the summary and closes in another. `/new` gets you out of it.
+- Fix: the way out of a stuck chat no longer gives up at an intact summary at the top of the list. It starts at the first
+  real message (#4106).
