@@ -90,7 +90,9 @@ detached for good and is treated as a stateless session: it stores nothing, and
 Hermes' own compressor shortens the fork's list in memory. The fork goes on
 under the id of the chat it came from, so later session starts, ends, resets and
 binds on this engine are left out. The log has one INFO line,
-`LCM detached the engine of a Hermes fork`. Older versions of LCM-X refused the
+`LCM detached the engine of a Hermes fork`. An engine that has already met
+messages of its chat, or was bound to a chat with stored rows, is no fork's: it
+refuses with `NotImplementedError` and goes on storing. Older versions of LCM-X refused the
 request: Hermes then logged `background-review compressor detachment failed;
 keeping compression DISABLED` with a traceback, and a fork that outgrew the
 model's window ended with an error.

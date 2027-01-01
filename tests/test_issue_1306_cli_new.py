@@ -207,18 +207,18 @@ def binding_snapshot(engine):
 @pytest.mark.parametrize("kwargs", [{"session_id": ""}, {"session_id": None}, {}],
                          ids=["blank", "none", "missing"])
 @pytest.mark.parametrize("finalized", [False, True], ids=["live", "ended"])
-def test_background_review_detach_keeps_the_binding_and_stores_nothing_more(engine, kwargs, finalized):
+def test_background_review_detach_raises_without_state_change(engine, kwargs, finalized):
     history = []
     turn(history, "parent")
     engine.ingest(history)
     if finalized:
         engine.on_session_end("old", history)
     before = binding_snapshot(engine)
-    engine.bind_session_state(session_db=None, **kwargs)
-    turn(history, "review")
-    engine.ingest(history)
-    engine.on_session_end("old", history)
+    attributes = engine.__dict__.copy()
+    with pytest.raises(NotImplementedError, match="cannot detach.*keep compression off"):
+        engine.bind_session_state(session_db=None, **kwargs)
     assert binding_snapshot(engine) == before
+    assert engine.__dict__ == attributes
 
 
 @pytest.mark.parametrize("binding", ["fresh", "same", "different"])

@@ -12,6 +12,7 @@ from hermes_lcm import leaf_prep, maintenance_scheduler
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.engine_registry import resolve_active_lcm_engine, use_lcm_engine
+from hermes_lcm.session_patterns import compile_session_patterns
 from hermes_lcm.store import MessageStore
 
 CHAT, FORK = "chat", "fork-own-id"
@@ -156,6 +157,53 @@ def test_no_call_binds_it_again_or_touches_the_chat(chat, fork, monkeypatch, cap
         fork.ingest(rows("review", 5))
         fork.update_from_response({"prompt_tokens": 950, "completion_tokens": 9})
     assert not [record for record in caplog.records if record.levelno >= logging.WARNING or record.exc_info]
+
+
+def after_new(engine):
+    engine.on_session_end(CHAT, rows("chat", 4))
+    engine.on_session_reset()
+    engine.on_session_start("next", platform="telegram", conversation_id="conversation")
+    return engine
+
+
+def first_store_failed(engine):
+    """The very first list of the chat met a busy database: nothing is stored, and the next turn tries again."""
+    engine.on_session_start("new-chat", platform="telegram")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(engine._store, "ingest_atomic", lambda **kwargs: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked")))
+        engine.ingest(rows("new", 1))
+    return engine
+
+
+def restarted(engine):
+    engine.on_session_start(CHAT, platform="telegram", conversation_id="conversation")
+    return engine
+
+
+def not_stored(engine):
+    engine._compiled_stateless_session_patterns = compile_session_patterns(["quiet"])
+    engine.on_session_start("quiet", platform="telegram")
+    engine.ingest(rows("quiet", 1))
+    return engine
+
+
+@pytest.mark.parametrize("living", [
+    lambda chat: chat, after_new, lambda chat: first_store_failed(chat.clone_for_agent()),
+    lambda chat: restarted(chat.clone_for_agent()), lambda chat: not_stored(chat.clone_for_agent()),
+], ids=["stored", "after-new", "first-store-failed", "restarted-nothing-taken-in-yet", "a-chat-that-is-not-stored"])
+def test_the_engine_of_a_living_chat_refuses_and_goes_on(chat, living):
+    """No Hermes sends it there. If one ever does, the chat must not stop being stored without a word."""
+    engine = living(chat)
+    attributes, before = engine.__dict__.copy(), store(chat._store.db_path)
+    with pytest.raises(NotImplementedError, match="cannot detach"):
+        engine.bind_session_state(session_db=None, session_id="")
+    assert engine.__dict__ == attributes and store(chat._store.db_path) == before
+    session, bypassed = engine.bound_session_id, engine._session_stateless
+    engine.ingest([*(rows("chat", 4) if session == CHAT else []), *rows("later", 1)])
+    stored = [row["content"] for row in chat._store.get_session_messages(session)]
+    assert bypassed or stored[-2:] == [row["content"] for row in rows("later", 1)]
+    if engine is not chat:
+        engine.shutdown()
 
 
 def test_hermes_compressor_shortens_it_and_the_chats_preparation_goes_on(fork, native):

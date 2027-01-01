@@ -6170,13 +6170,22 @@ class LCMEngine(
         #1675: without an id Hermes detaches the engine of a fork (background review, /btw, a plugin's fork), which goes
         on under the id of the chat it came from. This engine then stays stateless for good: the lifecycle calls that
         follow name that chat and are left out, and Hermes' own compressor shortens the fork's list in memory.
+        An engine that has met messages of its chat is no fork's: detached, it would miss every later one, so it refuses.
         """
         session_id = str(session_id or "")
         if not session_id:
-            if not self._detached:
-                self._detached = self._session_stateless = True
-                self._pending_host_session_id = ""
-                logger.info("LCM detached the engine of a Hermes fork: it stores nothing, Hermes' own compressor shortens it")
+            if self._detached:
+                return
+            if (getattr(self, "_last_ingest_attribution", None) is not None  # it has tried to store a list
+                    or self._ingest_cursor_needs_reconcile  # its chat had rows when it was bound, as after a restart
+                    or self._lcm_bypass_message_prefix_fingerprints):  # a list of a chat that is not stored
+                raise NotImplementedError(
+                    "LCM-X cannot detach a context engine from its session; "
+                    "keep compression off on this fork"
+                )
+            self._detached = self._session_stateless = True
+            self._pending_host_session_id = ""
+            logger.info("LCM detached the engine of a Hermes fork: it stores nothing, Hermes' own compressor shortens it")
             return
         try:
             with self._exclusive_lifecycle("rebind"):
