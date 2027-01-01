@@ -3174,20 +3174,23 @@ def _last_write(db_path: str) -> tuple | None:
             if not suffix:
                 return None  # the store is gone
         else:
-            seen.append((file.st_mtime_ns, file.st_size))
+            if file.st_size or not suffix:  # opening a store that nobody has open makes an empty WAL
+                seen.append((file.st_mtime_ns, file.st_size))
     return tuple(seen)
 
 
-def _read_ahead(db_path: str, spec: ExternalContentFtsSpec, stop: threading.Event) -> None:
-    """Read what the check will read, without any lock. With the file in memory it holds the write lock for a fifth of the time."""
+def _read_ahead(db_path: str, spec: ExternalContentFtsSpec, disturbed: Callable[[], bool]) -> None:
+    """Read what the check will read, without any lock. With the file in memory it holds the write lock for a fifth of the time.
+
+    Ends when it is ``disturbed``: on a cold disk it can take a minute, and a WAL cannot start over beside a reader."""
     try:
         with closing(writer_connection(db_path, check_same_thread=False)) as conn:
-            conn.set_progress_handler(stop.is_set, 100_000)
+            conn.set_progress_handler(disturbed, 1000)
             for table, column in ((spec.content_table, spec.indexed_column), (f"{spec.table_name}_data", "block"),
                                   (f"{spec.table_name}_docsize", "sz")):
                 conn.execute(f"SELECT sum(length({quote_sql_identifier(column)})) FROM {quote_sql_identifier(table)}").fetchone()
     except sqlite3.DatabaseError:
-        pass  # stopped, or the check itself says what is wrong
+        pass  # disturbed, or the check itself says what is wrong
 
 
 def _scan_in_a_quiet_time(
@@ -3209,8 +3212,12 @@ def _scan_in_a_quiet_time(
                 last = seen
                 if time.monotonic() - since < quiet:
                     continue
-                _read_ahead(db_path, spec, stop)
-                again = "busy" if _last_write(db_path) != seen else _run_background_integrity_scan(
+
+                def disturbed(seen: tuple = seen) -> bool:
+                    return stop.is_set() or _last_write(db_path) != seen
+
+                _read_ahead(db_path, spec, disturbed)
+                again = "busy" if disturbed() else _run_background_integrity_scan(
                     db_path, spec, time.time() if now is None else now, stop, due_since, limit)
                 if again is None:
                     return

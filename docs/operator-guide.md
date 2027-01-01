@@ -2316,12 +2316,12 @@ chats would wait for them: SQLite's check of the file, and the full check of the
 terminal or desktop app runs both. LCM-X also runs the full check of the word index by itself. It becomes due when
 Hermes opens the store and the last one is at least a day old (`LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS` changes that
 time; a negative value means never), and it starts when nobody has written to the store for a minute. So a Hermes that
-is never open and idle for that long does not run it. As soon as this Hermes writes, the check stops and tries again
-after a longer quiet, at most an hour. Another Hermes process that writes just then waits for it, so the check also stops after four seconds. A large
-store gets more time after a longer quiet, up to 25 seconds after about 15 minutes.
+is never open and idle for that long does not run it. As soon as this Hermes writes, the check stops. It tries again
+after a longer quiet, which grows to about an hour. Another Hermes process that writes just then waits for it, so the check also stops after four seconds. A large
+store gets more time after a longer quiet, up to 25 seconds after about 20 minutes.
 
 The line `index_checks` in `/lcm doctor` says when the last of these checks passed; a full doctor is not counted there.
-`overdue` means that it is more than a week ago and the next one waits for its quiet minute. `too large` means that 25
+`overdue` means that it is more than eight days ago and the next one still waits for a quiet time. `too large` means that 25
 seconds were not enough either: then only the full doctor checks this index, and nobody can write while it does.
 
 All other `/lcm` commands list, copy, change or delete stored data and are locked. Hermes lets everybody who may
