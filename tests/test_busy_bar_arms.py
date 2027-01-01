@@ -151,7 +151,8 @@ def test_writer_arm_smoke(tmp_path, writer, expected):
         during = [hold for hold in holds if details["schedule_start"] <= hold["start"] < details["schedule_end"]]
         assert expected <= {hold["writer"] for hold in during}
         assert {"foreground-A", "foreground-B"} <= {hold["writer"] for hold in during}
-        assert all(hold["outcome"] == "rollback" for hold in during if hold["writer"] == "integrity-scan")
+        # #4119: the check gives way to a write, and does not wait for one.
+        assert {hold["outcome"] for hold in during if hold["writer"] == "integrity-scan"} <= {"rollback", "busy", "interrupted"}
         assert all(hold["hold_ms"] >= 0 and hold["end"] >= hold["start"] for hold in holds)
         database = str(tmp_path / "work" / f"run-{i}" / "lcm.db")
         assert all(hold["database"] == database for hold in holds)

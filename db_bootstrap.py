@@ -3045,6 +3045,9 @@ def _run_background_integrity_scan(
             # is not due any more when another process has finished it meanwhile. A
             # repair during the scan clears the claim, and the fence below keeps
             # that pass out. A crash mid-scan stays detectable cross-process.
+            # From here on a write can stop us: one that waits for this short claim
+            # would otherwise find the long check in its place.
+            _running_integrity_scans[db_path] = scan
             scan_conn.execute("BEGIN IMMEDIATE")
             if due_since is not None and (_load_integrity_checked_at(scan_conn, spec) or 0.0) > due_since:
                 return None
@@ -3062,7 +3065,9 @@ def _run_background_integrity_scan(
             )
             scan_conn.commit()
             _own_scan_claims[key] = started_at
-            _running_integrity_scans[db_path] = scan
+            # A write that looked for us just before we were there has the lock by then.
+            if scan.give_way.wait(INTEGRITY_SCAN_CLAIM_BUSY_TIMEOUT_MS / 1000.0):
+                return "busy"
             deadline = time.monotonic() + INTEGRITY_SCAN_MAX_SECONDS
 
             def must_give_way() -> bool:

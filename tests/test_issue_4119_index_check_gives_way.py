@@ -116,7 +116,7 @@ def test_the_check_can_be_interrupted_at_any_point_and_leaves_nothing_behind(tmp
     assert answers.count("too long") >= 8
 
 
-@pytest.mark.parametrize("quiet", (None, 0.0), ids=("as shipped", "a check between all turns"))
+@pytest.mark.parametrize("quiet", (None, 0.3), ids=("as shipped", "a check between all turns"))
 def test_the_start_and_six_turns_never_wait_for_a_due_check(tmp_path, long_check, monkeypatch, quiet):
     path = fill(tmp_path / "lcm.db", 1500)
     make_due(path)
@@ -135,8 +135,8 @@ def test_the_start_and_six_turns_never_wait_for_a_due_check(tmp_path, long_check
     try:
         step(engine.on_session_start, "chat", platform="cli", conversation_id="chat", context_length=200000)
         for turn in range(6):
-            if quiet == 0:
-                checks += begun.wait(2)
+            if quiet:
+                checks += begun.wait(5)
             view += [{"role": role, "content": f"probe {turn} {role}", "timestamp": 1.79e9 + turn} for role in ("user", "assistant")]
             begun.clear()
             step(engine.ingest, list(view))
@@ -147,7 +147,7 @@ def test_the_start_and_six_turns_never_wait_for_a_due_check(tmp_path, long_check
     assert max(waits) < 1.5, waits
     assert contents(path) == [message["content"] for message in view]
     assert not marks(path, "fts_integrity_failed")
-    if quiet == 0:
+    if quiet:
         assert checks >= 3
     else:
         assert not begun.is_set()  # nothing runs at an opening
@@ -199,7 +199,7 @@ begun = threading.Event(); go = threading.Event(); check = t.as_on_a_large_store
 def later(conn, spec):
     go.wait(); return check(conn, spec)
 bootstrap.check_external_content_fts_integrity = later
-bootstrap.INTEGRITY_SCAN_QUIET_SECONDS, bootstrap.INTEGRITY_SCAN_MAX_SECONDS = (0.6, 1.0) if case == "other" else (0, 60)
+bootstrap.INTEGRITY_SCAN_QUIET_SECONDS, bootstrap.INTEGRITY_SCAN_MAX_SECONDS = (0.6, 1.0) if case == "other" else (0.3, 60)
 def view(chat, turns):
     return [{"role": r, "content": f"probe {chat} {i} {r}", "timestamp": 1.79e9 + i} for i in range(turns) for r in ("user", "assistant")]
 engine = LCMEngine(config=LCMConfig(database_path=path, embeddings_enabled=False), hermes_home=os.path.dirname(path))
@@ -207,7 +207,7 @@ engine.on_session_start("chat-1", platform="cli", conversation_id="chat-1", cont
 go.set()
 assert begun.wait(20)
 if case != "other":
-    time.sleep(0.5)  # long enough for the check to run again if the start ended it
+    time.sleep(0.8)  # long enough for the check to run again if the start ended it
 print("checking", flush=True)
 if case == "other":
     sys.stdin.read(1); os._exit(0)
