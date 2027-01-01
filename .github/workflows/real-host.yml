@@ -26,7 +26,7 @@ jobs:
       HERMES_DISABLE_LAZY_INSTALLS: "1"
       PYTHONDONTWRITEBYTECODE: "1"
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0  # PluginManager identity tests archive the legacy GA commit.
@@ -95,7 +95,7 @@ jobs:
             tests/test_real_long_session.py \
             --junitxml=real-host-results.xml
 
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: (success() || failure()) && (matrix.host == 'upstream-v1.0.3' || matrix.host == 'upstream-v1.0.5' || matrix.host == 'upstream-v1.0.7' || matrix.host == 'upstream-v1.0.8' || matrix.host == 'upstream-v1.1.0' || matrix.host == 'upstream-v1.1.2' || matrix.host == 'upstream-main')
         with:
           persist-credentials: false
@@ -151,7 +151,7 @@ jobs:
       LCM_1186_ALLOW_LOCKED_TOOLS: "1"
       LCM_1186_ARTIFACTS: ${{ github.workspace }}/1186-qualification
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
